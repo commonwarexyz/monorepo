@@ -139,16 +139,16 @@ enum ProposalState<D> {
 type PendingProposal<D, P> = Option<Request<ProposalRequest<D, P>, ProposalState<D>>>;
 
 /// The verification request in flight for the current or an optimistic future view, if any.
-type PendingVerification<D, P> = Option<Request<Context<D, P>, oneshot::Receiver<bool>>>;
+type PendingVerification = Option<Request<Rnd, oneshot::Receiver<bool>>>;
 
 /// Actor responsible for driving participation in the consensus protocol.
 pub struct Actor<
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
     S: Scheme<D>,
     L: Elector<S>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
-    A: CertifiableAutomaton<Digest = D, Context = Context<D, S::PublicKey>>,
+    A: CertifiableAutomaton<Digest = D, Context = Context<D, S::Name>>,
     R: Relay,
     F: Reporter<Activity = Activity<S, D>>,
 > {
@@ -183,10 +183,10 @@ impl<
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
     S: Scheme<D>,
     L: Elector<S>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
-    A: CertifiableAutomaton<Digest = D, Context = Context<D, S::PublicKey>>,
-    R: Relay<Digest = D, PublicKey = S::PublicKey, Plan = Plan<S::PublicKey>>,
+    A: CertifiableAutomaton<Digest = D, Context = Context<D, S::Name>>,
+    R: Relay<Digest = D, Name = S::Name, Plan = Plan<S::Name>>,
     F: Reporter<Activity = Activity<S, D>>,
 > Actor<E, S, L, B, D, A, R, F>
 {
@@ -410,7 +410,7 @@ impl<
     }
 
     /// Blocks an equivocator.
-    fn block_equivocator(&mut self, equivocator: Option<S::PublicKey>) {
+    fn block_equivocator(&mut self, equivocator: Option<S::Name>) {
         let Some(equivocator) = equivocator else {
             return;
         };
@@ -432,8 +432,7 @@ impl<
     }
 
     /// Attempt to propose a new block.
-    #[allow(clippy::async_yields_async)]
-    async fn try_propose(&mut self) -> PendingProposal<D, S::PublicKey> {
+    async fn try_propose(&mut self) -> PendingProposal<D, S::Name> {
         // Check if we are ready to propose
         let request = self.state.try_propose()?;
         let context = request.context().clone();
@@ -468,10 +467,7 @@ impl<
 
     /// Attempt to verify a proposed block.
     #[allow(clippy::async_yields_async)]
-    async fn try_verify(
-        &mut self,
-        resolver: &mut resolver::Mailbox<S, D>,
-    ) -> PendingVerification<D, S::PublicKey> {
+    async fn try_verify(&mut self, resolver: &mut resolver::Mailbox<S, D>) -> PendingVerification {
         // Check if we are ready to verify
         let (context, proposal) = match self.state.try_verify() {
             Verify::Ready(context, proposal) => (context, proposal),
@@ -494,28 +490,28 @@ impl<
             epoch = context.round.epoch().traced(),
             view = context.view().traced()
         );
+        let round = context.round;
         let receiver = async {
             debug!(?proposal, "requested proposal verification");
-            self.automaton
-                .verify(context.clone(), proposal.payload)
-                .await
+            self.automaton.verify(context, proposal.payload).await
         }
         .instrument(span.clone())
         .await;
-        Some(Request(context, span, receiver))
+        Some(Request(round, span, receiver))
     }
 
     /// Drops obsolete pending application requests and dispatches eligible new ones.
     async fn reconcile_application_requests(
         &mut self,
         resolver: &mut resolver::Mailbox<S, D>,
-        pending_propose: &mut PendingProposal<D, S::PublicKey>,
-        pending_verify: &mut PendingVerification<D, S::PublicKey>,
+        pending_propose: &mut PendingProposal<D, S::Name>,
+        pending_verify: &mut PendingVerification,
     ) {
         // Retain requests for the current and optimistic future views. Drop requests for exited
-        // views, and a proposal request whose captured parent is no longer valid once a
-        // replacement parent is selectable. Certification of an exited view continues after its
-        // verification receiver is dropped.
+        // views, a verification request whose proposal a certificate replaced, and a proposal
+        // request whose captured parent is no longer valid once a replacement parent is
+        // selectable. Certification of a view continues after its verification receiver is
+        // dropped.
         let current_view = self.state.current_view();
         if let Some(request) = pending_propose.as_ref() {
             let reason = if request.view() < current_view {
@@ -532,10 +528,9 @@ impl<
                 *pending_propose = None;
             }
         }
-        if pending_verify
-            .as_ref()
-            .is_some_and(|request| request.view() < current_view)
-        {
+        if pending_verify.as_ref().is_some_and(|request| {
+            request.view() < current_view || self.state.verification_superseded(request.view())
+        }) {
             *pending_verify = None;
         }
 
@@ -595,7 +590,6 @@ impl<
     /// the vote for broadcast by [Self::notify], along with the best entry
     /// certificate for the current view (on retry) to help others enter it
     /// (see [State::get_best_certificate]).
-    #[allow(clippy::type_complexity)]
     async fn timeout(
         mut self,
         reason: TimeoutReason,
@@ -751,7 +745,7 @@ impl<
     /// Returns the view to notify if the proposal was recorded.
     fn process_proposed(
         &mut self,
-        request: ProposalRequest<D, S::PublicKey>,
+        request: ProposalRequest<D, S::Name>,
         proposed: Result<D, oneshot::error::RecvError>,
         released: bool,
     ) -> Option<View> {
@@ -823,22 +817,22 @@ impl<
     /// Returns the view to notify.
     fn process_verified(
         &mut self,
-        context: Context<D, S::PublicKey>,
+        round: Rnd,
         verified: Result<bool, oneshot::error::RecvError>,
     ) -> View {
-        let view = context.view();
+        let view = round.view();
         match verified {
             Ok(true) => {
                 // Mark verification complete
                 self.state.verified(view);
             }
             Ok(false) => {
-                warn!(round = ?context.round, "proposal failed verification");
+                warn!(?round, "proposal failed verification");
                 self.state
                     .verification_failed(view, TimeoutReason::InvalidProposal);
             }
             Err(err) => {
-                debug!(?err, round = ?context.round, "failed to verify proposal");
+                debug!(?err, ?round, "failed to verify proposal");
                 self.state
                     .verification_failed(view, TimeoutReason::IgnoredProposal);
             }
@@ -851,7 +845,6 @@ impl<
     /// Returns whether the round was still active (false if it was already
     /// pruned) and, if the result was recorded, the certification outcome to
     /// stage for [Self::notify].
-    #[allow(clippy::type_complexity)]
     async fn process_certified(
         mut self,
         round: Rnd,
@@ -898,7 +891,7 @@ impl<
                     return (self, None);
                 }
                 trace!(%view, "received proposal");
-                if !self.state.set_proposal(view, proposal) {
+                if !self.state.set_proposal(view, &proposal) {
                     return (self, None);
                 }
                 (self, Some(view))
@@ -1052,8 +1045,8 @@ impl<
         mut self,
         batcher: batcher::Mailbox<S, D>,
         resolver: resolver::Mailbox<S, D>,
-        vote_sender: impl Sender<PublicKey = S::PublicKey>,
-        certificate_sender: impl Sender<PublicKey = S::PublicKey>,
+        vote_sender: impl Sender<Name = S::Name>,
+        certificate_sender: impl Sender<Name = S::Name>,
     ) -> Handle<()> {
         spawn_cell!(
             self.context,
@@ -1066,15 +1059,16 @@ impl<
         mut self,
         mut batcher: batcher::Mailbox<S, D>,
         mut resolver: resolver::Mailbox<S, D>,
-        vote_sender: impl Sender<PublicKey = S::PublicKey>,
-        certificate_sender: impl Sender<PublicKey = S::PublicKey>,
+        vote_sender: impl Sender<Name = S::Name>,
+        certificate_sender: impl Sender<Name = S::Name>,
     ) {
         // Wrap channels
         let mut vote_sender = WrappedSender::new(vote_sender);
         let mut certificate_sender = WrappedSender::new(certificate_sender);
 
-        // Initialize journal
-        let journal = Journal::<_, Artifact<S, D>>::init(
+        // Open the journal. Replayed artifacts become in-memory state, so journal pages don't
+        // need to stay in the OS page cache.
+        let mut replay = Journal::<_, Artifact<S, D>>::init(
             self.context.child("journal"),
             JConfig {
                 partition: self.partition.clone(),
@@ -1082,7 +1076,9 @@ impl<
                 codec_config: self.certificate_config.clone(),
                 page_cache: self.page_cache.clone(),
                 write_buffer: self.write_buffer,
+                replay_buffer: self.replay_buffer,
             },
+            ReadOptions::DONT_CACHE,
         )
         .await
         .expect("unable to open journal");
@@ -1112,14 +1108,8 @@ impl<
         });
 
         // Rebuild from journal, nested under the startup span.
-        // Replayed artifacts become in-memory state, so journal pages need not
-        // remain in the OS page cache.
         let replayed;
         (self, replayed) = async {
-            let mut replay = journal
-                .replay(0, 0, self.replay_buffer, ReadOptions::DONT_CACHE)
-                .await
-                .expect("unable to replay journal");
             while let Some(artifact) = replay.next().await {
                 let (_, _, _, artifact) = artifact.expect("unable to replay journal");
 
@@ -1232,8 +1222,8 @@ impl<
         );
 
         // Process messages
-        let mut pending_propose: PendingProposal<D, S::PublicKey> = None;
-        let mut pending_verify: PendingVerification<D, S::PublicKey> = None;
+        let mut pending_propose: PendingProposal<D, S::Name> = None;
+        let mut pending_verify: PendingVerification = None;
         let mut certify_pool = AbortablePool::default();
         select_loop! {
             self.context,
@@ -1382,12 +1372,12 @@ impl<
                 };
                 view = proposed_view;
             },
-            (context, span, verified) = verify_wait => {
+            (round, span, verified) = verify_wait => {
                 // Clear verify waiter
                 pending_verify = None;
 
                 // Process the automaton's response
-                view = span.in_scope(|| self.process_verified(context, verified));
+                view = span.in_scope(|| self.process_verified(round, verified));
             },
             // Aborted futures are expected when old views are pruned
             Ok((round, span, certified)) = certify_wait else continue => {

@@ -2,8 +2,9 @@ use super::{Config, Translator};
 use crate::{
     Context,
     archive::{Error, Identifier},
-    journal::segmented::oversized::{
-        Config as OversizedConfig, Oversized, Record as OversizedRecord,
+    journal::segmented::{
+        PrunedPrefix,
+        oversized::{Config as OversizedConfig, Oversized, Record as OversizedRecord},
     },
     rmap::RMap,
 };
@@ -99,10 +100,9 @@ where
     }
 }
 
-/// Journal position of the first record stored at each index of a section, by offset from the
-/// section's start.
+/// First journal position of each live index, by offset from the section's start.
 ///
-/// The vector spans every offset up to the highest one present, so a section costs `8` bytes
+/// The vector spans every offset up to the highest one stored, so a section costs `8` bytes
 /// per index from its start to its highest stored index whether or not the indices between are
 /// stored. Records arrive in order in the common case, which keeps that proportional to the
 /// records themselves.
@@ -136,6 +136,13 @@ impl Positions {
         self.present
     }
 
+    fn remove(&mut self, offset: u64) -> u64 {
+        let position = std::mem::replace(&mut self.positions[offset as usize], NONE);
+        assert_ne!(position, NONE, "every live index has a position");
+        self.present -= 1;
+        position
+    }
+
     /// Records `position` as the first for `offset`, returning false if `offset` already has one.
     pub(super) fn insert(&mut self, offset: u64, position: u64) -> bool {
         let offset =
@@ -159,7 +166,7 @@ struct Section<K> {
     start: u64,
     /// Translated key of each record, by journal position.
     keys: Vec<K>,
-    /// First journal position of each index, by offset from `start`.
+    /// First journal position of each live index, by offset from `start`.
     positions: Positions,
 }
 
@@ -309,16 +316,18 @@ struct Inner<T: Translator, E: Context, K: Array, V: CodecShared> {
     /// prune guard.
     requested: BTreeSet<u64>,
 
-    /// Oldest allowed section to read from. Updated when `prune` is called.
-    oldest_allowed: Option<u64>,
+    /// First allowed index, including when its section still contains older records.
+    oldest_allowed: u64,
+    /// Retired journal positions in the section containing `oldest_allowed`.
+    pruned: PrunedPrefix,
 
     /// Translates keys and hashes their translated form for `keys`.
     translator: T,
 
-    /// Handles of every retained record (see [handle]) by the hash of its translated key.
+    /// Handles of every live record (see [handle]) by the hash of its translated key.
     keys: Table<u64>,
 
-    /// Retained sections, which hold each record's translated key and position.
+    /// Each section keeps translated keys in journal order so surviving handles stay valid.
     sections: Sections<T::Key>,
 
     /// Additional positions for indices that have more than one entry.
@@ -328,7 +337,7 @@ struct Inner<T: Translator, E: Context, K: Array, V: CodecShared> {
     /// Interval tracking for gap detection.
     intervals: RMap,
 
-    /// Number of indices with at least one record.
+    /// Number of indices with at least one live record.
     items: u64,
 
     // Metrics
@@ -381,7 +390,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
             compression: cfg.compression,
             codec_config: cfg.codec_config,
         };
-        let mut replay = Oversized::<E, Record<K>, V>::init_with_metadata(
+        let mut replay = Oversized::<E, Record<K>, V>::init_with_markers(
             context.child("oversized"),
             oversized_cfg,
             cfg.metadata_partition,
@@ -415,7 +424,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
             intervals.insert(entry.index);
             records += 1;
         }
-        let oversized = replay.finish_tracked().await?;
+        let oversized = replay.finish().await?;
 
         // Index every record by key in a table sized once for all of them.
         let mut keys = Table::with_capacity(records);
@@ -450,7 +459,8 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
             oversized,
             pending: BTreeSet::new(),
             requested: BTreeSet::new(),
-            oldest_allowed: None,
+            oldest_allowed: 0,
+            pruned: PrunedPrefix::default(),
             translator,
             keys,
             sections,
@@ -545,7 +555,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
         skip_if_index_exists: bool,
     ) -> Result<Box<Self>, Error> {
         // A put below the prune floor is satisfied without storing
-        let oldest_allowed = self.oldest_allowed.unwrap_or(0);
+        let oldest_allowed = self.oldest_allowed;
         if index < oldest_allowed {
             debug!(index, oldest_allowed, "ignoring put below prune floor");
             return Ok(self);
@@ -558,12 +568,12 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
 
         // Write value and index entry atomically (glob first, then index)
         let start = self.section(index);
-        let entry = Record::new(index, key.clone(), 0, 0);
+        let translated = self.translator.transform(key.as_ref());
+        let entry = Record::new(index, key, 0, 0);
         let position;
         (self.oversized, position, _, _) = self.oversized.append(start, entry, data).await?;
 
         // Record the position by index and the translated key by position, then index the key.
-        let translated = self.translator.transform(key.as_ref());
         let (slot, first) = self
             .sections
             .add(start, index - start, position, translated);
@@ -593,48 +603,87 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
 
     /// See [Archive::prune].
     async fn prune(mut self: Box<Self>, min: u64) -> Result<Box<Self>, Error> {
-        // Update `min` to reflect section mask
-        let min = self.section(min);
-
-        // Check if min is less than last pruned
-        if let Some(oldest_allowed) = self.oldest_allowed
-            && min <= oldest_allowed
-        {
-            // We don't return an error in this case because the caller
-            // shouldn't be burdened with converting `min` to some section.
+        // Compare indices before rounding so the boundary can advance within a section.
+        if min <= self.oldest_allowed {
             return Ok(self);
         }
+
+        // Only crossing a section boundary releases index records, values and recovery markers.
+        let start = self.section(min);
+        let previous = self.section(self.oldest_allowed);
         debug!(min, "pruning archive");
+        let mut removed = 0;
+        if start > previous {
+            (self.oversized, _) = self.oversized.prune(start).await?;
 
-        // Prune the section's index, values, and recovery markers together.
-        (self.oversized, _) = self.oversized.prune(min).await?;
+            // Keep pending writes, sync requests and duplicates for the remaining sections.
+            self.pending = self.pending.split_off(&start);
+            self.requested = self.requested.split_off(&start);
+            self.extra_indices = self.extra_indices.split_off(&start);
 
-        // Discard synchronization state owned by pruned sections.
-        self.pending = self.pending.split_off(&min);
-        self.requested = self.requested.split_off(&min);
-
-        // Drop the pruned sections and retire their records from the key table. Each handle is
-        // found by the hash of the translated key its section holds, so nothing is read.
-        for (slot, section) in self.sections.split_off(min) {
-            for (position, translated) in section.keys.iter().enumerate() {
-                let hash = self.translator.hash_one(translated);
-                let removed = self.keys.remove(hash, handle(slot, position as u64));
-                assert!(removed, "every retained record must be indexed by key");
+            // Remove handles by translated key without reading the index journal. A partial
+            // prune may already have removed a prefix and scattered records after it.
+            for (slot, section) in self.sections.split_off(start) {
+                let partial = section.start == previous;
+                let skip = if partial {
+                    self.pruned.end() as usize
+                } else {
+                    0
+                };
+                for (position, &translated) in section.keys.iter().enumerate().skip(skip) {
+                    let position = position as u64;
+                    if partial && self.pruned.retired(position) {
+                        continue;
+                    }
+                    let hash = self.translator.hash_one(translated);
+                    assert!(
+                        self.keys.remove(hash, handle(slot, position)),
+                        "missing live key handle"
+                    );
+                }
+                removed += section.positions.len();
             }
-            let pruned = section.positions.len();
-            self.items -= pruned;
-            self.indices_pruned.inc_by(pruned);
-        }
-        let retained = self.extra_indices.split_off(&min);
-        self.extra_indices = retained;
-
-        // Remove pruned indices from the retained range view.
-        if min > 0 {
-            self.intervals.remove(0, min - 1);
+            self.pruned = PrunedPrefix::default();
         }
 
-        // Update last pruned (to prevent reads from pruned sections)
-        self.oldest_allowed = Some(min);
+        // Visit only newly hidden indices. Each index can own several journal positions.
+        if min > start
+            && let Some(&slot) = self.sections.by_start.get(&start)
+        {
+            let section = self.sections.slots[slot]
+                .as_mut()
+                .expect("section must be present");
+            for (&first, &last) in self
+                .intervals
+                .iter_from(start)
+                .take_while(|&(&first, _)| first < min)
+            {
+                for index in first.max(start)..=last.min(min - 1) {
+                    let position = section.positions.remove(index - start);
+                    let extra = self.extra_indices.remove(&index).unwrap_or_default();
+                    for position in std::iter::once(position).chain(extra) {
+                        let hash = self.translator.hash_one(section.keys[position as usize]);
+                        assert!(
+                            self.keys.remove(hash, handle(slot, position)),
+                            "missing live key handle"
+                        );
+                        self.pruned.retire(position..position + 1);
+                    }
+                    removed += 1;
+                }
+            }
+
+            // A live record between two retired positions still needs its page.
+            self.oversized.prune_prefix(start, self.pruned.end())?;
+        }
+
+        // Publish the same boundary to range queries and subsequent puts.
+        self.intervals.remove(0, min - 1);
+        self.oldest_allowed = min;
+
+        // Count each hidden index once, even when it had several key handles.
+        self.items -= removed;
+        self.indices_pruned.inc_by(removed);
         let _ = self.items_tracked.try_set(self.items);
         let _ = self.keys_tracked.try_set(self.keys.len());
         Ok(self)
@@ -803,11 +852,9 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
         Ok(Self(Box::new(Inner::init(context, cfg).await?)))
     }
 
-    /// Prune `Archive` to the provided `min` (masked by the configured
-    /// section mask).
-    ///
-    /// If this is called with a min lower than the last pruned, nothing
-    /// will happen.
+    /// Hide all indices below `min` from lookups and ignore future puts below that boundary.
+    /// The boundary never decreases. Only whole sections are deleted, so reopening can expose
+    /// earlier indices in the first retained section.
     pub async fn prune(mut self, min: u64) -> Result<Self, Error> {
         self.0 = self.0.prune(min).await?;
         Ok(self)
@@ -898,5 +945,101 @@ mod conformance {
 
     commonware_conformance::conformance_tests! {
         CodecConformance<Record<U64>>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Archive, Identifier, Record};
+    use crate::{
+        archive::{
+            Archive as _, MultiArchive as _,
+            prunable::tests::{test_config, test_key},
+        },
+        translator::FourCap,
+    };
+    use commonware_codec::FixedSize;
+    use commonware_macros::test_traced;
+    use commonware_runtime::{
+        Runner, Supervisor as _, buffer::paged::CacheRef, deterministic, mocks::RecordingContext,
+    };
+    use commonware_utils::{NZU16, NZU64, NZUsize, sequence::FixedBytes};
+
+    #[test_traced]
+    fn test_prune_out_of_order_index_pages() {
+        deterministic::Runner::default().start(|context| async move {
+            // One index record per page. The first and third records share a logical index.
+            let (context, recordings) = RecordingContext::new(context);
+            let mut cfg = test_config("prefix", NZU64!(8), FourCap);
+            cfg.key_page_cache =
+                CacheRef::new(NZU16!(Record::<FixedBytes<64>>::SIZE as u16), NZUsize!(16));
+            let mut archive = Archive::init(context.child("seed"), cfg.clone())
+                .await
+                .unwrap();
+
+            // Reuse a key across the boundary and give index 1 a second, colliding key.
+            let key = test_key("same");
+            let other = test_key("same-prefix");
+            archive = archive.put(1, key.clone(), &10).await.unwrap();
+            archive = archive.put(3, key.clone(), &30).await.unwrap();
+            archive = archive.put_multi(1, other.clone(), &11).await.unwrap();
+            archive = archive.put(5, test_key("kept"), &50).await.unwrap();
+            archive = archive.sync().await.unwrap();
+
+            // Warm the index pages before measuring reads through the underlying journal.
+            for pos in 0..4 {
+                archive.0.oversized.get(0, pos).await.unwrap();
+            }
+
+            // A lower prune cannot restore either handle for index 1.
+            recordings.clear();
+            archive = archive.prune(3).await.unwrap();
+            archive = archive.prune(2).await.unwrap();
+            assert_eq!(archive.get_all(1).await.unwrap(), None);
+            assert!(!archive.has_at(1, &key).await.unwrap());
+            assert!(!archive.has(Identifier::Key(&other)).await.unwrap());
+            assert_eq!(archive.ranges().collect::<Vec<_>>(), [(3, 3), (5, 5)]);
+
+            // Only page zero precedes the first live record. Its reads stay uncached.
+            archive.0.oversized.get(0, 1).await.unwrap();
+            assert_eq!(recordings.snapshot(), Default::default());
+            for reads in 1..=2 {
+                archive.0.oversized.get(0, 0).await.unwrap();
+                assert_eq!(recordings.snapshot().reads.len(), reads);
+            }
+            assert_eq!(archive.get(Identifier::Key(&key)).await.unwrap(), Some(30));
+
+            // A late put at 2 is ignored. The write at 6 still needs to sync.
+            archive = archive.put(2, other.clone(), &20).await.unwrap();
+            archive = archive.put(6, other.clone(), &60).await.unwrap();
+
+            // Closing the gap retires pages 1 and 2 while page 3 stays cached.
+            archive = archive.prune(4).await.unwrap();
+            recordings.clear();
+            archive.0.oversized.get(0, 3).await.unwrap();
+            assert!(recordings.snapshot().reads.is_empty());
+            archive.0.oversized.get(0, 2).await.unwrap();
+            assert_eq!(recordings.snapshot().reads.len(), 1);
+            assert_eq!(
+                archive.get(Identifier::Key(&other)).await.unwrap(),
+                Some(60)
+            );
+            archive.sync().await.unwrap();
+
+            // Replay restores the duplicate records at 1 and the accepted write at 6.
+            let mut archive =
+                Archive::<_, _, FixedBytes<64>, i32>::init(context.child("reopen"), cfg)
+                    .await
+                    .unwrap();
+            assert_eq!(archive.get_all(1).await.unwrap(), Some(vec![10, 11]));
+            assert_eq!(archive.get_all(2).await.unwrap(), None);
+            assert_eq!(archive.get_all(6).await.unwrap(), Some(vec![60]));
+
+            // Whole-section removal must skip handles already removed by the partial prune.
+            archive = archive.prune(3).await.unwrap();
+            archive = archive.prune(8).await.unwrap();
+            assert_eq!(archive.first_index(), None);
+            assert_eq!(archive.0.keys.len(), 0);
+        });
     }
 }

@@ -13,6 +13,7 @@ use commonware_runtime::{
     deterministic::{self, Context},
 };
 use commonware_stream::{
+    Entry as _, SakeCupsSuite,
     cups::{self, Cups},
     sake::{self, Sake},
 };
@@ -127,6 +128,26 @@ impl<'a> Arbitrary<'a> for FuzzInput {
     }
 }
 
+/// Builds the handshake of a peer that holds only `signer`.
+fn handshake(signer: &ed25519::PrivateKey) -> Cups<Sake<ed25519::PublicKey>, ChaCha20Poly1305> {
+    Cups::new(
+        Sake::new(
+            signer.public_key(),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .with(signer.clone(), sake::X25519),
+    )
+}
+
+/// Returns the entry every fuzzed peer registers its sets under: Ed25519 names at SAKE V1 and
+/// CUPS V1.
+fn legacy(
+    signer: &ed25519::PrivateKey,
+) -> cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>> {
+    handshake(signer).keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+}
+
 /// Information about a peer in the network.
 #[derive(Clone)]
 pub struct PeerInfo {
@@ -167,20 +188,20 @@ pub struct Peer<S, R, O> {
 /// a common interface for network creation and peer registration.
 pub trait NetworkScheme: Send + 'static {
     /// The sender type for this network implementation.
-    type Sender: Sender<PublicKey = ed25519::PublicKey>;
+    type Sender: Sender<Name = ed25519::PublicKey>;
 
     /// The receiver type for this network implementation.
-    type Receiver: Receiver<PublicKey = ed25519::PublicKey>;
+    type Receiver: Receiver<Name = ed25519::PublicKey>;
 
     /// The oracle type for this network implementation.
-    type Oracle: Blocker<PublicKey = ed25519::PublicKey>;
+    type Oracle: Blocker<Name = ed25519::PublicKey>;
 
     /// Creates and initializes a network instance for a single peer.
     ///
     /// # Parameters
     ///
-    /// * `context` - The deterministic runtime context for this peer
-    /// * `peer` - Per-peer view including ID, info, and shared topology
+    /// * `context`: The deterministic runtime context for this peer
+    /// * `peer`: Per-peer view including ID, info, and shared topology
     ///
     /// # Returns
     ///
@@ -194,10 +215,10 @@ pub trait NetworkScheme: Send + 'static {
     ///
     /// # Parameters
     ///
-    /// * `oracle` - The network oracle to register peers with
-    /// * `index` - The index to register this peer set under
-    /// * `topo` - The shared topology
-    /// * `peer_ids` - The peer IDs to register
+    /// * `oracle`: The network oracle to register peers with
+    /// * `index`: The index to register this peer set under
+    /// * `topo`: The shared topology
+    /// * `peer_ids`: The peer IDs to register
     fn register_peers<'a>(
         oracle: &'a mut Self::Oracle,
         index: u64,
@@ -212,7 +233,7 @@ pub struct Discovery;
 impl NetworkScheme for Discovery {
     type Sender = discovery::Sender<ed25519::PublicKey, deterministic::Context>;
     type Receiver = discovery::Receiver<ed25519::PublicKey>;
-    type Oracle = discovery::Oracle<ed25519::PublicKey>;
+    type Oracle = discovery::Oracle<ed25519::PublicKey, SakeCupsSuite>;
 
     async fn create_network(
         mut context: Context,
@@ -231,6 +252,7 @@ impl NetworkScheme for Discovery {
             vec![(
                 peer.topo.peers[0].public_key.clone(),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), peer.topo.base_port).into(),
+                legacy(&peer.info.signer).suite(&()),
             )]
         } else {
             Vec::new()
@@ -238,15 +260,7 @@ impl NetworkScheme for Discovery {
 
         // Create config with recommended defaults
         let mut config = discovery::Config::recommended(
-            Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer: peer.info.signer.clone(),
-                    synchrony_bound: Duration::from_secs(5),
-                    max_handshake_age: Duration::from_secs(10),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
-            ),
+            handshake(&peer.info.signer),
             b"fuzz_namespace",
             peer.info.address,
             peer.info.address,
@@ -257,9 +271,9 @@ impl NetworkScheme for Discovery {
                 .try_into()
                 .expect("topology must contain at least one peer"),
             MAX_MSG_SIZE,
+            NZUsize!(100), // Small mailbox to encourage backpressure
         );
         // Override some settings for fuzzing environment
-        config.mailbox_size = NZUsize!(100); // Small mailbox to encourage backpressure
         config.allow_private_ips = true; // Required for localhost testing
         config.tracked_peer_sets = peer.topo.tracked_peer_sets;
 
@@ -277,7 +291,7 @@ impl NetworkScheme for Discovery {
                 .cloned()
                 .try_collect()
                 .expect("public keys are unique");
-            oracle.track(index as u64, subset);
+            oracle.track(index as u64, legacy(&peer.info.signer).peers(subset));
         }
 
         let quota = Quota::per_second(NZU32!(100));
@@ -306,7 +320,7 @@ impl NetworkScheme for Discovery {
             .map(|&id| topo.peers[id as usize].public_key.clone())
             .try_collect()
             .expect("public keys are unique");
-        let _ = oracle.track(index, peer_pks);
+        let _ = oracle.track(index, legacy(&topo.peers[0].signer).peers(peer_pks));
     }
 }
 
@@ -316,23 +330,15 @@ pub struct Lookup;
 impl NetworkScheme for Lookup {
     type Sender = lookup::Sender<ed25519::PublicKey, deterministic::Context>;
     type Receiver = lookup::Receiver<ed25519::PublicKey>;
-    type Oracle = lookup::Oracle<ed25519::PublicKey>;
+    type Oracle = lookup::Oracle<ed25519::PublicKey, SakeCupsSuite>;
 
     async fn create_network(
         mut context: Context,
         peer: &PeerCtx,
     ) -> PeerNetwork<Self::Sender, Self::Receiver, Self::Oracle> {
-        // Create lookup config - no bootstrappers needed since we register addresses directly
+        // Create the lookup config without bootstrappers, since addresses are registered directly
         let mut config = lookup::Config::recommended(
-            Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer: peer.info.signer.clone(),
-                    synchrony_bound: Duration::from_secs(5),
-                    max_handshake_age: Duration::from_secs(10),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
-            ),
+            handshake(&peer.info.signer),
             b"fuzz_namespace",
             peer.info.address,
             peer.topo
@@ -341,6 +347,7 @@ impl NetworkScheme for Lookup {
                 .try_into()
                 .expect("topology must contain at least one peer"),
             MAX_MSG_SIZE,
+            NZUsize!(1_000),
         );
         config.allow_private_ips = true; // Required for localhost testing
         config.tracked_peer_sets = NZUsize!(2 * peer.topo.tracked_peer_sets.get());
@@ -363,7 +370,9 @@ impl NetworkScheme for Lookup {
         for index in 0..peer.topo.tracked_peer_sets.get() {
             oracle.track(
                 index as u64,
-                Map::<_, Address>::try_from(peer_list.clone()).expect("public keys are unique"),
+                legacy(&peer.info.signer).peers(
+                    Map::<_, Address>::try_from(peer_list.clone()).expect("public keys are unique"),
+                ),
             );
         }
 
@@ -376,7 +385,7 @@ impl NetworkScheme for Lookup {
                 .cloned()
                 .try_collect()
                 .expect("public keys are unique");
-            oracle.track(index as u64, subset);
+            oracle.track(index as u64, legacy(&peer.info.signer).peers(subset));
         }
 
         let quota = Quota::per_second(NZU32!(100));
@@ -408,7 +417,7 @@ impl NetworkScheme for Lookup {
             })
             .try_collect()
             .expect("public keys are unique");
-        oracle.track(index, peer_list);
+        oracle.track(index, legacy(&topo.peers[0].signer).peers(peer_list));
     }
 }
 
@@ -419,11 +428,11 @@ impl NetworkScheme for Lookup {
 ///
 /// # Type Parameters
 ///
-/// * `N` - The network scheme to test ([Discovery] or [Lookup])
+/// * `N`: The network scheme to test ([Discovery] or [Lookup])
 ///
 /// # Parameters
 ///
-/// * `input` - The fuzz input containing the seed, number of peers, and operations to execute
+/// * `input`: The fuzz input containing the seed, number of peers, and operations to execute
 ///
 /// # Behavior
 ///
@@ -618,7 +627,7 @@ pub fn fuzz<N: NetworkScheme>(input: FuzzInput) {
                                 }
                             },
                             _ = context.sleep(Duration::from_millis(MAX_SLEEP_DURATION_MS)) => {
-                                continue; // Timeout - message may not have arrived yet
+                                continue; // The message may not have arrived yet
                             },
                         }
                     }

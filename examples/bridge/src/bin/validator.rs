@@ -1,7 +1,7 @@
 use clap::{Arg, Command, value_parser};
 use commonware_bridge::{
-    APPLICATION_NAMESPACE, CONSENSUS_SUFFIX, INDEXER_NAMESPACE, MAX_MESSAGE_SIZE, P2P_SUFFIX,
-    application,
+    APPLICATION_NAMESPACE, CONSENSUS_SUFFIX, CertificateVerifier, INDEXER_NAMESPACE, MAILBOX_SIZE,
+    MAX_MESSAGE_SIZE, P2P_SUFFIX, application,
 };
 use commonware_codec::{Decode, DecodeExt};
 use commonware_consensus::{
@@ -18,20 +18,20 @@ use commonware_cryptography::{
         sharing::{ModeVersion, Sharing},
         variant::{MinSig, Variant},
     },
-    ed25519,
+    ed25519, sha256,
 };
 use commonware_formatting::from_hex;
-use commonware_p2p::{Manager as _, authenticated};
+use commonware_p2p::{Manager as _, authenticated, max_message_size};
 use commonware_runtime::{
     Network, Quota, Runner, Strategizer, Supervisor as _, buffer::paged::CacheRef, tokio,
 };
 use commonware_stream::{
-    Upgrader as _,
+    Entry as _, Upgrader as _,
     cups::{self, Cups},
     sake::{self, Sake},
     utils::Timeout,
 };
-use commonware_utils::{NZU16, NZU32, NZUsize, TryCollect, ordered::Set, union};
+use commonware_utils::{NZDuration, NZU16, NZU32, NZUsize, TryCollect, ordered::Set, union};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     str::FromStr,
@@ -105,7 +105,21 @@ fn main() {
         .expect("public keys are unique");
     let max_peers_per_set = authenticated::peer_set_limit(&validators, &signer.public_key());
 
+    // Configure the handshake and the registry entry every peer runs: peers named by their
+    // Ed25519 keys at SAKE V1 and CUPS V1.
+    let upgrader = Cups::<_, ChaCha20Poly1305>::new(
+        Sake::new(
+            signer.public_key(),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .with(signer.clone(), sake::X25519),
+    );
+    let legacy =
+        upgrader.keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+
     // Configure bootstrappers (if provided)
+    let suite = legacy.suite(&());
     let bootstrappers = matches.get_many::<String>("bootstrappers");
     let mut bootstrapper_identities = Vec::new();
     if let Some(bootstrappers) = bootstrappers {
@@ -117,7 +131,7 @@ fn main() {
             let verifier = ed25519::PrivateKey::from_seed(bootstrapper_key).public_key();
             let bootstrapper_address =
                 SocketAddr::from_str(parts[1]).expect("Bootstrapper address not well-formed");
-            bootstrapper_identities.push((verifier, bootstrapper_address.into()));
+            bootstrapper_identities.push((verifier, bootstrapper_address.into(), suite.clone()));
         }
     }
 
@@ -168,34 +182,30 @@ fn main() {
     // Configure indexer
     let indexer_upgrader = Timeout::new(
         Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer: signer.clone(),
-                synchrony_bound: Duration::from_secs(1),
-                max_handshake_age: Duration::from_secs(60),
-                version: sake::Version::V1,
-            },
-            cups::Version::V1,
+            Sake::new(
+                signer.public_key(),
+                Duration::from_secs(1),
+                Duration::from_secs(60),
+            )
+            .with(signer, sake::X25519),
         ),
-        Duration::from_secs(5),
+        NZDuration!(Duration::from_secs(5)),
     );
 
-    // Configure network
+    // Configure the network, sized for consensus messages
+    let participants = u32::try_from(validators.len()).expect("validator count must fit in u32");
+    let payload = simplex::max_payload_size::<Scheme<ed25519::PublicKey, MinSig>, sha256::Digest>(
+        participants,
+    );
     let p2p_cfg = authenticated::discovery::Config::local(
-        Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer,
-                synchrony_bound: Duration::from_secs(5),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake::Version::V1,
-            },
-            cups::Version::V1,
-        ),
+        upgrader,
         &union(APPLICATION_NAMESPACE, P2P_SUFFIX),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
         bootstrapper_identities.clone(),
         max_peers_per_set,
-        MAX_MESSAGE_SIZE,
+        max_message_size([payload]),
+        MAILBOX_SIZE,
     );
 
     // Start context
@@ -210,11 +220,14 @@ fn main() {
                 context.child("dialer"),
                 INDEXER_NAMESPACE,
                 MAX_MESSAGE_SIZE,
-                indexer,
+                indexer.clone(),
+                suite.clone(),
+                None,
                 stream,
                 sink,
             )
             .await
+            .map(|(_, sender, receiver)| (sender, receiver))
             .expect("Failed to upgrade connection with indexer");
 
         // Setup p2p
@@ -225,7 +238,7 @@ fn main() {
         //
         // In a real-world scenario, this would be updated as new peer sets are created (like when
         // the composition of a validator set changes).
-        oracle.track(0, validators.clone());
+        oracle.track(0, legacy.peers(validators.clone()));
 
         // Register consensus channels
         //
@@ -241,7 +254,7 @@ fn main() {
         let this_network =
             Scheme::signer(&consensus_namespace, validators.clone(), identity, share)
                 .expect("share must be in participants");
-        let other_network = Scheme::certificate_verifier(&consensus_namespace, other_public);
+        let other_network = CertificateVerifier::new(&consensus_namespace, other_public);
         let (application, scheme, mailbox) = application::Application::<_, Sha256, _, _>::new(
             context.child("application"),
             application::Config {
@@ -268,10 +281,11 @@ fn main() {
                 floor: Floor::Genesis(application::genesis::<Sha256>()),
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
-                leader_timeout: Duration::from_secs(1),
+                leader_timeout: NZDuration!(Duration::from_secs(1)),
                 certification_timeout: Duration::from_secs(2),
-                timeout_retry: Duration::from_secs(10),
-                fetch_timeout: Duration::from_secs(1),
+                timeout_retry: NZDuration!(Duration::from_secs(10)),
+                fetch_timeout: NZDuration!(Duration::from_secs(1)),
+                fetch_retry_delay: Duration::from_millis(100),
                 view_retention: ViewDelta::new(10),
                 skip: SkipPolicy::Enabled {
                     timeout: Duration::from_secs(11),

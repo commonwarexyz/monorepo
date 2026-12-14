@@ -1,0 +1,107 @@
+# Recipes for bcmalloc, the allocator in the `bcmalloc` module.
+#
+# Run them from `allocator/` or any directory below it, where `just` finds this file. They run
+# from the root of the repository, as the workspace recipes do.
+
+set positional-arguments := true
+set working-directory := ".."
+
+tools_nightly_version := `sed -n 's/^nightly = "\(.*\)"/\1/p' .github/toolchains.toml`
+env_nightly_version := env("NIGHTLY_VERSION", tools_nightly_version)
+use_rustup := if env("COMMONWARE_NO_RUSTUP", "") == "" { "true" } else { "false" }
+nightly_version := if use_rustup == "true" { if env_nightly_version != "" { "+" + env_nightly_version } else { "" } } else { "" }
+
+# default recipe to display help information
+default:
+    @just --justfile {{ justfile() }} --list
+
+# Run bcmalloc's unit tests under Miri with strict provenance.
+#
+# Runs the tests in the `miri` test group, with every feature that adds unsafe code, for example:
+# just bcmalloc-miri --partition slice:1/12
+bcmalloc-miri *args:
+    MIRIFLAGS="-Zmiri-strict-provenance" cargo {{ nightly_version }} miri nextest run --profile miri --lib --no-tests=warn -p commonware-allocator --no-default-features --features bcmalloc-metrics,bcmalloc-allocator-api "$@"
+
+# Run bcmalloc's synthetic benchmarks under every allocator and print the comparison.
+#
+# The comparison has medians and bootstrap intervals. Options are --quick, --runs N (default 10),
+# --filter TEXT, --only A,B, --baseline ALLOCATOR, --cpus LIST (taskset, Linux), --manifest PATH
+# (the benches of another crate), --save PATH, --load PATH (report a saved file instead of running)
+# and --perf, which counts hardware events with perf stat on Linux. Every sample goes to
+# target/bench.tsv, and a complete run is recorded in allocator/bcmalloc/benchmarks.json, which
+# renders BENCHMARKS.md, README.md and the figure again.
+bcmalloc-bench *args:
+    cargo bench --profile bcmalloc -p commonware-allocator-bcmalloc-bench --bench report -- "$@"
+
+# Check that every benchmark of bcmalloc builds, with the competing allocators built from C sources.
+#
+# Building snmalloc needs CMake.
+bcmalloc-bench-build *args:
+    cargo check --benches --all-features -p commonware-allocator-bcmalloc-bench -p commonware-allocator-bcmalloc-bench-apps "$@"
+
+# Compare two sample files saved by bcmalloc-bench --save.
+#
+# Prints the change of each median with a 95% interval. Only bcmalloc is shown unless --only A,B
+# says otherwise.
+bcmalloc-bench-compare old new *args:
+    old="$1"; new="$2"; shift 2; cargo bench --profile bcmalloc -p commonware-allocator-bcmalloc-bench --bench report -- --compare "$old" "$new" "$@"
+
+# Run bcmalloc's held-out programs with the same driver and options as bcmalloc-bench.
+#
+# The programs in allocator/bcmalloc/bench-apps use serde_json, regex, syn, a hyper server, tokio
+# channels, fjall and rayon.
+bcmalloc-bench-apps *args:
+    cargo bench --profile bcmalloc -p commonware-allocator-bcmalloc-bench --bench report -- --manifest allocator/bcmalloc/bench-apps/Cargo.toml "$@"
+
+# Render bcmalloc's benchmark tables and figure from allocator/bcmalloc/benchmarks.json.
+#
+# The tables are in BENCHMARKS.md and README.md. The benchmark recipes do this after they record
+# results.
+bcmalloc-bench-render:
+    cargo run -q -p commonware-allocator-bcmalloc-bench-data -- render
+
+# Fail if bcmalloc's rendered benchmark tables or figure differ from benchmarks.json.
+bcmalloc-bench-check:
+    cargo run -q -p commonware-allocator-bcmalloc-bench-data -- check
+
+# Build bcmalloc's C allocation interface, to preload into C programs.
+#
+# The library is target/cabi/bcmalloc/libbcmalloc_c.so (or .dylib). The initial-exec TLS model
+# needs nightly, and is what a preloaded library wants. A panic aborts: nothing may unwind into C
+# anyway, and without unwind paths the fast paths need no stack frame and end in jumps to the slow
+# paths. Functions start on a cache line: where the linker happened to put malloc, calloc or free
+# 48 bytes into one, programs that call them all the time spent 4% to 8% more time in user code,
+# and which build was the unlucky one changed with every unrelated edit. It builds in its own
+# target directory, so the flags do not rebuild the rest of the workspace.
+bcmalloc-cabi:
+    RUSTFLAGS="-Z tls-model=initial-exec -C panic=abort -C llvm-args=-align-all-functions=6 --cfg commonware_stability_WIP" cargo {{ nightly_version }} build -p commonware-allocator-bcmalloc-cabi --profile bcmalloc --target-dir target/cabi
+
+# Check the C++ operators of bcmalloc's C library in a C++ program that preloads it.
+#
+# This needs Linux and a C++ compiler. A new that cannot allocate runs the new-handler and throws
+# through the library. It builds as bcmalloc-cabi does, without the nightly TLS model, in a target
+# directory of its own.
+bcmalloc-cabi-cxx:
+    RUSTFLAGS="-C panic=abort -C llvm-args=-align-all-functions=6 --cfg commonware_stability_WIP" cargo build -p commonware-allocator-bcmalloc-cabi --profile bcmalloc --target-dir target/cabi-cxx
+    c++ -std=c++17 -O2 -Wall allocator/bcmalloc/cabi/tests/operator_new.cpp -o target/cabi-cxx/operator_new -ldl
+    LD_PRELOAD=target/cabi-cxx/bcmalloc/libbcmalloc_c.so target/cabi-cxx/operator_new
+
+# Run mimalloc-bench with bcmalloc as an external allocator and record the results.
+#
+# DIR holds mimalloc-bench (https://github.com/daanx/mimalloc-bench), built with its
+# build-bench-env.sh. The results go to allocator/bcmalloc/benchmarks.json. For example:
+# just bcmalloc-mimalloc-bench ~/mimalloc-bench "sys bc mi je sn tc allt -r=3"
+bcmalloc-mimalloc-bench dir args: bcmalloc-cabi
+    echo "bc $PWD/target/cabi/bcmalloc/libbcmalloc_c.$(if [ "$(uname)" = Darwin ]; then echo dylib; else echo so; fi)" > target/bcmalloc-external.txt
+    cd "$1/out/bench" && ../../bench.sh --external="$OLDPWD/target/bcmalloc-external.txt" $2
+    cargo run -q -p commonware-allocator-bcmalloc-bench-data -- import-mimalloc-bench "$1/out/bench/benchres.csv"
+
+# Run the programs of mimalloc-bench under bcmalloc and other allocators with precise timing.
+#
+# DIR holds mimalloc-bench, built by its build-bench-env.sh, and --alloc names the other
+# allocators. Runs measure wall time in nanoseconds, interleave the allocators, repeat short
+# programs and report medians with 95% intervals. See allocator/bcmalloc/scripts/mbrun.py for the
+# options. For example:
+# just bcmalloc-mbrun ~/mimalloc-bench --alloc mi --alloc sn --runs 10 --out target/mb.tsv
+bcmalloc-mbrun dir *args: bcmalloc-cabi
+    dir="$1"; shift; allocator/bcmalloc/scripts/mbrun.py --dir "$dir" --alloc bc=target/cabi/bcmalloc/libbcmalloc_c.so "$@"

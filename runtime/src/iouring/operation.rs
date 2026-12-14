@@ -2,27 +2,58 @@
 //!
 //! Adapters register requests inside their async bodies, then await an
 //! [`Operation`] containing its waiter ID and weak worker identity. The driver
-//! retains both pending requests and completed results in one slab. A poll on
-//! another thread forwards observation through a completion channel while the
+//! retains both pending requests and completed results in one slab, and the
 //! request stays on its original worker.
+//!
+//! A poll on that worker inspects the driver directly. The first poll on
+//! another thread installs a completion channel through the worker's mailbox,
+//! and every later poll, on any thread, uses that channel. The waiter ID stays
+//! with the operation for cancellation until observation ends.
 //!
 //! An operation may be polled or dropped on any thread after registration.
 //! Dropping it releases its observer. The driver decides whether to cancel the
-//! request or finish retained work such as writes and syncs.
+//! request or finish retained work such as writes, syncs, and resizes.
 
 use super::{
-    mailbox::{Cancel, Forward},
-    registration::{Key, Observation, Registration},
-    request::{Request, RequestOutput, SyncRequest},
-    runtime::Local,
-    waiter::{Observer, WaiterId},
+    engine::{
+        mailbox::{Mailbox, Message},
+        request::{Request, RequestOutput, SyncRequest},
+        waiter::{Observation, Observer, WaiterId},
+    },
+    sched::local::Local,
 };
 use crate::Error;
 use commonware_utils::channel::oneshot;
-use std::{sync::Arc, task::Waker};
+use std::{
+    future::Future,
+    mem,
+    pin::Pin,
+    sync::{Arc, Weak},
+    task::{Context, Poll},
+};
+
+/// Ownership retained between polls.
+enum State {
+    /// Request awaiting observation, directly or through a forwarding channel.
+    Waiting {
+        /// Owning worker, without extending its lifetime.
+        mailbox: Weak<Mailbox>,
+        /// Identity retained until completion or cancellation.
+        id: WaiterId,
+        /// Permanent observation path once forwarding is requested.
+        receiver: Option<oneshot::Receiver<Result<RequestOutput, Error>>>,
+    },
+    /// Request rejected by a closing worker, with closure not yet observed.
+    Closed,
+    /// Observation completed or released, with no cancellation identity retained.
+    Done,
+}
 
 /// Handle to an I/O request registered on a worker.
-pub(crate) type Operation = Registration<WaiterId>;
+pub(crate) struct Operation {
+    /// Retains the cancellation identity until observation completes or is released.
+    state: State,
+}
 
 impl Operation {
     /// Register on the current worker and return a handle to its result.
@@ -33,47 +64,134 @@ impl Operation {
     pub fn register(request: Request) -> Self {
         let owner = Local::current().expect("io_uring I/O requires a current worker");
         let mut local = owner.borrow_mut();
-        if local.closing {
+        if local.is_closing() {
             // Request owners may run destructors that reenter the worker.
             drop(local);
             drop(request);
-            return Self::closed();
+            return Self {
+                state: State::Closed,
+            };
         }
-        let mailbox = Arc::downgrade(&local.mailbox);
+        let mailbox = Arc::downgrade(local.mailbox());
 
         // The driver takes ownership even when the SQ is full. Polling installs
         // a waker only while the request is still pending.
-        let Local {
-            driver,
-            deferred,
-            now,
-            ..
-        } = &mut *local;
-        let id = driver
-            .as_mut()
-            .unwrap()
-            .admit(request, Observer::Local(None), *now, deferred);
-        Self::new(mailbox, id)
+        let id = local.admit(request, Observer::Local(None));
+        Self {
+            state: State::Waiting {
+                mailbox,
+                id,
+                receiver: None,
+            },
+        }
+    }
+
+    /// Release the operation before destroying a channel's observer waker.
+    fn release(&mut self) {
+        // Consume the identity before cleanup can unwind. Publish cancellation
+        // before dropping the receiver, whose waker destructor may run user code.
+        if let State::Waiting {
+            mailbox,
+            id,
+            receiver,
+        } = mem::replace(&mut self.state, State::Done)
+        {
+            Local::release(&mailbox, id);
+            drop(receiver);
+        }
     }
 }
 
-impl Key for WaiterId {
-    type Output = RequestOutput;
+impl Future for Operation {
+    type Output = Result<RequestOutput, Error>;
 
-    fn observe(self, local: &mut Local, waker: &Waker) -> Observation<RequestOutput> {
-        local.driver.as_mut().unwrap().observe(self, waker)
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // Pending polls retain the owner and ID so Drop can still release the
+        // request if polling unwinds.
+        let this = self.get_mut();
+        let (mailbox, id, receiver) = match &mut this.state {
+            State::Waiting {
+                mailbox,
+                id,
+                receiver,
+            } => (mailbox, *id, receiver),
+            State::Closed => {
+                this.state = State::Done;
+                return Poll::Ready(Err(Error::Closed));
+            }
+            State::Done => panic!("io_uring operation polled after completion"),
+        };
+
+        // Direct access requires the owning worker and an unforwarded operation.
+        // Once installed, the channel remains the observation path even on that worker.
+        let owner = receiver.is_none().then(|| Local::owner(mailbox)).flatten();
+        let Some(owner) = owner else {
+            // A missing or closed worker drops the sender, allowing the receiver
+            // to report closure without retaining the worker.
+            let receiver = receiver.get_or_insert_with(|| {
+                let (sender, receiver) = oneshot::channel();
+                if let Some(mailbox) = mailbox.upgrade() {
+                    let _ = mailbox.send(Message::Forward(id, sender));
+                }
+                receiver
+            });
+
+            let result = std::task::ready!(Pin::new(receiver).poll(cx));
+            this.state = State::Done;
+            return Poll::Ready(result.unwrap_or(Err(Error::Closed)));
+        };
+
+        // A closing worker owns cleanup. Release observation after ending this
+        // borrow because cancellation reenters the worker.
+        let mut local = owner.borrow_mut();
+        if local.is_closing() {
+            drop(local);
+            this.release();
+            return Poll::Ready(Err(Error::Closed));
+        }
+
+        // Only a changed pending waker needs a refresh. Ready results and matching
+        // wakers return without invoking observer callbacks.
+        match local.observe(id, cx.waker()) {
+            Observation::Ready(output) => {
+                this.state = State::Done;
+                return Poll::Ready(Ok(output));
+            }
+            Observation::Pending => return Poll::Pending,
+            Observation::Refresh => {}
+        }
+
+        // Waker callbacks may reenter the runtime, so clone outside the borrow.
+        // A clone panic leaves the waiter ID available for cancellation. A
+        // clone can also admit a durability request, whose admission polls the
+        // notified permit waits and can complete this operation if its permit
+        // was granted since the last service, so observe again before
+        // installing the clone. Defer destruction of whichever waker is left
+        // over.
+        drop(local);
+        let waker = cx.waker().clone();
+        let mut local = owner.borrow_mut();
+        match local.observe(id, cx.waker()) {
+            Observation::Ready(output) => {
+                this.state = State::Done;
+                local.defer_drop(waker);
+                Poll::Ready(Ok(output))
+            }
+            Observation::Pending => {
+                local.defer_drop(waker);
+                Poll::Pending
+            }
+            Observation::Refresh => {
+                local.install_waker(id, waker);
+                Poll::Pending
+            }
+        }
     }
+}
 
-    fn refresh(self, local: &mut Local, waker: Waker) -> Option<Waker> {
-        local.driver.as_mut().unwrap().set_waker(self, waker)
-    }
-
-    fn forward(self, sender: oneshot::Sender<Result<RequestOutput, Error>>) -> Forward {
-        Forward::Waiter(self, sender)
-    }
-
-    fn cancel(self) -> Cancel {
-        Cancel::Waiter(self)
+impl Drop for Operation {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -85,7 +203,7 @@ pub fn start_sync(request: SyncRequest) -> oneshot::Receiver<Result<(), Error>> 
     let owner = Local::current().expect("io_uring sync requires a current worker");
     let (sender, receiver) = oneshot::channel();
     let mut local = owner.borrow_mut();
-    if local.closing {
+    if local.is_closing() {
         // Release the request and publish closure outside the local borrow.
         drop(local);
         drop(request);
@@ -93,18 +211,7 @@ pub fn start_sync(request: SyncRequest) -> oneshot::Receiver<Result<(), Error>> 
     } else {
         // Registration needs no task waker. The worker publishes to this
         // channel when the sync finishes.
-        let Local {
-            driver,
-            deferred,
-            now,
-            ..
-        } = &mut *local;
-        driver.as_mut().unwrap().admit(
-            Request::Sync(request),
-            Observer::DetachedSync(sender),
-            *now,
-            deferred,
-        );
+        local.admit(Request::Sync(request), Observer::DetachedSync(sender));
     }
     receiver
 }
@@ -116,15 +223,17 @@ pub mod tests {
         Blob as _, Clock as _, IoBufMut, IoBufs, ReadOptions, Runner as _, Storage as _,
         WriteOptions,
         iouring::{
-            Config, RingConfig, Runner,
-            request::{RecvRequest, SendRequest},
-            sleep::Sleep,
+            Config, Runner,
+            engine::request::{RecvRequest, SendRequest},
+            sched::timers::Sleep,
         },
-        storage::{hold::Hold, iouring::Shared},
+        storage::{hold::Hold, iouring::open::Shared},
         utils::{extract_panic_message, reschedule},
     };
+    use commonware_utils::{NZU32, sync::Mutex};
     use futures::{FutureExt as _, future::pending, poll};
     use std::{
+        cell::RefCell,
         fs::{self, OpenOptions},
         future::Future,
         io::Write as _,
@@ -132,14 +241,37 @@ pub mod tests {
         os::{fd::OwnedFd, unix::net::UnixStream},
         panic::{AssertUnwindSafe, catch_unwind},
         pin::pin,
+        ptr,
         sync::{
             atomic::{AtomicUsize, Ordering},
             mpsc,
         },
-        task::{Context, Poll, RawWaker, RawWakerVTable},
+        task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
         thread,
         time::{Duration, Instant},
     };
+
+    impl Operation {
+        /// Return the waiter ID of a waiting operation.
+        fn key(&self) -> WaiterId {
+            let State::Waiting { id, .. } = self.state else {
+                panic!("operation already completed");
+            };
+            id
+        }
+    }
+
+    /// Return the number of unfinished logical requests admitted to the current worker.
+    pub fn admitted() -> usize {
+        let owner = Local::current().expect("io_uring I/O requires a current worker");
+        owner.borrow().driver().len()
+    }
+
+    /// Mark the current worker as closing, so it rejects new registrations as during shutdown.
+    pub fn close_current_worker() {
+        let owner = Local::current().expect("io_uring I/O requires a current worker");
+        owner.borrow_mut().begin_closing();
+    }
 
     /// Arbitrary waker callbacks that reenter the current worker's local state.
     ///
@@ -159,11 +291,29 @@ pub mod tests {
         on_clone: Option<fn()>,
     }
 
+    /// The one vtable of every waker [`Reentrant`] makes.
+    ///
+    /// A static has a single address, so `will_wake` finds every clone of one
+    /// waker equal.
+    static REENTRANT_VTABLE: RawWakerVTable = RawWakerVTable::new(
+        Reentrant::clone,
+        Reentrant::wake,
+        Reentrant::wake_by_ref,
+        Reentrant::drop,
+    );
+
     impl Reentrant {
+        /// Value of `panic_callback` that panics the next clone.
         pub const CLONE: usize = 1;
+
+        /// Value of `panic_callback` that panics the next wake, consuming or
+        /// borrowed.
         const WAKE: usize = 2;
+
+        /// Value of `panic_callback` that panics the next destructor.
         const DROP: usize = 3;
 
+        /// Panic if `callback` is the one armed, disarming it first.
         fn panic_once(&self, callback: usize) {
             // Disarm before unwinding so cleanup can use the remaining wakers.
             if self
@@ -175,6 +325,7 @@ pub mod tests {
             }
         }
 
+        /// Fail if the current worker's local state is borrowed.
         fn check_local() {
             if let Some(local) = Local::current() {
                 // A callback under an outstanding Local borrow fails here.
@@ -182,6 +333,8 @@ pub mod tests {
             }
         }
 
+        /// The vtable's clone: checks for a borrow, counts the clone, panics if
+        /// armed to, then runs `on_clone`.
         unsafe fn clone(data: *const ()) -> RawWaker {
             // SAFETY: Each raw waker owns one Arc reference to Reentrant.
             // ManuallyDrop borrows that reference without consuming it.
@@ -192,9 +345,11 @@ pub mod tests {
             if let Some(on_clone) = owner.on_clone {
                 on_clone();
             }
-            RawWaker::new(Arc::into_raw(Arc::clone(&owner)).cast(), &Self::VTABLE)
+            RawWaker::new(Arc::into_raw(Arc::clone(&owner)).cast(), &REENTRANT_VTABLE)
         }
 
+        /// The vtable's consuming wake: checks for a borrow, counts the wake,
+        /// and panics if armed to.
         unsafe fn wake(data: *const ()) {
             // SAFETY: Consuming wake takes exactly the Arc reference owned by
             // this raw waker. No reference is reconstructed a second time.
@@ -204,6 +359,8 @@ pub mod tests {
             owner.panic_once(Self::WAKE);
         }
 
+        /// The vtable's borrowed wake, as [`Self::wake`] without consuming the
+        /// waker's reference.
         unsafe fn wake_by_ref(data: *const ()) {
             // SAFETY: The waker retains its Arc reference after this callback,
             // so the temporary reconstructed Arc must not decrement it.
@@ -213,6 +370,8 @@ pub mod tests {
             owner.panic_once(Self::WAKE);
         }
 
+        /// The vtable's destructor: checks for a borrow, counts the drop, and
+        /// panics if armed to.
         unsafe fn drop(data: *const ()) {
             // SAFETY: Raw-waker destruction consumes its one owned Arc reference.
             let owner = unsafe { Arc::from_raw(data.cast::<Self>()) };
@@ -221,23 +380,23 @@ pub mod tests {
             owner.panic_once(Self::DROP);
         }
 
-        const VTABLE: RawWakerVTable =
-            RawWakerVTable::new(Self::clone, Self::wake, Self::wake_by_ref, Self::drop);
-
+        /// A waker that holds one reference to this fixture.
         pub fn waker(self: &Arc<Self>) -> Waker {
-            let raw = RawWaker::new(Arc::into_raw(self.clone()).cast(), &Self::VTABLE);
+            let raw = RawWaker::new(Arc::into_raw(self.clone()).cast(), &REENTRANT_VTABLE);
             // SAFETY: The vtable consistently owns or borrows one Arc reference
             // and Reentrant contains only thread-safe atomic state.
             unsafe { Waker::from_raw(raw) }
         }
     }
 
-    /// Limit the driver to one in-flight request.
+    /// Use a one-entry SQ, so each flush passes one SQE, and keep one storage
+    /// operation in flight.
     fn runner() -> Runner {
-        Runner::new(Config::default().with_ring_config(RingConfig {
-            size: 1,
-            ..Default::default()
-        }))
+        Runner::new(
+            Config::default()
+                .with_ring_size(NZU32!(1))
+                .with_storage_queue_depth(NZU32!(1)),
+        )
     }
 
     /// Connected sockets whose local endpoint can be shared by requests.
@@ -290,21 +449,14 @@ pub mod tests {
     /// Service the worker until every logical request retires.
     async fn drained() {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !Local::current()
-            .unwrap()
-            .borrow()
-            .driver
-            .as_ref()
-            .unwrap()
-            .is_empty()
-        {
+        while !Local::current().unwrap().borrow().driver().is_empty() {
             assert!(Instant::now() < deadline, "I/O did not retire");
             reschedule().await;
         }
     }
 
     #[test]
-    fn test_start_sync_returns_while_ring_is_full() {
+    fn test_start_sync_returns_while_a_receive_is_in_flight() {
         let callbacks = Arc::new(Reentrant::default());
 
         runner().start(|context| async move {
@@ -317,7 +469,7 @@ pub mod tests {
             assert!(poll!(&mut blocker).is_pending());
             reschedule().await;
 
-            // The only in-flight slot is occupied, but sync accepts ownership now.
+            // A receive is in flight, and sync accepts ownership at once.
             let mut sync = pin!(blob.start_sync());
             let waker = callbacks.waker();
             let Poll::Ready(handle) = sync.poll_unpin(&mut Context::from_waker(&waker)) else {
@@ -337,7 +489,7 @@ pub mod tests {
         runner().start(|context| async move {
             let deadline = Instant::now();
             context.sleep(Duration::from_millis(1)).await;
-            assert!(Local::current().unwrap().borrow().now >= deadline);
+            assert!(Local::current().unwrap().borrow().clock().now() >= deadline);
 
             let (fd, mut peer) = socket();
             peer.write_all(b"x").unwrap();
@@ -348,15 +500,7 @@ pub mod tests {
                 Poll::Ready(Ok(RequestOutput::Recv(Err((_, Error::Timeout)))))
             ));
             assert_eq!(callbacks.clones.load(Ordering::Relaxed), 0);
-            assert!(
-                Local::current()
-                    .unwrap()
-                    .borrow()
-                    .driver
-                    .as_ref()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(Local::current().unwrap().borrow().driver().is_empty());
 
             let RequestOutput::Recv(Ok((buffer, len))) =
                 recv(fd, Some(Instant::now() + Duration::from_secs(1)))
@@ -385,7 +529,7 @@ pub mod tests {
             let waker = callbacks.waker();
             let mut cx = Context::from_waker(&waker);
 
-            Local::current().unwrap().borrow_mut().closing = true;
+            close_current_worker();
             assert!(matches!(
                 operation.poll_unpin(&mut cx),
                 Poll::Ready(Err(Error::Closed))
@@ -400,15 +544,7 @@ pub mod tests {
             ));
             let handle = blob.start_sync().await;
             assert!(matches!(handle.await, Err(Error::Closed)));
-            assert!(
-                Local::current()
-                    .unwrap()
-                    .borrow()
-                    .driver
-                    .as_ref()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(Local::current().unwrap().borrow().driver().is_empty());
         });
     }
 
@@ -535,16 +671,15 @@ pub mod tests {
             let (fd, _peer) = socket();
 
             runner().start(|_| async {
-                let mut blocker = queued.then(|| recv(fd.clone(), None));
-                if let Some(blocker) = &mut blocker {
-                    assert!(poll!(blocker).is_pending());
-                }
-
                 let mut operation = recv(fd.clone(), None);
                 let waker = callbacks.waker();
                 let mut cx = Context::from_waker(&waker);
                 assert!(poll!(&mut operation).is_pending());
-                reschedule().await;
+
+                // A service pass stages the request. Without one it stays queued.
+                if !queued {
+                    reschedule().await;
+                }
 
                 let registration = operation.key();
                 callbacks
@@ -563,7 +698,6 @@ pub mod tests {
                 // A clone panic must retain the identity needed to cancel
                 // both queued and in-flight requests.
                 drop(operation);
-                drop(blocker);
                 assert!(matches!(
                     send(fd.clone()).await,
                     Ok(RequestOutput::Send(Ok(())))
@@ -615,7 +749,7 @@ pub mod tests {
             );
             let local = retained_local.unwrap();
             let local = local.borrow();
-            assert!(local.driver.is_none());
+            assert!(!local.has_driver());
             assert!(Local::current().is_none());
             assert_eq!(Arc::strong_count(&fd), 1);
             assert_eq!(Arc::strong_count(&callbacks), 1);
@@ -641,9 +775,8 @@ pub mod tests {
             );
             drop(blocker);
 
-            // Let a later request drive the worker. The queued future receives
-            // no polls, and its unconsumed result must not occupy the sole
-            // in-flight slot needed by this later request.
+            // Let a later request drive the worker. The pending future
+            // receives no polls, and its result waits for the next one.
             assert!(matches!(send(fd).await, Ok(RequestOutput::Send(Ok(())))));
             assert_eq!(callbacks.clones.load(Ordering::Relaxed), 1);
             assert_eq!(callbacks.wakes.load(Ordering::Relaxed), 1);
@@ -656,7 +789,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_queued_deadline_and_timer_progress_with_full_ring() {
+    fn test_deadline_and_timer_progress_beside_a_blocked_receive() {
         runner().start(|context| async move {
             let (fd, _peer) = socket();
             let mut first = recv(fd.clone(), None);
@@ -668,8 +801,8 @@ pub mod tests {
                 Ok(RequestOutput::Recv(Err((_, Error::Timeout))))
             ));
 
-            // The untimed receive still occupies the only in-flight slot.
-            // Sleeper expiry must also progress independently of that slot.
+            // Sleeper expiry also progresses while the untimed receive stays
+            // in flight.
             context.sleep(Duration::from_millis(1)).await;
             drop(first);
         });
@@ -705,8 +838,8 @@ pub mod tests {
         let shared = Shared::detached(file, hold);
 
         let (operation, release) = runner().start(|_| async {
-            let gate = shared.durability.clone();
-            let mailbox = Local::current().unwrap().borrow().mailbox.clone();
+            let gate = shared.gate().clone();
+            let mailbox = Local::current().unwrap().borrow().mailbox().clone();
             let (acquired, ready) = mpsc::channel();
             let release = thread::spawn(move || {
                 let permit = futures::executor::block_on(gate.lock());
@@ -803,6 +936,42 @@ pub mod tests {
                 drained().await;
             });
         }
+    }
+
+    #[test]
+    fn test_queued_forward_wake_panic_fails_the_runner() {
+        // Cleanup drops a forwarding message still queued on its worker, which
+        // wakes the foreign observer. That waker's panic must fail the runner
+        // like any other deferred callback's.
+        let callbacks = Arc::new(Reentrant::default());
+
+        // Keep the operation and its peer past cleanup, so the receiver is
+        // still registered when the queued sender drops.
+        let mut kept = None;
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            runner().start(|_| async {
+                // A foreign poll queues the forwarding message on this worker.
+                let (fd, peer) = socket();
+                let operation = recv(fd, None);
+                let operation = poll_on_foreign_thread(operation, callbacks.waker());
+
+                // The root completes in this poll, so the message is still
+                // queued when cleanup starts.
+                callbacks
+                    .panic_callback
+                    .store(Reentrant::WAKE, Ordering::Relaxed);
+                kept = Some((operation, peer));
+            });
+        }))
+        .expect_err("a queued forwarding message's waker panic must fail the runner");
+
+        // The panic surfaced after the receiver was woken once.
+        assert_eq!(
+            extract_panic_message(&*panic),
+            format!("waker callback panic {}", Reentrant::WAKE)
+        );
+        assert_eq!(callbacks.wakes.load(Ordering::Relaxed), 1);
+        drop(kept);
     }
 
     #[test]
@@ -957,5 +1126,104 @@ pub mod tests {
                 drained().await;
             });
         }
+    }
+
+    thread_local! {
+        /// Work run by the next clone of an [`admitting_waker`] on this thread.
+        static ON_CLONE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// The vtable of [`admitting_waker`].
+    ///
+    /// Clone runs the armed work, while wake and drop do nothing, so no
+    /// callback borrows the worker.
+    static ADMITTING_VTABLE: RawWakerVTable = RawWakerVTable::new(
+        admitting_clone,
+        admitting_noop,
+        admitting_noop,
+        admitting_noop,
+    );
+
+    /// Run the armed work, then return another admitting waker.
+    unsafe fn admitting_clone(_: *const ()) -> RawWaker {
+        if let Some(work) = ON_CLONE.with(|slot| slot.borrow_mut().take()) {
+            work();
+        }
+        RawWaker::new(ptr::null(), &ADMITTING_VTABLE)
+    }
+
+    /// Wake and drop of an admitting waker.
+    const unsafe fn admitting_noop(_: *const ()) {}
+
+    /// A waker whose next clone runs `work` outside any worker borrow.
+    fn admitting_waker(work: impl FnOnce() + 'static) -> Waker {
+        ON_CLONE.with(|slot| *slot.borrow_mut() = Some(Box::new(work)));
+        // SAFETY: The vtable never dereferences the null data pointer.
+        unsafe { Waker::from_raw(RawWaker::new(ptr::null(), &ADMITTING_VTABLE)) }
+    }
+
+    /// A sync waits in the driver for its open's permit. The permit is released
+    /// to it, and before the worker services again the sync's future is polled
+    /// with a new waker. Cloning that waker admits another sync that must wait
+    /// for the same permit, and that admission polls the notified permit waits.
+    /// The open is clean, so acquiring the permit completes the observed sync
+    /// while its poll refreshes the waker.
+    #[test]
+    fn test_observer_clone_admitting_a_waiting_sync_keeps_the_observed_result() {
+        let directory = std::env::temp_dir().join(format!(
+            "commonware_operation_refresh_{}",
+            std::process::id()
+        ));
+        let hold = Hold::acquire(&directory).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(directory.join("blob"))
+            .unwrap();
+        let shared = Shared::detached(file, hold);
+
+        let outcome = runner().start(|_| async move {
+            // Hold the open's permit so the sync waits for it in the driver.
+            let permit = shared.gate().clone().try_lock_owned().unwrap();
+            let mut sync = Operation::register(Request::Sync(SyncRequest::new(shared.clone())));
+            assert!(poll!(&mut sync).is_pending());
+
+            // Release the permit to the waiting sync. The worker has not
+            // serviced since, so the driver still lists the sync as waiting.
+            drop(permit);
+
+            // Poll with a new waker whose clone admits a second sync of the
+            // same open, which finds the permit granted and waits as well.
+            let admitted = Arc::new(Mutex::new(None));
+            let waker = admitting_waker({
+                let admitted = admitted.clone();
+                let shared = shared.clone();
+                move || {
+                    let second = Operation::register(Request::Sync(SyncRequest::new(shared)));
+                    *admitted.lock() = Some(second);
+                }
+            });
+            let poll = catch_unwind(AssertUnwindSafe(|| {
+                sync.poll_unpin(&mut Context::from_waker(&waker))
+            }));
+
+            // Report the poll's outcome, then let both syncs retire.
+            let outcome = match poll {
+                Ok(Poll::Pending) => "pending".to_string(),
+                Ok(Poll::Ready(Ok(RequestOutput::Sync(Ok(()))))) => "ready".to_string(),
+                Ok(Poll::Ready(other)) => format!("unexpected result: {other:?}"),
+                Err(panic) => format!("panic: {}", extract_panic_message(&*panic)),
+            };
+            drop(sync);
+            drop(admitted.lock().take());
+            drained().await;
+            outcome
+        });
+        fs::remove_dir_all(directory).unwrap();
+
+        // The poll must return the result completed during its clone.
+        assert_eq!(outcome, "ready");
     }
 }

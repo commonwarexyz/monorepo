@@ -8,9 +8,9 @@ use super::{
 use crate::{
     Channel,
     authenticated::{
-        MAX_PAYLOAD_OVERHEAD,
+        MAX_PAYLOAD_OVERHEAD, Suite,
         channels::{self, Channels},
-        discovery::types::{Info, InfoVerifier},
+        discovery::types::{InfoVerifier, Myself},
         max_size, router,
         stream::Config as StreamConfig,
     },
@@ -42,18 +42,21 @@ pub struct Network<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metric
     max_frame_size: u32,
     max_peer_set_size: u64,
 
-    channels: Channels<U::PublicKey>,
-    tracker: tracker::Actor<E, U::PublicKey>,
-    tracker_mailbox: tracker::Mailbox<U::PublicKey>,
-    info_verifier: InfoVerifier<U::PublicKey>,
+    channels: Channels<U::Name>,
+    tracker: tracker::Actor<E, U::Name, U::Suite>,
+    tracker_mailbox: tracker::Mailbox<U::Name, U::Suite>,
+    info_verifier: InfoVerifier<U>,
 }
 
-impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U> {
+impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U>
+where
+    U::Suite: Suite,
+{
     /// Create a new instance of an `authenticated` network.
     ///
     /// # Parameters
     ///
-    /// * `cfg` - Configuration for the network.
+    /// * `cfg`: Configuration for the network.
     ///
     /// # Returns
     ///
@@ -62,37 +65,39 @@ impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader
     ///
     /// # Panics
     ///
-    /// Panics if the configured frame size exceeds the stream limit, if
-    /// [`Config::max_message_size`] is below [`Config::min_message_size`], or if capacity
-    /// arithmetic overflows.
-    pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::PublicKey>) {
+    /// Panics if the configured payload limit or the peer discovery message bound exceeds the
+    /// stream limit, or if capacity arithmetic overflows.
+    pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::Name, U::Suite>) {
         // `max_size` subtracts framing overhead from `U::MAX_SIZE`, so this bound guarantees
         // that adding the overhead back cannot overflow.
         assert!(
             cfg.max_message_size <= max_size::<U>(),
             "maximum message size exceeds stream limit"
         );
-        let max_frame_size = cfg
+        let data_frame = cfg
             .max_message_size
             .checked_add(MAX_PAYLOAD_OVERHEAD)
             .expect("maximum frame size overflow");
 
         // Peer discovery messages share each connection's stream with application data, so the
-        // frame limit derived from the application payload limit must admit them too.
-        let min_message_size = cfg.min_message_size();
+        // frame carries the larger of an application payload at the limit and the gossip message
+        // bound. The payload limit alone bounds application data, so peers whose gossip sizes
+        // differ admit the same application payloads.
+        let gossip = u32::try_from(cfg.max_gossip_size()).expect("gossip size must fit in u32");
         assert!(
-            cfg.max_message_size >= min_message_size,
-            "maximum message size must be at least {min_message_size} to carry peer gossip"
+            gossip <= U::MAX_SIZE,
+            "largest peer discovery message exceeds stream limit"
         );
+        let max_frame_size = data_frame.max(gossip);
         let max_peer_set_size: u64 = Widen::widen(cfg.max_peers_per_set.get());
 
         // Bootstrappers persist outside the tracked peer-set window. Reserve capacity for each
         // distinct remote identity without folding them into the per-set limit.
-        let local = cfg.handshake.public_key();
+        let local = cfg.handshake.name();
         let persistent_peers = Set::from_iter_dedup(
             cfg.bootstrappers
                 .iter()
-                .map(|(peer, _)| peer.clone())
+                .map(|(peer, _, _)| peer.clone())
                 .filter(|peer| peer != &local),
         )
         .len();
@@ -102,23 +107,26 @@ impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader
             persistent_peers,
         );
         let ip_namespace = union(&union(&cfg.namespace, TRACKER_SUFFIX), IP_SUFFIX);
-        let myself = Info::sign(
-            local.clone(),
-            &ip_namespace,
-            cfg.dialable.clone(),
-            context.current().epoch_millis(),
-            |namespace, message| cfg.handshake.sign(namespace, message),
-        );
-        let info_verifier = Info::verifier(
-            local,
-            cfg.peer_gossip_max_count,
+        let handshake = Arc::new(cfg.handshake.clone());
+        let myself = Myself {
+            name: local,
+            ingress: cfg.dialable.clone(),
+            timestamp: context.current().epoch_millis(),
+            namespace: ip_namespace.clone(),
+            keys: handshake.clone(),
+        };
+        let info_verifier = InfoVerifier::from_arc(
+            handshake,
+            cfg.peer_gossip_max_count.get(),
             cfg.synchrony_bound,
             ip_namespace,
         );
+
         let (tracker, tracker_mailbox, oracle) = tracker::Actor::new(
             context.child("tracker"),
             tracker::Config {
                 myself,
+                known: info_verifier.known(),
                 bootstrappers: cfg.bootstrappers.clone(),
                 allow_private_ips: cfg.allow_private_ips,
                 allow_dns: cfg.allow_dns,
@@ -126,10 +134,11 @@ impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader
                 max_peers_per_set: cfg.max_peers_per_set.get(),
                 tracked_peer_sets: cfg.tracked_peer_sets,
                 peer_connection_cooldown: cfg.peer_connection_cooldown,
-                peer_gossip_max_count: cfg.peer_gossip_max_count,
+                peer_gossip_max_count: cfg.peer_gossip_max_count.get(),
                 dial_fail_limit: cfg.dial_fail_limit,
                 block_duration: cfg.block_duration,
             },
+            U::pairs,
         );
         let messenger = router::Messenger::unbound();
         let channels = Channels::new(messenger, cfg.max_message_size, max_retained_peers);
@@ -154,10 +163,11 @@ impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader
     ///
     /// # Parameters
     ///
-    /// * `channel` - Unique identifier for the channel.
-    /// * `rate` - Per-peer message quota for the channel. Inbound traffic from each connected peer
-    ///   is paced independently. The returned sender applies the same quota independently to each
-    ///   recipient.
+    /// * `channel`: Unique identifier for the channel.
+    /// * `rate`: Message quota for the channel. Inbound traffic on each connection is paced
+    ///   independently, so a peer is paced on both of its connections while one replaces the
+    ///   other. The returned sender applies the same quota independently to each recipient.
+    ///
     /// # Backpressure
     ///
     /// All peer connections share the channel's inbound mailbox. Enqueueing never waits for
@@ -167,6 +177,7 @@ impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader
     /// The mailbox holds one quota burst for every identity allowed by the derived retained-peer
     /// bound. This includes honest traffic since protocol events can synchronize honest senders,
     /// but does not cover receiver stalls or sustained ingress above the receiver's drain rate.
+    /// The returned receiver reports this capacity through [`crate::Receiver::capacity`].
     ///
     /// Outbound send invocations from all channels share one router mailbox. The final mailbox
     /// capacity is [`Config::mailbox_size`] plus every registered channel's derived inbound
@@ -190,15 +201,11 @@ impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader
     /// * A tuple containing the sender and receiver for the channel (how to communicate
     ///   with external peers on the network). It is safe to close either the sender or receiver
     ///   without impacting the ability to process messages on other channels.
-    #[allow(clippy::type_complexity)]
     pub fn register(
         &mut self,
         channel: Channel,
         rate: Quota,
-    ) -> (
-        channels::Sender<U::PublicKey, E>,
-        channels::Receiver<U::PublicKey>,
-    ) {
+    ) -> (channels::Sender<U::Name, E>, channels::Receiver<U::Name>) {
         let context = self
             .context
             .child("channel")
@@ -229,8 +236,8 @@ impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader
 
     async fn run(
         self,
-        router: router::Actor<E, U::PublicKey>,
-        router_mailbox: router::Mailbox<U::PublicKey>,
+        router: router::Actor<E, U::Name>,
+        router_mailbox: router::Mailbox<U::Name>,
     ) {
         // Start tracker
         let mut tracker_task = self.tracker.start();
@@ -244,10 +251,10 @@ impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader
             spawner::Config {
                 mailbox_size: self.cfg.mailbox_size,
                 send_batch_size: self.cfg.send_batch_size,
-                gossip_bit_vec_frequency: self.cfg.gossip_bit_vec_frequency,
+                gossip_bit_vec_frequency: self.cfg.gossip_bit_vec_frequency.get(),
                 max_message_size: self.cfg.max_message_size,
                 max_peer_set_size: self.max_peer_set_size,
-                peer_gossip_max_count: self.cfg.peer_gossip_max_count,
+                peer_gossip_max_count: self.cfg.peer_gossip_max_count.get(),
                 info_verifier: self.info_verifier,
             },
         );
@@ -280,8 +287,8 @@ impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader
             self.context.child("dialer"),
             dialer::Config {
                 stream,
-                dial_timeout: self.cfg.dial_timeout,
-                dial_frequency: self.cfg.dial_frequency,
+                dial_timeout: self.cfg.dial_timeout.get(),
+                dial_frequency: self.cfg.dial_frequency.get(),
                 peer_connection_cooldown: self.cfg.peer_connection_cooldown,
                 allow_private_ips: self.cfg.allow_private_ips,
             },
@@ -318,13 +325,19 @@ impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Ingress, Manager, authenticated::discovery::actors::peer};
+    use crate::{
+        Ingress, Manager,
+        authenticated::discovery::{actors::peer, types::Info},
+    };
     use commonware_codec::Encode;
-    use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519::PrivateKey};
+    use commonware_cryptography::{
+        ChaCha20Poly1305, Signer,
+        ed25519::{PrivateKey, PublicKey},
+    };
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
-    use commonware_stream::{cups, cups::Cups, sake, sake::Sake};
-    use commonware_utils::NZUsize;
-    use std::{net::SocketAddr, time::Duration};
+    use commonware_stream::{Entry as _, SakeCupsSuite, cups, cups::Cups, sake, sake::Sake};
+    use commonware_utils::{NZUsize, ordered::Set};
+    use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 
     #[test]
     fn greeting_and_verifier_use_the_authenticated_identity_and_gossip_namespace() {
@@ -335,57 +348,146 @@ mod tests {
             let local = signer.public_key();
             let peer = peer_signer.public_key();
             let address = SocketAddr::from(([127, 0, 0, 1], 7000));
+            let upgrader = Cups::<_, ChaCha20Poly1305>::new(
+                Sake::new(
+                    signer.public_key(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                )
+                .with(signer.clone(), sake::X25519),
+            );
+            let legacy =
+                upgrader.keyed::<PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
             let cfg = Config::local(
-                Cups::<_, ChaCha20Poly1305>::new(
-                    Sake {
-                        signer: signer.clone(),
-                        synchrony_bound: Duration::from_secs(5),
-                        max_handshake_age: Duration::from_secs(10),
-                        version: sake::Version::V1,
-                    },
-                    cups::Version::V1,
-                ),
+                upgrader,
                 b"discovery-test",
                 address,
                 address,
                 Vec::new(),
                 NZUsize!(2),
                 64 * 1024,
+                NZUsize!(1_000),
             );
             let timestamp = context.current().epoch_millis();
-            let (network, mut oracle) = Network::new(context.child("network"), cfg);
+            let (network, oracle) = Network::new(context.child("network"), cfg);
 
             // Accept a peer record signed in the gossip namespace.
             let ingress = Ingress::from(address);
             let message = (ingress, timestamp).encode();
             let namespace = b"discovery-test_TRACKER_IP";
+            let peer_sig = crate::authenticated::discovery::types::RawSignature(
+                peer_signer.sign(namespace, &message).encode().into(),
+            );
             let peer_info = Info {
                 ingress: address.into(),
                 timestamp,
-                public_key: peer.clone(),
-                signature: peer_signer.sign(namespace, &message),
+                name: peer.clone(),
+                signature: peer_sig,
             };
             assert!(
                 network
                     .info_verifier
-                    .validate(&context, &[peer_info])
+                    .validate_peers(&context, &[peer_info])
                     .is_ok()
             );
 
             // Check that the greeting uses the upgrader's identity and the gossip namespace.
             network.tracker.start();
-            oracle.track(0, Set::try_from([local.clone(), peer.clone()]).unwrap());
-            let _reservation = network.tracker_mailbox.listen(peer.clone()).await.unwrap();
+            let keyed = legacy.suite(&());
+            let mut oracle = oracle;
+            oracle.track(
+                0,
+                legacy.peers(Set::try_from([local.clone(), peer.clone()]).unwrap()),
+            );
+            let _reservation = network
+                .tracker_mailbox
+                .accept(peer.clone(), keyed.clone(), keyed.clone())
+                .await
+                .unwrap();
             let (mailbox, _receiver) = peer::Mailbox::new(context.child("peer"), NZUsize!(1));
             let greeting = network
                 .tracker_mailbox
-                .connect(peer, mailbox, false)
+                .connect(peer, keyed, mailbox, false)
                 .await
                 .unwrap();
-            assert_eq!(greeting.public_key, local);
+            let crate::authenticated::discovery::types::Signed::Keyed(greeting) = greeting else {
+                panic!("expected keyed greeting");
+            };
+            assert_eq!(greeting.name, local);
             assert_eq!(greeting.ingress, address.into());
             assert_eq!(greeting.timestamp, timestamp);
-            assert_eq!(greeting.signature, signer.sign(namespace, &message));
+            assert_eq!(
+                greeting.signature.encode(),
+                signer.sign(namespace, &message).encode()
+            );
         });
+    }
+
+    /// Checks that a network reaches a bootstrapper that no tracked peer set names under its
+    /// configured suite.
+    #[test]
+    fn test_bootstrapper_uses_configured_suite() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            let boot = PrivateKey::from_seed(1).public_key();
+            let address = SocketAddr::from(([127, 0, 0, 1], 7000));
+            let cfg = Config::test(
+                PrivateKey::from_seed(0),
+                address,
+                vec![(
+                    boot.clone(),
+                    SocketAddr::from(([127, 0, 0, 1], 7001)).into(),
+                )],
+                64 * 1024,
+            );
+            let (network, _oracle) = Network::new(context.child("network"), cfg);
+            network.tracker.start();
+            let keyed = SakeCupsSuite::keyed::<PublicKey, _>(
+                sake::X25519,
+                sake::Legacy::V1,
+                cups::Version::V1,
+            );
+            assert_eq!(
+                network.tracker_mailbox.acceptable(boot.clone()).await.pairs,
+                [(keyed.clone(), None)]
+            );
+            let (_reservation, suite) = network
+                .tracker_mailbox
+                .dial(boot)
+                .await
+                .expect("bootstrapper must reserve");
+            assert_eq!(suite.peer, keyed);
+        });
+    }
+
+    /// The payload limit stays the configured value on every node and only the frame grows to
+    /// carry peer gossip, so nodes whose peer-set capacities differ admit the same payloads.
+    #[test]
+    fn test_gossip_sizes_frame_not_payload_limit() {
+        const MAX_MESSAGE_SIZE: u32 = 0;
+        let make_config = |max_peers_per_set: NonZeroUsize| Config {
+            max_peers_per_set,
+            ..Config::test(
+                PrivateKey::from_seed(0),
+                SocketAddr::from(([127, 0, 0, 1], 0)),
+                Vec::new(),
+                MAX_MESSAGE_SIZE,
+            )
+        };
+
+        // The gossip message bound for each capacity exceeds the data frame at the payload
+        // limit and grows with capacity.
+        let data_frame: usize = Widen::widen(MAX_MESSAGE_SIZE + MAX_PAYLOAD_OVERHEAD);
+        let capacities = [NZUsize!(2), NZUsize!(200_000)];
+        let sizes = capacities.map(|capacity| make_config(capacity).max_gossip_size());
+        assert!(data_frame < sizes[0] && sizes[0] < sizes[1]);
+
+        // Each network keeps the configured payload limit and sizes its frame for its own gossip.
+        for (capacity, size) in capacities.into_iter().zip(sizes) {
+            deterministic::Runner::default().start(|context| async move {
+                let (network, _) = Network::new(context.child("network"), make_config(capacity));
+                assert_eq!(network.cfg.max_message_size, MAX_MESSAGE_SIZE);
+                assert_eq!(network.max_frame_size, u32::try_from(size).unwrap());
+            });
+        }
     }
 }

@@ -1,17 +1,20 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
-use commonware_cryptography::{Sha256, sha256::Digest};
+use commonware_cryptography::Sha256;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner, Supervisor as _, buffer::paged::CacheRef, deterministic};
 use commonware_storage::{
-    journal::contiguous::fixed::Config as FConfig,
-    merkle::{Family as MerkleFamily, Location, full::Config as MerkleConfig, mmb, mmr},
-    qmdb::any::{
-        FixedConfig as Config,
-        batch::{MerkleizedBatch, UnmerkleizedBatch},
-        ordered::{Update, fixed::Db as AnyDb},
-        traits::DbAny as _,
+    journal::{authenticated::Config as MerkleConfig, contiguous::fixed::Config as FConfig},
+    merkle::{Family as MerkleFamily, Location, mmb, mmr},
+    qmdb::{
+        any::{
+            batch::{MerkleizedBatch, UnmerkleizedBatch},
+            ordered::{
+                Update,
+                fixed::{Config, Db as AnyDb},
+            },
+        },
         value::FixedEncoding as FixedEncodingGeneric,
     },
     translator::OneCap,
@@ -29,7 +32,7 @@ type Value = FixedBytes<32>;
 type FixedEncoding = FixedEncodingGeneric<Value>;
 type Db<F> = AnyDb<F, deterministic::Context, Key, Value, Sha256, OneCap, Sequential>;
 type Batch<F> = UnmerkleizedBatch<F, Sha256, Update<Key, FixedEncoding>, Sequential>;
-type Merkleized<F> = MerkleizedBatch<F, Digest, Update<Key, FixedEncoding>, Sequential>;
+type Merkleized<F> = MerkleizedBatch<F, Sha256, Update<Key, FixedEncoding>, Sequential>;
 
 const PAGE_SIZE: NonZeroU16 = NZU16!(131);
 
@@ -123,16 +126,13 @@ impl<'a> Arbitrary<'a> for FuzzInput {
 fn test_config(name: &str) -> Config<OneCap, Sequential> {
     let page_cache = CacheRef::new(PAGE_SIZE, NZUsize!(2));
     Config {
-        merkle_config: MerkleConfig {
-            journal_partition: format!("{name}-merkle"),
-            metadata_partition: format!("{name}-meta"),
-            items_per_blob: NZU64!(17),
-            write_buffer: NZUsize!(1024),
+        merkle: MerkleConfig {
+            partition: format!("{name}-meta"),
             replay_buffer: NZUsize!(1024),
             strategy: Sequential,
-            page_cache: page_cache.clone(),
+            resident_height: Default::default(),
         },
-        journal_config: FConfig {
+        log: FConfig {
             partition: format!("{name}-log"),
             items_per_blob: NZU64!(13),
             write_buffer: NZUsize!(1024),
@@ -142,7 +142,7 @@ fn test_config(name: &str) -> Config<OneCap, Sequential> {
         translator: OneCap,
         init_cache: Some(NZUsize!(3)),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(2),
     }
 }
 
@@ -201,7 +201,7 @@ async fn merkleize<F: MerkleFamily>(
     model: &mut BTreeMap<Key, Value>,
 ) -> (Arc<Merkleized<F>>, Recorder<Key, Value>) {
     let mut policy = Recorder::new(plan, |seed| Value::new([seed; 32]));
-    let merkleized = batch.merkleize(db, None, &mut policy).await.unwrap();
+    let merkleized = batch.merkleize_with(db, &mut policy).await.unwrap();
     let bounds = merkleized.bounds();
     policy.check(
         model,
@@ -221,7 +221,7 @@ async fn rebuild<F: MerkleFamily>(
     original: &Recorder<Key, Value>,
 ) -> Arc<Merkleized<F>> {
     let mut policy = Recorder::new(plan, |seed| Value::new([seed; 32]));
-    let merkleized = batch.merkleize(db, None, &mut policy).await.unwrap();
+    let merkleized = batch.merkleize_with(db, &mut policy).await.unwrap();
     policy.assert_same_walk(original);
     merkleized
 }
@@ -281,18 +281,14 @@ async fn assert_recovers<F: MerkleFamily>(
     let db = db.commit().await.unwrap();
     assert_matches_model(&db, model).await;
     let root = db.root();
-    let floor = db.inactivity_floor_loc();
+    let floor = db.inactivity_floor();
     drop(db);
 
     let db: Db<F> = Db::init(context.child("reopened"), test_config(name), None)
         .await
         .expect("reopen ordered any db");
     assert_eq!(db.root(), root, "root changed across reopen");
-    assert_eq!(
-        db.inactivity_floor_loc(),
-        floor,
-        "floor changed across reopen"
-    );
+    assert_eq!(db.inactivity_floor(), floor, "floor changed across reopen");
     assert_matches_model(&db, model).await;
     db.destroy().await.unwrap();
 }
@@ -307,7 +303,7 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
             .expect("init ordered any db");
 
         // Seed committed base state so parent/child batching sees both translated-key
-        // collisions against the committed snapshot and ordinary committed lookups.
+        // collisions against the committed index and ordinary committed lookups.
         let mut model: BTreeMap<Key, Value> = BTreeMap::new();
         let mut batch = db.new_batch();
         for write in &input.initial {
@@ -317,7 +313,7 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
             );
             model.insert(key_from_seed(write.key), value_from_bytes(write.value));
         }
-        let floor = db.inactivity_floor_loc();
+        let floor = db.inactivity_floor();
         let (initial, _) = merkleize(&db, batch, floor, &input.initial_plan, &mut model).await;
         assert_batch_neighbors(&db, &initial, &model).await;
         let db = db.apply_batch(initial).await.unwrap();
@@ -326,17 +322,17 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
         let db = match input.schedule {
             Schedule::PendingParent => {
                 // Build a parent batch, then build the child while the parent is still pending so
-                // the child must resolve through the parent's diff plus the committed snapshot.
+                // the child must resolve through the parent's diff plus the committed index.
                 // A parent-deleted key with a colliding committed sibling is the advisory's
                 // trigger: the ordered classifier must not consume the deleted key's stale
-                // committed location via the sibling's snapshot-bucket scan.
+                // committed location via the sibling's index-bucket scan.
                 let batch = apply_mutations(db.new_batch(), &input.parent);
                 apply_to_model(&mut model, &input.parent);
-                let floor = db.inactivity_floor_loc();
+                let floor = db.inactivity_floor();
                 let (parent, _) =
                     merkleize(&db, batch, floor, &input.parent_plan, &mut model).await;
                 assert_batch_neighbors(&db, &parent, &model).await;
-                let batch = apply_mutations(parent.new_batch::<Sha256>(), &input.child);
+                let batch = apply_mutations(parent.new_batch(), &input.child);
                 apply_to_model(&mut model, &input.child);
                 let floor = parent.bounds().inactivity_floor;
                 let (pending_child, child_walk) =
@@ -375,10 +371,10 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
                 // and position that suffix relative to the now-committed A.
                 let batch = apply_mutations(db.new_batch(), &input.parent);
                 apply_to_model(&mut model, &input.parent);
-                let floor = db.inactivity_floor_loc();
+                let floor = db.inactivity_floor();
                 let (a, _) = merkleize(&db, batch, floor, &input.parent_plan, &mut model).await;
                 assert_batch_neighbors(&db, &a, &model).await;
-                let batch = apply_mutations(a.new_batch::<Sha256>(), &input.child);
+                let batch = apply_mutations(a.new_batch(), &input.child);
                 apply_to_model(&mut model, &input.child);
                 let floor = a.bounds().inactivity_floor;
                 let (b, b_walk) = merkleize(&db, batch, floor, &input.child_plan, &mut model).await;
@@ -387,7 +383,7 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
                 // Applying A consumes its last strong reference. B retains only a Weak parent.
                 let db = db.apply_batch(a).await.unwrap().commit().await.unwrap();
 
-                let batch = apply_mutations(b.new_batch::<Sha256>(), &input.grandchild);
+                let batch = apply_mutations(b.new_batch(), &input.grandchild);
                 apply_to_model(&mut model, &input.grandchild);
                 let floor = b.bounds().inactivity_floor;
                 let (retained_child, child_walk) =
@@ -397,7 +393,7 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
                 // Rebuild B -> C from the committed A state as a reference.
                 let batch = apply_mutations(db.new_batch(), &input.child);
                 let rebuilt_b = rebuild(&db, batch, &input.child_plan, &b_walk).await;
-                let batch = apply_mutations(rebuilt_b.new_batch::<Sha256>(), &input.grandchild);
+                let batch = apply_mutations(rebuilt_b.new_batch(), &input.grandchild);
                 let rebuilt_child = rebuild(&db, batch, &input.grandchild_plan, &child_walk).await;
                 assert_batch_neighbors(&db, &rebuilt_child, &model).await;
 
@@ -427,16 +423,16 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
                 // multi-diff ancestor walk against a committed-only reference.
                 let batch = apply_mutations(db.new_batch(), &input.parent);
                 apply_to_model(&mut model, &input.parent);
-                let floor = db.inactivity_floor_loc();
+                let floor = db.inactivity_floor();
                 let (parent, _) =
                     merkleize(&db, batch, floor, &input.parent_plan, &mut model).await;
                 assert_batch_neighbors(&db, &parent, &model).await;
-                let batch = apply_mutations(parent.new_batch::<Sha256>(), &input.child);
+                let batch = apply_mutations(parent.new_batch(), &input.child);
                 apply_to_model(&mut model, &input.child);
                 let floor = parent.bounds().inactivity_floor;
                 let (child, _) = merkleize(&db, batch, floor, &input.child_plan, &mut model).await;
                 assert_batch_neighbors(&db, &child, &model).await;
-                let batch = apply_mutations(child.new_batch::<Sha256>(), &input.grandchild);
+                let batch = apply_mutations(child.new_batch(), &input.grandchild);
                 apply_to_model(&mut model, &input.grandchild);
                 let floor = child.bounds().inactivity_floor;
                 let (pending_grandchild, grandchild_walk) =
@@ -480,15 +476,15 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
                 // mutations so the chain re-deletes and re-creates the same colliding keys.
                 let batch = apply_mutations(db.new_batch(), &input.parent);
                 apply_to_model(&mut model, &input.parent);
-                let floor = db.inactivity_floor_loc();
+                let floor = db.inactivity_floor();
                 let (a, _) = merkleize(&db, batch, floor, &input.parent_plan, &mut model).await;
                 assert_batch_neighbors(&db, &a, &model).await;
-                let batch = apply_mutations(a.new_batch::<Sha256>(), &input.child);
+                let batch = apply_mutations(a.new_batch(), &input.child);
                 apply_to_model(&mut model, &input.child);
                 let floor = a.bounds().inactivity_floor;
                 let (b, b_walk) = merkleize(&db, batch, floor, &input.child_plan, &mut model).await;
                 assert_batch_neighbors(&db, &b, &model).await;
-                let batch = apply_mutations(b.new_batch::<Sha256>(), &input.parent);
+                let batch = apply_mutations(b.new_batch(), &input.parent);
                 apply_to_model(&mut model, &input.parent);
                 let floor = b.bounds().inactivity_floor;
                 let (c, c_walk) =
@@ -498,7 +494,7 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
                 // Applying A consumes its last strong reference. B retains only a Weak parent.
                 let db = db.apply_batch(a).await.unwrap().commit().await.unwrap();
 
-                let batch = apply_mutations(c.new_batch::<Sha256>(), &input.grandchild);
+                let batch = apply_mutations(c.new_batch(), &input.grandchild);
                 apply_to_model(&mut model, &input.grandchild);
                 let floor = c.bounds().inactivity_floor;
                 let (retained_d, d_walk) =
@@ -508,9 +504,9 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
                 // Rebuild B -> C -> D from the committed A state as a reference.
                 let batch = apply_mutations(db.new_batch(), &input.child);
                 let rebuilt_b = rebuild(&db, batch, &input.child_plan, &b_walk).await;
-                let batch = apply_mutations(rebuilt_b.new_batch::<Sha256>(), &input.parent);
+                let batch = apply_mutations(rebuilt_b.new_batch(), &input.parent);
                 let rebuilt_c = rebuild(&db, batch, &input.parent_plan, &c_walk).await;
-                let batch = apply_mutations(rebuilt_c.new_batch::<Sha256>(), &input.grandchild);
+                let batch = apply_mutations(rebuilt_c.new_batch(), &input.grandchild);
                 let rebuilt_d = rebuild(&db, batch, &input.grandchild_plan, &d_walk).await;
                 assert_batch_neighbors(&db, &rebuilt_d, &model).await;
 

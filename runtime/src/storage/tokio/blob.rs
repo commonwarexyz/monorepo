@@ -3,8 +3,10 @@ use crate::{
     storage::{
         Generation, Pending, Sender, Tracker,
         hold::{Held, Hold},
+        read_offset,
     },
 };
+use bytes::{BufMut as _, buf::UninitSlice};
 use cfg_if::cfg_if;
 use commonware_formatting::hex;
 use commonware_utils::{
@@ -12,10 +14,7 @@ use commonware_utils::{
     channel::oneshot,
     sync::{Mutex, MutexGuard},
 };
-#[cfg(target_os = "linux")]
-use futures::StreamExt as _;
-#[cfg(test)]
-use std::sync::mpsc;
+use futures::{StreamExt as _, stream};
 use std::{
     fs::File,
     io::IoSlice,
@@ -26,7 +25,29 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+#[cfg(test)]
+use std::{sync::mpsc, thread};
 use tokio::task;
+
+cfg_if! {
+    if #[cfg(any(
+        all(target_os = "linux", not(target_env = "musl")),
+        target_os = "android",
+        target_os = "hurd",
+    ))] {
+        // The ordinary pread can have a 32-bit offset on these targets.
+        use libc::pread64 as pread;
+    } else {
+        use libc::pread;
+    }
+}
+
+// The most bytes one positioned read requests. Apple rejects a count above INT_MAX.
+const READ_LIMIT: usize = if cfg!(target_vendor = "apple") {
+    libc::c_int::MAX as usize
+} else {
+    libc::ssize_t::MAX as usize
+};
 
 // Linux rejects more than IOV_MAX (1024) iovecs with EINVAL. Use the maximum so storage writes
 // span as few submissions as possible.
@@ -69,14 +90,50 @@ impl Cache {
     }
 }
 
-/// A blob's file with the writes no completed sync covers.
+/// Field order keeps the directory hold until both descriptors close.
 ///
-/// Every operation retains the file, carrying the directory hold into the blocking pool and
-/// keeping the open's settlement pending until the operation finishes. Dropping the last
-/// reference performs no I/O: it records what the open left unflushed for the next open of the
-/// blob to establish before that open returns.
-struct Shared {
+/// ```text
+/// direct -> buffered file -> directory hold
+/// ```
+struct Files {
+    /// Read-only `O_DIRECT` descriptor on the same inode, opened through
+    /// [crate::storage::open_direct] by the first uncached read that needs it and kept for the life
+    /// of the open. `None` once the filesystem has rejected direct I/O on this file, and empty
+    /// until an open succeeds or is rejected.
+    #[cfg(target_os = "linux")]
+    direct: once_cell::sync::OnceCell<Option<File>>,
     file: Held,
+    #[cfg(test)]
+    closed: Closed,
+}
+
+impl Deref for Files {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
+/// Reports the thread that dropped it, after the fields declared before it.
+#[cfg(test)]
+#[derive(Default)]
+struct Closed(Mutex<Option<oneshot::Sender<thread::ThreadId>>>);
+
+#[cfg(test)]
+impl Drop for Closed {
+    fn drop(&mut self) {
+        if let Some(closed) = self.0.get_mut().take() {
+            let _ = closed.send(thread::current().id());
+        }
+    }
+}
+
+/// Every operation retains the open until its I/O and durability accounting finish.
+/// The next open establishes any outstanding mutations before returning.
+struct Shared {
+    /// Taken only in `drop`, when closing can free an unlinked file's blocks.
+    files: Option<Files>,
     tracker: Tracker,
     durability: Mutex<()>,
     pending: Arc<Pending>,
@@ -86,11 +143,8 @@ struct Shared {
     /// Whether the kernel and filesystem may support `RWF_DONTCACHE`.
     /// Cleared on the first EOPNOTSUPP to avoid probing on every hinted I/O operation.
     dont_cache_supported: AtomicBool,
-    /// Descriptor for direct I/O on the same inode, opened by the first batched read. `None`
-    /// once the filesystem has rejected direct I/O on this file. Empty until an open succeeds
-    /// or is rejected (see [aio::direct]).
-    #[cfg(target_os = "linux")]
-    direct: once_cell::sync::OnceCell<Option<File>>,
+    /// The opening runtime takes the last close unless the open failed to reach its caller.
+    runtime: Option<tokio::runtime::Handle>,
     #[cfg(test)]
     test: Hooks,
 }
@@ -102,7 +156,8 @@ struct Hooks {
     /// Pause the next cached single-buffer plain write or resize after it enters the blocking
     /// pool.
     before_mutation: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>,
-    /// Pause the next sync after the filesystem operation completes.
+    /// Pause the next sync after the filesystem operation completes, or a durable write whose
+    /// write failed.
     after_sync: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>,
     /// Pause the next start_sync worker after publishing its completion.
     after_start_sync: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>,
@@ -131,24 +186,31 @@ impl Shared {
 }
 
 impl Deref for Shared {
-    type Target = File;
+    type Target = Files;
 
-    fn deref(&self) -> &File {
-        &self.file
+    fn deref(&self) -> &Files {
+        self.files.as_ref().expect("files are present until drop")
     }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        let Some(sender) = self.promise.take() else {
-            return;
-        };
-        self.pending.settle(
-            &self.key,
-            sender,
-            self.tracker.is_dirty(),
-            self.tracker.failure(),
-        );
+        // Publish the outcome before handing the descriptors to the blocking pool.
+        if let Some(sender) = self.promise.take() {
+            self.pending.settle(
+                &self.key,
+                sender,
+                self.tracker.is_dirty(),
+                self.tracker.failure(),
+            );
+        }
+
+        // A partition removal can unlink the file before it forgets the name.
+        // Even an open that settled above can free the file's blocks on its last close.
+        if let Some(runtime) = &self.runtime {
+            let files = self.files.take();
+            runtime.spawn_blocking(move || drop(files));
+        }
     }
 }
 
@@ -236,6 +298,12 @@ impl Drop for Blob {
 }
 
 impl Blob {
+    /// Close an undelivered open on its blocking worker before it takes another job.
+    pub(super) fn discard(mut self) {
+        let shared = Arc::get_mut(&mut self.shared).expect("undelivered blob has a single owner");
+        shared.runtime = None;
+    }
+
     /// Establish what the settled predecessor left unflushed, then read the captured file's
     /// length. A failed flush is retained until the name is removed or recreated.
     pub(super) async fn complete(&self) -> Result<u64, Error> {
@@ -256,10 +324,7 @@ impl Blob {
                 shared.pending.clear(&shared.key, &identity, &result);
                 result?;
             }
-            shared
-                .metadata()
-                .map(|metadata| metadata.len() - offset)
-                .map_err(|_| Error::ReadFailed)
+            Ok(shared.metadata()?.len() - offset)
         })
         .await
         .map_err(|_| Error::ReadFailed)?
@@ -272,15 +337,20 @@ impl Blob {
         generation: Arc<Generation>,
     ) -> Self {
         let shared = Arc::new(Shared {
-            file: Held::new(file, hold),
+            files: Some(Files {
+                #[cfg(target_os = "linux")]
+                direct: once_cell::sync::OnceCell::new(),
+                file: Held::new(file, hold),
+                #[cfg(test)]
+                closed: Closed::default(),
+            }),
             tracker: Tracker::default(),
             durability: Mutex::new(()),
             pending: generation.pending.clone(),
             key: generation.key.clone(),
             promise: OnceLock::new(),
             dont_cache_supported: AtomicBool::new(true),
-            #[cfg(target_os = "linux")]
-            direct: once_cell::sync::OnceCell::new(),
+            runtime: tokio::runtime::Handle::try_current().ok(),
             #[cfg(test)]
             test: Hooks::default(),
         });
@@ -297,33 +367,44 @@ impl Blob {
         self.shared.tracker.skipped()
     }
 
+    /// Read the `len` bytes at `offset` into a new buffer, through its spare capacity.
+    fn read_owned_at(
+        cache: Cache,
+        file: &Shared,
+        offset: u64,
+        len: usize,
+    ) -> Result<IoBufMut, Error> {
+        let mut buf = IoBufMut::with_capacity(len);
+        Self::read_exact_at(cache, file, &mut buf.chunk_mut()[..len], offset)?;
+        // SAFETY: read_exact_at returned Ok, so it wrote all `len` bytes.
+        unsafe { buf.advance_mut(len) };
+        Ok(buf)
+    }
+
     #[cfg(target_os = "linux")]
     fn read_exact_at(
         mut cache: Cache,
         file: &Shared,
-        mut buf: &mut [u8],
+        mut buf: &mut UninitSlice,
         mut offset: u64,
     ) -> Result<(), Error> {
         if !cache.is_disabled(&file.dont_cache_supported) {
-            file.read_exact_at(buf, offset)?;
-            return Ok(());
+            return Self::read_exact_cached(file, buf, offset);
         }
 
-        while !buf.is_empty() {
+        while buf.len() != 0 {
+            // On 32-bit Linux glibc, preadv2 takes a 32-bit off_t while pread64 takes 64-bit.
+            let Ok(position) = libc::off_t::try_from(offset) else {
+                return Self::read_exact_cached(file, buf, offset);
+            };
             let iovec = libc::iovec {
                 iov_base: buf.as_mut_ptr().cast(),
                 iov_len: buf.len(),
             };
             // SAFETY: `file` owns a valid fd for this call. `iovec` describes the exclusive
-            // writable slice borrowed for the duration of the syscall.
+            // writable destination borrowed for the duration of the syscall.
             let ret = unsafe {
-                libc::preadv2(
-                    file.as_raw_fd(),
-                    &iovec,
-                    1,
-                    offset.try_into().map_err(|_| Error::OffsetOverflow)?,
-                    libc::RWF_DONTCACHE,
-                )
+                libc::preadv2(file.as_raw_fd(), &iovec, 1, position, libc::RWF_DONTCACHE)
             };
             if ret < 0 {
                 let err = std::io::Error::last_os_error();
@@ -331,18 +412,17 @@ impl Blob {
                     continue;
                 }
                 if cache.retry_cached(&file.dont_cache_supported, &err, true) {
-                    file.read_exact_at(buf, offset)?;
-                    return Ok(());
+                    return Self::read_exact_cached(file, buf, offset);
                 }
                 return Err(err.into());
             }
 
             let bytes_read = ret as usize;
             if bytes_read == 0 {
-                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                return Err(Error::BlobInsufficientLength);
             }
-            let (_, unread) = buf.split_at_mut(bytes_read);
-            buf = unread;
+            let read = buf;
+            buf = &mut read[bytes_read..];
             offset = offset
                 .checked_add(bytes_read as u64)
                 .ok_or(Error::OffsetOverflow)?;
@@ -351,14 +431,64 @@ impl Blob {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn read_exact_at(_: Cache, file: &Shared, buf: &mut [u8], offset: u64) -> Result<(), Error> {
-        file.read_exact_at(buf, offset)?;
+    fn read_exact_at(
+        _: Cache,
+        file: &Shared,
+        buf: &mut UninitSlice,
+        offset: u64,
+    ) -> Result<(), Error> {
+        Self::read_exact_cached(file, buf, offset)
+    }
+
+    /// Fill `buf` from `offset` through the page cache. A range that ends past the end of the
+    /// file fails with [Error::BlobInsufficientLength].
+    fn read_exact_cached(file: &Shared, buf: &mut UninitSlice, offset: u64) -> Result<(), Error> {
+        Self::pread_exact(file, buf, offset).map_err(|error| match error.kind() {
+            std::io::ErrorKind::UnexpectedEof => Error::BlobInsufficientLength,
+            _ => error.into(),
+        })
+    }
+
+    /// Fill `buf` from `offset` through the page cache, as [FileExt::read_exact_at] fills an
+    /// initialized slice. Fails with [std::io::ErrorKind::UnexpectedEof] if the file ends first.
+    fn pread_exact(file: &File, mut buf: &mut UninitSlice, mut offset: u64) -> std::io::Result<()> {
+        while buf.len() != 0 {
+            // SAFETY: `file` owns a valid fd for this call, and `buf` is the exclusive writable
+            // destination of at least the requested count for the duration of the syscall. As in
+            // the standard library, an offset past the largest signed one turns negative and the
+            // kernel rejects it.
+            let ret = unsafe {
+                pread(
+                    file.as_raw_fd(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len().min(READ_LIMIT),
+                    offset as _,
+                )
+            };
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if ret == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            let bytes_read = ret as usize;
+            let read = buf;
+            buf = &mut read[bytes_read..];
+            offset += bytes_read as u64;
+        }
         Ok(())
     }
 
     fn write_single_at(file: &File, offset: u64, buf: &[u8]) -> Result<(), Error> {
-        file.write_all_at(buf, offset)?;
-        Ok(())
+        file.write_all_at(buf, offset)
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::WriteZero => Error::WriteFailed,
+                _ => err.into(),
+            })
     }
 
     /// Write `bufs` at `offset`, batching up to [IOVEC_BATCH_SIZE] iovecs per submission.
@@ -388,6 +518,26 @@ impl Blob {
                 "chunks_vectored should produce at least one slice when bufs has remaining"
             );
 
+            // On targets with a 32-bit off_t (such as 32-bit Linux glibc and 32-bit Android),
+            // pwritev/pwritev2 cannot address offsets >= 2 GiB. Fall back to large-file
+            // positioned writes when no per-write durability flag is set.
+            let Ok(position) = libc::off_t::try_from(offset) else {
+                assert!(
+                    flags.is_none(),
+                    "durability flags require offsets representable by pwritev2"
+                );
+                while bufs.has_remaining() {
+                    let chunk = bufs.chunk();
+                    let chunk_len = chunk.len();
+                    Self::write_single_at(file, offset, chunk)?;
+                    bufs.advance(chunk_len);
+                    offset = offset
+                        .checked_add(Widen::widen(chunk_len))
+                        .ok_or(Error::OffsetOverflow)?;
+                }
+                return Ok(());
+            };
+
             cfg_if! {
                 if #[cfg(target_os = "linux")] {
                     let attempted_dont_cache = cache.is_disabled(&file.dont_cache_supported);
@@ -398,7 +548,7 @@ impl Blob {
                             file.as_raw_fd(),
                             io_slices.as_ptr().cast::<libc::iovec>(),
                             io_slices_len as i32,
-                            offset.try_into().map_err(|_| Error::OffsetOverflow)?,
+                            position,
                             flags.unwrap_or(0)
                                 | if attempted_dont_cache { libc::RWF_DONTCACHE } else { 0 },
                         )
@@ -415,7 +565,7 @@ impl Blob {
                             file.as_raw_fd(),
                             io_slices.as_ptr().cast::<libc::iovec>(),
                             io_slices_len as i32,
-                            offset.try_into().map_err(|_| Error::OffsetOverflow)?,
+                            position,
                         )
                     };
                 }
@@ -455,6 +605,29 @@ impl crate::Blob for Blob {
         len: usize,
         options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
+        // Reject a range no buffer or file can hold before allocating.
+        let physical = read_offset(self.data_offset, offset, len).ok_or(Error::OffsetOverflow)?;
+
+        // An uncached read first tries a direct read of the range's aligned superset and hands out
+        // the aligned allocation narrowed to the range without copying it.
+        #[cfg(target_os = "linux")]
+        if options.contains(ReadOptions::DONT_CACHE) && len > 0 {
+            let file = self.shared.clone();
+            return task::spawn_blocking(move || {
+                if let Some(buf) = aio::read_direct(&file, physical, len) {
+                    return Ok(buf.into());
+                }
+
+                // Otherwise read the range through the page cache into a new buffer, with the
+                // RWF_DONTCACHE hint until the kernel or filesystem rejects it.
+                Ok(Self::read_owned_at(Cache::Disabled, &file, physical, len)?.into())
+            })
+            .await
+            .map_err(|_| Error::ReadFailed)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = physical;
+
         self.read_at_buf(offset, len, IoBufMut::with_capacity(len), options)
             .await
     }
@@ -467,11 +640,10 @@ impl crate::Blob for Blob {
         options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
         let mut bufs = bufs.into();
-        // SAFETY: `len` bytes are filled via read_exact below.
+        // SAFETY: the buffers are returned only once all `len` bytes are written, through
+        // UninitSlice or copy_from_slice, neither of which makes a slice over them.
         unsafe { bufs.set_len(len) };
-        let offset = offset
-            .checked_add(self.data_offset)
-            .ok_or(Error::OffsetOverflow)?;
+        let offset = read_offset(self.data_offset, offset, len).ok_or(Error::OffsetOverflow)?;
         if len == 0 {
             return Ok(bufs);
         }
@@ -482,15 +654,26 @@ impl crate::Blob for Blob {
             Cache::Enabled
         };
         task::spawn_blocking(move || {
+            // An uncached read first tries a direct read of the range's aligned superset, then
+            // copies the range into the caller's buffers.
+            #[cfg(target_os = "linux")]
+            if matches!(cache, Cache::Disabled)
+                && let Some(buf) = aio::read_direct(&file, offset, len)
+            {
+                bufs.copy_from_slice(buf.as_ref());
+                return Ok(bufs);
+            }
+
+            // Otherwise read the range through the page cache.
             if let Some(buf) = bufs.as_single_mut() {
-                // Read directly into the single buffer (zero-copy).
-                Self::read_exact_at(cache, &file, buf.as_mut(), offset)?;
+                // Read directly into the single buffer (zero-copy), through its capacity.
+                buf.clear();
+                Self::read_exact_at(cache, &file, &mut buf.chunk_mut()[..len], offset)?;
+                // SAFETY: read_exact_at returned Ok, so it wrote all `len` bytes.
+                unsafe { buf.advance_mut(len) };
             } else {
                 // Read into a temporary contiguous buffer and copy back to preserve structure.
-                let mut temp = IoBufMut::with_capacity(len);
-                // SAFETY: `len` bytes are filled via read_exact_at below.
-                unsafe { temp.set_len(len) };
-                Self::read_exact_at(cache, &file, temp.as_mut(), offset)?;
+                let temp = Self::read_owned_at(cache, &file, offset, len)?;
                 bufs.copy_from_slice(temp.as_ref());
             }
             Ok(bufs)
@@ -499,20 +682,28 @@ impl crate::Blob for Blob {
         .map_err(|_| Error::ReadFailed)?
     }
 
-    #[cfg(target_os = "linux")]
     fn read_many(
         &self,
         ranges: &[(u64, usize)],
         options: ReadOptions,
     ) -> impl futures::Stream<Item = Result<(usize, IoBufsMut), Error>> + Send {
-        // Reads the page cache should retain go through it, one read per blocking task.
-        if !options.contains(ReadOptions::DONT_CACHE) {
-            return crate::read_each(self, ranges, options).boxed();
+        // Uncached reads use direct I/O where they can, submitted together so the device sees them
+        // all at once.
+        #[cfg(target_os = "linux")]
+        if options.contains(ReadOptions::DONT_CACHE) {
+            return aio::read_many(&self.shared, self.data_offset, ranges);
         }
 
-        // Reads it need not retain bypass it with direct I/O, submitted together so the device
-        // sees them all at once.
-        aio::read_many(&self.shared, self.data_offset, ranges)
+        // Other reads run one per blocking task. Every range is checked before any read starts, so
+        // a batch with a bad range yields only its error.
+        if ranges
+            .iter()
+            .any(|&(offset, len)| read_offset(self.data_offset, offset, len).is_none())
+        {
+            return stream::iter([Err(Error::OffsetOverflow)]).boxed();
+        }
+
+        crate::read_each(self, ranges, options).boxed()
     }
 
     async fn start_read_many(
@@ -528,10 +719,10 @@ impl crate::Blob for Blob {
         }
 
         // Reads it should retain go through it, one blocking task per read as read_at does.
-        // Every offset is checked before any read starts, so a bad range leaves none behind.
+        // Every range is checked before any read starts, so a bad range leaves none behind.
         let mut offsets = Vec::with_capacity(ranges.len());
         for &(offset, len) in ranges {
-            let Some(offset) = offset.checked_add(self.data_offset) else {
+            let Some(offset) = read_offset(self.data_offset, offset, len) else {
                 return Handle::ready(Err(Error::OffsetOverflow));
             };
             offsets.push((offset, len));
@@ -539,11 +730,8 @@ impl crate::Blob for Blob {
         let reads = offsets
             .into_iter()
             .map(|(offset, len)| {
-                let mut bufs: IoBufsMut = IoBufMut::with_capacity(len).into();
-                // SAFETY: `len` bytes are filled via read_exact_at before the buffers are exposed.
-                unsafe { bufs.set_len(len) };
                 if len == 0 {
-                    return Handle::ready(Ok(bufs));
+                    return Handle::ready(Ok(IoBufMut::default().into()));
                 }
                 let cache = if options.contains(ReadOptions::DONT_CACHE) {
                     Cache::Disabled
@@ -553,11 +741,8 @@ impl crate::Blob for Blob {
                 let (tx, rx) = oneshot::channel();
                 let file = self.shared.clone();
                 task::spawn_blocking(move || {
-                    let buf = bufs
-                        .as_single_mut()
-                        .expect("the read destination must hold exactly one buffer");
-                    let result = Self::read_exact_at(cache, &file, buf.as_mut(), offset);
-                    let _ = tx.send(result.map(|()| bufs));
+                    let result = Self::read_owned_at(cache, &file, offset, len);
+                    let _ = tx.send(result.map(Into::into));
                 });
                 Handle::from_receiver(rx)
             })
@@ -572,8 +757,11 @@ impl crate::Blob for Blob {
         options: WriteOptions,
     ) -> Result<(), Error> {
         let bufs = bufs.into();
+
+        // Reject a start a file cannot represent, even for an empty write.
         let offset = offset
             .checked_add(self.data_offset)
+            .filter(|start| *start <= i64::MAX as u64)
             .ok_or(Error::OffsetOverflow)?;
         if !bufs.has_remaining() {
             return Ok(());
@@ -581,7 +769,7 @@ impl crate::Blob for Blob {
 
         // Validate the signed file extent before recording debt or entering the blocking pool.
         // Each submission after partial progress then has a representable offset.
-        offset
+        let end = offset
             .checked_add(Widen::widen(bufs.len()))
             .filter(|end| *end <= i64::MAX as u64)
             .ok_or(Error::OffsetOverflow)?;
@@ -604,9 +792,12 @@ impl crate::Blob for Blob {
         // Other SYNC writes finish with a full-file flush.
         cfg_if! {
             if #[cfg(target_os = "linux")] {
-                let flags = (sync && bufs.chunk_count() <= IOVEC_BATCH_SIZE)
+                let flags = (sync
+                    && bufs.chunk_count() <= IOVEC_BATCH_SIZE
+                    && libc::off_t::try_from(end).is_ok())
                     .then_some(libc::RWF_DSYNC);
             } else {
+                let _ = end;
                 let flags = None;
             }
         }
@@ -631,19 +822,23 @@ impl crate::Blob for Blob {
                 bufs
             };
 
-            let _durability = if fused {
-                Some(file.durability()?)
-            } else {
-                None
-            };
+            // A durable write holds the open's durability guard until it retains a failure, so a
+            // concurrent barrier cannot certify earlier writes after the write consumed the
+            // kernel's writeback error. It keeps the caller's buffers until the guard is released,
+            // so no buffer destructor runs under the guard.
+            let owners = sync.then(|| bufs.clone());
+            let durability = if sync { Some(file.durability()?) } else { None };
             let result = Self::write_vectored_at(cache, &file, offset, &mut bufs, flags);
             #[cfg(test)]
-            if fused {
+            if fused || (sync && result.is_err()) {
                 file.wait_after_sync();
             }
-            if fused && let Err(error) = &result {
-                // A failed fused write may have consumed the kernel's writeback error.
-                file.tracker.write();
+            if sync && let Err(error) = &result {
+                // A failed durable write may have consumed the kernel's writeback error, in its
+                // fused barrier or within the write itself, as on a synchronous inode or mount.
+                if fused {
+                    file.tracker.write();
+                }
                 let (partition, name) = &file.key;
                 let error = match error {
                     Error::Io(error) => {
@@ -657,6 +852,8 @@ impl crate::Blob for Blob {
             if !fused {
                 file.tracker.complete();
             }
+            drop(durability);
+            drop(owners);
             if sync && !fused {
                 let seen = file.tracker.begin_sync();
                 file.flush(seen)?;
@@ -669,8 +866,10 @@ impl crate::Blob for Blob {
 
     async fn resize(&self, len: u64) -> Result<(), Error> {
         let file = self.shared.clone();
+        // Validate the signed file length before mutation accounting.
         let len = len
             .checked_add(self.data_offset)
+            .filter(|len| *len <= i64::MAX as u64)
             .ok_or(Error::OffsetOverflow)?;
         self.shared.tracker.write();
         task::spawn_blocking(move || {
@@ -751,7 +950,9 @@ mod tests {
         },
     };
     use futures::{FutureExt as _, TryStreamExt as _};
-    use std::{env, ops::RangeInclusive, path::PathBuf, process, sync::mpsc};
+    use std::{env, ops::RangeInclusive, path::PathBuf, process, time::Duration};
+    #[cfg(target_os = "linux")]
+    use std::{os::unix::fs::OpenOptionsExt as _, path::Path};
 
     fn storage_for_reopen_test(label: &str, layouts: RangeInclusive<Layout>) -> (Storage, PathBuf) {
         let directory = env::temp_dir().join(format!("storage_tokio_{label}_{}", process::id()));
@@ -759,6 +960,63 @@ mod tests {
             Storage::new(Config::new(directory.clone(), layouts)),
             directory,
         )
+    }
+
+    /// Positioned reads write a new buffer through its spare capacity, at an offset past the
+    /// largest 32-bit one, with and without the page cache. A read the file ends before fails
+    /// with [Error::BlobInsufficientLength].
+    ///
+    /// Miri runs the page-cache reads only, since it cannot call `preadv2`.
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn test_positioned_read_into_spare_capacity() {
+        let (storage, directory) = storage_for_reopen_test("positioned_read", Layout::ALL);
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(directory.join("file"))
+            .unwrap();
+        let generation = storage
+            .pending
+            .admit("partition", b"file", false)
+            .unwrap()
+            .0;
+
+        // A sparse file whose only data lies past the largest 32-bit offset.
+        let offset = 1u64 << 32;
+        file.write_all_at(b"data", offset).unwrap();
+        let blob = Blob::new(file, 0, storage.hold.clone(), generation);
+
+        let caches: &[fn() -> Cache] = if cfg!(miri) {
+            &[|| Cache::Enabled]
+        } else {
+            &[|| Cache::Enabled, || Cache::Disabled]
+        };
+        for cache in caches {
+            let buf = Blob::read_owned_at(cache(), &blob.shared, offset, 4).unwrap();
+            assert_eq!(buf.as_ref(), b"data");
+            let buf = Blob::read_owned_at(cache(), &blob.shared, offset + 1, 0).unwrap();
+            assert!(buf.is_empty());
+            assert!(matches!(
+                Blob::read_owned_at(cache(), &blob.shared, offset, 5),
+                Err(Error::BlobInsufficientLength)
+            ));
+        }
+
+        drop(blob);
+        drop(storage);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Open `path` read only with `O_DIRECT`.
+    #[cfg(target_os = "linux")]
+    fn open_direct(path: &Path) -> File {
+        File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path)
+            .expect("temporary directory must support O_DIRECT")
     }
 
     #[tokio::test]
@@ -1404,7 +1662,23 @@ mod tests {
         let buf = buf.coalesce();
         assert_eq!(buf.len(), LEN);
         assert_eq!(buf.as_ref()[LEN - 1], 1);
+        drop(buf);
 
+        // A single direct read of the range also completes short at a blob page and continues from
+        // there. This open's own file is empty and its direct descriptor reads the blob above, so
+        // only a continued direct read can return the range.
+        let (single, _) = storage.open("partition", b"single").await.unwrap();
+        let path = directory.join("partition").join(hex(b"blob"));
+        assert!(single.shared.direct.set(Some(open_direct(&path))).is_ok());
+        let buf = single
+            .read_at(0, LEN, ReadOptions::DONT_CACHE)
+            .await
+            .unwrap()
+            .coalesce();
+        assert_eq!(buf.len(), LEN);
+        assert_eq!(buf.as_ref()[LEN - 1], 1);
+
+        drop(single);
         drop(blob);
         storage.remove("partition", None).await.unwrap();
         drop(storage);
@@ -1464,10 +1738,7 @@ mod tests {
                 .read_many(&[(LEN as u64 - 100, 101)], ReadOptions::DONT_CACHE)
                 .try_collect::<Vec<_>>()
                 .await;
-            assert!(matches!(
-                result,
-                Err(Error::Io(ref err)) if err.kind() == std::io::ErrorKind::UnexpectedEof
-            ));
+            assert!(matches!(result, Err(Error::BlobInsufficientLength)));
 
             drop(blob);
             storage.remove("partition", None).await.unwrap();
@@ -1544,35 +1815,305 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// A range whose length no buffer can hold fails a batch or a single read with
+    /// OffsetOverflow, cached or not, and whether or not the open can read directly.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn test_read_many_reports_unservable_range() {
         let (storage, directory) = storage_for_reopen_test("read_many_unservable", Layout::ALL);
-        let (blob, _) = storage.open("partition", b"blob").await.unwrap();
-        blob.write_at(0, vec![0u8; 4096], WriteOptions::default())
-            .await
-            .unwrap();
+
+        // One open has a direct descriptor and the other has none, as after a rejected open. Their
+        // uncached batches would read through native AIO and positioned reads respectively.
+        let (with_direct, _) = storage.open("partition", b"direct").await.unwrap();
         assert!(
-            aio::direct(&blob.shared).is_some(),
+            aio::direct(&with_direct.shared).is_some(),
             "temporary directory must support O_DIRECT"
         );
+        let (without_direct, _) = storage.open("partition", b"buffered").await.unwrap();
+        assert!(without_direct.shared.direct.set(None).is_ok());
 
-        // No slab can hold these batches: the first range overflows its aligned length, the
-        // second is larger than any allocation layout, and the pair overflows the slab total.
-        // The call must yield that error rather than end without yielding the ranges.
-        for ranges in [
-            vec![(0, usize::MAX - 10)],
-            vec![(0, 1usize << (usize::BITS - 1))],
-            vec![(0, usize::MAX - 8191), (0, 8192)],
-        ] {
-            let result = blob
-                .read_many(&ranges, ReadOptions::DONT_CACHE)
-                .try_collect::<Vec<_>>()
-                .await;
-            assert!(matches!(result, Err(Error::OffsetOverflow)), "{ranges:?}");
+        for blob in [&with_direct, &without_direct] {
+            blob.write_at(0, vec![0u8; 4096], WriteOptions::default())
+                .await
+                .unwrap();
+
+            // Both lengths are larger than any allocation, one just below usize::MAX and one just
+            // past isize::MAX. A batch with such a range fails as a whole before any read starts,
+            // even when a valid range comes first, so its stream yields the error as its only item.
+            for options in [ReadOptions::default(), ReadOptions::DONT_CACHE] {
+                for len in [usize::MAX - 10, 1usize << (usize::BITS - 1)] {
+                    for ranges in [vec![(0, len)], vec![(0, 4096), (0, len)]] {
+                        let results: Vec<_> = blob.read_many(&ranges, options).collect().await;
+                        assert!(
+                            matches!(results.as_slice(), [Err(Error::OffsetOverflow)]),
+                            "{ranges:?} {options:?}"
+                        );
+
+                        let result = blob.start_read_many(&ranges, options).await.await;
+                        assert!(
+                            matches!(result, Err(Error::OffsetOverflow)),
+                            "{ranges:?} {options:?}"
+                        );
+                    }
+
+                    // A single read of such a range fails the same way.
+                    assert!(
+                        matches!(
+                            blob.read_at(0, len, options).await,
+                            Err(Error::OffsetOverflow)
+                        ),
+                        "{len} {options:?}"
+                    );
+                }
+            }
         }
 
-        drop(blob);
+        drop(with_direct);
+        drop(without_direct);
+        storage.remove("partition", None).await.unwrap();
+        drop(storage);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Uncached reads under either layout are direct reads of their aligned supersets, including a
+    /// superset that ends past the unaligned end of the blob. read_at hands out the aligned
+    /// allocation narrowed to the range and read_at_buf copies into the caller's buffers, while
+    /// cached reads stay on the blob's own file. A range past the end fails as a buffered read
+    /// does, and direct reads see completed unsynced writes.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_read_at_serves_uncached_reads_directly() {
+        const BLOCK: usize = 4096;
+        const LEN: usize = 2 * BLOCK + 1000;
+        let data: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+        let other: Vec<u8> = (0..LEN).map(|i| (i % 241) as u8).collect();
+        for layout in [Layout::V0, Layout::V1] {
+            let (storage, directory) =
+                storage_for_reopen_test(&format!("read_at_direct_{layout:?}"), layout..=layout);
+
+            // The blob holds `data` and its direct descriptor reads a second blob holding `other`,
+            // so only a direct read returns `other`. Neither blob is synced.
+            let (blob, _) = storage.open("partition", b"blob").await.unwrap();
+            blob.write_at(0, data.clone(), WriteOptions::default())
+                .await
+                .unwrap();
+            let (source, _) = storage.open("partition", b"source").await.unwrap();
+            source
+                .write_at(0, other.clone(), WriteOptions::default())
+                .await
+                .unwrap();
+            let path = directory.join("partition").join(hex(b"source"));
+            assert!(blob.shared.direct.set(Some(open_direct(&path))).is_ok());
+
+            // The ranges are block-aligned, within a block, across a block boundary, longer than a
+            // block, up to the unaligned end, and the whole blob.
+            for (offset, len) in [
+                (0u64, BLOCK),
+                (100, 50),
+                (BLOCK as u64 - 3, 6),
+                (500, BLOCK + 1000),
+                (LEN as u64 - 300, 300),
+                (LEN as u64 - 1, 1),
+                (0, LEN),
+            ] {
+                let range = offset as usize..offset as usize + len;
+
+                // Cached reads go through the blob's own file.
+                let cached = blob
+                    .read_at(offset, len, ReadOptions::default())
+                    .await
+                    .unwrap();
+                assert_eq!(cached.coalesce().as_ref(), &data[range.clone()]);
+
+                // A cached read_at_buf reads the blob's own file into the caller's buffer.
+                let single = IoBufMut::with_capacity(len);
+                let ptr = single.as_ref().as_ptr();
+                let cached = blob
+                    .read_at_buf(offset, len, single, ReadOptions::default())
+                    .await
+                    .unwrap();
+                let buf = cached.as_single().unwrap();
+                assert_eq!(buf.as_ref().as_ptr(), ptr);
+                assert_eq!(buf.as_ref(), &data[range.clone()]);
+
+                // read_at hands out the aligned allocation narrowed to the range.
+                let read = blob
+                    .read_at(offset, len, ReadOptions::DONT_CACHE)
+                    .await
+                    .unwrap();
+                let buf = read.as_single().unwrap();
+                assert_eq!(buf.as_ref(), &other[range.clone()]);
+                let physical = offset + blob.data_offset;
+                assert_eq!(
+                    buf.as_ref().as_ptr().addr() % BLOCK,
+                    physical as usize % BLOCK
+                );
+
+                // read_at_buf copies the range into the caller's buffer.
+                let single = IoBufMut::with_capacity(len);
+                let ptr = single.as_ref().as_ptr();
+                let read = blob
+                    .read_at_buf(offset, len, single, ReadOptions::DONT_CACHE)
+                    .await
+                    .unwrap();
+                let buf = read.as_single().unwrap();
+                assert_eq!(buf.as_ref().as_ptr(), ptr);
+                assert_eq!(buf.as_ref(), &other[range.clone()]);
+
+                // Across chunks, the first chunk gets one byte and the second the rest, each in
+                // place.
+                let chunks = vec![IoBufMut::with_capacity(1), IoBufMut::with_capacity(len)];
+                let ptrs: Vec<_> = chunks.iter().map(|chunk| chunk.as_ref().as_ptr()).collect();
+                let mut read = blob
+                    .read_at_buf(
+                        offset,
+                        len,
+                        IoBufsMut::from(chunks),
+                        ReadOptions::DONT_CACHE,
+                    )
+                    .await
+                    .unwrap();
+                assert!(!read.is_single());
+                assert_eq!(read.chunk().as_ptr(), ptrs[0]);
+                assert_eq!(read.chunk(), &other[range.start..range.start + 1]);
+                read.advance(1);
+                if len > 1 {
+                    assert_eq!(read.chunk().as_ptr(), ptrs[1]);
+                }
+                assert_eq!(read.chunk(), &other[range.start + 1..range.end]);
+            }
+
+            // A range past the end fails as the buffered read does.
+            for (offset, len) in [(LEN as u64 - 100, 101), (LEN as u64 + 5000, 10)] {
+                for options in [ReadOptions::default(), ReadOptions::DONT_CACHE] {
+                    assert!(
+                        matches!(
+                            blob.read_at(offset, len, options).await,
+                            Err(Error::BlobInsufficientLength)
+                        ),
+                        "({offset}, {len}) {options:?}"
+                    );
+                }
+            }
+
+            // The next direct read sees later unsynced writes to the second blob: a partial
+            // overwrite inside a block and an extension past the blob's end.
+            source
+                .write_at(BLOCK as u64 + 150, vec![0x33; 100], WriteOptions::default())
+                .await
+                .unwrap();
+            source
+                .write_at(LEN as u64, vec![0x44; 10], WriteOptions::default())
+                .await
+                .unwrap();
+            let mut expected = other[BLOCK..].to_vec();
+            expected[150..250].fill(0x33);
+            expected.extend([0x44; 10]);
+            let read = blob
+                .read_at(BLOCK as u64, expected.len(), ReadOptions::DONT_CACHE)
+                .await
+                .unwrap();
+            assert_eq!(read.coalesce().as_ref(), expected.as_slice());
+
+            drop(blob);
+            drop(source);
+            storage.remove("partition", None).await.unwrap();
+            drop(storage);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    /// An uncached read falls back to a buffered read in the same call when its open has no direct
+    /// descriptor or its direct read fails, reads nothing, ends short of the range at a length that
+    /// is not a multiple of a blob page, or ends at a blob page and then reads nothing. A failed
+    /// direct read leaves later reads direct, and an empty read opens no descriptor.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_read_at_falls_back_to_buffered_reads() {
+        const BLOCK: usize = 4096;
+        const OFFSET: u64 = 100;
+        let data: Vec<u8> = (0..3 * BLOCK).map(|i| (i % 251) as u8).collect();
+        let expected = &data[OFFSET as usize..OFFSET as usize + BLOCK];
+        let (storage, directory) =
+            storage_for_reopen_test("read_at_fallback", Layout::V1..=Layout::V1);
+
+        // The range's superset is the two blocks after the header. The first open has no direct
+        // descriptor, as after a rejected open. The others are write-only or read files that are
+        // empty, end inside the range at an unaligned length, or end at the block boundary inside
+        // it. None of these files holds the blob's bytes, so only a buffered read returns them.
+        let header = Layout::V1.data_offset() as usize;
+        let path = |name: &str| directory.join(name);
+        std::fs::write(path("empty"), b"").unwrap();
+        std::fs::write(path("short"), vec![0xEE; header + 150]).unwrap();
+        std::fs::write(path("boundary"), vec![0xEE; header + BLOCK]).unwrap();
+        let unreadable = File::options()
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path("empty"))
+            .expect("temporary directory must support O_DIRECT");
+        let cases = [
+            ("rejected", None, false),
+            ("unreadable", Some(unreadable), false),
+            ("empty", Some(open_direct(&path("empty"))), false),
+            ("short", Some(open_direct(&path("short"))), true),
+            ("boundary", Some(open_direct(&path("boundary"))), true),
+        ];
+
+        for (label, direct, holds_prefix) in cases {
+            let (blob, _) = storage.open("partition", label.as_bytes()).await.unwrap();
+            blob.write_at(0, data.clone(), WriteOptions::default())
+                .await
+                .unwrap();
+
+            // Empty uncached reads succeed without opening the direct descriptor, so the cell is
+            // still empty for the case's descriptor.
+            let read = blob
+                .read_at(OFFSET, 0, ReadOptions::DONT_CACHE)
+                .await
+                .unwrap();
+            assert!(read.is_empty());
+            let read = blob
+                .read_at_buf(
+                    OFFSET,
+                    0,
+                    IoBufMut::with_capacity(1),
+                    ReadOptions::DONT_CACHE,
+                )
+                .await
+                .unwrap();
+            assert!(read.is_empty());
+            assert!(blob.shared.direct.set(direct).is_ok());
+
+            // read_at and read_at_buf return the open's own bytes, in the caller's buffer for
+            // read_at_buf.
+            let read = blob
+                .read_at(OFFSET, BLOCK, ReadOptions::DONT_CACHE)
+                .await
+                .unwrap();
+            assert_eq!(read.coalesce().as_ref(), expected, "{label}");
+            let buf = IoBufMut::with_capacity(BLOCK);
+            let ptr = buf.as_ref().as_ptr();
+            let read = blob
+                .read_at_buf(OFFSET, BLOCK, buf, ReadOptions::DONT_CACHE)
+                .await
+                .unwrap();
+            let buf = read.as_single().unwrap();
+            assert_eq!(buf.as_ref().as_ptr(), ptr, "{label}");
+            assert_eq!(buf.as_ref(), expected, "{label}");
+
+            // The fallback left direct reads enabled, so a range the descriptor's file covers is
+            // read directly.
+            if holds_prefix {
+                let read = blob
+                    .read_at(OFFSET, 50, ReadOptions::DONT_CACHE)
+                    .await
+                    .unwrap();
+                assert_eq!(read.coalesce().as_ref(), &[0xEE; 50], "{label}");
+            }
+
+            drop(blob);
+        }
+
         storage.remove("partition", None).await.unwrap();
         drop(storage);
         std::fs::remove_dir_all(directory).unwrap();
@@ -1659,6 +2200,90 @@ mod tests {
         );
     }
 
+    /// A durable write too large to fuse its barrier also poisons the open when its write
+    /// fails, since the write may have consumed the kernel's writeback error. A concurrent sync
+    /// waits for that and reports the failure.
+    #[tokio::test]
+    async fn test_failed_unfused_durable_write_poisons_the_open() {
+        let (storage, directory) = storage_for_reopen_test("unfused_write_error", Layout::ALL);
+        let path = directory.join("readonly");
+        std::fs::write(&path, b"").unwrap();
+        let blob = Blob::new(
+            File::options().read(true).open(&path).unwrap(),
+            0,
+            storage.hold.clone(),
+            storage
+                .pending
+                .admit("partition", b"readonly", false)
+                .unwrap()
+                .0,
+        );
+        let retained = |result: Result<(), Error>| {
+            matches!(result, Err(Error::BlobSyncFailed(partition, name, error))
+                if partition == "partition" && name == hex(b"readonly")
+                    && error.raw_os_error() == Some(libc::EBADF))
+        };
+
+        // Pause the write after its failed syscall, before it retains the failure.
+        let (entered, entering) = oneshot::channel();
+        let (release, gate) = mpsc::channel();
+        *blob.shared.test.after_sync.lock() = Some((entered, gate));
+        let bufs: IoBufs = (0..IOVEC_BATCH_SIZE + 1)
+            .map(|_| crate::IoBuf::from(b"x"))
+            .collect();
+        let mut write = Box::pin(blob.write_at(0, bufs, WriteOptions::SYNC));
+        assert!((&mut write).now_or_never().is_none());
+        entering.await.unwrap();
+        assert!(
+            blob.shared.durability.try_lock().is_none(),
+            "durable write released durability before retaining its failure"
+        );
+
+        // A competing sync cannot finish first, and then reports the retained failure.
+        let mut sync = Box::pin(blob.sync());
+        assert!((&mut sync).now_or_never().is_none());
+        release.send(()).unwrap();
+        let result = write.await;
+        assert!(
+            matches!(result, Err(Error::Io(error)) if error.raw_os_error() == Some(libc::EBADF))
+        );
+        assert!(retained(sync.await));
+        assert!(retained(blob.sync().await));
+        drop(blob);
+        assert!(retained(
+            storage
+                .pending
+                .admit("partition", b"readonly", true)
+                .map(|_| ())
+        ));
+        drop(storage);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_kernel_errors_keep_their_code() {
+        let (storage, directory) = storage_for_reopen_test("kernel_errors", Layout::ALL);
+        let open = |file, name: &[u8]| {
+            Blob::new(
+                file,
+                0,
+                storage.hold.clone(),
+                storage.pending.admit("partition", name, false).unwrap().0,
+            )
+        };
+        let path = directory.join("file");
+        crate::storage::shared::check_kernel_errors(&path, IOVEC_BATCH_SIZE, open, |blob| {
+            (
+                blob.shared.tracker.is_dirty(),
+                blob.shared.tracker.failure(),
+            )
+        })
+        .await;
+        drop(storage);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[tokio::test]
     async fn test_invalid_write_range_leaves_open_clean() {
         // Validate physical extents with both header layouts before any mutation is recorded.
@@ -1674,14 +2299,20 @@ mod tests {
             let completed = storage.pending.completions();
 
             for options in [WriteOptions::default(), WriteOptions::SYNC] {
-                // Empty writes skip I/O but still reject overflow when adding the header offset.
-                blob.write_at(u64::MAX - header, IoBufs::default(), options)
+                // Empty writes skip I/O but still reject a start past the signed file extent,
+                // including one that overflows when adding the header offset.
+                blob.write_at(last - header, IoBufs::default(), options)
                     .await
                     .unwrap();
-                assert!(matches!(
-                    blob.write_at(u64::MAX, IoBufs::default(), options).await,
-                    Err(Error::OffsetOverflow)
-                ));
+                for offset in [last + 1 - header, u64::MAX - header, u64::MAX] {
+                    assert!(
+                        matches!(
+                            blob.write_at(offset, IoBufs::default(), options).await,
+                            Err(Error::OffsetOverflow)
+                        ),
+                        "offset={offset} options={options:?}"
+                    );
+                }
 
                 // Each nonempty write exceeds the signed file extent by one byte. Chunk counts
                 // cover one buffer, several buffers in one iovec batch, and more than one batch.
@@ -1715,6 +2346,175 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_resize_length_bound() {
+        let (storage, directory) = storage_for_reopen_test("resize_length_bound", Layout::ALL);
+        let path = directory.join("readonly");
+        std::fs::write(&path, b"").unwrap();
+        let data_offset = Layout::V0.data_offset();
+        let blob = Blob::new(
+            File::options().read(true).open(&path).unwrap(),
+            data_offset,
+            storage.hold.clone(),
+            storage
+                .pending
+                .admit("partition", b"readonly", false)
+                .unwrap()
+                .0,
+        );
+
+        // A physical length beyond the signed file limit fails before any mutation is recorded.
+        let limit = i64::MAX as u64 - data_offset;
+        for len in [limit + 1, u64::MAX] {
+            assert!(matches!(blob.resize(len).await, Err(Error::OffsetOverflow)));
+        }
+        assert!(!blob.shared.tracker.is_dirty());
+
+        // The largest representable length reaches the kernel, which rejects the read-only
+        // descriptor.
+        assert!(matches!(
+            blob.resize(limit).await,
+            Err(Error::BlobResizeFailed(_, _, error)) if error.raw_os_error() == Some(libc::EINVAL)
+        ));
+        assert!(blob.shared.tracker.is_dirty());
+        drop(blob);
+        drop(storage);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn close_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+    }
+
+    async fn removed_blob(storage: &Storage) -> Blob {
+        let (blob, _) = storage.open("partition", b"blob").await.unwrap();
+        storage.remove("partition", Some(b"blob")).await.unwrap();
+        blob
+    }
+
+    /// Report the thread that closes `blob`'s files, once they and their hold have closed.
+    fn closing(blob: &Blob) -> oneshot::Receiver<thread::ThreadId> {
+        let (closed, closing) = oneshot::channel();
+        *blob.shared.closed.0.lock() = Some(closed);
+        closing
+    }
+
+    /// A partition can lose its files while their handles still own their names.
+    #[test]
+    fn test_close_during_partition_removal() {
+        let runtime = close_runtime();
+        runtime.block_on(async {
+            let (storage, directory) = storage_for_reopen_test("close_during_remove", Layout::ALL);
+            let (blob, _) = storage.open("partition", b"blob").await.unwrap();
+            let closing = closing(&blob);
+
+            // Hold the only blocking worker between unlink and registry cleanup.
+            let (entered, entering) = oneshot::channel();
+            let (release, gate) = mpsc::channel();
+            *storage.partitions.before_forget.lock() = Some((entered, gate));
+            let mut removal = std::pin::pin!(storage.remove("partition", None));
+            assert!(futures::poll!(&mut removal).is_pending());
+            let worker = entering.await.unwrap();
+            assert!(!directory.join("partition").exists());
+
+            // The last close must wait for the worker even though the name is still registered.
+            drop(blob);
+            release.send(()).unwrap();
+            removal.await.unwrap();
+            assert_eq!(closing.await.unwrap(), worker);
+            std::fs::remove_dir_all(directory).unwrap();
+        });
+    }
+
+    /// An abandoned fresh open returns its descriptor before the worker takes the next job.
+    #[test]
+    fn test_close_cancelled_open() {
+        let runtime = close_runtime();
+        runtime.block_on(async {
+            let (storage, directory) = storage_for_reopen_test("cancelled_close", Layout::ALL);
+
+            // Cancel the open behind a busy worker and queue an observer immediately after it.
+            let (release, released) = mpsc::channel();
+            task::spawn_blocking(move || released.recv().unwrap());
+            assert!(storage.open("partition", b"blob").now_or_never().is_none());
+            let hold = Arc::downgrade(&storage.hold);
+            let next = task::spawn_blocking(move || hold.strong_count());
+            release.send(()).unwrap();
+
+            // Only storage itself should still hold the directory.
+            let owners = next.await.unwrap();
+            assert!(directory.join("partition").join(hex(b"blob")).exists());
+            drop(storage);
+            std::fs::remove_dir_all(directory).unwrap();
+            assert_eq!(owners, 1);
+        });
+    }
+
+    /// Rejecting a job drops its last blob handle, which submits a close to the same
+    /// pool. Tokio must release the pool lock before dropping the job.
+    #[test]
+    fn test_close_in_rejected_job() {
+        let runtime = close_runtime();
+        let (storage, directory) = storage_for_reopen_test("rejected_close", Layout::ALL);
+        let blob = runtime.block_on(removed_blob(&storage));
+        let hold = Arc::downgrade(&storage.hold);
+        let handle = runtime.handle().clone();
+        drop(storage);
+        drop(runtime);
+
+        // Bound the wait in case rejecting the job deadlocks the submitting thread.
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            drop(handle.spawn_blocking(move || drop(blob)));
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("rejecting a job must release its blob");
+        assert!(hold.upgrade().is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A burst of last drops leaves every removed file for the blocking pool.
+    #[test]
+    fn test_last_drop_closes_file_on_blocking_pool() {
+        let runtime = close_runtime();
+        runtime.block_on(async {
+            let (storage, directory) =
+                storage_for_reopen_test("close_on_blocking_pool", Layout::ALL);
+            let mut blobs = Vec::new();
+            let mut closes = Vec::new();
+            for _ in 0..17 {
+                let blob = removed_blob(&storage).await;
+                closes.push(closing(&blob));
+                blobs.push(blob);
+            }
+
+            // Keep the only blocking worker busy while dropping blobs outside and inside Tokio.
+            let (release, released) = mpsc::channel();
+            let worker = task::spawn_blocking(move || {
+                released.recv().unwrap();
+                thread::current().id()
+            });
+            let last = blobs.pop().unwrap();
+            thread::spawn(move || drop(blobs)).join().unwrap();
+            drop(last);
+
+            // Every close must run on that worker, including the last one in the burst.
+            release.send(()).unwrap();
+            let worker = worker.await.unwrap();
+            for closing in closes {
+                assert_eq!(closing.await.unwrap(), worker);
+            }
+            drop(storage);
+            std::fs::remove_dir_all(directory).unwrap();
+        });
+    }
+
     /// Pauses before panicking as the write releases its first buffer.
     struct PanickingOwner {
         entered: Option<oneshot::Sender<()>>,
@@ -1733,6 +2533,68 @@ mod tests {
             let _ = self.release.recv();
             panic!("buffer owner dropped");
         }
+    }
+
+    /// A durable write releases the caller's buffers outside the open's durability guard, so a
+    /// buffer destructor may wait for a sync on the same open.
+    #[tokio::test]
+    async fn test_durable_write_releases_buffers_outside_durability() {
+        // Pauses as the write releases its buffer.
+        struct PausingOwner {
+            entered: Option<oneshot::Sender<()>>,
+            release: mpsc::Receiver<()>,
+        }
+
+        impl AsRef<[u8]> for PausingOwner {
+            fn as_ref(&self) -> &[u8] {
+                b"x"
+            }
+        }
+
+        impl Drop for PausingOwner {
+            fn drop(&mut self) {
+                let _ = self.entered.take().unwrap().send(());
+                let _ = self.release.recv();
+            }
+        }
+
+        // On Linux, two chunks fuse the barrier into the write and the larger write does not.
+        let (storage, directory) = storage_for_reopen_test("owner_sync", Layout::ALL);
+        for chunks in [2, IOVEC_BATCH_SIZE + 1] {
+            let name = chunks.to_be_bytes();
+            let (blob, _) = storage.open("partition", &name).await.unwrap();
+            blob.write_at(0, b"prefix", WriteOptions::default())
+                .await
+                .unwrap();
+            let (entered, entering) = oneshot::channel();
+            let (release, released) = mpsc::channel();
+            let mut bufs = vec![crate::IoBuf::from(bytes::Bytes::from_owner(PausingOwner {
+                entered: Some(entered),
+                release: released,
+            }))];
+            for _ in 1..chunks {
+                bufs.push(crate::IoBuf::from(vec![b'x']));
+            }
+            let blob = Arc::new(blob);
+            let writing_blob = Arc::clone(&blob);
+            let writing =
+                ::tokio::spawn(
+                    async move { writing_blob.write_at(6, bufs, WriteOptions::SYNC).await },
+                );
+
+            // The destructor runs after the write released the guard, and a sync completes
+            // while it waits.
+            entering.await.unwrap();
+            assert!(
+                blob.shared.durability.try_lock().is_some(),
+                "buffer destructor ran under the durability guard, chunks={chunks}"
+            );
+            blob.sync().await.unwrap();
+            release.send(()).unwrap();
+            writing.await.unwrap().unwrap();
+        }
+        drop(storage);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test]

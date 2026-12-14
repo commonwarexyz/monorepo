@@ -9,10 +9,9 @@ use commonware_runtime::{
     buffer::{Read as ReadBuffer, Write},
     telemetry::metrics::{Counter, MetricsExt as _},
 };
-use commonware_utils::{Widen, bitmap::BitMap};
-use futures::future::try_join_all;
+use commonware_utils::{Widen, bitmap::BitMap, futures::try_join_all};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     marker::PhantomData,
     sync::Arc,
 };
@@ -90,8 +89,9 @@ struct Inner<E: Context, V: CodecFixed<Cfg = ()>> {
     // Index blobs for storing key records
     blobs: BTreeMap<u64, Write<E::Blob>>,
 
-    // RMap for interval tracking
+    // Reads and range queries share the live intervals. The floor also gates late writes.
     intervals: RMap,
+    oldest_allowed: u64,
 
     // Pending sections to be synced.
     pending: BTreeSet<u64>,
@@ -310,6 +310,7 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
             config,
             blobs,
             intervals,
+            oldest_allowed: 0,
             pending: BTreeSet::new(),
             puts,
             gets,
@@ -324,29 +325,38 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
     async fn put(mut self: Box<Self>, index: u64, value: V) -> Result<Box<Self>, Error> {
         self.puts.inc();
 
-        // Merge the record into the section's buffer when it fits
+        // Hidden records can still be on disk. Reject writes there and at occupied indices
+        // so a torn overwrite cannot damage a stored record.
+        if index < self.oldest_allowed || self.intervals.get(index).is_some() {
+            return Ok(self);
+        }
+
+        // Merge the record into the section's buffer when it fits. Otherwise take the section's
+        // writer, or open one when the section has none.
         let items_per_blob = self.config.items_per_blob.get();
         let section = index / items_per_blob;
         let offset = (index % items_per_blob) * Record::<V>::SIZE as u64;
         let record = Record::encode(&value);
-        let merged = self
-            .blobs
-            .get_mut(&section)
-            .is_some_and(|blob| blob.try_write_at(offset, &record));
-
-        // Otherwise remove the section's writer, opening it if absent, and write through it
-        if !merged {
-            let blob = match self.blobs.remove(&section) {
-                Some(blob) => blob,
-                None => {
-                    let (blob, len) = self
-                        .context
-                        .open(&self.config.partition, &section.to_be_bytes())
-                        .await?;
-                    debug!(section, "created blob");
-                    Write::new(blob, len, self.config.write_buffer)
+        let blob = match self.blobs.entry(section) {
+            Entry::Occupied(mut entry) => {
+                if entry.get_mut().try_write_at(offset, &record) {
+                    None
+                } else {
+                    Some(entry.remove())
                 }
-            };
+            }
+            Entry::Vacant(_) => {
+                let (blob, len) = self
+                    .context
+                    .open(&self.config.partition, &section.to_be_bytes())
+                    .await?;
+                debug!(section, "created blob");
+                Some(Write::new(blob, len, self.config.write_buffer))
+            }
+        };
+
+        // Write through a writer that was just opened or whose buffer could not take the record.
+        if let Some(blob) = blob {
             let blob = blob.write_at(offset, record).await?;
             self.blobs.insert(section, blob);
         }
@@ -363,7 +373,7 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
         self.gets.inc();
 
         // If get isn't in an interval, it doesn't exist and we don't need to access disk
-        if self.intervals.get(&index).is_none() {
+        if self.intervals.get(index).is_none() {
             return Ok(None);
         }
 
@@ -383,7 +393,7 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
     fn has(&self, index: u64) -> bool {
         self.has.inc();
 
-        self.intervals.get(&index).is_some()
+        self.intervals.get(index).is_some()
     }
 
     /// See [Ordinal::next_gap].
@@ -418,38 +428,29 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
 
     /// See [Ordinal::prune].
     async fn prune(mut self: Box<Self>, min: u64) -> Result<Box<Self>, Error> {
-        // Collect sections to remove
-        let items_per_blob = self.config.items_per_blob.get();
-        let min_section = min / items_per_blob;
-        let sections_to_remove: Vec<u64> = self
-            .blobs
-            .keys()
-            .filter(|&&section| section < min_section)
-            .copied()
-            .collect();
-
-        // Remove the collected sections
-        for section in sections_to_remove {
-            if let Some(blob) = self.blobs.remove(&section) {
-                drop(blob);
-                self.context
-                    .remove(&self.config.partition, Some(&section.to_be_bytes()))
-                    .await?;
-
-                // Remove the corresponding index range from intervals
-                let start_index = section * items_per_blob;
-                let end_index = (section + 1) * items_per_blob - 1;
-                self.intervals.remove(start_index, end_index);
-                debug!(section, start_index, end_index, "pruned blob");
-            }
-
-            // Update metrics
-            self.pruned.inc();
+        // A lower request must not admit writes to indices hidden by an earlier prune.
+        if min <= self.oldest_allowed {
+            return Ok(self);
         }
 
-        // Clean pending entries that fall into pruned sections.
-        self.pending.retain(|&section| section >= min_section);
+        // Only whole blobs can be removed. A partial blob still owns its pending writes.
+        let min_section = min / self.config.items_per_blob;
+        while let Some(entry) = self.blobs.first_entry()
+            && *entry.key() < min_section
+        {
+            let (section, blob) = entry.remove_entry();
+            drop(blob);
+            self.context
+                .remove(&self.config.partition, Some(&section.to_be_bytes()))
+                .await?;
+            self.pending.remove(&section);
+            self.pruned.inc();
+            debug!(section, "pruned blob");
+        }
 
+        // A late put must never overwrite a hidden record in a retained blob.
+        self.intervals.remove(0, min - 1);
+        self.oldest_allowed = min;
         Ok(self)
     }
 
@@ -531,6 +532,8 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Ordinal<E, V> {
     }
 
     /// Add a value at the specified index (pending until sync).
+    ///
+    /// Puts at an occupied index or below the live prune boundary do nothing.
     pub async fn put(mut self, index: u64, value: V) -> Result<Self, Error> {
         self.0 = self.0.put(index, value).await?;
         Ok(self)
@@ -579,10 +582,9 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Ordinal<E, V> {
         self.0.missing_items(start, max)
     }
 
-    /// Prune indices older than `min` by removing entire blobs.
-    ///
-    /// Pruning is done at blob boundaries to avoid partial deletions. A blob is pruned only if
-    /// all possible indices in that blob are less than `min`.
+    /// Hide indices below `min` and ignore subsequent puts there until restart.
+    /// The boundary never decreases. Only whole blobs are deleted. On reopen the caller's
+    /// committed bits determine which records in the first retained blob are visible again.
     pub async fn prune(mut self, min: u64) -> Result<Self, Error> {
         self.0 = self.0.prune(min).await?;
         Ok(self)

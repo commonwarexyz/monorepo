@@ -1,6 +1,6 @@
-//! Generational slot storage for a worker's local registrations.
+//! Generational slot storage.
 //!
-//! Removal returns values so callers can drop them outside worker borrows.
+//! Removal returns the value, so the caller decides when to drop it.
 //! Slots with exhausted generations are permanently retired.
 
 /// Generational handle to a slot. A handle stops resolving once its slot is removed.
@@ -22,7 +22,8 @@ struct Slot<T> {
     next_free: Option<usize>,
 }
 
-/// Growable storage accessed only by its owning worker.
+/// Growable storage that gives each value a generational [`Id`] and reuses
+/// vacated slots.
 pub struct Slab<T> {
     /// Every slot ever allocated, live or not.
     slots: Vec<Slot<T>>,
@@ -101,25 +102,22 @@ impl<T> Slab<T> {
         slot.value.as_mut()
     }
 
-    /// Remove a live value, advancing the slot's generation so `id` stops resolving.
+    /// Remove a live value, so that `id` stops resolving. The slot's generation
+    /// advances, or the slot is retired once its generations are exhausted.
     pub fn remove(&mut self, id: Id) -> Option<T> {
         let slot = self.slots.get_mut(id.index as usize)?;
-        if slot.generation != id.generation {
+        if slot.generation != id.generation || slot.value.is_none() {
             return None;
         }
-        let value = slot.value.take()?;
+
         self.len -= 1;
         if let Some(generation) = slot.generation.checked_add(1) {
             slot.generation = generation;
             slot.next_free = self.free;
             self.free = Some(id.index as usize);
         }
-        Some(value)
-    }
 
-    /// Number of live values.
-    pub const fn len(&self) -> usize {
-        self.len
+        slot.value.take()
     }
 
     /// Number of slots, including vacant and retired ones.
@@ -141,6 +139,18 @@ impl<T> Slab<T> {
 pub mod tests {
     use super::*;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    impl<T> Slab<T> {
+        /// Number of live values.
+        pub(crate) const fn len(&self) -> usize {
+            self.len
+        }
+
+        /// Number of slots the slab has storage for.
+        pub(crate) const fn capacity(&self) -> usize {
+            self.slots.capacity()
+        }
+    }
 
     /// Force a live slot's generation so tests can reach exhaustion.
     pub fn set_generation<T>(slab: &mut Slab<T>, id: Id, generation: u64) -> Id {

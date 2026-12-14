@@ -1,14 +1,14 @@
 #[cfg(test)]
-use commonware_cryptography::{ChaCha20Poly1305, Signer};
+use commonware_cryptography::{ChaCha20Poly1305, PublicKey, Signer};
 use commonware_runtime::Quota;
 use commonware_stream::Upgrader;
 #[cfg(test)]
 use commonware_stream::{
     SakeCups,
-    cups::{self, Cups},
+    cups::Cups,
     sake::{self, Sake},
 };
-use commonware_utils::{NZU32, NZUsize};
+use commonware_utils::{NZDuration, NZU32, NZUsize, NonZeroDuration};
 use std::{
     net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
@@ -51,9 +51,10 @@ pub struct Config<U: Upgrader> {
     ///
     /// The largest supported value is [`crate::authenticated::max_size::<U>()`].
     ///
-    /// Sending a larger payload panics. Output from wrappers such as codecs and multiplexers is
-    /// part of the payload and counts toward this limit. A peer that sends a larger payload is
-    /// disconnected.
+    /// [`crate::max_message_size`] computes this value from the largest payload of each component
+    /// that sends on the network. Output from wrappers such as codecs and multiplexers is part of
+    /// the payload and counts toward this limit. Sending a larger payload panics, and a peer that
+    /// sends a larger payload is disconnected.
     ///
     /// Framing and transport overhead are added after this size check and do not count toward
     /// the limit, so the resulting network message will be larger.
@@ -86,15 +87,27 @@ pub struct Config<U: Upgrader> {
     ///
     /// This starts after dialing or accepting the transport connection and bounds how long an
     /// unauthenticated peer can hold it open.
-    pub handshake_timeout: Duration,
+    pub handshake_timeout: NonZeroDuration,
 
     /// Timeout for an outbound dial attempt.
     ///
     /// This bounds address resolution, connection establishment, and the handshake so a
     /// peer reservation cannot be held indefinitely.
-    pub dial_timeout: Duration,
+    pub dial_timeout: NonZeroDuration,
 
     /// Minimum time between connection reservations for a single peer.
+    ///
+    /// Must be longer than the handshake rate limits of the peers
+    /// ([Config::allowed_handshake_rate_per_ip] and [Config::allowed_handshake_rate_per_subnet])
+    /// take to admit the same address again. Take into account that dials vary in the time
+    /// they take to arrive. A slow dial followed by a fast one reaches the peer closer
+    /// together than they were sent:
+    ///
+    /// ```text
+    ///   sent       dial 1 |<--------------- cooldown --------------->| dial 2
+    ///   travels           |-------- slow -------->                   |-> fast
+    ///   arrives                            dial 1 |<------- gap ------>| dial 2
+    /// ```
     pub peer_connection_cooldown: Duration,
 
     /// Maximum number of concurrent handshake attempts allowed.
@@ -113,10 +126,10 @@ pub struct Config<U: Upgrader> {
     ///
     /// This also determines the rate limit for incoming ping messages (one per half this
     /// frequency to account for jitter).
-    pub ping_frequency: Duration,
+    pub ping_frequency: NonZeroDuration,
 
     /// Average frequency at which we make a single dial attempt across all peers.
-    pub dial_frequency: Duration,
+    pub dial_frequency: NonZeroDuration,
 
     /// Number of peer sets to track.
     ///
@@ -140,6 +153,7 @@ impl<U: Upgrader> Config<U> {
         listen: SocketAddr,
         max_peers_per_set: NonZeroUsize,
         max_message_size: u32,
+        mailbox_size: NonZeroUsize,
     ) -> Self {
         Self {
             handshake,
@@ -151,16 +165,16 @@ impl<U: Upgrader> Config<U> {
             bypass_ip_check: false,
             max_message_size,
             max_peers_per_set,
-            mailbox_size: NZUsize!(1_000),
+            mailbox_size,
             send_batch_size: NZUsize!(8),
-            handshake_timeout: Duration::from_secs(5),
-            dial_timeout: Duration::from_secs(15),
+            handshake_timeout: NZDuration!(Duration::from_secs(5)),
+            dial_timeout: NZDuration!(Duration::from_secs(15)),
             peer_connection_cooldown: Duration::from_secs(60),
             max_concurrent_handshakes: NZU32!(512),
             allowed_handshake_rate_per_ip: Quota::with_period(Duration::from_secs(5)).unwrap(), // 1 concurrent handshake per IP
             allowed_handshake_rate_per_subnet: Quota::per_second(NZU32!(64)),
-            ping_frequency: Duration::from_secs(50),
-            dial_frequency: Duration::from_secs(1),
+            ping_frequency: NZDuration!(Duration::from_secs(50)),
+            dial_frequency: NZDuration!(Duration::from_secs(1)),
             tracked_peer_sets: NZUsize!(4),
             block_duration: Duration::from_hours(4),
         }
@@ -178,6 +192,7 @@ impl<U: Upgrader> Config<U> {
         listen: SocketAddr,
         max_peers_per_set: NonZeroUsize,
         max_message_size: u32,
+        mailbox_size: NonZeroUsize,
     ) -> Self {
         Self {
             handshake,
@@ -189,16 +204,16 @@ impl<U: Upgrader> Config<U> {
             bypass_ip_check: false,
             max_message_size,
             max_peers_per_set,
-            mailbox_size: NZUsize!(1_000),
+            mailbox_size,
             send_batch_size: NZUsize!(8),
-            handshake_timeout: Duration::from_secs(5),
-            dial_timeout: Duration::from_secs(15),
+            handshake_timeout: NZDuration!(Duration::from_secs(5)),
+            dial_timeout: NZDuration!(Duration::from_secs(15)),
             peer_connection_cooldown: Duration::from_secs(1),
             max_concurrent_handshakes: NZU32!(1_024),
             allowed_handshake_rate_per_ip: Quota::per_second(NZU32!(16)), // 80 concurrent handshakes per IP
             allowed_handshake_rate_per_subnet: Quota::per_second(NZU32!(128)),
-            ping_frequency: Duration::from_secs(5),
-            dial_frequency: Duration::from_millis(500),
+            ping_frequency: NZDuration!(Duration::from_secs(5)),
+            dial_frequency: NZDuration!(Duration::from_millis(500)),
             tracked_peer_sets: NZUsize!(4),
             block_duration: Duration::from_hours(1),
         }
@@ -206,28 +221,32 @@ impl<U: Upgrader> Config<U> {
 }
 
 #[cfg(test)]
-impl<C: Signer> Config<SakeCups<C, ChaCha20Poly1305>> {
-    pub fn test(signer: C, listen: SocketAddr, max_message_size: u32) -> Self {
+impl<P: PublicKey> Config<SakeCups<P, ChaCha20Poly1305>> {
+    pub fn test<C: Signer<PublicKey = P>>(
+        signer: C,
+        listen: SocketAddr,
+        max_message_size: u32,
+    ) -> Self {
         let mut config = Self::local(
             Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer,
-                    synchrony_bound: Duration::from_secs(5),
-                    max_handshake_age: Duration::from_secs(10),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
+                Sake::new(
+                    signer.public_key(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                )
+                .with(signer, sake::X25519),
             ),
             b"test_namespace",
             listen,
             NZUsize!(32),
             max_message_size,
+            NZUsize!(1_000),
         );
         config.peer_connection_cooldown = Duration::from_millis(250);
         config.allowed_handshake_rate_per_ip = Quota::per_second(NZU32!(128));
         config.allowed_handshake_rate_per_subnet = Quota::per_second(NZU32!(256));
-        config.ping_frequency = Duration::from_secs(1);
-        config.dial_frequency = Duration::from_millis(200);
+        config.ping_frequency = NZDuration!(Duration::from_secs(1));
+        config.dial_frequency = NZDuration!(Duration::from_millis(200));
         config.block_duration = Duration::from_mins(1);
         config
     }

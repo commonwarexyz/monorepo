@@ -7,19 +7,41 @@
 //!   per-subchannel queues.
 //! - Call [MuxHandle::register] to obtain a ([SubSender], [SubReceiver]) pair for that subchannel,
 //!   even if the muxer is already running.
+//!
+//! Each subchannel and the backup queue hold up to [Receiver::capacity] messages. An entire
+//! admitted burst may target one queue. Full queues drop arriving messages so other queues can
+//! continue receiving.
+//!
+//! ```text
+//! Muxed message:
+//! +---------------------------+----------------------------------------------+
+//! | subchannel (varint, 1-10) | payload (wrapped sender's limit less prefix) |
+//! +---------------------------+----------------------------------------------+
+//! ```
+//!
+//! A subchannel payload may be at most the wrapped sender's limit less its prefix. A component that
+//! sends on subchannels of a [Muxer] it owns includes the prefix in its largest payload. An
+//! application that runs a component on a subchannel of a [Muxer] it created passes the component's
+//! largest payload through [prefixed] before sizing the network with
+//! [max_message_size](crate::max_message_size).
 
 use crate::{Channel, CheckedSender, LimitedSender, Message, Receiver, Recipients, Sender};
 use commonware_actor::{Feedback, Unreliable};
-use commonware_codec::{Encode, Error as CodecError, ReadExt, varint::UInt};
-use commonware_cryptography::PublicKey;
+use commonware_codec::{
+    Encode, Error as CodecError, ReadExt,
+    varint::{MAX_U64_VARINT_SIZE, UInt},
+};
 use commonware_macros::select_loop;
 use commonware_runtime::{ContextCell, Handle, IoBuf, IoBufs, Spawner, spawn_cell};
-use commonware_utils::channel::{
-    fallible::FallibleExt,
-    mpsc::{self, error::TrySendError},
-    oneshot,
+use commonware_utils::{
+    Array,
+    channel::{
+        fallible::FallibleExt,
+        mpsc::{self, error::TrySendError},
+        oneshot,
+    },
 };
-use std::{collections::HashMap, fmt::Debug, time::SystemTime};
+use std::{collections::HashMap, fmt::Debug, num::NonZeroUsize, time::SystemTime};
 use thiserror::Error;
 use tracing::debug;
 
@@ -41,53 +63,47 @@ pub fn parse(mut buf: IoBuf) -> Result<(Channel, IoBuf), CodecError> {
 }
 
 /// Control messages for the [Muxer].
-enum Control<P: PublicKey> {
+enum Control<N: Array> {
     Register {
         subchannel: Channel,
-        sender: oneshot::Sender<mpsc::Receiver<Message<P>>>,
+        sender: oneshot::Sender<mpsc::Receiver<Message<N>>>,
     },
     Deregister {
         subchannel: Channel,
     },
 }
 
-/// Routing table mapping each [Channel] to the [mpsc::Sender] for [`Message<P>`].
-type Routes<P> = HashMap<Channel, mpsc::Sender<Message<P>>>;
+/// Routing table mapping each [Channel] to the [mpsc::Sender] for [`Message<N>`].
+type Routes<N> = HashMap<Channel, mpsc::Sender<Message<N>>>;
 
 /// A backup channel response with the [Channel] that wasn't registered and the [Message] received.
-type BackupResponse<P> = (Channel, Message<P>);
+type BackupResponse<N> = (Channel, Message<N>);
 
 /// A multiplexer of p2p channels into subchannels.
 pub struct Muxer<E: Spawner, S: Sender, R: Receiver> {
     context: ContextCell<E>,
     sender: S,
     receiver: R,
-    mailbox_size: usize,
-    control_rx: mpsc::UnboundedReceiver<Control<R::PublicKey>>,
-    routes: Routes<R::PublicKey>,
-    backup: Option<mpsc::Sender<BackupResponse<R::PublicKey>>>,
+    control_rx: mpsc::UnboundedReceiver<Control<R::Name>>,
+    routes: Routes<R::Name>,
+    backup: Option<mpsc::Sender<BackupResponse<R::Name>>>,
 }
 
-impl<E: Spawner, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Muxer<E, S, R> {
+impl<E: Spawner, S: Sender, R: Receiver<Name = S::Name>> Muxer<E, S, R> {
     /// Create a multiplexed wrapper around a [Sender] and [Receiver] pair, and return a ([Muxer],
     /// [MuxHandle]) pair that can be used to register routes dynamically.
-    pub fn new(context: E, sender: S, receiver: R, mailbox_size: usize) -> (Self, MuxHandle<S>) {
-        Self::builder(context, sender, receiver, mailbox_size).build()
+    pub fn new(context: E, sender: S, receiver: R) -> (Self, MuxHandle<S>) {
+        Self::builder(context, sender, receiver).build()
     }
 
     /// Creates a [MuxerBuilder] that can be used to configure and build a [Muxer].
-    pub fn builder(
-        context: E,
-        sender: S,
-        receiver: R,
-        mailbox_size: usize,
-    ) -> MuxerBuilder<E, S, R> {
+    pub fn builder(context: E, sender: S, receiver: R) -> MuxerBuilder<E, S, R> {
         let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let capacity = receiver.capacity();
         let mux = Self {
             context: ContextCell::new(context),
             sender,
             receiver,
-            mailbox_size,
             control_rx,
             routes: HashMap::new(),
             backup: None,
@@ -96,6 +112,7 @@ impl<E: Spawner, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Muxer<E, S, R
         let mux_handle = MuxHandle {
             sender: mux.sender.clone(),
             control_tx,
+            capacity,
         };
 
         MuxerBuilder { mux, mux_handle }
@@ -130,7 +147,7 @@ impl<E: Spawner, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Muxer<E, S, R
                     }
 
                     // Otherwise, create a new subchannel and send the receiver to the caller.
-                    let (tx, rx) = mpsc::channel(self.mailbox_size);
+                    let (tx, rx) = mpsc::channel(self.receiver.capacity().get());
                     self.routes.insert(subchannel, tx);
                     let _ = sender.send(rx);
                 }
@@ -142,11 +159,11 @@ impl<E: Spawner, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Muxer<E, S, R
             // Process network messages.
             message = self.receiver.recv() => {
                 // Decode the message.
-                let (pk, bytes) = message?;
+                let (name, bytes) = message?;
                 let (subchannel, bytes) = match parse(bytes) {
                     Ok(parsed) => parsed,
                     Err(_) => {
-                        debug!(?pk, "invalid message: missing subchannel");
+                        debug!(?name, "invalid message: missing subchannel");
                         continue;
                     }
                 };
@@ -155,7 +172,7 @@ impl<E: Spawner, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Muxer<E, S, R
                 let Some(sender) = self.routes.get_mut(&subchannel) else {
                     // Attempt to use the backup channel if available.
                     if let Some(backup) = &mut self.backup
-                        && let Err(e) = backup.try_send((subchannel, (pk, bytes)))
+                        && let Err(e) = backup.try_send((subchannel, (name, bytes)))
                     {
                         debug!(?subchannel, ?e, "failed to send message to backup channel");
                     }
@@ -167,7 +184,7 @@ impl<E: Spawner, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Muxer<E, S, R
 
                 // Send the message to the subchannel using non-blocking try_send
                 // to avoid head-of-line blocking when one subchannel is slow.
-                if let Err(e) = sender.try_send((pk, bytes)) {
+                if let Err(e) = sender.try_send((name, bytes)) {
                     // Check if the channel is disconnected (receiver dropped)
                     if matches!(e, TrySendError::Closed(_)) {
                         // Remove the route for the subchannel.
@@ -189,7 +206,8 @@ impl<E: Spawner, S: Sender, R: Receiver<PublicKey = S::PublicKey>> Muxer<E, S, R
 #[derive(Clone)]
 pub struct MuxHandle<S: Sender> {
     sender: S,
-    control_tx: mpsc::UnboundedSender<Control<S::PublicKey>>,
+    control_tx: mpsc::UnboundedSender<Control<S::Name>>,
+    capacity: NonZeroUsize,
 }
 
 impl<S: Sender> MuxHandle<S> {
@@ -200,7 +218,7 @@ impl<S: Sender> MuxHandle<S> {
     pub async fn register(
         &mut self,
         subchannel: Channel,
-    ) -> Result<(SubSender<S>, SubReceiver<S::PublicKey>), Error> {
+    ) -> Result<(SubSender<S>, SubReceiver<S::Name>), Error> {
         let (tx, rx) = oneshot::channel();
         self.control_tx
             .send(Control::Register {
@@ -219,6 +237,7 @@ impl<S: Sender> MuxHandle<S> {
                 receiver,
                 control_tx: Some(self.control_tx.clone()),
                 subchannel,
+                capacity: self.capacity,
             },
         ))
     }
@@ -232,12 +251,12 @@ pub struct SubSender<S: Sender> {
 }
 
 impl<S: Sender> LimitedSender for SubSender<S> {
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
     type Checked<'a> = CheckedGlobalSender<'a, S>;
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         self.inner
             .check(recipients)
@@ -246,28 +265,33 @@ impl<S: Sender> LimitedSender for SubSender<S> {
 }
 
 /// Receiver that yields messages for a specific subchannel.
-pub struct SubReceiver<P: PublicKey> {
-    receiver: mpsc::Receiver<Message<P>>,
-    control_tx: Option<mpsc::UnboundedSender<Control<P>>>,
+pub struct SubReceiver<N: Array> {
+    receiver: mpsc::Receiver<Message<N>>,
+    control_tx: Option<mpsc::UnboundedSender<Control<N>>>,
     subchannel: Channel,
+    capacity: NonZeroUsize,
 }
 
-impl<P: PublicKey> Receiver for SubReceiver<P> {
+impl<N: Array> Receiver for SubReceiver<N> {
     type Error = Error;
-    type PublicKey = P;
+    type Name = N;
 
-    async fn recv(&mut self) -> Result<Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<Message<Self::Name>, Self::Error> {
         self.receiver.recv().await.ok_or(Error::RecvFailed)
+    }
+
+    fn capacity(&self) -> NonZeroUsize {
+        self.capacity
     }
 }
 
-impl<P: PublicKey> Debug for SubReceiver<P> {
+impl<N: Array> Debug for SubReceiver<N> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "SubReceiver({})", self.subchannel)
     }
 }
 
-impl<P: PublicKey> Drop for SubReceiver<P> {
+impl<N: Array> Drop for SubReceiver<N> {
     fn drop(&mut self) {
         // Take the control channel to avoid cloning.
         let control_tx = self
@@ -298,7 +322,7 @@ impl<S: Sender> GlobalSender<S> {
     pub fn send(
         &mut self,
         subchannel: Channel,
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
         payload: impl Into<IoBufs> + Send,
         priority: bool,
     ) -> Unreliable<Feedback> {
@@ -310,12 +334,12 @@ impl<S: Sender> GlobalSender<S> {
 }
 
 impl<S: Sender> LimitedSender for GlobalSender<S> {
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
     type Checked<'a> = CheckedGlobalSender<'a, S>;
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         self.inner
             .check(recipients)
@@ -341,9 +365,9 @@ impl<'a, S: Sender> CheckedGlobalSender<'a, S> {
 }
 
 impl<'a, S: Sender> CheckedSender for CheckedGlobalSender<'a, S> {
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         self.inner.recipients()
     }
 
@@ -353,6 +377,12 @@ impl<'a, S: Sender> CheckedSender for CheckedGlobalSender<'a, S> {
         message.prepend(subchannel.encode().into());
         self.inner.send(message, priority)
     }
+}
+
+/// Returns `payload` plus the largest subchannel prefix, so it covers a payload of that size on any
+/// [`Muxer`] subchannel.
+pub const fn prefixed(payload: usize) -> usize {
+    payload + MAX_U64_VARINT_SIZE
 }
 
 /// A generic builder interface.
@@ -381,7 +411,7 @@ impl<E: Spawner, S: Sender, R: Receiver> Builder for MuxerBuilder<E, S, R> {
 impl<E: Spawner, S: Sender, R: Receiver> MuxerBuilder<E, S, R> {
     /// Registers a backup channel with the muxer.
     pub fn with_backup(mut self) -> MuxerBuilderWithBackup<E, S, R> {
-        let (tx, rx) = mpsc::channel(self.mux.mailbox_size);
+        let (tx, rx) = mpsc::channel(self.mux.receiver.capacity().get());
         self.mux.backup = Some(tx);
 
         MuxerBuilderWithBackup {
@@ -407,7 +437,7 @@ impl<E: Spawner, S: Sender, R: Receiver> MuxerBuilder<E, S, R> {
 pub struct MuxerBuilderWithBackup<E: Spawner, S: Sender, R: Receiver> {
     mux: Muxer<E, S, R>,
     mux_handle: MuxHandle<S>,
-    backup_rx: mpsc::Receiver<BackupResponse<R::PublicKey>>,
+    backup_rx: mpsc::Receiver<BackupResponse<R::Name>>,
 }
 
 impl<E: Spawner, S: Sender, R: Receiver> MuxerBuilderWithBackup<E, S, R> {
@@ -428,7 +458,7 @@ impl<E: Spawner, S: Sender, R: Receiver> Builder for MuxerBuilderWithBackup<E, S
     type Output = (
         Muxer<E, S, R>,
         MuxHandle<S>,
-        mpsc::Receiver<BackupResponse<R::PublicKey>>,
+        mpsc::Receiver<BackupResponse<R::Name>>,
     );
 
     fn build(self) -> Self::Output {
@@ -446,7 +476,7 @@ pub struct MuxerBuilderWithGlobalSender<E: Spawner, S: Sender, R: Receiver> {
 impl<E: Spawner, S: Sender, R: Receiver> MuxerBuilderWithGlobalSender<E, S, R> {
     /// Registers a backup channel with the muxer.
     pub fn with_backup(mut self) -> MuxerBuilderAllOpts<E, S, R> {
-        let (tx, rx) = mpsc::channel(self.mux.mailbox_size);
+        let (tx, rx) = mpsc::channel(self.mux.receiver.capacity().get());
         self.mux.backup = Some(tx);
 
         MuxerBuilderAllOpts {
@@ -470,7 +500,7 @@ impl<E: Spawner, S: Sender, R: Receiver> Builder for MuxerBuilderWithGlobalSende
 pub struct MuxerBuilderAllOpts<E: Spawner, S: Sender, R: Receiver> {
     mux: Muxer<E, S, R>,
     mux_handle: MuxHandle<S>,
-    backup_rx: mpsc::Receiver<BackupResponse<R::PublicKey>>,
+    backup_rx: mpsc::Receiver<BackupResponse<R::Name>>,
     global_sender: GlobalSender<S>,
 }
 
@@ -478,7 +508,7 @@ impl<E: Spawner, S: Sender, R: Receiver> Builder for MuxerBuilderAllOpts<E, S, R
     type Output = (
         Muxer<E, S, R>,
         MuxHandle<S>,
-        mpsc::Receiver<BackupResponse<R::PublicKey>>,
+        mpsc::Receiver<BackupResponse<R::Name>>,
         GlobalSender<S>,
     );
 
@@ -498,35 +528,58 @@ mod tests {
     use crate::{
         Manager as _, Provider as _, Recipients,
         simulated::{self, Link, Network, Oracle},
+        utils::mocks::inert_channel,
     };
     use commonware_cryptography::{
         Signer,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_macros::{select, test_traced};
-    use commonware_runtime::{IoBuf, Quota, Runner, Supervisor as _, deterministic};
-    use commonware_utils::{NZUsize, ordered::Set, probability};
-    use std::{
-        num::NonZeroU32,
-        time::{Duration, SystemTime},
-    };
+    use commonware_runtime::{Clock as _, IoBuf, Quota, Runner, Supervisor as _, deterministic};
+    use commonware_utils::{NZU32, NZUsize, Widen, ordered::Set, probability};
+    use std::time::{Duration, SystemTime};
 
     const LINK: Link = Link {
         latency: Duration::from_millis(0),
         jitter: Duration::from_millis(0),
         success_rate: probability!(1.0),
     };
+
+    /// Messages each burst sends per subchannel, and the mock receiver's capacity.
     const CAPACITY: usize = 5usize;
 
-    /// Default rate limit set high enough to not interfere with normal operation
-    const TEST_QUOTA: Quota = Quota::per_second(NonZeroU32::MAX);
+    /// Per-peer rate. Every test sends fewer messages than this burst from one peer.
+    const TEST_QUOTA: Quota = Quota::per_second(NZU32!(32));
+
+    /// Largest payload the simulated network carries.
+    const MAX_SIZE: u32 = 1024 * 1024;
+
+    /// A receiver with an unbounded input queue and a fixed reported capacity.
+    #[derive(Debug)]
+    struct MockReceiver {
+        receiver: mpsc::UnboundedReceiver<Message<PublicKey>>,
+        capacity: NonZeroUsize,
+    }
+
+    impl Receiver for MockReceiver {
+        type Error = Error;
+        type Name = PublicKey;
+
+        async fn recv(&mut self) -> Result<Message<PublicKey>, Error> {
+            self.receiver.recv().await.ok_or(Error::RecvFailed)
+        }
+
+        fn capacity(&self) -> NonZeroUsize {
+            self.capacity
+        }
+    }
 
     /// Start the network and return the oracle.
     fn start_network(context: deterministic::Context) -> Oracle<PublicKey, deterministic::Context> {
         let (network, oracle) = Network::new(
             context.child("network"),
             simulated::Config {
-                max_size: 1024 * 1024,
+                max_size: MAX_SIZE,
                 max_peers_per_set: NZUsize!(2),
                 disconnect_on_block: true,
                 tracked_peer_sets: NZUsize!(1),
@@ -562,17 +615,14 @@ mod tests {
         context: &deterministic::Context,
         oracle: &mut Oracle<PublicKey, deterministic::Context>,
         seed: u64,
-    ) -> (
-        PublicKey,
-        MuxHandle<impl Sender<PublicKey = PublicKey> + use<>>,
-    ) {
+    ) -> (PublicKey, MuxHandle<impl Sender<Name = PublicKey> + use<>>) {
         let pubkey = pk(seed);
         let (sender, receiver) = oracle
             .control(pubkey.clone())
             .register(0, TEST_QUOTA)
             .await
             .unwrap();
-        let (mux, handle) = Muxer::new(context.child("mux"), sender, receiver, CAPACITY);
+        let (mux, handle) = Muxer::new(context.child("mux"), sender, receiver);
         mux.start();
         (pubkey, handle)
     }
@@ -584,7 +634,7 @@ mod tests {
         seed: u64,
     ) -> (
         PublicKey,
-        MuxHandle<impl Sender<PublicKey = PublicKey> + use<>>,
+        MuxHandle<impl Sender<Name = PublicKey> + use<>>,
         mpsc::Receiver<BackupResponse<PublicKey>>,
         GlobalSender<simulated::Sender<PublicKey, deterministic::Context>>,
     ) {
@@ -595,7 +645,7 @@ mod tests {
             .await
             .unwrap();
         let (mux, handle, backup, global_sender) =
-            Muxer::builder(context.child("mux"), sender, receiver, CAPACITY)
+            Muxer::builder(context.child("mux"), sender, receiver)
                 .with_backup()
                 .with_global_sender()
                 .build();
@@ -666,9 +716,9 @@ mod tests {
     struct UnusedCheckedSender;
 
     impl CheckedSender for UnusedCheckedSender {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
-        fn recipients(&self) -> Vec<Self::PublicKey> {
+        fn recipients(&self) -> Vec<Self::Name> {
             unreachable!("rate-limited sender should not produce a checked sender");
         }
 
@@ -678,13 +728,10 @@ mod tests {
     }
 
     impl LimitedSender for RateLimitedSender {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
         type Checked<'a> = UnusedCheckedSender;
 
-        fn check(
-            &mut self,
-            _: Recipients<Self::PublicKey>,
-        ) -> Result<Self::Checked<'_>, SystemTime> {
+        fn check(&mut self, _: Recipients<Self::Name>) -> Result<Self::Checked<'_>, SystemTime> {
             Err(SystemTime::UNIX_EPOCH)
         }
     }
@@ -695,6 +742,56 @@ mod tests {
         let feedback = sender.send(0, Recipients::One(pk(0)), b"rate-limited", false);
         assert_eq!(feedback, Unreliable::Rejected);
         assert!(!feedback.accepted());
+    }
+
+    #[test]
+    fn test_prefixed() {
+        assert_eq!(prefixed(0), 10);
+        assert_eq!(prefixed(1024), 1034);
+        assert_eq!(prefixed(usize::MAX - 10), usize::MAX);
+    }
+
+    #[test]
+    fn test_sub_sender_accepts_limit_less_prefix() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let mut oracle = start_network(context.child("network"));
+
+            let (pk1, mut handle1) = create_peer(&context, &mut oracle, 0).await;
+            let (pk2, mut handle2) = create_peer(&context, &mut oracle, 1).await;
+            link_bidirectional(&mut oracle, pk1.clone(), pk2.clone()).await;
+
+            // Subchannel `u64::MAX` takes the longest prefix.
+            let (_, mut rx) = handle1.register(u64::MAX).await.unwrap();
+            let (mut tx, _) = handle2.register(u64::MAX).await.unwrap();
+
+            // A payload of the network limit less that prefix arrives intact.
+            let size = Widen::<usize>::widen(MAX_SIZE) - MAX_U64_VARINT_SIZE;
+            let payload = IoBuf::from(vec![0; size]);
+            let _ = tx.send(Recipients::One(pk1), payload.clone(), false);
+            let (from, bytes) = rx.recv().await.unwrap();
+            assert_eq!(from, pk2);
+            assert_eq!(bytes, payload);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "message too large")]
+    fn test_sub_sender_panics_above_limit_less_prefix() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let mut oracle = start_network(context.child("network"));
+
+            let (pk1, _) = create_peer(&context, &mut oracle, 0).await;
+            let (_, mut handle2) = create_peer(&context, &mut oracle, 1).await;
+            let (mut tx, _) = handle2.register(u64::MAX).await.unwrap();
+
+            // One byte above the network limit less the longest subchannel prefix exceeds the
+            // limit once prefixed.
+            let size = Widen::<usize>::widen(MAX_SIZE) - MAX_U64_VARINT_SIZE + 1;
+            let payload = vec![0; size];
+            let _ = tx.send(Recipients::One(pk1), payload, false);
+        });
     }
 
     #[test]
@@ -752,31 +849,43 @@ mod tests {
         });
     }
 
+    /// Each subchannel holds the wrapped receiver's capacity and drops messages beyond it without
+    /// blocking the other subchannel.
     #[test_traced]
     fn test_mailbox_capacity_drops_when_full() {
-        // Messages are dropped (not blocked) when a subchannel buffer is full.
-        // This prevents head-of-line blocking where one slow subchannel blocks all others.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            let mut oracle = start_network(context.child("network"));
+            // Subchannels report the capacity of the receiver the muxer wraps.
+            let (tx, receiver) = mpsc::unbounded_channel();
+            let receiver = MockReceiver {
+                receiver,
+                capacity: NZUsize!(CAPACITY),
+            };
+            let (sender, _) = inert_channel([pk(0)]);
+            let (mux, mut handle) = Muxer::new(context.child("mux"), sender, receiver);
+            mux.start();
+            let (_, mut rx1) = handle.register(99).await.unwrap();
+            let (_, mut rx2) = handle.register(100).await.unwrap();
+            assert_eq!(rx1.capacity(), NZUsize!(CAPACITY));
+            assert_eq!(rx2.capacity(), NZUsize!(CAPACITY));
 
-            let (pk1, mut handle1) = create_peer(&context, &mut oracle, 0).await;
-            let (pk2, mut handle2) = create_peer(&context, &mut oracle, 1).await;
-            link_bidirectional(&mut oracle, pk1.clone(), pk2.clone()).await;
+            // Queue twice the capacity for each subchannel before reading either one.
+            for i in 0..CAPACITY * 2 {
+                for subchannel in [99u64, 100] {
+                    let mut frame = UInt(subchannel).encode().to_vec();
+                    frame.push(i as u8);
+                    tx.send((pk(1), IoBuf::from(frame))).unwrap();
+                }
+            }
 
-            // Register the subchannels.
-            let (tx1, _) = handle1.register(99).await.unwrap();
-            let (tx2, _) = handle1.register(100).await.unwrap();
-            let (_, mut rx1) = handle2.register(99).await.unwrap();
-            let (_, mut rx2) = handle2.register(100).await.unwrap();
-
-            // Send 10 messages to each subchannel from pk1 to pk2.
-            // With buffer size of CAPACITY=5, messages beyond that are dropped.
-            send_burst(&mut [tx1, tx2], CAPACITY * 2);
-
-            // Each subchannel should receive up to CAPACITY messages (the rest are dropped).
-            expect_n_messages(&mut rx1, CAPACITY).await;
-            expect_n_messages(&mut rx2, CAPACITY).await;
+            // Each subchannel retains exactly its capacity.
+            for rx in [&mut rx1, &mut rx2] {
+                expect_n_messages(rx, CAPACITY).await;
+                select! {
+                    _ = rx.recv() => panic!("subchannel must hold at most its capacity"),
+                    _ = context.sleep(Duration::from_millis(10)) => {},
+                }
+            }
         });
     }
 
@@ -798,7 +907,7 @@ mod tests {
             let (_, rx1) = handle2.register(99).await.unwrap();
             let (_, mut rx2) = handle2.register(100).await.unwrap();
 
-            // Drop rx1 before any messages are sent - its route is now deregistered.
+            // Drop rx1 before any messages are sent, so its route is deregistered.
             drop(rx1);
 
             // Send messages to both subchannels. Messages to subchannel 99 will be dropped

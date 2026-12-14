@@ -1,52 +1,65 @@
 //! Batch mutation API for Immutable QMDBs.
 
-use super::Immutable;
+use super::Db;
 use crate::{
     Context,
     journal::{authenticated, contiguous::Mutable},
     merkle::{Family, Location, Proof},
     qmdb::{
         Error,
-        any::{ValueEncoding, batch::lookup_sorted},
+        any::batch::PendingRead,
         chain::{self, Bounds, Commitment, Compatible},
         immutable::operation::Operation,
         operation::Key,
+        value::ValueEncoding,
     },
     translator::Translator,
 };
 use commonware_codec::EncodeShared;
-use commonware_cryptography::{Digest, Hasher};
+use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
-use commonware_utils::iter::zip_eq;
+use commonware_utils::{Widen, iter::zip_eq};
+use core::borrow::Borrow;
 use std::{
     collections::BTreeMap,
     iter,
     sync::{Arc, Weak},
 };
 
-type DiffVec<K, F, V> = Vec<(K, DiffEntry<F, V>)>;
-
-/// What happened to a key in this batch.
-#[derive(Clone)]
-pub(crate) struct DiffEntry<F: Family, V> {
-    pub(crate) value: V,
-    pub(crate) loc: Location<F>,
-}
-
-/// Look up `key` in `diff`, ignoring an entry below the inactivity `floor`.
+/// Look up `key`'s value in a batch operation chunk starting at `base`, ignoring a set below
+/// the inactivity `floor`.
 ///
-/// A reopened database indexes only operations at or above its floor, so batch reads skip
-/// entries below the floor to answer alike on every database at the same commitment.
-fn lookup_active<'a, K: Ord, F: Family, V>(
-    diff: &'a [(K, DiffEntry<F, V>)],
+/// Each non-empty immutable batch stores its `Operation::Set` entries in strictly sorted key
+/// order followed by a single `Operation::Commit`. A reopened database indexes only operations
+/// at or above its floor, so batch reads skip entries below `floor` to answer alike on every
+/// database at the same commitment.
+fn lookup_active<'a, F: Family, K: Key, V: ValueEncoding>(
+    base: u64,
+    items: &'a [Operation<F, K, V>],
     key: &K,
     floor: Location<F>,
-) -> Option<&'a DiffEntry<F, V>> {
-    lookup_sorted(diff, key).filter(|entry| entry.loc >= floor)
+) -> Option<&'a V::Value> {
+    let sets = &items[..items.len().saturating_sub(1)];
+    let idx = sets
+        .binary_search_by(|op| {
+            let Operation::Set(k, _) = op else {
+                unreachable!("non-commit immutable batch operation must be a set");
+            };
+            k.cmp(key)
+        })
+        .ok()?;
+    let loc = Location::new(base + Widen::widen(idx));
+    if loc < floor {
+        return None;
+    }
+    let Operation::Set(_, value) = &sets[idx] else {
+        unreachable!("non-commit immutable batch operation must be a set");
+    };
+    Some(value)
 }
 
 /// Result of merkleizing a batch.
-type MerkleizeResult<F, D, K, V, S> = Result<Arc<MerkleizedBatch<F, D, K, V, S>>, Error<F>>;
+type MerkleizeResult<F, H, K, V, S> = Result<Arc<MerkleizedBatch<F, H, K, V, S>>, Error<F>>;
 
 /// A speculative batch of operations whose root digest has not yet been computed, in contrast
 /// to [`MerkleizedBatch`].
@@ -61,6 +74,12 @@ where
     V: ValueEncoding,
     H: Hasher,
 {
+    /// Metadata for this batch's commit.
+    metadata: Option<V::Value>,
+
+    /// Application-declared floor, inherited when this batch is created.
+    inactivity_floor: Location<F>,
+
     /// Authenticated journal batch for computing the speculative Merkle root.
     journal_batch: authenticated::UnmerkleizedBatch<F, H, Operation<F, K, V>, S>,
 
@@ -68,7 +87,7 @@ where
     mutations: BTreeMap<K, V::Value>,
 
     /// Parent batch in the chain. `None` for batches created directly from the DB.
-    parent: Option<Arc<MerkleizedBatch<F, H::Digest, K, V, S>>>,
+    parent: Option<Arc<MerkleizedBatch<F, H, K, V, S>>>,
 
     /// The state immediately before this batch's operations.
     /// This batch's i-th operation lands at location `base.size + i`.
@@ -76,31 +95,37 @@ where
 }
 
 /// Merkleized authenticated-journal batch wrapping an [`Operation`] payload.
-type JournalBatch<F, D, K, V, S> = Arc<authenticated::MerkleizedBatch<F, D, Operation<F, K, V>, S>>;
+type JournalBatch<F, H, K, V, S> = Arc<authenticated::MerkleizedBatch<F, H, Operation<F, K, V>, S>>;
 
 /// A speculative batch of operations whose root digest has been computed, in contrast to
 /// [`UnmerkleizedBatch`]. Reads through it return [`crate::qmdb::Error::StaleRead`] once the
 /// database is at no state of its chain, for example after a sibling or one of its descendants
 /// is applied (see [`crate::qmdb::chain`]).
-#[derive(Clone)]
-pub struct MerkleizedBatch<F: Family, D: Digest, K: Key, V: ValueEncoding, S: Strategy> {
-    /// Authenticated journal batch (Merkle state + local items).
-    pub(super) journal_batch: JournalBatch<F, D, K, V, S>,
-
-    /// This batch's local key-level changes only (not accumulated from ancestors).
-    /// Sorted by key with no duplicates; queried via `lookup_sorted` (binary search).
-    pub(super) diff: Arc<DiffVec<K, F, V::Value>>,
+pub struct MerkleizedBatch<F: Family, H: Hasher, K: Key, V: ValueEncoding, S: Strategy> {
+    /// Authenticated journal batch (Merkle state + local and retained ancestor operations).
+    ///
+    /// Each non-empty chunk stores `Operation::Set` entries in strictly sorted key order
+    /// followed by one `Operation::Commit`, so reads binary-search the chunks and `apply_batch`
+    /// indexes the unapplied ones.
+    pub(super) journal_batch: JournalBatch<F, H, K, V, S>,
 
     /// The parent batch in the chain, if any.
     pub(super) parent: Option<Weak<Self>>,
 
-    /// Arc refs to the diffs of the reachable ancestors, collected during `merkleize()`. Reads
-    /// consult them (see `read_diffs`), and `apply_batch` applies the unapplied ones. 1:1 with
-    /// `bounds.ancestors` (same length, same ordering).
-    pub(super) ancestor_diffs: Vec<Arc<DiffVec<K, F, V::Value>>>,
-
     /// Position and floor bounds for this batch chain.
-    pub(super) bounds: chain::Bounds<F, D>,
+    pub(super) bounds: chain::Bounds<F, H::Digest>,
+}
+
+impl<F: Family, H: Hasher, K: Key, V: ValueEncoding, S: Strategy> Clone
+    for MerkleizedBatch<F, H, K, V, S>
+{
+    fn clone(&self) -> Self {
+        Self {
+            journal_batch: Arc::clone(&self.journal_batch),
+            parent: self.parent.clone(),
+            bounds: self.bounds.clone(),
+        }
+    }
 }
 
 impl<F, H, K, V, S: Strategy> UnmerkleizedBatch<F, H, K, V, S>
@@ -111,23 +136,21 @@ where
     H: Hasher,
     Operation<F, K, V>: EncodeShared,
 {
-    /// Create a batch from the DB (no parent chain).
-    pub(super) fn new<E, C, T>(
-        immutable: &Immutable<F, E, K, V, C, H, T, S>,
-        base: Commitment<F, H::Digest>,
-    ) -> Self
-    where
-        E: Context,
-        C: Mutable<Item = Operation<F, K, V>>,
-        C::Item: EncodeShared,
-        T: Translator,
-    {
-        Self {
-            journal_batch: immutable.journal.new_batch(),
-            mutations: BTreeMap::new(),
-            parent: None,
-            base,
-        }
+    /// Set the metadata recorded in this batch's commit. Defaults to `None` and is not inherited by
+    /// child batches.
+    pub fn with_metadata(mut self, metadata: impl Into<Option<V::Value>>) -> Self {
+        self.metadata = metadata.into();
+        self
+    }
+
+    /// Set the inactivity floor recorded in this batch's commit. Defaults to the database or parent
+    /// batch's floor when the batch is created.
+    ///
+    /// The floor must be at least the parent batch's (or database's) floor and at most this
+    /// batch's commit location. Merkleizing the batch checks both bounds.
+    pub const fn with_inactivity_floor(mut self, floor: Location<F>) -> Self {
+        self.inactivity_floor = floor;
+        self
     }
 
     /// The database boundary for this batch chain.
@@ -141,7 +164,7 @@ where
 
     /// The inactivity floor this batch builds on: its parent's, or `db`'s for a batch with no
     /// parent.
-    fn floor<E, C, T>(&self, db: &Immutable<F, E, K, V, C, H, T, S>) -> Location<F>
+    fn floor<E, C, T>(&self, db: &Db<F, E, K, V, C, H, T, S>) -> Location<F>
     where
         E: Context,
         C: Mutable<Item = Operation<F, K, V>>,
@@ -149,7 +172,7 @@ where
         T: Translator,
     {
         self.parent.as_ref().map_or_else(
-            || db.inactivity_floor_loc(),
+            || db.inactivity_floor(),
             |parent| parent.bounds.inactivity_floor,
         )
     }
@@ -159,8 +182,8 @@ where
     #[allow(clippy::type_complexity)]
     fn compatible<'a, E, C, T>(
         &self,
-        db: &'a Immutable<F, E, K, V, C, H, T, S>,
-    ) -> Result<Compatible<'a, Immutable<F, E, K, V, C, H, T, S>>, Error<F>>
+        db: &'a Db<F, E, K, V, C, H, T, S>,
+    ) -> Result<Compatible<'a, Db<F, E, K, V, C, H, T, S>>, Error<F>>
     where
         E: Context,
         C: Mutable<Item = Operation<F, K, V>>,
@@ -181,7 +204,8 @@ where
         self
     }
 
-    /// Read through: mutations -> ancestor diffs -> database.
+    /// Read through this batch's pending mutations, then the operations its ancestor batches
+    /// retain, newest first, then the database.
     ///
     /// Only operations at or above the inactivity floor this batch builds on are read, so every
     /// database at the same commitment answers alike, however far it has pruned.
@@ -192,7 +216,7 @@ where
     pub async fn get<E, C, T>(
         &self,
         key: &K,
-        db: &Immutable<F, E, K, V, C, H, T, S>,
+        db: &Db<F, E, K, V, C, H, T, S>,
     ) -> Result<Option<V::Value>, Error<F>>
     where
         E: Context,
@@ -206,12 +230,10 @@ where
             return Ok(Some(value.clone()));
         }
         let floor = self.floor(&*db);
-        if let Some(parent) = self.parent.as_ref() {
-            for diff in parent.read_diffs(db.bounds().end) {
-                if let Some(entry) = lookup_active(diff, key, floor) {
-                    return Ok(Some(entry.value.clone()));
-                }
-            }
+        if let Some(parent) = self.parent.as_ref()
+            && let Some(value) = parent.read_value(key, db.bounds().end, floor)
+        {
+            return Ok(Some(value.clone()));
         }
         // Fall through to base DB.
         db.get_from(key, floor).await
@@ -226,8 +248,8 @@ where
     /// Returns [`Error::StaleRead`] if `db` is not at a state of this batch's chain.
     pub async fn get_many<E, C, T>(
         &self,
-        keys: &[&K],
-        db: &Immutable<F, E, K, V, C, H, T, S>,
+        keys: &[impl Borrow<K> + Sync],
+        db: &Db<F, E, K, V, C, H, T, S>,
     ) -> Result<Vec<Option<V::Value>>, Error<F>>
     where
         E: Context,
@@ -240,38 +262,39 @@ where
             return Ok(Vec::new());
         }
         let floor = self.floor(&*db);
+        if self.mutations.is_empty() && self.parent.is_none() {
+            return db.get_many_from(keys, floor).await;
+        }
 
-        let mut results: Vec<Option<V::Value>> = Vec::with_capacity(keys.len());
-        let mut db_indices = Vec::new();
-        let mut db_keys = Vec::new();
+        let mut results: Vec<Option<V::Value>> = vec![None; keys.len()];
+        let mut unresolved = Vec::new();
+        let db_size = db.bounds().end;
+        let mut consulted = None;
 
-        for (i, key) in keys.iter().enumerate() {
+        for (slot, key) in keys.iter().enumerate() {
+            let key = key.borrow();
             // Check local mutations.
-            if let Some(value) = self.mutations.get(*key) {
-                results.push(Some(value.clone()));
+            if let Some(value) = self.mutations.get(key) {
+                results[slot] = Some(value.clone());
                 continue;
             }
 
-            // Check the parent's retained diff chain.
-            if let Some(entry) = self.parent.as_ref().and_then(|parent| {
-                parent
-                    .read_diffs(db.bounds().end)
-                    .find_map(|diff| lookup_active(diff, *key, floor))
-            }) {
-                results.push(Some(entry.value.clone()));
+            // Check the parent's retained operation chunks.
+            if let Some(parent) = self.parent.as_ref()
+                && let Some(value) = parent.read_value_cached(key, db_size, floor, &mut consulted)
+            {
+                results[slot] = Some(value.clone());
                 continue;
             }
 
             // Need DB fallthrough.
-            db_indices.push(i);
-            db_keys.push(*key);
-            results.push(None);
+            unresolved.push(PendingRead { slot, key });
         }
 
-        if !db_keys.is_empty() {
-            let db_results = db.get_many_from(&db_keys, floor).await?;
-            for (slot, value) in zip_eq(db_indices, db_results) {
-                results[slot] = value;
+        if !unresolved.is_empty() {
+            let db_results = db.get_many_from(&unresolved, floor).await?;
+            for (pending, value) in zip_eq(unresolved, db_results) {
+                results[pending.slot] = value;
             }
         }
 
@@ -280,30 +303,28 @@ where
 
     /// Resolve mutations into operations and return a merkleized batch.
     ///
-    /// `inactivity_floor` declares that all operations before this location are inactive. It must
-    /// be at least the floor this batch builds on (its parent's, or the database's) and at most
-    /// this batch's own commit location.
+    /// The commit records the batch's inactivity floor (see [`Self::with_inactivity_floor`]), which
+    /// declares every operation before it inactive.
     ///
     /// # Errors
     ///
     /// - Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
     ///   unapplied ancestor was dropped.
     /// - Returns [`Error::FloorRegressed`] if `inactivity_floor` is below the floor this batch
-    ///   builds on, and [`Error::FloorBeyondSize`] if it is past the commit location.
+    ///   builds on, and [`Error::FloorBeyondCommit`] if it is past the commit location.
     #[tracing::instrument(name = "qmdb.immutable.batch.merkleize", level = "info", skip_all)]
-    #[allow(clippy::type_complexity)]
     pub async fn merkleize<E, C, T>(
-        self,
-        db: &Immutable<F, E, K, V, C, H, T, S>,
-        metadata: Option<V::Value>,
-        inactivity_floor: Location<F>,
-    ) -> MerkleizeResult<F, H::Digest, K, V, S>
+        mut self,
+        db: &Db<F, E, K, V, C, H, T, S>,
+    ) -> MerkleizeResult<F, H, K, V, S>
     where
         E: Context,
         C: Mutable<Item = Operation<F, K, V>>,
         C::Item: EncodeShared,
         T: Translator,
     {
+        let metadata = self.metadata.take();
+        let inactivity_floor = self.inactivity_floor;
         let base = self.base.size;
 
         let live_ancestors: Vec<_> =
@@ -315,27 +336,19 @@ where
         );
 
         // Compute the batch chain bounds.
-        let mut ancestor_diffs = Vec::new();
-        let mut ancestors = Vec::new();
-        for batch in &live_ancestors {
-            ancestor_diffs.push(Arc::clone(&batch.diff));
-            ancestors.push(batch.commitment());
-        }
+        let ancestors: Vec<_> = live_ancestors
+            .iter()
+            .map(|batch| batch.commitment())
+            .collect();
         let db = chain::merkleizable(db, db.commitment(), boundary, ancestors.iter().copied())?;
         let start_floor = self.floor(&*db);
 
         // Build operations: one Set per key, then Commit. `self.mutations` is a BTreeMap, so
-        // iteration yields keys in sorted order, which `diff` relies on for binary search.
+        // iteration yields keys in sorted order, which speculative reads rely on for binary search.
         let mut ops: Vec<Operation<F, K, V>> = Vec::with_capacity(self.mutations.len() + 1);
-        let mut diff: DiffVec<K, F, V::Value> = Vec::with_capacity(self.mutations.len());
-
         for (key, value) in self.mutations {
-            let loc = base + ops.len() as u64;
-            ops.push(Operation::Set(key.clone(), value.clone()));
-            diff.push((key, DiffEntry { value, loc }));
+            ops.push(Operation::Set(key, value));
         }
-        assert!(diff.is_sorted_by(|a, b| a.0 < b.0));
-
         ops.push(Operation::Commit(metadata, inactivity_floor));
 
         let total_size = base + ops.len() as u64;
@@ -349,36 +362,52 @@ where
             .merkleize(self.journal_batch, ops, inactive_peaks)
             .await?;
 
-        // Hold ancestor batches until the journal has captured their operations and nodes.
-        drop(live_ancestors);
-
-        Ok(Arc::new(MerkleizedBatch {
+        let batch = MerkleizedBatch {
             journal_batch: journal,
-            diff: Arc::new(diff),
             parent: self.parent.as_ref().map(Arc::downgrade),
-            ancestor_diffs,
             bounds: chain::Bounds {
                 base: self.base,
                 db: boundary,
-                tip: Commitment::new(total_size, root),
+                tip: Commitment {
+                    size: total_size,
+                    root,
+                },
                 ancestors,
                 inactivity_floor,
             },
-        }))
+        };
+
+        // Reads and `apply_batch` inspect the operation chunks the journal batch collected when it
+        // was merkleized above.
+        if let Some(oldest) = live_ancestors.last() {
+            let (base, _) = batch
+                .chunks()
+                .last()
+                .expect("a batch retains its own operations");
+            assert!(
+                base <= *oldest.bounds.base.size,
+                "retained ancestors must have retained operations"
+            );
+        }
+
+        // Hold ancestor batches until the journal has captured their operations and nodes.
+        drop(live_ancestors);
+
+        Ok(Arc::new(batch))
     }
 }
 
-impl<F: Family, D: Digest, K: Key, V: ValueEncoding, S: Strategy> MerkleizedBatch<F, D, K, V, S>
+impl<F: Family, H: Hasher, K: Key, V: ValueEncoding, S: Strategy> MerkleizedBatch<F, H, K, V, S>
 where
     Operation<F, K, V>: EncodeShared,
 {
     /// Return the speculative root.
-    pub const fn root(&self) -> D {
+    pub const fn root(&self) -> H::Digest {
         self.bounds.tip.root
     }
 
     /// Return the [`Bounds`] of the batch.
-    pub const fn bounds(&self) -> &Bounds<F, D> {
+    pub const fn bounds(&self) -> &Bounds<F, H::Digest> {
         &self.bounds
     }
 
@@ -393,28 +422,28 @@ where
 
     /// Inclusion proof for the operations returned by [`Self::operations`], anchored at
     /// this batch's tip. The pair verifies against [`Self::root`] via
-    /// [`crate::qmdb::verify_proof`]. Together with [`Self::pinned_nodes`] they verify via
-    /// [`crate::qmdb::verify_proof_and_pinned_nodes`].
+    /// [`crate::qmdb::ProofExt::verify`]. Together with [`Self::pinned_nodes`] they verify via
+    /// [`crate::qmdb::ProofExt::verify_with_pinned_nodes`].
     ///
-    /// Nodes of unapplied ancestors are read through the chain, so those ancestors must still be
-    /// held. Nodes below the chain are read from `db`'s [Merkle store][crate::merkle::mem::Mem],
-    /// which retains them at least until this batch's changes are flushed (by a commit or sync
-    /// after apply).
+    /// Nodes appended by unapplied ancestors come from the records this batch retained when it
+    /// was merkleized. Nodes below the chain are read from `db`'s
+    /// [Merkle store][crate::merkle::mem::Mem], which retains them at least until this batch's
+    /// changes are flushed after apply, by a commit, a sync, a start_sync, or a prune that raises
+    /// the pruning boundary.
     ///
     /// # Errors
     ///
     /// Returns [`Error::StaleRead`] if `db` is not at a state of this batch's chain,
-    /// [`crate::merkle::Error::ElementPruned`] if a required node has been pruned or belongs to a
-    /// dropped unapplied ancestor, and [`crate::merkle::Error::Empty`] if the batch has no
-    /// operations (such as a batch from [`Immutable::to_batch`]).
-    pub fn proof<E, C, H, T>(
+    /// [`crate::merkle::Error::ElementPruned`] if a required node has been pruned, and
+    /// [`crate::merkle::Error::Empty`] if the batch has no operations (such as a batch from
+    /// [`Db::to_batch`]).
+    pub fn proof<E, C, T>(
         &self,
-        db: &Immutable<F, E, K, V, C, H, T, S>,
-    ) -> Result<Proof<F, D>, Error<F>>
+        db: &Db<F, E, K, V, C, H, T, S>,
+    ) -> Result<Proof<F, H::Digest>, Error<F>>
     where
         E: Context,
         C: Mutable<Item = Operation<F, K, V>>,
-        H: Hasher<Digest = D>,
         T: Translator,
     {
         let db = self.bounds.compatible(db, db.commitment())?;
@@ -427,26 +456,25 @@ where
     /// The Merkle frontier at the first operation returned by [`Self::operations`]
     /// ([`Family::nodes_to_pin`]), which lets a consumer holding only this batch's base rebuild
     /// compact state and replay the operations. The operations, [`Self::proof`], and pinned
-    /// nodes verify against [`Self::root`] via [`crate::qmdb::verify_proof_and_pinned_nodes`].
+    /// nodes verify against [`Self::root`] via [`crate::qmdb::ProofExt::verify_with_pinned_nodes`].
     ///
-    /// Nodes of unapplied ancestors are read through the chain, so those ancestors must still be
-    /// held. Nodes below the chain are read from `db`'s [Merkle store][crate::merkle::mem::Mem],
-    /// which retains them at least until this batch's changes are flushed (by a commit or sync
-    /// after apply).
+    /// Nodes appended by unapplied ancestors come from the records this batch retained when it
+    /// was merkleized. Nodes below the chain are read from `db`'s
+    /// [Merkle store][crate::merkle::mem::Mem], which retains them at least until this batch's
+    /// changes are flushed after apply, by a commit, a sync, a start_sync, or a prune that raises
+    /// the pruning boundary.
     ///
     /// # Errors
     ///
     /// Returns [`Error::StaleRead`] if `db` is not at a state of this batch's chain, and
-    /// [`crate::merkle::Error::ElementPruned`] if a required node has been pruned or belongs to a
-    /// dropped unapplied ancestor.
-    pub fn pinned_nodes<E, C, H, T>(
+    /// [`crate::merkle::Error::ElementPruned`] if a required node has been pruned.
+    pub fn pinned_nodes<E, C, T>(
         &self,
-        db: &Immutable<F, E, K, V, C, H, T, S>,
-    ) -> Result<Vec<D>, Error<F>>
+        db: &Db<F, E, K, V, C, H, T, S>,
+    ) -> Result<Vec<H::Digest>, Error<F>>
     where
         E: Context,
         C: Mutable<Item = Operation<F, K, V>>,
-        H: Hasher<Digest = D>,
         T: Translator,
     {
         let db = self.bounds.compatible(db, db.commitment())?;
@@ -455,38 +483,112 @@ where
             .map_err(Into::into)
     }
 
-    /// Yield this batch's diff, then the ancestor diffs a read consults before a compatible
-    /// database at `db_size` operations: each reachable or unapplied ancestor's, newest first.
-    ///
-    /// The walk ends at the first ancestor that is both unreachable and applied. The database
-    /// holds that ancestor's writes and every older layer's. A reachable applied ancestor stays in
-    /// the walk so its writes resolve from memory. The batch keeps every retained diff, because a
-    /// bounded initialization can make those layers unapplied again.
-    fn read_diffs(
+    /// The retained operation chunks newest first, each with the location of its first
+    /// operation: this batch's own operations, then each retained ancestor's.
+    fn chunks(&self) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
+        let mut base = *self.bounds.tip.size;
+        iter::once(self.journal_batch.items())
+            .chain(self.journal_batch.ancestor_items.iter().rev())
+            .map(move |items| {
+                base -= Widen::widen(items.len());
+                (base, items.as_slice())
+            })
+    }
+
+    /// Yield the retained operation chunks whose end location exceeds `min_end`, newest first.
+    pub(super) fn chunks_above(
+        &self,
+        min_end: u64,
+    ) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
+        self.chunks()
+            .take_while(move |(base, items)| base + Widen::widen(items.len()) > min_end)
+    }
+
+    /// Yield the unapplied operation chunks for a compatible database at `db_size`, newest first.
+    pub(super) fn unapplied_chunks(
         &self,
         db_size: Location<F>,
-    ) -> impl Iterator<Item = &[(K, DiffEntry<F, V::Value>)]> {
+    ) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
+        self.chunks_above(*db_size)
+    }
+
+    /// The operation chunks a read consults before a compatible database at `db_size`, newest
+    /// first: this batch's own, then each ancestor's that ends above both `floor` and the recorded
+    /// database boundary. The chunks stop at the first ancestor that is both unreachable and
+    /// applied, because the database holds its writes and every older layer's. A reachable applied
+    /// ancestor's chunk is still consulted, so its writes resolve from memory.
+    ///
+    /// The ancestor links are followed only as the chunks are yielded, at most one link past the
+    /// last, so a read that stops at its first match walks no further.
+    pub(super) fn read_chunks(
+        &self,
+        db_size: Location<F>,
+        floor: Location<F>,
+    ) -> impl Iterator<Item = (u64, &[Operation<F, K, V>])> {
+        let lowest_end = (*self.bounds.db.size).max(*floor);
         let mut reachable = iter::once_with(|| self.ancestors()).flatten();
-        iter::once(self.diff.as_slice()).chain(
-            self.ancestor_diffs
-                .iter()
-                .zip(&self.bounds.ancestors)
-                .take_while(move |(_, state)| reachable.next().is_some() || state.size > db_size)
-                .map(|(diff, _)| diff.as_slice()),
-        )
+        let mut states = self.bounds.ancestors.iter().peekable();
+        let mut chunks = self.chunks();
+        let own = chunks.next();
+        own.into_iter()
+            .chain(chunks.take_while(move |(base, items)| {
+                let end = base + Widen::widen(items.len());
+                if end <= lowest_end {
+                    return false;
+                }
+
+                // Ancestors that end below this chunk are left for the next. `reachable` advances
+                // once per ancestor state, so it is consulted before the size check.
+                while let Some(state) = states.next_if(|state| *state.size >= end) {
+                    if reachable.next().is_none() && state.size <= db_size {
+                        return false;
+                    }
+                }
+                true
+            }))
+    }
+
+    /// The value set for `key`, at or above `floor`, in the chunks [`Self::read_chunks`] yields.
+    fn read_value(&self, key: &K, db_size: Location<F>, floor: Location<F>) -> Option<&V::Value> {
+        self.read_chunks(db_size, floor)
+            .find_map(|(base, items)| lookup_active(base, items, key, floor))
+    }
+
+    /// Like [`Self::read_value`], for reads that share `db_size` and `floor`.
+    ///
+    /// This batch's own chunk is searched before the ancestors are walked, so a key this batch
+    /// sets costs no walk. `consulted` holds the number of chunks [`Self::read_chunks`] yields once
+    /// a read has counted them, so the reads that share it walk at most once.
+    fn read_value_cached(
+        &self,
+        key: &K,
+        db_size: Location<F>,
+        floor: Location<F>,
+        consulted: &mut Option<usize>,
+    ) -> Option<&V::Value> {
+        let mut chunks = self.chunks();
+        let (base, items) = chunks.next().expect("a batch has its own operation chunk");
+        lookup_active(base, items, key, floor).or_else(|| {
+            let consulted =
+                *consulted.get_or_insert_with(|| self.read_chunks(db_size, floor).count());
+            chunks
+                .take(consulted - 1)
+                .find_map(|(base, items)| lookup_active(base, items, key, floor))
+        })
     }
 
     /// Iterate over ancestor batches (parent first, then grandparent, etc.).
-    pub(super) fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, D, K, V, S> {
-        chain::ancestors(self.parent.clone(), |batch| batch.parent.as_ref())
+    pub(super) fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, H, K, V, S> {
+        chain::ancestors(self.parent.as_ref(), |batch| batch.parent.as_ref())
     }
 
     /// The [`Commitment`] this batch commits to.
-    pub(super) const fn commitment(&self) -> Commitment<F, D> {
+    pub(super) const fn commitment(&self) -> Commitment<F, H::Digest> {
         self.bounds.tip
     }
 
-    /// Read through: local diff -> ancestor diffs -> database.
+    /// Read through this batch's operations, then the operations its ancestor batches retain,
+    /// newest first, then the database.
     ///
     /// Only operations at or above this batch's inactivity floor are read, so every database at
     /// the same commitment answers alike, however far it has pruned.
@@ -494,24 +596,21 @@ where
     /// # Errors
     ///
     /// Returns [`Error::StaleRead`] if `db` is not at a state of this batch's chain.
-    pub async fn get<E, C, H, T>(
+    pub async fn get<E, C, T>(
         &self,
         key: &K,
-        db: &Immutable<F, E, K, V, C, H, T, S>,
+        db: &Db<F, E, K, V, C, H, T, S>,
     ) -> Result<Option<V::Value>, Error<F>>
     where
         E: Context,
         C: Mutable<Item = Operation<F, K, V>>,
         C::Item: EncodeShared,
-        H: Hasher<Digest = D>,
         T: Translator,
     {
         let db = self.bounds.compatible(db, db.commitment())?;
         let floor = self.bounds.inactivity_floor;
-        for diff in self.read_diffs(db.bounds().end) {
-            if let Some(entry) = lookup_active(diff, key, floor) {
-                return Ok(Some(entry.value.clone()));
-            }
+        if let Some(value) = self.read_value(key, db.bounds().end, floor) {
+            return Ok(Some(value.clone()));
         }
         db.get_from(key, floor).await
     }
@@ -523,16 +622,15 @@ where
     /// # Errors
     ///
     /// Returns [`Error::StaleRead`] if `db` is not at a state of this batch's chain.
-    pub async fn get_many<E, C, H, T>(
+    pub async fn get_many<E, C, T>(
         &self,
-        keys: &[&K],
-        db: &Immutable<F, E, K, V, C, H, T, S>,
+        keys: &[impl Borrow<K> + Sync],
+        db: &Db<F, E, K, V, C, H, T, S>,
     ) -> Result<Vec<Option<V::Value>>, Error<F>>
     where
         E: Context,
         C: Mutable<Item = Operation<F, K, V>>,
         C::Item: EncodeShared,
-        H: Hasher<Digest = D>,
         T: Translator,
     {
         let db = self.bounds.compatible(db, db.commitment())?;
@@ -541,29 +639,26 @@ where
         }
         let floor = self.bounds.inactivity_floor;
 
-        let mut results: Vec<Option<V::Value>> = Vec::with_capacity(keys.len());
-        let mut db_indices = Vec::new();
-        let mut db_keys = Vec::new();
+        let mut results: Vec<Option<V::Value>> = vec![None; keys.len()];
+        let mut unresolved = Vec::new();
+        let db_size = db.bounds().end;
+        let mut consulted = None;
 
-        for (i, key) in keys.iter().enumerate() {
-            if let Some(entry) = self
-                .read_diffs(db.bounds().end)
-                .find_map(|diff| lookup_active(diff, *key, floor))
-            {
-                results.push(Some(entry.value.clone()));
+        for (slot, key) in keys.iter().enumerate() {
+            let key = key.borrow();
+            if let Some(value) = self.read_value_cached(key, db_size, floor, &mut consulted) {
+                results[slot] = Some(value.clone());
                 continue;
             }
 
             // Need DB fallthrough.
-            db_indices.push(i);
-            db_keys.push(*key);
-            results.push(None);
+            unresolved.push(PendingRead { slot, key });
         }
 
-        if !db_keys.is_empty() {
-            let db_results = db.get_many_from(&db_keys, floor).await?;
-            for (slot, value) in zip_eq(db_indices, db_results) {
-                results[slot] = value;
+        if !unresolved.is_empty() {
+            let db_results = db.get_many_from(&unresolved, floor).await?;
+            for (pending, value) in zip_eq(unresolved, db_results) {
+                results[pending.slot] = value;
             }
         }
 
@@ -578,20 +673,19 @@ where
     /// A child can be created from a stale parent. While the database is at none of the chain's
     /// states, the child's reads return [`Error::StaleRead`], and merkleizing it returns
     /// [`Error::StaleBatch`].
-    pub fn new_batch<H>(self: &Arc<Self>) -> UnmerkleizedBatch<F, H, K, V, S>
-    where
-        H: Hasher<Digest = D>,
-    {
+    pub fn new_batch(self: &Arc<Self>) -> UnmerkleizedBatch<F, H, K, V, S> {
         UnmerkleizedBatch {
-            journal_batch: self.journal_batch.new_batch::<H>(),
+            journal_batch: self.journal_batch.new_batch(),
             mutations: BTreeMap::new(),
             parent: Some(Arc::clone(self)),
+            metadata: None,
+            inactivity_floor: self.bounds.inactivity_floor,
             base: self.commitment(),
         }
     }
 }
 
-impl<F, E, K, V, C, H, T, S> Immutable<F, E, K, V, C, H, T, S>
+impl<F, E, K, V, C, H, T, S> Db<F, E, K, V, C, H, T, S>
 where
     F: Family,
     E: Context,
@@ -603,14 +697,47 @@ where
     T: Translator,
     S: Strategy,
 {
+    /// Create a new speculative batch of operations with this database as its parent.
+    pub fn new_batch(&self) -> UnmerkleizedBatch<F, H, K, V, S> {
+        UnmerkleizedBatch {
+            journal_batch: self.journal.new_batch(),
+            mutations: BTreeMap::new(),
+            parent: None,
+            metadata: None,
+            inactivity_floor: self.inactivity_floor_loc,
+            base: self.commitment(),
+        }
+    }
+
     /// Create an initial [`MerkleizedBatch`] from the DB's current state.
-    pub fn to_batch(&self) -> Arc<MerkleizedBatch<F, H::Digest, K, V, S>> {
+    pub fn to_batch(&self) -> Arc<MerkleizedBatch<F, H, K, V, S>> {
         Arc::new(MerkleizedBatch {
             journal_batch: self.journal.to_merkleized_batch(),
-            diff: Arc::new(Vec::new()),
             parent: None,
-            ancestor_diffs: Vec::new(),
             bounds: chain::Bounds::from_db(self.commitment(), self.inactivity_floor_loc),
         })
+    }
+}
+
+impl<F: Family, H: Hasher, K: Key, V: ValueEncoding, S: Strategy> crate::qmdb::sync::MerkleizedBatch
+    for MerkleizedBatch<F, H, K, V, S>
+where
+    Operation<F, K, V>: EncodeShared,
+{
+    type Family = F;
+    type Digest = H::Digest;
+
+    fn root(&self) -> H::Digest {
+        self.root()
+    }
+
+    fn target(&self) -> crate::qmdb::sync::Target<F, H::Digest> {
+        crate::qmdb::sync::Target {
+            root: self.root(),
+            range: commonware_utils::non_empty_range!(
+                self.bounds.inactivity_floor,
+                self.bounds.tip.size
+            ),
+        }
     }
 }

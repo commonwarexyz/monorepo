@@ -6,8 +6,8 @@ use commonware_runtime::{
     BLOB_PAGE_SIZE, Blob, BufMut, Error as RError, Handle, IoBufMut, ReadOptions, WriteOptions,
     telemetry::metrics::{Counter, Gauge, GaugeExt, MetricsExt as _},
 };
-use commonware_utils::{Span, Widen};
-use futures::{FutureExt as _, future::try_join_all};
+use commonware_utils::{Span, Widen, futures::try_join_all};
+use futures::FutureExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tracing::{debug, warn};
 
@@ -101,7 +101,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
         let (left_blob, left_len) = context.open(&cfg.partition, BLOB_NAMES[0]).await?;
         let (right_blob, right_len) = context.open(&cfg.partition, BLOB_NAMES[1]).await?;
 
-        // Find latest blob (check which includes a hash of the other). Syncs alternate copies
+        // Find latest blob (the one with the higher version). Syncs alternate copies
         // and drain the previous sync first, so at most one copy is ever mid-write: both copies
         // failing validation is corruption, and adopting a fresh store would mask it.
         let left = Self::load(&cfg.codec_config, 0, left_blob, left_len).await?;
@@ -203,20 +203,21 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
 
         // Extract data
         //
-        // If the checksum is correct, we assume data is correctly packed and we don't perform
-        // length checks on the cursor.
+        // A valid checksum does not guarantee that values obey the caller's codec bounds.
         let mut data = BTreeMap::new();
         let mut lengths = HashMap::new();
         let mut cursor = u64::SIZE;
+        let corrupt = |error: commonware_codec::Error| {
+            Error::Corruption(format!("unable to decode metadata entry: {error}"))
+        };
         while cursor < checksum_index {
             // Read key
-            let key =
-                K::read(&mut Copying(&bytes[cursor..])).expect("unable to read key from blob");
+            let key = K::read(&mut Copying(&bytes[cursor..checksum_index])).map_err(corrupt)?;
             cursor += key.encode_size();
 
             // Read value
-            let value = V::read_cfg(&mut Copying(&bytes[cursor..]), codec_config)
-                .expect("unable to read value from blob");
+            let value = V::read_cfg(&mut Copying(&bytes[cursor..checksum_index]), codec_config)
+                .map_err(corrupt)?;
             lengths.insert(key.clone(), Info::new(cursor, value.encode_size()));
             cursor += value.encode_size();
             data.insert(key, value);

@@ -3,11 +3,13 @@
 //! This crate provides a collection of runtimes that can be used to execute
 //! asynchronous tasks in a variety of ways. For production use, the `tokio`
 //! module provides a runtime backed by [Tokio](https://tokio.rs). On Linux, the
-//! `iouring` feature enables a single-threaded runtime backed by io_uring that
-//! drives tasks and I/O together on the calling thread. The `mimalloc` feature
-//! exports mimalloc's allocator statistics as runtime metrics when the process's
-//! global allocator is `commonware_allocator::mimalloc::MiMalloc`. For testing
-//! and simulation, the `deterministic` module provides a runtime that allows for
+//! `iouring` module provides a runtime backed by io_uring. Each worker in its
+//! pool drives its tasks and I/O together on its own ring, and the first runs
+//! on the calling thread. The `mimalloc` feature exports mimalloc's allocator
+//! statistics as runtime metrics when the process's global allocator is
+//! `commonware_allocator::mimalloc::MiMalloc`, and the `bcmalloc` feature does
+//! the same for `commonware_allocator::bcmalloc::Bcmalloc`. For testing and
+//! simulation, the `deterministic` module provides a runtime that allows for
 //! deterministic execution of tasks (given a fixed seed).
 //!
 //! # Terminology
@@ -43,7 +45,7 @@ stability_scope!(ALPHA {
 stability_scope!(ALPHA, cfg(not(target_arch = "wasm32")) {
     pub mod benchmarks;
 });
-stability_scope!(ALPHA, cfg(all(target_os = "linux", feature = "iouring")) {
+stability_scope!(ALPHA, cfg(target_os = "linux") {
     pub mod iouring;
 });
 stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
@@ -55,8 +57,6 @@ stability_scope!(BETA {
     use commonware_macros::select;
     use commonware_parallel::Rayon;
     use futures::FutureExt as _;
-    /// Re-export of [governor::Quota] for rate limiting configuration.
-    pub use governor::Quota;
     use std::{
         future::Future,
         io::Error as IoError,
@@ -68,11 +68,16 @@ stability_scope!(BETA {
     pub(crate) use telemetry::metrics::{METRICS_PREFIX, child_label, prefixed_name};
     use thiserror::Error;
 
+    mod limiter;
+    pub use limiter::{KeyedRateLimiter, Quota, RateLimiter};
+
     pub mod iobuf;
     pub use iobuf::{Builder as IoBufsBuilder, IoBuf, IoBufMut, IoBufs, IoBufsMut};
 
     pub mod utils;
     pub use utils::*;
+
+    pub use storage::Removal;
 
     pub mod telemetry;
 
@@ -409,6 +414,25 @@ stability_scope!(BETA {
         ///
         /// Child tasks should assume they start from a clean configuration without needing to inspect how their
         /// parent was configured.
+        ///
+        /// # Thread Safety
+        ///
+        /// The task's future must be [`Send`].
+        ///
+        /// ```compile_fail
+        /// use commonware_runtime::{deterministic, Runner, Spawner};
+        /// use std::rc::Rc;
+        ///
+        /// let executor = deterministic::Runner::default();
+        /// executor.start(|context| async move {
+        ///     // An `Rc` held across an await keeps the task's future from being `Send`.
+        ///     context.spawn(|_| async move {
+        ///         let shared = Rc::new(());
+        ///         std::future::ready(()).await;
+        ///         drop(shared);
+        ///     });
+        /// });
+        /// ```
         fn spawn<F, Fut, T>(self, f: F) -> Handle<T>
         where
             Self: Sized,
@@ -492,42 +516,12 @@ stability_scope!(BETA {
         fn encode(&self) -> String;
     }
 
-    /// A direct (non-keyed) rate limiter using the provided [governor::clock::Clock] `C`.
-    ///
-    /// This is a convenience type alias for creating single-entity rate limiters.
-    /// For per-key rate limiting, use [KeyedRateLimiter].
-    pub type RateLimiter<C> = governor::RateLimiter<
-        governor::state::NotKeyed,
-        governor::state::InMemoryState,
-        C,
-        governor::middleware::NoOpMiddleware<<C as governor::clock::Clock>::Instant>,
-    >;
-
-    /// A rate limiter keyed by `K` using the provided [governor::clock::Clock] `C`.
-    ///
-    /// This is a convenience type alias for creating per-peer rate limiters
-    /// using governor's [HashMapStateStore].
-    ///
-    /// [HashMapStateStore]: governor::state::keyed::HashMapStateStore
-    pub type KeyedRateLimiter<K, C> = governor::RateLimiter<
-        K,
-        governor::state::keyed::HashMapStateStore<K>,
-        C,
-        governor::middleware::NoOpMiddleware<<C as governor::clock::Clock>::Instant>,
-    >;
-
     /// Interface that any task scheduler must implement to provide
     /// time-based operations.
     ///
     /// It is necessary to mock time to provide deterministic execution
     /// of arbitrary tasks.
-    pub trait Clock:
-        governor::clock::Clock<Instant = SystemTime>
-        + governor::clock::ReasonablyRealtime
-        + Send
-        + Sync
-        + 'static
-    {
+    pub trait Clock: Send + Sync + 'static {
         /// Returns the current time.
         fn current(&self) -> SystemTime;
 
@@ -683,8 +677,8 @@ stability_scope!(BETA {
 
     /// Interface to interact with storage.
     ///
-    /// To support storage implementations that enable concurrent reads and
-    /// writes, blobs are responsible for maintaining synchronization.
+    /// Blobs can be read and written concurrently. The Concurrency section of [Blob] describes
+    /// what such reads observe.
     ///
     /// Storage can be backed by a local filesystem, cloud storage, etc.
     ///
@@ -703,18 +697,32 @@ stability_scope!(BETA {
     ///
     /// Dropping an operation's future does not guarantee cancellation: the
     /// operation may still complete, and later operations may observe its
-    /// effect.
+    /// effect. Leaving the future of an open, a scan, or a removal unpolled
+    /// must not hold up the directory operations ordered behind it.
     ///
     /// Runtimes must ensure that no operation issued by a previous run against
     /// the same storage is still in flight when a new run begins.
     ///
-    /// # Partition Names
+    /// # Names
     ///
     /// Partition names must be non-empty and contain only ASCII alphanumeric
-    /// characters, dashes (`-`), or underscores (`_`). Names containing other
-    /// characters (e.g., `/`, `.`, spaces) will return an error. On case-insensitive
+    /// characters, dashes (`-`), or underscores (`_`). An empty partition name or one
+    /// containing other characters (e.g., `/`, `.`, spaces) returns
+    /// [Error::PartitionNameInvalid], which takes precedence over the length and
+    /// empty-blob-name checks below when a request violates both. On case-insensitive
     /// filesystems, partition names that differ only by letter case must not both
     /// be used.
+    ///
+    /// Blob names are non-empty byte strings. Passing `None` to [Storage::remove] removes the
+    /// entire partition.
+    ///
+    /// A partition name can have at most 255 bytes and a blob name at most 127 bytes. Partition
+    /// syntax is checked first, returning [Error::PartitionNameInvalid]. An open, remove, or scan
+    /// given an empty blob name or a name beyond these limits returns [Error::Io] with
+    /// [std::io::ErrorKind::InvalidInput] before changing the namespace.
+    ///
+    /// An open that fails while creating a blob can leave an empty partition or a blob file
+    /// visible to [Storage::scan] behind.
     pub trait Storage: Send + Sync + 'static {
         /// The readable/writeable storage buffer that can be opened by this Storage.
         type Blob: Blob;
@@ -757,12 +765,26 @@ stability_scope!(BETA {
         /// Blobs are versioned. If the blob's version is not in `versions`, returns
         /// [Error::BlobVersionMismatch]. `versions` must be non-empty.
         ///
+        /// Creation uses the highest version in `versions`. Reopening a blob keeps the version
+        /// recorded in its header.
+        ///
         /// # Layout
         ///
         /// New blobs are created with the latest layout allowed by the runtime. Reopening an
         /// existing blob honors the layout recorded in its header when the runtime's
         /// configured layout range allows it, and returns [Error::BlobLayoutMismatch]
         /// otherwise.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::BlobAlreadyOpen`] if a handle to the blob is still alive,
+        /// [`Error::BlobVersionMismatch`] or [`Error::BlobLayoutMismatch`] if the existing header
+        /// is outside the allowed ranges, [`Error::BlobCorrupt`] if the header is invalid,
+        /// [`Error::PartitionNameInvalid`] if the partition name has disallowed characters,
+        /// [`Error::PartitionCreationFailed`] if creating the partition directory fails,
+        /// [`Error::BlobOpenFailed`] / [`Error::BlobResizeFailed`] / [`Error::BlobSyncFailed`]
+        /// if opening or initializing the blob fails, or [`Error::Io`] for out-of-range name
+        /// lengths or header/metadata I/O errors.
         ///
         /// # Returns
         ///
@@ -778,29 +800,147 @@ stability_scope!(BETA {
         ///
         /// If no `name` is provided, the entire partition is removed.
         ///
-        /// An Ok result indicates the blob is durably removed.
+        /// An Ok result indicates the blob is durably removed. It does not indicate that the
+        /// blob's physical resources have been reclaimed (see Reclamation below).
         ///
         /// # Read-after-remove
         ///
         /// Removal unlinks the blob's name but does not invalidate previously opened handles:
         /// they remain fully readable until dropped, whether the blob was removed by name or by
-        /// removing its entire partition. This includes bytes written but never synced. Physical
-        /// resources are reclaimed once the last handle is dropped.
+        /// removing its entire partition. This includes bytes written but never synced.
         ///
         /// Re-opening a removed blob's name creates a new, independent blob; handles opened
         /// before the removal continue to observe the removed blob's contents.
         ///
-        /// Mutating a removed blob (e.g. via [`Blob::write_at`], [`Blob::resize`], or
-        /// [`Blob::sync`]) is unspecified: implementations may succeed or return an error.
+        /// # Write-after-remove
+        ///
+        /// A handle opened before the removal still takes mutations. [`Blob::write_at`] without
+        /// [`WriteOptions::SYNC`] and [`Blob::resize`] act on the removed blob as they do on a
+        /// stored one, and reads through the handle and its shared owners observe them.
+        ///
+        /// Nothing written to a removed blob can become durable. The removal may cause
+        /// [`Blob::sync`], [`Blob::start_sync`] and [`Blob::write_at`] with [`WriteOptions::SYNC`]
+        /// to return [`Error::BlobMissing`]. Other errors, such as I/O failures, can still
+        /// propagate from them. A write that succeeds or returns [`Error::BlobMissing`] leaves its
+        /// bytes visible through the handle and its shared owners. A write whose offsets
+        /// [`Blob::write_at`] rejects returns [`Error::OffsetOverflow`] instead, as it does on a
+        /// stored blob.
+        ///
+        /// # Reclamation
+        ///
+        /// A removed blob keeps its physical resources at least until its last handle is
+        /// dropped. An implementation may finish reclaiming them after the removal has
+        /// returned, so a successful removal does not mean the blob's space is available
+        /// again.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::PartitionMissing`] if `name` is `None` and the partition does not
+        /// exist. Returns [`Error::BlobMissing`] if `name` is `Some` and no such blob is stored,
+        /// whether or not its partition exists. Returns [`Error::Io`] with the operating system's
+        /// error if removing the entry fails for another reason, or [`Error::BlobOpenFailed`] /
+        /// [`Error::BlobSyncFailed`] if making the removal durable fails.
         fn remove(
             &self,
             partition: &str,
             name: Option<&[u8]>,
         ) -> impl Future<Output = Result<(), Error>> + Send;
 
-        /// Return all blobs in a given partition.
+        /// Return the names of all blobs in a given partition, in unspecified order.
+        ///
+        /// An empty partition returns an empty list.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::PartitionMissing`] if the partition does not exist,
+        /// [`Error::PartitionCorrupt`] if the partition contains a non-file entry or a
+        /// non-canonical UTF-8 filename (regular entries with undecodable non-UTF-8 names are
+        /// ignored), [`Error::Io`] with the operating system's error if listing the partition
+        /// fails, or [`Error::BlobOpenFailed`] / [`Error::BlobSyncFailed`] if synchronizing the
+        /// partition directory fails.
         fn scan(&self, partition: &str)
         -> impl Future<Output = Result<Vec<Vec<u8>>, Error>> + Send;
+
+        /// Submit a batch removing each `(partition, name)` blob in order, returning once it is
+        /// queued with a [Removal] that completes once every blob is removed or one removal has
+        /// failed.
+        ///
+        /// Each removal is durable before the next begins, so a crash leaves a prefix of
+        /// `removals` removed. A failure stops the batch, and the [Removal] reports it. A
+        /// [Removal] that reports success means every removal of the batch is durable, so an
+        /// implementation over a file system must not complete it on unlink alone. The removals
+        /// run whether or not the [Removal] is polled, and dropping it does not cancel them.
+        ///
+        /// As with [Self::remove], the [Removal] may complete before the blobs' physical
+        /// resources are reclaimed.
+        ///
+        /// The `(partition, name)` pairs of a batch must be distinct. A repeated pair normally
+        /// fails the batch with [Error::BlobMissing] at its second removal, but if the blob is
+        /// created again in between, that removal deletes the new blob. An empty batch names no
+        /// partition and removes nothing. It completes with `after`'s result, so it acts as a
+        /// barrier for that lineage.
+        ///
+        /// A batch naming an invalid partition (see Partition Names) fails at submission. Its
+        /// [Removal] reports [Error::PartitionNameInvalid] without waiting for `after`, and no
+        /// blob of the batch is removed.
+        ///
+        /// # Ordering
+        ///
+        /// Directory operations on one partition submitted through one storage instance
+        /// ([Self::open_versioned], [Self::scan], [Self::remove], and [Self::start_remove_many])
+        /// execute in submission order. A batch naming several partitions is ordered in each of
+        /// them, and operations on different partitions are ordered only through `after`. An
+        /// implementation may order more strictly.
+        ///
+        /// This method submits its batch before it returns, so an operation whose call begins
+        /// after the return observes the whole batch in every partition it names. Other operations
+        /// are submitted when they begin waiting for their turn, which may be later than their
+        /// first poll, so across tasks only an operation started after another call has returned
+        /// is ordered after it. An implementation may submit a batch's removals one at a time, as
+        /// the default does, so an operation overlapping a pending call may observe part of the
+        /// batch.
+        ///
+        /// # Shutdown
+        ///
+        /// A batch still waiting for its turn when the runtime shuts down may be abandoned, leaving
+        /// its blobs in place as a crash would. Its [Removal] then reports [Error::Closed]. A batch
+        /// whose call has returned its [Removal] and that has started completes before shutdown
+        /// finishes. A call dropped before it returns, such as one in a task aborted at shutdown,
+        /// may leave a prefix of its batch removed and the rest in place. A process that needs the
+        /// removals before it exits awaits the [Removal].
+        ///
+        /// # Lineage
+        ///
+        /// When `after` is given, the batch waits for it before removing anything, removes nothing
+        /// unless it completed successfully, and otherwise fails with its error. `after` may come
+        /// from batches submitted through this or another storage instance, but the batches it
+        /// covers must not depend on this one. While `after` is pending, this batch waits, and
+        /// later directory operations through this instance may wait behind it.
+        ///
+        /// The default implementation checks every partition name, waits for `after`, then
+        /// removes each blob with [Self::remove] before returning a finished [Removal].
+        // Submission returns a separately awaitable completion.
+        #[allow(clippy::async_yields_async)]
+        fn start_remove_many(
+            &self,
+            removals: Vec<(String, Vec<u8>)>,
+            after: Option<Removal>,
+        ) -> impl Future<Output = Removal> + Send {
+            async move {
+                let result = async {
+                    crate::storage::validate_removals(&removals)?;
+                    if let Some(after) = after {
+                        after.await?;
+                    }
+                    for (partition, name) in removals {
+                        self.remove(&partition, Some(&name)).await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                Removal::ready(result)
+            }
+        }
     }
 
     /// Options that alter one [`Blob::read_at`], [`Blob::read_at_buf`], or [`Blob::read_many`]
@@ -813,9 +953,11 @@ stability_scope!(BETA {
     impl ReadOptions {
         /// Advise that data brought in by this read need not remain in the OS page cache.
         ///
-        /// This is a best-effort performance hint for callers that retain the data or
-        /// do not expect to read it again soon. Implementations may ignore it, and it
-        /// does not guarantee that the range is absent from the OS page cache.
+        /// This is a best-effort performance hint for callers that retain the data or do not
+        /// expect to read it again soon. Implementations may ignore it, and it does not
+        /// guarantee that the range is absent from the OS page cache. Honoring it can make
+        /// reads of cached or recently written data slower, and the returned buffers may be
+        /// views of a larger block-aligned allocation.
         pub const DONT_CACHE: Self = Self(1 << 0);
 
         /// Return whether all of `options` are set.
@@ -853,7 +995,7 @@ stability_scope!(BETA {
     pub struct WriteOptions(u8);
 
     impl WriteOptions {
-        /// Durably persist the submitted bytes before returning.
+        /// Make the submitted bytes durable before the write returns successfully.
         ///
         /// This is not a durability barrier for earlier writes without
         /// [`WriteOptions::SYNC`] or earlier [`Blob::resize`] calls.
@@ -895,9 +1037,6 @@ stability_scope!(BETA {
 
     /// Interface to read and write to a blob.
     ///
-    /// To support blob implementations that enable concurrent reads and
-    /// writes, blobs are responsible for maintaining synchronization.
-    ///
     /// A blob represents one open. Opening it again while it is alive fails unless the
     /// blob was removed since, see [`Storage::open_versioned`]. Wrap the blob in an [Arc]
     /// to share access to that open.
@@ -908,14 +1047,67 @@ stability_scope!(BETA {
     ///
     /// # Durability
     ///
-    /// After a crash, a write not covered by a completed [`Blob::sync`] may be torn: any
-    /// subset of its bytes may be durable. Bytes outside the written range remain
-    /// unchanged.
-    #[allow(clippy::len_without_is_empty)]
+    /// On a stored blob (see [`Storage::remove`]), a successful write with
+    /// [`WriteOptions::SYNC`] makes its submitted bytes durable, and a successful [`Blob::sync`]
+    /// or a successful result from a [`Blob::start_sync`] handle makes every write and resize
+    /// that completed before the sync was requested durable. Concurrent or later mutations can
+    /// still overwrite or truncate those bytes.
+    ///
+    /// After a crash, a write without either guarantee may be torn: any subset of its bytes
+    /// may be durable. Bytes outside the written range remain unchanged, except that a gap the
+    /// write created past the end of the blob may read as zeros.
+    ///
+    /// # Failures
+    ///
+    /// A read, write, or open-time header/metadata operation that the operating system fails
+    /// returns [`Error::Io`] with its error, except that header creation may return
+    /// [`Error::BlobResizeFailed`] or [`Error::BlobSyncFailed`]. A resize returns
+    /// [`Error::BlobResizeFailed`] with the operating system's error. A [`Blob::sync`] or
+    /// [`Blob::start_sync`] that the operating system fails returns [`Error::BlobSyncFailed`],
+    /// and a write with [`WriteOptions::SYNC`] whose sync fails returns [`Error::BlobSyncFailed`]
+    /// or [`Error::Io`]. Operations that fail without an operating system error (such as
+    /// cancellation, a zero-progress write, or a closed worker) may return [`Error::ReadFailed`],
+    /// [`Error::WriteFailed`], or [`Error::Closed`].
+    ///
+    /// A write or resize that fails with an error other than [`Error::OffsetOverflow`] may have
+    /// changed the blob. A failed [`Blob::sync`], [`Blob::start_sync`] or write with
+    /// [`WriteOptions::SYNC`] may also make later durable writes, syncs and opens of the blob
+    /// fail.
+    ///
+    /// # Concurrency
+    ///
+    /// A read observes every write and resize that completed before the read began. A read
+    /// that overlaps a write or resize is not an atomic snapshot and may observe different
+    /// stages of that mutation. The ranges of one batched read are not a snapshot either.
+    /// Callers that need a stable view must synchronize mutations with their reads or read
+    /// only immutable ranges.
+    ///
+    /// Mutations that are pending at the same time may take effect in any order, regardless of
+    /// the order in which they were called. To order an operation after a mutation, await the
+    /// mutation first. A mutation whose future was dropped before it completed may still take
+    /// effect after later operations complete, including a later [`Blob::sync`]. Opening the
+    /// blob again after every handle to this open is dropped waits for such a mutation to finish
+    /// (see [`Storage`]).
+    ///
+    /// # Offsets
+    ///
+    /// A blob stores its data after a header whose size its [`BlobLayout`] sets. An offset a blob
+    /// can have is one that is at most `i64::MAX`, the largest file offset, once the header size
+    /// is added to it. An offset that passes this check need not fit in the backend's storage.
     pub trait Blob: Send + Sync + 'static {
         /// Read exactly `len` bytes at `offset` into caller-provided buffers.
         ///
         /// Returns the same buffers with their chunk layout preserved.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::OffsetOverflow`] if `len` exceeds what a buffer can hold, or if `len`
+        /// is not zero and the range's end is not an offset a blob can have, even if the range
+        /// also ends past the end of the blob. A zero-length read only requires `offset` plus the
+        /// header size to fit in `u64`.
+        ///
+        /// Otherwise returns [`Error::BlobInsufficientLength`] if `len` is not zero and the range
+        /// ends past the end of the blob.
         ///
         /// # Panics
         ///
@@ -931,6 +1123,13 @@ stability_scope!(BETA {
         /// Read exactly `len` bytes at `offset`.
         ///
         /// To reuse a buffer(s), use [`Blob::read_at_buf`].
+        ///
+        /// The read may allocate `len` bytes before it finds the end of the blob, so bound
+        /// lengths taken from untrusted input.
+        ///
+        /// # Errors
+        ///
+        /// Fails as [`Blob::read_at_buf`] does.
         fn read_at(
             &self,
             offset: u64,
@@ -944,6 +1143,13 @@ stability_scope!(BETA {
         /// Without an error, every range is yielded exactly once. An error need not identify the
         /// ranges it affects, and those ranges may never be yielded, so treat any error as failing
         /// the call. Reads may begin before the stream is polled and continue after it is dropped.
+        ///
+        /// # Errors
+        ///
+        /// A range fails as it does for [`Blob::read_at_buf`]. When several ranges fail, the error
+        /// of any of them may be the one returned. A batch can also fail with
+        /// [`Error::OffsetOverflow`] when the buffer for all of its ranges cannot be one
+        /// allocation.
         fn read_many(
             &self,
             ranges: &[(u64, usize)],
@@ -954,11 +1160,11 @@ stability_scope!(BETA {
 
         /// Request the `len` bytes at `offset` of every `(offset, len)` range in `ranges`.
         ///
-        /// Awaiting this future waits until the runtime accepts responsibility for
-        /// the reads. Dropping the returned [`Handle`] abandons them: unlike a sync, a read
-        /// may be cancelled or left to finish. Awaiting that handle yields the bytes of every
-        /// range, in range order. Any error fails the whole read, as it does for
-        /// [`Blob::read_many`].
+        /// Awaiting this future waits until the runtime accepts responsibility for the reads.
+        /// They then proceed whether or not the returned [`Handle`] is polled. Dropping the
+        /// handle abandons them, and unlike a sync, an abandoned read may be cancelled or left to
+        /// finish. Awaiting the handle yields the bytes of every range, in range order. Any error
+        /// fails the whole read, as it does for [`Blob::read_many`].
         fn start_read_many(
             &self,
             ranges: &[(u64, usize)],
@@ -969,7 +1175,15 @@ stability_scope!(BETA {
 
         /// Write every remaining byte in `bufs` to the blob at `offset`.
         ///
-        /// The buffers are treated as one logical byte sequence in chunk order.
+        /// The buffers are treated as one logical byte sequence in chunk order. An empty write
+        /// changes nothing, even past the end of the blob, and is not a durability barrier,
+        /// whatever the options. A non-empty write that starts past the end of the blob extends
+        /// it, and the gap reads as zeros.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::OffsetOverflow`] if `offset` is not an offset a blob can have, or if
+        /// the write is not empty and its end is not one.
         fn write_at(
             &self,
             offset: u64,
@@ -980,7 +1194,12 @@ stability_scope!(BETA {
         /// Resize the blob to the given length.
         ///
         /// If the length is greater than the current length, the blob is extended with zeros.
-        /// If the length is less than the current length, the blob is resized.
+        /// If the length is less than the current length, the blob is truncated.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`Error::OffsetOverflow`] before changing the blob if `len` is not an offset a
+        /// blob can have.
         fn resize(&self, len: u64) -> impl Future<Output = Result<(), Error>> + Send;
 
         /// Make every write and resize that completed before this call durable.
@@ -990,7 +1209,7 @@ stability_scope!(BETA {
         ///
         /// Awaiting this future waits until the runtime accepts responsibility for
         /// the sync. It continues even if the returned [`Handle`] is dropped.
-        /// Awaiting that handle waits for the same durability guarantee as [`Blob::sync`].
+        /// A successful result from that handle gives the same guarantee as [`Blob::sync`].
         fn start_sync(&self) -> impl Future<Output = Handle<()>> + Send;
     }
 
@@ -1093,10 +1312,13 @@ stability_scope!(BETA {
         bufs.into_iter().map(|buf| buf.ok_or(Error::ReadFailed)).collect()
     }
 
-    /// Join the handles of reads started one range at a time into one [`Blob::start_read_many`]
-    /// handle.
+    /// Join reads started one range at a time into one [`Blob::start_read_many`] handle that
+    /// awaits them in range order.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn join_reads(reads: Vec<Handle<IoBufsMut>>) -> Handle<Vec<IoBufsMut>> {
+    pub(crate) fn join_reads<F>(reads: Vec<F>) -> Handle<Vec<IoBufsMut>>
+    where
+        F: Future<Output = Result<IoBufsMut, Error>> + Send + 'static,
+    {
         Handle::from_future(async move {
             let mut bufs = Vec::with_capacity(reads.len());
             for read in reads {
@@ -1239,10 +1461,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_error_future<R: Runner>(#[case] runner: R) {
         #[allow(clippy::unused_async)]
         async fn error_future() -> Result<&'static str, &'static str> {
@@ -1255,10 +1474,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_handle_can_use_futures_pool<R: Runner>(#[case] runner: R) {
         runner.start(|_| async move {
             let mut pool = FuturesPool::<Result<(), Error>>::default();
@@ -1270,10 +1486,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_clock_sleep<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Clock,
@@ -1293,10 +1506,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_clock_sleep_until<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Clock + Metrics,
@@ -1315,10 +1525,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_clock_sleep_until_far_future<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Clock,
@@ -1333,10 +1540,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_clock_timeout<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Clock,
@@ -1368,10 +1572,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_clock_futures_move_between_tasks<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Clock,
@@ -1422,10 +1623,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_root_finishes<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner,
@@ -1442,10 +1640,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_spawn_after_abort<R>(#[case] runner: R)
     where
         R: Runner,
@@ -1472,10 +1667,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_spawn_abort<R: Runner>(
         #[case] runner: R,
         #[values(
@@ -1509,12 +1701,9 @@ mod tests {
         deterministic::Config::default().with_catch_panics(true)
     ))]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     #[case::tokio_caught(tokio::Runner::new(tokio::Config::default().with_catch_panics(true)))]
-    #[cfg_attr(all(target_os = "linux", feature = "iouring"), case::iouring_caught(iouring::Runner::new(iouring::Config::default().with_catch_panics(true))))]
+    #[cfg_attr(target_os = "linux", case::iouring_caught(iouring::Runner::new(iouring::Config::default().with_catch_panics(true))))]
     #[should_panic(expected = "blah")]
     fn test_panic_aborts_root<R: Runner>(#[case] runner: R) {
         let result: Result<(), Error> = runner.start(|_| async move {
@@ -1526,10 +1715,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     #[should_panic(expected = "blah")]
     fn test_panic_aborts_spawn<R: Runner>(#[case] runner: R)
     where
@@ -1552,7 +1738,7 @@ mod tests {
         deterministic::Config::default().with_catch_panics(true)
     ))]
     #[case::tokio(tokio::Runner::new(tokio::Config::default().with_catch_panics(true)))]
-    #[cfg_attr(all(target_os = "linux", feature = "iouring"), case::iouring(iouring::Runner::new(iouring::Config::default().with_catch_panics(true))))]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::new(iouring::Config::default().with_catch_panics(true))))]
     fn test_panic_aborts_spawn_caught<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Clock,
@@ -1569,10 +1755,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     #[should_panic(expected = "boom")]
     fn test_multiple_panics<R: Runner>(#[case] runner: R)
     where
@@ -1601,7 +1784,7 @@ mod tests {
         deterministic::Config::default().with_catch_panics(true)
     ))]
     #[case::tokio(tokio::Runner::new(tokio::Config::default().with_catch_panics(true)))]
-    #[cfg_attr(all(target_os = "linux", feature = "iouring"), case::iouring(iouring::Runner::new(iouring::Config::default().with_catch_panics(true))))]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::new(iouring::Config::default().with_catch_panics(true))))]
     fn test_multiple_panics_caught<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Clock,
@@ -1627,10 +1810,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_select<R: Runner>(#[case] runner: R) {
         runner.start(|_| async move {
             // Test first branch
@@ -1662,10 +1842,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_select_loop<R: Runner>(#[case] runner: R)
     where
         R::Context: Clock,
@@ -1715,10 +1892,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_duplicate_open_returns_error<R: Runner>(#[case] runner: R)
     where
         R::Context: Storage,
@@ -1805,16 +1979,15 @@ mod tests {
         });
     }
 
+    /// `counts_batches` is set for runtimes whose context forwards
+    /// [Storage::start_remove_many] to storage that counts removal batches.
     #[rstest]
-    #[case::deterministic(deterministic::Runner::default())]
-    #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
-    fn test_storage_operations<R: Runner>(#[case] runner: R)
+    #[case::deterministic(deterministic::Runner::default(), false)]
+    #[case::tokio(tokio::Runner::default(), true)]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default(), true))]
+    fn test_storage_operations<R: Runner>(#[case] runner: R, #[case] counts_batches: bool)
     where
-        R::Context: Storage,
+        R::Context: Storage + Metrics,
     {
         runner.start(|context| async move {
             let partition = "test_partition";
@@ -1884,6 +2057,35 @@ mod tests {
                 .expect("Failed to scan partition");
             assert!(!blobs.contains(&name.to_vec()));
 
+            // Remove a batch of blobs and keep the one it does not name
+            for name in [b"blob_a", b"blob_b", b"blob_c"] {
+                drop(
+                    context
+                        .open(partition, name)
+                        .await
+                        .expect("Failed to open blob"),
+                );
+            }
+            let batch = vec![
+                (partition.to_string(), b"blob_a".to_vec()),
+                (partition.to_string(), b"blob_c".to_vec()),
+            ];
+            context
+                .start_remove_many(batch, None)
+                .await
+                .await
+                .expect("Failed to remove batch");
+            let blobs = context
+                .scan(partition)
+                .await
+                .expect("Failed to scan partition");
+            assert_eq!(blobs, vec![b"blob_b".to_vec()]);
+            if counts_batches {
+                let encoded = context.encode();
+                let submitted = "storage_removals_submitted_total 1";
+                assert!(encoded.contains(submitted), "{encoded}");
+            }
+
             // Remove the partition
             context
                 .remove(partition, None)
@@ -1899,10 +2101,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_blob_read_write<R: Runner>(#[case] runner: R)
     where
         R::Context: Storage,
@@ -1964,10 +2163,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_blob_resize<R: Runner>(#[case] runner: R)
     where
         R::Context: Storage,
@@ -2041,10 +2237,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_many_partition_read_write<R: Runner>(#[case] runner: R)
     where
         R::Context: Storage,
@@ -2097,10 +2290,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_blob_read_past_length<R: Runner>(#[case] runner: R)
     where
         R::Context: Storage,
@@ -2117,7 +2307,7 @@ mod tests {
 
             // Read data past file length (empty file)
             let result = blob.read_at(0, 10, ReadOptions::default()).await;
-            assert!(result.is_err());
+            assert!(matches!(result, Err(Error::BlobInsufficientLength)));
 
             // Write data to the blob
             let data = b"Hello, Storage!".to_vec();
@@ -2127,17 +2317,14 @@ mod tests {
 
             // Read data past file length (non-empty file)
             let result = blob.read_at(0, 20, ReadOptions::default()).await;
-            assert!(result.is_err());
+            assert!(matches!(result, Err(Error::BlobInsufficientLength)));
         })
     }
 
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_blob_shared_concurrent_read<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Storage + Metrics,
@@ -2210,10 +2397,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_shutdown<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Metrics + Clock,
@@ -2249,10 +2433,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_shutdown_multiple_signals<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Metrics + Clock,
@@ -2307,10 +2488,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_shutdown_timeout<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Metrics + Clock,
@@ -2340,10 +2518,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_shutdown_multiple_stop_calls<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Metrics + Clock,
@@ -2409,10 +2584,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_unfulfilled_shutdown<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Metrics,
@@ -2436,10 +2608,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_spawn_dedicated<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner,
@@ -2453,10 +2622,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_spawn<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Clock,
@@ -2498,10 +2664,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_spawn_abort_on_parent_abort<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Clock,
@@ -2540,10 +2703,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_spawn_abort_on_parent_completion<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Clock,
@@ -2579,10 +2739,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_spawn_cascading_abort<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Clock,
@@ -2661,10 +2818,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_child_survives_sibling_completion<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Clock,
@@ -2726,10 +2880,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_spawn_clone_chain<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Clock,
@@ -2786,10 +2937,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_spawn_sparse_clone_chain<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Clock,
@@ -2830,10 +2978,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_spawn_blocking<R: Runner>(
         #[case] runner: R,
         #[values(Execution::Shared(true), Execution::Dedicated)] execution: Execution,
@@ -2855,10 +3000,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     #[should_panic(expected = "blocking task panicked")]
     fn test_spawn_blocking_panic<R: Runner>(
         #[case] runner: R,
@@ -2887,7 +3029,7 @@ mod tests {
         deterministic::Config::default().with_catch_panics(true)
     ))]
     #[case::tokio(tokio::Runner::new(tokio::Config::default().with_catch_panics(true)))]
-    #[cfg_attr(all(target_os = "linux", feature = "iouring"), case::iouring(iouring::Runner::new(iouring::Config::default().with_catch_panics(true))))]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::new(iouring::Config::default().with_catch_panics(true))))]
     fn test_spawn_blocking_panic_caught<R: Runner>(
         #[case] runner: R,
         #[values(Execution::Shared(true), Execution::Dedicated)] execution: Execution,
@@ -2910,10 +3052,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_circular_reference_prevents_cleanup<R: Runner>(#[case] runner: R) {
         runner.start(|_| async move {
             // Setup tracked resource
@@ -2971,10 +3110,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_late_waker<R: Runner>(#[case] runner: R)
     where
         R::Context: Metrics + Spawner,
@@ -3041,10 +3177,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_factory_panic_finishes_running_metric<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Metrics,
@@ -3072,10 +3205,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_metrics<R: Runner>(#[case] runner: R)
     where
         R::Context: Metrics,
@@ -3113,10 +3243,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_metrics_with_attribute<R: Runner>(#[case] runner: R)
     where
         R::Context: Metrics,
@@ -3193,10 +3320,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_metrics_attribute_with_nested_label<R: Runner>(#[case] runner: R)
     where
         R::Context: Metrics,
@@ -3246,10 +3370,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_metrics_attributes_isolated_between_contexts<R: Runner>(#[case] runner: R)
     where
         R::Context: Metrics,
@@ -3308,10 +3429,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_metrics_spawn_attribute_cardinality<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Metrics + Clock,
@@ -3394,10 +3512,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_metrics_attributes_sorted_deterministically<R: Runner>(#[case] runner: R)
     where
         R::Context: Metrics,
@@ -3419,7 +3534,7 @@ mod tests {
             let _requests = ctx_ab.register("requests", "help", c1.clone());
             c1.inc();
 
-            // Register via second context - same attributes, different metric
+            // Register via second context: same attributes, different metric
             let c2 = Counter::<u64>::default();
             let _errors = ctx_ba.register("errors", "help", c2.clone());
             c2.inc();
@@ -3448,10 +3563,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_metrics_nested_labels_with_attributes<R: Runner>(#[case] runner: R)
     where
         R::Context: Metrics,
@@ -3558,10 +3670,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_metrics_family_with_attributes<R: Runner>(#[case] runner: R)
     where
         R::Context: Metrics,
@@ -3661,10 +3770,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_register_and_encode<R: Runner>(#[case] runner: R)
     where
         R::Context: Metrics,
@@ -3687,10 +3793,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_register_drop_removes_metrics<R: Runner>(#[case] runner: R)
     where
         R::Context: Metrics,
@@ -3730,10 +3833,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_register_with_attributes<R: Runner>(#[case] runner: R)
     where
         R::Context: Metrics,
@@ -3789,10 +3889,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_reregister_after_drop<R: Runner>(#[case] runner: R)
     where
         R::Context: Metrics,
@@ -3817,10 +3914,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_register_clone_keeps_metric_alive<R: Runner>(#[case] runner: R)
     where
         R::Context: Metrics,
@@ -3858,10 +3952,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_encode_single_eof<R: Runner>(#[case] runner: R)
     where
         R::Context: Metrics,
@@ -3900,10 +3991,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_family_with_attributes<R: Runner>(#[case] runner: R)
     where
         R::Context: Metrics,
@@ -3961,10 +4049,7 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_strategy<R: Runner>(#[case] runner: R)
     where
         R::Context: Strategizer + Metrics,
@@ -3972,7 +4057,6 @@ mod tests {
         runner.start(|context| async move {
             // Create a strategy with a parallelism of 4.
             let strategy = context.child("pool").strategy(NZUsize!(4));
-            assert_eq!(strategy.manual().parallelism(), 4);
 
             // Use the strategy to sum a vector of numbers.
             let sum = strategy.fold(0..10000, || 0i32, |acc, n| acc + n, |a, b| a + b);
@@ -3983,16 +4067,13 @@ mod tests {
     #[rstest]
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
-    #[cfg_attr(
-        all(target_os = "linux", feature = "iouring"),
-        case::iouring(iouring::Runner::default())
-    )]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_nested_strategy_runs_inline<R: Runner>(#[case] runner: R)
     where
         R::Context: Strategizer + Metrics,
     {
         runner.start(|context| async move {
-            let strategy = context.child("pool").strategy(NZUsize!(1)).manual();
+            let strategy = context.child("pool").strategy(NZUsize!(1));
 
             let output = strategy
                 .spawn(2, |strategy| strategy.map_collect_vec(0..2, |i| i + 1))

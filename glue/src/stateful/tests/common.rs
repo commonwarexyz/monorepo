@@ -1,35 +1,57 @@
 use crate::simulate::processed::ProcessedHeight;
 use commonware_consensus::{
-    marshal::{self, Identifier as MarshalIdentifier, core::Variant},
-    simplex::mocks::scheme::Scheme as MockScheme,
-    types::Height,
+    simplex::{
+        elector::RoundRobin,
+        marshal::{self, Identifier as MarshalIdentifier, core::Variant},
+        mocks::scheme::Scheme as MockScheme,
+    },
+    types::{Height, TermLength, ViewDelta},
 };
-use commonware_cryptography::{Digestible, ed25519, sha256};
+use commonware_cryptography::{Digestible, certificate::Roster, ed25519, sha256};
 use commonware_runtime::{Quota, buffer::paged::CacheRef};
 use commonware_storage::{archive::prunable, translator::TwoCap};
-use commonware_utils::{NZU16, NZU64, NZUsize};
+use commonware_utils::{NZDuration, NZU16, NZU32, NZU64, NZUsize};
 use std::{
     future::Future,
-    num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize},
+    num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     pin::Pin,
     sync::Arc,
+    time::Duration,
 };
 
-/// Type-erased accessor returning the oldest operation location still retained
-/// by a validator's database set (the minimum across all databases).
-///
-/// Used by pruning properties to observe that QMDB actually discarded
-/// historical operations through the live actor.
-pub(crate) type OldestRetained =
+/// First readable operation in the validator's full QMDB.
+pub(crate) type PruningBoundary =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = u64> + Send>> + Send + Sync>;
 
+pub(super) const LOG_ITEMS_PER_BLOB: NonZeroU64 = NZU64!(7);
 pub(super) const EPOCH_LENGTH: NonZeroU64 = NZU64!(u64::MAX);
 pub(super) const NAMESPACE: &[u8] = b"stateful_e2e_test";
 pub(super) const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
 pub(super) const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(10);
 pub(super) const IO_BUFFER_SIZE: NonZeroUsize = NZUsize!(2048);
-pub(super) const TEST_QUOTA: Quota = Quota::per_second(NonZeroU32::MAX);
+pub(super) const TEST_QUOTA: Quota = Quota::per_second(NZU32!(1_024));
 pub(super) const SLOW_SYNC_MARSHAL_RETENTION: usize = 128;
+
+/// Marshal blocks retained in scenarios that restart a validator without state sync. Its peers
+/// must still hold every block it missed while down.
+pub(super) const RESTART_MARSHAL_RETENTION: usize = 64;
+
+/// Operations served per QMDB sync request and fetched per batch.
+pub(super) const SYNC_BATCH_SIZE: NonZeroU64 = NZU64!(16);
+
+/// Stable leaders with optimistic validation.
+///
+/// Terms of four views hand leadership to another validator several times before any scenario
+/// reaches its exit height. Two optimistic views let validators vote on a view within a term before
+/// its parent view is certified. The stall timeout exceeds the engines' leader and certification
+/// timeouts.
+pub(super) fn stable_leaders() -> RoundRobin {
+    RoundRobin::default().with_term(
+        TermLength::new(NZU32!(4)),
+        NZDuration!(Duration::from_secs(5)),
+        ViewDelta::new(2),
+    )
+}
 
 pub(super) fn u64_to_digest(v: u64) -> sha256::Digest {
     let mut bytes = [0u8; 32];
@@ -73,21 +95,21 @@ pub(super) fn archive_config<C>(
 /// Generic over the marshal variant so both single-db and multi-db engines
 /// can share the same state type and property implementations.
 #[derive(Clone)]
-pub(crate) struct MockValidatorState<V: Variant> {
-    pub(super) marshal: marshal::core::Mailbox<MockScheme<ed25519::PublicKey>, V>,
+pub(crate) struct MockValidatorState<V: Variant, S: Roster = MockScheme<ed25519::PublicKey>> {
+    pub(super) marshal: marshal::core::Mailbox<S, V>,
     pub(super) state_sync_resumed: bool,
     pub(super) state_sync_height: Option<u64>,
-    pub(super) oldest_retained: OldestRetained,
+    pub(super) pruning_boundary: PruningBoundary,
 }
 
-impl<V: Variant> PartialEq for MockValidatorState<V> {
+impl<V: Variant, S: Roster> PartialEq for MockValidatorState<V, S> {
     fn eq(&self, other: &Self) -> bool {
         self.state_sync_resumed == other.state_sync_resumed
             && self.state_sync_height == other.state_sync_height
     }
 }
 
-impl<V> MockValidatorState<V>
+impl<V, S: Roster> MockValidatorState<V, S>
 where
     V: Variant,
     V::ApplicationBlock: Digestible<Digest = sha256::Digest>,
@@ -108,11 +130,13 @@ where
     }
 
     pub(crate) async fn oldest_retained(&self) -> u64 {
-        (self.oldest_retained)().await
+        // The pruning test starts at genesis. Infer the first retained blob from the live boundary.
+        let boundary = (self.pruning_boundary)().await;
+        boundary - boundary % LOG_ITEMS_PER_BLOB
     }
 }
 
-impl<V> ProcessedHeight for MockValidatorState<V>
+impl<V, S: Roster> ProcessedHeight for MockValidatorState<V, S>
 where
     V: Variant,
     V::ApplicationBlock: Digestible<Digest = sha256::Digest>,

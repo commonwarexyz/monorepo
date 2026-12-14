@@ -3,7 +3,9 @@ use crate::stateful::{
     actor::{
         SyncTargets,
         core::{
-            mailbox::Message, processing::Processing, verifications::Request as VerificationRequest,
+            mailbox::{Message, ProposalRequest},
+            processing::Processing,
+            verifications::VerificationRequest,
         },
         metrics::Metrics as StatefulMetrics,
         processor::{Applied, Processor, Pruning},
@@ -14,7 +16,7 @@ use crate::stateful::{
 use commonware_actor::mailbox as actor_mailbox;
 use commonware_consensus::{
     CertifiableBlock, Epochable, Heightable, Viewable,
-    marshal::{
+    simplex::marshal::{
         ancestry::BlockProvider,
         core::{Mailbox as MarshalMailbox, Variant},
     },
@@ -25,7 +27,7 @@ use commonware_parallel::Strategy;
 use commonware_runtime::{ContextCell, Spawner, telemetry::metrics::GaugeExt};
 use commonware_storage::Context;
 use commonware_utils::{
-    Acknowledgement as _,
+    Acknowledgement as _, Array,
     acknowledgement::Exact,
     channel::{fallible::OneshotExt, oneshot},
 };
@@ -56,11 +58,12 @@ pub(super) struct PendingFinalization<B> {
 }
 
 /// Serves application requests while coordinating state sync and its handoff.
-pub(super) struct Syncing<E, A, V, R, T>
+pub(super) struct Syncing<E, A, V, R, T, N>
 where
     E: Context,
     A: Application<E>,
     V: Variant,
+    N: Array,
 {
     /// Runtime context.
     pub(super) context: ContextCell<E>,
@@ -71,9 +74,9 @@ where
     /// Provider cloned into each proposal after state sync.
     pub(super) provider: A::Provider,
     /// Marshal actor mailbox.
-    pub(super) marshal: MarshalMailbox<A::SigningScheme, V>,
+    pub(super) marshal: MarshalMailbox<A::Verifier, V, N>,
     /// Startup plan carrying the durable sync decision and selected floor.
-    pub(super) plan: SyncPlan<E, A::SigningScheme, V>,
+    pub(super) plan: SyncPlan<E, A::Verifier, V>,
     /// Syncer actor mailbox.
     pub(super) syncer: syncer::Mailbox<E, A>,
 
@@ -100,13 +103,14 @@ where
     pub(super) metrics: StatefulMetrics,
 }
 
-impl<E, A, V, R, T> Syncing<E, A, V, R, T>
+impl<E, A, V, R, T, N> Syncing<E, A, V, R, T, N>
 where
     E: Spawner + Context,
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
+    N: Array,
     R: AttachableResolverSet<A::Databases>,
-    MarshalMailbox<A::SigningScheme, V>: BlockProvider<Block = A::Block>,
+    MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
     T: Strategy,
 {
     pub async fn run(mut self) {
@@ -134,12 +138,12 @@ where
                 debug!("mailbox closed, shutting down processor");
                 break;
             } => match message {
-                Message::Propose {
+                Message::Propose(ProposalRequest {
                     span,
                     context: (_, context),
                     proposal,
                     ..
-                } => {
+                }) => {
                     span.in_scope(|| {
                         debug!(epoch = %context.epoch(), view = %context.view(), "proposal rejected: state sync in progress");
                         proposal.decline();
@@ -161,7 +165,6 @@ where
                     span,
                     block,
                     acknowledgement,
-                    ..
                 } => {
                     let process = info_span!(parent: &span, "stateful.actor.syncing_finalized");
                     let handoff;
@@ -273,7 +276,7 @@ where
                 FinalizedHandoff::Apply(block, acknowledgement) => {
                     if !processor.redelivered(&block) {
                         let Applied { prune, .. } = processor
-                            .finalize(self.context.as_present(), &block, false)
+                            .finalize(self.context.as_present(), &self.marshal, &block, false)
                             .await;
                         pending_prune = prune.or(pending_prune);
                         completed_height = block.height();
@@ -412,23 +415,26 @@ mod tests {
     use commonware_actor::{Feedback, mailbox as actor_mailbox};
     use commonware_consensus::{
         Application as _, CertifiableBlock as _, Heightable, Reporter as _,
-        marshal::{
-            self, Update, ancestry,
-            core::{Mailbox as MarshalMailbox, Processed},
+        simplex::{
+            marshal::{
+                self, Update, ancestry,
+                core::{Mailbox as MarshalMailbox, Processed},
+            },
+            mocks::scheme as scheme_mocks,
+            types::Activity,
         },
-        simplex::{mocks::scheme as scheme_mocks, types::Activity},
         types::Height,
     };
     use commonware_cryptography::{
-        Digested, Digestible as _,
+        Digested, Digestible as _, ed25519,
         sha256::{Digest as Sha256Digest, Sha256},
     };
+    use commonware_macros::select;
     use commonware_parallel::Sequential;
     use commonware_runtime::{
-        Clock as _, ContextCell, Error as RuntimeError, Handle, Runner as _, Spawner as _,
-        Supervisor as _, deterministic,
+        ContextCell, Error as RuntimeError, Handle, Runner as _, Spawner as _, Supervisor as _,
+        deterministic,
         mocks::{DelayedSyncContext, PendingSyncs, next_pending_sync},
-        reschedule,
     };
     use commonware_utils::{Acknowledgement, NZUsize, acknowledgement::Exact, channel::oneshot};
     use futures::poll;
@@ -453,7 +459,7 @@ mod tests {
     where
         E: commonware_storage::Context,
     {
-        syncing: Syncing<E, TestApp, TestVariant, NoopResolver, Sequential>,
+        syncing: Syncing<E, TestApp, TestVariant, NoopResolver, Sequential, ed25519::PublicKey>,
     }
 
     impl TestHarness<deterministic::Context> {
@@ -564,7 +570,7 @@ mod tests {
                     application: TestApp::default(),
                     provider: (),
                     marshal,
-                    plan: SyncPlan::init(context.child("plan"), "syncing-test").await,
+                    plan: SyncPlan::init(context.child("plan"), "syncing-test", ()).await,
                     syncer: syncer::Mailbox::new(syncer_sender),
                     deferred_verifications: Vec::new(),
                     database_subscribers: Vec::new(),
@@ -769,9 +775,7 @@ mod tests {
                     ],
                 )
             });
-            while control.flushes.lock().is_empty() {
-                context.sleep(Duration::from_millis(10)).await;
-            }
+            let first_flush = control.next_flush().await;
             assert!(poll!(&mut reflected_waiter).is_ready());
             assert!(
                 poll!(&mut first_waiter).is_pending() && poll!(&mut second_waiter).is_pending(),
@@ -781,12 +785,16 @@ mod tests {
                 0,
                 "completion metadata must not be written before the handoff is durable",
             );
-            let first_flush = control.flushes.lock().remove(0);
             first_flush
                 .send(Ok(()))
                 .expect("handoff must be waiting on its database flush");
-            while control.flushes.lock().is_empty() && poll!(&mut second_waiter).is_pending() {
-                context.sleep(Duration::from_millis(10)).await;
+            select! {
+                _ = control.next_flush() => {
+                    panic!("one database flush must cover the complete handoff prefix");
+                },
+                result = &mut second_waiter => {
+                    result.expect("the durable handoff must acknowledge its last block");
+                },
             }
             assert!(poll!(&mut first_waiter).is_ready());
             assert!(poll!(&mut second_waiter).is_ready());
@@ -820,9 +828,12 @@ mod tests {
             );
 
             // The completed height is durable: reopen the metadata partition.
-            let reopened =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), "syncing-test")
-                    .await;
+            let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
+                context.child("plan"),
+                "syncing-test",
+                (),
+            )
+            .await;
             assert_eq!(reopened.completed(), Some(Height::new(9)));
         });
     }
@@ -859,9 +870,12 @@ mod tests {
                 0,
                 "an aborted handoff must not report completion",
             );
-            let reopened =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), "syncing-test")
-                    .await;
+            let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
+                context.child("plan"),
+                "syncing-test",
+                (),
+            )
+            .await;
             assert_eq!(reopened.completed(), None);
         });
     }
@@ -1019,16 +1033,13 @@ mod tests {
             let transition = context
                 .child("transition")
                 .spawn(move |_| syncing.transition(artifact, handoffs));
-            while control.flushes.lock().is_empty() {
-                reschedule().await;
-            }
+            let release = control.next_flush().await;
             assert_eq!(control.applied.load(Ordering::Relaxed), 2);
-            assert_eq!(control.flushes.lock().len(), 1);
+            assert!(control.flushes.lock().is_empty());
             assert_eq!(
                 marshal.mailbox.get_processed().await,
                 Some(Processed::Block(Height::new(1)))
             );
-            let release = control.flushes.lock().remove(0);
             if !succeeds {
                 // A failed flush stops the handoff. After restart, marshal is still at block 1
                 // and state sync is still in progress.
@@ -1050,6 +1061,7 @@ mod tests {
                 let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                     context.child("plan"),
                     "syncing-test",
+                    (),
                 )
                 .await;
                 assert!(plan.floor().is_some());
@@ -1199,9 +1211,12 @@ mod tests {
                 assert!(waiter.await.is_ok());
             }
 
-            let reopened =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), "syncing-test")
-                    .await;
+            let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
+                context.child("plan"),
+                "syncing-test",
+                (),
+            )
+            .await;
             assert_eq!(reopened.completed(), Some(Height::new(9)));
         });
     }
@@ -1296,9 +1311,12 @@ mod tests {
             drop(mailbox);
             actor.await.expect("syncing actor failed");
 
-            let reopened =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), "syncing-test")
-                    .await;
+            let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
+                context.child("plan"),
+                "syncing-test",
+                (),
+            )
+            .await;
             assert_eq!(reopened.completed(), Some(Height::new(9)));
         });
     }
@@ -1341,9 +1359,12 @@ mod tests {
             drop(mailbox);
             actor.await.expect("syncing actor failed");
 
-            let reopened =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), "syncing-test")
-                    .await;
+            let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
+                context.child("plan"),
+                "syncing-test",
+                (),
+            )
+            .await;
             assert_eq!(reopened.completed(), Some(Height::new(10)));
         });
     }
@@ -1382,6 +1403,7 @@ mod tests {
             let plan = syncer::SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 "syncing-test",
+                (),
             )
             .await;
             assert!(

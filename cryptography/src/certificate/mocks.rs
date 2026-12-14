@@ -1,13 +1,10 @@
 //! Mocks for certificate signing schemes.
 
-use super::{AssemblyError, Attestation, Scheme, Signers, Subject, Verification};
-use crate::{
-    PublicKey,
-    ed25519::{PrivateKey, PublicKey as Ed25519PublicKey},
-};
+use super::{AssemblyError, Attestation, Membership, Scheme, Signers, Subject, Verification};
+use crate::ed25519::{PrivateKey, PublicKey as Ed25519PublicKey};
 use bytes::Bytes;
 use commonware_utils::{
-    Participant,
+    Array, Participant,
     iter::NonEmpty,
     ordered::{Quorum, Set},
     sequence::U64,
@@ -109,10 +106,10 @@ pub struct Generic<
     const BATCHABLE: bool = true,
     const ALLOW_INVALID: bool = true,
 > where
-    P: PublicKey,
+    P: Array,
     N: super::Namespace,
 {
-    me: Option<Participant>,
+    me: Option<Membership>,
     participants: Set<P>,
     namespace: N,
     shared: Shared,
@@ -121,7 +118,7 @@ pub struct Generic<
 impl<P, N, const ATTRIBUTABLE: bool, const BATCHABLE: bool, const ALLOW_INVALID: bool> fmt::Debug
     for Generic<P, N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
 where
-    P: PublicKey,
+    P: Array,
     N: super::Namespace,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -135,7 +132,7 @@ where
 impl<P, N, const ATTRIBUTABLE: bool, const BATCHABLE: bool, const ALLOW_INVALID: bool> Clone
     for Generic<P, N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
 where
-    P: PublicKey,
+    P: Array,
     N: super::Namespace,
 {
     fn clone(&self) -> Self {
@@ -151,7 +148,7 @@ where
 impl<P, N, const ATTRIBUTABLE: bool, const BATCHABLE: bool, const ALLOW_INVALID: bool>
     Generic<P, N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
 where
-    P: PublicKey,
+    P: Array,
     N: super::Namespace,
 {
     fn invalid<T: Default>(reason: &str) -> T {
@@ -179,7 +176,7 @@ where
     ) -> Option<Self> {
         participants.key(me)?;
         Some(Self {
-            me: Some(me),
+            me: Some(Membership::Signer(me)),
             participants,
             namespace: N::derive(namespace),
             shared,
@@ -196,8 +193,25 @@ where
         }
     }
 
-    /// Returns the index of "self" in the participant set, if available.
-    pub const fn me(&self) -> Option<Participant> {
+    /// Creates a verifier that shares the provided state and reports the membership of
+    /// `name`, or returns `None` if `name` is not a participant.
+    pub fn member(
+        namespace: &[u8],
+        participants: Set<P>,
+        name: &P,
+        shared: Shared,
+    ) -> Option<Self> {
+        let index = participants.index(name)?;
+        Some(Self {
+            me: Some(Membership::Member(index)),
+            participants,
+            namespace: N::derive(namespace),
+            shared,
+        })
+    }
+
+    /// Returns the scheme's own [`Membership`] in the participant set, if any.
+    pub const fn me(&self) -> Option<Membership> {
         self.me
     }
 
@@ -214,7 +228,7 @@ where
     where
         S: Scheme<Signature = U64>,
     {
-        let signer = self.me?;
+        let signer = self.me?.signer()?;
         let signed_subject = SignedSubject::new(subject, &self.namespace);
 
         let mut inner = self.shared.0.lock();
@@ -428,9 +442,7 @@ where
 #[macro_export]
 macro_rules! impl_certificate_mock {
     ($subject:ty, $namespace:ty, $faults:ty) => {
-        /// Generates a test fixture with Ed25519 identities and a mock mock scheme.
-        #[cfg(feature = "mocks")]
-        #[allow(dead_code)]
+        /// Generates a test fixture with Ed25519 identities and a mock scheme.
         pub fn fixture<R>(
             rng: &mut R,
             namespace: &[u8],
@@ -443,8 +455,6 @@ macro_rules! impl_certificate_mock {
         }
 
         /// Generates a test fixture with explicit mock certificate behavior flags.
-        #[cfg(feature = "mocks")]
-        #[allow(dead_code)]
         pub fn fixture_with<
             const ATTRIBUTABLE: bool,
             const BATCHABLE: bool,
@@ -502,13 +512,13 @@ macro_rules! impl_certificate_mock {
         /// Ledger-backed mock signing scheme wrapper.
         #[derive(Clone, Debug)]
         pub struct Scheme<
-            P: $crate::PublicKey,
+            N: commonware_utils::Array,
             const ATTRIBUTABLE: bool = true,
             const BATCHABLE: bool = true,
             const ALLOW_INVALID: bool = true,
         > {
             generic: $crate::certificate::mocks::Generic<
-                P,
+                N,
                 $namespace,
                 ATTRIBUTABLE,
                 BATCHABLE,
@@ -517,15 +527,15 @@ macro_rules! impl_certificate_mock {
         }
 
         impl<
-            P: $crate::PublicKey,
+            N: commonware_utils::Array,
             const ATTRIBUTABLE: bool,
             const BATCHABLE: bool,
             const ALLOW_INVALID: bool,
-        > Scheme<P, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
+        > Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
         {
             pub fn signer(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::Set<P>,
+                participants: commonware_utils::ordered::Set<N>,
                 me: commonware_utils::Participant,
                 shared: $crate::certificate::mocks::Shared,
             ) -> Option<Self> {
@@ -541,7 +551,7 @@ macro_rules! impl_certificate_mock {
 
             pub fn verifier(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::Set<P>,
+                participants: commonware_utils::ordered::Set<N>,
                 shared: $crate::certificate::mocks::Shared,
             ) -> Self {
                 Self {
@@ -552,18 +562,68 @@ macro_rules! impl_certificate_mock {
                     ),
                 }
             }
+
+            pub fn member(
+                namespace: &[u8],
+                participants: commonware_utils::ordered::Set<N>,
+                name: &N,
+                shared: $crate::certificate::mocks::Shared,
+            ) -> Option<Self> {
+                Some(Self {
+                    generic: $crate::certificate::mocks::Generic::member(
+                        namespace,
+                        participants,
+                        name,
+                        shared,
+                    )?,
+                })
+            }
+
+            /// Encoding configuration that allows unbounded certificate decoding from trusted local
+            /// storage.
+            pub const fn certificate_codec_config_unbounded()
+            -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
+            {
+                $crate::certificate::mocks::Generic::<
+                    N,
+                    $namespace,
+                    ATTRIBUTABLE,
+                    BATCHABLE,
+                    ALLOW_INVALID,
+                >::certificate_codec_config_unbounded()
+            }
         }
 
         impl<
-            P: $crate::PublicKey,
+            N: commonware_utils::Array,
             const ATTRIBUTABLE: bool,
             const BATCHABLE: bool,
             const ALLOW_INVALID: bool,
-        > $crate::certificate::Verifier for Scheme<P, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
+        > $crate::certificate::UnboundedCodec
+            for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
+        {
+            fn certificate_codec_config_unbounded()
+            -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
+            {
+                $crate::certificate::mocks::Generic::<
+                    N,
+                    $namespace,
+                    ATTRIBUTABLE,
+                    BATCHABLE,
+                    ALLOW_INVALID,
+                >::certificate_codec_config_unbounded()
+            }
+        }
+
+        impl<
+            N: commonware_utils::Array,
+            const ATTRIBUTABLE: bool,
+            const BATCHABLE: bool,
+            const ALLOW_INVALID: bool,
+        > $crate::certificate::Verifier for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
         {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type PublicKey = P;
             type Certificate = commonware_utils::sequence::U64;
 
             fn verify_certificate<R, D>(
@@ -580,28 +640,37 @@ macro_rules! impl_certificate_mock {
                 self.generic.verify_certificate(rng, subject, certificate)
             }
 
-            fn verify_certificates<'a, R, D, I>(
+            fn verify_certificates<'a, R, D>(
                 &self,
                 rng: &mut R,
-                certificates: commonware_utils::iter::NonEmpty<I>,
+                certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
                 _strategy: &impl commonware_parallel::Strategy,
-            ) -> bool
+            ) -> ::std::vec::Vec<bool>
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
-                I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
+                Self::Subject<'a, D>: Copy,
             {
-                self.generic.verify_certificates(rng, certificates)
+                // A mock that is not batchable verifies each certificate once.
+                if !BATCHABLE {
+                    return certificates
+                        .iter()
+                        .map(|(subject, certificate)| {
+                            self.generic.verify_certificate(rng, *subject, certificate)
+                        })
+                        .collect();
+                }
+
+                $crate::certificate::bisect(certificates, |range| {
+                    let (first, rest) =
+                        range.split_first().expect("bisection ranges are non-empty");
+                    let range = commonware_utils::iter::NonEmpty::new(*first, rest.iter().copied());
+                    self.generic.verify_certificates(rng, range)
+                })
             }
 
-            fn is_batchable() -> bool {
-                $crate::certificate::mocks::Generic::<
-                    P,
-                    $namespace,
-                    ATTRIBUTABLE,
-                    BATCHABLE,
-                    ALLOW_INVALID,
-                >::is_batchable()
+            fn max_certificate_size(_participants: u32) -> usize {
+                <Self::Certificate as commonware_codec::FixedSize>::SIZE
             }
 
             fn certificate_codec_config(
@@ -609,35 +678,34 @@ macro_rules! impl_certificate_mock {
             ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
                 self.generic.certificate_codec_config()
             }
+        }
 
-            fn certificate_codec_config_unbounded()
-            -> <Self::Certificate as commonware_codec::Read>::Cfg {
-                $crate::certificate::mocks::Generic::<
-                    P,
-                    $namespace,
-                    ATTRIBUTABLE,
-                    BATCHABLE,
-                    ALLOW_INVALID,
-                >::certificate_codec_config_unbounded()
+        impl<
+            N: commonware_utils::Array,
+            const ATTRIBUTABLE: bool,
+            const BATCHABLE: bool,
+            const ALLOW_INVALID: bool,
+        > $crate::certificate::Roster for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
+        {
+            type Name = N;
+
+            fn me(&self) -> Option<$crate::certificate::Membership> {
+                self.generic.me()
+            }
+
+            fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
+                self.generic.participants()
             }
         }
 
         impl<
-            P: $crate::PublicKey,
+            N: commonware_utils::Array,
             const ATTRIBUTABLE: bool,
             const BATCHABLE: bool,
             const ALLOW_INVALID: bool,
-        > $crate::certificate::Scheme for Scheme<P, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
+        > $crate::certificate::Scheme for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
         {
             type Signature = commonware_utils::sequence::U64;
-
-            fn me(&self) -> Option<commonware_utils::Participant> {
-                self.generic.me()
-            }
-
-            fn participants(&self) -> &commonware_utils::ordered::Set<Self::PublicKey> {
-                self.generic.participants()
-            }
 
             fn sign<D: $crate::Digest>(
                 &self,
@@ -708,12 +776,22 @@ macro_rules! impl_certificate_mock {
 
             fn is_attributable() -> bool {
                 $crate::certificate::mocks::Generic::<
-                    P,
+                    N,
                     $namespace,
                     ATTRIBUTABLE,
                     BATCHABLE,
                     ALLOW_INVALID,
                 >::is_attributable()
+            }
+
+            fn is_batchable() -> bool {
+                $crate::certificate::mocks::Generic::<
+                    N,
+                    $namespace,
+                    ATTRIBUTABLE,
+                    BATCHABLE,
+                    ALLOW_INVALID,
+                >::is_batchable()
             }
         }
     };
@@ -723,14 +801,18 @@ macro_rules! impl_certificate_mock {
 mod tests {
     use super::{Certificates, Shared, Signatures};
     use crate::{
-        certificate::{AssemblyError, Attestation, Lazy, Scheme as _, Verifier as _},
+        certificate::{
+            AssemblyError, Attestation, Lazy, Membership, Roster as _, Scheme as _, Verifier as _,
+        },
         ed25519::PublicKey as Ed25519PublicKey,
         sha256::Digest as Sha256Digest,
     };
     use bytes::Bytes;
     use commonware_codec::{Decode, Encode};
     use commonware_parallel::Sequential;
-    use commonware_utils::{N3f1, Participant, non_empty, sequence::U64, test_rng};
+    use commonware_utils::{
+        N3f1, Participant, non_empty, ordered::Quorum as _, sequence::U64, test_rng,
+    };
 
     #[derive(Clone, Copy, Debug)]
     pub struct TestSubject<'a> {
@@ -835,7 +917,7 @@ mod tests {
         let cloned = fixture.schemes[0].clone();
 
         assert_eq!(fixture.verifier.me(), None);
-        assert_eq!(cloned.me(), Some(Participant::new(0)));
+        assert_eq!(cloned.me(), Some(Membership::Signer(Participant::new(0))));
         assert_eq!(fixture.verifier.participants().len(), 4);
         assert_eq!(fixture.verifier.certificate_codec_config(), ());
         assert_eq!(
@@ -1022,6 +1104,64 @@ mod tests {
         ));
     }
 
+    /// A member reports its membership, cannot sign, and verifies a quorum certificate, while a
+    /// key outside the committee yields no member.
+    #[test]
+    fn member_reports_membership_without_signing() {
+        let mut rng = test_rng();
+        let fixture = fixture(&mut rng, b"mock-scheme", 4);
+        let participants = fixture.verifier.participants().clone();
+        let shared = fixture.verifier.generic.shared.clone();
+        let subject = TestSubject {
+            message: b"certificate-subject",
+        };
+
+        // A key outside the committee yields no member.
+        let outsider =
+            crate::ed25519::certificate::mocks::participants(&mut rng, 1).keys()[0].clone();
+        assert!(
+            <Scheme<Ed25519PublicKey>>::member(
+                b"mock-scheme",
+                participants.clone(),
+                &outsider,
+                shared.clone()
+            )
+            .is_none()
+        );
+
+        // A member reports its membership but cannot sign. Verifiers report no membership, and
+        // each signer reports the index it signs at.
+        let index = Participant::new(2);
+        let key = participants.key(index).unwrap().clone();
+        let member =
+            <Scheme<Ed25519PublicKey>>::member(b"mock-scheme", participants, &key, shared).unwrap();
+        assert_eq!(member.me(), Some(Membership::Member(index)));
+        assert_eq!(member.me().unwrap().index(), index);
+        assert_eq!(member.me().unwrap().signer(), None);
+        assert!(member.sign::<Sha256Digest>(subject).is_none());
+        assert_eq!(fixture.verifier.me(), None);
+        for (i, scheme) in fixture.schemes.iter().enumerate() {
+            let signer = Participant::from_usize(i);
+            assert_eq!(scheme.me(), Some(Membership::Signer(signer)));
+            assert_eq!(scheme.me().unwrap().index(), signer);
+        }
+
+        // A member verifies a certificate assembled by a quorum of signers.
+        let attestations: Vec<_> = fixture.schemes[..3]
+            .iter()
+            .map(|scheme| scheme.sign::<Sha256Digest>(subject).unwrap())
+            .collect();
+        let certificate = fixture.schemes[0]
+            .assemble(non_empty![@attestations], &Sequential)
+            .unwrap();
+        assert!(member.verify_certificate::<_, Sha256Digest>(
+            &mut rng,
+            subject,
+            &certificate,
+            &Sequential,
+        ));
+    }
+
     #[test]
     fn repeated_assembly_reuses_the_same_certificate() {
         let mut rng = test_rng();
@@ -1064,6 +1204,12 @@ mod tests {
             .unwrap();
         let encoded = certificate.encode();
 
+        assert_eq!(
+            encoded.len(),
+            Scheme::<Ed25519PublicKey>::max_certificate_size(
+                u32::try_from(fixture.schemes.len()).unwrap()
+            )
+        );
         assert_eq!(
             U64::decode_cfg(encoded, &fixture.verifier.certificate_codec_config()).unwrap(),
             certificate
@@ -1182,16 +1328,22 @@ mod tests {
             &missing,
             &Sequential,
         ));
-        assert!(fixture.verifier.verify_certificates::<_, Sha256Digest, _>(
-            &mut rng,
-            non_empty![(subject_a, &certificate_a), (subject_b, &certificate_b)],
-            &Sequential,
-        ));
-        assert!(!fixture.verifier.verify_certificates::<_, Sha256Digest, _>(
-            &mut rng,
-            non_empty![(subject_a, &certificate_a), (subject_b, &missing)],
-            &Sequential,
-        ));
+        assert_eq!(
+            fixture.verifier.verify_certificates::<_, Sha256Digest>(
+                &mut rng,
+                &[(subject_a, &certificate_a), (subject_b, &certificate_b)],
+                &Sequential,
+            ),
+            [true, true]
+        );
+        assert_eq!(
+            fixture.verifier.verify_certificates::<_, Sha256Digest>(
+                &mut rng,
+                &[(subject_a, &certificate_a), (subject_b, &missing)],
+                &Sequential,
+            ),
+            [true, false]
+        );
     }
 
     #[test]

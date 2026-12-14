@@ -5,30 +5,33 @@ use crate::{
         reporter::MonitorReporter,
     },
     stateful::{
-        Application, Config as StatefulConfig, Input, Proposed, PruneConfig,
+        Application, Config as StatefulConfig, Finality, Input, Proposed, PruneConfig,
         Stateful as StatefulActor, SyncPlan,
         db::{
             DatabaseSet, Merkleized as _, Shared, SyncEngineConfig, Unmerkleized as _,
             p2p as qmdb_resolver,
         },
-        probe::{Config as ProbeConfig, Probe},
+        probe::{self, Config as ProbeConfig, Probe},
     },
 };
 use commonware_broadcast::buffered;
-use commonware_codec::{Buf, Encode, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
+use commonware_codec::{
+    Buf, Encode, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, Read, ReadExt as _,
+    Write,
+};
 use commonware_consensus::{
-    Block as ConsensusBlock, CertifiableBlock, Heightable,
-    marshal::{
-        self,
-        ancestry::Ancestry,
-        core::{Actor as MarshalActor, CommitmentFallback},
-        resolver::p2p as marshal_resolver,
-        standard::{Deferred, Standard},
-    },
+    Block as ConsensusBlock, BoundedBlock, CertifiableBlock, Heightable,
     simplex::{
         self,
         config::{ForwardPolicy, SkipPolicy},
         elector::RoundRobin,
+        marshal::{
+            self,
+            ancestry::Ancestry,
+            core::{Actor as MarshalActor, CommitmentFallback},
+            resolver::p2p as marshal_resolver,
+            standard::{Deferred, Standard},
+        },
         mocks::scheme::{self as scheme_mocks, Scheme as MockScheme},
         types::Context,
     },
@@ -39,7 +42,10 @@ use commonware_cryptography::{
     certificate::{ConstantProvider, mocks::Fixture},
     ed25519, sha256,
 };
-use commonware_p2p::utils::mux::Muxer;
+use commonware_p2p::{
+    max_message_size,
+    utils::mux::{Muxer, prefixed},
+};
 use commonware_parallel::Sequential;
 use commonware_runtime::{
     BufMut, Handle, Quota, Spawner, Supervisor as _, buffer::paged::CacheRef, deterministic,
@@ -47,13 +53,12 @@ use commonware_runtime::{
 use commonware_storage::{
     Context as StorageContext,
     archive::prunable,
-    journal::contiguous::{fixed::Config as FixedLogConfig, variable::Config as VariableLogConfig},
-    mmr::{self, Location, full::Config as MmrJournalConfig},
-    qmdb::{
-        any::{FixedConfig, unordered::fixed},
-        immutable,
-        sync::{CompactTarget, Target},
+    journal::{
+        authenticated::Config as MerkleConfig,
+        contiguous::{fixed::Config as FixedLogConfig, variable::Config as VariableLogConfig},
     },
+    mmr::{self, Location},
+    qmdb::{any::unordered::fixed, immutable, sync::Target},
     translator::TwoCap,
 };
 use commonware_utils::{
@@ -82,22 +87,19 @@ pub(super) fn qmdb_config(
     prefix: &str,
     page_cache: CacheRef,
 ) -> (
-    FixedConfig<TwoCap, Sequential>,
+    fixed::Config<TwoCap, Sequential>,
     immutable::fixed::CompactConfig<Sequential>,
 ) {
-    let db_a = FixedConfig {
-        merkle_config: MmrJournalConfig {
-            journal_partition: format!("{prefix}-qmdb-a-mmr-journal"),
-            metadata_partition: format!("{prefix}-qmdb-a-mmr-metadata"),
-            items_per_blob: NZU64!(11),
-            write_buffer: IO_BUFFER_SIZE,
+    let db_a = fixed::Config {
+        merkle: MerkleConfig {
+            partition: format!("{prefix}-qmdb-a-mmr-metadata"),
             replay_buffer: IO_BUFFER_SIZE,
             strategy: Sequential,
-            page_cache: page_cache.clone(),
+            resident_height: Default::default(),
         },
-        journal_config: FixedLogConfig {
+        log: FixedLogConfig {
             partition: format!("{prefix}-qmdb-a-log-journal"),
-            items_per_blob: NZU64!(7),
+            items_per_blob: LOG_ITEMS_PER_BLOB,
             page_cache: page_cache.clone(),
             write_buffer: IO_BUFFER_SIZE,
             replay_buffer: IO_BUFFER_SIZE,
@@ -105,7 +107,7 @@ pub(super) fn qmdb_config(
         translator: TwoCap,
         init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(2),
     };
 
     // One witness entry per section so periodic pruning drops entries.
@@ -120,7 +122,6 @@ pub(super) fn qmdb_config(
             write_buffer: IO_BUFFER_SIZE,
             replay_buffer: IO_BUFFER_SIZE,
         },
-        commit_codec_config: (),
     };
     (db_a, db_b)
 }
@@ -205,6 +206,18 @@ impl CertifiableBlock for Block {
     }
 }
 
+impl BoundedBlock for Block {
+    fn max_encode_size(_: &Self::Cfg) -> usize {
+        Context::<sha256::Digest, ed25519::PublicKey>::MAX_ENCODE_SIZE
+            + sha256::Digest::SIZE
+            + Height::MAX_ENCODE_SIZE
+            + sha256::Digest::SIZE
+            + NonEmptyRange::<Location>::MAX_ENCODE_SIZE
+            + sha256::Digest::SIZE
+            + NonEmptyRange::<Location>::MAX_ENCODE_SIZE
+    }
+}
+
 impl Block {
     pub(super) fn genesis(
         root_a: sha256::Digest,
@@ -282,7 +295,7 @@ impl App {
 }
 
 impl<E: Spawner + StorageContext> Application<E> for App {
-    type SigningScheme = MockScheme<ed25519::PublicKey>;
+    type Verifier = MockScheme<ed25519::PublicKey>;
     type Context = Context<sha256::Digest, ed25519::PublicKey>;
     type Block = Block;
     type Databases = MultiDatabaseSet<E>;
@@ -305,14 +318,13 @@ impl<E: Spawner + StorageContext> Application<E> for App {
         let parent = ancestry.next().await?;
         let height = Height::new(parent.height().get() + 1);
         let (merkleized_a, merkleized_b) = Self::execute(height, batches).await;
-        let bounds_a = merkleized_a.bounds();
         let bounds_b = merkleized_b.bounds();
         let block = Block {
             context: context.1.clone(),
             parent: parent.digest(),
             height,
             root_a: merkleized_a.root(),
-            range_a: non_empty_range!(bounds_a.inactivity_floor, bounds_a.tip.size),
+            range_a: merkleized_a.target().range,
             root_b: merkleized_b.root(),
             range_b: non_empty_range!(bounds_b.inactivity_floor, bounds_b.tip.size),
         };
@@ -322,36 +334,24 @@ impl<E: Spawner + StorageContext> Application<E> for App {
         })
     }
 
-    async fn verify(
+    async fn process(
         &mut self,
         _context: (E, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
+        _finality: Finality,
     ) -> Option<<Self::Databases as DatabaseSet<E>>::Merkleized> {
-        let mut ancestry = Box::pin(ancestry);
-        let tip = ancestry.next().await?;
-        let (merkleized_a, merkleized_b) = Self::execute(tip.height(), batches).await;
-        let bounds_a = merkleized_a.bounds();
+        let block = ancestry.peek()?.inner();
+        let (height, range_b) = (block.height(), block.range_b.clone());
+        let (merkleized_a, merkleized_b) = Self::execute(height, batches).await;
+
+        // Database B's sync target covers its root and last commit but not its inactivity floor, so
+        // the floor is checked here.
         let bounds_b = merkleized_b.bounds();
-        let matches_a = merkleized_a.root() == tip.inner().root_a
-            && non_empty_range!(bounds_a.inactivity_floor, bounds_a.tip.size)
-                == tip.inner().range_a;
-        let matches_b = merkleized_b.root() == tip.inner().root_b
-            && non_empty_range!(bounds_b.inactivity_floor, bounds_b.tip.size)
-                == tip.inner().range_b;
-        if !matches_a || !matches_b {
+        if non_empty_range!(bounds_b.inactivity_floor, bounds_b.tip.size) != range_b {
             return None;
         }
         Some((merkleized_a, merkleized_b))
-    }
-
-    async fn apply(
-        &mut self,
-        _context: (E, Self::Context),
-        block: &Self::Block,
-        batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
-    ) -> Option<<Self::Databases as DatabaseSet<E>>::Merkleized> {
-        Some(Self::execute(block.height(), batches).await)
     }
 
     async fn capture(
@@ -374,10 +374,14 @@ impl<E: Spawner + StorageContext> Application<E> for App {
 
     fn sync_targets(block: &Self::Block) -> <Self::Databases as DatabaseSet<E>>::SyncTargets {
         (
-            Target::new(block.root_a, block.range_a.clone()),
-            CompactTarget {
+            Target {
+                root: block.root_a,
+                range: block.range_a.clone(),
+            },
+            // Database B is compact, so its target covers only the last commit.
+            Target {
                 root: block.root_b,
-                size: block.range_b.end(),
+                range: non_empty_range!(block.range_b.end() - 1, block.range_b.end()),
             },
         )
     }
@@ -391,6 +395,7 @@ pub(crate) struct MultiDbEngine {
     enable_state_sync: bool,
     sync_config: SyncEngineConfig,
     retained_marshal_blocks: usize,
+    elector: RoundRobin,
 }
 
 impl MultiDbEngine {
@@ -407,11 +412,12 @@ impl MultiDbEngine {
             schemes,
             enable_state_sync: false,
             sync_config: SyncEngineConfig {
-                fetch_batch_size: NZU64!(16),
+                fetch_batch_size: SYNC_BATCH_SIZE,
                 apply_batch_size: NZU64!(64),
                 max_outstanding_requests: NZUsize!(8),
             },
             retained_marshal_blocks: 10,
+            elector: RoundRobin::default(),
         }
     }
 
@@ -430,14 +436,27 @@ impl MultiDbEngine {
         self.retained_marshal_blocks = SLOW_SYNC_MARSHAL_RETENTION;
         self
     }
+
+    /// Retains enough marshal blocks for a validator restarted without state sync to fetch those
+    /// it missed while down.
+    pub(crate) fn with_restart_retention(mut self) -> Self {
+        self.retained_marshal_blocks = RESTART_MARSHAL_RETENTION;
+        self
+    }
+
+    /// Sets the leader election. The default rotates the leader every view.
+    pub(crate) fn with_elector(mut self, elector: RoundRobin) -> Self {
+        self.elector = elector;
+        self
+    }
 }
 
 impl EngineDefinition for MultiDbEngine {
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
     type Engine = Handle<()>;
     type State = MockValidatorState<Standard<Block>>;
 
-    fn participants(&self) -> Vec<Self::PublicKey> {
+    fn participants(&self) -> Vec<Self::Name> {
         self.participants.clone()
     }
 
@@ -453,12 +472,36 @@ impl EngineDefinition for MultiDbEngine {
         ]
     }
 
-    async fn init(&self, ctx: InitContext<'_, Self::PublicKey>) -> (Self::Engine, Self::State) {
+    fn max_message_size(&self) -> u32 {
+        let participants = u32::try_from(self.schemes.len()).unwrap();
+
+        // Both QMDB sync actors share one muxed channel, so its payload bound is the sync bound for
+        // the wider of the two operations plus the subchannel prefix.
+        let op = fixed::Operation::<mmr::Family, sha256::Digest, sha256::Digest>::SIZE
+            .max(immutable::fixed::Operation::<mmr::Family, sha256::Digest, sha256::Digest>::SIZE);
+        let qmdb =
+            qmdb_resolver::max_payload_size::<mmr::Family, sha256::Digest>(SYNC_BATCH_SIZE, op);
+        max_message_size([
+            simplex::max_payload_size::<MockScheme<ed25519::PublicKey>, sha256::Digest>(
+                participants,
+            ),
+            marshal::max_payload_size::<Standard<Block>, MockScheme<ed25519::PublicKey>>(
+                participants,
+                &(),
+            ),
+            probe::max_payload_size::<Standard<Block>, MockScheme<ed25519::PublicKey>>(
+                participants,
+            ),
+            prefixed(qmdb),
+        ])
+    }
+
+    async fn init(&self, ctx: InitContext<'_, Self::Name>) -> (Self::Engine, Self::State) {
         let InitContext {
             context,
             index,
             delayed,
-            public_key,
+            name: public_key,
             oracle,
             channels,
             participants: _,
@@ -487,7 +530,6 @@ impl EngineDefinition for MultiDbEngine {
             context.child("qmdb_mux"),
             qmdb_resolver_network.0,
             qmdb_resolver_network.1,
-            100,
         );
         mux.start();
         let qmdb_a_resolver_network = mux_handle.register(0).await.unwrap();
@@ -495,12 +537,12 @@ impl EngineDefinition for MultiDbEngine {
 
         // Marshal resolver
         let resolver_cfg = marshal_resolver::Config {
-            public_key: public_key.clone(),
+            name: public_key.clone(),
             peer_provider: oracle.manager(),
             blocker: oracle.control(public_key.clone()),
             mailbox_size: NZUsize!(100),
-            timeout: Duration::from_secs(2),
-            fetch_retry_timeout: Duration::from_millis(100),
+            fetch_timeout: NZDuration!(Duration::from_secs(2)),
+            fetch_retry_delay: Duration::from_millis(100),
             priority_requests: false,
             priority_responses: false,
         };
@@ -512,12 +554,13 @@ impl EngineDefinition for MultiDbEngine {
 
         // Buffered broadcast engine
         let broadcast_config = buffered::Config {
-            public_key: public_key.clone(),
+            name: public_key.clone(),
             mailbox_size: NZUsize!(100),
             deque_size: 10,
             priority: false,
             codec_config: (),
             peer_provider: oracle.manager(),
+            blocker: oracle.control(public_key.clone()),
             strategy: Sequential,
         };
         let (broadcast_engine, buffer) =
@@ -544,13 +587,14 @@ impl EngineDefinition for MultiDbEngine {
             initial_a.root,
             initial_a.range,
             initial_b.root,
-            non_empty_range!(Location::new(0), initial_b.size),
+            non_empty_range!(Location::new(0), initial_b.range.end()),
         );
 
         let stateful_startup_context = context.child("stateful_startup");
         let mut plan = SyncPlan::init(
             stateful_startup_context.child("plan"),
             partition_prefix.clone(),
+            (),
         )
         .await;
         let requested = self.enable_state_sync && delayed;
@@ -617,11 +661,12 @@ impl EngineDefinition for MultiDbEngine {
                     peer_provider: oracle.manager(),
                     blocker: oracle.control(public_key.clone()),
                     database: None,
+                    operation_codec_config: (),
                     mailbox_size: NZUsize!(100),
                     me: Some(public_key.clone()),
-                    timeout: Duration::from_secs(2),
-                    fetch_retry_timeout: Duration::from_millis(100),
-                    max_serve_ops: NZU64!(16),
+                    fetch_timeout: NZDuration!(Duration::from_secs(2)),
+                    fetch_retry_delay: Duration::from_millis(100),
+                    max_serve_ops: SYNC_BATCH_SIZE,
                     priority_requests: false,
                     priority_responses: false,
                 },
@@ -635,11 +680,12 @@ impl EngineDefinition for MultiDbEngine {
                     peer_provider: oracle.manager(),
                     blocker: oracle.control(public_key.clone()),
                     database: None,
+                    operation_codec_config: (),
                     mailbox_size: NZUsize!(100),
                     me: Some(public_key.clone()),
-                    timeout: Duration::from_secs(2),
-                    fetch_retry_timeout: Duration::from_millis(100),
-                    max_serve_ops: NZU64!(16),
+                    fetch_timeout: NZDuration!(Duration::from_secs(2)),
+                    fetch_retry_delay: Duration::from_millis(100),
+                    max_serve_ops: SYNC_BATCH_SIZE,
                     priority_requests: false,
                     priority_responses: false,
                 },
@@ -668,10 +714,10 @@ impl EngineDefinition for MultiDbEngine {
             },
         );
 
-        // Observe the oldest operation the full QMDB still retains, to assert pruning ran.
+        // Observe the first readable operation in the full QMDB.
         // The compact db keeps no operation history to observe.
         let prune_observer = stateful_mailbox.clone();
-        let oldest_retained: OldestRetained = Arc::new(move || {
+        let pruning_boundary: PruningBoundary = Arc::new(move || {
             let mailbox = prune_observer.clone();
             Box::pin(async move {
                 let (a, _b) = mailbox.subscribe_databases().await;
@@ -713,7 +759,7 @@ impl EngineDefinition for MultiDbEngine {
         // Simplex engine
         let simplex_config = simplex::Config {
             scheme,
-            elector: RoundRobin::<Sha256>::default(),
+            elector: self.elector.clone(),
             blocker: oracle.control(public_key.clone()),
             automaton: deferred.clone(),
             relay: deferred.clone(),
@@ -726,15 +772,16 @@ impl EngineDefinition for MultiDbEngine {
             replay_buffer: IO_BUFFER_SIZE,
             write_buffer: IO_BUFFER_SIZE,
             page_cache,
-            leader_timeout: Duration::from_secs(1),
+            leader_timeout: NZDuration!(Duration::from_secs(1)),
             certification_timeout: Duration::from_secs(2),
-            timeout_retry: Duration::from_millis(500),
+            timeout_retry: NZDuration!(Duration::from_millis(500)),
             view_retention: ViewDelta::new(10),
             skip: SkipPolicy::Enabled {
                 timeout: Duration::from_secs(5),
                 budget: simplex::SkipBudget::Participants,
             },
-            fetch_timeout: Duration::from_secs(2),
+            fetch_timeout: NZDuration!(Duration::from_secs(2)),
+            fetch_retry_delay: Duration::from_secs(2),
             forward: ForwardPolicy::Disabled,
             track_historical_votes: false,
         };
@@ -748,7 +795,7 @@ impl EngineDefinition for MultiDbEngine {
                 marshal: marshal_mailbox,
                 state_sync_resumed,
                 state_sync_height,
-                oldest_retained,
+                pruning_boundary,
             },
         )
     }

@@ -142,13 +142,18 @@
 //!
 //! 1. Uploads the latest binary and configuration to S3.
 //! 2. For each instance (up to `--concurrency` at a time, default 128):
-//!    a. Stops the `binary` service.
-//!    b. Downloads the updated files from S3 via pre-signed URLs.
-//!    c. Restarts the `binary` service.
-//!    d. Waits for the service to become active before proceeding.
+//!    a. [Downloads](#instance-downloads) the updated files next to the current ones, so a failed
+//!    download leaves the instance running.
+//!    b. Stops the `binary` service.
+//!    c. Moves the downloaded files into place.
+//!    d. Restarts the `binary` service.
+//!    e. Waits for the service to become active before proceeding.
 //!
 //! _Use `--concurrency 1` for fully sequential updates that wait for each instance to be healthy
 //! before updating the next._
+//!
+//! Do not run two updates of the same deployment at once: they download to the same staging files
+//! on each instance (`/home/ubuntu/binary.update` and `/home/ubuntu/config.conf.update`).
 //!
 //! ## `aws authorize`
 //!
@@ -261,6 +266,37 @@
 //! Cached packages and images are namespaced by version and platform. Static configs are namespaced
 //! by deployer version to ensure cache invalidation when the deployer is updated.
 //!
+//! ## Instance Downloads
+//!
+//! Instances download everything they install from the bucket. By default, the deployer pre-signs
+//! each URL with its own credentials (valid for 6 hours) and instances fetch it with `wget`. This
+//! only works when the deployer's local credentials are the ones AWS checks. It fails when an
+//! egress proxy re-signs the deployer's requests and the machine holds placeholder keys.
+//!
+//! On such a machine, set `COMMONWARE_DEPLOYER_INSTANCE_PROFILE` to the name of an existing IAM
+//! instance profile. `aws create` launches every instance (monitoring and binary) with it and
+//! hands out plain object URLs. Each instance signs its downloads with its role's temporary
+//! credentials from the instance metadata service (IMDSv2). The variable belongs to the machine,
+//! not to the deployment's configuration. An empty value counts as unset, and a value that is not
+//! a profile name (`[A-Za-z0-9+=,.@_-]{1,128}`) is an error.
+//!
+//! `aws update` and `aws profile` read the variable too. Run them with the environment
+//! `aws create` ran with: instances launched without a profile cannot sign their own downloads.
+//!
+//! Instance-profile mode requires:
+//!
+//! * A profile that exists and has propagated. EC2 rejects an unknown or new one with
+//!   `InvalidParameterValue`, which fails `aws create`.
+//! * `iam:PassRole` on the profile's role for the identity running the deployer.
+//! * A role that trusts `ec2.amazonaws.com` and allows `s3:GetObject` on
+//!   `arn:aws:s3:::<bucket>/*` (`commonware-deployer-*`, named in
+//!   `$HOME/.commonware_deployer/bucket`). `s3:ListBucket` on the bucket turns a missing object
+//!   into a retried `404` instead of a failed `403`.
+//! * The bucket in `us-east-1`, the region instances sign for. The deployer checks this.
+//! * The instance metadata service enabled (IMDSv1 may be off) with a hop limit of at least 1.
+//! * A `curl` that signs custom headers such as the session token (verified with Ubuntu 24.04's
+//!   curl 8.5.0, which the deployer's AMIs ship).
+//!
 //! # Example Configuration
 //!
 //! ```yaml
@@ -271,6 +307,7 @@
 //!   storage_class: gp2
 //!   # storage_iops: 3000  # Required for io1/io2, optional for gp3.
 //!   # storage_throughput: 125  # Optional for gp3.
+//!   # bandwidth_weighting: vpc-1  # Optional: default, vpc-1, or ebs-1.
 //!   dashboard: /path/to/dashboard.json
 //! instances:
 //!   - name: node1
@@ -280,6 +317,7 @@
 //!     storage_class: gp2
 //!     # storage_iops: 3000
 //!     # storage_throughput: 125
+//!     # bandwidth_weighting: vpc-1
 //!     binary: /path/to/binary-arm64
 //!     config: /path/to/config.conf
 //!     profiling: true
@@ -333,9 +371,16 @@ cfg_if::cfg_if! {
         /// Metadata persisted during deployment creation
         #[derive(Serialize, Deserialize)]
         pub struct Metadata {
+            /// Tag of the deployment
             pub tag: String,
+
+            /// Unix time of creation, in seconds
             pub created_at: u64,
+
+            /// Regions the deployment uses, the monitoring region included
             pub regions: Vec<String>,
+
+            /// Number of binary instances
             pub instance_count: usize,
         }
 
@@ -376,6 +421,10 @@ cfg_if::cfg_if! {
         /// File name for deployment metadata
         const METADATA_FILE_NAME: &str = "metadata.yaml";
 
+        /// Environment variable naming the instance profile `create` launches instances with
+        /// (see Instance Downloads)
+        pub const INSTANCE_PROFILE_ENV: &str = "COMMONWARE_DEPLOYER_INSTANCE_PROFILE";
+
         /// Port on instance where system metrics are exposed
         const SYSTEM_PORT: u16 = 9100;
 
@@ -384,9 +433,6 @@ cfg_if::cfg_if! {
 
         /// Port on monitoring where profiles are pushed
         const PROFILES_PORT: u16 = 4040;
-
-        /// Port on monitoring where traces are pushed
-        const TRACES_PORT: u16 = 4318;
 
         /// Maximum instances to manipulate at one time
         pub const DEFAULT_CONCURRENCY: &str = "128";
@@ -432,8 +478,10 @@ cfg_if::cfg_if! {
         #[derive(Debug, Clone, Copy)]
         pub enum S3Operation {
             CreateBucket,
+            HeadBucket,
             DeleteBucket,
             HeadObject,
+            PutObject,
             ListObjects,
             DeleteObjects,
         }
@@ -460,8 +508,10 @@ cfg_if::cfg_if! {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 match self {
                     Self::CreateBucket => write!(f, "CreateBucket"),
+                    Self::HeadBucket => write!(f, "HeadBucket"),
                     Self::DeleteBucket => write!(f, "DeleteBucket"),
                     Self::HeadObject => write!(f, "HeadObject"),
+                    Self::PutObject => write!(f, "PutObject"),
                     Self::ListObjects => write!(f, "ListObjects"),
                     Self::DeleteObjects => write!(f, "DeleteObjects"),
                 }
@@ -491,6 +541,14 @@ cfg_if::cfg_if! {
                 bucket: String,
                 reason: BucketForbiddenReason,
             },
+            #[error(
+                "S3 bucket '{bucket}' is in {bucket_region}, but instance profile downloads are signed for {client_region}"
+            )]
+            BucketRegionMismatch {
+                bucket: String,
+                bucket_region: String,
+                client_region: String,
+            },
             #[error("IO error: {0}")]
             Io(#[from] std::io::Error),
             #[error("YAML error: {0}")]
@@ -501,6 +559,8 @@ cfg_if::cfg_if! {
             InvalidTag(String),
             #[error("invalid instance name (must match [A-Za-z0-9_-]+ and not be `monitoring`): {0}")]
             InvalidInstanceName(String),
+            #[error("invalid instance profile name in {INSTANCE_PROFILE_ENV} (must match [A-Za-z0-9+=,.@_-]{{1,128}}): {0:?}")]
+            InvalidInstanceProfile(String),
             #[error("invalid storage class for {target}: {storage_class}")]
             InvalidStorageClass {
                 target: String,
@@ -535,7 +595,9 @@ cfg_if::cfg_if! {
             },
             #[error("reqwest error: {0}")]
             Reqwest(#[from] reqwest::Error),
-            #[error("SSH failed")]
+            #[error(
+                "SSH failed (if your public IP changed, e.g. after pausing/resuming a cloud machine, run `aws authorize` to update the security group)"
+            )]
             SshFailed,
             #[error("keygen failed")]
             KeygenFailed,
@@ -606,6 +668,9 @@ cfg_if::cfg_if! {
 /// Port on binary where metrics are exposed
 pub const METRICS_PORT: u16 = 9090;
 
+/// Port on monitoring where traces are pushed
+pub const TRACES_PORT: u16 = 4318;
+
 /// Host deployment information
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Host {
@@ -652,6 +717,33 @@ pub struct PortConfig {
     pub cidr: String,
 }
 
+/// How a Nitro instance splits its fixed card bandwidth between networking and EBS.
+///
+/// Supported on eighth-generation and newer instance families. The combined budget does not
+/// change, so favoring one side lowers the other side's baseline by the same amount. Multi-flow
+/// traffic through an internet gateway is capped at a share of the configured networking
+/// baseline, so [Self::Vpc1] also raises that cap.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BandwidthWeighting {
+    /// The instance type's standard split.
+    #[default]
+    #[serde(rename = "default")]
+    Default,
+    /// More networking baseline, less EBS baseline.
+    #[serde(rename = "vpc-1")]
+    Vpc1,
+    /// More EBS baseline, less networking baseline.
+    #[serde(rename = "ebs-1")]
+    Ebs1,
+}
+
+impl BandwidthWeighting {
+    /// Whether this is the instance type's standard split, which serializes as absent.
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Default)
+    }
+}
+
 /// Instance configuration
 #[derive(Serialize, Deserialize, Clone)]
 pub struct InstanceConfig {
@@ -687,6 +779,10 @@ pub struct InstanceConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_throughput: Option<i32>,
 
+    /// Split of the instance's bandwidth between networking and EBS
+    #[serde(default, skip_serializing_if = "BandwidthWeighting::is_default")]
+    pub bandwidth_weighting: BandwidthWeighting,
+
     /// Path to the binary to deploy
     pub binary: String,
 
@@ -717,6 +813,10 @@ pub struct MonitoringConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_throughput: Option<i32>,
 
+    /// Split of the instance's bandwidth between networking and EBS
+    #[serde(default, skip_serializing_if = "BandwidthWeighting::is_default")]
+    pub bandwidth_weighting: BandwidthWeighting,
+
     /// Path to a custom dashboard file that is automatically
     /// uploaded to grafana
     pub dashboard: String,
@@ -738,4 +838,35 @@ pub struct Config {
 
     /// Ports open on all instances
     pub ports: Vec<PortConfig>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BandwidthWeighting;
+
+    #[test]
+    fn bandwidth_weighting_uses_aws_names_and_defaults_when_absent() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Holder {
+            #[serde(default, skip_serializing_if = "BandwidthWeighting::is_default")]
+            bandwidth_weighting: BandwidthWeighting,
+        }
+
+        // Configs use the AWS identifiers so they read the same as the console and CLI.
+        let parsed: Holder = serde_yaml::from_str("bandwidth_weighting: vpc-1\n").unwrap();
+        assert_eq!(parsed.bandwidth_weighting, BandwidthWeighting::Vpc1);
+        let parsed: Holder = serde_yaml::from_str("bandwidth_weighting: ebs-1\n").unwrap();
+        assert_eq!(parsed.bandwidth_weighting, BandwidthWeighting::Ebs1);
+        assert!(serde_yaml::from_str::<Holder>("bandwidth_weighting: Vpc1\n").is_err());
+
+        // Existing configs omit the field and keep the instance type's standard split.
+        let parsed: Holder = serde_yaml::from_str("{}\n").unwrap();
+        assert_eq!(parsed.bandwidth_weighting, BandwidthWeighting::Default);
+
+        // Writing a config back omits the standard split, so round trips do not add the field.
+        let holder = Holder {
+            bandwidth_weighting: BandwidthWeighting::Default,
+        };
+        assert_eq!(serde_yaml::to_string(&holder).unwrap().trim(), "{}");
+    }
 }

@@ -6,6 +6,9 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
+#[cfg(any(test, feature = "fuzz"))]
+commonware_macros::stability_mod!(ALPHA, pub mod fuzz);
+
 commonware_macros::stability_scope!(ALPHA, cfg(any(feature = "std", test)) {
     pub use rng::{Entropy, FuzzRng, ScriptedRng, TestRng, test_rng};
 });
@@ -56,7 +59,7 @@ commonware_macros::stability_scope!(BETA {
     #[cfg(not(feature = "std"))]
     use alloc::{boxed::Box, vec::Vec};
     use bytes::{BufMut, BytesMut};
-    use core::time::Duration;
+    use core::{num::NonZeroU64, time::Duration};
     pub mod faults;
     pub use faults::{Faults, N3f1, N5f1};
 
@@ -71,13 +74,22 @@ commonware_macros::stability_scope!(BETA {
     pub mod handles;
     pub mod iter;
     pub mod ordered;
+    pub mod prefetch;
     pub mod probability;
     pub use probability::Probability;
     pub mod range;
+    pub mod sampling;
 
     use commonware_codec::{
-        Buf, EncodeSize, Error as CodecError, Read, ReadExt, Write, varint::UInt,
+        Buf, EncodeSize, Error as CodecError, MaxEncodeSize, Read, ReadExt, Write, varint::UInt,
     };
+
+    /// Maximum byte size representable by an [allocation layout](core::alloc::Layout).
+    ///
+    /// A [`Vec`] whose element type `T` is not zero-sized holds at most
+    /// `MAX_ALLOCATION_BYTES / size_of::<T>()` elements. A `Vec` of a zero-sized type never
+    /// allocates.
+    pub const MAX_ALLOCATION_BYTES: usize = isize::MAX as usize;
 
     /// 64-bit golden-ratio-derived odd mixing constant.
     ///
@@ -89,7 +101,7 @@ commonware_macros::stability_scope!(BETA {
     ///
     /// Participant indices are used to identify validators in attestations,
     /// votes, and certificates. The index corresponds to the position of the
-    /// validator's public key in the ordered participant set.
+    /// validator's name in the ordered participant set.
     #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
     #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct Participant(u32);
@@ -148,6 +160,10 @@ commonware_macros::stability_scope!(BETA {
         }
     }
 
+    impl MaxEncodeSize for Participant {
+        const MAX_ENCODE_SIZE: usize = UInt::<u32>::MAX_ENCODE_SIZE;
+    }
+
     /// A type that can be constructed from an iterator, possibly failing.
     pub trait TryFromIterator<T>: Sized {
         /// The error type returned when construction fails.
@@ -195,14 +211,8 @@ commonware_macros::stability_scope!(BETA {
     /// Compute the modulo of bytes interpreted as a big-endian integer.
     ///
     /// This function is used to select a random entry from an array when the bytes are a random seed.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `n` is zero.
-    pub fn modulo(bytes: &[u8], n: u64) -> u64 {
-        assert_ne!(n, 0, "modulus must be non-zero");
-
-        let n = n as u128;
+    pub fn modulo(bytes: &[u8], n: NonZeroU64) -> u64 {
+        let n = u128::from(n.get());
         let mut result = 0u128;
         for &byte in bytes {
             result = (result << 8) | (byte as u128);
@@ -213,14 +223,20 @@ commonware_macros::stability_scope!(BETA {
         result as u64
     }
 
+    /// Returns the larger of two sizes. Unlike [`Ord::max`], it can be evaluated in constant
+    /// expressions.
+    pub const fn max(a: usize, b: usize) -> usize {
+        if a > b { a } else { b }
+    }
+
     /// A wrapper around `Duration` that guarantees the duration is non-zero.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct NonZeroDuration(Duration);
 
     impl NonZeroDuration {
         /// Creates a `NonZeroDuration` if the given duration is non-zero.
-        pub fn new(duration: Duration) -> Option<Self> {
-            if duration == Duration::ZERO {
+        pub const fn new(duration: Duration) -> Option<Self> {
+            if duration.is_zero() {
                 None
             } else {
                 Some(Self(duration))
@@ -228,8 +244,11 @@ commonware_macros::stability_scope!(BETA {
         }
 
         /// Creates a `NonZeroDuration` from the given duration, panicking if it's zero.
-        pub fn new_panic(duration: Duration) -> Self {
-            Self::new(duration).expect("duration must be non-zero")
+        pub const fn new_panic(duration: Duration) -> Self {
+            match Self::new(duration) {
+                Some(duration) => duration,
+                None => panic!("duration must be non-zero"),
+            }
         }
 
         /// Returns the wrapped `Duration`.
@@ -243,6 +262,10 @@ commonware_macros::stability_scope!(BETA {
             nz_duration.0
         }
     }
+});
+commonware_macros::stability_scope!(ALPHA {
+    pub mod amount;
+    pub use amount::Amount;
 });
 commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
     pub mod rng;
@@ -403,6 +426,21 @@ mod tests {
     }
 
     #[test]
+    fn test_max() {
+        const UNEQUAL: usize = max(3, 7);
+        const REVERSED: usize = max(7, 3);
+        const EQUAL: usize = max(5, 5);
+        const ZERO: usize = max(0, 0);
+        const LARGEST: usize = max(usize::MAX, 0);
+        assert_eq!(UNEQUAL, 7);
+        assert_eq!(REVERSED, 7);
+        assert_eq!(EQUAL, 5);
+        assert_eq!(ZERO, 0);
+        assert_eq!(LARGEST, usize::MAX);
+        assert_eq!(max(0, usize::MAX), usize::MAX);
+    }
+
+    #[test]
     fn test_union_unique() {
         let namespace = b"namespace";
         let msg = b"message";
@@ -453,13 +491,13 @@ mod tests {
     #[test]
     fn test_modulo() {
         // Test case 0: empty bytes
-        assert_eq!(modulo(&[], 1), 0);
+        assert_eq!(modulo(&[], NZU64!(1)), 0);
 
         // Test case 1: single byte
-        assert_eq!(modulo(&hex!("0x01"), 1), 0);
+        assert_eq!(modulo(&hex!("0x01"), NZU64!(1)), 0);
 
         // Test case 2: multiple bytes
-        assert_eq!(modulo(&hex!("0x010203"), 10), 1);
+        assert_eq!(modulo(&hex!("0x010203"), NZU64!(10)), 1);
 
         // Test case 3: check equivalence with BigUint
         for i in 0..100 {
@@ -469,27 +507,21 @@ mod tests {
             // 1-byte modulus
             let n = 11u64;
             let big_modulo = BigUint::from_bytes_be(&bytes) % n;
-            let utils_modulo = modulo(&bytes, n);
+            let utils_modulo = modulo(&bytes, NZU64!(n));
             assert_eq!(big_modulo, BigUint::from(utils_modulo));
 
             // 2-byte modulus
             let n = 11_111u64;
             let big_modulo = BigUint::from_bytes_be(&bytes) % n;
-            let utils_modulo = modulo(&bytes, n);
+            let utils_modulo = modulo(&bytes, NZU64!(n));
             assert_eq!(big_modulo, BigUint::from(utils_modulo));
 
             // 8-byte modulus
             let n = 0xDFFFFFFFFFFFFFFD;
             let big_modulo = BigUint::from_bytes_be(&bytes) % n;
-            let utils_modulo = modulo(&bytes, n);
+            let utils_modulo = modulo(&bytes, NZU64!(n));
             assert_eq!(big_modulo, BigUint::from(utils_modulo));
         }
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_modulo_zero_panics() {
-        modulo(&hex!("0x010203"), 0);
     }
 
     #[test]

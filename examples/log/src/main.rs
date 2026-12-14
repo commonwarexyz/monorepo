@@ -52,26 +52,36 @@ use commonware_consensus::{
     simplex::{self, ForwardPolicy, SkipPolicy, elector::RoundRobin},
     types::{Epoch, ViewDelta},
 };
-use commonware_cryptography::{ChaCha20Poly1305, Sha256, Signer as _, ed25519};
+use commonware_cryptography::{ChaCha20Poly1305, Sha256, Signer as _, ed25519, sha256};
 use commonware_p2p::{
     Manager as _,
     authenticated::{self, discovery},
+    max_message_size,
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{Quota, Runner, Supervisor as _, buffer::paged::CacheRef, tokio};
 use commonware_stream::{
+    Entry as _,
     cups::{self, Cups},
     sake::{self, Sake},
 };
-use commonware_utils::{NZU16, NZU32, NZUsize, TryCollect, ordered::Set, union};
+use commonware_utils::{
+    NZDuration, NZU16, NZU32, NZUsize, TryCollect,
+    ordered::{BiMap, Set},
+    union,
+};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroUsize,
     str::FromStr,
     time::Duration,
 };
 
 /// Unique namespace to avoid message replay attacks.
 const APPLICATION_NAMESPACE: &[u8] = b"_COMMONWARE_EXAMPLES_LOG";
+
+/// Capacity of the network's internal actor mailboxes.
+const MAILBOX_SIZE: NonZeroUsize = NZUsize!(1_000);
 
 fn main() {
     // Parse arguments
@@ -132,7 +142,21 @@ fn main() {
         .expect("public keys are unique");
     let max_peers_per_set = authenticated::peer_set_limit(&validators, &signer.public_key());
 
+    // Configure the handshake and the registry entry every peer runs: peers named by their
+    // Ed25519 keys at SAKE V1 and CUPS V1.
+    let upgrader = Cups::<_, ChaCha20Poly1305>::new(
+        Sake::new(
+            signer.public_key(),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .with(signer.clone(), sake::X25519),
+    );
+    let legacy =
+        upgrader.keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+
     // Configure bootstrappers (if provided)
+    let suite = legacy.suite(&());
     let bootstrappers = matches.get_many::<String>("bootstrappers");
     let mut bootstrapper_identities = Vec::new();
     if let Some(bootstrappers) = bootstrappers {
@@ -144,7 +168,7 @@ fn main() {
             let verifier = ed25519::PrivateKey::from_seed(bootstrapper_key).public_key();
             let bootstrapper_address =
                 SocketAddr::from_str(parts[1]).expect("Bootstrapper address not well-formed");
-            bootstrapper_identities.push((verifier, bootstrapper_address.into()));
+            bootstrapper_identities.push((verifier, bootstrapper_address.into(), suite.clone()));
         }
     }
 
@@ -157,23 +181,18 @@ fn main() {
     let runtime_cfg = tokio::Config::new().with_storage_directory(storage_directory);
     let executor = tokio::Runner::new(runtime_cfg);
 
-    // Configure network
+    // Configure the network, sized for consensus messages
+    let participants = u32::try_from(validators.len()).expect("validator count must fit in u32");
+    let payload = simplex::max_payload_size::<application::Scheme, sha256::Digest>(participants);
     let p2p_cfg = discovery::Config::local(
-        Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer: signer.clone(),
-                synchrony_bound: Duration::from_secs(5),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake::Version::V1,
-            },
-            cups::Version::V1,
-        ),
+        upgrader,
         &union(APPLICATION_NAMESPACE, b"_P2P"),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
         bootstrapper_identities.clone(),
         max_peers_per_set,
-        1024 * 1024, // 1MB
+        max_message_size([payload]),
+        MAILBOX_SIZE,
     );
 
     // Start context
@@ -185,7 +204,7 @@ fn main() {
         //
         // In a real-world scenario, this would be updated as new peer sets are created (like when
         // the composition of a validator set changes).
-        oracle.track(0, validators.clone());
+        oracle.track(0, legacy.peers(validators.clone()));
 
         // Register consensus channels
         //
@@ -197,8 +216,9 @@ fn main() {
 
         // Initialize application
         let namespace = union(APPLICATION_NAMESPACE, b"_CONSENSUS");
-        let scheme = application::Scheme::signer(&namespace, validators.clone(), signer.clone())
-            .expect("private key must be in participants");
+        let scheme =
+            application::Scheme::signer(&namespace, BiMap::from(validators), signer.clone())
+                .expect("private key must be in participants");
         let (application, scheme, reporter, mailbox) = application::Application::<_, Sha256>::new(
             context.child("application"),
             application::Config {
@@ -221,10 +241,11 @@ fn main() {
             floor: simplex::Floor::Genesis(application::genesis::<Sha256>()),
             replay_buffer: NZUsize!(1024 * 1024),
             write_buffer: NZUsize!(1024 * 1024),
-            leader_timeout: Duration::from_secs(1),
+            leader_timeout: NZDuration!(Duration::from_secs(1)),
             certification_timeout: Duration::from_secs(2),
-            timeout_retry: Duration::from_secs(10),
-            fetch_timeout: Duration::from_secs(1),
+            timeout_retry: NZDuration!(Duration::from_secs(10)),
+            fetch_timeout: NZDuration!(Duration::from_secs(1)),
+            fetch_retry_delay: Duration::from_millis(100),
             view_retention: ViewDelta::new(10),
             skip: SkipPolicy::Enabled {
                 timeout: Duration::from_secs(11),

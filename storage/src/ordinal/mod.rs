@@ -10,6 +10,7 @@
 //! - Each record: `[V][crc32(V)]` where V is an [commonware_utils::Array]
 //! - Index N is at file offset: `N * RECORD_SIZE`
 //! - A [crate::rmap::RMap] tracks which indices have been written (and which are missing)
+//! - A record is written once: [Ordinal::put] ignores an index that already holds one
 //!
 //! # File Organization
 //!
@@ -218,6 +219,46 @@ mod tests {
                 .expect("Failed to get data")
                 .expect("Data not found");
             assert_eq!(retrieved, value);
+        });
+    }
+
+    #[test_traced]
+    fn test_put_existing_index_is_ignored() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = Config {
+                partition: "test-ordinal".into(),
+                items_per_blob: NZU64!(DEFAULT_ITEMS_PER_BLOB),
+                write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
+                replay_buffer: NZUsize!(DEFAULT_REPLAY_BUFFER),
+            };
+            let mut store =
+                Ordinal::<_, FixedBytes<32>>::init(context.child("first"), cfg.clone(), None)
+                    .await
+                    .unwrap();
+            let first = FixedBytes::new([1u8; 32]);
+            store = store.put(7, first.clone()).await.unwrap();
+
+            // A later put to the index is ignored, whether or not the first is synced.
+            store = store.put(7, FixedBytes::new([2u8; 32])).await.unwrap();
+            assert_eq!(store.get(7).await.unwrap(), Some(first.clone()));
+            store = store.sync().await.unwrap();
+            store = store.put(7, FixedBytes::new([3u8; 32])).await.unwrap();
+            assert_eq!(store.get(7).await.unwrap(), Some(first.clone()));
+            drop(store.sync().await.unwrap());
+
+            // The stored record is the first one.
+            let mut committed = BitMap::zeroes(DEFAULT_ITEMS_PER_BLOB);
+            committed.set(7, true);
+            let committed = Some(committed);
+            let store = Ordinal::<_, FixedBytes<32>>::init(
+                context.child("second"),
+                cfg,
+                Some(BTreeMap::from([(0, &committed)])),
+            )
+            .await
+            .unwrap();
+            assert_eq!(store.get(7).await.unwrap(), Some(first));
         });
     }
 
@@ -1158,12 +1199,12 @@ mod tests {
             assert!(store.get(0).await.unwrap().is_none());
             assert!(store.get(50).await.unwrap().is_none());
 
-            // Verify remaining data is still there
-            assert!(store.has(100));
+            // Blob 1 stays on disk, but only indices from 150 onward are readable.
+            assert!(!store.has(100));
             assert!(store.has(150));
             assert!(store.has(200));
             assert!(store.has(300));
-            assert_eq!(store.get(100).await.unwrap().unwrap(), values[2].1);
+            assert_eq!(store.get(100).await.unwrap(), None);
             assert_eq!(store.get(150).await.unwrap().unwrap(), values[3].1);
             assert_eq!(store.get(200).await.unwrap().unwrap(), values[4].1);
             assert_eq!(store.get(300).await.unwrap().unwrap(), values[5].1);
@@ -1179,10 +1220,10 @@ mod tests {
             assert!(store.get(100).await.unwrap().is_none());
             assert!(store.get(150).await.unwrap().is_none());
 
-            // Verify remaining data
-            assert!(store.has(200));
+            // Index 200 is hidden even though blob 2 is still present.
+            assert!(!store.has(200));
             assert!(store.has(300));
-            assert_eq!(store.get(200).await.unwrap().unwrap(), values[4].1);
+            assert_eq!(store.get(200).await.unwrap(), None);
             assert_eq!(store.get(300).await.unwrap().unwrap(), values[5].1);
         });
     }
@@ -1226,22 +1267,22 @@ mod tests {
             assert!(!store.has(5));
             assert!(store.get(5).await.unwrap().is_none());
 
-            // Verify remaining data and gaps
-            assert!(store.has(105));
+            // Gap queries skip the hidden index in the retained blob.
+            assert!(!store.has(105));
             assert!(store.has(305));
 
             let (current_end, next_start) = store.next_gap(0);
             assert!(current_end.is_none());
-            assert_eq!(next_start, Some(105));
+            assert_eq!(next_start, Some(305));
 
             let (current_end, next_start) = store.next_gap(105);
-            assert_eq!(current_end, Some(105));
+            assert_eq!(current_end, None);
             assert_eq!(next_start, Some(305));
         });
     }
 
     #[test_traced]
-    fn test_prune_no_op() {
+    fn test_prune_before_first_record() {
         // Initialize the deterministic context
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
@@ -1262,7 +1303,7 @@ mod tests {
             store = store.put(200, FixedBytes::new([200u8; 32])).await.unwrap();
             store = store.sync().await.unwrap();
 
-            // Try to prune before any data - should be no-op
+            // Raise the write floor below the first stored record.
             store = store.prune(50).await.unwrap();
 
             // Verify no data was actually pruned
@@ -1271,7 +1312,7 @@ mod tests {
             let buffer = context.encode();
             assert!(buffer.contains("pruned_total 0"));
 
-            // Try to prune exactly at blob boundary - should be no-op
+            // Advancing to the first record still removes no blobs.
             store = store.prune(100).await.unwrap();
 
             // Verify still no data pruned
@@ -1302,9 +1343,11 @@ mod tests {
             // Try to prune empty store
             store = store.prune(1000).await.unwrap();
 
-            // Store should still be functional
+            // A boundary set on an empty store still excludes late writes.
             store = store.put(0, FixedBytes::new([0u8; 32])).await.unwrap();
-            assert!(store.has(0));
+            store = store.put(1000, FixedBytes::new([1u8; 32])).await.unwrap();
+            assert!(!store.has(0));
+            assert!(store.has(1000));
         });
     }
 
@@ -1364,15 +1407,17 @@ mod tests {
                 // Prune up to index 150
                 store = store.prune(150).await.unwrap();
 
-                // Verify pruning worked
+                // A lower request and a late put cannot expose or overwrite the hidden record.
+                store = store.prune(100).await.unwrap();
+                store = store.put(100, FixedBytes::new([77u8; 32])).await.unwrap();
                 assert!(!store.has(0));
-                assert!(store.has(100));
+                assert!(!store.has(100));
                 assert!(store.has(200));
 
                 store.sync().await.unwrap();
             }
 
-            // Reopen again and verify pruning persisted
+            // The bitmap restores the hidden record in the retained blob.
             {
                 let mut bits1 = BitMap::zeroes(100);
                 bits1.set(0, true);
@@ -1395,7 +1440,13 @@ mod tests {
                 assert!(store.has(100));
                 assert!(store.has(200));
 
-                // Check gaps
+                // The late put did not overwrite the record protected by the bitmap.
+                assert_eq!(
+                    store.get(100).await.unwrap(),
+                    Some(FixedBytes::new([100; 32]))
+                );
+
+                // The first gap now ends at the restored index.
                 let (current_end, next_start) = store.next_gap(0);
                 assert!(current_end.is_none());
                 assert_eq!(next_start, Some(100));
@@ -1496,9 +1547,9 @@ mod tests {
             assert!(store.has(199));
             assert!(store.has(200));
 
-            // Prune just before next boundary (199) - should not prune blob 1
+            // Keep blob 1 for its last record and hide every earlier index.
             store = store.prune(199).await.unwrap();
-            assert!(store.has(100));
+            assert!(!store.has(100));
             assert!(store.has(199));
             assert!(store.has(200));
 
@@ -1605,8 +1656,8 @@ mod tests {
             assert!(store.has(10));
             assert!(store.has(110));
 
-            // Prune up to index 100, which should remove blob 0 (indices 0-99).
-            store = store.prune(150).await.unwrap();
+            // Prune through the first blob while keeping the pending write at 110.
+            store = store.prune(110).await.unwrap();
 
             // Verify that synced and pending entries in blob 0 are removed.
             assert!(!store.has(5));

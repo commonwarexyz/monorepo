@@ -12,10 +12,22 @@ use std::{sync::Arc, vec::Vec};
 /// Implementing this trait signifies that the encoded representation of this type *always* has the
 /// same byte length, regardless of the specific value.
 ///
-/// This automatically provides an implementation of [EncodeSize].
+/// This automatically provides implementations of [EncodeSize] and [MaxEncodeSize].
 pub trait FixedSize {
     /// The size of the encoded value (in bytes).
     const SIZE: usize;
+}
+
+/// Trait for types whose encoded size has a known upper bound.
+///
+/// Bounds follow the crate's [size policy](crate#size-bounds).
+pub trait MaxEncodeSize {
+    /// An upper bound on the encoded size, in bytes.
+    const MAX_ENCODE_SIZE: usize;
+}
+
+impl<T: FixedSize> MaxEncodeSize for T {
+    const MAX_ENCODE_SIZE: usize = T::SIZE;
 }
 
 /// Trait for types that can provide their encoded size in bytes.
@@ -94,18 +106,12 @@ impl<T: FixedSize> EncodeSize for T {
     }
 
     #[inline]
-    fn encode_size_slice(values: &[Self]) -> usize
-    where
-        Self: Sized,
-    {
+    fn encode_size_slice(values: &[Self]) -> usize {
         Self::SIZE * values.len()
     }
 
     #[inline]
-    fn encode_inline_size_slice(values: &[Self]) -> usize
-    where
-        Self: Sized,
-    {
+    fn encode_inline_size_slice(values: &[Self]) -> usize {
         Self::encode_size_slice(values)
     }
 }
@@ -219,7 +225,10 @@ pub trait Read: Sized {
     /// Reads `len` values from the buffer into a vector.
     ///
     /// Container implementations call this hook so element types can provide a more efficient
-    /// vector read path. The default preserves normal element-by-element decoding.
+    /// vector read path, such as validating every element in one batch. The default preserves
+    /// normal element-by-element decoding. An override must accept exactly the inputs, and
+    /// produce exactly the values, that calling [Read::read_cfg] `len` times would. Only the
+    /// returned [Error] variant may differ on a rejected input.
     ///
     /// This hook exists because stable Rust cannot express the overlapping specialized
     /// container impls that would otherwise provide this aggregate path directly.
@@ -230,6 +239,18 @@ pub trait Read: Sized {
     #[doc(hidden)]
     #[inline]
     fn read_vec(buf: &mut impl Buf, len: usize, cfg: &Self::Cfg) -> Result<Vec<Self>, Error> {
+        // `len` counts elements and may be chosen by the input. `remaining` counts bytes.
+        // Elements of at least one byte cannot outnumber the bytes left, so the cap keeps the
+        // full reservation for a decodable payload and bounds it for a truncated one. With
+        // 32-byte elements:
+        //
+        //   len        remaining  decodable  reserved
+        //   3          96         3          3
+        //   1_000_000  96         3          96
+        //
+        // The cap assumes one byte per element, so it still over-reserves by up to a factor of
+        // the element's encoded size. A type that knows its size can override this hook and
+        // check the whole payload before allocating, as `read_fixed_vec` does.
         let mut values = Vec::with_capacity(len.min(buf.remaining()));
         for _ in 0..len {
             values.push(Self::read_cfg(buf, cfg)?);
@@ -240,7 +261,9 @@ pub trait Read: Sized {
     /// Reads exactly `N` values from the buffer into an array.
     ///
     /// This hidden hook is the array equivalent of [Read::read_vec]. The default preserves
-    /// normal element-by-element decoding.
+    /// normal element-by-element decoding through [Read::read_vec]. An override must accept
+    /// exactly the inputs, and produce exactly the values, that calling [Read::read_cfg] `N`
+    /// times would. Only the returned [Error] variant may differ on a rejected input.
     ///
     /// This hook exists because stable Rust cannot express the overlapping specialized array
     /// impls that would otherwise provide this aggregate path directly.

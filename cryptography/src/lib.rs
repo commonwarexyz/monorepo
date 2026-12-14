@@ -37,6 +37,13 @@ pub mod bls12381;
     commonware_stability_EPSILON,
     commonware_stability_RESERVED
 )))] // BETA
+pub mod certificate;
+#[cfg(not(any(
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON,
+    commonware_stability_RESERVED
+)))] // BETA
 pub mod ed25519;
 #[cfg(not(any(
     commonware_stability_BETA,
@@ -62,8 +69,6 @@ commonware_macros::stability_scope!(ALPHA {
     pub mod lthash;
     pub use crate::lthash::LtHash;
 
-    pub mod reed_solomon;
-
     pub mod sha512;
     pub use crate::sha512::{CoreSha512, Sha512};
 
@@ -72,7 +77,7 @@ commonware_macros::stability_scope!(ALPHA {
 commonware_macros::stability_scope!(BETA {
     #[cfg(not(feature = "std"))]
     use alloc::{sync::Arc, vec::Vec};
-    use commonware_codec::{BufsMut, Encode, EncodeSize, ReadExt, Write};
+    use commonware_codec::{BufsMut, CodecFixed, Encode, EncodeSize, ReadExt, Write};
     use commonware_math::algebra::Random;
     use commonware_parallel::Strategy;
     use commonware_utils::Array;
@@ -85,7 +90,6 @@ commonware_macros::stability_scope!(BETA {
     pub mod secret;
     pub use crate::secret::Secret;
 
-    pub mod certificate;
     pub mod transcript;
 
     pub mod sha256;
@@ -102,8 +106,13 @@ commonware_macros::stability_scope!(BETA {
     #[cfg(feature = "std")]
     pub use crate::chacha20_poly1305::ChaCha20Poly1305;
 
+    pub mod x25519;
+    pub use crate::x25519::X25519;
+
     #[cfg(feature = "std")]
     pub mod handshake;
+
+    pub mod reed_solomon;
 
     /// Produces [Signature]s over messages that can be verified with a corresponding [PublicKey].
     pub trait Signer: Random + Send + Sync + Clone + 'static {
@@ -126,6 +135,9 @@ commonware_macros::stability_scope!(BETA {
         /// one context cannot be used unexpectedly in another (i.e. signing a message on the network
         /// layer can't accidentally spend funds on the execution layer). See
         /// [commonware_utils::union_unique] for details.
+        ///
+        /// Signing must be deterministic. Repeated calls with the same key, namespace, and
+        /// message must return the same [Signature] bytes.
         fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature;
 
         /// Create a [Signer] from a seed.
@@ -140,7 +152,7 @@ commonware_macros::stability_scope!(BETA {
     }
 
     /// A [Signer] that can be serialized/deserialized.
-    pub trait PrivateKey: Signer + Sized + ReadExt + Encode {}
+    pub trait PrivateKey: Signer + ReadExt + Encode {}
 
     /// Verifies [Signature]s over messages.
     pub trait Verifier {
@@ -158,10 +170,10 @@ commonware_macros::stability_scope!(BETA {
     }
 
     /// A [PublicKey], able to verify [Signature]s.
-    pub trait PublicKey: Verifier + Sized + ReadExt + Array {}
+    pub trait PublicKey: Verifier + ReadExt + Array {}
 
     /// A [Signature] over a message.
-    pub trait Signature: Sized + ReadExt + Array {}
+    pub trait Signature: ReadExt + Array {}
 
     /// An extension of [Signature] that supports public key recovery.
     pub trait Recoverable: Signature {
@@ -271,7 +283,7 @@ commonware_macros::stability_scope!(BETA {
     }
 
     /// An object that can be uniquely represented as a [Digest].
-    pub trait Digestible: Clone + Sized + Send + Sync + 'static {
+    pub trait Digestible: Clone + Send + Sync + 'static {
         /// The type of digest produced by this object.
         type Digest: Digest;
 
@@ -428,7 +440,7 @@ commonware_macros::stability_scope!(BETA {
     }
 
     /// An object that can produce a commitment of itself.
-    pub trait Committable: Clone + Sized + Send + Sync + 'static {
+    pub trait Committable: Clone + Send + Sync + 'static {
         /// The type of commitment produced by this object.
         type Commitment: Digest;
 
@@ -559,6 +571,62 @@ commonware_macros::stability_scope!(BETA {
         })
     }
 
+    /// A key encapsulation mechanism (KEM) for an authenticated key exchange.
+    ///
+    /// ```text
+    /// Initiator                                     Responder
+    ///   | (dk, ek) = generate()                        |
+    ///   |-- ek --------------------------------------->|
+    ///   |               (ct, secret) = encapsulate(ek) |
+    ///   |<--------------------------------------- ct --|
+    ///   | secret = decapsulate(dk, ct)                 |
+    /// ```
+    ///
+    /// The enclosing protocol must authenticate `ek` and `ct` and must confirm the shared secret
+    /// before using it. Methods return `None` for a rejected key or ciphertext. A mechanism with
+    /// implicit rejection returns an unrelated secret for an invalid ciphertext, and only that
+    /// confirmation detects it.
+    ///
+    /// The shared secret is raw key-exchange output, never a key by itself, and its bytes may not
+    /// be uniformly random. Use it only as input to a key derivation that also binds the encodings
+    /// of `ek` and `ct`.
+    ///
+    /// Implementations draw all randomness from the supplied RNG, so a deterministic RNG
+    /// reproduces every output. Shared secrets zeroize on drop, and an implementation should
+    /// zeroize its decapsulation keys on drop too.
+    ///
+    /// A mechanism holds no state. Its functions take no receiver, and a caller names the
+    /// mechanism with a type parameter.
+    pub trait Kem: Clone + fmt::Debug + Send + Sync + 'static {
+        /// Secret key that decapsulates one exchange.
+        type DecapsulationKey: Send + 'static;
+
+        /// Public key sent by the initiator. Its encoding has a fixed size.
+        type EncapsulationKey: Clone + fmt::Debug + Eq + Send + Sync + CodecFixed<Cfg = ()>;
+
+        /// Encapsulated shared secret sent by the responder. Its encoding has a fixed size.
+        type Ciphertext: Clone + fmt::Debug + Eq + Send + Sync + CodecFixed<Cfg = ()>;
+
+        /// Shared secret bytes. The type must hold them inline without pointers so [Secret] can
+        /// zeroize them.
+        type SharedSecret: AsRef<[u8]> + Send + 'static;
+
+        /// Generates a fresh decapsulation key and its public encapsulation key.
+        fn generate(rng: impl CryptoRng) -> (Self::DecapsulationKey, Self::EncapsulationKey);
+
+        /// Encapsulates a fresh shared secret for `ek`, or returns `None` if the key is rejected.
+        fn encapsulate(
+            rng: impl CryptoRng,
+            ek: &Self::EncapsulationKey,
+        ) -> Option<(Self::Ciphertext, Secret<Self::SharedSecret>)>;
+
+        /// Consumes `dk` to decapsulate `ct`, or returns `None` if the ciphertext is rejected.
+        fn decapsulate(
+            dk: Self::DecapsulationKey,
+            ct: &Self::Ciphertext,
+        ) -> Option<Secret<Self::SharedSecret>>;
+    }
+
     /// Authenticated encryption of an ordered sequence of messages.
     ///
     /// Every message is encrypted and authenticated with its associated data. The nth call to
@@ -589,7 +657,7 @@ commonware_macros::stability_scope!(BETA {
 mod tests {
     use super::*;
     use commonware_codec::{DecodeExt, FixedSize};
-    use commonware_parallel::Rayon;
+    use commonware_parallel::mocks::{Explorer, pooled};
     use commonware_utils::{NZUsize, test_rng};
     use std::collections::HashSet;
 
@@ -941,10 +1009,7 @@ mod tests {
     /// and return their digests in input order.
     #[test]
     fn test_hash_batches_shares_whole_units() {
-        let strategy = Rayon::new(NZUsize!(4))
-            .unwrap()
-            .with_parallelism(NZUsize!(8))
-            .manual();
+        let strategy = Explorer::parallel(&pooled(NZUsize!(4), NZUsize!(8)));
         for lanes in [1, 2, 8, 16] {
             for count in [0, 1, lanes + 1, 3 * lanes, 7 * lanes + 1, 9 * lanes, 100] {
                 // Each message holds its index, and its digest pairs that index with the index of

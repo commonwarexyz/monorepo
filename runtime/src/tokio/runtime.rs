@@ -1,8 +1,8 @@
 #[cfg(feature = "external")]
 use crate::Pacer;
 use crate::{
-    BlobLayout, BlobVersion, Clock, Error, Execution, Handle, METRICS_PREFIX, Name, SinkOf,
-    StreamOf, child_label,
+    BlobLayout, BlobVersion, Clock, Error, Execution, Handle, METRICS_PREFIX, Name, Removal,
+    SinkOf, StreamOf, child_label,
     network::{
         metered::Network as MeteredNetwork,
         tokio::{Config as TokioNetworkConfig, Network as TokioNetwork},
@@ -22,18 +22,15 @@ use crate::{
 };
 use commonware_macros::{select, stability};
 #[stability(BETA)]
-use commonware_parallel::Rayon;
-use commonware_utils::{sync::Mutex, sys_rng};
-use governor::clock::{Clock as GClock, ReasonablyRealtime};
+use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
+use commonware_utils::{NZDuration, NZUsize, NonZeroDuration, sync::Mutex, sys_rng};
 use rand_core::{Rng, TryCryptoRng, TryRng};
-#[stability(BETA)]
-use rayon::ThreadPoolBuilder;
 use std::{
     convert::Infallible,
     env,
     future::{Future, poll_fn},
     net::{IpAddr, SocketAddr},
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     ops::RangeInclusive,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::PathBuf,
@@ -91,7 +88,7 @@ pub struct NetworkConfig {
     /// Timeout for establishing an outbound TCP connection.
     ///
     /// Defaults to 10 seconds.
-    connect_timeout: Duration,
+    connect_timeout: NonZeroDuration,
 
     /// Read/write timeout for network operations.
     ///
@@ -100,7 +97,7 @@ pub struct NetworkConfig {
     /// larger timeout.
     ///
     /// Defaults to 60 seconds.
-    read_write_timeout: Duration,
+    read_write_timeout: NonZeroDuration,
 }
 
 impl Default for NetworkConfig {
@@ -108,8 +105,8 @@ impl Default for NetworkConfig {
         Self {
             tcp_nodelay: Some(true),
             zero_linger: true,
-            connect_timeout: Duration::from_secs(10),
-            read_write_timeout: Duration::from_secs(60),
+            connect_timeout: NZDuration!(Duration::from_secs(10)),
+            read_write_timeout: NZDuration!(Duration::from_secs(60)),
         }
     }
 }
@@ -122,7 +119,7 @@ pub struct Config {
     /// Worker threads are always active (waiting for work).
     ///
     /// Tokio sets the default value to the number of logical CPUs.
-    worker_threads: usize,
+    worker_threads: NonZeroUsize,
 
     /// Number of scheduler ticks between global queue polls.
     ///
@@ -130,7 +127,7 @@ pub struct Config {
     /// scheduler. Smaller values reduce the delay before tasks woken from
     /// outside a worker, such as io_uring completion notifications, are polled
     /// from the global queue again.
-    global_queue_interval: Option<u32>,
+    global_queue_interval: Option<NonZeroU32>,
 
     /// Maximum number of threads to use for blocking tasks.
     ///
@@ -143,7 +140,7 @@ pub struct Config {
     /// Tasks spawned with [`crate::Spawner::shared`] in blocking mode share this pool with the
     /// blocking work behind storage operations and name resolution. A blocking task that waits
     /// on them holds a thread they need, so enough such tasks exhaust the pool and deadlock.
-    max_blocking_threads: usize,
+    max_blocking_threads: NonZeroUsize,
 
     /// Stack size to use for runtime-owned threads.
     ///
@@ -178,9 +175,9 @@ impl Config {
         let rng = sys_rng().next_u64();
         let storage_directory = env::temp_dir().join(format!("commonware_tokio_runtime_{rng}"));
         Self {
-            worker_threads: 2,
+            worker_threads: NZUsize!(2),
             global_queue_interval: None,
-            max_blocking_threads: 512,
+            max_blocking_threads: NZUsize!(512),
             thread_stack_size: utils::thread::system_thread_stack_size(),
             catch_panics: false,
             storage_directory,
@@ -191,17 +188,17 @@ impl Config {
 
     // Setters
     /// See [Config]
-    pub const fn with_worker_threads(mut self, n: usize) -> Self {
+    pub const fn with_worker_threads(mut self, n: NonZeroUsize) -> Self {
         self.worker_threads = n;
         self
     }
     /// See [Config]
-    pub const fn with_global_queue_interval(mut self, n: u32) -> Self {
+    pub const fn with_global_queue_interval(mut self, n: NonZeroU32) -> Self {
         self.global_queue_interval = Some(n);
         self
     }
     /// See [Config]
-    pub const fn with_max_blocking_threads(mut self, n: usize) -> Self {
+    pub const fn with_max_blocking_threads(mut self, n: NonZeroUsize) -> Self {
         self.max_blocking_threads = n;
         self
     }
@@ -216,12 +213,12 @@ impl Config {
         self
     }
     /// See [Config]
-    pub const fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+    pub const fn with_connect_timeout(mut self, timeout: NonZeroDuration) -> Self {
         self.network_cfg.connect_timeout = timeout;
         self
     }
     /// See [Config]
-    pub const fn with_read_write_timeout(mut self, d: Duration) -> Self {
+    pub const fn with_read_write_timeout(mut self, d: NonZeroDuration) -> Self {
         self.network_cfg.read_write_timeout = d;
         self
     }
@@ -256,15 +253,15 @@ impl Config {
 
     // Getters
     /// See [Config]
-    pub const fn worker_threads(&self) -> usize {
+    pub const fn worker_threads(&self) -> NonZeroUsize {
         self.worker_threads
     }
     /// See [Config]
-    pub const fn global_queue_interval(&self) -> Option<u32> {
+    pub const fn global_queue_interval(&self) -> Option<NonZeroU32> {
         self.global_queue_interval
     }
     /// See [Config]
-    pub const fn max_blocking_threads(&self) -> usize {
+    pub const fn max_blocking_threads(&self) -> NonZeroUsize {
         self.max_blocking_threads
     }
     /// See [Config]
@@ -276,11 +273,11 @@ impl Config {
         self.catch_panics
     }
     /// See [Config]
-    pub const fn connect_timeout(&self) -> Duration {
+    pub const fn connect_timeout(&self) -> NonZeroDuration {
         self.network_cfg.connect_timeout
     }
     /// See [Config]
-    pub const fn read_write_timeout(&self) -> Duration {
+    pub const fn read_write_timeout(&self) -> NonZeroDuration {
         self.network_cfg.read_write_timeout
     }
     /// See [Config]
@@ -404,12 +401,12 @@ impl crate::Runner for Runner {
         let metrics = Arc::new(Metrics::init(&mut runtime_registry));
         let mut builder = Builder::new_multi_thread();
         builder
-            .worker_threads(self.cfg.worker_threads)
-            .max_blocking_threads(self.cfg.max_blocking_threads)
+            .worker_threads(self.cfg.worker_threads.get())
+            .max_blocking_threads(self.cfg.max_blocking_threads.get())
             .thread_stack_size(self.cfg.thread_stack_size)
             .enable_all();
         if let Some(global_queue_interval) = self.cfg.global_queue_interval {
-            builder.global_queue_interval(global_queue_interval);
+            builder.global_queue_interval(global_queue_interval.get());
         }
         let runtime = builder.build().expect("failed to create Tokio runtime");
 
@@ -423,7 +420,7 @@ impl crate::Runner for Runner {
         let process = MeteredProcess::init(&mut runtime_registry);
         runtime.spawn(process.collect(tokio::time::sleep));
 
-        // Initialize storage
+        // Initialize storage, keeping a handle to drain its removal batches at shutdown.
         let storage = MeteredStorage::new(
             TokioStorage::new(TokioStorageConfig::new(
                 self.cfg.storage_directory.clone(),
@@ -431,6 +428,7 @@ impl crate::Runner for Runner {
             )),
             &mut runtime_registry,
         );
+        let drain = storage.clone();
 
         // Under the hold, a prior run's operations have finished. Linux flushes the filesystem.
         // Other platforms sync the storage directory here so inherited partition removals are
@@ -444,9 +442,9 @@ impl crate::Runner for Runner {
 
         // Initialize network
         let config = TokioNetworkConfig::default()
-            .with_connect_timeout(self.cfg.network_cfg.connect_timeout)
-            .with_read_timeout(self.cfg.network_cfg.read_write_timeout)
-            .with_write_timeout(self.cfg.network_cfg.read_write_timeout)
+            .with_connect_timeout(self.cfg.network_cfg.connect_timeout.get())
+            .with_read_timeout(self.cfg.network_cfg.read_write_timeout.get())
+            .with_write_timeout(self.cfg.network_cfg.read_write_timeout.get())
             .with_tcp_nodelay(self.cfg.network_cfg.tcp_nodelay)
             .with_zero_linger(self.cfg.network_cfg.zero_linger);
         let network = MeteredNetwork::new(TokioNetwork::new(config), &mut runtime_registry);
@@ -497,10 +495,18 @@ impl crate::Runner for Runner {
             }))
         }));
 
-        // Finish cleanup if the root or a task panic unwound first.
+        // Finish cleanup if the root or a task panic unwound first. The directory work storage
+        // has accepted runs outside the task tracker, so take one turn of every partition's
+        // queue to let all of it submitted before the tasks finished complete. None of it waits
+        // for a caller's poll, so a value the root returned cannot hold a turn. A completed
+        // batch may still be closing the blobs it unlinked on the blocking pool. Dropping the
+        // runtime when this function returns joins that pool.
         executor.tasks.close();
         tree.abort();
-        runtime.block_on(executor.tasks.wait());
+        runtime.block_on(async {
+            executor.tasks.wait().await;
+            drain.inner().drain().await;
+        });
         gauge.dec();
 
         match output {
@@ -646,12 +652,8 @@ impl crate::Spawner for Context {
 #[stability(BETA)]
 impl crate::Strategizer for Context {
     fn strategy(&self, parallelism: NonZeroUsize) -> Rayon {
-        let pool = ThreadPoolBuilder::new()
-            .num_threads(parallelism.get())
-            .stack_size(self.executor.thread_stack_size)
-            .build()
-            .expect("failed to create Tokio Rayon thread pool");
-        Rayon::with_pool(Arc::new(pool))
+        Rayon::new(ThreadPoolBuilder::new(parallelism).stack_size(self.executor.thread_stack_size))
+            .expect("the Tokio Rayon thread pool must build")
     }
 }
 
@@ -743,16 +745,6 @@ impl Pacer for Context {
     }
 }
 
-impl GClock for Context {
-    type Instant = SystemTime;
-
-    fn now(&self) -> Self::Instant {
-        self.current()
-    }
-}
-
-impl ReasonablyRealtime for Context {}
-
 impl crate::Network for Context {
     type Listener = <Network as crate::Network>::Listener;
 
@@ -812,6 +804,14 @@ impl crate::Storage for Context {
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
         self.storage.remove(partition, name).await
+    }
+
+    async fn start_remove_many(
+        &self,
+        removals: Vec<(String, Vec<u8>)>,
+        after: Option<Removal>,
+    ) -> Removal {
+        self.storage.start_remove_many(removals, after).await
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
@@ -1000,6 +1000,203 @@ mod tests {
         strategy
     }
 
+    /// Removal batches still queued behind others in several partitions when the root returns
+    /// complete before shutdown, so the next run finds their blobs gone.
+    #[test]
+    fn test_shutdown_completes_queued_removals() {
+        let cfg = Config::new();
+        let storage_directory = cfg.storage_directory().clone();
+
+        // Partitions of different sizes finish at different times.
+        let partitions = [
+            ("drain_large", 64u64),
+            ("drain_medium", 16),
+            ("drain_small", 2),
+        ];
+        let names =
+            |blobs: u64| -> Vec<_> { (0..blobs).map(|name| name.to_be_bytes().to_vec()).collect() };
+        let encoded = Runner::new(cfg).start(|context| async move {
+            for (partition, blobs) in partitions {
+                for name in &names(blobs) {
+                    drop(context.open(partition, name).await.unwrap());
+                }
+            }
+            for (partition, blobs) in partitions {
+                let batch = |names: &[Vec<u8>]| {
+                    names
+                        .iter()
+                        .map(|name| (partition.to_string(), name.clone()))
+                        .collect()
+                };
+
+                // The second batch queues behind the first, which is still removing when the
+                // root returns.
+                let names = names(blobs);
+                let (first, second) = names.split_at(names.len() - 1);
+                drop(context.start_remove_many(batch(first), None).await);
+                drop(context.start_remove_many(batch(second), None).await);
+            }
+            context.encode()
+        });
+        assert!(encoded.contains("removals_submitted_total 6"), "{encoded}");
+
+        let cfg = Config::new().with_storage_directory(storage_directory.clone());
+        Runner::new(cfg).start(|context| async move {
+            for (partition, _) in partitions {
+                assert!(context.scan(partition).await.unwrap().is_empty());
+            }
+        });
+        std::fs::remove_dir_all(storage_directory).unwrap();
+    }
+
+    /// The runner shuts down while its root's output keeps a scan that was polled only once.
+    /// Storage runs the scan when its turn comes, so neither the scan nor the batch queued
+    /// behind it holds up the shutdown.
+    #[test]
+    fn test_shutdown_with_unpolled_scan_in_root_output() {
+        let cfg = Config::new();
+        let storage_directory = cfg.storage_directory().clone();
+        let partition = storage_directory.join("unpolled");
+        let (finished, finishing) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let output = Runner::new(cfg).start(|context| async move {
+                for name in [b"a", b"b"] {
+                    drop(context.open("unpolled", name).await.unwrap());
+                }
+
+                // A batch holds the partition until its gate opens.
+                let (gate, opened) = oneshot::channel();
+                let after = Removal::submitted(Handle::from_receiver(opened));
+                let batch = vec![("unpolled".to_string(), b"a".to_vec())];
+                let first = context.start_remove_many(batch, Some(after)).await;
+
+                // A scan polled once queues behind it, and a second batch queues behind the scan.
+                let scanner = context.child("scanner");
+                let mut scan = Box::pin(async move { scanner.scan("unpolled").await });
+                assert!(futures::poll!(scan.as_mut()).is_pending());
+                let batch = vec![("unpolled".to_string(), b"b".to_vec())];
+                drop(context.start_remove_many(batch, None).await);
+
+                // The first batch finishes, and the root returns the scan without polling it
+                // again.
+                gate.send(Ok(())).unwrap();
+                first.await.unwrap();
+                Some(scan)
+            });
+            drop(output);
+            let _ = finished.send(());
+        });
+        finishing
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the runner must shut down");
+
+        // The second batch ran behind the scan before the shutdown finished.
+        assert_eq!(std::fs::read_dir(&partition).unwrap().count(), 0);
+        std::fs::remove_dir_all(storage_directory).unwrap();
+    }
+
+    /// Removal batches finish after their callers drop the completions. A failed prerequisite
+    /// leaves its blob untouched.
+    #[test]
+    fn test_unobserved_removals_finish() {
+        let cfg = Config::new();
+        let storage_directory = cfg.storage_directory().clone();
+        Runner::new(cfg).start(|context| async move {
+            for name in [b"a", b"b"] {
+                drop(context.open("unobserved", name).await.unwrap());
+            }
+
+            // Each batch waits for its gate. Its caller drops the completion before the gate
+            // opens.
+            let mut gates = Vec::new();
+            for name in [b"a", b"b"] {
+                let (gate, opened) = oneshot::channel();
+                let after = Removal::submitted(Handle::from_receiver(opened));
+                let batch = vec![("unobserved".to_string(), name.to_vec())];
+                drop(context.start_remove_many(batch, Some(after)).await);
+                gates.push(gate);
+            }
+
+            // One batch may run and the other fails with its gate's error.
+            let mut gates = gates.into_iter();
+            gates.next().unwrap().send(Ok(())).unwrap();
+            gates.next().unwrap().send(Err(Error::Closed)).unwrap();
+
+            // A scan takes its turn after both batches, so it waits for their outcomes without
+            // observing either completion.
+            assert_eq!(
+                context.scan("unobserved").await.unwrap(),
+                vec![b"b".to_vec()]
+            );
+        });
+        std::fs::remove_dir_all(storage_directory).unwrap();
+    }
+
+    /// A removal that completed before the root returned still holds the blob it unlinked.
+    /// Shutdown finishes only once that blob is closed.
+    #[test]
+    fn test_shutdown_waits_for_removed_blob_close() {
+        let cfg = Config::new();
+        let storage_directory = cfg.storage_directory().clone();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (runner_done_tx, runner_done_rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            Runner::new(cfg).start(|context| async move {
+                drop(context.open("partition", b"blob").await.unwrap());
+
+                // Complete a removal and hold it ahead of its close.
+                let (entering, release) = context.storage.inner().pause_close();
+                context.remove("partition", Some(b"blob")).await.unwrap();
+                entering.await.unwrap();
+                release_tx.send(release).unwrap();
+            });
+            runner_done_tx.send(()).unwrap();
+        });
+
+        let release = release_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the removal must complete ahead of its close");
+        match runner_done_rx.recv_timeout(Duration::from_millis(200)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            other => panic!("Runner::start must not return before the blob closes: {other:?}"),
+        }
+        release.send(()).unwrap();
+        runner_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Runner::start must return after the blob closes");
+        runner.join().unwrap();
+        std::fs::remove_dir_all(storage_directory).unwrap();
+    }
+
+    #[test]
+    fn test_strategy_spawn_keeps_sibling_futures_polling() {
+        // One runtime worker must be able to poll the branch that releases the offloaded job.
+        let cfg = Config::new().with_worker_threads(NZUsize!(1));
+        let storage_directory = cfg.storage_directory().clone();
+        let ready_branch_ran = Runner::new(cfg).start(|context| async move {
+            let strategy = context.strategy(NZUsize!(2));
+            let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+            let mut job = Box::pin(strategy.spawn(1, move |_| {
+                gate_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+            }));
+            select! {
+                _ = job.as_mut() => false,
+                _ = futures::future::ready(()) => {
+                    gate_tx.send(()).unwrap();
+                    assert!(job.await, "the gate must open before the job gives up");
+                    true
+                },
+            }
+        });
+
+        // Finish filesystem cleanup before asserting progress.
+        let _ = std::fs::remove_dir_all(storage_directory);
+        assert!(
+            ready_branch_ran,
+            "the sibling branch must run while the job is in flight"
+        );
+    }
+
     #[test]
     fn test_storage_blob_layout_restriction() {
         // The default policy accepts legacy V0 blobs while selecting V1 for new blobs.
@@ -1102,7 +1299,7 @@ mod tests {
     /// context, so futures it builds eagerly from runtime primitives must be usable.
     #[test]
     fn test_root_factory_builds_runtime_futures() {
-        let cfg = Config::new().with_worker_threads(2);
+        let cfg = Config::new().with_worker_threads(NZUsize!(2));
         Runner::new(cfg).start(|context| {
             let sleep = context.sleep(Duration::from_millis(1));
             let deadline = context.sleep_until(context.current() + Duration::from_millis(1));
@@ -1555,7 +1752,7 @@ mod tests {
         assert!(run_with_returned_strategy(false).is_none());
 
         let strategy = run_with_returned_strategy(true).unwrap();
-        assert_eq!(futures::executor::block_on(strategy.spawn(1, |_| 42)), 42);
+        assert_eq!(strategy.block_on(strategy.spawn(1, |_| 42)), 42);
     }
 
     #[test]
@@ -1584,7 +1781,7 @@ mod tests {
             .expect("Runner::start did not resume the strategy panic payload");
         runner.join().unwrap();
         let _ = std::fs::remove_dir_all(storage_directory);
-        assert_eq!(futures::executor::block_on(strategy.spawn(1, |_| 42)), 42);
+        assert_eq!(strategy.block_on(strategy.spawn(1, |_| 42)), 42);
     }
 
     #[test]

@@ -30,6 +30,8 @@ fn test_storage_operations() {
 
 ## Recovery and corruption
 
+By default, deterministic storage reorders pending mutations (`reorder_rate = 0.5`) and flushes or discards a dropped open's unsynced mutations on same-run reopen (`reopen_flush_rate = 0.5`). Sync before reopening when testing durable state, pin `reopen_flush_rate = 0.0` when a test requires same-run discard, use `FaultConfig::in_call_order()` for format conformance or scripted-RNG tests, and poll until a sync gate or hook fires rather than assuming one `futures::poll!` reaches it.
+
 Persist data, drop the database, and initialize it again to test clean recovery. Before reinitializing, drop every blob handle and journal snapshot, and abort and join any task that holds one. Opening a blob that is still held returns `BlobAlreadyOpen`. To simulate an interrupted write, resize a blob after writing it; to simulate corruption, overwrite a checksum or truncate data. Reinitialize and verify that replay recovers to the last valid item.
 
 ```rust

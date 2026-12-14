@@ -1,5 +1,5 @@
 //! Standalone, opt-in large-scale measurement of QMDB operations at multi-GB scale: building a
-//! database (`generate`), reopening it, i.e. rebuilding the snapshot (`init`), at a chosen
+//! database (`generate`), reopening it, i.e. rebuilding the index (`init`), at a chosen
 //! init-time `(location -> key)` cache size and build concurrency, and random point reads against
 //! it (`get`/`get_many`).
 //!
@@ -30,9 +30,9 @@
 //! reporting the total build time.
 //!
 //! `init` reopens it (read-only) and times one `init` at the given init cache size (`cache` entries,
-//! `0` = off) and `concurrency` (`1` = serial, `2` and `3` decode on the init task with one or
-//! two insert workers, and larger values split between spawned decode and insert tasks while the
-//! init task merely forwards). It reports the replay-region size `R` and the elapsed time.
+//! `0` = off) and `concurrency` (`init_concurrency`: `1` = serial, larger values scan the log on
+//! that many tasks beside fewer insert tasks). It reports the replay-region size `R` and the
+//! elapsed time.
 //! A capacity of `R` entries can still evict locations when too many map to the same cache set.
 //!
 //! `get` times random point reads through the full stack (index lookup, page cache, blob read): it
@@ -46,7 +46,7 @@
 //! reads reach the storage layer. Pass a larger `cache_pages` to measure through an in-process
 //! cache of that many pages instead.
 //!
-//! The optional index flavor (default `ordered`) selects the snapshot index: `ordered` is the P=3
+//! The optional index flavor (default `ordered`) selects the key index: `ordered` is the P=3
 //! partitioned ordered index (the inline-SoA config for large key sets), `unordered` the P=2
 //! (65,536 partition) hash index. Bench a database with the flavor it was generated with, since the
 //! two db variants write different operation logs.
@@ -60,8 +60,9 @@
 mod common;
 
 use common::{
-    AnyOFixP3Db, AnyUFixP64kDb, Digest, any_fix_cfg_full, gen_random_kv, make_fixed_value,
+    AnyOFixP3Db, AnyUFixP64kDb, Digest, THREADS, any_fix_cfg_full, gen_random_kv, make_fixed_value,
 };
+use commonware_allocator::mimalloc;
 use commonware_cryptography::{Hasher as _, Sha256};
 use commonware_runtime::{
     Runner as _, Spawner as _, Supervisor as _,
@@ -76,6 +77,9 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc::new(mimalloc::Config::DEFAULT);
 
 /// Items per blob for the generated database. Much larger than the shared bench default (50k) so a
 /// multi-GB database is split across far fewer blob files, which keeps the partition-directory scan
@@ -105,7 +109,7 @@ const PRUNE_FREQUENCY: u32 = 100;
 /// workloads. Higher = more skew; ~1.0 is classic Zipf (near YCSB's 0.99).
 const KEY_ZIPF_EXPONENT: f64 = 1.0;
 
-/// The snapshot index flavor a database is generated and benched with (see the module docs).
+/// The key index flavor a database is generated and benched with (see the module docs).
 #[derive(Clone, Copy)]
 enum IndexKind {
     /// The P=3 partitioned ordered index.
@@ -133,16 +137,15 @@ impl IndexKind {
     }
 }
 
-/// Parse a `concurrency` CLI argument into a snapshot-build concurrency (`1` = serial on the
-/// init task, larger values follow the decode/insert split in the module docs). `None` is a
-/// parse failure.
+/// Parse a `concurrency` CLI argument into an init concurrency (`1` = serial on the init task).
+/// `None` is a parse failure.
 fn parse_concurrency(arg: &str) -> Option<NonZeroUsize> {
     arg.parse::<usize>().ok().and_then(NonZeroUsize::new)
 }
 
 fn usage() {
     eprintln!(
-        "usage:\n  generate <folder> <keyspace> <num_updates> [zipf_exponent] [ordered|unordered]   build a database (omit exponent => zipf 1.0; 0 => uniform)\n  init     <folder> <cache> <concurrency> [ordered|unordered]   reopen + time one init (cache=entries, 0=off; concurrency=1 serial / N total build tasks)\n  get      <folder> <keyspace> <num_gets> <concurrency>[,...] [ordered|unordered] [cache_pages]   time random point reads (per concurrency: cold after an OS cache drop, then warm; cache_pages = in-process page cache pages, omitted = minimal 64)\n  get_many <folder> <keyspace> <num_gets> <concurrency>[,...] <batch> [ordered|unordered] [cache_pages]   like get, but each reader issues gets in `batch`-key get_many calls\n  destroy  <folder>                          delete the database"
+        "usage:\n  generate <folder> <keyspace> <num_updates> [zipf_exponent] [ordered|unordered]   build a database (omit exponent => zipf 1.0; 0 => uniform)\n  init     <folder> <cache> <concurrency> [ordered|unordered]   reopen + time one init (cache=entries, 0=off; concurrency=1 serial / N tasks scanning the log)\n  get      <folder> <keyspace> <num_gets> <concurrency>[,...] [ordered|unordered] [cache_pages]   time random point reads (per concurrency: cold after an OS cache drop, then warm; cache_pages = in-process page cache pages, omitted = minimal 64)\n  get_many <folder> <keyspace> <num_gets> <concurrency>[,...] <batch> [ordered|unordered] [cache_pages]   like get, but each reader issues gets in `batch`-key get_many calls\n  destroy  <folder>                          delete the database"
     );
 }
 
@@ -278,7 +281,7 @@ fn generate(
     /// Time the build itself (updates + prune + sync). Opening the empty db is done by the
     /// caller and is cheap.
     #[commonware_macros::boxed]
-    async fn populate<M: DbAny<Mmr, Key = Digest, Value = Digest>>(
+    async fn populate<M: DbAny<Family = Mmr, Key = Digest, Value = Digest>>(
         db: M,
         keyspace: u64,
         num_updates: u64,
@@ -354,7 +357,6 @@ fn init(folder: &str, cache: usize, concurrency: NonZeroUsize, index: IndexKind)
 /// reader count drop the OS page cache and run a cold pass of `num_gets` gets, followed by a warm
 /// pass over the same keys as a control. With `batch`, each reader issues its gets in `batch`-key
 /// `get_many` calls.
-#[allow(clippy::too_many_arguments)]
 fn get_bench(
     folder: &str,
     keyspace: u64,
@@ -381,7 +383,7 @@ fn get_bench(
         // production runs.
         let cache_pages = cache_pages.unwrap_or(MIN_PAGE_CACHE_SIZE);
         let cache_mode = format!("{cache_pages} pages");
-        let config = any_fix_cfg_full(&ctx, ITEMS_PER_BLOB, cache_pages, NZUsize!(1));
+        let config = any_fix_cfg_full(&ctx, ITEMS_PER_BLOB, cache_pages, THREADS);
 
         let batch_mode = batch.map_or_else(|| "point".to_string(), |b| format!("get_many x{b}"));
         println!(
@@ -431,7 +433,7 @@ fn get_bench(
 }
 
 /// Run the cold/warm read passes for each reader count against an opened database.
-async fn run_reads<D: DbAny<Mmr, Key = Digest> + 'static>(
+async fn run_reads<D: DbAny<Family = Mmr, Key = Digest> + 'static>(
     ctx: &Context,
     db: Arc<D>,
     opened: Duration,
@@ -470,7 +472,7 @@ async fn run_reads<D: DbAny<Mmr, Key = Digest> + 'static>(
 /// deterministic key stream (so a repeat pass replays the same keys). With a `batch` size, each
 /// reader issues its gets in `batch`-key `get_many` calls instead of point gets. Returns the
 /// elapsed time, the number of gets issued, and how many found a value.
-async fn run_gets<D: DbAny<Mmr, Key = Digest> + 'static>(
+async fn run_gets<D: DbAny<Family = Mmr, Key = Digest> + 'static>(
     ctx: &Context,
     db: Arc<D>,
     keyspace: u64,
@@ -508,8 +510,7 @@ async fn run_gets<D: DbAny<Mmr, Key = Digest> + 'static>(
                                     Sha256::hash(&[&index.to_be_bytes()])
                                 })
                                 .collect();
-                            let refs: Vec<_> = keys.iter().collect();
-                            let values = db.get_many(&refs).await.unwrap();
+                            let values = db.get_many(&keys).await.unwrap();
                             found += values.iter().flatten().count() as u64;
                             remaining -= n;
                         }
@@ -564,13 +565,13 @@ fn time_init(
     index: IndexKind,
 ) -> (Duration, u64) {
     /// The elapsed time since `start` and the db's replay-region size.
-    fn measure<M: DbAny<Mmr, Key = Digest, Value = Digest>>(
+    fn measure<M: DbAny<Family = Mmr, Key = Digest, Value = Digest>>(
         db: &M,
         start: Instant,
     ) -> (Duration, u64) {
         let elapsed = start.elapsed();
         let end: u64 = *db.bounds().end;
-        let floor: u64 = *db.inactivity_floor_loc();
+        let floor: u64 = *db.inactivity_floor();
         (elapsed, end.saturating_sub(floor))
     }
 

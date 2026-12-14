@@ -1,4 +1,7 @@
-use super::{super::Kind, round::Round};
+use super::{
+    super::Kind,
+    round::{Round, VerifyRequest},
+};
 use crate::{
     Viewable,
     simplex::{
@@ -14,12 +17,12 @@ use crate::{
     },
     types::{Epoch, Participant, Round as Rnd, TermLength, View, ViewDelta},
 };
-use commonware_cryptography::{Digest, PublicKey, certificate};
+use commonware_cryptography::{Digest, certificate};
 use commonware_runtime::{
     Clock, Metrics,
     telemetry::metrics::{Counter, CounterFamily, Gauge, GaugeExt, MetricsExt as _},
 };
-use commonware_utils::futures::Aborter;
+use commonware_utils::{Array, futures::Aborter};
 use rand_core::CryptoRng;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -84,36 +87,36 @@ impl ParentPayloadError {
 }
 
 /// A proposal opportunity selected by the consensus state machine.
-pub(super) enum ProposalRequest<D: Digest, P: PublicKey> {
+pub(super) enum ProposalRequest<D: Digest, N: Array> {
     /// A term-start proposal on the outgoing term's uncertified final view, requested through
     /// `prepare`.
-    Prepare(Context<D, P>),
+    Prepare(Context<D, N>),
     /// A proposal on certified or intra-term ancestry, requested through `propose`.
-    Propose(Context<D, P>),
+    Propose(Context<D, N>),
 }
 
-impl<D: Digest, P: PublicKey> ProposalRequest<D, P> {
+impl<D: Digest, N: Array> ProposalRequest<D, N> {
     /// Returns whether this request prepares a pipelined handoff.
     pub(super) const fn is_handoff(&self) -> bool {
         matches!(self, Self::Prepare(_))
     }
 
     /// Returns the proposal context.
-    pub(super) const fn context(&self) -> &Context<D, P> {
+    pub(super) const fn context(&self) -> &Context<D, N> {
         match self {
             Self::Prepare(context) | Self::Propose(context) => context,
         }
     }
 
     /// Consumes the request and returns its proposal context.
-    pub(super) fn into_context(self) -> Context<D, P> {
+    pub(super) fn into_context(self) -> Context<D, N> {
         match self {
             Self::Prepare(context) | Self::Propose(context) => context,
         }
     }
 }
 
-impl<D: Digest, P: PublicKey> Viewable for ProposalRequest<D, P> {
+impl<D: Digest, N: Array> Viewable for ProposalRequest<D, N> {
     fn view(&self) -> View {
         self.context().view()
     }
@@ -121,12 +124,12 @@ impl<D: Digest, P: PublicKey> Viewable for ProposalRequest<D, P> {
 
 /// Outcome of [State::try_verify].
 pub enum Verify<S: Scheme<D>, D: Digest> {
-    Ready(Context<D, S::PublicKey>, Proposal<D>),
+    Ready(Context<D, S::Name>, Proposal<D>),
     Resolve {
         proposal: View,
         view: View,
         kind: Kind,
-        target: S::PublicKey,
+        target: S::Name,
     },
     Wait,
 }
@@ -202,7 +205,7 @@ pub struct State<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D:
     tracked_views: Gauge,
     issuance_window_probes: Counter,
     timeouts: CounterFamily<Timeout>,
-    nullifications: CounterFamily<Leader<S::PublicKey>>,
+    nullifications: CounterFamily<Leader<S::Name>>,
 }
 
 impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> State<E, S, L, D> {
@@ -369,7 +372,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
 
     /// Returns true when the local signer is the participant with index `idx`.
     pub fn is_me(&self, idx: Participant) -> bool {
-        self.scheme.me().is_some_and(|me| me == idx)
+        self.scheme.me().is_some_and(|m| m.signer() == Some(idx))
     }
 
     /// Advances the view.
@@ -549,7 +552,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         }
         let (is_retry, leader) = {
             let round = self.create_round(view);
-            (round.construct_nullify()?, round.leader())
+            (round.construct_nullify()?, round.leader().cloned())
         };
         let nullify = Nullify::sign::<D>(&self.scheme, Rnd::new(self.epoch, view))?;
         self.nullify_views.insert(view);
@@ -612,7 +615,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     pub fn add_notarization(
         &mut self,
         notarization: Notarization<S, D>,
-    ) -> (bool, Option<S::PublicKey>) {
+    ) -> (bool, Option<S::Name>) {
         let view = notarization.view();
         self.set_leader(view.next(), Some(&notarization.certificate));
         let result = self.create_round(view).add_notarization(notarization);
@@ -648,7 +651,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         // Track nullification metric per leader (if we know who the leader was)
         let round = self.create_round(view);
         let added = round.add_nullification(nullification);
-        let leader = added.then(|| round.leader()).flatten();
+        let leader = added.then(|| round.leader().cloned()).flatten();
         self.nullification_views.insert(view);
         if let Some(leader) = leader {
             self.nullifications.get_or_create_by(&leader.key).inc();
@@ -661,7 +664,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     pub fn add_finalization(
         &mut self,
         finalization: Finalization<S, D>,
-    ) -> (bool, Option<S::PublicKey>) {
+    ) -> (bool, Option<S::Name>) {
         let view = finalization.view();
         if view > self.last_finalized {
             self.last_finalized = view;
@@ -956,7 +959,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
 
     /// Returns a proposal request for the lowest admissible tracked view ready to propose.
     /// The request identifies a pipelined handoff when applicable.
-    pub(super) fn try_propose(&mut self) -> Option<ProposalRequest<D, S::PublicKey>> {
+    pub(super) fn try_propose(&mut self) -> Option<ProposalRequest<D, S::Name>> {
         // Nothing above the next term start is admissible (see
         // [`Self::admits_outbound`]), so bound the scan rather than walking every
         // tracked future round (certificates can land arbitrarily far ahead).
@@ -1046,7 +1049,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// and may proceed as an ordinary request. A candidate already held for its vote is kept.
     pub(super) fn pending_handoff_abandonment(
         &self,
-        context: &Context<D, S::PublicKey>,
+        context: &Context<D, S::Name>,
     ) -> Option<HandoffAbandonedReason> {
         if self.parent_certified(context.parent) {
             return None;
@@ -1064,7 +1067,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// Proposal construction is asynchronous, so parent evidence may change while the automaton
     /// runs. The captured parent is accepted if it remains preferred for the view or is still valid
     /// ancestry for the completed proposal. Conflicting or invalidated ancestry is rejected.
-    pub fn proposed(&mut self, context: &Context<D, S::PublicKey>, payload: D) -> bool {
+    pub fn proposed(&mut self, context: &Context<D, S::Name>, payload: D) -> bool {
         if !self.captured_parent_valid(context, self.find_parent(context.view())) {
             return false;
         }
@@ -1087,7 +1090,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// Releases a request's build latch when its captured parent is no longer
     /// valid and a replacement parent is selectable. Returns whether the caller
     /// should drop the pending request.
-    pub fn supersede_proposal_request(&mut self, context: &Context<D, S::PublicKey>) -> bool {
+    pub fn supersede_proposal_request(&mut self, context: &Context<D, S::Name>) -> bool {
         let preferred = self.find_parent(context.view());
         if preferred.is_err() || self.captured_parent_valid(context, preferred) {
             return false;
@@ -1109,7 +1112,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// view, or if it is still valid ancestry for the view.
     fn captured_parent_valid(
         &self,
-        context: &Context<D, S::PublicKey>,
+        context: &Context<D, S::Name>,
         preferred: Result<(View, D), View>,
     ) -> bool {
         preferred == Ok(context.parent)
@@ -1128,7 +1131,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// Sets a proposal received from the batcher (leader's first notarize vote).
     ///
     /// Returns true if the proposal should trigger verification, false otherwise.
-    pub fn set_proposal(&mut self, view: View, proposal: Proposal<D>) -> bool {
+    pub fn set_proposal(&mut self, view: View, proposal: &Proposal<D>) -> bool {
         self.prepare_optimistic_successor(view);
         self.create_round(view).set_proposal(proposal)
     }
@@ -1163,6 +1166,10 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     ///
     /// Missing ancestry is requested from the proposal's elected leader
     /// (see [`Self::resolve_ancestry`] for when an error justifies a fetch).
+    ///
+    /// A proposal whose certification was requested is not sent for
+    /// verification (see [`VerifyRequest::Withhold`]). Its ancestry is still
+    /// resolved, since the certificates fetched for it can advance the view.
     pub fn try_verify(&mut self) -> Verify<S, D> {
         // Bound the scan as in [`Self::try_propose`].
         // Ascending order gives the current view precedence over optimistic work.
@@ -1220,11 +1227,16 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
                     };
                 }
             };
+
+            // Claim the round's single verification request. The claim retires the round from
+            // later scans, and so from the invalid proposal timeout above, even when the request
+            // is withheld because certification of the round was requested.
             let Some(round) = self.views.get_mut(&view) else {
                 continue;
             };
-            if !round.request_verify() {
-                continue;
+            match round.request_verify() {
+                VerifyRequest::Send => {}
+                VerifyRequest::Withhold | VerifyRequest::Skip => continue,
             }
             round.set_verifying(proposal.clone(), parent_payload);
             return Verify::Ready(
@@ -1267,6 +1279,17 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
             round.clear_verifying();
         }
         true
+    }
+
+    /// Returns whether a certificate replaced the proposal that the in-flight verification for
+    /// `view` is bound to. The certificate's proposal proceeds through certification, so
+    /// nothing uses a verdict for the replaced one.
+    pub fn verification_superseded(&self, view: View) -> bool {
+        self.views.get(&view).is_some_and(|round| {
+            round
+                .verifying()
+                .is_some_and(|(verifying, _)| round.proposal() != Some(verifying))
+        })
     }
 
     /// Marks proposal verification as complete when the peer payload validates.
@@ -1321,8 +1344,8 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     }
 
     /// Takes newly notarized or unblocked certification candidates and returns
-    /// proposals ready for certification, plus fetches for missing parent
-    /// certificates (see [`Self::certification_fetch`]).
+    /// the proposals pending certification, plus the fetches that
+    /// [`Self::certification_fetch`] derives for missing parent certificates.
     pub fn certify_candidates(&mut self) -> (Vec<Proposal<D>>, Vec<CertificateFetch>) {
         let candidates = take(&mut self.certification_candidates);
         let mut ready = Vec::new();
@@ -1359,8 +1382,8 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
 
             if let Some(candidate) = self
                 .views
-                .get_mut(&view)
-                .and_then(|round| round.try_certify())
+                .get(&view)
+                .and_then(|round| round.pending_certification())
             {
                 ready.push(candidate);
             }
@@ -1926,14 +1949,15 @@ mod tests {
     use commonware_codec::Encode as _;
     use commonware_cryptography::{
         Hasher as _,
-        certificate::{Scheme as _, mocks::Fixture},
+        certificate::{Roster as _, mocks::Fixture},
+        ed25519::PublicKey,
         sha256::{Digest as Sha256Digest, Sha256},
     };
     use commonware_macros::test_traced;
     use commonware_p2p::Recipients;
     use commonware_parallel::Sequential;
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
-    use commonware_utils::{NZU32, futures::AbortablePool, non_empty};
+    use commonware_utils::{NZDuration, NZU32, NonZeroDuration, futures::AbortablePool, non_empty};
     use std::{marker::PhantomData, sync::Arc, time::Duration};
 
     fn round_robin<S: certificate::Scheme>(scheme: &S) -> RoundRobinElector<S> {
@@ -1943,7 +1967,7 @@ mod tests {
     fn round_robin_with_term<S: certificate::Scheme>(
         scheme: &S,
         term_length: TermLength,
-        stall_timeout: Duration,
+        stall_timeout: NonZeroDuration,
         optimistic_views: ViewDelta,
     ) -> RoundRobinElector<S> {
         <RoundRobin>::default()
@@ -1967,8 +1991,8 @@ mod tests {
     /// Notarizes and certifies view 1 so later views have certified ancestry.
     fn certify_first_view(
         state: &mut TestState,
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
     ) {
         let proposal = fetch_proposal(1, 0, 101);
         let notarization = build_notarization(verifier, schemes, &proposal);
@@ -1980,10 +2004,10 @@ mod tests {
     }
 
     fn build_notarization(
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
         proposal: &Proposal<Sha256Digest>,
-    ) -> Notarization<ed25519::Scheme, Sha256Digest> {
+    ) -> Notarization<ed25519::Scheme<PublicKey>, Sha256Digest> {
         let votes: Vec<_> = schemes
             .iter()
             .map(|scheme| Notarize::sign(scheme, proposal.clone()).expect("notarize"))
@@ -1993,10 +2017,10 @@ mod tests {
     }
 
     fn build_nullification(
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
         round: Rnd,
-    ) -> Nullification<ed25519::Scheme> {
+    ) -> Nullification<ed25519::Scheme<PublicKey>> {
         let votes: Vec<_> = schemes
             .iter()
             .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, round).expect("nullify"))
@@ -2006,10 +2030,10 @@ mod tests {
     }
 
     fn build_finalization(
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
         proposal: &Proposal<Sha256Digest>,
-    ) -> Finalization<ed25519::Scheme, Sha256Digest> {
+    ) -> Finalization<ed25519::Scheme<PublicKey>, Sha256Digest> {
         let votes: Vec<_> = schemes
             .iter()
             .map(|scheme| Finalize::sign(scheme, proposal.clone()).expect("finalize"))
@@ -2070,8 +2094,8 @@ mod tests {
 
     type TestState = State<
         deterministic::Context,
-        ed25519::Scheme,
-        RoundRobinElector<ed25519::Scheme>,
+        ed25519::Scheme<PublicKey>,
+        RoundRobinElector<ed25519::Scheme<PublicKey>>,
         Sha256Digest,
     >;
 
@@ -2082,7 +2106,7 @@ mod tests {
         view_retention: u64,
         term_length: u32,
         skip_budget: u64,
-    ) -> (Fixture<ed25519::Scheme>, TestState) {
+    ) -> (Fixture<ed25519::Scheme<PublicKey>>, TestState) {
         let namespace = b"ns".to_vec();
         let fixture = ed25519::fixture(
             context,
@@ -2094,7 +2118,7 @@ mod tests {
             _ => round_robin_with_term(
                 &fixture.verifier,
                 TermLength::new(NZU32!(term_length)),
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(0),
             ),
         };
@@ -2128,7 +2152,7 @@ mod tests {
         term_length: TermLength,
         optimistic_views: ViewDelta,
         skip_budget: u64,
-    ) -> (Fixture<ed25519::Scheme>, TestState) {
+    ) -> (Fixture<ed25519::Scheme<PublicKey>>, TestState) {
         let namespace = b"ns".to_vec();
         let fixture = ed25519::fixture(
             context,
@@ -2151,7 +2175,7 @@ mod tests {
     /// can rebuild that validator's state.
     fn build_state(
         context: deterministic::Context,
-        scheme: ed25519::Scheme,
+        scheme: ed25519::Scheme<PublicKey>,
         epoch: u64,
         view_retention: u64,
         term_length: TermLength,
@@ -2164,7 +2188,7 @@ mod tests {
             round_robin_with_term(
                 &scheme,
                 term_length,
-                Duration::from_secs(4),
+                NZDuration!(Duration::from_secs(4)),
                 optimistic_views,
             )
         };
@@ -2212,7 +2236,11 @@ mod tests {
         type Mode = Dynamic;
 
         fn terms(&self) -> Terms {
-            Terms::stable(self.term_length, Duration::from_secs(30), ViewDelta::new(1))
+            Terms::stable(
+                self.term_length,
+                NZDuration!(Duration::from_secs(30)),
+                ViewDelta::new(1),
+            )
         }
 
         fn elect(&self, round: Rnd, certificate: Option<&S::Certificate>) -> Participant {
@@ -2500,7 +2528,7 @@ mod tests {
             );
 
             // Proposal arrival clears leader timeout and leaves only the certification timeout.
-            assert!(state.set_proposal(view, proposal.clone()));
+            assert!(state.set_proposal(view, &proposal));
             let certification_deadline = state.next_timeout();
             assert_eq!(
                 certification_deadline,
@@ -2543,7 +2571,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(33),
@@ -2558,8 +2586,8 @@ mod tests {
             let oldest_deadline = context.current() + Duration::from_secs(4);
 
             let certify_view = |state: &mut TestState,
-                                schemes: &[ed25519::Scheme],
-                                verifier: &ed25519::Scheme,
+                                schemes: &[ed25519::Scheme<PublicKey>],
+                                verifier: &ed25519::Scheme<PublicKey>,
                                 view: View,
                                 parent: View,
                                 payload: [u8; 32]| {
@@ -2568,7 +2596,7 @@ mod tests {
                     parent,
                     Sha256Digest::from(payload),
                 );
-                assert!(state.set_proposal(view, proposal.clone()));
+                assert!(state.set_proposal(view, &proposal));
                 assert!(matches!(state.try_verify(), Verify::Ready(..)));
                 assert!(state.verified(view));
                 let notarization = build_notarization(verifier, schemes, &proposal);
@@ -2605,7 +2633,7 @@ mod tests {
                 View::new(2),
                 Sha256Digest::from([3u8; 32]),
             );
-            assert!(state.set_proposal(View::new(3), proposal_v3));
+            assert!(state.set_proposal(View::new(3), &proposal_v3));
             assert!(matches!(state.try_verify(), Verify::Ready(..)));
             assert!(state.verified(View::new(3)));
 
@@ -2641,7 +2669,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(12),
+                    NZDuration!(Duration::from_secs(12)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(34),
@@ -2688,7 +2716,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    same_term_timeout,
+                    NZDuration!(same_term_timeout),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(35),
@@ -2751,7 +2779,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    same_term_timeout,
+                    NZDuration!(same_term_timeout),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(36),
@@ -2809,7 +2837,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(5)),
-                    stall_timeout,
+                    NZDuration!(stall_timeout),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(7),
@@ -2892,7 +2920,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(9),
@@ -2977,7 +3005,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &schemes[1],
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(20),
+                        NZDuration!(Duration::from_secs(20)),
                         ViewDelta::new(1),
                     ),
                     epoch: Epoch::new(15),
@@ -3002,7 +3030,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([119u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), child));
+            assert!(state.set_proposal(View::new(2), &child));
 
             let now = context.current();
             state.trigger_timeout(View::new(2), TimeoutReason::Inactivity);
@@ -3054,8 +3082,8 @@ mod tests {
                     Sha256Digest::from([payload; 32]),
                 )
             };
-            assert!(state.set_proposal(View::new(2), child(121)));
-            assert!(!state.set_proposal(View::new(2), child(122)));
+            assert!(state.set_proposal(View::new(2), &child(121)));
+            assert!(!state.set_proposal(View::new(2), &child(122)));
 
             let now = context.current();
             state.trigger_timeout(View::new(2), TimeoutReason::Inactivity);
@@ -3283,7 +3311,7 @@ mod tests {
                 GENESIS_VIEW,
                 Sha256Digest::from([124u8; 32]),
             );
-            assert!(state.set_proposal(view, proposal));
+            assert!(state.set_proposal(view, &proposal));
 
             state.trigger_timeout(view, TimeoutReason::LeaderNullify);
             assert_eq!(
@@ -3766,7 +3794,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([94u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), child.clone()));
+            assert!(state.set_proposal(View::new(2), &child));
             // With the lookahead disabled, no view is inside the issuance
             // window, so verification requests the uncertified parent's
             // notarization from the leader.
@@ -3823,7 +3851,7 @@ mod tests {
                 View::new(2),
                 Sha256Digest::from([44u8; 32]),
             );
-            assert!(state.set_proposal(View::new(6), child.clone()));
+            assert!(state.set_proposal(View::new(6), &child));
             let leader =
                 participants[usize::from(state.leader_index(View::new(6)).unwrap())].clone();
             assert!(matches!(
@@ -3859,6 +3887,86 @@ mod tests {
         });
     }
 
+    /// Once a proposal's certification is requested, its missing parent notarization is still
+    /// requested from the proposal's leader. When its ancestry resolves, its verification request
+    /// is claimed without being sent, and the same scan returns the next view's proposal.
+    #[test]
+    fn try_verify_only_resolves_ancestry_once_certification_requested() {
+        let runtime = deterministic::Runner::default();
+        runtime.start(|mut context| async move {
+            let (
+                Fixture {
+                    participants,
+                    schemes,
+                    verifier,
+                    ..
+                },
+                mut state,
+            ) = setup_state_with(
+                &mut context,
+                4,
+                1,
+                9,
+                10,
+                TermLength::new(NZU32!(5)),
+                ViewDelta::new(2),
+                4,
+            );
+
+            // View 6 starts term 2 and is notarized on parent 2 while we are in term 1. A term
+            // start certifies without its parent, so its certification is requested.
+            let child = fetch_proposal(6, 2, 44);
+            let notarization = build_notarization(&verifier, &schemes, &child);
+            assert!(state.add_notarization(notarization).0);
+            let (ready, fetches) = state.certify_candidates();
+            assert_eq!(ready, vec![child.clone()]);
+            assert!(fetches.is_empty());
+            let mut pool = AbortablePool::<()>::default();
+            state.set_certify_handle(View::new(6), pool.push(futures::future::pending()));
+
+            // Nullifying term 1 enters view 6 and elects its leader. The parent's notarization
+            // is requested from that leader.
+            let nullification =
+                build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(9), View::new(3)));
+            assert!(state.add_nullification(nullification));
+            assert_eq!(state.current_view(), View::new(6));
+            let leader =
+                participants[usize::from(state.leader_index(View::new(6)).unwrap())].clone();
+            assert!(matches!(
+                state.try_verify(),
+                Verify::Resolve {
+                    proposal,
+                    view,
+                    kind: Kind::Notarization,
+                    target,
+                }
+                    if proposal == View::new(6)
+                        && view == View::new(2)
+                        && target == leader
+            ));
+
+            // Certifying the parent resolves the ancestry.
+            let parent = fetch_proposal(2, 1, 43);
+            let notarization = build_notarization(&verifier, &schemes, &parent);
+            assert!(state.add_notarization(notarization).0);
+            assert!(state.certified(View::new(2), true).is_some());
+            assert_eq!(state.parent_payload(&child), Ok(parent.payload));
+
+            // The leader proposes view 7 on the notarized view 6.
+            let successor = fetch_proposal(7, 6, 45);
+            assert!(state.set_proposal(View::new(7), &successor));
+
+            // One scan claims view 6's request without sending it and returns view 7's proposal.
+            assert!(state.views[&View::new(6)].pending_verification().is_some());
+            let Verify::Ready(_, proposal) = state.try_verify() else {
+                panic!("the scan must reach view 7");
+            };
+            assert_eq!(proposal, successor);
+            assert!(state.views[&View::new(6)].pending_verification().is_none());
+            assert!(matches!(state.try_verify(), Verify::Wait));
+        });
+    }
+
     #[test]
     fn optimistic_child_certification_waits_for_parent() {
         let runtime = deterministic::Runner::default();
@@ -3889,7 +3997,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([102u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), child.clone()));
+            assert!(state.set_proposal(View::new(2), &child));
             assert!(matches!(state.try_verify(), Verify::Ready(..)));
             assert!(state.verified(View::new(2)));
 
@@ -3961,7 +4069,7 @@ mod tests {
             // requests the parent only from the stable leader.
             let p3 = fetch_proposal(3, 2, 103);
             state.set_leader(View::new(3), None);
-            assert!(state.set_proposal(View::new(3), p3.clone()));
+            assert!(state.set_proposal(View::new(3), &p3));
             assert!(matches!(
                 state.try_verify(),
                 Verify::Resolve {
@@ -4239,7 +4347,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([96u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), second.clone()));
+            assert!(state.set_proposal(View::new(2), &second));
             assert!(
                 matches!(state.try_verify(), Verify::Wait),
                 "future same-term verification should wait for local parent notarize"
@@ -4260,7 +4368,7 @@ mod tests {
                 View::new(2),
                 Sha256Digest::from([97u8; 32]),
             );
-            assert!(state.set_proposal(View::new(3), third));
+            assert!(state.set_proposal(View::new(3), &third));
             // The second hop is outside the outbound window, so the scan
             // skips it without requesting its ancestry.
             assert!(
@@ -4300,7 +4408,7 @@ mod tests {
                 GENESIS_VIEW,
                 Sha256Digest::from([9u8; 32]),
             );
-            assert!(state.set_proposal(View::new(1), proposal));
+            assert!(state.set_proposal(View::new(1), &proposal));
             assert!(
                 state
                     .views
@@ -4345,7 +4453,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([112u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), child.clone()));
+            assert!(state.set_proposal(View::new(2), &child));
             let Verify::Ready(ctx, proposal) = state.try_verify() else {
                 panic!("child should verify");
             };
@@ -4391,7 +4499,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([114u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), child.clone()));
+            assert!(state.set_proposal(View::new(2), &child));
             let Verify::Ready(ctx, proposal) = state.try_verify() else {
                 panic!("child should verify");
             };
@@ -4443,6 +4551,125 @@ mod tests {
         });
     }
 
+    /// A certificate that displaces an ancestor does not supersede an in-flight verification.
+    /// The verification's ancestry is usable again once its parent is notarized with the payload
+    /// this validator voted for, and its verdict then counts.
+    #[test]
+    fn displaced_ancestor_does_not_supersede_verification() {
+        let runtime = deterministic::Runner::default();
+        runtime.start(|mut context| async move {
+            let (
+                Fixture {
+                    schemes, verifier, ..
+                },
+                mut state,
+            ) = setup_state_with(
+                &mut context,
+                4,
+                1,
+                9,
+                10,
+                TermLength::new(NZU32!(5)),
+                ViewDelta::new(2),
+                4,
+            );
+
+            // Verify and vote for P1 at view 1 and for its child C2 at view 2.
+            let p1 = Proposal::new(
+                Rnd::new(Epoch::new(9), View::new(1)),
+                GENESIS_VIEW,
+                Sha256Digest::from([123u8; 32]),
+            );
+            let c2 = Proposal::new(
+                Rnd::new(Epoch::new(9), View::new(2)),
+                View::new(1),
+                Sha256Digest::from([124u8; 32]),
+            );
+            for proposal in [&p1, &c2] {
+                assert!(state.set_proposal(proposal.view(), proposal));
+                assert!(matches!(state.try_verify(), Verify::Ready(..)));
+                assert!(state.verified(proposal.view()));
+                assert!(state.construct_notarize(proposal.view()).is_some());
+            }
+
+            // Request verification of D3, the child of C2 at view 3.
+            let d3 = Proposal::new(
+                Rnd::new(Epoch::new(9), View::new(3)),
+                View::new(2),
+                Sha256Digest::from([125u8; 32]),
+            );
+            assert!(state.set_proposal(View::new(3), &d3));
+            let Verify::Ready(ctx, _) = state.try_verify() else {
+                panic!("D3 must be ready to verify");
+            };
+            assert_eq!(ctx.parent, (View::new(2), c2.payload));
+
+            // A conflicting Q1 is notarized at view 1. The ancestry of D3 is unusable until its
+            // parent is notarized, but D3 itself stands, so its verification is not superseded.
+            let q1 = Proposal::new(
+                Rnd::new(Epoch::new(9), View::new(1)),
+                GENESIS_VIEW,
+                Sha256Digest::from([126u8; 32]),
+            );
+            assert!(
+                state
+                    .add_notarization(build_notarization(&verifier, &schemes, &q1))
+                    .0
+            );
+            assert!(state.parent_payload(&d3).is_err());
+            assert!(!state.verification_superseded(View::new(3)));
+
+            // C2 is notarized at view 2 and the ancestry of D3 is usable again. Its verdict
+            // counts.
+            assert!(
+                state
+                    .add_notarization(build_notarization(&verifier, &schemes, &c2))
+                    .0
+            );
+            assert_eq!(state.parent_payload(&d3), Ok(c2.payload));
+            assert!(state.verified(View::new(3)));
+            assert!(state.construct_notarize(View::new(3)).is_some());
+        });
+    }
+
+    /// A notarization of the proposal under verification does not supersede that verification.
+    /// Its verdict still counts, so this validator votes to notarize the notarized view.
+    #[test]
+    fn matching_notarization_does_not_supersede_verification() {
+        let runtime = deterministic::Runner::default();
+        runtime.start(|mut context| async move {
+            let (
+                Fixture {
+                    schemes, verifier, ..
+                },
+                mut state,
+            ) = setup_state_with(
+                &mut context,
+                4,
+                1,
+                9,
+                10,
+                TermLength::new(NZU32!(5)),
+                ViewDelta::new(2),
+                4,
+            );
+
+            // Request verification of P1 at view 1.
+            let p1 = fetch_proposal(1, 0, 123);
+            assert!(state.set_proposal(View::new(1), &p1));
+            assert!(matches!(state.try_verify(), Verify::Ready(..)));
+
+            // P1 is notarized while its verification is in flight. The request stands.
+            let notarization = build_notarization(&verifier, &schemes, &p1);
+            assert!(state.add_notarization(notarization).0);
+            assert!(!state.verification_superseded(View::new(1)));
+
+            // The verdict still counts.
+            assert!(state.verified(View::new(1)));
+            assert!(state.construct_notarize(View::new(1)).is_some());
+        });
+    }
+
     #[test]
     fn pending_optimistic_child_verification_rejects_replaced_parent_notarization() {
         let runtime = deterministic::Runner::default();
@@ -4468,7 +4695,7 @@ mod tests {
                 GENESIS_VIEW,
                 Sha256Digest::from([117u8; 32]),
             );
-            assert!(state.set_proposal(View::new(1), parent_a.clone()));
+            assert!(state.set_proposal(View::new(1), &parent_a));
             assert!(matches!(state.try_verify(), Verify::Ready(..)));
             assert!(state.verified(View::new(1)));
             assert!(state.construct_notarize(View::new(1)).is_some());
@@ -4478,7 +4705,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([118u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), child.clone()));
+            assert!(state.set_proposal(View::new(2), &child));
             let Verify::Ready(ctx, proposal) = state.try_verify() else {
                 panic!("child should verify");
             };
@@ -4530,7 +4757,7 @@ mod tests {
                 GENESIS_VIEW,
                 Sha256Digest::from([120u8; 32]),
             );
-            assert!(state.set_proposal(View::new(1), parent_a.clone()));
+            assert!(state.set_proposal(View::new(1), &parent_a));
             assert!(matches!(state.try_verify(), Verify::Ready(..)));
             assert!(state.verified(View::new(1)));
             assert!(state.construct_notarize(View::new(1)).is_some());
@@ -4540,7 +4767,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([121u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), child.clone()));
+            assert!(state.set_proposal(View::new(2), &child));
             let Verify::Ready(ctx, _) = state.try_verify() else {
                 panic!("child should verify");
             };
@@ -4563,6 +4790,48 @@ mod tests {
 
             assert!(state.certified(View::new(1), true).is_some());
             assert_eq!(state.current_view(), View::new(2));
+            assert!(!matches!(
+                state.next_timeout(),
+                (_, TimeoutReason::InvalidProposal)
+            ));
+        });
+    }
+
+    /// A verification failure that arrives after a certificate replaced the proposal says
+    /// nothing about the replacement, even when both name the same parent, so it must not
+    /// latch.
+    #[test]
+    fn failed_verification_ignores_replaced_proposal_verdict() {
+        let runtime = deterministic::Runner::default();
+        runtime.start(|mut context| async move {
+            let (
+                Fixture {
+                    schemes, verifier, ..
+                },
+                mut state,
+            ) = setup_state_with(
+                &mut context,
+                4,
+                1,
+                9,
+                10,
+                TermLength::new(NZU32!(5)),
+                ViewDelta::new(2),
+                4,
+            );
+
+            // Request verification of A at view 1.
+            let a = fetch_proposal(1, 0, 127);
+            assert!(state.set_proposal(View::new(1), &a));
+            assert!(matches!(state.try_verify(), Verify::Ready(..)));
+
+            // B, a conflicting proposal on the same parent, is notarized at view 1.
+            let b = fetch_proposal(1, 0, 128);
+            let notarization = build_notarization(&verifier, &schemes, &b);
+            assert!(state.add_notarization(notarization).0);
+
+            // The automaton then rejects A. That verdict says nothing about B.
+            state.verification_failed(View::new(1), TimeoutReason::InvalidProposal);
             assert!(!matches!(
                 state.next_timeout(),
                 (_, TimeoutReason::InvalidProposal)
@@ -4595,7 +4864,7 @@ mod tests {
                 GENESIS_VIEW,
                 Sha256Digest::from([120u8; 32]),
             );
-            assert!(state.set_proposal(View::new(1), parent_a.clone()));
+            assert!(state.set_proposal(View::new(1), &parent_a));
             assert!(matches!(state.try_verify(), Verify::Ready(..)));
             assert!(state.verified(View::new(1)));
             assert!(state.construct_notarize(View::new(1)).is_some());
@@ -4605,7 +4874,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([121u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), child.clone()));
+            assert!(state.set_proposal(View::new(2), &child));
             let Verify::Ready(ctx, proposal) = state.try_verify() else {
                 panic!("child should verify");
             };
@@ -4652,7 +4921,7 @@ mod tests {
                 GENESIS_VIEW,
                 Sha256Digest::from([116u8; 32]),
             );
-            assert!(state.set_proposal(View::new(1), parent.clone()));
+            assert!(state.set_proposal(View::new(1), &parent));
             assert!(matches!(state.try_verify(), Verify::Ready(..)));
             assert!(state.verified(View::new(1)));
             assert!(state.construct_notarize(View::new(1)).is_some());
@@ -4665,7 +4934,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([117u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), child.clone()));
+            assert!(state.set_proposal(View::new(2), &child));
             assert!(matches!(state.try_verify(), Verify::Ready(..)));
             assert!(state.verified(View::new(2)));
 
@@ -4819,7 +5088,7 @@ mod tests {
                     view.previous().unwrap_or(GENESIS_VIEW),
                     Sha256Digest::from([view.get() as u8; 32]),
                 );
-                assert!(state.set_proposal(view, proposal));
+                assert!(state.set_proposal(view, &proposal));
                 assert!(state.verified(view));
                 assert!(
                     state.construct_notarize(view).is_some(),
@@ -4833,7 +5102,7 @@ mod tests {
                 View::new(3),
                 Sha256Digest::from([4u8; 32]),
             );
-            assert!(state.set_proposal(view, proposal));
+            assert!(state.set_proposal(view, &proposal));
             assert!(state.verified(view));
             assert!(
                 state.construct_notarize(view).is_none(),
@@ -5009,7 +5278,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([99u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), proposal_v2.clone()));
+            assert!(state.set_proposal(View::new(2), &proposal_v2));
             assert!(state.verified(View::new(2)));
             assert!(state.construct_notarize(View::new(2)).is_some());
 
@@ -5059,7 +5328,7 @@ mod tests {
                     view.previous().unwrap_or(GENESIS_VIEW),
                     Sha256Digest::from([view.get() as u8; 32]),
                 );
-                assert!(state.set_proposal(view, proposal));
+                assert!(state.set_proposal(view, &proposal));
             }
 
             // Deliver only the certificate at the end of the prefix. This
@@ -5170,7 +5439,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([102u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), descendant.clone()));
+            assert!(state.set_proposal(View::new(2), &descendant));
             assert!(state.verified(View::new(2)));
 
             let notarization = build_notarization(&verifier, &schemes, &descendant);
@@ -5235,14 +5504,14 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([113u8; 32]),
             );
-            assert!(!state.set_proposal(View::new(2), conflicting_view2));
+            assert!(!state.set_proposal(View::new(2), &conflicting_view2));
 
             let view3 = Proposal::new(
                 Rnd::new(Epoch::new(11), View::new(3)),
                 View::new(2),
                 Sha256Digest::from([114u8; 32]),
             );
-            assert!(state.set_proposal(View::new(3), view3.clone()));
+            assert!(state.set_proposal(View::new(3), &view3));
             assert!(state.verified(View::new(3)));
             let notarization = build_notarization(&verifier, &schemes, &view3);
             assert!(state.add_notarization(notarization).0);
@@ -5327,7 +5596,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([121u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), proposal_v2));
+            assert!(state.set_proposal(View::new(2), &proposal_v2));
             assert!(state.verified(View::new(2)));
             assert!(state.construct_notarize(View::new(2)).is_some());
         });
@@ -5369,7 +5638,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([123u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), proposal_v2));
+            assert!(state.set_proposal(View::new(2), &proposal_v2));
             assert!(state.verified(View::new(2)));
             assert!(state.construct_notarize(View::new(2)).is_none());
         });
@@ -5413,7 +5682,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([131u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), proposal_v2));
+            assert!(state.set_proposal(View::new(2), &proposal_v2));
             assert!(state.verified(View::new(2)));
             assert!(state.construct_notarize(View::new(2)).is_some());
 
@@ -5425,7 +5694,7 @@ mod tests {
                 View::new(2),
                 Sha256Digest::from([132u8; 32]),
             );
-            assert!(state.set_proposal(View::new(3), proposal_v3));
+            assert!(state.set_proposal(View::new(3), &proposal_v3));
             assert!(state.verified(View::new(3)));
             assert!(
                 state.construct_notarize(View::new(3)).is_some(),
@@ -5530,7 +5799,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([125u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), proposal_v2.clone()));
+            assert!(state.set_proposal(View::new(2), &proposal_v2));
             assert!(state.verified(View::new(2)));
             assert!(state.construct_notarize(View::new(2)).is_some());
             let notarization_v2 = build_notarization(&verifier, &schemes, &proposal_v2);
@@ -5784,7 +6053,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &verifier,
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(2),
                     ),
                     epoch,
@@ -5814,7 +6083,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([2u8; 32]),
             );
-            assert!(state.set_proposal(View::new(3), proposal));
+            assert!(state.set_proposal(View::new(3), &proposal));
 
             let initial_deadline = state.next_timeout();
             assert!(initial_deadline.0 > context.current());
@@ -5873,7 +6142,7 @@ mod tests {
                 View::new(2),
                 Sha256Digest::from([6u8; 32]),
             );
-            assert!(state.set_proposal(view, proposal));
+            assert!(state.set_proposal(view, &proposal));
 
             let initial_deadline = state.next_timeout();
             assert!(initial_deadline.0 > context.current());
@@ -5915,7 +6184,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([7u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), proposal));
+            assert!(state.set_proposal(View::new(2), &proposal));
 
             let initial_deadline = state.next_timeout();
             assert!(initial_deadline.0 > context.current());
@@ -6012,7 +6281,7 @@ mod tests {
             let elector = round_robin_with_term(
                 &verifier,
                 TermLength::new(NZU32!(5)),
-                Duration::from_secs(4),
+                NZDuration!(Duration::from_secs(4)),
                 ViewDelta::new(2),
             );
             // Use a non-leader so its local vote is the event that opens the
@@ -6020,7 +6289,7 @@ mod tests {
             let leader_idx = usize::from(elector.elect(Rnd::new(epoch, View::new(1)), ()));
             let local_idx = (leader_idx + 1) % schemes.len();
 
-            let config = |scheme: ed25519::Scheme, elector| {
+            let config = |scheme: ed25519::Scheme<PublicKey>, elector| {
                 let skip_budget = scheme.participants().len() as u64;
                 Config {
                     scheme,
@@ -6047,7 +6316,7 @@ mod tests {
                 GENESIS_VIEW,
                 Sha256Digest::from([123u8; 32]),
             );
-            assert!(live.set_proposal(View::new(1), parent));
+            assert!(live.set_proposal(View::new(1), &parent));
             assert!(matches!(live.try_verify(), Verify::Ready(..)));
             assert!(live.verified(View::new(1)));
             let local_vote = live
@@ -6059,7 +6328,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([124u8; 32]),
             );
-            assert!(live.set_proposal(View::new(2), child.clone()));
+            assert!(live.set_proposal(View::new(2), &child));
             assert!(matches!(live.try_verify(), Verify::Ready(..)));
 
             // Rebuild from the durable vote and redeliver the child proposal,
@@ -6070,7 +6339,7 @@ mod tests {
             );
             restarted.set_genesis(test_genesis());
             restarted.replay(&Artifact::Notarize(local_vote));
-            assert!(restarted.set_proposal(View::new(2), child));
+            assert!(restarted.set_proposal(View::new(2), &child));
 
             // Replay must restore the ancestry gate that admitted the child on
             // the live path.
@@ -6246,7 +6515,7 @@ mod tests {
                 GENESIS_VIEW,
                 Sha256Digest::from([2u8; 32]),
             );
-            assert!(!state.set_proposal(view, proposal_y.clone()));
+            assert!(!state.set_proposal(view, &proposal_y));
 
             // The rest of the network (the leader and the other two honest
             // participants) finalized the conflicting proposal.
@@ -6261,7 +6530,7 @@ mod tests {
             let next = state.current_view();
             assert_eq!(next, View::new(2));
             let child = Proposal::new(Rnd::new(epoch, next), view, Sha256Digest::from([3u8; 32]));
-            assert!(state.set_proposal(next, child.clone()));
+            assert!(state.set_proposal(next, &child));
             let Verify::Ready(context, proposal) = state.try_verify() else {
                 panic!("verification context missing");
             };
@@ -6297,7 +6566,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &local_scheme,
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(2),
                     ),
                     epoch: Epoch::new(12),
@@ -6314,7 +6583,7 @@ mod tests {
             let local_vote = state
                 .construct_notarize(View::new(1))
                 .expect("local notarize vote");
-            assert!(state.set_proposal(View::new(2), descendant.clone()));
+            assert!(state.set_proposal(View::new(2), &descendant));
             assert!(state.verified(View::new(2)));
             let notarization = build_notarization(&verifier, &schemes, &descendant);
             assert!(state.add_notarization(notarization.clone()).0);
@@ -6330,7 +6599,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &local_scheme,
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(2),
                     ),
                     epoch: Epoch::new(12),
@@ -6342,7 +6611,7 @@ mod tests {
                 },
             );
             restarted.set_genesis(test_genesis());
-            assert!(restarted.set_proposal(View::new(2), descendant));
+            assert!(restarted.set_proposal(View::new(2), &descendant));
             assert!(restarted.verified(View::new(2)));
             restarted.add_notarization(notarization.clone());
             restarted.replay(&Artifact::Notarization(notarization));
@@ -6388,7 +6657,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([117u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), future));
+            assert!(state.set_proposal(View::new(2), &future));
             assert_eq!(state.current_view(), View::new(1));
 
             // A verification failure for the optimistic future view latches on
@@ -6457,7 +6726,7 @@ mod tests {
                 GENESIS_VIEW,
                 Sha256Digest::from([150u8; 32]),
             );
-            assert!(state.set_proposal(View::new(1), parent.clone()));
+            assert!(state.set_proposal(View::new(1), &parent));
             assert!(matches!(state.try_verify(), Verify::Ready(..)));
 
             // View 2 skips view 1, which no future certificate can repair.
@@ -6466,7 +6735,7 @@ mod tests {
                 GENESIS_VIEW,
                 Sha256Digest::from([151u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), invalid));
+            assert!(state.set_proposal(View::new(2), &invalid));
             assert_eq!(state.current_view(), View::new(1));
 
             let initial_deadline = state.next_timeout();
@@ -6556,7 +6825,7 @@ mod tests {
             // View 7 should not be aborted (it was certified successfully)
             assert!(!state.is_certify_aborted(View::new(7)));
 
-            // Add finalization for view 5 - aborts handles for views 3, 4, 5
+            // Finalizing view 5 aborts the handles for views 3, 4, and 5.
             state.add_finalization(make_finalization(View::new(5)));
 
             // Verify views 3, 4, 5 had their certification aborted
@@ -6590,7 +6859,7 @@ mod tests {
             assert_eq!(candidates.len(), 1);
             assert_eq!(candidates[0].round.view(), View::new(10));
 
-            // Finalize view 9 - aborts view 9's handle
+            // Finalizing view 9 aborts its handle.
             state.add_finalization(make_finalization(View::new(9)));
             assert!(state.is_certify_aborted(View::new(9)));
 
@@ -6653,13 +6922,14 @@ mod tests {
             state.certification_candidates.insert(stale_view);
             assert_eq!(state.last_finalized(), stale_view);
 
-            // The stale round still looks certifiable without the finalized-view filter.
+            // The finalized round still reports a pending certification, so only
+            // the finalized-view filter excludes it.
             assert!(
                 state
                     .views
-                    .get_mut(&stale_view)
+                    .get(&stale_view)
                     .expect("stale round must exist")
-                    .try_certify()
+                    .pending_certification()
                     .is_some()
             );
 
@@ -6814,7 +7084,7 @@ mod tests {
             assert_eq!(bad_proposal.payload, good_proposal.payload);
             assert!(Notarize::sign(&schemes[0], bad_proposal.clone()).is_some());
 
-            assert!(state.set_proposal(view, bad_proposal.clone()));
+            assert!(state.set_proposal(view, &bad_proposal));
             let Verify::Ready(verify_context, verify_proposal) = state.try_verify() else {
                 panic!("bad header should reach verification");
             };
@@ -6958,7 +7228,7 @@ mod tests {
                 parent_view,
                 Sha256Digest::from([78u8; 32]),
             );
-            assert!(state.set_proposal(child_view, child_proposal.clone()));
+            assert!(state.set_proposal(child_view, &child_proposal));
 
             // Before late certification of parent, follower cannot verify this child proposal.
             assert!(!matches!(state.try_verify(), Verify::Ready(..)));
@@ -6990,7 +7260,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &schemes[2],
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(0),
                     ),
                     epoch: Epoch::new(1),
@@ -7041,7 +7311,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &schemes[3],
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(0),
                     ),
                     epoch: Epoch::new(1),
@@ -7090,14 +7360,14 @@ mod tests {
     /// view-4 and view-5 proposals.
     fn prepare_term_boundary(
         state: &mut TestState,
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
     ) -> (Proposal<Sha256Digest>, Proposal<Sha256Digest>) {
         let certified = certify_view_4(state, verifier, schemes);
         assert_eq!(state.current_view(), View::new(5));
 
         let tip = fetch_proposal(5, 4, 65);
-        assert!(state.set_proposal(View::new(5), tip.clone()));
+        assert!(state.set_proposal(View::new(5), &tip));
         assert!(matches!(state.try_verify(), Verify::Ready(..)));
         assert!(state.verified(View::new(5)));
         assert_eq!(state.leader_index(View::new(6)), None);
@@ -7112,8 +7382,8 @@ mod tests {
     /// later would request a parent fetch.
     fn certify_view_4(
         state: &mut TestState,
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
     ) -> Proposal<Sha256Digest> {
         let certified = fetch_proposal(4, 3, 64);
         let notarization = build_notarization(verifier, schemes, &certified);
@@ -7127,8 +7397,8 @@ mod tests {
     /// at view 5 and the child built on it at view 6 before the tip certifies.
     fn notarize_single_participant_handoff(
         state: &mut TestState,
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
     ) -> (Proposal<Sha256Digest>, Proposal<Sha256Digest>) {
         certify_view_4(state, verifier, schemes);
 
@@ -7159,8 +7429,8 @@ mod tests {
     fn journaled_vote(
         state: &mut TestState,
         proposal: &Proposal<Sha256Digest>,
-    ) -> Artifact<ed25519::Scheme, Sha256Digest> {
-        assert!(state.set_proposal(proposal.view(), proposal.clone()));
+    ) -> Artifact<ed25519::Scheme<PublicKey>, Sha256Digest> {
+        assert!(state.set_proposal(proposal.view(), proposal));
         assert!(matches!(state.try_verify(), Verify::Ready(..)));
         assert!(state.verified(proposal.view()));
         Artifact::Notarize(
@@ -7174,10 +7444,10 @@ mod tests {
     /// the journal entries for each view's vote, notarization, and certification.
     fn certified_chain(
         state: &mut TestState,
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
         tip: u64,
-    ) -> Vec<Artifact<ed25519::Scheme, Sha256Digest>> {
+    ) -> Vec<Artifact<ed25519::Scheme<PublicKey>, Sha256Digest>> {
         let mut journal = Vec::new();
         for view in 1..=tip {
             let proposal = fetch_proposal(view, view - 1, view as u8);
@@ -7196,8 +7466,8 @@ mod tests {
     /// also applies each journaled notarization and certification.
     fn replayed_state(
         context: deterministic::Context,
-        scheme: ed25519::Scheme,
-        journal: &[Artifact<ed25519::Scheme, Sha256Digest>],
+        scheme: ed25519::Scheme<PublicKey>,
+        journal: &[Artifact<ed25519::Scheme<PublicKey>, Sha256Digest>],
     ) -> TestState {
         let mut state = build_state(
             context,
@@ -7402,7 +7672,7 @@ mod tests {
                 schemes[1].clone(),
                 &follower_journal,
             );
-            assert!(follower.set_proposal(c.view(), c.clone()));
+            assert!(follower.set_proposal(c.view(), &c));
             let Verify::Ready(ctx, received) = follower.try_verify() else {
                 panic!("certified b5 ancestry should be supplied to verification")
             };
@@ -7783,11 +8053,11 @@ mod tests {
     /// That certificate includes a vote from an honest validator that certified view 5, so
     /// a validator that is not the incoming leader must certify it without first fetching
     /// and certifying view 5.
-    fn certify_conflicting_term_start<L: Elector<ed25519::Scheme>>(
-        state: &mut State<deterministic::Context, ed25519::Scheme, L, Sha256Digest>,
+    fn certify_conflicting_term_start<L: Elector<ed25519::Scheme<PublicKey>>>(
+        state: &mut State<deterministic::Context, ed25519::Scheme<PublicKey>, L, Sha256Digest>,
         signer: usize,
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
     ) {
         let nullification =
             build_nullification(verifier, schemes, Rnd::new(Epoch::new(9), View::new(5)));
@@ -8119,7 +8389,7 @@ mod tests {
             let _ = state.certify_candidates();
             assert_eq!(state.current_view(), View::new(5));
             let tip = fetch_proposal(5, 4, 65);
-            assert!(state.set_proposal(View::new(5), tip.clone()));
+            assert!(state.set_proposal(View::new(5), &tip));
             assert!(matches!(state.try_verify(), Verify::Ready(..)));
             assert!(state.verified(View::new(5)));
             assert!(state.construct_notarize(View::new(5)).is_some());
@@ -8446,7 +8716,7 @@ mod tests {
             let ours = fetch_proposal(6, 5, 66);
 
             // The outgoing leader equivocates while the application is building.
-            assert!(!state.set_proposal(View::new(5), fetch_proposal(5, 4, 99)));
+            assert!(!state.set_proposal(View::new(5), &fetch_proposal(5, 4, 99)));
             assert!(!state.proposed(&ctx, ours.payload));
             assert!(state.construct_notarize(View::new(6)).is_none());
         });
@@ -8538,13 +8808,13 @@ mod tests {
             let child = fetch_proposal(6, 5, 66);
             match arrival {
                 Arrival::Proposal => {
-                    assert!(state.set_proposal(View::new(6), child.clone()));
+                    assert!(state.set_proposal(View::new(6), &child));
                     assert!(matches!(state.try_verify(), Verify::Wait));
                     assert!(state.add_notarization(tip_notarization).0);
                 }
                 Arrival::Notarization => {
                     assert!(state.add_notarization(tip_notarization).0);
-                    assert!(state.set_proposal(View::new(6), child.clone()));
+                    assert!(state.set_proposal(View::new(6), &child));
                 }
             }
             let leader =
@@ -8600,7 +8870,7 @@ mod tests {
             // voting for the view-1 proposal lets the view-2 leader propose
             // before view 1 notarizes.
             let first = fetch_proposal(1, 0, 67);
-            assert!(state.set_proposal(View::new(1), first.clone()));
+            assert!(state.set_proposal(View::new(1), &first));
             assert!(matches!(state.try_verify(), Verify::Ready(..)));
             assert!(state.verified(View::new(1)));
             assert!(state.construct_notarize(View::new(1)).is_some());
@@ -8760,7 +9030,7 @@ mod tests {
                 parent_view,
                 Sha256Digest::from([89u8; 32]),
             );
-            assert!(state.set_proposal(child_view, child_proposal.clone()));
+            assert!(state.set_proposal(child_view, &child_proposal));
 
             // Missing nullification should stall verification without expiring the timeout.
             let initial_deadline = state.next_timeout();
@@ -8786,7 +9056,7 @@ mod tests {
     /// index 0, so signer index 1 follows) for ancestry-resolution tests.
     fn setup_follower_state(
         context: &mut deterministic::Context,
-    ) -> (Fixture<ed25519::Scheme>, TestState) {
+    ) -> (Fixture<ed25519::Scheme<PublicKey>>, TestState) {
         let namespace = b"ns".to_vec();
         let fixture = ed25519::fixture(context, &namespace, 4);
         let local_scheme = fixture.schemes[1].clone();
@@ -8835,7 +9105,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([89u8; 32]),
             );
-            assert!(state.set_proposal(child_view, child_proposal));
+            assert!(state.set_proposal(child_view, &child_proposal));
             assert!(matches!(
                 state.try_verify(),
                 Verify::Resolve {
@@ -8883,7 +9153,7 @@ mod tests {
                 parent_view,
                 Sha256Digest::from([90u8; 32]),
             );
-            assert!(state.set_proposal(child_view, child_proposal));
+            assert!(state.set_proposal(child_view, &child_proposal));
             assert!(matches!(
                 state.try_verify(),
                 Verify::Resolve {
@@ -8934,7 +9204,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([92u8; 32]),
             );
-            assert!(state.set_proposal(child_view, child_proposal));
+            assert!(state.set_proposal(child_view, &child_proposal));
             assert!(matches!(state.try_verify(), Verify::Wait));
         });
     }
@@ -8973,7 +9243,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([96u8; 32]),
             );
-            assert!(state.set_proposal(child_view, child_proposal));
+            assert!(state.set_proposal(child_view, &child_proposal));
             assert!(matches!(
                 state.try_verify(),
                 Verify::Resolve {
@@ -9012,7 +9282,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([98u8; 32]),
             );
-            assert!(state.set_proposal(View::new(3), child_proposal));
+            assert!(state.set_proposal(View::new(3), &child_proposal));
             assert!(matches!(
                 state.try_verify(),
                 Verify::Resolve {
@@ -9040,7 +9310,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([99u8; 32]),
             );
-            assert!(state.set_proposal(retry_view, retry_proposal));
+            assert!(state.set_proposal(retry_view, &retry_proposal));
             assert!(matches!(
                 state.try_verify(),
                 Verify::Resolve {
@@ -9083,7 +9353,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([101u8; 32]),
             );
-            assert!(state.set_proposal(child_view, child_proposal));
+            assert!(state.set_proposal(child_view, &child_proposal));
             assert!(matches!(
                 state.try_verify(),
                 Verify::Resolve {
@@ -9127,7 +9397,7 @@ mod tests {
                 View::new(2),
                 Sha256Digest::from([102u8; 32]),
             );
-            assert!(state.set_proposal(child_view, child_proposal));
+            assert!(state.set_proposal(child_view, &child_proposal));
             assert!(matches!(
                 state.try_verify(),
                 Verify::Resolve {
@@ -9171,7 +9441,7 @@ mod tests {
                 parent_view,
                 Sha256Digest::from([94u8; 32]),
             );
-            assert!(state.set_proposal(child_view, child_proposal));
+            assert!(state.set_proposal(child_view, &child_proposal));
             assert!(matches!(
                 state.try_verify(),
                 Verify::Resolve {
@@ -9212,7 +9482,7 @@ mod tests {
                 GENESIS_VIEW,
                 Sha256Digest::from([1u8; 32]),
             );
-            state.set_proposal(view, proposal);
+            state.set_proposal(view, &proposal);
 
             // We should not want to verify (already timeout)
             assert!(matches!(state.try_verify(), Verify::Ready(..)));
@@ -9242,7 +9512,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(5)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -9283,7 +9553,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -9375,7 +9645,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(5)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -9419,7 +9689,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([43u8; 32]),
             );
-            assert!(state.set_proposal(view, proposal_v2.clone()));
+            assert!(state.set_proposal(view, &proposal_v2));
             assert!(matches!(state.try_verify(), Verify::Ready(..)));
             assert!(state.verified(view));
 
@@ -9456,7 +9726,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(5)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -9493,7 +9763,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([43u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), proposal_v2));
+            assert!(state.set_proposal(View::new(2), &proposal_v2));
             assert!(matches!(state.try_verify(), Verify::Ready(..)));
             assert!(state.verified(View::new(2)));
 
@@ -9530,7 +9800,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([44u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), proposal_v2.clone()));
+            assert!(state.set_proposal(View::new(2), &proposal_v2));
 
             let notarization = build_notarization(&verifier, &schemes, &proposal_v2);
             assert!(state.add_notarization(notarization).0);
@@ -9589,7 +9859,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([51u8; 32]),
             );
-            assert!(state.set_proposal(View::new(2), proposal_v2.clone()));
+            assert!(state.set_proposal(View::new(2), &proposal_v2));
             let notarization_v2 = build_notarization(&verifier, &schemes, &proposal_v2);
             assert!(state.add_notarization(notarization_v2).0);
             state.replay(&Artifact::Certification(
@@ -9624,7 +9894,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(5)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -9643,7 +9913,7 @@ mod tests {
                     GENESIS_VIEW,
                     Sha256Digest::from([98u8; 32]),
                 );
-                assert!(state.set_proposal(View::new(1), proposal_v1.clone()));
+                assert!(state.set_proposal(View::new(1), &proposal_v1));
                 assert!(matches!(state.try_verify(), Verify::Ready(..)));
                 assert!(state.verified(View::new(1)));
                 let notarization_v1 = build_notarization(&verifier, &schemes, &proposal_v1);
@@ -9656,7 +9926,7 @@ mod tests {
                     View::new(1),
                     Sha256Digest::from([99u8; 32]),
                 );
-                assert!(state.set_proposal(View::new(2), proposal.clone()));
+                assert!(state.set_proposal(View::new(2), &proposal));
 
                 let notarization = build_notarization(&verifier, &schemes, &proposal);
                 assert!(state.add_notarization(notarization).0);
@@ -9681,7 +9951,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &schemes[0],
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(0),
                     ),
                     epoch: Epoch::new(1),
@@ -9715,7 +9985,7 @@ mod tests {
                 View::new(1),
                 Sha256Digest::from([99u8; 32]),
             );
-            assert!(restarted.set_proposal(View::new(2), proposal_v2.clone()));
+            assert!(restarted.set_proposal(View::new(2), &proposal_v2));
             let notarization_v2 = build_notarization(&verifier, &schemes, &proposal_v2);
             assert!(restarted.add_notarization(notarization_v2).0);
             assert!(restarted.certified(View::new(2), true).is_some());
@@ -9740,7 +10010,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(20)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -9781,7 +10051,7 @@ mod tests {
                     finalized_view,
                     Sha256Digest::from([11u8; 32]),
                 );
-                assert!(state.set_proposal(view, proposal.clone()));
+                assert!(state.set_proposal(view, &proposal));
                 assert!(matches!(state.try_verify(), Verify::Ready(..)));
                 assert!(state.verified(view));
 
@@ -9810,7 +10080,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &schemes[0],
                         TermLength::new(NZU32!(20)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(0),
                     ),
                     epoch: Epoch::new(1),
@@ -9848,7 +10118,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -9881,7 +10151,7 @@ mod tests {
                 GENESIS_VIEW,
                 Sha256Digest::from([55u8; 32]),
             );
-            state.set_proposal(view4, proposal_v4.clone());
+            state.set_proposal(view4, &proposal_v4);
             assert!(matches!(state.try_verify(), Verify::Ready(..)));
             assert!(state.verified(view4));
 
@@ -9910,7 +10180,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),

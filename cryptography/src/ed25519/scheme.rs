@@ -356,13 +356,14 @@ impl arbitrary::Arbitrary<'_> for Signature {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Signer as _;
+    use crate::{Signer as _, Verifier as _};
     #[cfg(not(feature = "std"))]
     use alloc::vec::Vec;
-    use commonware_codec::{DecodeExt, Encode};
+    use commonware_codec::{Copying, DecodeExt, Encode};
+    use commonware_formatting::hex;
     use commonware_math::algebra::Random;
-    use commonware_parallel::{Rayon, Sequential};
-    use commonware_utils::{NZUsize, test_rng};
+    use commonware_parallel::{Sequential, mocks::explore};
+    use commonware_utils::test_rng;
 
     fn test_sign_and_verify(
         private_key: PrivateKey,
@@ -799,7 +800,6 @@ mod tests {
         let mut rng = test_rng();
         let keys = [PrivateKey::random(&mut rng), PrivateKey::random(&mut rng)];
         let publics = keys.each_ref().map(|key| key.public_key());
-        let parallel = Rayon::new(NZUsize!(4)).unwrap();
         let namespace = b"namespace";
         let mut records: Vec<_> = (0..25)
             .map(|i| {
@@ -809,23 +809,26 @@ mod tests {
             })
             .collect();
 
-        // Both strategies must verify the original borrowed records.
-        assert!(verify(&records, namespace, &publics, &Sequential));
-        assert!(verify(&records, namespace, &publics, &parallel.manual()));
+        // Every execution shape must verify the original borrowed records.
+        assert!(explore(|strategy| verify(
+            &records, namespace, &publics, strategy
+        )));
 
-        // Every entry must be checked, including the uneven final shard.
+        // Every entry must be checked, whichever batch holds it.
         for index in 0..records.len() {
             records[index].0.push(0);
-            assert!(!verify(&records, namespace, &publics, &Sequential));
-            assert!(!verify(&records, namespace, &publics, &parallel.manual()));
+            assert!(!explore(|strategy| verify(
+                &records, namespace, &publics, strategy
+            )));
             records[index].0.pop();
         }
 
         // A noncanonical scalar in the final record must invalidate the batch.
         let mut invalid = records;
         invalid[24].1.raw[63] |= 0x80;
-        assert!(!verify(&invalid, namespace, &publics, &Sequential));
-        assert!(!verify(&invalid, namespace, &publics, &parallel.manual()));
+        assert!(!explore(|strategy| verify(
+            &invalid, namespace, &publics, strategy
+        )));
 
         // Empty input must fail verification.
         let empty: [BatchEntry<'_, PublicKey>; 0] = [];
@@ -869,20 +872,90 @@ mod tests {
             .enumerate()
             .map(|(i, message)| keys[i % keys.len()].sign(b"namespace", message))
             .collect();
-        let rayon = Rayon::new(NZUsize!(4)).unwrap();
-        let parallel = rayon.manual();
 
-        // Both strategies must resolve each original index to the matching signed message.
-        assert!(verify(&messages, &signatures, &public_keys, &Sequential));
-        assert!(verify(&messages, &signatures, &public_keys, &parallel));
+        // Every execution shape must resolve each original index to the matching signed message.
+        assert!(explore(|strategy| verify(
+            &messages,
+            &signatures,
+            &public_keys,
+            strategy
+        )));
 
         // Changing each indexed message in turn must fail the whole batch.
         for index in 0..messages.len() {
             messages[index][0] ^= 1;
-            assert!(!verify(&messages, &signatures, &public_keys, &Sequential));
-            assert!(!verify(&messages, &signatures, &public_keys, &parallel));
+            assert!(!explore(|strategy| verify(
+                &messages,
+                &signatures,
+                &public_keys,
+                strategy
+            )));
             messages[index][0] ^= 1;
         }
+    }
+
+    /// Every low-order point in each encoding ZIP215 accepts: the eight canonical encodings
+    /// and their six non-canonical aliases, sourced from the
+    /// [ZIP215 test vectors](https://gist.githubusercontent.com/hdevalence/93ed42d17ecab8e42138b213812c8cc7/raw/83851a92916d3289b73aaa9ec64b988aae678eb2/gistfile1.txt).
+    const ZIP215_POINTS: [[u8; PUBLIC_KEY_LENGTH]; 14] = [
+        hex!("0x0100000000000000000000000000000000000000000000000000000000000000"),
+        hex!("0xc7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"),
+        hex!("0x0000000000000000000000000000000000000000000000000000000000000080"),
+        hex!("0x26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"),
+        hex!("0xecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        hex!("0x26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"),
+        hex!("0x0000000000000000000000000000000000000000000000000000000000000000"),
+        hex!("0xc7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"),
+        hex!("0x0100000000000000000000000000000000000000000000000000000000000080"),
+        hex!("0xecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+        hex!("0xedffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        hex!("0xedffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+        hex!("0xeeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        hex!("0xeeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+    ];
+
+    /// ZIP215 accepts the signature `(R, 0)` under the key `A` for every pairing of low-order
+    /// encodings: with `s = 0` both sides of the cofactored verification equation vanish for
+    /// any message. Individual and batch verification must accept all 196 pairs.
+    #[test]
+    fn zip215_verification_vectors() {
+        const NAMESPACE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_ED25519_ZIP215_VECTORS";
+        const MESSAGE: &[u8] = b"Zcash";
+
+        fn verify(vectors: &[(PublicKey, Signature)], strategy: &impl Strategy) -> bool {
+            PublicKey::verify_batch(
+                &mut test_rng(),
+                vectors,
+                |_, (public_key, signature)| BatchEntry {
+                    namespace: NAMESPACE,
+                    message: MESSAGE,
+                    public_key,
+                    signature,
+                },
+                strategy,
+            )
+        }
+
+        // Each pair must verify individually and as a batch of one.
+        let mut vectors = Vec::with_capacity(196);
+        for public_key_bytes in ZIP215_POINTS {
+            for r_bytes in ZIP215_POINTS {
+                let public_key = PublicKey::decode(Copying(&public_key_bytes)).unwrap();
+                let mut signature_bytes = [0u8; SIGNATURE_LENGTH];
+                signature_bytes[..32].copy_from_slice(&r_bytes);
+                let signature = Signature::decode(Copying(&signature_bytes)).unwrap();
+
+                assert!(
+                    public_key.verify(NAMESPACE, MESSAGE, &signature),
+                    "A={public_key} signature={signature}",
+                );
+                vectors.push((public_key, signature));
+                assert!(verify(&vectors[vectors.len() - 1..], &Sequential));
+            }
+        }
+
+        // Every execution shape must accept all pairs as one batch.
+        assert!(explore(|strategy| verify(&vectors, strategy)));
     }
 
     #[test]

@@ -34,15 +34,14 @@
 //! indices can be stored via [`crate::archive::MultiArchive::put_multi`].
 //!
 //! Keys may be stored at multiple indices with either put variant. A lookup by
-//! [`crate::archive::Identifier::Key`] may return any of the values at that key. Entries
-//! whose index has been pruned are never returned or reported as present, so a key matching
-//! both a pruned and a non-pruned entry resolves to the non-pruned entry.
+//! [`crate::archive::Identifier::Key`] may return any live value at that key. If the key
+//! appears on both sides of the prune boundary, only entries at or above it are candidates.
 //!
 //! ## Indexing
 //!
 //! Each retained `section` (selected by `section = index / items_per_section * items_per_section`
 //! to minimize the number of open blobs) holds the translated key of every record it stores, by
-//! journal position, and the first journal position of every index it stores, in a vector by
+//! journal position, and the first journal position of every live index, in a vector by
 //! offset from the section's start. The vector spans every offset up to the highest one stored,
 //! so a section costs `8` bytes per index from its start to its highest stored index whether or
 //! not the indices between are stored. Contiguous records cost `8` bytes each, while records
@@ -59,7 +58,7 @@
 //! Because a translated representation of a key is only ever stored in memory, it is possible (and
 //! expected) that two keys will eventually be represented by the same translated key. To handle
 //! this case, [Archive] must check the persisted form of all conflicting keys to ensure data from
-//! the correct key is returned. Every record whose translated key matches is a candidate, and its
+//! the correct key is returned. Each live record whose translated key matches is a candidate. Its
 //! stored key is compared before a value is read. Records that share a translated key, whether
 //! through conflicts or one key stored at many indices, occupy one run of the key table, so
 //! storing, pruning, and looking up such records each cost time linear in their number, and storing
@@ -71,13 +70,14 @@
 //!
 //! ## Memory Overhead
 //!
-//! Per retained record, [Archive] keeps `translated(key).len()` bytes and `8` bytes of position
-//! in its section (see [Indexing](#indexing) for sparse sections) and one key-table entry of
-//! `12` bytes per slot, where the table holds between three eighths and three quarters of a
-//! power-of-two number of slots. With a [Translator] that uses the first `8` bytes of a key,
-//! this is between `~32` and `~48` bytes per record depending on how full the key table is. The
-//! table never shrinks, so after a large prune its allocation reflects the most records retained
-//! at once rather than the current count.
+//! Each section stores one translated key per journal record and one `8`-byte position per
+//! index through its highest stored index, including gaps. A partial prune clears positions
+//! in place and keeps both vectors allocated.
+//!
+//! The key table holds one handle per live record and costs `12` bytes per allocated slot.
+//! With dense, unpruned, unique indices and `8`-byte translated keys, the total is about
+//! `32` to `48` bytes per record when the table is three eighths to three quarters full.
+//! The table never shrinks, so occupancy can fall below that range after pruning.
 //!
 //! ### MultiArchive Overhead
 //!
@@ -92,19 +92,21 @@
 //!
 //! # Pruning
 //!
-//! [Archive] supports pruning up to a minimum `index` using the `prune` method. After `prune` is
-//! called on a `section`, entries below the pruned `section` are gone: `get` returns `None`,
-//! and a `put` below the floor is satisfied without storing. The floor is not persisted. After a
-//! restart, a `put` below a previously pruned `section` is stored and readable until a later
-//! `prune` covers it.
+//! [Archive::prune] hides indices below the requested boundary from index, key and range
+//! queries. Puts below the boundary do nothing. The boundary never decreases and resets on
+//! restart. Only whole sections are deleted, so earlier entries in the first retained section
+//! can reappear. Complete index pages before its first surviving record leave the page cache.
 //!
 //! ## Index Cleanup
 //!
-//! Pruning a `section` drops its in-memory state and removes its records' handles from the key
-//! table by the translated keys the section holds, so the index journal is never read and the
-//! table is never scanned. Removal shifts the following entries back, leaving no tombstones, so
-//! pruning never forces a rebuild and the table's allocation reflects the most records retained
-//! at once.
+//! A partial prune clears each hidden index's positions and removes all its key handles.
+//! The translated keys stay in journal order so live handles still point to the same slots.
+//! The section tracks disjoint runs of retired positions after the first live record.
+//!
+//! Dropping a whole section removes its remaining handles and frees its in-memory state.
+//! Both paths use the translated keys to find handles without reading the journal or scanning
+//! the table. Removal shifts following entries back, so pruning leaves no tombstones and
+//! never forces a table rebuild.
 //!
 //! # Read Path
 //!
@@ -199,7 +201,7 @@ pub struct Config<T: Translator, C> {
     /// The [commonware_codec::Codec] configuration to use for the value stored in the archive.
     pub codec_config: C,
 
-    /// The number of items per section (the granularity of pruning).
+    /// The number of indices per section. Only complete sections are deleted.
     ///
     /// Fixed for the life of the archive's data. Records live in the section their index
     /// selects, and [Archive::init] fails with [crate::archive::Error::RecordCorrupted] when a
@@ -227,6 +229,7 @@ mod tests {
     use crate::{
         archive::{Archive as _, Error, Identifier, MultiArchive as _},
         journal::{Error as JournalError, segmented::glob::corrupt_frame},
+        metadata::{self, Metadata},
         translator::{EightCap, FourCap, TwoCap},
     };
     use commonware_codec::{Error as CodecError, FixedSize};
@@ -236,12 +239,16 @@ mod tests {
         Blob as _, Error as RError, Metrics as _, ReadOptions, Runner, Spawner as _, Storage as _,
         Supervisor as _, WriteOptions, deterministic,
         mocks::{
-            DelayedSyncContext, PendingSyncs, drive_pending_syncs, fail_pending_syncs,
-            release_next_pending_syncs, release_pending_syncs,
+            DelayedSyncContext, MutationFaultContext, MutationFaults, PendingSyncs,
+            drive_pending_syncs, fail_pending_syncs, release_next_pending_syncs,
+            release_pending_syncs,
         },
         telemetry::metrics::has_metric_value,
     };
-    use commonware_utils::{NZU16, NZU64, NZUsize, sequence::FixedBytes};
+    use commonware_utils::{
+        NZU16, NZU64, NZUsize, probability,
+        sequence::{FixedBytes, U64},
+    };
     use rand::RngExt as _;
     use std::{
         collections::BTreeMap,
@@ -252,7 +259,7 @@ mod tests {
         },
     };
 
-    fn test_key(key: &str) -> FixedBytes<64> {
+    pub(super) fn test_key(key: &str) -> FixedBytes<64> {
         let mut buf = [0u8; 64];
         let key = key.as_bytes();
         assert!(key.len() <= buf.len());
@@ -266,7 +273,7 @@ mod tests {
     const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
     const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(10);
 
-    fn test_config<T: Translator>(
+    pub(super) fn test_config<T: Translator>(
         partition_prefix: &str,
         items_per_section: NonZeroU64,
         translator: T,
@@ -502,8 +509,7 @@ mod tests {
                 "put_multi_sync must wait for writes accepted before its below-floor put"
             );
             assert!(pending.calls() > 0);
-            release_pending_syncs(&pending);
-            let archive = task
+            let archive = drive_pending_syncs(&pending, task)
                 .await
                 .expect("put_multi_sync task failed")
                 .expect("put_multi_sync failed");
@@ -1532,15 +1538,15 @@ mod tests {
             pending.arm();
             let cfg = test_config("marker-torn-tail", NZU64!(4), FourCap);
 
-            // Recovery must trust the marker-covered record, select the older checksum slot, and
-            // durably remove only the orphaned value suffix.
+            // Recovery must trust the marker-covered record, select the older checksum slot,
+            // durably zero the torn one, and durably remove only the orphaned value suffix.
             let archive = drive_pending_syncs(
                 &pending,
                 Archive::<_, _, FixedBytes<64>, i32>::init(delayed.child("reopen"), cfg.clone()),
             )
             .await
             .unwrap();
-            assert_eq!(pending.calls(), 1);
+            assert_eq!(pending.calls(), 2);
             assert_eq!(archive.last_index(), Some(0));
             assert_eq!(archive.ranges().collect::<Vec<_>>(), vec![(0, 0)]);
             assert_eq!(archive.get(Identifier::Index(0)).await.unwrap(), Some(10));
@@ -2043,6 +2049,9 @@ mod tests {
     fn test_sync_recreates_settled_section_barrier() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
+            // The archive holds a marker publication back while the previous one is in flight,
+            // so the exact sync counts below assume each sync completes in call order.
+            context.storage_fault_config().write().reorder_rate = probability!(0.0);
             let cfg = test_config("marker-recreate", NZU64!(2), FourCap);
 
             let pending = PendingSyncs::default();
@@ -2554,7 +2563,6 @@ mod tests {
             archive = archive.prune(min).await.expect("Failed to prune");
 
             // Ensure all keys can be retrieved that haven't been pruned
-            let min = (min / items_per_section) * items_per_section;
             let mut removed = 0;
             for (key, (index, data)) in keys {
                 if index >= min {
@@ -2792,9 +2800,7 @@ mod tests {
             archive = archive.put(2, collision.clone(), &20).await.unwrap();
             assert!(archive.has(Identifier::Key(&collision)).await.unwrap());
 
-            // Pruned keys report absent. Pruning is section-granular
-            // (items_per_section = 2), so prune at a section boundary that
-            // drops indices 1 and 2 while retaining index 4.
+            // Drop both colliding keys and retain index 4.
             archive = archive.put(4, test_key("cccc"), &30).await.unwrap();
             let archive = archive.prune(4).await.unwrap();
             assert!(!archive.has(Identifier::Key(&key)).await.unwrap());
@@ -2938,9 +2944,9 @@ mod tests {
                     );
                 }
 
-                // Pruning within the retained section changes nothing.
+                // A partial prune immediately retires the hidden key.
                 archive = archive.prune(first + 1).await.expect("Failed to prune");
-                assert!(has_metric_value(&context.encode(), "keys_tracked", 16));
+                assert!(has_metric_value(&context.encode(), "keys_tracked", 15));
             }
 
             // Restart rebuilds the retained window, and pruning everything empties it.
@@ -2982,7 +2988,7 @@ mod tests {
             archive = archive.put(2, test_key("tail-pruned"), &20).await.unwrap();
             archive = archive.put_multi(1, test_key("same"), &60).await.unwrap();
             archive = archive.put_multi(5, test_key("same"), &61).await.unwrap();
-            archive = archive.prune(7).await.expect("Failed to prune");
+            archive = archive.prune(5).await.expect("Failed to prune");
 
             let expected = [
                 ("head-kept", Some(50)),
@@ -3150,5 +3156,276 @@ mod tests {
             .await;
             assert!(matches!(result, Err(Error::RecordCorrupted)));
         });
+    }
+
+    const DESTROY_SECTIONS: u64 = 3;
+    const DESTROY_SECTION_ITEMS: u64 = 4;
+
+    type DestroyContext = MutationFaultContext<deterministic::Context>;
+    type DestroyArchive = Archive<FourCap, DestroyContext, FixedBytes<64>, i32>;
+
+    fn destroy_config() -> Config<FourCap, ()> {
+        test_config("destroy", NZU64!(DESTROY_SECTION_ITEMS), FourCap)
+    }
+
+    /// The indices [seed_for_destroy] stores: every index of each section but its last.
+    fn seeded_indices() -> impl Iterator<Item = u64> {
+        (0..DESTROY_SECTIONS * DESTROY_SECTION_ITEMS)
+            .filter(|index| index % DESTROY_SECTION_ITEMS != DESTROY_SECTION_ITEMS - 1)
+    }
+
+    /// Fill and sync [DESTROY_SECTIONS] sections, returning the open archive once a marker covers
+    /// every record.
+    async fn seed_for_destroy(context: &DestroyContext) -> DestroyArchive {
+        let cfg = destroy_config();
+        let mut archive = Archive::init(context.child("seed"), cfg.clone())
+            .await
+            .unwrap();
+        for index in seeded_indices() {
+            archive = archive
+                .put(index, test_key(&index.to_string()), &(index as i32))
+                .await
+                .unwrap();
+        }
+        archive = archive.sync().await.unwrap();
+
+        // A sync with no new data publishes the marker that trails the last section.
+        drop(archive.sync().await.unwrap());
+
+        // An open trusts the records below a marker, so markers left beside removed journals
+        // would fail it.
+        let markers = Metadata::<_, U64, u64>::init(
+            context.child("markers"),
+            metadata::Config {
+                partition: cfg.metadata_partition.clone(),
+                codec_config: (),
+            },
+        )
+        .await
+        .unwrap();
+        let floors: BTreeMap<u64, u64> = markers
+            .keys()
+            .map(|section| (u64::from(section), *markers.get(section).unwrap()))
+            .collect();
+        assert_eq!(
+            floors,
+            (0..DESTROY_SECTIONS)
+                .map(|section| (section * DESTROY_SECTION_ITEMS, DESTROY_SECTION_ITEMS - 1))
+                .collect()
+        );
+        drop(markers);
+
+        Archive::init(context.child("seeded"), cfg).await.unwrap()
+    }
+
+    /// Returns the seeded indices the archive holds, requiring index and key lookups to agree.
+    async fn retained_indices(archive: &DestroyArchive) -> Vec<u64> {
+        let mut retained = Vec::new();
+        for index in seeded_indices() {
+            let by_index = archive.get(Identifier::Index(index)).await.unwrap();
+            assert!(by_index.is_none_or(|value| value == index as i32));
+            assert_eq!(
+                archive
+                    .get(Identifier::Key(&test_key(&index.to_string())))
+                    .await
+                    .unwrap(),
+                by_index
+            );
+            if by_index.is_some() {
+                retained.push(index);
+            }
+        }
+        retained
+    }
+
+    /// Reopen the archive an interrupted destroy left behind and return the seeded indices it
+    /// retains.
+    ///
+    /// A second open must observe what the first did, writes to the oldest section and to a new
+    /// one must survive a reopen, and a retried destroy must remove every partition.
+    async fn reopen_and_retire(context: &DestroyContext, scenario: &str) -> Vec<u64> {
+        let cfg = destroy_config();
+        let archive = DestroyArchive::init(context.child("first"), cfg.clone())
+            .await
+            .unwrap_or_else(|err| panic!("{scenario}: {err}"));
+        let retained = retained_indices(&archive).await;
+        drop(archive);
+        let mut archive = DestroyArchive::init(context.child("second"), cfg.clone())
+            .await
+            .unwrap_or_else(|err| panic!("{scenario}: {err}"));
+        assert_eq!(retained_indices(&archive).await, retained, "{scenario}");
+
+        // Neither index was seeded, so both puts store a record.
+        let written = [
+            DESTROY_SECTION_ITEMS - 1,
+            DESTROY_SECTIONS * DESTROY_SECTION_ITEMS,
+        ];
+        for index in written {
+            archive = archive
+                .put(index, test_key(&index.to_string()), &(index as i32))
+                .await
+                .unwrap();
+        }
+        drop(archive.sync().await.unwrap());
+        let archive = DestroyArchive::init(context.child("third"), cfg.clone())
+            .await
+            .unwrap_or_else(|err| panic!("{scenario}: {err}"));
+        for index in written {
+            assert_eq!(
+                archive.get(Identifier::Index(index)).await.unwrap(),
+                Some(index as i32),
+                "{scenario}"
+            );
+        }
+        assert_eq!(retained_indices(&archive).await, retained, "{scenario}");
+
+        archive.destroy().await.unwrap();
+        for partition in [
+            &cfg.metadata_partition,
+            &cfg.key_partition,
+            &cfg.value_partition,
+        ] {
+            assert!(
+                matches!(
+                    context.scan(partition).await,
+                    Err(RError::PartitionMissing(_))
+                ),
+                "{scenario}"
+            );
+        }
+        retained
+    }
+
+    /// A destroy stopped before any one of its mutations leaves an archive that reopens and that
+    /// a retried destroy removes, whether or not pending storage mutations land in call order.
+    #[rstest::rstest]
+    #[case::in_call_order(false)]
+    #[case::reordered(true)]
+    #[test_traced]
+    fn test_interrupted_destroy_reopens(#[case] reorder: bool) {
+        // Stop the destroy before its first mutation, then its second, and so on until one
+        // destroy completes.
+        let mut interrupted = 0;
+        loop {
+            let faults = MutationFaults::default();
+            let (destroyed, checkpoint) = deterministic::Runner::default().start_and_recover({
+                let faults = faults.clone();
+                |context| async move {
+                    context.storage_fault_config().write().reorder_rate = if reorder {
+                        probability!(0.75)
+                    } else {
+                        probability!(0.0)
+                    };
+                    let context = MutationFaultContext {
+                        inner: context,
+                        faults: faults.clone(),
+                    };
+                    let archive = seed_for_destroy(&context).await;
+                    faults.allow(interrupted);
+                    archive.destroy().await.is_ok()
+                }
+            });
+            let stopped = faults.failed();
+            let scenario = format!("stopped after {interrupted} mutations");
+            assert_eq!(destroyed, !stopped, "{scenario}");
+
+            deterministic::Runner::from(checkpoint).start(|context| async move {
+                let context = MutationFaultContext {
+                    inner: context,
+                    faults: MutationFaults::default(),
+                };
+                let retained = reopen_and_retire(&context, &scenario).await;
+
+                // Nothing is removed before the first mutation, and nothing survives a completed
+                // destroy.
+                if interrupted == 0 {
+                    assert_eq!(retained, seeded_indices().collect::<Vec<_>>());
+                }
+                if destroyed {
+                    assert!(retained.is_empty(), "{scenario}: {retained:?}");
+                }
+            });
+            if !stopped {
+                break;
+            }
+            interrupted += 1;
+        }
+
+        // Destroy removes the markers and every section of both journals, so it can stop at
+        // least once per section of each.
+        assert!(interrupted > 2 * DESTROY_SECTIONS, "{interrupted}");
+    }
+
+    /// With its markers gone, an archive reopens holding exactly the sections whose key and
+    /// value blobs both survive. Destroy removes the markers and then the two journals
+    /// concurrently, so a crash can leave each journal without some of its sections, in any
+    /// pairing.
+    #[rstest::rstest]
+    #[case::in_call_order(false)]
+    #[case::reordered(true)]
+    #[test_traced]
+    fn test_destroy_interrupted_inside_journals_reopens(#[case] reorder: bool) {
+        // Bit k of a mask removes the k-th section of a journal. EVERYTHING also removes the
+        // journal's partition.
+        const EVERYTHING: u8 = 1 << DESTROY_SECTIONS;
+        let removed = |mask: u8| if mask == EVERYTHING { u8::MAX } else { mask };
+        for key_mask in 0..=EVERYTHING {
+            for value_mask in 0..=EVERYTHING {
+                deterministic::Runner::default().start(|context| async move {
+                    context.storage_fault_config().write().reorder_rate = if reorder {
+                        probability!(0.75)
+                    } else {
+                        probability!(0.0)
+                    };
+                    let context = MutationFaultContext {
+                        inner: context,
+                        faults: MutationFaults::default(),
+                    };
+                    let cfg = destroy_config();
+                    drop(seed_for_destroy(&context).await);
+
+                    // The markers and their partition are gone before either journal is touched.
+                    context.remove(&cfg.metadata_partition, None).await.unwrap();
+
+                    // Leave each journal with the sections its mask spares. Each section is one
+                    // blob, named for its first index.
+                    for (partition, mask) in [
+                        (&cfg.key_partition, key_mask),
+                        (&cfg.value_partition, value_mask),
+                    ] {
+                        let mut names = context.scan(partition).await.unwrap();
+                        names.sort();
+                        assert_eq!(
+                            names,
+                            (0..DESTROY_SECTIONS)
+                                .map(|section| {
+                                    (section * DESTROY_SECTION_ITEMS).to_be_bytes().to_vec()
+                                })
+                                .collect::<Vec<_>>()
+                        );
+                        for (position, name) in names.iter().enumerate() {
+                            if removed(mask) & (1 << position) != 0 {
+                                context.remove(partition, Some(name)).await.unwrap();
+                            }
+                        }
+                        if mask == EVERYTHING {
+                            context.remove(partition, None).await.unwrap();
+                        }
+                    }
+
+                    let gone = removed(key_mask) | removed(value_mask);
+                    let expected: Vec<u64> = seeded_indices()
+                        .filter(|index| gone & (1 << (index / DESTROY_SECTION_ITEMS)) == 0)
+                        .collect();
+                    let scenario =
+                        format!("key mask {key_mask:#06b}, value mask {value_mask:#06b}");
+                    assert_eq!(
+                        reopen_and_retire(&context, &scenario).await,
+                        expected,
+                        "{scenario}"
+                    );
+                });
+            }
+        }
     }
 }

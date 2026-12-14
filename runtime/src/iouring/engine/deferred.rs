@@ -1,0 +1,94 @@
+//! Work that a worker releases only once its state is not borrowed.
+//!
+//! Waking a task, dropping a waker, a result buffer or a request's retired
+//! owners, and sending on a channel can all run user code, which may reenter
+//! the worker. So nothing does these while the worker's state is borrowed.
+//! Whatever holds that borrow (the driver and the waiter table in a service
+//! pass, an admission or the release of an observer, the timers, the poll of an
+//! operation) appends them to a [`Deferred`] batch, one lane per kind. The
+//! worker swaps that batch for an emptied one, releases the borrow, and calls
+//! [`Deferred::run`], so a callback that reenters appends to the fresh batch.
+//!
+//! [`Deferred::run`] is the only drain in production and empties the lanes in a
+//! fixed order: wakes, waker drops, outputs, retired resources, then detached
+//! sync completions and forwarded results. A channel receiver therefore learns
+//! of a completion only after the request's owners are destroyed. Each item
+//! runs under [`Panics::run`], which retains the first panic in the worker's
+//! [`Panics`] and leaks later payloads, so one panicking callback cannot cut
+//! the batch short.
+
+use super::request::{RequestOutput, RetiredResources};
+use crate::{Error, iouring::panics::Panics};
+use commonware_utils::channel::oneshot;
+use std::task::Waker;
+
+/// Sync completion notification published outside the worker's borrow.
+pub type Completion = (oneshot::Sender<Result<(), Error>>, Result<(), Error>);
+
+/// I/O result forwarded to another thread, including any returned buffers or descriptors.
+pub type OperationResult = (
+    oneshot::Sender<Result<RequestOutput, Error>>,
+    Result<RequestOutput, Error>,
+);
+
+/// Callbacks and resources collected while the worker's state is borrowed and
+/// run once it is not.
+///
+/// A worker alternates two batches, so callbacks can append to the one in its
+/// state while it drains the other. Each vector retains its capacity.
+#[derive(Default)]
+pub struct Deferred {
+    /// Notifications of I/O completion, timer expiry, or worker closure.
+    pub wakes: Vec<Waker>,
+    /// Wakers whose registrations were replaced or cancelled.
+    pub drops: Vec<Waker>,
+    /// Results whose observation has ended.
+    pub outputs: Vec<RequestOutput>,
+    /// Buffers and descriptors no longer used by the kernel.
+    pub resources: Vec<RetiredResources>,
+    /// Detached sync notifications without I/O output.
+    pub completions: Vec<Completion>,
+    /// Forwarded I/O output or worker-closure errors.
+    pub results: Vec<OperationResult>,
+}
+
+impl Deferred {
+    /// Whether the batch contains no callbacks or owners to release.
+    pub const fn is_empty(&self) -> bool {
+        self.wakes.is_empty()
+            && self.drops.is_empty()
+            && self.outputs.is_empty()
+            && self.resources.is_empty()
+            && self.completions.is_empty()
+            && self.results.is_empty()
+    }
+
+    /// Run each callback independently, retaining failures until cleanup
+    /// finishes. The caller must hold no borrow of the worker's state.
+    pub fn run(&mut self, panics: &mut Panics) {
+        for waker in self.wakes.drain(..) {
+            panics.run(|| waker.wake());
+        }
+        for waker in self.drops.drain(..) {
+            panics.run(|| drop(waker));
+        }
+        for output in self.outputs.drain(..) {
+            panics.run(|| drop(output));
+        }
+        for resources in self.resources.drain(..) {
+            panics.run(|| drop(resources));
+        }
+
+        // Publish results after releasing the completed requests' owners.
+        for (sender, output) in self.completions.drain(..) {
+            panics.run(|| {
+                let _ = sender.send(output);
+            });
+        }
+        for (sender, output) in self.results.drain(..) {
+            panics.run(|| {
+                let _ = sender.send(output);
+            });
+        }
+    }
+}

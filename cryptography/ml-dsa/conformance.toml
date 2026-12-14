@@ -1,0 +1,47 @@
+["commonware_cryptography_ml_dsa::certificate::tests::conformance::CodecConformance<Certificate<MlDsa44>>"]
+n_cases = 1024
+hash = "a143a7d413dc07d95365142c4ce8af62e97e586bb50848d12c358654eaaabfa5"
+
+["commonware_cryptography_ml_dsa::certificate::tests::conformance::CodecConformance<Certificate<MlDsa65>>"]
+n_cases = 1024
+hash = "2c899859139769c799e3c6cb77dbccc0be4992becd07bb502c18db4b71618822"
+
+["commonware_cryptography_ml_dsa::certificate::tests::conformance::CodecConformance<Certificate<MlDsa87>>"]
+n_cases = 1024
+hash = "800bf11cb6a2026555c9491df79a995de1e3c73186a8d8d7ecd0072a1a8bc39e"
+
+["commonware_cryptography_ml_dsa::scheme::tests::conformance::CodecConformance<PrivateKey<MlDsa44>>"]
+n_cases = 1024
+hash = "e7b94402b6621a7345af31d64a348f1686ded896cd4eb999376d162a748f2d6f"
+
+["commonware_cryptography_ml_dsa::scheme::tests::conformance::CodecConformance<PrivateKey<MlDsa65>>"]
+n_cases = 1024
+hash = "e7b94402b6621a7345af31d64a348f1686ded896cd4eb999376d162a748f2d6f"
+
+["commonware_cryptography_ml_dsa::scheme::tests::conformance::CodecConformance<PrivateKey<MlDsa87>>"]
+n_cases = 1024
+hash = "e7b94402b6621a7345af31d64a348f1686ded896cd4eb999376d162a748f2d6f"
+
+["commonware_cryptography_ml_dsa::scheme::tests::conformance::CodecConformance<PublicKey<MlDsa44>>"]
+n_cases = 1024
+hash = "bcd173f3f144d41dd6a81cd2c1d6b1fc318b1e9ace4b442ff88c391c70353fcd"
+
+["commonware_cryptography_ml_dsa::scheme::tests::conformance::CodecConformance<PublicKey<MlDsa65>>"]
+n_cases = 1024
+hash = "3ad1a2a1fdfb349f57b5cf7d3d7e8af9c7598ab170eec71547c2f53ccdc7ed6d"
+
+["commonware_cryptography_ml_dsa::scheme::tests::conformance::CodecConformance<PublicKey<MlDsa87>>"]
+n_cases = 1024
+hash = "4bd43d87ada0f3712f6a86ea8c37d51ee1147ceaa13d5edbe5133661746a77d3"
+
+["commonware_cryptography_ml_dsa::scheme::tests::conformance::CodecConformance<Signature<MlDsa44>>"]
+n_cases = 1024
+hash = "4faae7429cfde814b31783bb07611513f0f08c0366da01d9aff85773624f8e3e"
+
+["commonware_cryptography_ml_dsa::scheme::tests::conformance::CodecConformance<Signature<MlDsa65>>"]
+n_cases = 1024
+hash = "9be54ef3e3180d630fef4b8693dad907f491b8973821a02561c2ad3b89d4e40b"
+
+["commonware_cryptography_ml_dsa::scheme::tests::conformance::CodecConformance<Signature<MlDsa87>>"]
+n_cases = 1024
+hash = "026520fb7a2ef6748caa5efe4c9d83478fb2c1eccca255756e3620f4c03c3489"
