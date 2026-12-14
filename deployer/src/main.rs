@@ -1,7 +1,10 @@
 //! Commonware Deployer CLI
 
 use clap::{Arg, ArgAction, Command};
-use std::path::PathBuf;
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    path::PathBuf,
+};
 use tracing::error;
 
 mod aws;
@@ -45,7 +48,7 @@ async fn main() -> std::process::ExitCode {
                                 .long("concurrency")
                                 .default_value(aws::DEFAULT_CONCURRENCY)
                                 .help("Maximum instances to configure at once (must be >= 1)")
-                                .value_parser(clap::builder::RangedU64ValueParser::<usize>::new().range(1..)),
+                                .value_parser(clap::value_parser!(NonZeroUsize)),
                         ),
                 )
                 .subcommand(
@@ -63,7 +66,7 @@ async fn main() -> std::process::ExitCode {
                                 .long("concurrency")
                                 .default_value(aws::DEFAULT_CONCURRENCY)
                                 .help("Maximum instances to update at once (must be >= 1)")
-                                .value_parser(clap::builder::RangedU64ValueParser::<usize>::new().range(1..)),
+                                .value_parser(clap::value_parser!(NonZeroUsize)),
                         ),
                 )
                 .subcommand(
@@ -133,8 +136,8 @@ async fn main() -> std::process::ExitCode {
                             Arg::new("duration")
                                 .long("duration")
                                 .default_value("30")
-                                .help("Profile duration in seconds")
-                                .value_parser(clap::value_parser!(u64)),
+                                .help("Profile duration in seconds (must be >= 1)")
+                                .value_parser(clap::value_parser!(NonZeroU64)),
                         )
                         .arg(
                             Arg::new("binary")
@@ -170,7 +173,7 @@ async fn main() -> std::process::ExitCode {
         match ec2_matches.subcommand() {
             Some((aws::CREATE_CMD, matches)) => {
                 let config_path = matches.get_one::<PathBuf>("config").unwrap();
-                let concurrency = *matches.get_one::<usize>("concurrency").unwrap();
+                let concurrency = *matches.get_one::<NonZeroUsize>("concurrency").unwrap();
                 if let Err(e) = aws::create(config_path, concurrency).await {
                     error!(error=?e, "failed to create EC2 deployment");
                 } else {
@@ -179,7 +182,7 @@ async fn main() -> std::process::ExitCode {
             }
             Some((aws::UPDATE_CMD, matches)) => {
                 let config_path = matches.get_one::<PathBuf>("config").unwrap();
-                let concurrency = *matches.get_one::<usize>("concurrency").unwrap();
+                let concurrency = *matches.get_one::<NonZeroUsize>("concurrency").unwrap();
                 if let Err(e) = aws::update(config_path, concurrency).await {
                     error!(error=?e, "failed to update EC2 deployment");
                 } else {
@@ -221,7 +224,7 @@ async fn main() -> std::process::ExitCode {
             Some((aws::PROFILE_CMD, matches)) => {
                 let config_path = matches.get_one::<PathBuf>("config").unwrap();
                 let instance = matches.get_one::<String>("instance").unwrap();
-                let duration = *matches.get_one::<u64>("duration").unwrap();
+                let duration = *matches.get_one::<NonZeroU64>("duration").unwrap();
                 let binary = matches.get_one::<PathBuf>("binary").unwrap();
                 if let Err(e) = aws::profile(config_path, instance, duration, binary).await {
                     error!(error=?e, "failed to profile instance");

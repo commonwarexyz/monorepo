@@ -230,7 +230,7 @@ pub mod tests {
         storage::{hold::Hold, iouring::open::Shared},
         utils::{extract_panic_message, reschedule},
     };
-    use commonware_utils::sync::Mutex;
+    use commonware_utils::{NZU32, sync::Mutex};
     use futures::{FutureExt as _, future::pending, poll};
     use std::{
         cell::RefCell,
@@ -394,8 +394,8 @@ pub mod tests {
     fn runner() -> Runner {
         Runner::new(
             Config::default()
-                .with_ring_size(1)
-                .with_storage_queue_depth(1),
+                .with_ring_size(NZU32!(1))
+                .with_storage_queue_depth(NZU32!(1)),
         )
     }
 

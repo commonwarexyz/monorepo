@@ -145,14 +145,14 @@ impl<T> WithheldSync<T> {
 impl<T: Certificates> Certificates for WithheldSync<T> {
     type BlockDigest = T::BlockDigest;
     type Commitment = T::Commitment;
-    type Scheme = T::Scheme;
+    type Verifier = T::Verifier;
     type Error = T::Error;
 
     async fn put(
         mut self,
         height: Height,
         digest: Self::BlockDigest,
-        finalization: &Finalization<Self::Scheme, Self::Commitment>,
+        finalization: &Finalization<Self::Verifier, Self::Commitment>,
     ) -> Result<Self, Self::Error> {
         self.inner = self.inner.put(height, digest, finalization).await?;
         Ok(self)
@@ -185,7 +185,7 @@ impl<T: Certificates> Certificates for WithheldSync<T> {
     async fn get(
         &self,
         id: Identifier<'_, Self::BlockDigest>,
-    ) -> Result<Option<Finalization<Self::Scheme, Self::Commitment>>, Self::Error> {
+    ) -> Result<Option<Finalization<Self::Verifier, Self::Commitment>>, Self::Error> {
         self.inner.get(id).await
     }
 
@@ -334,14 +334,14 @@ impl<T: Blocks> Blocks for PacedStore<T> {
 impl<T: Certificates> Certificates for PacedStore<T> {
     type BlockDigest = T::BlockDigest;
     type Commitment = T::Commitment;
-    type Scheme = T::Scheme;
+    type Verifier = T::Verifier;
     type Error = T::Error;
 
     async fn put(
         mut self,
         height: Height,
         digest: Self::BlockDigest,
-        finalization: &Finalization<Self::Scheme, Self::Commitment>,
+        finalization: &Finalization<Self::Verifier, Self::Commitment>,
     ) -> Result<Self, Self::Error> {
         self.inner = self.inner.put(height, digest, finalization).await?;
         Ok(self)
@@ -369,7 +369,7 @@ impl<T: Certificates> Certificates for PacedStore<T> {
     async fn get(
         &self,
         id: Identifier<'_, Self::BlockDigest>,
-    ) -> Result<Option<Finalization<Self::Scheme, Self::Commitment>>, Self::Error> {
+    ) -> Result<Option<Finalization<Self::Verifier, Self::Commitment>>, Self::Error> {
         self.pace_read().await;
         self.inner.get(id).await
     }

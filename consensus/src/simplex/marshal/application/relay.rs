@@ -1,15 +1,20 @@
-//! Consensus-relay plumbing shared by the marshal application wrappers.
+//! Consensus relay and reporter plumbing shared by the marshal application wrappers.
 
-use crate::simplex::{
-    Plan,
-    marshal::{
-        application::gates::{Gates, Staged},
-        core::{Mailbox, Variant},
+use crate::{
+    simplex::{
+        Plan,
+        marshal::{
+            application::gates::{Gates, Staged},
+            core::{Mailbox, Variant},
+        },
+        types::CertificateActivity,
     },
+    types::{Epoch, Round, View},
 };
 use commonware_actor::Feedback;
-use commonware_cryptography::certificate::Scheme;
+use commonware_cryptography::certificate::Verifier;
 use commonware_p2p::Recipients;
+use commonware_utils::Array;
 use tracing::debug;
 
 /// Relays a consensus broadcast [`Plan`] through marshal for a proposal staged in `gates`.
@@ -25,15 +30,16 @@ use tracing::debug;
 /// only after the propose plan. Within a process, a proposal is therefore missing only when
 /// its round is decided, and a prepare plan may already have sent the block. Prepare and
 /// propose plans send nothing for a round at or below the decided cutoff of [`Gates`].
-pub(crate) fn broadcast<S, V>(
+pub(crate) fn broadcast<S, V, N>(
     gates: &Gates<V::Commitment, V::Block>,
-    marshal: &Mailbox<S, V>,
+    marshal: &Mailbox<S, V, N>,
     commitment: V::Commitment,
-    plan: Plan<S::PublicKey>,
+    plan: Plan<N>,
 ) -> Feedback
 where
-    S: Scheme,
+    S: Verifier,
     V: Variant,
+    N: Array,
 {
     match plan {
         Plan::Prepare { round } => {
@@ -56,4 +62,31 @@ where
         }
         Plan::Forward { round, recipients } => marshal.forward(round, commitment, recipients),
     }
+}
+
+/// Reports an activity of consensus in `epoch` for a wrapper: releases the state kept per round
+/// in `gates`, then forwards the certificate to marshal if the activity carried one.
+///
+/// A finalization releases its round and the rounds below it. Any activity releases every epoch
+/// before its own, whose engine has been retired. That covers finalized progress that marshal
+/// imported while no engine reported it.
+pub(crate) fn report<S, V, N>(
+    gates: &Gates<V::Commitment, V::Block>,
+    marshal: &mut Mailbox<S, V, N>,
+    epoch: Epoch,
+    certificate: Option<CertificateActivity<S, V::Commitment>>,
+) -> Feedback
+where
+    S: Verifier,
+    V: Variant,
+    N: Array,
+{
+    let retired = match &certificate {
+        Some(CertificateActivity::Finalization(finalization)) => finalization.round(),
+        _ => Round::new(epoch, View::zero()),
+    };
+    gates.retain_after(retired);
+    certificate.map_or(Feedback::Ok, |certificate| {
+        marshal.report_certificate(certificate)
+    })
 }
