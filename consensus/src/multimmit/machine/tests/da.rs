@@ -871,6 +871,61 @@ fn durable_da_vote_enables_the_next_height_in_the_same_drain() {
 }
 
 #[test]
+fn a_delayed_offer_must_extend_the_current_certified_parent() {
+    for rival in [false, true] {
+        let (mut machine, _) = Harness::validator(0).participants(6).start();
+        let chain = ChainId::new(1);
+        let path = da_run_headers(&machine, 1, 2, "offered");
+        let other = da_run_headers(&machine, 1, 2, "rival");
+        let parent = if rival { &other[0] } else { &path[0] };
+        let routed = route_blocks(&mut machine, 1, &path);
+        let (candidates, ready_through) = plane_eligible_run(&machine, 1, &routed);
+        assert_eq!(candidates.len(), 2);
+        let child = Arc::clone(&candidates[1]);
+        let offer = DaVotesOffer {
+            generation: machine.generation(),
+            chain,
+            candidates,
+            ready_through,
+        };
+        let verification = observe(
+            &mut machine,
+            Artifact::DaCertificate(symbolic_da_certificate(parent.clone(), 0)),
+        );
+        let advanced = machine.verify(&verification, true, Until::CursorAdvance);
+        machine.drain_persisting(advanced);
+        let snapshot = machine.live_snapshot_for_test();
+        assert_eq!(snapshot.certified_tips()[1], parent.block_ref::<Sha256>());
+        assert!(machine.chosen_choices(chain).is_empty());
+        machine.offer_da_votes(offer);
+        let opened = machine.settle(poll_seed(), Until::CursorAdvance);
+        let mut choices = Vec::new();
+        drain_da_choices(&mut machine, opened, &mut choices);
+        if rival {
+            assert!(choices.is_empty());
+            let routed = route_blocks(&mut machine, 1, &other[1..]);
+            let fresh = offer_eligible(&mut machine, 1, &routed);
+            drain_da_choices(&mut machine, fresh, &mut choices);
+            assert_eq!(choices, other[1..]);
+        } else {
+            assert_eq!(choices, path[1..]);
+        }
+
+        let cursor = snapshot.cursor().next().unwrap();
+        let event = DomainEvent::new(
+            snapshot.epoch(),
+            cursor,
+            Change::OutboxQueued {
+                id: EffectId::from_cursor(cursor),
+                effect: Box::new(DurableEffect::sign(SignRequest::DaVote(child))),
+            },
+        );
+        let mut replay = TestMachine::restore(machine.profile().clone(), snapshot).unwrap();
+        assert_eq!(replay.replay(event).is_ok(), !rival);
+    }
+}
+
+#[test]
 fn da_vote_offer_from_another_generation_is_stale() {
     let (mut machine, _) = Harness::validator(0).participants(6).start();
     let headers = da_run_headers(&machine, 1, 1, "stale offer");
