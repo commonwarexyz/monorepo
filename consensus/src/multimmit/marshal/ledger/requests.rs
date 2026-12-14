@@ -41,6 +41,22 @@ impl<D: Digest> Requests<D> {
         self.heads.contains_key(head)
     }
 
+    /// All live ranges for a head just supplied by another source. The hot path where
+    /// the range has already settled needs only the head lookup.
+    pub(super) fn ranges(&self, block: BlockRef<D>) -> Vec<Key<D>> {
+        if !self.requests_head(&block) {
+            return Vec::new();
+        }
+        let mut keys = self
+            .inflight
+            .keys()
+            .filter(|key| matches!(key,Key::Blocks {head,..} if *head == block))
+            .copied()
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys
+    }
+
     #[cfg(test)]
     /// Returns whether nothing is in flight.
     pub(super) fn idle(&self) -> bool {
@@ -152,6 +168,7 @@ mod tests {
         requests.issue(short, 10, at(0));
         requests.issue(long, 40, at(0));
         assert_eq!(requests.bytes(), 50);
+        assert_eq!(requests.ranges(head), [short, long]);
         assert!(requests.requests_head(&head));
 
         // The head stays named until both requests naming it are gone.
