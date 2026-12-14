@@ -472,19 +472,53 @@ mod tests {
         assert_eq!(c.own().unwrap().item, item(0));
     }
 
+    fn proof(f: &Fixture<TestScheme>, item: Item<Digest>) -> Certificate<TestScheme, Digest> {
+        let acks = f
+            .schemes
+            .iter()
+            .map(|s| Ack::sign(s, item.clone()).unwrap())
+            .collect::<Vec<_>>();
+        Certificate::from_acks(&f.verifier, non_empty![@&acks], &Sequential).unwrap()
+    }
+
+    #[test]
+    fn late_certificates_must_match_the_epoch_and_height() {
+        let mut rng = test_rng();
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let mut c = aggregator(&f.verifier);
+        assert!(c.local(item(0).digest, &Sequential).is_none());
+
+        // The same committee can certify the same digest at another position.
+        for other in [
+            Item {
+                epoch: Epoch::new(8),
+                ..item(0)
+            },
+            Item {
+                height: Height::new(12),
+                ..item(0)
+            },
+        ] {
+            let unrelated = proof(&f, other);
+            assert!(unrelated.verify(&mut rng, &f.verifier, &Sequential));
+            assert!(
+                c.certificate(&mut rng, unrelated, &Sequential)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let outcome = c
+            .certificate(&mut rng, proof(&f, item(0)), &Sequential)
+            .unwrap();
+        assert!(matches!(outcome, Some(Activity::Certified(cert)) if cert.item == item(0)));
+    }
+
     #[test]
     fn verified_conflicts_survive_until_local_execution() {
         let mut rng = test_rng();
         let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
         let scheme = &f.verifier;
-        let proof = |value| {
-            let acks = f
-                .schemes
-                .iter()
-                .map(|s| Ack::sign(s, item(value)).unwrap())
-                .collect::<Vec<_>>();
-            Certificate::from_acks(scheme, non_empty![@&acks], &Sequential).unwrap()
-        };
+        let proof = |value| proof(&f, item(value));
         let mut abandoned = aggregator(scheme);
         let expired = abandoned.guard();
         assert!(
