@@ -175,7 +175,7 @@ pub trait Unmerkleized: Sized + Send {
 }
 
 /// A sealed batch with a computed state root.
-pub trait Merkleized: Clone + Sized + Send + Sync {
+pub trait Merkleized: Clone + Send + Sync {
     /// Digest type of the state root returned by [`Self::root`].
     type Digest: Digest;
 
@@ -2302,7 +2302,6 @@ mod tests {
         ) where
             T: ManagedDb<Context> + 'static,
             <T::Unmerkleized as Unmerkleized>::Error: Debug,
-            T::SyncTarget: Debug,
             T::Config: Clone,
         {
             deterministic::Runner::default().start(|context| async move {
