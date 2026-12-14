@@ -1487,8 +1487,8 @@ mod tests {
     }
 
     #[test_traced("WARN")]
-    fn test_coding_set_anchor_advances_floor_and_keeps_history() {
-        harness::set_anchor_advances_floor_and_keeps_history::<CodingHarness>();
+    fn test_coding_start_anchor_advances_floor_and_keeps_history() {
+        harness::start_anchor_advances_floor_and_keeps_history::<CodingHarness>();
     }
 
     #[test_traced("WARN")]
@@ -1502,8 +1502,8 @@ mod tests {
     }
 
     #[test_traced("WARN")]
-    fn test_coding_conflicting_set_anchor_keeps_processed_height() {
-        harness::conflicting_set_anchor_keeps_processed_height::<CodingHarness>();
+    fn test_coding_conflicting_start_anchor_keeps_processed_height() {
+        harness::conflicting_start_anchor_keeps_processed_height::<CodingHarness>();
     }
 
     #[test_traced("WARN")]

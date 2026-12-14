@@ -1,6 +1,6 @@
 use super::{Processed, Variant, durability::Durable as _};
 use crate::{
-    Heightable as _, Reporter,
+    Reporter,
     simplex::{
         marshal::{
             Identifier,
@@ -224,15 +224,6 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
         /// The candidate floor finalization, verified by the actor before use.
         finalization: Finalization<S, V::Commitment>,
     },
-    /// Installs a locally trusted, already-processed anchor block without pruning.
-    SetAnchor {
-        /// The span carried with this request.
-        span: Span,
-        /// The locally trusted anchor block.
-        anchor: V::Block,
-        /// Completed once the anchor and updated floor are durable.
-        ack: oneshot::Sender<()>,
-    },
     /// Requests pruning finalized blocks and certificates below the given height.
     ///
     /// The block at the given height is kept, and storage may keep some older blocks.
@@ -360,7 +351,6 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             | Self::HintFinalized { span, .. }
             | Self::HintNotarized { span, .. }
             | Self::SetFloor { span, .. }
-            | Self::SetAnchor { span, .. }
             | Self::Prune { span, .. } => span,
         }
     }
@@ -384,7 +374,6 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             Self::Verified { .. } => "verified",
             Self::Certified { .. } => "certified",
             Self::SetFloor { .. } => "set_floor",
-            Self::SetAnchor { .. } => "set_anchor",
             Self::Prune { .. } => "prune",
             Self::Notarization { .. } => "notarization",
             Self::Finalization { .. } => "finalization",
@@ -426,7 +415,6 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             | Self::Forward { .. }
             | Self::Prepared { .. }
             | Self::SetFloor { .. }
-            | Self::SetAnchor { .. }
             | Self::Prune { .. }
             | Self::Notarization { .. }
             | Self::Finalization { .. }
@@ -453,7 +441,6 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
             | Self::Verified { .. }
             | Self::Certified { .. }
             | Self::SetFloor { .. }
-            | Self::SetAnchor { .. }
             | Self::Prune { .. }
             | Self::Notarization { .. }
             | Self::Finalization { .. }
@@ -1122,35 +1109,6 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
             span: info_span!("marshal.mailbox.set_floor", round = %finalization.round()),
             finalization,
         });
-    }
-
-    /// Installs a locally trusted, already-processed anchor block without a finalization
-    /// certificate or pruning.
-    ///
-    /// If the anchor's height is above the processed height, marshal stores and syncs the
-    /// anchor, records it as processed, clears any pending floor transition, raises the round
-    /// floor over any epoch ending at or below it, and resumes delivery and gap repair from the
-    /// next height. Existing data below the anchor is kept. Installing the anchor does not advance
-    /// `Identifier::Latest`, which reads the highest stored finalization. `Latest` trails the
-    /// anchor when no finalization at or above it is stored, and may already be above it when a
-    /// successor is finalized. If a block is already stored at the anchor's height, its commitment
-    /// must match. The anchor height must be less than `u64::MAX`.
-    ///
-    /// Returns `true` once the actor has handled the anchor (including stale or idempotent
-    /// anchors), or `false` if the actor stopped.
-    #[must_use = "callers must check that the actor handled the anchor before proceeding"]
-    pub async fn set_anchor(&self, anchor: impl Into<V::Block>) -> bool {
-        let anchor = anchor.into();
-        let (ack, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::SetAnchor {
-            span: info_span!(
-                "marshal.mailbox.set_anchor",
-                height = anchor.height().traced()
-            ),
-            anchor,
-            ack,
-        });
-        receiver.await.is_ok()
     }
 
     /// Requests pruning finalized blocks and certificates below the given height.
