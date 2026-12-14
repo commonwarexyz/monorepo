@@ -72,6 +72,7 @@ fn sample_byzzfuzz_certify(context: &mut deterministic::Context) -> CertifyChoic
 }
 
 struct EngineSetup<P: Simplex> {
+    oracle: commonware_p2p::simulated::Oracle<PublicKeyOf<P>, deterministic::Context>,
     reporters: Vec<ByzzReporter<P>>,
     byzantine_view: SenderViewCell,
     proc_schedule: Arc<Mutex<Vec<ProcessFault<PublicKeyOf<P>>>>>,
@@ -407,6 +408,7 @@ async fn setup_engines<P: Simplex>(
     );
 
     EngineSetup {
+        oracle,
         reporters,
         byzantine_view: byzantine_view.expect("byzantine sender view captured"),
         proc_schedule: proc_schedule_arc,
@@ -547,6 +549,7 @@ pub fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInput) {
         let proc_schedule = setup.proc_schedule;
         let participants = setup.participants;
         let post_gst_fault_views = setup.post_gst_fault_views;
+        let oracle = setup.oracle;
         let config = input.configuration;
         let n = config.n as usize;
         let required_containers = input.required_containers;
@@ -628,6 +631,7 @@ pub fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInput) {
 
         let states = invariants::extract(correct_reporters, config.n as usize);
         invariants::check::<P>(config, term_length, input.optimistic_views, states);
+        crate::check_honest_blocks(&oracle, &participants, &byzantine).await;
     });
 }
 

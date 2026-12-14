@@ -1025,6 +1025,9 @@ fn run_inner<P: Simplex>(
         // guard); the episode also stops at its time or finalization budget. The end
         // reason is recorded per step in the decision log (`episode_end=`).
         let mut step = 0usize;
+        // Whether a corrupt packet fault mutated a packet of `BYZANTINE_IDX` in
+        // this run (its heal reported a match).
+        let mut corruption_matched = false;
         loop {
             executed_steps += 1;
             // (a) Authoritative PRE-enact cut: drain the source monitors synchronously
@@ -1094,6 +1097,8 @@ fn run_inner<P: Simplex>(
             // Exclude `BYZANTINE_IDX` as a packet target when it has no live pump / sniffer:
             // a byzantine role owns it (raw channels) or it is crash-stopped.
             let plan = fault.sample(&mut context, byz || node0_crashed);
+            #[cfg(test)]
+            let plan = tests::pinned_corruption_or(plan);
             let params = plan.describe();
             match &plan {
                 fault::FaultPlan::None => {}
@@ -1318,6 +1323,9 @@ fn run_inner<P: Simplex>(
                         .find(|(n, c, _)| n == node && c == channel)
                         .map(|(_, _, tx)| tx);
                     let matched = network::heal(&packet_cell, flush).await;
+                    if matches!(plan, fault::FaultPlan::PacketCorrupt { .. }) && matched {
+                        corruption_matched = true;
+                    }
                     context.sleep(MALLORY_SETTLE).await;
                     (
                         "packet_flush",
@@ -1587,8 +1595,22 @@ fn run_inner<P: Simplex>(
                 .cloned()
                 .collect::<Vec<_>>(),
         );
-        invariants::check_recorded_vote_invariants_with_byzantine(
+        // A corrupt packet fault mutates the packets of `BYZANTINE_IDX` under every
+        // role, so once one did, its peers may block it, or report an unverifiable
+        // fault naming it, even when it runs honestly. A run in which no corruption
+        // matched judges it like any other participant.
+        let mut corrupted = byzantine.clone();
+        if corruption_matched {
+            corrupted.insert(BYZANTINE_IDX);
+        }
+        #[cfg(test)]
+        {
+            let mut forged = context.child("forged");
+            tests::plant_observations::<P, _>(&mut forged, &oracle, &participants, &mut observers);
+        }
+        invariants::check_recorded_vote_invariants_with_corrupted(
             &byzantine,
+            &corrupted,
             P::elector(term_length, input.optimistic_views),
             Epoch::new(commonware_consensus_fuzz_core::EPOCH),
             term_length,
@@ -1598,6 +1620,8 @@ fn run_inner<P: Simplex>(
         );
         let states = invariants::extract(summaries(&recordings), config.n as usize);
         invariants::check::<P>(config, term_length, input.optimistic_views, states);
+        crate::check_honest_blocks_with_corrupted(&oracle, &participants, &byzantine, &corrupted)
+            .await;
     });
 }
 
@@ -1610,6 +1634,131 @@ mod tests {
         simplex::SimplexCertificateMock, strategy::StrategyChoice, utils::Partition,
     };
     use std::num::NonZeroUsize;
+
+    thread_local! {
+        /// Makes every corrupt packet fault sampled on this thread corrupt the
+        /// votes `BYZANTINE_IDX` sends to node 1, as many as the fault allows.
+        static PIN_CORRUPTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Makes the next run on this thread plant, before its checks, a block
+        /// of node 0 by node 1.
+        static PLANT_BLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Makes the next run on this thread plant, before its checks, an
+        /// unverifiable accusation naming node 0 in node 1's reporter.
+        static PLANT_ACCUSATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// `plan`, or while [`PIN_CORRUPTION`] is set and `plan` corrupts packets,
+    /// the corruption of node 1's vote pump.
+    pub(super) fn pinned_corruption_or(plan: fault::FaultPlan) -> fault::FaultPlan {
+        match plan {
+            fault::FaultPlan::PacketCorrupt { offset, mask, .. } if PIN_CORRUPTION.get() => {
+                fault::FaultPlan::PacketCorrupt {
+                    node: 1,
+                    channel: SniffChannel::Vote,
+                    count: fault::PACKET_CORRUPT_MAX,
+                    offset,
+                    mask,
+                }
+            }
+            plan => plan,
+        }
+    }
+
+    /// Places the observations of [`PLANT_BLOCK`] and [`PLANT_ACCUSATION`],
+    /// once each.
+    pub(super) fn plant_observations<P, R>(
+        context: &mut deterministic::Context,
+        oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+        participants: &[PublicKeyOf<P>],
+        observers: &mut [R],
+    ) where
+        P: Simplex,
+        R: commonware_consensus::Reporter<
+                Activity = commonware_consensus::simplex::types::Activity<P::Scheme, Sha256Digest>,
+            >,
+    {
+        if PLANT_BLOCK.take() {
+            let mut control = oracle.control(participants[1].clone());
+            #[allow(clippy::disallowed_methods, reason = "a planted fault")]
+            let _ =
+                commonware_p2p::Blocker::block(&mut control, participants[BYZANTINE_IDX].clone());
+        }
+        if PLANT_ACCUSATION.take() {
+            crate::tests::forge_accusation::<P, _>(context, &mut observers[1], BYZANTINE_IDX);
+        }
+    }
+
+    /// Runs a short episode of `input` with the given plants, and returns its
+    /// panic message, if any, and its decision log.
+    fn planted_run(
+        input: FuzzInput,
+        block: bool,
+        accusation: bool,
+        pin: bool,
+    ) -> (Option<String>, Vec<String>) {
+        PLANT_BLOCK.set(block);
+        PLANT_ACCUSATION.set(accusation);
+        PIN_CORRUPTION.set(pin);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_with::<SimplexCertificateMock>(input, Chooser::Input, TEST_STEPS);
+        }));
+        PLANT_BLOCK.set(false);
+        PLANT_ACCUSATION.set(false);
+        PIN_CORRUPTION.set(false);
+        let message = result.err().map(|payload| {
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default()
+        });
+        (message, log::take())
+    }
+
+    /// A live control of the honest-block check of a clean Honest episode
+    /// (Honest role, no fault): node 1 blocks node 0, whose packets nothing
+    /// corrupted.
+    #[test]
+    fn a_block_of_node_0_fails_a_clean_honest_episode() {
+        let (message, _) = planted_run(mallory_input(1), true, false, false);
+        let message = message.expect("a block of an honest node 0 must fail the run");
+        assert!(
+            message.starts_with(crate::invariants::HONEST_BLOCK),
+            "{message}"
+        );
+    }
+
+    /// A live control of the honest-accusation check of a clean Honest episode:
+    /// node 1's reporter holds an unverifiable accusation naming node 0, whose
+    /// packets nothing corrupted.
+    #[test]
+    fn an_accusation_of_node_0_fails_a_clean_honest_episode() {
+        let (message, _) = planted_run(mallory_input(1), false, true, false);
+        let message = message.expect("an accusation of an honest node 0 must fail the run");
+        assert!(
+            message.starts_with(crate::invariants::HONEST_ACCUSE),
+            "{message}"
+        );
+    }
+
+    /// Once a corrupt packet fault has mutated node 0's packets, a block of
+    /// node 0 and an unverifiable accusation naming it are not judged. The
+    /// fault is pinned to the votes node 0 sends node 1, and the decision log
+    /// shows that it matched.
+    #[test]
+    fn a_matched_corruption_exempts_node_0() {
+        let honest = fault::legal_mask(false, false, false, false);
+        let actions = [schedule::encode_action(
+            fault::Fault::PacketCorrupt.id(),
+            &honest,
+        )];
+        let (message, log) = planted_run(mallory_input_with_actions(1, &actions), true, true, true);
+        assert!(
+            log.iter()
+                .any(|line| line.contains("fault=PacketCorrupt") && line.contains("matched=true")),
+            "the pinned corruption must match: {log:#?}"
+        );
+        assert_eq!(message, None);
+    }
 
     /// Episode length the ignored integration tests run. Short (versus the
     /// production [`MALLORY_EPISODE_STEPS`]) so a full deterministic episode,

@@ -271,8 +271,8 @@ pub(crate) mod seams {
         /// whose highest finalization is the last view, so the real read loses
         /// ground against it.
         LostFrontier,
-        /// Right before a rollback run checks that no validator blocked
-        /// another, validator `by` blocks validator `of`.
+        /// Right before a rollback or chaos run checks that no validator
+        /// blocked another, validator `by` blocks validator `of`.
         Block { by: usize, of: usize },
     }
 
@@ -795,7 +795,18 @@ fn run_with<P: Simplex>(
             input.optimistic_views,
             input.handoff,
         );
-        context.auditor().state()
+        let state = context.auditor().state();
+        #[cfg(test)]
+        if let Some(seams::Plant::Block { by, of }) =
+            seams::take(|plant| matches!(plant, seams::Plant::Block { .. }))
+        {
+            let mut control = oracle.control(participants[by].clone());
+            #[allow(clippy::disallowed_methods, reason = "a planted fault")]
+            let _ = commonware_p2p::Blocker::block(&mut control, participants[of].clone());
+        }
+        // Every participant is honest.
+        crate::check_honest_blocks(&oracle, &participants, &HashSet::new()).await;
+        state
     })
 }
 
@@ -867,6 +878,17 @@ mod tests {
             .downcast_ref::<String>()
             .cloned()
             .expect("an invariant fails with a formatted message")
+    }
+
+    /// A live control of the honest-block check of a chaos episode: one
+    /// validator blocks another at its end.
+    #[test]
+    fn an_honest_block_fails_a_chaos_episode() {
+        let message = planted_failure(7, seams::Plant::Block { by: 0, of: 1 });
+        assert!(
+            message.starts_with(crate::invariants::HONEST_BLOCK),
+            "{message}"
+        );
     }
 
     /// A live control of the durability check of a chaos restart: the

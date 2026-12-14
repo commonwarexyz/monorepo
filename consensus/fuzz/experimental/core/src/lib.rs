@@ -2596,6 +2596,16 @@ pub trait TwinsBackend<P: simplex::Simplex> {
         topology: &TwinsTopology<P, Self::Case>,
     );
 
+    /// Judges the blocks of the network of `oracle` at the end of a run, after
+    /// [Self::check_invariants]. The default judges none and does not read them.
+    fn check_blocks(
+        &mut self,
+        _oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+        _participants: &[PublicKeyOf<P>],
+    ) -> impl std::future::Future<Output = ()> + Send {
+        async {}
+    }
+
     /// Hands the backend the taps of a trusted continuation, indexed by participant,
     /// for its honest replicas; returns false when it cannot run behind them.
     fn install_taps(
@@ -2825,6 +2835,7 @@ pub async fn run_twins_with_backend_and_hook<P, B>(
         }
     }
     backend.check_invariants(context, &mut setup.state, &topology);
+    backend.check_blocks(&setup.oracle, &participants).await;
 }
 
 /// Splits a compromised participant's channels between its twin halves and starts

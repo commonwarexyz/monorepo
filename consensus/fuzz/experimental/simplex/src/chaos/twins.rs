@@ -913,5 +913,6 @@ pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInp
             input.optimistic_views,
             input.handoff,
         );
+        crate::check_honest_blocks(&oracle, &participants, &HashSet::from([byz])).await;
     });
 }

@@ -1049,6 +1049,12 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Report {
             base.optimistic_views,
             invariants::extract(summaries(&recordings), config.n as usize),
         );
+        crate::check_honest_blocks(
+            &oracle,
+            &participants,
+            &(0..config.faults as usize).collect(),
+        )
+        .await;
         report
     })
 }
