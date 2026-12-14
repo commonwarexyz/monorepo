@@ -241,8 +241,26 @@ impl Simulation {
     async fn handoff(&self, i: usize, epoch: usize) {
         let child = epoch as u64 * 32;
         let boundary = self.proof(i, child - 1).await;
-        assert_eq!(self.block(i, child).await.parent, boundary.proposal.payload);
-        self.proof(i, child).await;
+
+        // Marshal can store the epoch's first blocks through the parent link of a later finalized
+        // block, without a finalization of their own. Follow the parent links from the boundary
+        // through the first block of the epoch with a finalization, and verify that one.
+        let mut parent = boundary.proposal.payload;
+        for height in child..child + 32 {
+            let block = self.block(i, height).await;
+            assert_eq!(block.parent, parent);
+            if self
+                .marshal(i)
+                .get_finalization(Height::new(height))
+                .await
+                .is_some()
+            {
+                self.proof(i, height).await;
+                return;
+            }
+            parent = block.digest();
+        }
+        panic!("node {i} has no finalization in epoch {epoch}");
     }
 
     async fn vote(&self, i: usize, epoch: usize, through: u64) {
