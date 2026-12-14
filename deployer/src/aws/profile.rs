@@ -10,6 +10,7 @@ use crate::aws::{
 use aws_sdk_ec2::types::Filter;
 use std::{
     fs::File,
+    num::NonZeroU64,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -20,7 +21,7 @@ use tracing::info;
 pub async fn profile(
     config_path: &PathBuf,
     instance_name: &str,
-    duration: u64,
+    duration: NonZeroU64,
     binary_path: &Path,
 ) -> Result<(), Error> {
     // Load config
@@ -193,7 +194,7 @@ pub async fn profile(
 }
 
 /// Returns a script that installs samply if needed and records a profile of the binary
-fn profile_script(samply_url: &str, duration: u64, access: &Access) -> String {
+fn profile_script(samply_url: &str, duration: NonZeroU64, access: &Access) -> String {
     let setup = access.download_setup();
     let download = access.download_command();
     format!(
@@ -230,18 +231,19 @@ echo "Profile captured successfully"
 mod tests {
     use super::profile_script;
     use crate::aws::s3::{Access, WGET};
+    use commonware_utils::NZU64;
     use std::process::Command;
 
     #[test]
     fn profile_script_uses_the_configured_access() {
-        let presigned = profile_script("samply-url", 30, &Access::Presigned);
+        let presigned = profile_script("samply-url", NZU64!(30), &Access::Presigned);
         assert!(presigned.starts_with("set -e\n\n# Download and extract samply"));
         assert!(presigned.contains(&format!("    {WGET} -O /tmp/samply.tar.xz 'samply-url'\n")));
         assert!(!presigned.contains("s3_download"));
 
         let role = profile_script(
             "samply-url",
-            30,
+            NZU64!(30),
             &Access::InstanceProfile("instance-profile".to_string()),
         );
         assert!(role.starts_with("set -e\n"));

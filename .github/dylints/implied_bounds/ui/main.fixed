@@ -201,4 +201,15 @@ where
     s
 }
 
+// A bound that carries a nested bound is kept even when its trait is declared.
+pub trait Stored {
+    type Value: Read;
+}
+pub fn stored<S: Stored>(cfg: &<S::Value as Read>::Cfg) -> S::Value
+where
+    S::Value: Read<Cfg: Write>,
+{
+    S::Value::read(cfg)
+}
+
 fn main() {}

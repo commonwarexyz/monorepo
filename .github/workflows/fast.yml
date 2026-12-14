@@ -729,6 +729,8 @@ jobs:
       run: cargo rustc --target wasm32-unknown-unknown --release --manifest-path cryptography/fn-dsa/Cargo.toml --crate-type cdylib && du -h "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/commonware_cryptography_fn_dsa.wasm"
     - name: Build cryptography-ml-dsa
       run: cargo rustc --target wasm32-unknown-unknown --release --manifest-path cryptography/ml-dsa/Cargo.toml --crate-type cdylib && du -h "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/commonware_cryptography_ml_dsa.wasm"
+    - name: Build cryptography-ml-kem
+      run: cargo rustc --target wasm32-unknown-unknown --release --manifest-path cryptography/ml-kem/Cargo.toml --crate-type cdylib && du -h "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/commonware_cryptography_ml_kem.wasm"
     - name: Build macros
       run: cargo build --target wasm32-unknown-unknown --release --manifest-path macros/Cargo.toml # can't check size because it is a proc-macro
     - name: Build math

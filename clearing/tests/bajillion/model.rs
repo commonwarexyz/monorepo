@@ -120,7 +120,7 @@ use std::{
 };
 
 /// Certificates the model's validators produce.
-type Certificate = <scheme::Scheme as certificate::Verifier>::Certificate;
+type Certificate = <scheme::Scheme<PublicKey> as certificate::Verifier>::Certificate;
 
 /// How much the workload may still do.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -154,9 +154,9 @@ struct Workload {
     /// The users' accounts, each a sender and a receiver.
     accounts: Vec<PublicKey>,
     /// Signing schemes of the validators.
-    schemes: Vec<scheme::Scheme>,
+    schemes: Vec<scheme::Scheme<PublicKey>>,
     /// Verifier of the validators' certificates.
-    verifier: scheme::Scheme,
+    verifier: scheme::Scheme<PublicKey>,
     /// Deposit queued for each user before the first close.
     funding: Vec<u64>,
     /// Amount of every payment.

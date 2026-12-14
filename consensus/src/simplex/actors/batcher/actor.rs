@@ -51,7 +51,7 @@ pub struct Actor<E, S, B, D, Re, Rl, T>
 where
     E: Spawner + Metrics + Clock + CryptoRng,
     S: Scheme<D>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
     Re: Reporter<Activity = Activity<S, D>>,
     Rl: Relay,
@@ -89,7 +89,7 @@ where
     added: Counter,
     processed: Counter,
     inbound_messages: CounterFamily<Inbound>,
-    latest_vote: GaugeFamily<Peer<S::PublicKey>>,
+    latest_vote: GaugeFamily<Peer<S::Name>>,
     batch_size: Histogram,
     construct_latency: histogram::Timed,
     construct_fallback: Counter,
@@ -99,10 +99,10 @@ impl<E, S, B, D, Re, Rl, T> Actor<E, S, B, D, Re, Rl, T>
 where
     E: Spawner + Metrics + Clock + CryptoRng,
     S: Scheme<D>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
     Re: Reporter<Activity = Activity<S, D>>,
-    Rl: Relay<Digest = D, PublicKey = S::PublicKey, Plan = Plan<S::PublicKey>>,
+    Rl: Relay<Digest = D, Name = S::Name, Plan = Plan<S::Name>>,
     T: Strategy,
 {
     pub fn new(context: E, cfg: Config<S, B, Re, Rl, T>) -> (Self, Mailbox<S, D>) {
@@ -112,7 +112,7 @@ where
         let processed =
             context.counter("processed", "number of messages processed by the verifier");
         let inbound_messages = context.family("inbound_messages", "number of inbound messages");
-        let latest_vote: GaugeFamily<Peer<S::PublicKey>> =
+        let latest_vote: GaugeFamily<Peer<S::Name>> =
             context.family("latest_vote", "view of latest vote received per peer");
         for participant in participants.iter() {
             latest_vote.get_or_create_by(participant).set(0);
@@ -203,7 +203,7 @@ where
     }
 
     /// Records activity for a network sender, if it is a participant.
-    fn record_peer_activity(&mut self, sender: &S::PublicKey) {
+    fn record_peer_activity(&mut self, sender: &S::Name) {
         if let Some(participant) = self.scheme.participants().index(sender) {
             self.record_activity(participant);
         }
@@ -246,7 +246,7 @@ where
     }
 
     /// Maps `missing` participants to targeted forward recipients, excluding self.
-    fn forward_recipients(&self, missing: &[Participant]) -> Vec<S::PublicKey> {
+    fn forward_recipients(&self, missing: &[Participant]) -> Vec<S::Name> {
         let me = self.scheme.me().map(|m| m.index());
         missing
             .iter()
@@ -384,8 +384,8 @@ where
     pub fn start(
         mut self,
         voter: voter::Mailbox<S, D>,
-        vote_receiver: impl Receiver<PublicKey = S::PublicKey>,
-        certificate_receiver: impl Receiver<PublicKey = S::PublicKey>,
+        vote_receiver: impl Receiver<Name = S::Name>,
+        certificate_receiver: impl Receiver<Name = S::Name>,
     ) -> Handle<()> {
         spawn_cell!(
             self.context,
@@ -396,8 +396,8 @@ where
     pub async fn run(
         mut self,
         mut voter: voter::Mailbox<S, D>,
-        vote_receiver: impl Receiver<PublicKey = S::PublicKey>,
-        certificate_receiver: impl Receiver<PublicKey = S::PublicKey>,
+        vote_receiver: impl Receiver<Name = S::Name>,
+        certificate_receiver: impl Receiver<Name = S::Name>,
     ) {
         // Wrap channels
         let mut vote_receiver: WrappedReceiver<_, Vote<S, D>> =

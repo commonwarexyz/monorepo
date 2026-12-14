@@ -124,7 +124,7 @@ where
         height: Height,
         digest: C::BlockDigest,
         block: B::Block,
-        finalization: Option<Finalization<C::Scheme, C::Commitment>>,
+        finalization: Option<Finalization<C::Verifier, C::Commitment>>,
     ) {
         self.mutate(|finalizations, blocks| async move {
             // The stores are independent, so write them together.
@@ -155,7 +155,7 @@ where
         &self,
         height: Height,
         digest: C::BlockDigest,
-        finalization: Finalization<C::Scheme, C::Commitment>,
+        finalization: Finalization<C::Verifier, C::Commitment>,
     ) {
         self.mutate(|finalizations, blocks| async move {
             let finalizations = finalizations
@@ -250,7 +250,7 @@ where
     pub async fn get_finalization(
         &self,
         height: Height,
-    ) -> Option<Finalization<C::Scheme, C::Commitment>> {
+    ) -> Option<Finalization<C::Verifier, C::Commitment>> {
         self.finalizations()
             .await
             .get(ArchiveID::Index(height.get()))

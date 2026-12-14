@@ -1908,33 +1908,70 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
 
             // A pool with one worker always runs the job inline without measurement. With more
             // workers, a strategy without a policy always offloads. An adaptive strategy compares
-            // the job's estimated cost with the overhead of offloading it.
-            let (mut plan, policy) = if threads <= 1 {
-                (policy::SpawnPlan::fixed(policy::SpawnExecution::Inline), None)
+            // the job's estimated cost with the overhead of offloading it, and each thread outside
+            // the pool keeps its own leaky inline burst budget.
+            let (mut plan, cold, policy, outside_inline, outside_guard) = if threads <= 1 {
+                (
+                    policy::SpawnPlan::fixed(policy::SpawnExecution::Inline),
+                    false,
+                    None,
+                    None,
+                    None,
+                )
             } else {
                 self.policy.as_ref().map_or(
-                    (policy::SpawnPlan::fixed(policy::SpawnExecution::Offload), None),
+                    (
+                        policy::SpawnPlan::fixed(policy::SpawnExecution::Offload),
+                        false,
+                        None,
+                        None,
+                        None,
+                    ),
                     |policy| {
-                        let spawner = if own.is_some() {
-                            policy::Spawner::Worker
+                        if own.is_some() {
+                            let (plan, cold) = policy.choose_spawn_with_seed(
+                                caller,
+                                len,
+                                threads,
+                                policy::Spawner::Worker,
+                            );
+                            (plan, cold, Some(policy), None, None)
                         } else {
-                            policy::Spawner::Outside
-                        };
-                        let plan = policy.choose_spawn(caller, len, threads, spawner);
-                        (plan, Some(policy))
+                            let (plan, cold, inline, guard) =
+                                policy.choose_outside_spawn(caller, len, threads);
+                            (plan, cold, Some(policy), inline, guard)
+                        }
                     },
                 )
             };
 
             match plan.execution {
                 policy::SpawnExecution::Inline => {
-                    // Inline: run on the calling task and hand back a ready future.
-                    let start = plan.measure.then(Instant::now);
-                    let result = f(self.clone());
-                    if let (Some(start), Some(policy)) = (start, policy) {
-                        policy.record_spawn_inline(caller, len, threads, start.elapsed());
-                    }
-                    Either::Left(future::ready(result))
+                    // Inline: run on the calling task and hand back a ready future. A job that
+                    // the outside budget timed may leave an overlap token on that future until
+                    // its first poll or drop, so an unpolled burst engages the caller's budget
+                    // on its second call.
+                    let (result, in_flight) = if let Some(guard) = outside_inline {
+                        let result = f(self.clone());
+                        let (elapsed, in_flight) = guard.finish();
+                        if plan.measure
+                            && let Some(policy) = policy
+                        {
+                            policy.record_spawn_inline(caller, len, threads, elapsed);
+                        }
+                        (result, in_flight)
+                    } else {
+                        let start = plan.measure.then(Instant::now);
+                        let result = f(self.clone());
+                        if let (Some(start), Some(policy)) = (start, policy) {
+                            policy.record_spawn_inline(caller, len, threads, start.elapsed());
+                        }
+                        (result, None)
+                    };
+                    Either::Left(future::lazy(move |_| {
+                        drop(in_flight);
+                        result
+                    }))
                 }
                 policy::SpawnExecution::Offload => {
                     // The worker records the job's elapsed time so its estimate survives a dropped
@@ -1954,6 +1991,12 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                     //                                       |
                     //           admitted, Local, full width +--> Local(H)
                     //                             otherwise +--> Wide
+                    //
+                    // An unseeded entry takes its round-trip samples from the calls that claim
+                    // its cold seed, and a call the caller's inline budget spilled takes none.
+                    // Descendant placement below may still ask the worker to time the job,
+                    // without adding cold-burst or spilled queue tail to the hand-off overhead.
+                    let seed = cold && plan.measure;
                     let (queued, placement, lease) = match own {
                         Some(placement @ rayon::Placement::Local(group)) => {
                             (placement, placement, self.groups.lease(group))
@@ -1979,18 +2022,27 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                             (wide, placement, lease.into_wide())
                         }
                     };
-                    let spawn_start = plan.measure.then(Instant::now);
+                    let measure_round_trip =
+                        !plan.spilled && if cold { seed } else { plan.measure };
+                    let spawn_start = measure_round_trip.then(Instant::now);
                     let (tx, mut rx) = oneshot::channel();
                     let s = self.clone();
                     let pool = self.groups.pool().clone();
                     let worker_pool = self.groups.pool().clone();
                     let clock = self.clock.clone();
-                    let recorder = if plan.measure {
+                    let worker_recorder = if plan.measure {
                         policy.cloned().map(|policy| (policy, caller, len, threads))
                     } else {
                         None
                     };
-                    let worker_recorder = recorder.clone();
+                    let recorder = if measure_round_trip {
+                        policy.map(|policy| {
+                            policy.spawn_recorder(caller, len, threads, plan, seed)
+                        })
+                    } else {
+                        None
+                    };
+                    let outside_offload = outside_guard.is_some();
                     let job = move || {
                         let job_start = worker_recorder.is_some().then(Instant::now);
 
@@ -2026,7 +2078,11 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                         });
                         let job = job_start.map(|start| start.elapsed());
                         let ok = result.is_ok();
-                        let _ = tx.send((result, job, busy));
+
+                        // The caller's overlap token travels with the result, so the spawn counts
+                        // as outstanding until its future takes the result or is dropped. A send
+                        // to a future that is already gone drops the token here.
+                        let _ = tx.send((result, job, busy, outside_guard));
 
                         // A panic can skip work and bias the estimate down, so record only
                         // successful jobs. Sending the result first lets the caller resume
@@ -2042,6 +2098,11 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                         let _lease = lease;
                         job();
                     });
+
+                    // The caller's budget does not count this submission as time outside `spawn`.
+                    if outside_offload {
+                        policy::end_outside_offload_setup();
+                    }
                     Either::Right(async move {
                         // Each poll checks membership because the future can move between threads.
                         let payload = future::poll_fn(|cx| {
@@ -2052,9 +2113,10 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                                 .map_or(Poll::Pending, Poll::Ready)
                         })
                         .await;
-                        let (result, job, busy) = payload.unwrap_or_else(|_| {
+                        let (result, job, busy, in_flight) = payload.unwrap_or_else(|_| {
                             panic!("strategy job must not be dropped before completion")
                         });
+                        drop(in_flight);
 
                         // A worker awaits with its context suspended, and a thread in `block_on`
                         // with its park uncharged, so either charges its run the job's busy time
@@ -2071,20 +2133,10 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                                 //
                                 // A late poll adds the delay after job completion to the sample.
                                 // That biases the choice toward inline, within the policy's budget.
-                                if let (
-                                    Some((policy, caller, len, threads)),
-                                    Some(job),
-                                    Some(start),
-                                ) = (recorder, job, spawn_start)
+                                if let (Some(recorder), Some(job), Some(start)) =
+                                    (recorder, job, spawn_start)
                                 {
-                                    policy.record_spawn_round_trip(
-                                        caller,
-                                        len,
-                                        threads,
-                                        plan,
-                                        start.elapsed(),
-                                        job,
-                                    );
+                                    recorder.record_round_trip(start.elapsed(), job);
                                 }
                                 value
                             }
@@ -3265,6 +3317,7 @@ mod test {
                         spawner: crate::policy::Spawner::Outside,
                         placement: Some(placement),
                         measure: true,
+                        spilled: false,
                     },
                     Duration::from_millis(if preferred { 2 } else { 8 }),
                 );
@@ -3367,6 +3420,7 @@ mod test {
                     spawner: crate::policy::Spawner::Outside,
                     placement: Some(crate::policy::Placement::Wide),
                     measure: true,
+                    spilled: false,
                 },
                 Duration::from_millis(8),
             );
@@ -3836,6 +3890,7 @@ mod test {
                     spawner: crate::policy::Spawner::Outside,
                     placement: None,
                     measure: true,
+                    spilled: false,
                 }
             );
             policy.record_spawn_job(
@@ -3877,6 +3932,606 @@ mod test {
                 "a job over the inline budget ran on the calling task"
             );
         }
+    }
+
+    /// Even when overlapped submission inflates measured hand-off overhead past an individual
+    /// job's 350us cost, an outside thread's leaky inline budget drains after ~1ms and offloads
+    /// the remainder of a concurrent burst across pool workers.
+    #[test]
+    fn spawn_burst_offloads_across_workers_after_inline_budget() {
+        // Both bursts call `spawn` here, so they share one policy entry.
+        fn submit_medium(
+            strategy: &Rayon,
+        ) -> impl core::future::Future<Output = bool> + Send + 'static {
+            strategy.spawn(2 * 1024 * 1024, |_| {
+                rayon::spin(Duration::from_micros(350));
+                crate::rayon::current_thread_index().is_some()
+            })
+        }
+
+        let strategy = Rayon::with_pool(Arc::new(
+            ThreadPoolBuilder::new(NZUsize!(4)).build().unwrap(),
+        ));
+
+        // Collect a first burst and delay polling so the single cold seed records inflated
+        // round-trip overhead (> 1ms) and the entry prefers inline. A second burst on a fresh
+        // thread then runs its offload probe and about 1ms of jobs inline (2 or 3 of 350us) and
+        // offloads the rest. The bound leaves room for the refills of a descheduled thread.
+        let first: Vec<_> = (0..32).map(|_| submit_medium(&strategy)).collect();
+        std::thread::sleep(Duration::from_millis(2));
+        let _ = futures::executor::block_on(futures::future::join_all(first));
+
+        let strategy_burst = strategy.clone();
+        let pooled = std::thread::spawn(move || {
+            let futures: Vec<_> = (0..32).map(|_| submit_medium(&strategy_burst)).collect();
+            futures::executor::block_on(futures::future::join_all(futures))
+                .into_iter()
+                .filter(|&on_pool| on_pool)
+                .count()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(strategy.policy.as_ref().unwrap().spawn_len(), 1);
+        assert!(
+            pooled >= 16,
+            "at least 16 of 32 medium burst jobs must offload across workers, pooled {pooled}"
+        );
+    }
+
+    /// Dropping an unpolled cold-start seed future or observing its job's panic re-arms the next
+    /// call, a concurrent cold burst on a multi-group pool seeds hand-off overhead from the single
+    /// lead call alone, and a follower's descendant-placement probe times its worker job without
+    /// recording a round trip.
+    #[test]
+    fn spawn_cold_burst_and_dropped_seed_keep_overhead_unpoisoned() {
+        #[track_caller]
+        fn submit_cold(
+            strategy: &Rayon,
+        ) -> (
+            &'static Location<'static>,
+            impl core::future::Future<Output = usize> + Send + 'static,
+        ) {
+            (Location::caller(), strategy.spawn(64, |_| 7))
+        }
+
+        // Dropping the initial seed future leaves hand-off overhead empty and re-arms the next call
+        // at the same call site.
+        let strategy = parallel_strategy();
+        let call_same_site = || spawn_flagged(&strategy, false);
+        let (drop_loc, dropped) = call_same_site();
+        drop(dropped);
+        wait_until_asleep(strategy.groups.pool());
+        let policy = strategy.policy.as_ref().unwrap();
+        assert_eq!(
+            policy.spawn_overhead_estimates(drop_loc, 64, strategy.parallelism),
+            Some((None, None))
+        );
+        let (rearm_loc, completed) = call_same_site();
+        assert_eq!(rearm_loc, drop_loc);
+        assert_eq!(futures::executor::block_on(completed), 7);
+        let (rearmed_overhead, _) = policy
+            .spawn_overhead_estimates(drop_loc, 64, strategy.parallelism)
+            .unwrap();
+        assert!(rearmed_overhead.is_some());
+
+        // A seed whose job panics releases its slot once the panic reaches its awaiter, so the
+        // next call at the same call site measures the hand-off.
+        let unwind_strategy = parallel_strategy();
+        let call_unwind_site = |panics| spawn_flagged(&unwind_strategy, panics);
+        let (unwind_loc, panicking) = call_unwind_site(true);
+        let unwound =
+            panic::catch_unwind(AssertUnwindSafe(|| futures::executor::block_on(panicking)));
+        assert!(unwound.is_err());
+        let (_, completed) = call_unwind_site(false);
+        assert_eq!(futures::executor::block_on(completed), 7);
+        let (unwound_overhead, _) = unwind_strategy
+            .policy
+            .as_ref()
+            .unwrap()
+            .spawn_overhead_estimates(unwind_loc, 64, unwind_strategy.parallelism)
+            .unwrap();
+        assert!(unwound_overhead.is_some());
+
+        // Submit 32 concurrent cold spawns on a 2-group pool and poll the lead seed, which alone
+        // records the hand-off overhead. Harvesting the 31 followers must leave it unchanged.
+        let grouped = synthetic(&[2, 2]);
+        grouped.groups.pool().broadcast(|_| {});
+        crate::topology::Groups::fake_domain(Some(0));
+        let mut loc = None;
+        let mut burst = Vec::with_capacity(32);
+        for _ in 0..32 {
+            let (call_loc, fut) = submit_cold(&grouped);
+            loc = Some(call_loc);
+            burst.push(fut);
+        }
+        assert_eq!(futures::executor::block_on(burst.remove(0)), 7);
+        let grouped_policy = grouped.policy.as_ref().unwrap();
+        let loc = loc.unwrap();
+        let seeded = grouped_policy.spawn_overhead_estimates(loc, 64, grouped.parallelism);
+        assert!(matches!(seeded, Some((Some(_), None))));
+        for out in futures::executor::block_on(futures::future::join_all(burst)) {
+            assert_eq!(out, 7);
+        }
+        wait_until_asleep(grouped.groups.pool());
+        crate::topology::Groups::fake_domain(None);
+        assert_eq!(
+            grouped_policy.spawn_overhead_estimates(loc, 64, grouped.parallelism),
+            seeded,
+            "cold burst followers must not record a hand-off overhead sample"
+        );
+
+        // A follower of an unfinished seed probes descendant placement, so its worker times the
+        // job, and it records no round trip. The lead's job panics and records nothing, and its
+        // unpolled future keeps the seed slot.
+        let probed = synthetic(&[2, 2]);
+        probed.groups.pool().broadcast(|_| {});
+        crate::topology::Groups::fake_domain(Some(0));
+        let call_probe_site = |panics| spawn_flagged(&probed, panics);
+        let (probe_loc, lead) = call_probe_site(true);
+        wait_until_asleep(probed.groups.pool());
+        assert!(!spawn_recorded(&probed, probe_loc));
+        let (_, follower) = call_probe_site(false);
+        assert_eq!(futures::executor::block_on(follower), 7);
+        wait_until_asleep(probed.groups.pool());
+        crate::topology::Groups::fake_domain(None);
+        let probed_policy = probed.policy.as_ref().unwrap();
+        assert!(
+            probed_policy
+                .spawn_job_estimate(probe_loc, 64, probed.parallelism)
+                .is_some(),
+            "a follower's placement probe must record its worker job time"
+        );
+        assert_eq!(
+            probed_policy.spawn_overhead_estimates(probe_loc, 64, probed.parallelism),
+            Some((None, None)),
+            "a follower's placement probe must not record a hand-off round trip"
+        );
+        drop(lead);
+    }
+
+    /// On a seeded entry, a call that only the descendant-placement choice asked to time still
+    /// records its round trip. Caller tracking keys the recorded samples and the spawn to the same
+    /// policy entry.
+    #[test]
+    #[track_caller]
+    fn spawn_placement_probe_on_seeded_entry_records_round_trip() {
+        let strategy = synthetic(&[2, 2]);
+        strategy.groups.pool().broadcast(|_| {});
+        let policy = strategy.policy.as_ref().unwrap();
+        let caller = Location::caller();
+        let threads = strategy.groups.pool().current_num_threads();
+
+        // A 2ms job behind a 1ns hand-off prefers offload, and any real round trip moves that
+        // estimate. The entry is seeded without a boundary due, so the next call is not one its
+        // own cadence measures.
+        let seed = crate::policy::SpawnPlan {
+            execution: crate::policy::SpawnExecution::Offload,
+            spawner: crate::policy::Spawner::Outside,
+            placement: None,
+            measure: true,
+            spilled: false,
+        };
+        policy.record_spawn_job(caller, 64, threads, seed, Duration::from_millis(2));
+        policy.record_spawn_round_trip(
+            caller,
+            64,
+            threads,
+            seed,
+            Duration::from_millis(2) + Duration::from_nanos(1),
+            Duration::from_millis(2),
+        );
+        let seeded = policy.spawn_overhead_estimates(caller, 64, threads);
+        assert_eq!(seeded, Some((Some(1), None)));
+
+        // The admitted root's first placement choice times the job, and with it the round trip.
+        crate::topology::Groups::fake_domain(Some(0));
+        assert_eq!(futures::executor::block_on(strategy.spawn(64, |_| 7)), 7);
+        crate::topology::Groups::fake_domain(None);
+        assert_ne!(
+            policy.spawn_overhead_estimates(caller, 64, threads),
+            seeded,
+            "a placement probe on a seeded entry must record its round trip"
+        );
+    }
+
+    /// When an outside thread's inline budget spills an inline choice onto a grouped pool,
+    /// descendant-placement timing still records worker job samples for Wide and Local without
+    /// recording an overlapped hand-off round trip.
+    #[test]
+    #[track_caller]
+    fn spawn_budget_spill_on_grouped_pool_times_placement_without_round_trip() {
+        #[track_caller]
+        fn spawn_at(
+            strategy: &Rayon,
+            len: usize,
+            run: bool,
+        ) -> (
+            &'static Location<'static>,
+            Option<impl core::future::Future<Output = bool> + Send + 'static>,
+        ) {
+            let loc = Location::caller();
+            if !run {
+                return (loc, None);
+            }
+            (
+                loc,
+                Some(strategy.spawn(len, |_| crate::rayon::current_thread_index().is_some())),
+            )
+        }
+
+        fn target_site(
+            strategy: &Rayon,
+            len: usize,
+            run: bool,
+        ) -> (
+            &'static Location<'static>,
+            Option<impl core::future::Future<Output = bool> + Send + 'static>,
+        ) {
+            spawn_at(strategy, len, run)
+        }
+
+        let strategy = synthetic(&[2, 2]);
+        strategy.groups.pool().broadcast(|_| {});
+        let policy = strategy.policy.as_ref().unwrap();
+        let enclosing_caller = Location::caller();
+        let threads = strategy.groups.pool().current_num_threads();
+        let (target_loc, _) = target_site(&strategy, 64, false);
+
+        // Seed len 64, len 1 << 16, and len 1 << 20 to prefer inline without seeding Wide or
+        // Local descendant placements.
+        let seed = crate::policy::SpawnPlan {
+            execution: crate::policy::SpawnExecution::Offload,
+            spawner: crate::policy::Spawner::Outside,
+            placement: None,
+            measure: true,
+            spilled: false,
+        };
+        let job = Duration::from_micros(200);
+        let overhead = Duration::from_nanos(900_003);
+        let burst_len = 1 << 16;
+        let burst_overhead = Duration::from_nanos(3_000_003);
+        for (site, len, ovh) in [
+            (target_loc, 64, overhead),
+            (target_loc, burst_len, burst_overhead),
+            (enclosing_caller, 1 << 20, overhead),
+        ] {
+            policy.record_spawn_job(site, len, threads, seed, job);
+            policy.record_spawn_round_trip(site, len, threads, seed, job + ovh, job);
+            policy.record_spawn_inline(site, len, threads, job);
+        }
+        let seeded = Some((Some(900_003), None));
+        let burst_seeded = Some((Some(3_000_003), None));
+        assert_eq!(
+            policy.spawn_overhead_estimates(target_loc, 64, threads),
+            seeded
+        );
+        assert_eq!(
+            policy.spawn_placement_estimates(target_loc, 64, threads),
+            Some((None, None))
+        );
+
+        // Run both phases inside an enclosing inline job on this thread so the allowance stays
+        // pinned at the floor without refilling while workers sleep. Thirteen sequential slots
+        // cover the Wide seed (0), the Local seed (1), the immediate loser probe (2), and the
+        // tenth preferred-path placement sample (12). After dropping the held token, two unpolled
+        // 16-job bursts each run item 0 inline and spill items 1..16 onto pool workers.
+        crate::topology::Groups::fake_domain(Some(0));
+        let enclosing_on_worker =
+            futures::executor::block_on(strategy.spawn(1 << 20, move |inner| {
+                let on_worker = crate::rayon::current_thread_index().is_some();
+                std::thread::sleep(Duration::from_millis(2));
+                let held = inner.spawn(1 << 22, |_| ());
+                assert!(crate::policy::outside_has_in_flight());
+                for call in 0..13 {
+                    let (_, fut) = target_site(&inner, 64, true);
+                    assert!(
+                        futures::executor::block_on(fut.unwrap()),
+                        "call {call} must spill onto a pool worker"
+                    );
+                    wait_until_asleep(inner.groups.pool());
+                    let inner_policy = inner.policy.as_ref().unwrap();
+                    if call == 0 {
+                        assert!(
+                            matches!(
+                                inner_policy.spawn_placement_estimates(target_loc, 64, threads),
+                                Some((Some(_), None))
+                            ),
+                            "first admitted spill must seed Wide placement"
+                        );
+                    } else if call == 1 {
+                        assert!(
+                            matches!(
+                                inner_policy.spawn_placement_estimates(target_loc, 64, threads),
+                                Some((Some(_), Some(_)))
+                            ),
+                            "second admitted spill must seed Local placement"
+                        );
+                    }
+                    assert_eq!(
+                        inner_policy.spawn_overhead_estimates(target_loc, 64, threads),
+                        seeded,
+                        "spilled call {call} must not record a hand-off round trip"
+                    );
+                }
+                drop(held);
+                wait_until_asleep(inner.groups.pool());
+                assert!(!crate::policy::outside_has_in_flight());
+
+                for round in 0..2 {
+                    let burst: Vec<_> = (0..16)
+                        .map(|_| target_site(&inner, burst_len, true).1.unwrap())
+                        .collect();
+                    let outcomes = futures::executor::block_on(futures::future::join_all(burst));
+                    wait_until_asleep(inner.groups.pool());
+                    assert!(
+                        !outcomes[0],
+                        "burst {round} lead item must run inline before a token is live"
+                    );
+                    let offloaded = outcomes.into_iter().filter(|&w| w).count();
+                    assert_eq!(
+                        offloaded, 15,
+                        "burst {round} items 1..16 must spill from the floor-pinned allowance"
+                    );
+                }
+                on_worker
+            }));
+        crate::topology::Groups::fake_domain(None);
+        assert!(!enclosing_on_worker);
+        assert!(
+            matches!(
+                policy.spawn_placement_estimates(target_loc, burst_len, threads),
+                Some((Some(_), Some(_)))
+            ),
+            "spilled bursts must seed both Wide and Local descendant placements"
+        );
+        assert_eq!(
+            policy.spawn_overhead_estimates(target_loc, burst_len, threads),
+            burst_seeded,
+            "spilled bursts on grouped pool must not move hand-off overhead"
+        );
+    }
+
+    /// An offloaded job's overlap token travels with its result, so the spawn counts as
+    /// outstanding until its future takes the result or is dropped and a sequential awaiter never
+    /// overlaps its own previous call. An inline job's ready future holds its token until first
+    /// poll so an unpolled burst engages the per-thread budget on item 2, and an unwinding inline
+    /// job restores the budget's nesting depth and leaves no token.
+    #[test]
+    fn spawn_overlap_token_follows_result_and_unpolled_burst_offloads() {
+        fn submit_seq(
+            strategy: &Rayon,
+        ) -> impl core::future::Future<Output = bool> + Send + 'static {
+            strategy.spawn(64, |_| crate::rayon::current_thread_index().is_some())
+        }
+
+        let spin_await = |mut fut: core::pin::Pin<
+            &mut (dyn core::future::Future<Output = bool> + Send),
+        >|
+         -> bool {
+            let mut cx = core::task::Context::from_waker(futures::task::noop_waker_ref());
+            loop {
+                if let core::task::Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                std::hint::spin_loop();
+            }
+        };
+
+        // Busy-spin directly on the completion oneshot across 20 trials so the wakeup races the
+        // worker as tightly as possible without timer windows. The cold call offloads and its
+        // token is outstanding until the awaiter takes the result.
+        for _ in 0..20 {
+            let pool = Arc::new(ThreadPoolBuilder::new(NZUsize!(2)).build().unwrap());
+            let strategy = Rayon::with_pool(pool);
+
+            let fut1 = submit_seq(&strategy);
+            assert!(crate::policy::outside_has_in_flight());
+            assert!(spin_await(core::pin::pin!(fut1)));
+            assert!(
+                !crate::policy::outside_has_in_flight(),
+                "taking the result must release the caller's overlap token"
+            );
+
+            let fut2 = submit_seq(&strategy);
+            let _ = spin_await(core::pin::pin!(fut2));
+            assert!(!crate::policy::outside_has_in_flight());
+        }
+
+        // A finished job whose result is unpolled still counts as outstanding, and dropping its
+        // future releases the token.
+        let finished = Rayon::with_pool(Arc::new(
+            ThreadPoolBuilder::new(NZUsize!(2)).build().unwrap(),
+        ));
+        let unpolled = submit_seq(&finished);
+        wait_until_asleep(finished.groups.pool());
+        assert!(crate::policy::outside_has_in_flight());
+        drop(unpolled);
+        assert!(!crate::policy::outside_has_in_flight());
+
+        // Records the samples of a cold site at `caller`: its cold seed and the offload probe that
+        // follows it.
+        fn seed_site(
+            strategy: &Rayon,
+            caller: &'static Location<'static>,
+            len: usize,
+            job: Duration,
+            overhead: Duration,
+        ) {
+            let policy = strategy.policy.as_ref().unwrap();
+            let threads = strategy.groups.pool().current_num_threads();
+            for _ in 0..2 {
+                let plan =
+                    policy.choose_spawn(caller, len, threads, crate::policy::Spawner::Outside);
+                assert_eq!(plan.execution, crate::policy::SpawnExecution::Offload);
+                assert!(plan.measure);
+                policy.record_spawn_job(caller, len, threads, plan, job);
+                policy.record_spawn_round_trip(caller, len, threads, plan, job + overhead, job);
+            }
+        }
+
+        // One call site that seeds its entry (no `spin`) or spawns a burst item there. Every use
+        // goes through one closure, so all of them resolve to the same policy entry.
+        #[track_caller]
+        fn burst_site(
+            strategy: &Rayon,
+            spin: Option<Duration>,
+        ) -> Option<impl core::future::Future<Output = bool> + Send + 'static> {
+            let Some(spin) = spin else {
+                seed_site(
+                    strategy,
+                    Location::caller(),
+                    4096,
+                    Duration::from_micros(60),
+                    Duration::from_millis(3),
+                );
+                return None;
+            };
+            Some(strategy.spawn(4096, move |_| {
+                rayon::spin(spin);
+                crate::rayon::current_thread_index().is_some()
+            }))
+        }
+
+        // Seed a site with high hand-off overhead (3ms) and sub-budget job time (60us) so inline
+        // is preferred, then collect a 32-item burst of 300us jobs without polling between
+        // submissions. Item 0 runs inline and its unpolled future holds the token, item 1 trips
+        // self-overlap, and items past ~1ms offload onto the pool. The bound leaves room for the
+        // refills of a descheduled thread.
+        let strategy = Rayon::with_pool(Arc::new(
+            ThreadPoolBuilder::new(NZUsize!(4)).build().unwrap(),
+        ));
+        let burst_item = |spin| burst_site(&strategy, spin);
+        assert!(burst_item(None).is_none());
+        let burst: Vec<_> = (0..32)
+            .map(|_| burst_item(Some(Duration::from_micros(300))).unwrap())
+            .collect();
+        assert!(
+            crate::policy::outside_has_in_flight(),
+            "unpolled burst futures must hold the calling thread's overlap token"
+        );
+        let outcomes = futures::executor::block_on(futures::future::join_all(burst));
+        assert!(!crate::policy::outside_has_in_flight());
+        assert!(
+            !outcomes[0],
+            "lead burst item must run inline under high seeded overhead"
+        );
+        let pooled = outcomes.into_iter().filter(|&on_pool| on_pool).count();
+        assert!(
+            pooled >= 16,
+            "burst after quiet high-overhead seed must offload past 1ms budget: pooled {pooled}/32"
+        );
+
+        // One call site that seeds its entry (no `panics`) or spawns a job there that reports the
+        // budget state it runs under and then panics, or that just completes.
+        #[track_caller]
+        fn unwind_site(
+            strategy: &Rayon,
+            observed: &Arc<Mutex<Option<(u32, bool)>>>,
+            panics: Option<bool>,
+        ) -> Option<impl core::future::Future<Output = bool> + Send + 'static> {
+            let Some(panics) = panics else {
+                seed_site(
+                    strategy,
+                    Location::caller(),
+                    16,
+                    Duration::from_micros(950),
+                    Duration::from_millis(2),
+                );
+                return None;
+            };
+            let observed = Arc::clone(observed);
+            Some(strategy.spawn(16, move |_| {
+                if panics {
+                    *observed.lock() = Some((
+                        crate::policy::outside_inline_depth(),
+                        crate::policy::outside_has_in_flight(),
+                    ));
+                    panic!("expected inline panic");
+                }
+                crate::rayon::current_thread_index().is_some()
+            }))
+        }
+
+        // An unwinding inline outside closure must restore budget depth and leave no overlap token
+        // so a non-overlapping follow-up call retains the 1ms cap. The checks on the depth and
+        // the token below cover both, and the follow-up call shows that the site's 950us
+        // estimate still runs inline.
+        let unwind_strategy = Rayon::with_pool(Arc::new(
+            ThreadPoolBuilder::new(NZUsize!(2)).build().unwrap(),
+        ));
+        let observed = Arc::new(Mutex::new(None));
+        let unwind_call = |panics| unwind_site(&unwind_strategy, &observed, panics);
+        assert!(unwind_call(None).is_none());
+
+        // The thread has no spawn unpolled or unfinished, so the panicking call plans with the
+        // full cap and runs inline. A running inline job holds no token of its own.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(unwind_call(Some(true)));
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(
+            *observed.lock(),
+            Some((1, false)),
+            "panicking call must run inline under the budget guard without an overlap token"
+        );
+        assert_eq!(crate::policy::outside_inline_depth(), 0);
+        assert!(!crate::policy::outside_has_in_flight());
+        assert!(!futures::executor::block_on(
+            unwind_call(Some(false)).unwrap()
+        ));
+    }
+
+    /// Spawns made from a thread-local destructor after the thread destroyed its inline budget
+    /// plan without the budget and do not panic, whether they offload or run inline.
+    #[test]
+    fn spawn_from_thread_local_destructor_plans_without_budget() {
+        // Every spawn of this test is made here, so the live thread seeds the entry that the
+        // destructor's spawns then find warm.
+        fn spawn_here(
+            strategy: &Rayon,
+        ) -> impl core::future::Future<Output = usize> + Send + 'static {
+            strategy.spawn(64, |_| 7)
+        }
+
+        struct SpawnOnDrop(Rayon, std::sync::mpsc::Sender<bool>);
+
+        impl Drop for SpawnOnDrop {
+            fn drop(&mut self) {
+                // The first spawn is the offload probe that follows the seed, and the next ones
+                // run inline.
+                let spawned = panic::catch_unwind(AssertUnwindSafe(|| {
+                    for _ in 0..3 {
+                        drop(spawn_here(&self.0));
+                    }
+                }));
+                let _ = self.1.send(spawned.is_ok());
+            }
+        }
+
+        thread_local! {
+            static LAST: core::cell::RefCell<Option<SpawnOnDrop>> =
+                const { core::cell::RefCell::new(None) };
+        }
+
+        let strategy = parallel_strategy();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let outside = strategy.clone();
+        std::thread::spawn(move || {
+            // Where thread-locals are destroyed in reverse order of first use, the budget that the
+            // spawn below creates is gone when this one spawns again.
+            LAST.with_borrow_mut(|last| *last = Some(SpawnOnDrop(outside.clone(), tx)));
+            assert_eq!(futures::executor::block_on(spawn_here(&outside)), 7);
+
+            // The worker records the seed's job sample after it sends the result.
+            wait_until_asleep(outside.groups.pool());
+        })
+        .join()
+        .unwrap();
+        assert!(
+            rx.recv().unwrap(),
+            "spawn must not panic while its thread destroys thread-locals"
+        );
+        wait_until_asleep(strategy.groups.pool());
     }
 
     fn policy_len(strategy: &Rayon) -> usize {
