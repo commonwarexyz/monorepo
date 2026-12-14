@@ -25,6 +25,9 @@
 //! - [`bls12381_threshold`][scheme::bls12381_threshold]: Non-attributable threshold signatures.
 //!   Produces succinct constant-size certificates. Requires trusted setup (DKG).
 //!
+//! The scheme's fault model sets the engine's thresholds. See [`scheme::Scheme`] for which models
+//! are sound.
+//!
 //! # Architecture
 //!
 //! The core of the module is the [Engine]. It manages the agreement process by:
@@ -62,6 +65,20 @@
 //! the likelihood of local recovery, participants should tune the [Config::activity_timeout] to a value larger than the expected
 //! drift of online participants (even if all participants are synchronous the tip advancement logic will advance to the `f+1`th highest
 //! reported tip and drop all work below that tip minus the [Config::activity_timeout]).
+//!
+//! ## Divergence
+//!
+//! Digests are expected to be deterministic, so an honest validator that signs a digest other
+//! than its own automaton's is evidence that the local digest is wrong. Once more signers of one
+//! epoch than that epoch tolerates as faulty have signed another digest for a height, or a quorum
+//! certified one before the local digest was known, the engine reports
+//! [`types::Activity::Diverged`] and does not ack the local digest for that height. It keeps
+//! running; halting the application is the reporter's decision. Only signatures that verify
+//! count, so forged acks never report divergence.
+//!
+//! Detection covers only heights still pending around the tip, so an automaton that answers
+//! after its height left that window is never checked; a consumer that must catch such
+//! divergence compares its digests with the certificates it receives.
 //!
 //! ## Epoch-Independent Signatures
 //!
@@ -116,12 +133,17 @@ cfg_if::cfg_if! {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, Engine, max_payload_size, mocks};
+    use super::{
+        Config, Engine, max_payload_size, mocks,
+        types::{Ack, Item, TipAck},
+    };
     use crate::{
         aggregation::scheme::{Scheme, bls12381_multisig, bls12381_threshold, ed25519, secp256r1},
         types::{Epoch, EpochDelta, Height, HeightDelta},
     };
+    use commonware_codec::Encode as _;
     use commonware_cryptography::{
+        Hasher as _, Sha256,
         bls12381::primitives::variant::{MinPk, MinSig},
         certificate::mocks::Fixture,
         ed25519::PublicKey,
@@ -129,7 +151,7 @@ mod tests {
     };
     use commonware_macros::{select, test_group, test_traced};
     use commonware_p2p::{
-        max_message_size,
+        Recipients, Sender as _, max_message_size,
         simulated::{Link, Network, Oracle, Receiver, Sender},
     };
     use commonware_parallel::Sequential;
@@ -430,6 +452,54 @@ mod tests {
 
     test_for_all_fixtures!(slow all_online);
 
+    #[test]
+    fn relayed_ack_blocks_the_sender_and_preserves_quorum_progress() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            let fixture = ed25519::fixture(&mut context, TEST_NAMESPACE, 4);
+            let epoch = Epoch::new(111);
+            let (mut oracle, mut registrations) =
+                initialize_simulation(context.child("simulation"), &fixture, RELIABLE_LINK).await;
+            let receiver = fixture.participants[0].clone();
+            let relay = fixture.participants[1].clone();
+            let mut sender = registrations[&relay].0.clone();
+            let reporters = spawn_validator_engines(
+                context.child("validator"),
+                &fixture,
+                &mut registrations,
+                &mut oracle,
+                epoch,
+                Duration::from_millis(50),
+                vec![],
+            );
+
+            // The signature is valid, but the peer forwarding it is not the signer.
+            let item = Item {
+                height: Height::zero(),
+                digest: Sha256::hash(&[b"relayed"]),
+            };
+            let ack = Ack::sign(&fixture.schemes[2], epoch, item).unwrap();
+            let message = TipAck {
+                tip: Height::zero(),
+                ack,
+            };
+            assert_eq!(
+                sender.send(Recipients::One(receiver.clone()), message.encode(), false),
+                std::slice::from_ref(&receiver)
+            );
+            while oracle.blocked().await.unwrap().is_empty() {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(oracle.blocked().await.unwrap(), [(receiver, relay)]);
+            await_reporters(
+                context.child("reporter"),
+                &reporters,
+                Height::new(20),
+                epoch,
+            )
+            .await;
+        });
+    }
+
     /// Test that an admitted validator certifies heights it verified before joining.
     #[test_traced("INFO")]
     fn test_admitted_signer_certifies_pending_heights() {
@@ -572,6 +642,13 @@ mod tests {
                 epoch,
             )
             .await;
+
+            // Honest validators outnumber the tolerated faults, so only the validator with the
+            // incorrect digests diverges.
+            for (participant, mut reporter) in reporters {
+                let diverged = reporter.get_diverged().await;
+                assert_eq!(!diverged.is_empty(), participant == fixture.participants[0]);
+            }
         });
     }
 
