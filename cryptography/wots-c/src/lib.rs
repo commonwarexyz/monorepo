@@ -1,8 +1,7 @@
-//! Hash-generic WOTS+C one-time, chained, and consensus Merkle-tree signatures.
+//! WOTS+C one-time signatures for individual messages, ordered streams and consensus votes.
 //!
-//! Every type takes its instantiation as a [Variant], parameterized over a [HashFamily]
-//! ([Blake3], [Sha256], or [Sha3]) and a [Parameters] profile ([W512], [W256], [W256Balanced],
-//! [W16], [W256_192], or [W256_256]):
+//! A [Variant] pairs a [HashFamily] ([Blake3], [Sha256] or [Sha3]) with a [Parameters] profile. The
+//! profile sets the node width `n` in bytes, radix `w`, chain count `l` and target digit sum.
 //!
 //! ```text
 //!   profile        chain bits    n     w    l    target sum   sig bytes   chained sig
@@ -15,21 +14,18 @@
 //!   W256_256              256   32   256   32         4,080       1,056         1,060
 //! ```
 //!
-//! Node width `n` sets chain preimage resistance (128, 192, or 256 bits). Message prehashes
-//! use 256-bit digests, capping chosen-message collision resistance at 128 bits classically for
-//! all profiles.
+//! The chain nodes have `8 * n` bits. All profiles use a 256-bit message prehash, so classical
+//! collision resistance is at most 128 bits.
 //!
-//! Each `(seed, label, counter)` derives one-time key material that must be used with at most
-//! one [Variant] and signed at most once.
+//! Use each `(seed, label, counter)` with one variant and sign at most once.
 //!
-//! Multi-lane chain advancement, salt grinding, and cross-signature batch verification run
-//! through `commonware-simd` across AVX-512, AVX2, Armv9 SVE2, NEON, and scalar targets.
+//! `commonware-simd` selects AVX-512, AVX2, Armv9, NEON or scalar code for chain evaluation, salt
+//! search and batch verification.
 //!
-//! - Core one-time keys and precomputed chain tables: [PreparedKey], [PublicKey], [Signature].
-//! - Chained keys for ordered hash-only streams: [ChainSigner], [ChainVerifier],
-//!   [ChainedSignature].
-//! - Epoch-registered Merkle vote trees for consensus: [consensus] and
-//!   [impl_certificate_wots_c!].
+//! - [PreparedKey] stores the chain tables for one [PublicKey] and [Signature].
+//! - [ChainSigner] and [ChainVerifier] advance one key per [ChainedSignature].
+//! - [consensus] and [impl_certificate_wots_c!] authenticate vote keys with epoch Merkle trees.
+//! - With `std`, `stream` authenticates ordered records with chained signatures.
 
 #![doc(
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",
@@ -42,8 +38,8 @@ extern crate alloc;
 
 #[cfg(test)]
 mod backends;
-// Modules containing #[macro_export] macros must use verbose cfg.
-// See rust-lang/rust#52234: macro-expanded macro_export macros cannot be referenced by absolute paths.
+
+// Gate the module directly so its exported macro remains accessible by absolute path.
 #[cfg(not(any(
     commonware_stability_BETA,
     commonware_stability_GAMMA,
@@ -54,6 +50,8 @@ mod backends;
 pub mod consensus;
 commonware_macros::stability_mod!(ALPHA, mod scheme);
 commonware_macros::stability_mod!(ALPHA, mod simd);
+#[cfg(feature = "std")]
+commonware_macros::stability_mod!(ALPHA, pub mod stream);
 
 commonware_macros::stability_scope!(ALPHA {
     pub use scheme::{
