@@ -97,3 +97,7 @@ hash = "87b611f46d1a351dc8db004f042ca017675509a2d4fc5df6539f7d522be925db"
 ["commonware_cryptography_wots_c::scheme::tests::conformance::CodecConformance<Signature<WotsCSha3W256>>"]
 n_cases = 64
 hash = "87b611f46d1a351dc8db004f042ca017675509a2d4fc5df6539f7d522be925db"
+
+["commonware_cryptography_wots_c::stream::conformance::WotsCStreamWire"]
+n_cases = 8
+hash = "83e0ce30562bc793594d42ecd19d943c087266725cfa20624870d76eacc8512a"

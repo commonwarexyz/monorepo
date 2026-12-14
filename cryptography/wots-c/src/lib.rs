@@ -30,6 +30,7 @@
 //!   [ChainedSignature].
 //! - Epoch-registered Merkle vote trees for consensus: [consensus] and
 //!   [impl_certificate_wots_c!].
+//! - Authenticated ordered streams and zero-copy 1-to-many broadcast (with `std`): `stream`.
 
 #![doc(
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",
@@ -54,6 +55,8 @@ mod backends;
 pub mod consensus;
 commonware_macros::stability_mod!(ALPHA, mod scheme);
 commonware_macros::stability_mod!(ALPHA, mod simd);
+#[cfg(feature = "std")]
+commonware_macros::stability_mod!(ALPHA, pub mod stream);
 
 commonware_macros::stability_scope!(ALPHA {
     pub use scheme::{
