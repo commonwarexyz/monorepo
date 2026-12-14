@@ -1011,14 +1011,6 @@ impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G, H, I, J);
 impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G, H, I, J, K);
 impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G, H, I, J, K, L);
 
-// Modules containing #[macro_export] macros must use verbose cfg.
-#[cfg(not(any(
-    commonware_stability_BETA,
-    commonware_stability_GAMMA,
-    commonware_stability_DELTA,
-    commonware_stability_EPSILON,
-    commonware_stability_RESERVED
-)))] // ALPHA
 pub mod individual;
 
 #[cfg(feature = "std")]

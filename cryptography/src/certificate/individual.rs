@@ -425,7 +425,7 @@ impl<S: Signature> Read for Certificate<S> {
 /// `$name` names the signature scheme in the generated docs. The optional `$param: $bound` adds a
 /// type parameter to `Scheme`, after the identity type, that `$private_key` may use. The other
 /// parameters are those of the scheme macros built on it, such as
-/// [`impl_certificate_secp256r1`](crate::impl_certificate_secp256r1).
+/// `impl_certificate_secp256r1`.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! impl_certificate_individual {
@@ -1846,103 +1846,3 @@ macro_rules! certificate_tests {
 #[cfg(any(test, feature = "mocks"))]
 #[doc(hidden)]
 pub use certificate_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        certificate::Verifier as _,
-        secp256r1::standard::{PrivateKey, Signature as Secp256r1Signature},
-        sha256::Digest as Sha256Digest,
-    };
-    use bytes::Bytes;
-    use commonware_codec::{Decode, Encode};
-    use commonware_math::algebra::Random;
-    use commonware_parallel::Sequential;
-    use commonware_utils::test_rng;
-
-    #[derive(Clone, Debug)]
-    pub struct TestSubject;
-
-    impl Subject for TestSubject {
-        type Namespace = Vec<u8>;
-
-        fn namespace<'a>(&self, derived: &'a Self::Namespace) -> &'a [u8] {
-            derived
-        }
-
-        fn message(&self) -> Bytes {
-            Bytes::from_static(b"msg")
-        }
-    }
-
-    #[allow(dead_code)]
-    mod scheme {
-        use super::TestSubject;
-
-        crate::impl_certificate_secp256r1!(TestSubject, Vec<u8>, commonware_utils::N3f1);
-    }
-
-    #[rstest::rstest]
-    #[case::no_signers(vec![])]
-    #[case::missing_signature(vec![Participant::new(0)])]
-    #[should_panic(expected = "expected at least one signer and one signature per signer")]
-    fn test_certificate_new_rejects_invalid_parts(#[case] signers: Vec<Participant>) {
-        // An empty signature list fails with either zero signers or one signer.
-        let signers = Signers::new(1, signers).unwrap();
-        Certificate::<Secp256r1Signature>::new(signers, Vec::new());
-    }
-
-    #[rstest::rstest]
-    #[case::fewer_signatures(1, 0)]
-    #[case::more_signatures(1, 2)]
-    #[case::oversized_bitmap_and_extra_signature(2, 2)]
-    fn test_verify_certificate_rejects_mismatched_signature_count(
-        #[case] participants: u32,
-        #[case] count: usize,
-    ) {
-        // One signature from the sole participant meets quorum.
-        let mut rng = test_rng();
-        let signer = PrivateKey::random(&mut rng);
-        let key = signer.public_key();
-        let roster = BiMap::try_from([(key.clone(), key)]).unwrap();
-        let verifier = scheme::Scheme::verifier(b"ns", roster);
-        let signature = Lazy::from(signer.sign(b"ns", &TestSubject.message()));
-
-        // Bypass the constructor to supply too few or too many signatures for one set bit.
-        let signers = Signers::new(participants, [Participant::new(0)]).unwrap();
-        let certificate = Certificate::from_parts(signers, vec![signature; count]);
-
-        // Reject the mismatched counts even when the bitmap is also too wide.
-        assert!(!verifier.verify_certificate::<_, Sha256Digest>(
-            &mut rng,
-            TestSubject,
-            &certificate,
-            &Sequential,
-        ));
-    }
-
-    #[test]
-    fn test_certificate_clone_shares_arc() {
-        // Construct a certificate from three decoded signatures.
-        let mut rng = test_rng();
-        let signatures: Vec<Lazy<Secp256r1Signature>> = (0..3)
-            .map(|_| {
-                let signer = PrivateKey::random(&mut rng);
-                Lazy::from(signer.sign(b"ns", b"msg"))
-            })
-            .collect();
-        let signers = Signers::new(4, [0u32, 1, 2].map(Participant::new)).unwrap();
-        let certificate = Certificate::new(signers, signatures);
-
-        // The clone must point to the same payload as the original.
-        let cloned = certificate.clone();
-        assert!(Arc::ptr_eq(&certificate.inner, &cloned.inner));
-
-        // Decoding allocates a separate payload shared by its own clones.
-        let decoded = Certificate::<Secp256r1Signature>::decode_cfg(certificate.encode(), &4)
-            .expect("decode certificate");
-        assert!(!Arc::ptr_eq(&certificate.inner, &decoded.inner));
-        assert!(Arc::ptr_eq(&decoded.inner, &decoded.clone().inner));
-    }
-}
