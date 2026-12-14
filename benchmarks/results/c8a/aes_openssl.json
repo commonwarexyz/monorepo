@@ -1,0 +1,8 @@
+{
+  "aes128_ecb_64kb_us": 4.7359,
+  "aes256_ecb_64kb_us": 6.7069,
+  "aes128_ctr_64kb_us": 5.3823,
+  "aes256_ctr_64kb_us": 7.1881,
+  "aes128_batch256x128b_us": 95.4371,
+  "aes256_batch256x128b_us": 97.5211
+}

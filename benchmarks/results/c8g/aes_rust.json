@@ -1,0 +1,26 @@
+{
+  "aes128_batch256x128b_us": {
+    "commonware": 7.448035482333314,
+    "rustcrypto": 254.74191140529533
+  },
+  "aes128_ctr_64kb_us": {
+    "commonware": 5.447857594247113,
+    "rustcrypto": 302.60275332527203
+  },
+  "aes128_ecb_64kb_us": {
+    "commonware": 4.5227447401269965,
+    "rustcrypto": 293.32645838218053
+  },
+  "aes256_batch256x128b_us": {
+    "commonware": 12.42793348578246,
+    "rustcrypto": 338.940310298103
+  },
+  "aes256_ctr_64kb_us": {
+    "commonware": 7.0409889317599355,
+    "rustcrypto": 403.94958804523424
+  },
+  "aes256_ecb_64kb_us": {
+    "commonware": 5.962771817683116,
+    "rustcrypto": 394.9331955835962
+  }
+}

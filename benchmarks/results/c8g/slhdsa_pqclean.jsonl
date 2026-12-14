@@ -1,0 +1,3 @@
+{"variant":"sha2_128f","keygen_us":1132.975,"sign_us":26493.168,"verify_us":1550.542}
+{"variant":"shake_128f","keygen_us":1279.480,"sign_us":29956.293,"verify_us":1931.826}
+{"variant":"sha2_128s","keygen_us":72436.679,"sign_us":550106.837,"verify_us":541.867}

@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "b3_bench"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+blake3 = { version = "=1.8.9", features = ["std", "rayon"] }
+blake3-servil-core = { git = "https://github.com/servil/blake3-servil", tag = "v0.19.0", package = "blake3-servil-core" }
+blake3-servil = { git = "https://github.com/servil/blake3-servil", tag = "v0.19.0", package = "blake3-servil" }
+commonware-cryptography = { path = "../../../cryptography" }
+commonware-cryptography-blake3 = { path = "../../../cryptography/blake3" }
+commonware-parallel = { path = "../../../parallel" }
+commonware-utils = { path = "../../../utils" }
+rayon = "1"
+serde_json = "1"
+
+[profile.release]
+overflow-checks = true

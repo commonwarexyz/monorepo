@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1024" viewBox="0 0 1400 1024">
+<style>text{font-family:"Liberation Mono","DejaVu Sans Mono",monospace}</style>
+<rect x="0.00" y="0.00" width="1400.00" height="1024.00" fill="white"/>
+<rect x="0.00" y="0.00" width="1400.00" height="6.00" fill="#2424d4"/>
+<g transform="translate(26,24) scale(.082)" fill="#000000">
+<path d="M223.31 143.654L241.505 156.006C233.481 174.346 225.596 186.885 217.853 193.623C210.109 200.266 202.131 203.589 193.92 203.589C180.858 202.84 169.055 196.055 158.512 183.236C148.062 170.322 140.691 161.199 136.399 155.865C132.107 150.438 126.556 147.771 119.745 147.865C112.56 147.865 107.102 151.28 103.37 158.111C99.6379 164.848 95.7192 173.457 91.6139 183.937L73 173.27C78.4116 155.959 85.4092 143.186 93.9931 134.951C102.577 126.717 111.207 122.599 119.885 122.599C135.653 122.412 149.741 131.77 162.151 150.672C174.653 169.574 185.244 179.025 193.92 179.025C201.292 179.025 207.309 175.001 211.974 166.954C216.64 158.813 220.418 151.046 223.31 143.654Z"/>
+<path d="M344.651 88.3513V150.532H406.931V174.253H344.651V236.433H321.139V174.253H258.999V150.532H321.139V88.3513H344.651Z"/>
+<path d="M430.862 152.075H579.214V175.797H430.862V152.075Z"/>
+<path d="M754.296 131.442L692.158 165.129L754.296 198.956L744.5 216.08L685.999 180.85V246.258H665.986V180.85L607.485 216.08L597.688 198.956L659.968 165.129L597.688 131.442L607.485 114.178L665.986 149.409V84H685.999V149.409L744.5 114.178L754.296 131.442Z"/>
+<path d="M175.027 369.402V656.863H150.955V369.402H175.027Z"/>
+<path d="M565.079 581.068C558.174 585.091 551.037 588.086 543.666 590.051C536.388 592.109 528.924 593.139 521.273 593.139C497.014 593.139 478.027 585.84 464.312 571.242C450.69 556.644 443.879 536.432 443.879 510.606C443.879 484.779 450.69 464.567 464.312 449.97C478.027 435.372 497.014 428.074 521.273 428.074C528.831 428.074 536.201 429.056 543.385 431.02C550.571 432.986 557.801 436.027 565.079 440.145V467.234C558.268 461.152 551.41 456.754 544.506 454.04C537.695 451.327 529.951 449.97 521.273 449.97C505.132 449.97 492.722 455.21 484.045 465.69C475.369 476.17 471.03 491.142 471.03 510.606C471.03 529.976 475.369 544.948 484.045 555.522C492.816 566.002 505.225 571.242 521.273 571.242C530.231 571.242 538.254 569.886 545.346 567.172C552.437 564.365 559.014 560.06 565.079 554.259V581.068Z"/>
+<path d="M862.761 423.722V485.903H925.041V509.623H862.761V571.804H839.248V509.623H777.109V485.903H839.248V423.722H862.761Z"/>
+<path d="M171.947 759.093V821.274H234.227V844.994H171.947V907.175H148.435V844.994H86.2954V821.274H148.435V759.093H171.947Z"/>
+<path d="M396.014 814.395L414.208 826.748C406.184 845.088 398.3 857.627 390.556 864.365C382.811 871.008 374.835 874.33 366.624 874.33C353.561 873.582 341.759 866.797 331.215 853.977C320.765 841.065 313.395 831.941 309.103 826.607C304.811 821.18 299.259 818.513 292.448 818.606C285.264 818.606 279.805 822.022 276.074 828.853C272.341 835.59 268.422 844.199 264.317 854.679L245.704 844.012C251.115 826.701 258.113 813.928 266.696 805.694C275.28 797.458 283.911 793.341 292.588 793.341C308.356 793.154 322.445 802.511 334.854 821.413C347.357 840.316 357.946 849.766 366.624 849.766C373.994 849.766 380.013 845.743 384.678 837.695C389.343 829.555 393.122 821.788 396.014 814.395Z"/>
+<path d="M690.057 759.093V821.274H752.337V844.994H690.057V907.175H666.545V844.994H604.405V821.274H666.545V759.093H690.057Z"/>
+<path d="M927 802.184L864.86 835.871L927 869.698L917.203 886.822L858.703 851.592V917H838.689V851.592L780.188 886.822L770.391 869.698L832.67 835.871L770.391 802.184L780.188 784.919L838.689 820.15V754.742H858.703V820.15L917.203 784.919L927 802.184Z"/>
+</g>
+<text x="126.00" y="62.00" font-size="38" fill="#11131a" font-weight="700" text-anchor="start">Commonware AES</text>
+<text x="126.00" y="94.00" font-size="20" fill="#454b58" font-weight="400" text-anchor="start">commonware-simd (VAES / ARMv8 AES) vs. C/ASM &amp; Rust baselines</text>
+<rect x="654.15" y="49.00" width="16.00" height="16.00" fill="#2424d4"/>
+<text x="678.15" y="63.00" font-size="15.5" fill="#2424d4" font-weight="700" text-anchor="start">commonware-cryptography-aes 2026.12.0</text>
+<rect x="1049.39" y="49.00" width="16.00" height="16.00" fill="#b8bdc7"/>
+<text x="1073.39" y="63.00" font-size="15.5" fill="#11131a" font-weight="700" text-anchor="start">OpenSSL 3</text>
+<rect x="1183.37" y="49.00" width="16.00" height="16.00" fill="#646b79"/>
+<text x="1207.37" y="63.00" font-size="15.5" fill="#11131a" font-weight="700" text-anchor="start">aes 0.8 / ctr 0.9</text>
+<text x="1366.00" y="94.00" font-size="17" fill="#454b58" font-weight="400" text-anchor="end">Shorter bars mean less time</text>
+<rect x="34.00" y="121.00" width="1332.00" height="2.00" fill="#11131a"/>
+<text x="34.00" y="159.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">AWS EC2</text>
+<text x="34.00" y="185.00" font-size="17" fill="#454b58" font-weight="400" text-anchor="start">Instance type</text>
+<text x="250.00" y="159.00" font-size="25" fill="#11131a" font-weight="700" text-anchor="start">c8a.4xlarge</text>
+<text x="250.00" y="185.00" font-size="18" fill="#454b58" font-weight="400" text-anchor="start">Zen 5 / AVX-512</text>
+<text x="828.00" y="159.00" font-size="25" fill="#11131a" font-weight="700" text-anchor="start">c8g.4xlarge</text>
+<text x="828.00" y="185.00" font-size="18" fill="#454b58" font-weight="400" text-anchor="start">Graviton4 / SVE2</text>
+<rect x="34.00" y="207.00" width="1332.00" height="105.00" fill="#f0f2ff"/>
+<text x="46.00" y="249.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">Median time</text>
+<text x="46.00" y="274.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">saved</text>
+<text x="46.00" y="297.00" font-size="16" fill="#454b58" font-weight="400" text-anchor="start">6 workloads</text>
+<text x="250.00" y="255.00" font-size="34" fill="#2424d4" font-weight="700" text-anchor="start">75.6%</text>
+<text x="250.00" y="287.00" font-size="18" fill="#11131a" font-weight="700" text-anchor="start">vs OpenSSL</text>
+<text x="515.00" y="255.00" font-size="34" fill="#2424d4" font-weight="700" text-anchor="start">76.1%</text>
+<text x="515.00" y="287.00" font-size="18" fill="#11131a" font-weight="700" text-anchor="start">vs aes crate</text>
+<text x="828.00" y="255.00" font-size="34" fill="#2424d4" font-weight="700" text-anchor="start">31.5%</text>
+<text x="828.00" y="287.00" font-size="18" fill="#11131a" font-weight="700" text-anchor="start">vs OpenSSL</text>
+<text x="1093.00" y="255.00" font-size="34" fill="#2424d4" font-weight="700" text-anchor="start">98.2%</text>
+<text x="1093.00" y="287.00" font-size="18" fill="#11131a" font-weight="700" text-anchor="start">vs aes crate</text>
+<rect x="806.00" y="223.00" width="1.00" height="73.00" fill="#cbd0e9"/>
+<text x="34.00" y="372.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">AES-128 ECB</text>
+<text x="34.00" y="397.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">64 KiB</text>
+<rect x="250.00" y="341.00" width="4.00" height="17.00" fill="#2424d4"/>
+<text x="263.00" y="356.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">1.19 µs</text>
+<rect x="250.00" y="367.00" width="6.72" height="17.00" fill="#b8bdc7"/>
+<text x="265.72" y="382.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">4.74 µs</text>
+<rect x="250.00" y="393.00" width="6.78" height="17.00" fill="#646b79"/>
+<text x="265.78" y="408.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">4.78 µs</text>
+<rect x="828.00" y="341.00" width="6.41" height="17.00" fill="#2424d4"/>
+<text x="843.41" y="356.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">4.52 µs</text>
+<rect x="828.00" y="367.00" width="8.31" height="17.00" fill="#b8bdc7"/>
+<text x="845.31" y="382.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">5.86 µs</text>
+<rect x="828.00" y="393.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="408.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">293 µs</text>
+<rect x="34.00" y="429.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="476.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">AES-256 ECB</text>
+<text x="34.00" y="501.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">64 KiB</text>
+<rect x="250.00" y="445.00" width="4.00" height="17.00" fill="#2424d4"/>
+<text x="263.00" y="460.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">1.69 µs</text>
+<rect x="250.00" y="471.00" width="7.06" height="17.00" fill="#b8bdc7"/>
+<text x="266.06" y="486.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">6.71 µs</text>
+<rect x="250.00" y="497.00" width="7.52" height="17.00" fill="#646b79"/>
+<text x="266.52" y="512.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">7.14 µs</text>
+<rect x="828.00" y="445.00" width="6.28" height="17.00" fill="#2424d4"/>
+<text x="843.28" y="460.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">5.96 µs</text>
+<rect x="828.00" y="471.00" width="8.70" height="17.00" fill="#b8bdc7"/>
+<text x="845.70" y="486.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">8.26 µs</text>
+<rect x="828.00" y="497.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="512.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">395 µs</text>
+<rect x="34.00" y="533.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="580.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">AES-128 CTR</text>
+<text x="34.00" y="605.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">64 KiB</text>
+<rect x="250.00" y="549.00" width="4.00" height="17.00" fill="#2424d4"/>
+<text x="263.00" y="564.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">1.30 µs</text>
+<rect x="250.00" y="575.00" width="7.40" height="17.00" fill="#b8bdc7"/>
+<text x="266.40" y="590.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">5.38 µs</text>
+<rect x="250.00" y="601.00" width="7.01" height="17.00" fill="#646b79"/>
+<text x="266.01" y="616.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">5.10 µs</text>
+<rect x="828.00" y="549.00" width="7.49" height="17.00" fill="#2424d4"/>
+<text x="844.49" y="564.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">5.45 µs</text>
+<rect x="828.00" y="575.00" width="10.81" height="17.00" fill="#b8bdc7"/>
+<text x="847.81" y="590.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">7.87 µs</text>
+<rect x="828.00" y="601.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="616.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">303 µs</text>
+<rect x="34.00" y="637.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="684.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">AES-256 CTR</text>
+<text x="34.00" y="709.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">64 KiB</text>
+<rect x="250.00" y="653.00" width="4.00" height="17.00" fill="#2424d4"/>
+<text x="263.00" y="668.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">1.78 µs</text>
+<rect x="250.00" y="679.00" width="7.40" height="17.00" fill="#b8bdc7"/>
+<text x="266.40" y="694.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">7.19 µs</text>
+<rect x="250.00" y="705.00" width="7.62" height="17.00" fill="#646b79"/>
+<text x="266.62" y="720.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">7.39 µs</text>
+<rect x="828.00" y="653.00" width="7.25" height="17.00" fill="#2424d4"/>
+<text x="844.25" y="668.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">7.04 µs</text>
+<rect x="828.00" y="679.00" width="10.69" height="17.00" fill="#b8bdc7"/>
+<text x="847.69" y="694.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">10.4 µs</text>
+<rect x="828.00" y="705.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="720.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">404 µs</text>
+<rect x="34.00" y="741.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="788.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">AES-128 CTR</text>
+<text x="34.00" y="813.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">256×128 B batch</text>
+<rect x="250.00" y="757.00" width="5.13" height="17.00" fill="#2424d4"/>
+<text x="264.13" y="772.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">3.14 µs</text>
+<rect x="250.00" y="783.00" width="155.85" height="17.00" fill="#b8bdc7"/>
+<text x="414.85" y="798.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">95.4 µs</text>
+<rect x="250.00" y="809.00" width="27.95" height="17.00" fill="#646b79"/>
+<text x="286.95" y="824.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">17.1 µs</text>
+<rect x="828.00" y="757.00" width="12.16" height="17.00" fill="#2424d4"/>
+<text x="849.16" y="772.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">7.45 µs</text>
+<rect x="828.00" y="783.00" width="265.10" height="17.00" fill="#b8bdc7"/>
+<text x="1102.10" y="798.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">162 µs</text>
+<rect x="828.00" y="809.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="824.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">255 µs</text>
+<rect x="34.00" y="845.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="892.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">AES-256 CTR</text>
+<text x="34.00" y="917.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">256×128 B batch</text>
+<rect x="250.00" y="861.00" width="5.24" height="17.00" fill="#2424d4"/>
+<text x="264.24" y="876.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">4.27 µs</text>
+<rect x="250.00" y="887.00" width="119.69" height="17.00" fill="#b8bdc7"/>
+<text x="378.69" y="902.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">97.5 µs</text>
+<rect x="250.00" y="913.00" width="26.06" height="17.00" fill="#646b79"/>
+<text x="285.06" y="928.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">21.2 µs</text>
+<rect x="828.00" y="861.00" width="15.25" height="17.00" fill="#2424d4"/>
+<text x="852.25" y="876.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">12.4 µs</text>
+<rect x="828.00" y="887.00" width="199.60" height="17.00" fill="#b8bdc7"/>
+<text x="1036.60" y="902.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">163 µs</text>
+<rect x="828.00" y="913.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="928.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">339 µs</text>
+<rect x="34.00" y="953.00" width="1332.00" height="2.00" fill="#11131a"/>
+<text x="34.00" y="992.00" font-size="16.5" fill="#454b58" font-weight="400" text-anchor="start">Median of 5 rounds per workload on default release builds</text>
+<text x="1366.00" y="992.00" font-size="16.5" fill="#454b58" font-weight="400" text-anchor="end">Each row uses one time scale across both CPUs</text>
+</svg>

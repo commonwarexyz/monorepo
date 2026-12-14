@@ -1,0 +1,2 @@
+{"variant":"falcon_512","keygen_us":4693.401,"sign_us":152.216,"verify_us":30.724}
+{"variant":"falcon_1024","keygen_us":13771.274,"sign_us":307.173,"verify_us":64.601}

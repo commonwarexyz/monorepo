@@ -1,0 +1,63 @@
+{
+  "aws_lc_rs": [
+    {
+      "decaps_us": 10.594920502533785,
+      "encaps_us": 7.627537317417337,
+      "keygen_us": 7.317639360456608,
+      "variant": "ml_kem_512"
+    },
+    {
+      "decaps_us": 16.54153312174479,
+      "encaps_us": 12.497027993001751,
+      "keygen_us": 12.014410764702347,
+      "variant": "ml_kem_768"
+    },
+    {
+      "decaps_us": 24.252729434742648,
+      "encaps_us": 17.462537977998952,
+      "keygen_us": 17.20191597144577,
+      "variant": "ml_kem_1024"
+    }
+  ],
+  "commonware": [
+    {
+      "decaps_us": 7.568178485576923,
+      "encaps_us": 9.426360071637289,
+      "keygen_us": 8.987249977532128,
+      "variant": "ml_kem_512"
+    },
+    {
+      "decaps_us": 10.463181846217102,
+      "encaps_us": 13.902469553732795,
+      "keygen_us": 13.546314392143582,
+      "variant": "ml_kem_768"
+    },
+    {
+      "decaps_us": 16.012143671875,
+      "encaps_us": 20.495548109437443,
+      "keygen_us": 20.15761086474501,
+      "variant": "ml_kem_1024"
+    }
+  ],
+  "primitive": "ML-KEM",
+  "rustcrypto": [
+    {
+      "decaps_us": 45.017322304749044,
+      "encaps_us": 33.0813322858088,
+      "keygen_us": 31.048736262030427,
+      "variant": "ml_kem_512"
+    },
+    {
+      "decaps_us": 70.30153497363796,
+      "encaps_us": 54.12785087956698,
+      "keygen_us": 53.72169755573462,
+      "variant": "ml_kem_768"
+    },
+    {
+      "decaps_us": 101.66443292682926,
+      "encaps_us": 81.40868376068376,
+      "keygen_us": 84.48778547297297,
+      "variant": "ml_kem_1024"
+    }
+  ]
+}

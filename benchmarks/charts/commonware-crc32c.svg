@@ -1,0 +1,179 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1239" viewBox="0 0 1400 1239">
+<style>text{font-family:"Liberation Mono","DejaVu Sans Mono",monospace}</style>
+<rect x="0.00" y="0.00" width="1400.00" height="1239.00" fill="white"/>
+<rect x="0.00" y="0.00" width="1400.00" height="6.00" fill="#2424d4"/>
+<g transform="translate(26,24) scale(.082)" fill="#000000">
+<path d="M223.31 143.654L241.505 156.006C233.481 174.346 225.596 186.885 217.853 193.623C210.109 200.266 202.131 203.589 193.92 203.589C180.858 202.84 169.055 196.055 158.512 183.236C148.062 170.322 140.691 161.199 136.399 155.865C132.107 150.438 126.556 147.771 119.745 147.865C112.56 147.865 107.102 151.28 103.37 158.111C99.6379 164.848 95.7192 173.457 91.6139 183.937L73 173.27C78.4116 155.959 85.4092 143.186 93.9931 134.951C102.577 126.717 111.207 122.599 119.885 122.599C135.653 122.412 149.741 131.77 162.151 150.672C174.653 169.574 185.244 179.025 193.92 179.025C201.292 179.025 207.309 175.001 211.974 166.954C216.64 158.813 220.418 151.046 223.31 143.654Z"/>
+<path d="M344.651 88.3513V150.532H406.931V174.253H344.651V236.433H321.139V174.253H258.999V150.532H321.139V88.3513H344.651Z"/>
+<path d="M430.862 152.075H579.214V175.797H430.862V152.075Z"/>
+<path d="M754.296 131.442L692.158 165.129L754.296 198.956L744.5 216.08L685.999 180.85V246.258H665.986V180.85L607.485 216.08L597.688 198.956L659.968 165.129L597.688 131.442L607.485 114.178L665.986 149.409V84H685.999V149.409L744.5 114.178L754.296 131.442Z"/>
+<path d="M175.027 369.402V656.863H150.955V369.402H175.027Z"/>
+<path d="M565.079 581.068C558.174 585.091 551.037 588.086 543.666 590.051C536.388 592.109 528.924 593.139 521.273 593.139C497.014 593.139 478.027 585.84 464.312 571.242C450.69 556.644 443.879 536.432 443.879 510.606C443.879 484.779 450.69 464.567 464.312 449.97C478.027 435.372 497.014 428.074 521.273 428.074C528.831 428.074 536.201 429.056 543.385 431.02C550.571 432.986 557.801 436.027 565.079 440.145V467.234C558.268 461.152 551.41 456.754 544.506 454.04C537.695 451.327 529.951 449.97 521.273 449.97C505.132 449.97 492.722 455.21 484.045 465.69C475.369 476.17 471.03 491.142 471.03 510.606C471.03 529.976 475.369 544.948 484.045 555.522C492.816 566.002 505.225 571.242 521.273 571.242C530.231 571.242 538.254 569.886 545.346 567.172C552.437 564.365 559.014 560.06 565.079 554.259V581.068Z"/>
+<path d="M862.761 423.722V485.903H925.041V509.623H862.761V571.804H839.248V509.623H777.109V485.903H839.248V423.722H862.761Z"/>
+<path d="M171.947 759.093V821.274H234.227V844.994H171.947V907.175H148.435V844.994H86.2954V821.274H148.435V759.093H171.947Z"/>
+<path d="M396.014 814.395L414.208 826.748C406.184 845.088 398.3 857.627 390.556 864.365C382.811 871.008 374.835 874.33 366.624 874.33C353.561 873.582 341.759 866.797 331.215 853.977C320.765 841.065 313.395 831.941 309.103 826.607C304.811 821.18 299.259 818.513 292.448 818.606C285.264 818.606 279.805 822.022 276.074 828.853C272.341 835.59 268.422 844.199 264.317 854.679L245.704 844.012C251.115 826.701 258.113 813.928 266.696 805.694C275.28 797.458 283.911 793.341 292.588 793.341C308.356 793.154 322.445 802.511 334.854 821.413C347.357 840.316 357.946 849.766 366.624 849.766C373.994 849.766 380.013 845.743 384.678 837.695C389.343 829.555 393.122 821.788 396.014 814.395Z"/>
+<path d="M690.057 759.093V821.274H752.337V844.994H690.057V907.175H666.545V844.994H604.405V821.274H666.545V759.093H690.057Z"/>
+<path d="M927 802.184L864.86 835.871L927 869.698L917.203 886.822L858.703 851.592V917H838.689V851.592L780.188 886.822L770.391 869.698L832.67 835.871L770.391 802.184L780.188 784.919L838.689 820.15V754.742H858.703V820.15L917.203 784.919L927 802.184Z"/>
+</g>
+<text x="126.00" y="62.00" font-size="38" fill="#11131a" font-weight="700" text-anchor="start">Commonware CRC-32C</text>
+<text x="126.00" y="94.00" font-size="20" fill="#454b58" font-weight="400" text-anchor="start">commonware-simd vs. Rust SIMD baselines</text>
+<rect x="644.82" y="49.00" width="16.00" height="16.00" fill="#2424d4"/>
+<text x="668.82" y="63.00" font-size="15.5" fill="#2424d4" font-weight="700" text-anchor="start">commonware-cryptography-crc 2026.12.0</text>
+<rect x="1040.06" y="49.00" width="16.00" height="16.00" fill="#b8bdc7"/>
+<text x="1064.06" y="63.00" font-size="15.5" fill="#11131a" font-weight="700" text-anchor="start">crc-fast 1.10.0</text>
+<rect x="1230.03" y="49.00" width="16.00" height="16.00" fill="#646b79"/>
+<text x="1254.03" y="63.00" font-size="15.5" fill="#11131a" font-weight="700" text-anchor="start">crc32c 0.6.9</text>
+<text x="1366.00" y="94.00" font-size="17" fill="#454b58" font-weight="400" text-anchor="end">Shorter bars mean less time</text>
+<rect x="34.00" y="121.00" width="1332.00" height="2.00" fill="#11131a"/>
+<text x="34.00" y="159.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">AWS EC2</text>
+<text x="34.00" y="185.00" font-size="17" fill="#454b58" font-weight="400" text-anchor="start">Instance type</text>
+<text x="250.00" y="159.00" font-size="25" fill="#11131a" font-weight="700" text-anchor="start">c8a.4xlarge</text>
+<text x="250.00" y="185.00" font-size="18" fill="#454b58" font-weight="400" text-anchor="start">Zen 5 / AVX-512</text>
+<text x="828.00" y="159.00" font-size="25" fill="#11131a" font-weight="700" text-anchor="start">c8g.4xlarge</text>
+<text x="828.00" y="185.00" font-size="18" fill="#454b58" font-weight="400" text-anchor="start">Graviton4 / SVE2</text>
+<rect x="34.00" y="207.00" width="1332.00" height="105.00" fill="#f0f2ff"/>
+<text x="46.00" y="249.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">Median time</text>
+<text x="46.00" y="274.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">saved</text>
+<text x="46.00" y="297.00" font-size="16" fill="#454b58" font-weight="400" text-anchor="start">22 workloads</text>
+<text x="250.00" y="255.00" font-size="34" fill="#2424d4" font-weight="700" text-anchor="start">41.4%</text>
+<text x="250.00" y="287.00" font-size="18" fill="#11131a" font-weight="700" text-anchor="start">vs crc-fast</text>
+<text x="515.00" y="255.00" font-size="34" fill="#2424d4" font-weight="700" text-anchor="start">63.6%</text>
+<text x="515.00" y="287.00" font-size="18" fill="#11131a" font-weight="700" text-anchor="start">vs crc32c</text>
+<text x="828.00" y="255.00" font-size="34" fill="#2424d4" font-weight="700" text-anchor="start">37.3%</text>
+<text x="828.00" y="287.00" font-size="18" fill="#11131a" font-weight="700" text-anchor="start">vs crc-fast</text>
+<text x="1093.00" y="255.00" font-size="34" fill="#2424d4" font-weight="700" text-anchor="start">71.2%</text>
+<text x="1093.00" y="287.00" font-size="18" fill="#11131a" font-weight="700" text-anchor="start">vs crc32c</text>
+<rect x="806.00" y="223.00" width="1.00" height="73.00" fill="#cbd0e9"/>
+<text x="34.00" y="360.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">0–63 B</text>
+<text x="34.00" y="385.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">random sizes</text>
+<rect x="250.00" y="332.00" width="136.01" height="17.00" fill="#2424d4"/>
+<text x="395.01" y="347.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">10.8 ns</text>
+<rect x="250.00" y="356.00" width="241.64" height="17.00" fill="#b8bdc7"/>
+<text x="500.64" y="371.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">19.1 ns</text>
+<rect x="250.00" y="380.00" width="312.22" height="17.00" fill="#646b79"/>
+<text x="571.22" y="395.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">24.7 ns</text>
+<rect x="828.00" y="332.00" width="153.77" height="17.00" fill="#2424d4"/>
+<text x="990.77" y="347.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">12.2 ns</text>
+<rect x="828.00" y="356.00" width="240.11" height="17.00" fill="#b8bdc7"/>
+<text x="1077.11" y="371.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">19.0 ns</text>
+<rect x="828.00" y="380.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="395.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">32.9 ns</text>
+<rect x="34.00" y="412.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="454.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">25 B</text>
+<text x="34.00" y="479.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">8 + 8 + 8 + 1 B</text>
+<rect x="250.00" y="426.00" width="41.40" height="17.00" fill="#2424d4"/>
+<text x="300.40" y="441.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">3.76 ns</text>
+<rect x="250.00" y="450.00" width="190.71" height="17.00" fill="#b8bdc7"/>
+<text x="449.71" y="465.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">17.3 ns</text>
+<rect x="250.00" y="474.00" width="229.67" height="17.00" fill="#646b79"/>
+<text x="488.67" y="489.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">20.9 ns</text>
+<rect x="828.00" y="426.00" width="52.24" height="17.00" fill="#2424d4"/>
+<text x="889.24" y="441.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">4.75 ns</text>
+<rect x="828.00" y="450.00" width="224.13" height="17.00" fill="#b8bdc7"/>
+<text x="1061.13" y="465.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">20.4 ns</text>
+<rect x="828.00" y="474.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="489.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">37.8 ns</text>
+<rect x="34.00" y="506.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="561.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">64 B</text>
+<rect x="250.00" y="520.00" width="73.10" height="17.00" fill="#2424d4"/>
+<text x="332.10" y="535.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">2.61 ns</text>
+<rect x="250.00" y="544.00" width="174.10" height="17.00" fill="#b8bdc7"/>
+<text x="433.10" y="559.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">6.23 ns</text>
+<rect x="250.00" y="568.00" width="224.92" height="17.00" fill="#646b79"/>
+<text x="483.92" y="583.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">8.04 ns</text>
+<rect x="828.00" y="520.00" width="140.30" height="17.00" fill="#2424d4"/>
+<text x="977.30" y="535.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">5.02 ns</text>
+<rect x="828.00" y="544.00" width="226.81" height="17.00" fill="#b8bdc7"/>
+<text x="1063.81" y="559.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">8.11 ns</text>
+<rect x="828.00" y="568.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="583.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">14.9 ns</text>
+<rect x="34.00" y="600.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="655.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">256 B</text>
+<rect x="250.00" y="614.00" width="76.26" height="17.00" fill="#2424d4"/>
+<text x="335.26" y="629.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">5.75 ns</text>
+<rect x="250.00" y="638.00" width="145.64" height="17.00" fill="#b8bdc7"/>
+<text x="404.64" y="653.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">11.0 ns</text>
+<rect x="250.00" y="662.00" width="176.43" height="17.00" fill="#646b79"/>
+<text x="435.43" y="677.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">13.3 ns</text>
+<rect x="828.00" y="614.00" width="117.52" height="17.00" fill="#2424d4"/>
+<text x="954.52" y="629.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">8.87 ns</text>
+<rect x="828.00" y="638.00" width="202.36" height="17.00" fill="#b8bdc7"/>
+<text x="1039.36" y="653.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">15.3 ns</text>
+<rect x="828.00" y="662.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="677.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">31.4 ns</text>
+<rect x="34.00" y="694.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="749.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">4 KiB</text>
+<rect x="250.00" y="708.00" width="62.29" height="17.00" fill="#2424d4"/>
+<text x="321.29" y="723.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">46.8 ns</text>
+<rect x="250.00" y="732.00" width="81.39" height="17.00" fill="#b8bdc7"/>
+<text x="340.39" y="747.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">61.2 ns</text>
+<rect x="250.00" y="756.00" width="181.73" height="17.00" fill="#646b79"/>
+<text x="440.73" y="771.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">137 ns</text>
+<rect x="828.00" y="708.00" width="97.38" height="17.00" fill="#2424d4"/>
+<text x="934.38" y="723.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">73.2 ns</text>
+<rect x="828.00" y="732.00" width="186.98" height="17.00" fill="#b8bdc7"/>
+<text x="1023.98" y="747.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">141 ns</text>
+<rect x="828.00" y="756.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="771.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">313 ns</text>
+<rect x="34.00" y="788.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="843.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">64 KiB</text>
+<rect x="250.00" y="802.00" width="59.20" height="17.00" fill="#2424d4"/>
+<text x="318.20" y="817.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">646 ns</text>
+<rect x="250.00" y="826.00" width="86.63" height="17.00" fill="#b8bdc7"/>
+<text x="345.63" y="841.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">945 ns</text>
+<rect x="250.00" y="850.00" width="185.13" height="17.00" fill="#646b79"/>
+<text x="444.13" y="865.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">2.02 µs</text>
+<rect x="828.00" y="802.00" width="93.01" height="17.00" fill="#2424d4"/>
+<text x="930.01" y="817.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">1.01 µs</text>
+<rect x="828.00" y="826.00" width="111.64" height="17.00" fill="#b8bdc7"/>
+<text x="948.64" y="841.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">1.22 µs</text>
+<rect x="828.00" y="850.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="865.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">4.54 µs</text>
+<rect x="34.00" y="882.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="937.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">1 MiB</text>
+<rect x="250.00" y="896.00" width="60.40" height="17.00" fill="#2424d4"/>
+<text x="319.40" y="911.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">10.36 µs</text>
+<rect x="250.00" y="920.00" width="86.83" height="17.00" fill="#b8bdc7"/>
+<text x="345.83" y="935.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">14.89 µs</text>
+<rect x="250.00" y="944.00" width="176.42" height="17.00" fill="#646b79"/>
+<text x="435.42" y="959.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">30.25 µs</text>
+<rect x="828.00" y="896.00" width="97.23" height="17.00" fill="#2424d4"/>
+<text x="934.23" y="911.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">16.67 µs</text>
+<rect x="828.00" y="920.00" width="106.18" height="17.00" fill="#b8bdc7"/>
+<text x="943.18" y="935.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">18.21 µs</text>
+<rect x="828.00" y="944.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="959.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">71.34 µs</text>
+<rect x="34.00" y="976.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="1018.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">128 MiB scan</text>
+<text x="34.00" y="1043.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">4,084 B per page</text>
+<rect x="250.00" y="990.00" width="124.57" height="17.00" fill="#2424d4"/>
+<text x="383.57" y="1005.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">93.5 ns</text>
+<rect x="250.00" y="1014.00" width="204.65" height="17.00" fill="#b8bdc7"/>
+<text x="463.65" y="1029.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">154 ns</text>
+<rect x="250.00" y="1038.00" width="285.78" height="17.00" fill="#646b79"/>
+<text x="544.78" y="1053.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">215 ns</text>
+<rect x="828.00" y="990.00" width="224.85" height="17.00" fill="#2424d4"/>
+<text x="1061.85" y="1005.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">169 ns</text>
+<rect x="828.00" y="1014.00" width="302.35" height="17.00" fill="#b8bdc7"/>
+<text x="1139.35" y="1029.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">227 ns</text>
+<rect x="828.00" y="1038.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="1053.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">312 ns</text>
+<rect x="34.00" y="1070.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="1112.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">128 MiB scan</text>
+<text x="34.00" y="1137.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">4,096 B per page</text>
+<rect x="250.00" y="1084.00" width="123.20" height="17.00" fill="#2424d4"/>
+<text x="382.20" y="1099.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">92.5 ns</text>
+<rect x="250.00" y="1108.00" width="157.56" height="17.00" fill="#b8bdc7"/>
+<text x="416.56" y="1123.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">118 ns</text>
+<rect x="250.00" y="1132.00" width="288.29" height="17.00" fill="#646b79"/>
+<text x="547.29" y="1147.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">216 ns</text>
+<rect x="828.00" y="1084.00" width="230.26" height="17.00" fill="#2424d4"/>
+<text x="1067.26" y="1099.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">173 ns</text>
+<rect x="828.00" y="1108.00" width="302.63" height="17.00" fill="#b8bdc7"/>
+<text x="1139.63" y="1123.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">227 ns</text>
+<rect x="828.00" y="1132.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="1147.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">312 ns</text>
+<rect x="34.00" y="1168.00" width="1332.00" height="2.00" fill="#11131a"/>
+<text x="34.00" y="1207.00" font-size="16.5" fill="#454b58" font-weight="400" text-anchor="start">Median of 48 samples per workload on default release builds</text>
+<text x="1366.00" y="1207.00" font-size="16.5" fill="#454b58" font-weight="400" text-anchor="end">Each row uses one time scale across both CPUs</text>
+</svg>

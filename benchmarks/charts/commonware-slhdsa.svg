@@ -1,0 +1,184 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1185" viewBox="0 0 1400 1185">
+<style>text{font-family:"Liberation Mono","DejaVu Sans Mono",monospace}</style>
+<rect x="0.00" y="0.00" width="1400.00" height="1185.00" fill="white"/>
+<rect x="0.00" y="0.00" width="1400.00" height="6.00" fill="#2424d4"/>
+<g transform="translate(26,24) scale(.082)" fill="#000000">
+<path d="M223.31 143.654L241.505 156.006C233.481 174.346 225.596 186.885 217.853 193.623C210.109 200.266 202.131 203.589 193.92 203.589C180.858 202.84 169.055 196.055 158.512 183.236C148.062 170.322 140.691 161.199 136.399 155.865C132.107 150.438 126.556 147.771 119.745 147.865C112.56 147.865 107.102 151.28 103.37 158.111C99.6379 164.848 95.7192 173.457 91.6139 183.937L73 173.27C78.4116 155.959 85.4092 143.186 93.9931 134.951C102.577 126.717 111.207 122.599 119.885 122.599C135.653 122.412 149.741 131.77 162.151 150.672C174.653 169.574 185.244 179.025 193.92 179.025C201.292 179.025 207.309 175.001 211.974 166.954C216.64 158.813 220.418 151.046 223.31 143.654Z"/>
+<path d="M344.651 88.3513V150.532H406.931V174.253H344.651V236.433H321.139V174.253H258.999V150.532H321.139V88.3513H344.651Z"/>
+<path d="M430.862 152.075H579.214V175.797H430.862V152.075Z"/>
+<path d="M754.296 131.442L692.158 165.129L754.296 198.956L744.5 216.08L685.999 180.85V246.258H665.986V180.85L607.485 216.08L597.688 198.956L659.968 165.129L597.688 131.442L607.485 114.178L665.986 149.409V84H685.999V149.409L744.5 114.178L754.296 131.442Z"/>
+<path d="M175.027 369.402V656.863H150.955V369.402H175.027Z"/>
+<path d="M565.079 581.068C558.174 585.091 551.037 588.086 543.666 590.051C536.388 592.109 528.924 593.139 521.273 593.139C497.014 593.139 478.027 585.84 464.312 571.242C450.69 556.644 443.879 536.432 443.879 510.606C443.879 484.779 450.69 464.567 464.312 449.97C478.027 435.372 497.014 428.074 521.273 428.074C528.831 428.074 536.201 429.056 543.385 431.02C550.571 432.986 557.801 436.027 565.079 440.145V467.234C558.268 461.152 551.41 456.754 544.506 454.04C537.695 451.327 529.951 449.97 521.273 449.97C505.132 449.97 492.722 455.21 484.045 465.69C475.369 476.17 471.03 491.142 471.03 510.606C471.03 529.976 475.369 544.948 484.045 555.522C492.816 566.002 505.225 571.242 521.273 571.242C530.231 571.242 538.254 569.886 545.346 567.172C552.437 564.365 559.014 560.06 565.079 554.259V581.068Z"/>
+<path d="M862.761 423.722V485.903H925.041V509.623H862.761V571.804H839.248V509.623H777.109V485.903H839.248V423.722H862.761Z"/>
+<path d="M171.947 759.093V821.274H234.227V844.994H171.947V907.175H148.435V844.994H86.2954V821.274H148.435V759.093H171.947Z"/>
+<path d="M396.014 814.395L414.208 826.748C406.184 845.088 398.3 857.627 390.556 864.365C382.811 871.008 374.835 874.33 366.624 874.33C353.561 873.582 341.759 866.797 331.215 853.977C320.765 841.065 313.395 831.941 309.103 826.607C304.811 821.18 299.259 818.513 292.448 818.606C285.264 818.606 279.805 822.022 276.074 828.853C272.341 835.59 268.422 844.199 264.317 854.679L245.704 844.012C251.115 826.701 258.113 813.928 266.696 805.694C275.28 797.458 283.911 793.341 292.588 793.341C308.356 793.154 322.445 802.511 334.854 821.413C347.357 840.316 357.946 849.766 366.624 849.766C373.994 849.766 380.013 845.743 384.678 837.695C389.343 829.555 393.122 821.788 396.014 814.395Z"/>
+<path d="M690.057 759.093V821.274H752.337V844.994H690.057V907.175H666.545V844.994H604.405V821.274H666.545V759.093H690.057Z"/>
+<path d="M927 802.184L864.86 835.871L927 869.698L917.203 886.822L858.703 851.592V917H838.689V851.592L780.188 886.822L770.391 869.698L832.67 835.871L770.391 802.184L780.188 784.919L838.689 820.15V754.742H858.703V820.15L917.203 784.919L927 802.184Z"/>
+</g>
+<text x="126.00" y="62.00" font-size="38" fill="#11131a" font-weight="700" text-anchor="start">Commonware SLH-DSA</text>
+<text x="126.00" y="94.00" font-size="20" fill="#454b58" font-weight="400" text-anchor="start">commonware-simd vs. C/ASM &amp; Rust baselines</text>
+<rect x="672.81" y="49.00" width="16.00" height="16.00" fill="#2424d4"/>
+<text x="696.81" y="63.00" font-size="15.5" fill="#2424d4" font-weight="700" text-anchor="start">commonware-cryptography-slh-dsa 2026.12.0</text>
+<rect x="1105.38" y="49.00" width="16.00" height="16.00" fill="#b8bdc7"/>
+<text x="1129.38" y="63.00" font-size="15.5" fill="#11131a" font-weight="700" text-anchor="start">PQClean</text>
+<rect x="1220.70" y="49.00" width="16.00" height="16.00" fill="#646b79"/>
+<text x="1244.70" y="63.00" font-size="15.5" fill="#11131a" font-weight="700" text-anchor="start">slh-dsa 0.2.0</text>
+<text x="1366.00" y="94.00" font-size="17" fill="#454b58" font-weight="400" text-anchor="end">Shorter bars mean less time</text>
+<rect x="34.00" y="121.00" width="1332.00" height="2.00" fill="#11131a"/>
+<text x="34.00" y="159.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">AWS EC2</text>
+<text x="34.00" y="185.00" font-size="17" fill="#454b58" font-weight="400" text-anchor="start">Instance type</text>
+<text x="250.00" y="159.00" font-size="25" fill="#11131a" font-weight="700" text-anchor="start">c8a.4xlarge</text>
+<text x="250.00" y="185.00" font-size="18" fill="#454b58" font-weight="400" text-anchor="start">Zen 5 / AVX-512</text>
+<text x="828.00" y="159.00" font-size="25" fill="#11131a" font-weight="700" text-anchor="start">c8g.4xlarge</text>
+<text x="828.00" y="185.00" font-size="18" fill="#454b58" font-weight="400" text-anchor="start">Graviton4 / SVE2</text>
+<rect x="34.00" y="207.00" width="1332.00" height="105.00" fill="#f0f2ff"/>
+<text x="46.00" y="249.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">Median time</text>
+<text x="46.00" y="274.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">saved</text>
+<text x="46.00" y="297.00" font-size="16" fill="#454b58" font-weight="400" text-anchor="start">12 workloads</text>
+<text x="250.00" y="255.00" font-size="34" fill="#2424d4" font-weight="700" text-anchor="start">75.6%</text>
+<text x="250.00" y="287.00" font-size="18" fill="#11131a" font-weight="700" text-anchor="start">vs PQClean</text>
+<text x="515.00" y="255.00" font-size="34" fill="#2424d4" font-weight="700" text-anchor="start">81.5%</text>
+<text x="515.00" y="287.00" font-size="18" fill="#11131a" font-weight="700" text-anchor="start">vs slh-dsa</text>
+<text x="828.00" y="255.00" font-size="34" fill="#2424d4" font-weight="700" text-anchor="start">89.2%</text>
+<text x="828.00" y="287.00" font-size="18" fill="#11131a" font-weight="700" text-anchor="start">vs PQClean</text>
+<text x="1093.00" y="255.00" font-size="34" fill="#2424d4" font-weight="700" text-anchor="start">70.7%</text>
+<text x="1093.00" y="287.00" font-size="18" fill="#11131a" font-weight="700" text-anchor="start">vs slh-dsa</text>
+<rect x="806.00" y="223.00" width="1.00" height="73.00" fill="#cbd0e9"/>
+<text x="34.00" y="360.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">SHA2-128f</text>
+<text x="34.00" y="385.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">Keygen</text>
+<rect x="250.00" y="330.00" width="21.04" height="17.00" fill="#2424d4"/>
+<text x="280.04" y="345.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">57.3 µs</text>
+<rect x="250.00" y="352.00" width="86.16" height="17.00" fill="#b8bdc7"/>
+<text x="345.16" y="367.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">235 µs</text>
+<rect x="250.00" y="374.00" width="113.75" height="17.00" fill="#646b79"/>
+<text x="372.75" y="389.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">310 µs</text>
+<rect x="828.00" y="330.00" width="40.90" height="17.00" fill="#2424d4"/>
+<text x="877.90" y="345.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">111 µs</text>
+<rect x="828.00" y="352.00" width="416.00" height="17.00" fill="#b8bdc7"/>
+<text x="1253.00" y="367.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">1.13 ms</text>
+<rect x="828.00" y="374.00" width="156.57" height="17.00" fill="#646b79"/>
+<text x="993.57" y="389.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">426 µs</text>
+<rect x="34.00" y="406.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="448.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">SHA2-128f</text>
+<text x="34.00" y="473.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">Sign</text>
+<rect x="250.00" y="418.00" width="23.40" height="17.00" fill="#2424d4"/>
+<text x="282.40" y="433.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">1.49 ms</text>
+<rect x="250.00" y="440.00" width="86.56" height="17.00" fill="#b8bdc7"/>
+<text x="345.56" y="455.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">5.51 ms</text>
+<rect x="250.00" y="462.00" width="114.37" height="17.00" fill="#646b79"/>
+<text x="373.37" y="477.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">7.28 ms</text>
+<rect x="828.00" y="418.00" width="45.12" height="17.00" fill="#2424d4"/>
+<text x="882.12" y="433.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">2.87 ms</text>
+<rect x="828.00" y="440.00" width="416.00" height="17.00" fill="#b8bdc7"/>
+<text x="1253.00" y="455.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">26.5 ms</text>
+<rect x="828.00" y="462.00" width="159.00" height="17.00" fill="#646b79"/>
+<text x="996.00" y="477.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">10.1 ms</text>
+<rect x="34.00" y="494.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="536.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">SHA2-128f</text>
+<text x="34.00" y="561.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">Verify</text>
+<rect x="250.00" y="506.00" width="24.58" height="17.00" fill="#2424d4"/>
+<text x="283.58" y="521.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">91.6 µs</text>
+<rect x="250.00" y="528.00" width="125.81" height="17.00" fill="#b8bdc7"/>
+<text x="384.81" y="543.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">469 µs</text>
+<rect x="250.00" y="550.00" width="111.50" height="17.00" fill="#646b79"/>
+<text x="370.50" y="565.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">416 µs</text>
+<rect x="828.00" y="506.00" width="44.53" height="17.00" fill="#2424d4"/>
+<text x="881.53" y="521.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">166 µs</text>
+<rect x="828.00" y="528.00" width="416.00" height="17.00" fill="#b8bdc7"/>
+<text x="1253.00" y="543.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">1.55 ms</text>
+<rect x="828.00" y="550.00" width="152.17" height="17.00" fill="#646b79"/>
+<text x="989.17" y="565.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">567 µs</text>
+<rect x="34.00" y="582.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="624.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">SHAKE-128f</text>
+<text x="34.00" y="649.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">Keygen</text>
+<rect x="250.00" y="594.00" width="19.55" height="17.00" fill="#2424d4"/>
+<text x="278.55" y="609.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">126 µs</text>
+<rect x="250.00" y="616.00" width="78.59" height="17.00" fill="#b8bdc7"/>
+<text x="337.59" y="631.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">507 µs</text>
+<rect x="250.00" y="638.00" width="170.15" height="17.00" fill="#646b79"/>
+<text x="429.15" y="653.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">1.10 ms</text>
+<rect x="828.00" y="594.00" width="138.50" height="17.00" fill="#2424d4"/>
+<text x="975.50" y="609.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">894 µs</text>
+<rect x="828.00" y="616.00" width="198.23" height="17.00" fill="#b8bdc7"/>
+<text x="1035.23" y="631.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">1.28 ms</text>
+<rect x="828.00" y="638.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="653.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">2.69 ms</text>
+<rect x="34.00" y="670.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="712.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">SHAKE-128f</text>
+<text x="34.00" y="737.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">Sign</text>
+<rect x="250.00" y="682.00" width="21.03" height="17.00" fill="#2424d4"/>
+<text x="280.03" y="697.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">3.17 ms</text>
+<rect x="250.00" y="704.00" width="78.93" height="17.00" fill="#b8bdc7"/>
+<text x="337.93" y="719.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">11.9 ms</text>
+<rect x="250.00" y="726.00" width="173.86" height="17.00" fill="#646b79"/>
+<text x="432.86" y="741.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">26.2 ms</text>
+<rect x="828.00" y="682.00" width="147.99" height="17.00" fill="#2424d4"/>
+<text x="984.99" y="697.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">22.3 ms</text>
+<rect x="828.00" y="704.00" width="198.89" height="17.00" fill="#b8bdc7"/>
+<text x="1035.89" y="719.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">30.0 ms</text>
+<rect x="828.00" y="726.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="741.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">62.7 ms</text>
+<rect x="34.00" y="758.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="800.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">SHAKE-128f</text>
+<text x="34.00" y="825.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">Verify</text>
+<rect x="250.00" y="770.00" width="24.42" height="17.00" fill="#2424d4"/>
+<text x="283.42" y="785.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">224 µs</text>
+<rect x="250.00" y="792.00" width="90.80" height="17.00" fill="#b8bdc7"/>
+<text x="349.80" y="807.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">833 µs</text>
+<rect x="250.00" y="814.00" width="173.23" height="17.00" fill="#646b79"/>
+<text x="432.23" y="829.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">1.59 ms</text>
+<rect x="828.00" y="770.00" width="143.70" height="17.00" fill="#2424d4"/>
+<text x="980.70" y="785.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">1.32 ms</text>
+<rect x="828.00" y="792.00" width="210.61" height="17.00" fill="#b8bdc7"/>
+<text x="1047.61" y="807.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">1.93 ms</text>
+<rect x="828.00" y="814.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="829.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">3.82 ms</text>
+<rect x="34.00" y="846.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="888.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">SHA2-128s</text>
+<text x="34.00" y="913.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">Keygen</text>
+<rect x="250.00" y="858.00" width="20.69" height="17.00" fill="#2424d4"/>
+<text x="279.69" y="873.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">3.60 ms</text>
+<rect x="250.00" y="880.00" width="91.03" height="17.00" fill="#b8bdc7"/>
+<text x="350.03" y="895.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">15.8 ms</text>
+<rect x="250.00" y="902.00" width="113.91" height="17.00" fill="#646b79"/>
+<text x="372.91" y="917.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">19.8 ms</text>
+<rect x="828.00" y="858.00" width="40.55" height="17.00" fill="#2424d4"/>
+<text x="877.55" y="873.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">7.06 ms</text>
+<rect x="828.00" y="880.00" width="416.00" height="17.00" fill="#b8bdc7"/>
+<text x="1253.00" y="895.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">72.4 ms</text>
+<rect x="828.00" y="902.00" width="158.82" height="17.00" fill="#646b79"/>
+<text x="995.82" y="917.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">27.7 ms</text>
+<rect x="34.00" y="934.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="976.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">SHA2-128s</text>
+<text x="34.00" y="1001.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">Sign</text>
+<rect x="250.00" y="946.00" width="21.23" height="17.00" fill="#2424d4"/>
+<text x="280.23" y="961.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">28.1 ms</text>
+<rect x="250.00" y="968.00" width="91.05" height="17.00" fill="#b8bdc7"/>
+<text x="350.05" y="983.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">120 ms</text>
+<rect x="250.00" y="990.00" width="114.89" height="17.00" fill="#646b79"/>
+<text x="373.89" y="1005.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">152 ms</text>
+<rect x="828.00" y="946.00" width="41.74" height="17.00" fill="#2424d4"/>
+<text x="878.74" y="961.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">55.2 ms</text>
+<rect x="828.00" y="968.00" width="416.00" height="17.00" fill="#b8bdc7"/>
+<text x="1253.00" y="983.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">550 ms</text>
+<rect x="828.00" y="990.00" width="158.00" height="17.00" fill="#646b79"/>
+<text x="995.00" y="1005.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">209 ms</text>
+<rect x="34.00" y="1022.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="1064.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">SHA2-128s</text>
+<text x="34.00" y="1089.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">Verify</text>
+<rect x="250.00" y="1034.00" width="27.27" height="17.00" fill="#2424d4"/>
+<text x="286.27" y="1049.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">35.5 µs</text>
+<rect x="250.00" y="1056.00" width="138.29" height="17.00" fill="#b8bdc7"/>
+<text x="397.29" y="1071.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">180 µs</text>
+<rect x="250.00" y="1078.00" width="113.21" height="17.00" fill="#646b79"/>
+<text x="372.21" y="1093.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">147 µs</text>
+<rect x="828.00" y="1034.00" width="48.02" height="17.00" fill="#2424d4"/>
+<text x="885.02" y="1049.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">62.5 µs</text>
+<rect x="828.00" y="1056.00" width="416.00" height="17.00" fill="#b8bdc7"/>
+<text x="1253.00" y="1071.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">542 µs</text>
+<rect x="828.00" y="1078.00" width="156.61" height="17.00" fill="#646b79"/>
+<text x="993.61" y="1093.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">204 µs</text>
+<rect x="34.00" y="1114.00" width="1332.00" height="2.00" fill="#11131a"/>
+<text x="34.00" y="1153.00" font-size="16.5" fill="#454b58" font-weight="400" text-anchor="start">Median of 5 rounds per workload on default release builds</text>
+<text x="1366.00" y="1153.00" font-size="16.5" fill="#454b58" font-weight="400" text-anchor="end">Each row uses one time scale across both CPUs</text>
+</svg>
