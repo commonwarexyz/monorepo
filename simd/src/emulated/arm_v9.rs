@@ -19,6 +19,7 @@ use crate::{ArmV9, Neon};
 pub struct EmulatedArmV9;
 
 super::common::impl_common!(EmulatedArmV9, 16, 8, 4, 2, arm_v9);
+super::common::impl_clmul!(EmulatedArmV9);
 
 impl ArmV9 for EmulatedArmV9 {
     #[inline]

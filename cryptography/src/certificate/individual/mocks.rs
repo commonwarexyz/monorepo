@@ -19,7 +19,7 @@ pub fn fixture<S, K, R>(
 where
     K: Signer,
     R: CryptoRng,
-    S: Scheme<PublicKey = ed25519::PublicKey>,
+    S: Scheme<Name = ed25519::PublicKey>,
 {
     assert!(n > 0);
 
