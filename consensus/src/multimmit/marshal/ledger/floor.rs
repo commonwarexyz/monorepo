@@ -477,7 +477,7 @@ where
                 self.ends.reset(ordinal);
                 self.target = None;
                 self.delivery = super::DeliveryWindow::new(durable.ack.clone());
-                self.walk = None;
+                self.cancel_history();
                 self.hints.iter_mut().for_each(|hint| *hint = None);
                 self.metrics.floors.inc();
                 self.metrics.delivered.set(durable.ack.index() as i64);
