@@ -6,6 +6,7 @@ on:
     - cron: '0 8 * * *' # Run at 08:00 UTC every day
 
 permissions:
+  contents: read
   # Persist state in the Actions cache between runs when operations-per-run
   # is exhausted mid-backlog.
   actions: write

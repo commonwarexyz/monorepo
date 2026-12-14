@@ -187,7 +187,7 @@ jobs:
 
   Lint-Gate:
     name: "Lints"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     needs: [Fmt, Clippy, Dylint, Docs-Check, lint-toml, zepter]
     if: always()
     steps:
@@ -678,7 +678,7 @@ jobs:
 
   Tests-Gate:
     name: "Fast-Tests"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     needs: [Tests, Tests-Subset, Stability, Unstable-Public, Bcmalloc]
     if: always()
     steps:
@@ -711,7 +711,6 @@ jobs:
   # this check alongside Fast-Tests, so it still runs on pull requests.
   Slow-Tests-Gate:
     name: "Slow-Tests"
-    # Compare queue times with Fast-Tests when both gates become ready together.
     runs-on: ubuntu-slim
     needs: Tests
     if: always()
@@ -1037,7 +1036,7 @@ jobs:
 
   Build-Gate:
     name: "Builds"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     needs: build
     if: always()
     steps:
