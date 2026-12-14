@@ -25,7 +25,7 @@ use crate::{
         testing::SpanRecorder,
         types::{
             Artifact, ChainId, DaCertificate, DaVote, SignedTransactionBlock,
-            TransactionBlockHeader,
+            TransactionBlockHeader, ViewProof,
         },
         wire::{DataMessage, Envelope, EnvelopeConfig},
     },
@@ -170,6 +170,7 @@ pub(super) struct NodeBuilder<S: Fixture = Bls<MinPk>> {
     attachments: Attachments<S>,
     network: Option<Network<S>>,
     production_resolver: bool,
+    pub(super) resolver_custody: Vec<ViewProof<S, Sha256Digest>>,
     limits: Vec<LimitsOverride>,
 }
 
@@ -190,6 +191,7 @@ impl<S: Fixture> NodeBuilder<S> {
             attachments: Attachments::default(),
             network: None,
             production_resolver: false,
+            resolver_custody: Vec::new(),
             limits: Vec::new(),
         }
     }
@@ -251,6 +253,7 @@ impl<S: Fixture> NodeBuilder<S> {
             attachments,
             network,
             production_resolver,
+            resolver_custody,
             limits: overrides,
         } = self;
         let Network {
@@ -369,6 +372,9 @@ impl<S: Fixture> NodeBuilder<S> {
         );
         let (resolver_mailbox, resolver_receiver, resolver_task) = if production_resolver {
             let network = oracle.control(me.clone()).register(3, QUOTA).await.unwrap();
+            for proof in resolver_custody {
+                assert!(actors.resolver_mailbox.retain(proof).accepted());
+            }
             let resolver_task = actors.resolver.start(endpoints.resolutions, network);
             let (_, unused) =
                 mailbox::new::<Requested>(unused_resolver_context, NonZeroUsize::new(4).unwrap());

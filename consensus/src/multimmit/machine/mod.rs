@@ -129,7 +129,7 @@ pub(crate) use reducer::{
     MAX_BATCH_BYTES, MAX_BATCH_EVENTS, MAX_INFLIGHT_BARRIERS, MAX_STAGED_BARRIERS,
 };
 pub(crate) use resolution::{
-    CertificateCompletion, CertificateJob, ResolutionCompletion, ResolutionJob,
+    CertificateCompletion, CertificateJob, ResolutionCompletion, ResolutionJob, ViewRequirement,
 };
 pub(crate) use scheduler::Lane;
 pub use verification::JobId;

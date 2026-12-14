@@ -270,7 +270,7 @@ impl<S: Scheme, D: Digest> Read for DataMessage<S, D> {
 pub enum ConsensusMessage<S: Scheme, D: Digest> {
     /// A signed leader proposal, optionally carrying the parent V-QC it references.
     Proposal {
-        /// The parent certificate, unless it was already broadcast or is synthetic genesis.
+        /// The parent certificate, omitted for genesis or when the exact broadcast is still live.
         parent: Option<Box<Vqc<S, D>>>,
         /// See [`Artifact::LeaderBlock`].
         block: Box<SignedLeaderBlock<S, D>>,

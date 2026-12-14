@@ -84,18 +84,36 @@ impl SequenceId for ResolutionId {
     }
 }
 
+/// Evidence that can satisfy a view request. A covering L-QC supersedes either need.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum ViewRequirement {
+    Exit,
+    Nullification,
+}
+
+impl ViewRequirement {
+    pub(crate) fn accepts<S: Scheme, D: Digest>(self, view: View, proof: &ViewProof<S, D>) -> bool {
+        proof.covers(view) && !(self == Self::Nullification && matches!(proof, ViewProof::Vqc(_)))
+    }
+}
+
 /// A bounded, deduplicated want for a view proof: a V-QC, nullification, or covering L-QC for
 /// one view.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ResolutionJob {
+    pub(crate) requirement: ViewRequirement,
     issued: Issued<ResolutionId>,
     view: View,
 }
 
 impl ResolutionJob {
-    /// Creates a job. Production jobs are issued only by [`ResolutionState::request`].
+    #[cfg(test)]
     pub(crate) const fn new(issued: Issued<ResolutionId>, view: View) -> Self {
-        Self { issued, view }
+        Self {
+            issued,
+            view,
+            requirement: ViewRequirement::Exit,
+        }
     }
 
     /// Creates a job at `sequence` issued by `generation`.
@@ -272,6 +290,7 @@ impl<S: Scheme, D: Digest> ResolutionState<S, D> {
         &mut self,
         generation: Generation,
         view: View,
+        requirement: ViewRequirement,
         limit: usize,
     ) -> Result<Option<ResolutionJob>, ResolutionError> {
         if self.records.contains_key(&view) || self.records.len() >= limit {
@@ -281,7 +300,11 @@ impl<S: Scheme, D: Digest> ResolutionState<S, D> {
             .ids
             .issue()
             .ok_or(ResolutionError::IdentifierExhausted)?;
-        let job = ResolutionJob::new(Issued::new(id, generation), view);
+        let job = ResolutionJob {
+            issued: Issued::new(id, generation),
+            view,
+            requirement,
+        };
         self.records.insert(
             view,
             ResolutionRecord {
@@ -298,6 +321,10 @@ impl<S: Scheme, D: Digest> ResolutionState<S, D> {
             record.status == ResolutionStatus::InFlight
                 && record.job.issued() == completion.issued()
         })
+    }
+
+    pub(super) fn requirement(&self, view: View) -> Option<ViewRequirement> {
+        self.records.get(&view).map(|record| record.job.requirement)
     }
 
     /// Marks the request for `view` as waiting on verification of the returned `artifact`.

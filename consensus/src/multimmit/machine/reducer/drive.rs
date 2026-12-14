@@ -16,7 +16,7 @@ use crate::{
             durability::{Change, DurableEffect, EffectId, SendRequest, SignEffect, SignRequest},
             finality::FinalityOutput,
             input::StepError,
-            resolution::ResolutionJob,
+            resolution::{ResolutionJob, ViewRequirement},
             scheduler::{Budget, DA_VOTE_RUN, ProtocolComponent, WorkKey},
             verification::Observation,
         },
@@ -368,16 +368,13 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     pub(super) fn drive_view_component(&mut self, budget: &mut Budget) -> WorkResult<S, H::Digest> {
         let mut capabilities = self.views.take_capabilities();
-        let local_leader = matches!(
-            self.profile.role(),
-            Role::Validator(me) if me == self.profile.protocol().leader(self.durable.state.view)
-        );
-        if let Some(view) = self
-            .views
-            .missing_nullification(self.durable.state.view, local_leader)
-            && let Some(job) = self.request_resolution(view)?
-        {
-            capabilities.push(Capability::Resolver(ResolverCommand::Resolve(job)));
+        if let Some(view) = self.gap_request() {
+            if self.resolution.requirement(view) == Some(ViewRequirement::Exit) {
+                self.cancel_resolution(view);
+            }
+            if let Some(job) = self.request_proof(view, ViewRequirement::Nullification)? {
+                capabilities.push(Capability::Resolver(ResolverCommand::Resolve(job)));
+            }
         }
 
         let status = self.drive_votes(budget, &mut capabilities)?;
@@ -848,6 +845,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             == Some(height.get())
     }
 
+    fn gap_request(&self) -> Option<View> {
+        let child = self.durable.state.view;
+        let leader = matches!(self.profile.role(), Role::Validator(me) if me == self.profile.protocol().leader(child));
+        self.views
+            .missing_nullification(child, leader)
+            .filter(|view| *view > self.signing_floor_view())
+    }
+
     /// Returns whether the machine still needs evidence crossing the requested view.
     pub(super) fn resolution_needed(&self, view: View) -> bool {
         !self.has_exit_for(view) || self.floor_resolution_view() == Some(view)
@@ -867,10 +872,19 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         })
     }
 
+    fn proof_needed(&self, view: View, requirement: ViewRequirement) -> bool {
+        match requirement {
+            ViewRequirement::Nullification => self.gap_request() == Some(view),
+            ViewRequirement::Exit => self.resolution_needed(view),
+        }
+    }
+
     pub(super) fn retract_unneeded_resolutions(&mut self) {
         let views = self.resolution.keys().collect::<Vec<_>>();
         for view in views {
-            if !self.resolution_needed(view) {
+            if let Some(requirement) = self.resolution.requirement(view)
+                && !self.proof_needed(view, requirement)
+            {
                 self.cancel_resolution(view);
             }
         }
@@ -1008,8 +1022,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     ) -> Result<(), StepError> {
         for failed in failed {
             let view = failed.view();
-            if self.resolution_needed(view)
-                && let Some(retry) = self.request_resolution(view)?
+            if self.proof_needed(view, failed.requirement)
+                && let Some(retry) = self.request_proof(view, failed.requirement)?
             {
                 self.resolution
                     .capabilities
@@ -1023,9 +1037,18 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         &mut self,
         view: View,
     ) -> Result<Option<ResolutionJob>, StepError> {
+        self.request_proof(view, ViewRequirement::Exit)
+    }
+
+    fn request_proof(
+        &mut self,
+        view: View,
+        requirement: ViewRequirement,
+    ) -> Result<Option<ResolutionJob>, StepError> {
         Ok(self.resolution.request(
             self.durable.state.generation,
             view,
+            requirement,
             self.profile.resources().max_dependency_waiters(),
         )?)
     }

@@ -99,24 +99,41 @@ fn attached_observer_matches_the_synchronous_core() {
 
 #[test_traced]
 fn updated_broadcast_parent_is_attached_to_a_live_proposal() {
-    broadcast_parent_proposal(true);
+    broadcast_parent_proposal(ParentCase::Updated);
 }
 
 #[test_traced]
 fn exact_broadcast_parent_is_omitted_from_a_live_proposal() {
-    broadcast_parent_proposal(false);
+    broadcast_parent_proposal(ParentCase::Live);
 }
 
-fn broadcast_parent_proposal(update_parent: bool) {
+#[test_traced]
+fn exact_broadcast_parent_is_reattached_after_a_gap() {
+    broadcast_parent_proposal(ParentCase::Retired);
+}
+
+enum ParentCase {
+    Live,
+    Retired,
+    Updated,
+}
+
+fn broadcast_parent_proposal(case: ParentCase) {
     DeterministicRunner::timed(Duration::from_secs(10)).start(|context| async move {
         let seed = 79;
         let committee = Committee::<Bls<MinPk>>::builder(seed, 6).build();
         let oracle = start_network(&context, committee.identities.clone(), 1024 * 1024).await;
-        let role = Role::Validator(Participant::new(3));
+        let proposal_view = View::new(if matches!(case, ParentCase::Live) { 2 } else { 3 });
+        let participant = committee.config.leader(proposal_view);
+        let role = Role::Validator(participant);
         let application = MockApplication::new();
         application.pause_building();
         let mut node = NodeBuilder::new(seed, role, "updated_parent")
-            .network(Committee::<Bls<MinPk>>::builder(seed, 6).build(), oracle, 3)
+            .network(
+                Committee::<Bls<MinPk>>::builder(seed, 6).build(),
+                oracle,
+                participant.get() as usize,
+            )
             .attachments(Attachments {
                 application,
                 ..Attachments::default()
@@ -176,7 +193,7 @@ fn broadcast_parent_proposal(update_parent: bool) {
         context.sleep(Duration::from_millis(100)).await;
         assert_eq!(node.inspect().await.view(), View::new(2));
 
-        let updated = update_parent.then(|| {
+        let updated = matches!(case, ParentCase::Updated).then(|| {
             committee
                 .verifier
                 .assemble_vqc::<_, Sha256, _>(
@@ -201,18 +218,19 @@ fn broadcast_parent_proposal(update_parent: bool) {
             context.sleep(Duration::from_millis(100)).await;
         }
 
-        certificate_tx.send(
-            Recipients::One(node.me.clone()),
-            node.envelope(
-                CertificateMessage::<Bls<MinPk>, Sha256Digest>::Nullification(
-                    committee.nullification(View::new(2)),
-                ),
-            )
-            .encode(),
-            true,
-        );
-        // The proposal names its exact parent. A fuller certificate requires an attachment;
-        // the first broadcast already supplies the unchanged parent.
+        if proposal_view == View::new(3) {
+            // Forwarding the nullification retires the original V-QC broadcast.
+            certificate_tx.send(
+                Recipients::One(node.me.clone()),
+                node.envelope(
+                    CertificateMessage::<Bls<MinPk>, Sha256Digest>::Nullification(
+                        committee.nullification(View::new(2)),
+                    ),
+                )
+                .encode(),
+                true,
+            );
+        }
         let deadline = context.current() + Duration::from_secs(2);
         loop {
             let (_, bytes) = select! {
@@ -232,7 +250,7 @@ fn broadcast_parent_proposal(update_parent: bool) {
                     }
                     continue;
                 },
-                () = context.sleep_until(deadline) => panic!("the view-3 proposal never arrived"),
+                () = context.sleep_until(deadline) => panic!("the proposal for view {proposal_view} never arrived"),
             };
             let envelope = Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
                 bytes,
@@ -242,16 +260,17 @@ fn broadcast_parent_proposal(update_parent: bool) {
             let ConsensusMessage::Proposal { block, parent } = envelope.into_payload() else {
                 continue;
             };
-            if block.view() != View::new(3) {
+            if block.view() != proposal_view {
                 continue;
             }
             let published = published.expect("a view-1 V-QC was published");
             let Some(updated) = &updated else {
                 assert_eq!(block.block().parent(), published.id::<Sha256>());
-                assert!(
-                    parent.is_none(),
-                    "the exact broadcast parent must be omitted"
-                );
+                if matches!(case, ParentCase::Live) {
+                    assert!(parent.is_none(), "the exact broadcast is still live");
+                } else {
+                    assert_eq!(parent.as_deref(), Some(&published));
+                }
                 break;
             };
             let parent = parent.expect("the fuller parent must accompany the proposal");
