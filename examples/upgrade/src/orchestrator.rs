@@ -8,25 +8,25 @@
 //! standard to coding at `A`:
 //!
 //! ```text
-//!   same marshal:   enter(e + 1) -> swap engine -> acknowledge last block of e
+//!   same marshal    enter(e + 1) -> swap engine -> acknowledge last block of e
 //!
-//!   e + 1 = A:      acknowledge last block of e (standard marshal syncs processed = H)
-//!                        |
-//!                        v
-//!                   coding_marshal.set_anchor(anchor(B_H))   durable anchor at H, closes epoch e
-//!                        |
-//!                        v
-//!                   epochs.name(e + 1, era)                  disk + coding marshal's schedule
-//!                        |
-//!                        v
-//!                   register peer sets -> start engine(e + 1) -> stop engine(e)
+//!   e + 1 = A       acknowledge B_H -> standard syncs processed H
+//!                                      |
+//!                                      v
+//!                   start coding with Start::Anchor(anchor(B_H))
+//!                                      |
+//!                                      v
+//!                   sync epoch A -> name A in the coding schedule
+//!                                      |
+//!                                      v
+//!                   register peer sets -> start engine(A) -> stop engine(e)
 //! ```
 //!
-//! Acknowledging the boundary block on the standard marshal before naming `e + 1` in the coding
-//! marshal's schedule keeps delivery to the application in height order across the switch: the
-//! standard marshal has no verifier for `e + 1`, and the coding marshal cannot verify or deliver
-//! `e + 1` until `e` is durable on disk. Across a crash, each marshal delivers a block at least
-//! once, so a restart may deliver again a block whose acknowledgement was not yet durable.
+//! Standard verifies only epochs before A. Coding starts after standard has durably processed
+//! H and delivers from H + 1, so the application sees consecutive heights across the switch.
+//! On restart, standard still holds B_H. Coding opens with the same anchor and resumes above
+//! its own durable processed height. Either marshal can redeliver a block if the node stopped
+//! before its acknowledgement reached disk.
 //!
 //! # Peer Sets
 //!
@@ -42,6 +42,8 @@
 //! A node that restarts therefore accepts the same suites as one that kept running, and peers
 //! that are behind still reach it.
 
+#[cfg(test)]
+use crate::tests::Cut;
 use crate::{
     application::{Application, CodingApplication},
     config::{Dissemination, IO_BUFFER_SIZE, MAILBOX_SIZE},
@@ -50,7 +52,7 @@ use crate::{
     lift::{Certificates, Lift},
     types::{
         Block, Certificate, CodingBlock, CodingCommitment, CodingMarshal, CodingScheme, Committee,
-        Digest, Provider, PublicKey, StandardMarshal, Verifier,
+        Digest, EncodedCodingBlock, Provider, PublicKey, StandardMarshal, Verifier,
     },
 };
 use commonware_actor::{
@@ -81,11 +83,14 @@ use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, Storage, buffer::paged::CacheRef, spawn_cell,
     utils::reschedule,
 };
+#[cfg(test)]
+use commonware_utils::channel::oneshot;
 use commonware_utils::{
-    Acknowledgement as _, NZDuration, acknowledgement::Exact, channel::mpsc, vec::NonEmptyVec,
+    Acknowledgement as _, NZDuration, acknowledgement::Exact, channel::mpsc, futures::OptionFuture,
+    vec::NonEmptyVec,
 };
 use rand_core::CryptoRng;
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tracing::{debug, info, warn};
 
 /// Application wrapper for `marshal::standard` epochs.
@@ -123,8 +128,7 @@ type Backup = mpsc::Receiver<(Channel, Message<PublicKey>)>;
 
 /// Finalized block metadata delivered by either marshal, with the acknowledgement it waits for.
 pub struct Finalized {
-    boundary: Boundary,
-    dissemination: Dissemination,
+    height: Height,
     acknowledgement: Exact,
 }
 
@@ -151,12 +155,7 @@ impl Reporter for StandardMailbox {
             return Feedback::Ok;
         };
         self.sender.enqueue(Finalized {
-            boundary: Boundary {
-                height: block.height(),
-                standard: Some(block.digest()),
-                timestamp: block.inner().timestamp,
-            },
-            dissemination: Dissemination::Standard,
+            height: block.height(),
             acknowledgement,
         })
     }
@@ -176,12 +175,7 @@ impl Reporter for CodingMailbox {
             return Feedback::Ok;
         };
         self.sender.enqueue(Finalized {
-            boundary: Boundary {
-                height: block.height(),
-                standard: None,
-                timestamp: block.inner().timestamp,
-            },
-            dissemination: Dissemination::Coding,
+            height: block.height(),
             acknowledgement,
         })
     }
@@ -210,11 +204,8 @@ pub struct Config<E: Clock + Metrics + Storage> {
     /// Application wrapper given to `Dissemination::Standard` engines.
     pub standard_application: StandardAutomaton<E>,
 
-    /// Coding marshal that orders finalized blocks for `Dissemination::Coding` epochs.
-    pub coding_marshal: CodingMarshal,
-
-    /// Application wrapper given to `Dissemination::Coding` engines.
-    pub coding_application: CodingAutomaton<E>,
+    #[cfg(test)]
+    pub(crate) pause: Option<(Cut, oneshot::Sender<()>)>,
 
     /// Page cache of the engine journals.
     pub page_cache: CacheRef,
@@ -246,16 +237,6 @@ impl Drop for Active {
     }
 }
 
-/// Summary of an epoch boundary block needed to derive and anchor the next epoch.
-struct Boundary {
-    height: Height,
-
-    /// Digest of the block if the standard marshal delivered it. A coding epoch starts from
-    /// the block the coding marshal holds at `height`.
-    standard: Option<Digest>,
-    timestamp: u64,
-}
-
 /// Runs the consensus engine of the current epoch, as the [module docs](self) describe.
 pub struct Actor<E>
 where
@@ -270,8 +251,9 @@ where
     entries: Entries,
     standard_marshal: StandardMarshal,
     standard_application: StandardAutomaton<E>,
-    coding_marshal: CodingMarshal,
-    coding_application: CodingAutomaton<E>,
+    coding: Option<(CodingMarshal, CodingAutomaton<E>)>,
+    #[cfg(test)]
+    pause: Option<(Cut, oneshot::Sender<()>)>,
     page_cache: CacheRef,
     partition_prefix: String,
 }
@@ -298,8 +280,9 @@ where
                 entries: config.entries,
                 standard_marshal: config.standard_marshal,
                 standard_application: config.standard_application,
-                coding_marshal: config.coding_marshal,
-                coding_application: config.coding_application,
+                coding: None,
+                #[cfg(test)]
+                pause: config.pause,
                 page_cache: config.page_cache,
                 partition_prefix: config.partition_prefix,
             },
@@ -308,49 +291,142 @@ where
         )
     }
 
-    /// Starts the orchestrator on the vote, certificate, and resolver channels.
-    pub fn start<S, R>(
+    #[cfg(test)]
+    async fn pause_at(&mut self, cut: Cut) {
+        if let Some((_, reached)) = self.pause.take_if(|(at, _)| *at == cut) {
+            reached.send(()).expect("test must wait for the handoff");
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Starts the orchestrator. `start_coding` opens the coding marshal at the handoff.
+    pub fn start<S, R, F>(
         mut self,
         votes: (S, R),
         certificates: (S, R),
         resolver: (S, R),
+        start_coding: impl FnOnce(Arc<EncodedCodingBlock>) -> F + Send + 'static,
     ) -> Handle<()>
     where
         S: Sender<Name = PublicKey>,
         R: Receiver<Name = PublicKey>,
+        F: Future<Output = (CodingMarshal, CodingAutomaton<E>, Handle<()>)> + Send + 'static,
     {
-        spawn_cell!(self.context, self.run(votes, certificates, resolver))
+        spawn_cell!(
+            self.context,
+            self.run(votes, certificates, resolver, start_coding)
+        )
     }
 
-    /// Enters the epoch the marshals have reached, then moves to the next epoch each time the
-    /// active marshal delivers the last block of the current one.
-    async fn run<S, R>(mut self, votes: (S, R), certificates: (S, R), resolver: (S, R))
-    where
+    async fn run<S, R, F>(
+        mut self,
+        votes: (S, R),
+        certificates: (S, R),
+        resolver: (S, R),
+        start_coding: impl FnOnce(Arc<EncodedCodingBlock>) -> F + Send,
+    ) where
         S: Sender<Name = PublicKey>,
         R: Receiver<Name = PublicKey>,
+        F: Future<Output = (CodingMarshal, CodingAutomaton<E>, Handle<()>)> + Send,
     {
+        // Resume at the first height the standard marshal has yet to process.
         let mut channels = self.channels(votes, certificates, resolver);
         let epocher = self.network.plan.epocher();
+        let mut next = self
+            .standard_marshal
+            .get_processed()
+            .await
+            .map_or(Height::zero(), |position| position.height().next());
+        let mut start_coding = Some(start_coding);
+        let mut coding_handle = OptionFuture::default();
+        let mut active: Active;
+        let mut acknowledgement: Option<Exact> = None;
+        let mut starts_here = true;
+        loop {
+            // Both a live handoff and a restart reach the same durable standard boundary.
+            let mut epoch = epocher
+                .containing(next)
+                .expect("epocher covers every height")
+                .epoch();
+            if self.network.plan.dissemination(epoch) == Dissemination::Coding
+                && let Some(start) = start_coding.take()
+            {
+                let height = next.previous().expect("coding follows a standard epoch");
+                let Some(block) = self.standard_marshal.get_block(height).await else {
+                    warn!(%height, "standard boundary unavailable");
+                    return;
+                };
+                let anchor = self
+                    .network
+                    .coding_anchor(block.digest(), height, block.inner().timestamp)
+                    .await;
+                #[cfg(test)]
+                self.pause_at(Cut::BeforeAnchor).await;
+                let (marshal, application, handle) = start(anchor).await;
+                #[cfg(test)]
+                self.pause_at(Cut::AfterAnchor).await;
+                let Some(processed) = marshal.get_processed().await else {
+                    warn!("coding marshal stopped before reporting progress");
+                    return;
+                };
+                epoch = epocher
+                    .containing(processed.height().next())
+                    .expect("epocher covers every height")
+                    .epoch();
+                self.coding = Some((marshal, application));
+                coding_handle.replace(handle);
+            }
 
-        // Enter the epoch of the first block the node has not processed across both marshals.
-        // On a fresh node, the standard marshal has not yet processed height zero while the
-        // coding marshal starts anchored at height zero, so start in epoch zero.
-        let std_processed = self.standard_marshal.get_processed().await;
-        let coding_processed = self.coding_marshal.get_processed().await;
-        let epoch = std_processed.map_or_else(Epoch::zero, |std_pos| {
-            let latest = coding_processed.map_or_else(
-                || std_pos.height(),
-                |coding_pos| std_pos.height().max(coding_pos.height()),
-            );
-            epocher
-                .containing(latest.next())
-                .expect("epocher must cover every height")
-                .epoch()
-        });
-        let Some(mut active) = self.enter(epoch, None, &epocher, &mut channels).await else {
-            return;
-        };
+            // Replace the engine before acknowledging a boundary within the same marshal.
+            let Some(engine) = self
+                .enter(epoch, starts_here, &epocher, &mut channels)
+                .await
+            else {
+                return;
+            };
+            active = engine;
+            starts_here = false;
+            if let Some(ack) = acknowledgement.take() {
+                ack.acknowledge();
+            }
 
+            // At the handoff, drain the standard acknowledgement before opening coding.
+            let last = epocher.last(epoch).expect("epocher covers every epoch");
+            let Some(ack) = self
+                .run_epoch(
+                    &epocher,
+                    &mut active,
+                    &mut channels,
+                    &mut coding_handle,
+                    last,
+                )
+                .await
+            else {
+                return;
+            };
+            if self.network.plan.dissemination(epoch.next()) != active.dissemination {
+                #[cfg(test)]
+                self.pause_at(Cut::BeforeAck).await;
+                ack.acknowledge();
+                if !self.wait_standard_processed(last).await {
+                    return;
+                }
+            } else {
+                acknowledgement = Some(ack);
+            }
+            next = last.next();
+        }
+    }
+
+    /// Returns the last block's acknowledgement when the epoch finishes.
+    async fn run_epoch<S: Sender<Name = PublicKey>>(
+        &mut self,
+        epocher: &FixedEpocher,
+        active: &mut Active,
+        channels: &mut Channels<S>,
+        coding_handle: &mut OptionFuture<Handle<()>>,
+        last: Height,
+    ) -> Option<Exact> {
         select_loop! {
             self.context,
             on_stopped => {
@@ -360,13 +436,17 @@ where
                 debug!("vote channel closed, stopping orchestrator");
                 break;
             } => {
-                self.hint(&epocher, &active, subchannel, from);
+                self.hint(epocher, active, subchannel, from);
             },
             Some((subchannel, (from, _))) = channels.certificate_backup.recv() else {
                 debug!("certificate channel closed, stopping orchestrator");
                 break;
             } => {
-                self.hint(&epocher, &active, subchannel, from);
+                self.hint(epocher, active, subchannel, from);
+            },
+            result = &mut *coding_handle => {
+                warn!(?result, "coding marshal stopped, stopping orchestrator");
+                break;
             },
             result = &mut active.handle => {
                 warn!(epoch = %active.epoch, ?result, "engine stopped, stopping orchestrator");
@@ -376,11 +456,14 @@ where
                 debug!("mailbox closed, stopping orchestrator");
                 break;
             } => {
-                if !self.finalized(finalized, &epocher, &mut active, &mut channels).await {
-                    break;
+                assert!(finalized.height <= last, "marshal skipped the epoch boundary");
+                if finalized.height == last {
+                    return Some(finalized.acknowledgement);
                 }
+                finalized.acknowledgement.acknowledge();
             },
         }
+        None
     }
 
     /// Starts the muxers that split each channel by epoch.
@@ -447,31 +530,9 @@ where
             "peer is ahead, fetching the end of the epoch"
         );
         let targets = NonEmptyVec::new(from);
-        match active.dissemination {
-            Dissemination::Standard => self.standard_marshal.hint_finalized(boundary, targets),
-            Dissemination::Coding => self.coding_marshal.hint_finalized(boundary, targets),
-        }
-    }
-
-    /// Reads the finalized boundary block at `height` from the marshal that owns `dissemination`.
-    async fn boundary(&self, dissemination: Dissemination, height: Height) -> Option<Boundary> {
-        match dissemination {
-            Dissemination::Standard => {
-                let block = self.standard_marshal.get_block(height).await?;
-                Some(Boundary {
-                    height: block.height(),
-                    standard: Some(block.digest()),
-                    timestamp: block.inner().timestamp,
-                })
-            }
-            Dissemination::Coding => {
-                let block = self.coding_marshal.get_block(height).await?;
-                Some(Boundary {
-                    height: block.height(),
-                    standard: None,
-                    timestamp: block.inner().timestamp,
-                })
-            }
+        match &self.coding {
+            None => self.standard_marshal.hint_finalized(boundary, targets),
+            Some((marshal, _)) => marshal.hint_finalized(boundary, targets),
         }
     }
 
@@ -481,91 +542,17 @@ where
         loop {
             match self.standard_marshal.get_processed().await {
                 Some(position) if position.height() >= height => return true,
-                None if self
-                    .boundary(Dissemination::Standard, height)
-                    .await
-                    .is_none() =>
-                {
-                    return false;
-                }
+                None if self.standard_marshal.get_block(height).await.is_none() => return false,
                 _ => reschedule().await,
             }
         }
     }
 
-    /// Handles a finalized block and returns whether the orchestrator keeps running.
-    async fn finalized<S>(
-        &mut self,
-        finalized: Finalized,
-        epocher: &FixedEpocher,
-        active: &mut Active,
-        channels: &mut Channels<S>,
-    ) -> bool
-    where
-        S: Sender<Name = PublicKey>,
-    {
-        let last = epocher
-            .last(active.epoch)
-            .expect("epocher must cover every epoch");
-        assert!(
-            finalized.boundary.height <= last,
-            "marshal must deliver the last block of epoch {} before a later one",
-            active.epoch
-        );
-        if finalized.boundary.height != last {
-            finalized.acknowledgement.acknowledge();
-            return true;
-        }
-
-        let next_epoch = active.epoch.next();
-        let next_dissemination = self.network.plan.dissemination(next_epoch);
-
-        if next_dissemination != active.dissemination {
-            // Drain the boundary acknowledgement on the standard marshal before opening the next
-            // epoch on the coding marshal, so neither marshal can race the other across a crash.
-            finalized.acknowledgement.acknowledge();
-            if !self.wait_standard_processed(last).await {
-                return false;
-            }
-            let Some(next) = self
-                .enter(
-                    next_epoch,
-                    Some((finalized.dissemination, finalized.boundary)),
-                    epocher,
-                    channels,
-                )
-                .await
-            else {
-                return false;
-            };
-            *active = next;
-            return true;
-        }
-
-        // Same marshal: start the next engine before acknowledging the boundary block.
-        let Some(next) = self
-            .enter(
-                next_epoch,
-                Some((finalized.dissemination, finalized.boundary)),
-                epocher,
-                channels,
-            )
-            .await
-        else {
-            return false;
-        };
-        *active = next;
-        finalized.acknowledgement.acknowledge();
-        true
-    }
-
-    /// Anchors the coding marshal if the epoch is its first, names the epoch in [Epochs],
-    /// registers its peer sets, and starts its Simplex engine. `delivered` is the last block of
-    /// the epoch before, or `None` when the node starts in `epoch`.
+    /// Names the epoch, registers its peer sets, and starts its Simplex engine.
     async fn enter<S>(
         &mut self,
         epoch: Epoch,
-        delivered: Option<(Dissemination, Boundary)>,
+        starts_here: bool,
         epocher: &FixedEpocher,
         channels: &mut Channels<S>,
     ) -> Option<Active>
@@ -573,74 +560,18 @@ where
         S: Sender<Name = PublicKey>,
     {
         let plan = self.network.plan;
-        let starts_here = delivered.is_none();
-        let (prev_dissemination, boundary) = match delivered {
-            Some(pair) => pair,
-            None => match epoch.previous() {
-                None => {
-                    let genesis = Block::genesis();
-                    (
-                        Dissemination::Standard,
-                        Boundary {
-                            height: genesis.height,
-                            standard: Some(genesis.digest()),
-                            timestamp: genesis.timestamp,
-                        },
-                    )
-                }
-                Some(previous) => {
-                    let prev_dissemination = plan.dissemination(previous);
-                    let parent_height = epocher
-                        .last(previous)
-                        .expect("epocher must cover every epoch");
-                    let Some(boundary) = self.boundary(prev_dissemination, parent_height).await
-                    else {
-                        warn!(%epoch, "marshal stopped before the epoch started");
-                        return None;
-                    };
-                    (prev_dissemination, boundary)
-                }
-            },
-        };
-
         let era = plan.era(epoch);
         let dissemination = era.dissemination();
-
-        // Find the block the engine of a coding epoch starts from. In the first coding epoch it
-        // is an anchor, installed before the epoch is named in the schedule of the coding
-        // marshal so the marshal never accepts certificates for `epoch` before its processed
-        // floor reaches `boundary.height`. Later it is the last block of the epoch before.
-        let coding_floor: Option<CodingCommitment> = match (prev_dissemination, dissemination) {
-            (Dissemination::Standard, Dissemination::Standard) => None,
-            (Dissemination::Coding, Dissemination::Standard) => {
-                unreachable!("the plan never returns to the standard marshal")
-            }
-            (Dissemination::Standard, Dissemination::Coding) => {
-                let parent = boundary
-                    .standard
-                    .expect("the standard marshal delivered the boundary");
-                let anchor = self
-                    .network
-                    .coding_anchor(parent, boundary.height, boundary.timestamp)
-                    .await;
-                let floor = anchor.commitment();
-                if !self.coding_marshal.set_anchor(anchor).await {
-                    warn!(%epoch, "coding marshal stopped while installing anchor");
-                    return None;
-                }
-                Some(floor)
-            }
-            (Dissemination::Coding, Dissemination::Coding) => {
-                let Some(parent) = self.coding_marshal.get_block(boundary.height).await else {
-                    warn!(%epoch, "coding marshal stopped before floor read");
-                    return None;
-                };
-                Some(parent.commitment())
-            }
-        };
+        let parent = epoch
+            .previous()
+            .map(|previous| epocher.last(previous).expect("epocher covers every epoch"));
 
         // Persist the epoch's era before starting its engine.
         self.epochs.name(epoch, era).await;
+        #[cfg(test)]
+        if dissemination == Dissemination::Coding {
+            self.pause_at(Cut::AfterName).await;
+        }
 
         // Register the peer sets of the epoch in the order `Plan::peer_sets` returns them. A
         // node that starts here tracks nothing yet, so it registers every set it would track
@@ -662,13 +593,24 @@ where
         //
         // The hash that orders the leaders of the epoch is that of the marshal's blocks:
         // SHA-256 under the standard marshal and BLAKE3 under the coding marshal.
-        let started = match (era.committee(), coding_floor) {
+        let coding = match &self.coding {
+            Some((marshal, application)) => {
+                let block = marshal
+                    .get_block(parent.expect("coding follows standard"))
+                    .await?;
+                Some((block.commitment(), application))
+            }
+            None => None,
+        };
+        let started = match (era.committee(), coding) {
             (Committee::Classical, None) => {
+                let floor = match parent {
+                    Some(height) => self.standard_marshal.get_block(height).await?.digest(),
+                    None => Block::genesis().digest(),
+                };
                 self.engine::<Sha256, _, _, _, _>(
                     epoch,
-                    boundary
-                        .standard
-                        .expect("the standard marshal delivered the boundary"),
+                    floor,
                     self.schemes.classical.clone(),
                     Certificate::Classical,
                     self.standard_application.clone(),
@@ -676,35 +618,35 @@ where
                 )
                 .await
             }
-            (Committee::MlDsa, Some(floor)) => {
+            (Committee::MlDsa, Some((floor, application))) => {
                 self.engine::<Blake3, _, _, _, _>(
                     epoch,
                     floor,
                     self.schemes.ml_dsa.clone(),
                     Certificate::MlDsa,
-                    self.coding_application.clone(),
+                    application.clone(),
                     channels,
                 )
                 .await
             }
-            (Committee::FnDsa, Some(floor)) => {
+            (Committee::FnDsa, Some((floor, application))) => {
                 self.engine::<Blake3, _, _, _, _>(
                     epoch,
                     floor,
                     self.schemes.fn_dsa.clone(),
                     Certificate::FnDsa,
-                    self.coding_application.clone(),
+                    application.clone(),
                     channels,
                 )
                 .await
             }
-            (Committee::Rekeyed, Some(floor)) => {
+            (Committee::Rekeyed, Some((floor, application))) => {
                 self.engine::<Blake3, _, _, _, _>(
                     epoch,
                     floor,
                     self.schemes.rekeyed.clone(),
                     Certificate::Rekeyed,
-                    self.coding_application.clone(),
+                    application.clone(),
                     channels,
                 )
                 .await
