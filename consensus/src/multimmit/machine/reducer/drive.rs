@@ -158,9 +158,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     pub(super) fn drive_finality_component(&mut self) -> WorkResult<S, H::Digest> {
         let mut capabilities = Capabilities::new();
-        if let Some(view) = self.floor_resolution_view() {
+        if let Some((view, requirement)) = self.floor_resolution() {
+            // A probe still in flight from a previous view also covers this turn.
             self.resolution.floor_probe_view = self.durable.state.view;
-            if let Some(job) = self.request_resolution(view)? {
+            if let Some(job) = self.request_proof(view, requirement)? {
                 capabilities.push(Capability::Resolver(ResolverCommand::Resolve(job)));
             }
         }
@@ -401,7 +402,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     pub(super) fn drive_view_component(&mut self, budget: &mut Budget) -> WorkResult<S, H::Digest> {
         let mut capabilities = self.views.take_capabilities();
         if let Some(view) = self.gap_request() {
-            if self.resolution.requirement(view) == Some(ViewRequirement::Exit) {
+            if matches!(
+                self.resolution.requirement(view),
+                Some(ViewRequirement::Exit | ViewRequirement::FloorProbe)
+            ) {
                 self.cancel_resolution(view);
             }
             if let Some(job) = self.request_proof(view, ViewRequirement::Nullification)? {
@@ -696,26 +700,31 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// that view, so it asks for the current view: its own store cannot answer, and any peer whose
     /// finality passed that view serves a covering L-QC. It probes until the resolution lands,
     /// even while a local aggregate is pending, because that aggregate may wait on verification
-    /// work the node cannot complete while stranded. A node whose finality floor trails its view
-    /// by more than the future-view horizon exited those views on V-QCs or nullifications without
-    /// settling their leaders; it asks for the view after the floor once per view advance, and
-    /// skips the probe while a pool of its own already reached finality above the floor, since
-    /// that aggregate settles the same view without a round trip. One request per view is
-    /// outstanding at a time because the resolution index admits one job per view.
-    fn floor_resolution_view(&self) -> Option<View> {
+    /// work the node cannot complete while stranded.
+    ///
+    /// Otherwise probe once per view when the floor lags beyond the future-view horizon
+    /// or an ordinary chain has run out of carry room. An aggregate already assembling
+    /// locally can advance the floor without a round trip.
+    fn floor_resolution(&self) -> Option<(View, ViewRequirement)> {
         let floor = self.signing_floor_view();
         if self.finality.signing_floor_candidate(floor).is_some() {
             return None;
         }
         if self.stranded() {
-            return Some(self.durable.state.view);
+            return Some((self.durable.state.view, ViewRequirement::Exit));
         }
-        let next = floor.get().checked_add(1).map(View::new)?;
-        let horizon = self.profile.resources().max_future_view_distance();
-        let lagging = self.durable.state.view.get().saturating_sub(floor.get()) > horizon
-            && self.resolution.floor_probe_view < self.durable.state.view
-            && !self.finality.assembling_above(floor);
-        lagging.then_some(next)
+        let current = self.durable.state.view;
+        let lagging = current.get().saturating_sub(floor.get())
+            > self.profile.resources().max_future_view_distance();
+        let blocked = self.durable.carry_full && !self.profile.codec().closing(current);
+        if !(lagging || blocked)
+            || self.resolution.floor_probe_view >= current
+            || self.finality.assembling_above(floor)
+        {
+            return None;
+        }
+        let next = View::new(floor.get().checked_add(1)?);
+        Some((next, ViewRequirement::FloorProbe))
     }
 
     pub(crate) fn next_finality_floor_change(&self) -> Option<Change<S, H::Digest>> {
@@ -885,7 +894,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     /// Returns whether the machine still needs evidence crossing the requested view.
     pub(super) fn resolution_needed(&self, view: View) -> bool {
-        !self.has_exit_for(view) || self.floor_resolution_view() == Some(view)
+        !self.has_exit_for(view) || self.floor_resolution() == Some((view, ViewRequirement::Exit))
     }
 
     fn has_exit_for(&self, view: View) -> bool {
@@ -906,6 +915,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         match requirement {
             ViewRequirement::Nullification => self.gap_request() == Some(view),
             ViewRequirement::Exit => self.resolution_needed(view),
+            // The per-view throttle limits issuance, not the lifetime of a slow fetch.
+            ViewRequirement::FloorProbe => view > self.signing_floor_view(),
         }
     }
 

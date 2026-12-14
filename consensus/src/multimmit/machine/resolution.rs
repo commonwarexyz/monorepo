@@ -84,11 +84,14 @@ impl SequenceId for ResolutionId {
     }
 }
 
-/// Evidence that can satisfy a view request. A covering L-QC supersedes either need.
+/// Why we need a view proof. A covering L-QC satisfies every request.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ViewRequirement {
     Exit,
     Nullification,
+    /// Ask a peer for its floor using the ordinary exit query. A peer behind
+    /// that floor may return an exact exit, ending this view's probe.
+    FloorProbe,
 }
 
 impl ViewRequirement {

@@ -3,6 +3,8 @@
 //! A [`ViewProof`](crate::multimmit::types::ViewProof) shows how a view ended: a V-QC or a
 //! nullification of that view, or an L-QC finalizing a view at or above it. The machine asks for
 //! an exit to leave a view, or specifically a nullification to validate a skipped view.
+//! A floor probe bypasses local exact exits and asks a peer for its view proof.
+//! A peer with a covering L-QC always serves it first.
 //! The resolver only moves bytes; the machine verifies and admits every proof.
 //!
 //! # Request flow

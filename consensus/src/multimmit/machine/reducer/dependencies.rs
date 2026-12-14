@@ -547,7 +547,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
         match artifact.as_ref() {
             Artifact::Nullification(certificate) => {
-                self.cancel_resolution(certificate.view());
+                if self.resolution.requirement(certificate.view())
+                    != Some(ViewRequirement::FloorProbe)
+                {
+                    self.cancel_resolution(certificate.view());
+                }
             }
             Artifact::Vqc(certificate) => {
                 if self.resolution.requirement(certificate.view()) == Some(ViewRequirement::Exit) {
