@@ -5369,7 +5369,8 @@ pub fn bounded_floor_recovery<H: TestHarness>() {
         let provider = ConstantProvider::new(schemes[0].clone());
         let [_, two, three, four] = finalized_chain::<H, 4>(&schemes);
         // A cached certificate for this block would restore the tip on restart.
-        seed_uncached_block::<H>(&context.child("seed"), PREFIX, &three.0).await;
+        let seed_context = context.child("seed");
+        seed_uncached_block::<H>(&seed_context, PREFIX, &three.0).await;
         let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
         let application = Application::manual_ack();
         let marshal = start_actor::<H, _, _, _>(

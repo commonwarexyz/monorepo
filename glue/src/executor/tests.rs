@@ -1377,7 +1377,8 @@ fn join_progress_tracks_the_recorded_target_until_restart() {
 
         // A restart begins at the newest persisted target without another peer reply.
         parts.adder.reach = Reach::Target;
-        let (_executor, mut inbox, mailbox) = parts.start(&context.child("restarted")).await;
+        let restarted_context = context.child("restarted");
+        let (_executor, mut inbox, mailbox) = parts.start(&restarted_context).await;
         let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(1));
         checkpoints
             .restore(&mut context, &schemes[0], &Sequential)
