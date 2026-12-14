@@ -142,7 +142,7 @@ jobs:
   # and fails unless every coverage partition succeeded.
   Upload:
     name: Upload
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     needs: Coverage
     if: always()
     steps:
