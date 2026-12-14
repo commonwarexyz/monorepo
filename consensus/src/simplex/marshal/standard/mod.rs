@@ -1201,10 +1201,10 @@ mod tests {
     #[case::inline(PhantomData::<InlineHarness>)]
     #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_set_anchor_advances_floor_and_keeps_history<H: TestHarness>(
+    fn test_standard_start_anchor_advances_floor_and_keeps_history<H: TestHarness>(
         #[case] _harness: PhantomData<H>,
     ) {
-        harness::set_anchor_advances_floor_and_keeps_history::<H>();
+        harness::start_anchor_advances_floor_and_keeps_history::<H>();
     }
 
     #[rstest]
@@ -1231,10 +1231,10 @@ mod tests {
     #[case::inline(PhantomData::<InlineHarness>)]
     #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_conflicting_set_anchor_keeps_processed_height<H: TestHarness>(
+    fn test_standard_conflicting_start_anchor_keeps_processed_height<H: TestHarness>(
         #[case] _harness: PhantomData<H>,
     ) {
-        harness::conflicting_set_anchor_keeps_processed_height::<H>();
+        harness::conflicting_start_anchor_keeps_processed_height::<H>();
     }
 
     #[rstest]
