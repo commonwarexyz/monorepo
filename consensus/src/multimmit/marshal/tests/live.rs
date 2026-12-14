@@ -5,9 +5,10 @@ use crate::{
     Reporter as _,
     multimmit::{
         fuzz::ByteSchedule,
-        marshal::{Error, Key, OutputIndex, wire},
+        marshal::{Error, Key, wire},
         types::Activity,
     },
+    types::OutputIndex,
 };
 use commonware_codec::EncodeSize as _;
 use commonware_cryptography::Sha256;

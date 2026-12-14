@@ -4,11 +4,11 @@ use super::harness::*;
 use crate::{
     Reporter as _,
     multimmit::{
-        marshal::{Error, OutputIndex},
+        marshal::Error,
         testing::metric_total,
         types::{Activity, BlockRef, DigestedLeader, Extension, Position, VoteBody},
     },
-    types::Height,
+    types::{Height, OutputIndex},
 };
 use commonware_cryptography::Sha256;
 use commonware_parallel::Sequential;
@@ -1637,5 +1637,63 @@ fn payment_stream_matches_across_nodes_and_rejects_changed_order_on_restart() {
             harness.try_start(1).await,
             Err(crate::multimmit::marshal::OpenError::Ordering)
         ));
+    });
+}
+
+#[test]
+fn engine_neutral_floors_install_at_the_floor_index() {
+    use crate::marshal::{Floors, Ledger};
+
+    runner(14).start(|context| async move {
+        let mut harness = Harness::new(context, 14, 2).await;
+        harness.start(0).await;
+        harness.script.certify([2, 1]);
+        harness.script.certify([1, 2]);
+        let holder = harness.mailbox(0);
+        for view in 0..2 {
+            harness.script.stage(&holder, view).await;
+            harness.script.prove(&holder, view);
+        }
+        let total = harness.script.ordered().len() as u64;
+        harness
+            .wait_progress(0, |progress| progress.acknowledged.get() == total)
+            .await;
+
+        let first = harness.script.views[0].ordered().len() as u64;
+        let (index, floor) = loop {
+            if let Some(found) = Floors::floor_at(&holder, OutputIndex::new(first))
+                .await
+                .unwrap()
+            {
+                break found;
+            }
+            harness.settle(Duration::from_millis(10)).await;
+        };
+        assert_eq!(index.get(), first);
+
+        // Pruning below the next index keeps that floor servable, and every output after it.
+        Ledger::prune(&holder, OutputIndex::new(first + 1))
+            .await
+            .unwrap();
+        let (pruned, kept) = Floors::floor_at(&holder, OutputIndex::new(first + 1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((pruned, &kept), (index, &floor));
+        for block in harness.script.views[1].ordered() {
+            let held = holder.get_block(block.reference()).await.unwrap();
+            assert_eq!(held.as_deref(), Some(block.as_ref()));
+        }
+
+        // A fresh node installs the served floor and resumes after the same index, then rejects
+        // it once installed, as stale.
+        harness.start(1).await;
+        let follower = harness.mailbox(1);
+        assert_eq!(
+            Floors::install(&follower, floor.clone()).await.unwrap(),
+            Some(index)
+        );
+        assert_eq!(Floors::install(&follower, floor).await.unwrap(), None);
+        assert_eq!(Ledger::ack_window(&follower), follower.max_pending_acks());
     });
 }

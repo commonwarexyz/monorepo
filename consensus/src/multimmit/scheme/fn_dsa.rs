@@ -34,10 +34,13 @@ pub mod da {
 
 /// FN-DSA nullifications at `2f+1`.
 pub mod nullify {
-    use crate::multimmit::scheme::{Namespace, NullifyFaults, NullifySubject};
+    use crate::multimmit::{
+        faults::N5f1Nullification,
+        scheme::{Namespace, NullifySubject},
+    };
     use commonware_cryptography_fn_dsa::impl_certificate_fn_dsa;
 
-    impl_certificate_fn_dsa!(NullifySubject, Namespace, NullifyFaults);
+    impl_certificate_fn_dsa!(NullifySubject, Namespace, N5f1Nullification);
 }
 
 /// The FN-DSA suite over identities `P` and FN-DSA parameter set `V`.
