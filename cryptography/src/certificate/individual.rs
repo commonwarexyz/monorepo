@@ -37,7 +37,7 @@ use std::{collections::BTreeSet, sync::Arc};
 /// The `verify_*` methods check signatures one by one. When `K::PublicKey` implements
 /// [`BatchVerifier`], callers can also choose the `verify_*_batch` methods to check signatures
 /// in one batch.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Generic<P: Array, K: Signer, N: Namespace> {
     /// Participants in the committee.
     pub participants: BiMap<P, K::PublicKey>,
@@ -45,6 +45,15 @@ pub struct Generic<P: Array, K: Signer, N: Namespace> {
     pub signer: Option<(Participant, K)>,
     /// Pre-computed namespace(s) for this subject type.
     pub namespace: N,
+}
+
+impl<P: Array, K: Signer, N: Namespace> fmt::Debug for Generic<P, K, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Generic")
+            .field("participants", &self.participants)
+            .field("signer", &self.signer_index())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
@@ -172,7 +181,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         Verification::new(verified, invalid.into_iter().collect())
     }
 
-    /// Assembles a certificate from a non-empty collection of attestations.
+    /// Assembles a certificate with signatures in signer index order.
     pub fn assemble<S, I>(
         &self,
         attestations: NonEmpty<I>,
@@ -181,7 +190,40 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         S: Scheme<Signature = K::Signature>,
         I: Iterator<Item = Attestation<S>>,
     {
-        assemble(self.participants.keys(), attestations)
+        let participants = self.participants();
+
+        // Cap the initial reservation at the committee size because the caller controls
+        // the iterator's size hint.
+        let attestations = attestations.into_iter();
+        let mut entries = Vec::with_capacity(attestations.size_hint().0.min(participants.len()));
+
+        // Collect each signer and its decoded signature in one pass over the attestations.
+        for Attestation { signer, signature } in attestations {
+            participants
+                .key(signer)
+                .ok_or(AssemblyError::UnknownSigner(signer))?;
+            let signature = signature
+                .get()
+                .cloned()
+                .ok_or(AssemblyError::MalformedSignature(signer))?;
+            entries.push((signer, signature));
+        }
+
+        // Sort by signer index so the signatures follow the bitmap's iteration order.
+        entries.sort_by_key(|(signer, _)| *signer);
+
+        // Reject duplicate signers and require a quorum of distinct participants.
+        let signers = Signers::try_from((participants, entries.iter().map(|(signer, _)| *signer)))?
+            .require(participants.quorum::<S::Faults>())?;
+
+        // Store decoded signatures. Keeping a deferred Lazy would also keep its input
+        // buffer alive for the lifetime of the certificate.
+        let signatures = entries
+            .into_iter()
+            .map(|(_, signature)| Lazy::from(signature))
+            .collect();
+
+        Ok(Certificate::new(signers, signatures))
     }
 
     /// Verifies a certificate by checking each signature individually.
@@ -426,51 +468,6 @@ where
             strategy,
         )
     }
-}
-
-/// Assembles individual signatures in signer index order.
-pub(crate) fn assemble<P, S, I>(
-    participants: &Set<P>,
-    attestations: NonEmpty<I>,
-) -> Result<Certificate<S::Signature>, AssemblyError>
-where
-    P: Ord,
-    S: Scheme,
-    S::Signature: Signature,
-    I: Iterator<Item = Attestation<S>>,
-{
-    // Cap the initial reservation at the committee size because the caller controls
-    // the iterator's size hint.
-    let attestations = attestations.into_iter();
-    let mut entries = Vec::with_capacity(attestations.size_hint().0.min(participants.len()));
-
-    // Collect each signer and its decoded signature in one pass over the attestations.
-    for Attestation { signer, signature } in attestations {
-        participants
-            .key(signer)
-            .ok_or(AssemblyError::UnknownSigner(signer))?;
-        let signature = signature
-            .get()
-            .cloned()
-            .ok_or(AssemblyError::MalformedSignature(signer))?;
-        entries.push((signer, signature));
-    }
-
-    // Sort by signer index so the signatures follow the bitmap's iteration order.
-    entries.sort_by_key(|(signer, _)| *signer);
-
-    // Reject duplicate signers and require a quorum of distinct participants.
-    let signers = Signers::try_from((participants, entries.iter().map(|(signer, _)| *signer)))?
-        .require(participants.quorum::<S::Faults>())?;
-
-    // Store decoded signatures. Keeping a deferred Lazy would also keep its input
-    // buffer alive for the lifetime of the certificate.
-    let signatures = entries
-        .into_iter()
-        .map(|(_, signature)| Lazy::from(signature))
-        .collect();
-
-    Ok(Certificate::new(signers, signatures))
 }
 
 /// Immutable payload shared by a [`Certificate`] and its clones.
@@ -2130,6 +2127,17 @@ macro_rules! certificate_tests {
 #[cfg(any(test, feature = "mocks"))]
 #[doc(hidden)]
 pub use certificate_tests;
+
+#[test]
+fn generic_debug_requires_only_scheme_bounds() {
+    fn assert_debug<T: fmt::Debug>() {}
+
+    fn check<P: Array, K: Signer, N: Namespace>() {
+        assert_debug::<Generic<P, K, N>>();
+    }
+
+    check::<crate::ed25519::PublicKey, crate::ed25519::PrivateKey, Vec<u8>>();
+}
 
 // Exercise the shared batch certificate tests over a second BatchVerifier key type.
 #[cfg(all(test, feature = "bls12381"))]
