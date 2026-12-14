@@ -408,6 +408,7 @@ pub fn test_traced(attr: TokenStream, item: TokenStream) -> TokenStream {
                     }
                 }
 
+                // Build the test subscriber and register its dispatcher.
                 let subscriber = Registry::default()
                     .with(
                         ::tracing_subscriber::fmt::layer()
