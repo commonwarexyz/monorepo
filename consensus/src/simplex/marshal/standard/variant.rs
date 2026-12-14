@@ -9,11 +9,14 @@ use crate::{
         ancestry::BlockProvider,
         core::{Buffer, CheckPayload, CommitmentFallback, ExpectedCommitment, Mailbox, Variant},
     },
-    types::Round,
+    types::{Epoch, Round},
 };
 use commonware_broadcast::{Broadcaster as _, buffered};
 use commonware_codec::{Codec, Error as CodecError, Input, Read};
-use commonware_cryptography::{Digested, Digestible, certificate::Verifier};
+use commonware_cryptography::{
+    Digested, Digestible,
+    certificate::{Provider, Scoped, Verifier},
+};
 use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
 use commonware_utils::{Array, channel::oneshot};
@@ -107,14 +110,16 @@ where
     }
 }
 
-/// The payload of a standard certificate is the digest of its block, which no verifier can
-/// contradict. The check reads nothing, so it holds for every verifier type.
-impl<B, S> CheckPayload<S> for Standard<B>
+/// A standard payload is a block digest. Checking it needs no committee information.
+impl<B, S: Verifier> CheckPayload<S> for Standard<B>
 where
     B: Block + Codec,
 {
-    fn check_payload(_verifier: &S, _payload: Self::Commitment) -> bool {
-        true
+    fn payload_check(
+        provider: &impl Provider<Scope = Epoch, Verifier = S>,
+        epoch: Epoch,
+    ) -> Option<(Scoped<S>, impl FnOnce(Self::Commitment) -> bool)> {
+        Some((provider.scoped(epoch)?, |_| true))
     }
 }
 

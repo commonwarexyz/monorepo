@@ -1719,10 +1719,9 @@ where
                 });
             }
             Key::Notarized { round } => {
-                // The payload check below reads the epoch's own verifier, so a
-                // verify-only scope counts as unavailable and the key is
-                // retired without crediting or blaming its source.
-                let Some(verifier) = self.provider.verifier(round.epoch()) else {
+                // Capture the scope once. The provider may retire it before the batch runs.
+                let Some((scoped, check_payload)) = V::payload_check(&self.provider, round.epoch())
+                else {
                     debug!(
                         ?round,
                         floor = %self.floor.processed_height(),
@@ -1731,32 +1730,23 @@ where
                     response.send_lossy(Outcome::Ignored);
                     return self;
                 };
-                let certificate_codec_config = verifier.certificate_codec_config();
-                let Ok(notarization) =
-                    Notarization::read_cfg(&mut value, &certificate_codec_config)
-                else {
-                    response.send_lossy(Outcome::Invalid);
-                    return self;
-                };
 
-                // The resolver key binds this response to `round`; a certificate for any other
-                // round is a bad response even if it decodes correctly.
-                if notarization.round() != round {
+                // The resolver requested this exact round. Coding also checks the
+                // commitment against the epoch roster.
+                let cfg = scoped.certificate_codec_config();
+                if let Ok(notarization) = Notarization::read_cfg(&mut value, &cfg)
+                    && notarization.round() == round
+                    && check_payload(notarization.proposal.payload)
+                {
+                    delivers.push(PendingVerification::Notarized {
+                        scoped,
+                        notarization,
+                        block: value,
+                        response,
+                    });
+                } else {
                     response.send_lossy(Outcome::Invalid);
-                    return self;
                 }
-
-                // The payload must be valid under the epoch's verifier.
-                if !V::check_payload(verifier.as_ref(), notarization.proposal.payload) {
-                    response.send_lossy(Outcome::Invalid);
-                    return self;
-                }
-                delivers.push(PendingVerification::Notarized {
-                    scoped: Scoped::full(verifier),
-                    notarization,
-                    block: value,
-                    response,
-                });
             }
         }
         self

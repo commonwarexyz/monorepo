@@ -11,7 +11,7 @@ use commonware_consensus::{
     },
     types::Epoch,
 };
-use commonware_cryptography::certificate::{Provider, Roster, Verifier};
+use commonware_cryptography::certificate::{Provider, Roster, ScopeCfg as _, Verifier};
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Receiver, Recipients, Sender};
 use commonware_parallel::Strategy;
@@ -167,7 +167,7 @@ where
     /// its [`Proposal`].
     ///
     /// Returns `Ok(None)` for a request, for a finalization below the minimum epoch, and for an
-    /// epoch with no known verifier. Returns an error if the message is malformed.
+    /// epoch with no known verifier or decoder. Returns an error if the message is malformed.
     fn decode_finalization(
         &self,
         mut message: impl Buf,
@@ -183,8 +183,15 @@ where
         let Some(scoped) = self.provider.scoped(proposal.epoch()) else {
             return Ok(None);
         };
-        let certificate =
-            S::Certificate::decode_cfg(&mut message, &scoped.certificate_codec_config())?;
+
+        // A missing local decoder says nothing about the peer's certificate.
+        let Ok(cfg) = scoped
+            .certificate_codec_config()
+            .for_scope(proposal.epoch())
+        else {
+            return Ok(None);
+        };
+        let certificate = S::Certificate::decode_cfg(&mut message, &cfg)?;
         Ok(Some(Finalization {
             proposal,
             certificate,

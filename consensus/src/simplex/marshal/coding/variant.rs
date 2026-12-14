@@ -13,13 +13,13 @@ use crate::{
         },
         types::Context,
     },
-    types::{Round, coding::Commitment},
+    types::{Epoch, Round, coding::Commitment},
 };
 use commonware_codec::{Codec, Decode as _, Error as CodecError, Input, Read};
 use commonware_coding::{Config as CodingConfig, Scheme as CodingScheme};
 use commonware_cryptography::{
     Committable, Digested, Digestible, Hasher,
-    certificate::{Roster, Verifier},
+    certificate::{Provider, Roster, Scoped, Verifier},
 };
 use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
@@ -170,10 +170,17 @@ where
     N: Array,
     S: Roster,
 {
-    fn check_payload(roster: &S, payload: Self::Commitment) -> bool {
+    fn payload_check(
+        provider: &impl Provider<Scope = Epoch, Verifier = S>,
+        epoch: Epoch,
+    ) -> Option<(Scoped<S>, impl FnOnce(Self::Commitment) -> bool)> {
+        let roster = provider.verifier(epoch)?;
         let n_participants = u16::try_from(roster.participants().len())
             .expect("roster must have at most 2^16-1 participants");
-        payload.config() == coding_config_for_participants(n_participants)
+        let config = coding_config_for_participants(n_participants);
+        Some((Scoped::full(roster), move |payload: Self::Commitment| {
+            payload.config() == config
+        }))
     }
 }
 

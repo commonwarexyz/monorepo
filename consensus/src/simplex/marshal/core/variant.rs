@@ -12,9 +12,15 @@
 //! mechanisms, though it is required that the digest can be extracted from the commitment
 //! for lookup purposes.
 
-use crate::{Block, types::Round};
+use crate::{
+    Block,
+    types::{Epoch, Round},
+};
 use commonware_codec::{Codec, Error as CodecError, Input, Read};
-use commonware_cryptography::{Digest, Digested, Digestible};
+use commonware_cryptography::{
+    Digest, Digested, Digestible,
+    certificate::{Provider, Scoped, Verifier},
+};
 use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
 use commonware_utils::{Array, channel::oneshot};
@@ -132,17 +138,16 @@ pub trait Variant: Clone + Send + Sync + 'static {
 
 /// A [`Variant`] that checks the payload of a certificate with a verifier of type `S`.
 ///
-/// Each variant asks the verifier of an epoch for exactly what its check reads:
+/// Each variant obtains the scope it needs from the provider.
 ///
 /// ```text
-///   variant    the payload must                       read from the verifier
-///   standard   (nothing, it is the block digest)      nothing, so any `S` does
-///   coding     use the coding of the committee size   the roster, so `S` is a `Roster`
+///   variant    provider lookup   payload check
+///   standard   scoped(epoch)     the block digest needs no committee information
+///   coding     verifier(epoch)   the coding config must match the roster size
 /// ```
 ///
-/// Marshal requires this of its variant for the type its provider serves. A standard marshal
-/// runs on a provider of values that only verify. A coding marshal on such a provider does not
-/// compile:
+/// A standard marshal runs on a provider of values that only verify. A coding marshal
+/// also needs a roster.
 ///
 /// ```
 /// # use commonware_consensus::{
@@ -156,10 +161,10 @@ pub trait Variant: Clone + Send + Sync + 'static {
 /// # };
 /// # use commonware_codec::Codec;
 /// # use commonware_coding::ReedSolomon;
-/// # use commonware_cryptography::{Sha256, certificate::Scoped, ed25519::PublicKey};
+/// # use commonware_cryptography::{Sha256, certificate::{Scoped, Verifier}, ed25519::PublicKey};
 /// # type Coded<B> = Coding<B, ReedSolomon<Sha256>, Sha256, PublicKey>;
 /// # type Payload<B> = Commitment<B, ReedSolomon<Sha256>, Sha256>;
-/// fn checks<V: CheckPayload<S>, S>() {}
+/// fn checks<V: CheckPayload<S>, S: Verifier>() {}
 ///
 /// // A scope verifies and hides its roster.
 /// fn standard<B: Block + Codec>() {
@@ -184,18 +189,22 @@ pub trait Variant: Clone + Send + Sync + 'static {
 /// # };
 /// # use commonware_codec::Codec;
 /// # use commonware_coding::ReedSolomon;
-/// # use commonware_cryptography::{Sha256, certificate::Scoped, ed25519::PublicKey};
+/// # use commonware_cryptography::{Sha256, certificate::{Scoped, Verifier}, ed25519::PublicKey};
 /// # type Coded<B> = Coding<B, ReedSolomon<Sha256>, Sha256, PublicKey>;
 /// # type Payload<B> = Commitment<B, ReedSolomon<Sha256>, Sha256>;
-/// fn checks<V: CheckPayload<S>, S>() {}
+/// fn checks<V: CheckPayload<S>, S: Verifier>() {}
 ///
 /// fn coding<B: CertifiableBlock<Context = Context<Payload<B>, PublicKey>> + Codec>() {
 ///     checks::<Coded<B>, Scoped<Scheme<PublicKey>>>();
 /// }
 /// ```
-pub trait CheckPayload<S>: Variant {
-    /// Validates the payload of a certificate with the verifier of its epoch.
-    fn check_payload(verifier: &S, payload: Self::Commitment) -> bool;
+pub trait CheckPayload<S: Verifier>: Variant {
+    /// Captures the verifier and payload check for one notarization. Returns `None` if the
+    /// provider lacks the epoch state needed to judge the response.
+    fn payload_check(
+        provider: &impl Provider<Scope = Epoch, Verifier = S>,
+        epoch: Epoch,
+    ) -> Option<(Scoped<S>, impl FnOnce(Self::Commitment) -> bool)>;
 }
 
 /// A buffer for block storage and retrieval, abstracting over different
