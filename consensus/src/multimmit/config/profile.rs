@@ -88,6 +88,22 @@ const SKIP_TIMEOUT_VIEWS: u32 = 5;
 /// View timeouts in the longest publication retry backoff.
 pub(crate) const RETRY_CEILING_VIEWS: u32 = 2;
 
+/// Default per-chain horizon above the durable safe ordered tip for ordinary carry ledger entries
+/// in finite epochs, measured in pipeline windows.
+const DEFAULT_CARRY_HORIZON_PIPELINES: usize = 8;
+
+/// Smallest default per-chain carry horizon when unset, in heights.
+const MIN_DEFAULT_CARRY_HORIZON: usize = 64;
+
+/// Returns the default per-chain ordinary carry horizon for `codec`.
+fn default_carry_horizon(codec: CodecConfig) -> NonZeroUsize {
+    let scaled = codec
+        .pipeline_window()
+        .saturating_mul(DEFAULT_CARRY_HORIZON_PIPELINES)
+        .max(MIN_DEFAULT_CARRY_HORIZON);
+    NonZeroUsize::new(scaled).expect("default carry horizon is non-zero")
+}
+
 /// Returns how far above `chain`'s certified frontier a producer block or data-availability vote
 /// is admitted: [`HEIGHT_WINDOW_PIPELINES`] of the chain's own pipeline windows. A chain outside
 /// the epoch takes the largest window of any chain.
@@ -227,6 +243,13 @@ pub struct Tuning {
     /// below `view_timeout`, and should be far enough below it that peers receive the proposal
     /// before they time out the view.
     pub min_view_duration: Option<Duration>,
+    /// Greatest height lead above each ordinary chain's durable safe ordered tip that this
+    /// validator may reserve for new DA voting or block production in a finite epoch.
+    ///
+    /// Payment chains and open-ended epochs are unaffected. `None` derives a default from the
+    /// epoch's pipeline window (at least 64 heights). Lowering this limit across restarts fails
+    /// recovery if the stored carry ledger or journal suffix exceeds the new horizon.
+    pub carry_horizon: Option<NonZeroUsize>,
 }
 
 impl Tuning {
@@ -240,6 +263,7 @@ impl Tuning {
             max_artifact_bytes: None,
             skip_timeout: None,
             min_view_duration: None,
+            carry_horizon: None,
         }
     }
 
@@ -264,7 +288,7 @@ impl Tuning {
     /// artifact byte limit cannot admit every bounded protocol artifact.
     fn resolve<S: Scheme, D: Digest>(self, codec: CodecConfig) -> Result<ResolvedTuning, Error> {
         let max_artifact_bytes = artifact_byte_limit::<S, D>(codec, self.max_artifact_bytes)?;
-        Ok(ResolvedTuning::new(self, max_artifact_bytes))
+        Ok(ResolvedTuning::new(self, max_artifact_bytes, codec))
     }
 }
 
@@ -292,12 +316,14 @@ pub struct ResolvedTuning {
     pub(crate) skip_timeout: Option<Duration>,
     /// The least time a view this node leads runs before it proposes.
     pub(crate) min_view_duration: Option<Duration>,
+    /// Per-chain ordinary carry horizon in finite epochs.
+    pub(crate) carry_horizon: NonZeroUsize,
 }
 
 impl ResolvedTuning {
-    /// Resolves `tuning`'s early-timeout window, with `max_artifact_bytes` the resolved artifact
-    /// byte limit.
-    fn new(tuning: Tuning, max_artifact_bytes: NonZeroUsize) -> Self {
+    /// Resolves `tuning`'s derived limits against `codec`, with `max_artifact_bytes` the resolved
+    /// artifact byte limit.
+    fn new(tuning: Tuning, max_artifact_bytes: NonZeroUsize, codec: CodecConfig) -> Self {
         Self {
             proposal_policy: tuning.proposal_policy,
             view_timeout: tuning.view_timeout,
@@ -308,6 +334,9 @@ impl ResolvedTuning {
                 .skip_timeout
                 .or_else(|| tuning.view_timeout.checked_mul(SKIP_TIMEOUT_VIEWS)),
             min_view_duration: tuning.min_view_duration,
+            carry_horizon: tuning
+                .carry_horizon
+                .unwrap_or_else(|| default_carry_horizon(codec)),
         }
     }
 }
@@ -617,6 +646,12 @@ impl<D: Digest> Profile<D> {
             });
         }
 
+        protocol
+            .codec_config()
+            .chains()
+            .checked_mul(tuning.carry_horizon.get())
+            .ok_or(Error::Overflow)?;
+
         Ok(())
     }
 
@@ -646,7 +681,11 @@ impl<D: Digest> Profile<D> {
         tuning: Tuning,
         resources: ResourceLimits,
     ) -> Result<Self, Error> {
-        let tuning = ResolvedTuning::new(tuning, resources.max_artifact_bytes);
+        let tuning = ResolvedTuning::new(
+            tuning,
+            resources.max_artifact_bytes,
+            protocol.codec_config(),
+        );
         Self::validate(&protocol, role, tuning, resources)?;
         Ok(Self {
             protocol,
@@ -779,6 +818,45 @@ impl<D: Digest> Profile<D> {
     pub(crate) fn pinned_finality_pools(&self) -> usize {
         Self::required_pinned_finality_pools(self.tuning.view_retention, self.resources)
             .expect("validated finality retention fits usize")
+    }
+
+    /// Returns the per-chain ordinary carry horizon when this node validates a finite epoch, or
+    /// `None` for observers and open-ended epochs.
+    pub(crate) const fn carry_horizon(&self) -> Option<usize> {
+        if self.codec().closing_view().is_some() && matches!(self.role, Role::Validator(_)) {
+            Some(self.tuning.carry_horizon.get())
+        } else {
+            None
+        }
+    }
+
+    /// Returns whether `chain` is an ordinary chain tracked by the durable carry ledger.
+    pub(crate) fn ordinary_carry_chain(&self, chain: ChainId) -> bool {
+        self.carry_horizon().is_some()
+            && chain.index() < self.codec().chains()
+            && !self.protocol.payment_chain(chain)
+    }
+
+    /// Returns how many ordinary chains this profile tracks in its durable carry ledger.
+    pub(crate) fn ordinary_carry_chains(&self) -> usize {
+        if self.carry_horizon().is_none() {
+            return 0;
+        }
+        self.codec()
+            .chain_ids()
+            .filter(|chain| !self.protocol.payment_chain(*chain))
+            .count()
+    }
+
+    /// Returns this validator's own ordinary producer chain when the durable carry ledger tracks
+    /// it.
+    pub(crate) fn ordinary_producer_chain(&self) -> Option<ChainId> {
+        self.carry_horizon()?;
+        let Role::Validator(participant) = self.role else {
+            return None;
+        };
+        let chain = self.protocol.producer_chain(participant)?;
+        (!self.protocol.payment_chain(chain)).then_some(chain)
     }
 }
 

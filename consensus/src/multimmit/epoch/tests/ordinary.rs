@@ -16,7 +16,7 @@ fn carried_header_preserves_identity_and_rejects_foreign_availability() {
         &mut prior,
         Protocol::from_parameters(Arc::new(params), old.genesis().clone()).unwrap(),
     );
-    let ending = close_ordinary(&prior);
+    let ending = close_empty_ordinary(&prior);
     let old_slot = ChainId::new(0);
     let here = ChainId::new(1);
     let original = prior.transaction_header(old_slot, digest(b"original", 1));
@@ -78,18 +78,6 @@ fn carried_header_preserves_identity_and_rejects_foreign_availability() {
     );
 }
 
-fn close_ordinary(c: &Committee<Old>) -> Arc<Candidate<D>> {
-    let q = quorum(
-        c,
-        leader(c, 5),
-        &vec![empty_report(c); c.codec().view_quorum()],
-    );
-    Candidate::verify::<Sha256, _>(&c.config, &c.verifier, &q, &mut test_rng(), &Sequential)
-        .unwrap()
-        .finish()
-        .unwrap()
-}
-
 async fn seal_isolated_epoch(
     context: &deterministic::Context,
 ) -> (Committee<Old>, Arc<Candidate<D>>, Vec<Sealed<D>>) {
@@ -115,6 +103,7 @@ async fn seal_isolated_epoch(
     };
     let old_context = context.child("old");
     let mut old = Cluster::from_committee(&old_context, options, c.clone()).await;
+    old.set_checkpoint_interval(NonZeroU64::new(2).unwrap());
     let reports = RecordingReporter::default();
     old.launch(LaunchSpec::new(0).reporter(reports.clone()))
         .await;
@@ -125,8 +114,14 @@ async fn seal_isolated_epoch(
     old.await_ready(&old.all_nodes()).await;
     old.produce_once();
     old.wait_produced(&[0], 1, Duration::from_secs(5)).await;
+    let before = old.journal_sections(0).await;
     old.wait_view(&old.all_nodes(), View::new(9), Duration::from_secs(10))
         .await;
+    // Sealing must recover the producer reservation after journal pruning.
+    assert!(old.checkpoint_blobs(0).await > 0);
+    let after = old.journal_sections(0).await;
+    assert!(!before.is_empty());
+    assert!(before.iter().all(|section| !after.contains(section)));
     let closing = reports
         .activities()
         .into_iter()
@@ -160,6 +155,7 @@ async fn seal_isolated_epoch(
                 tuning: old.tuning(),
                 page_cache: CacheRef::new(paged::page_size(4096), NZUsize!(8)),
                 max_choices: NZUsize!(4),
+                max_bytes: NZUsize!(65536),
             },
             &ending,
         )
@@ -171,8 +167,9 @@ async fn seal_isolated_epoch(
         seal::bind::<_, Sha256, _>(
             context.child("reopen"),
             &old.partition_prefix(0),
-            &c.config,
-            &c.signers[0]
+            c.config.clone(),
+            &c.signers[0],
+            bind_limits(&c.config, &c.signers[0]),
         )
         .await,
         Err(crate::multimmit::OpenError::Sealed)
@@ -280,6 +277,14 @@ fn isolated_ordinary_producer_resumes_its_sealed_tail() {
             }));
             new.launch(LaunchSpec::new(i).transfer(seal).reporter(events.clone()))
                 .await;
+            if i == 0 {
+                // Reopen with only the successor's keys and partition before
+                // any other validator can certify the transferred block.
+                new.await_ready(&[i]).await;
+                new.crash(i).await;
+                new.launch(LaunchSpec::new(i).reporter(events.clone()))
+                    .await;
+            }
         }
         new.await_ready(&new.all_nodes()).await;
         new.wait_finalized_all(1, Duration::from_secs(15)).await;
@@ -364,7 +369,7 @@ fn a_rejoining_voter_keeps_its_ordinary_lock_across_an_absence() {
     open_ordinary(
         &mut middle,
         PriorParticipation::ImmediatePredecessor,
-        close_ordinary(&old),
+        close_empty_ordinary(&old),
     );
     let returning = PriorParticipation::with_returning(
         7,
@@ -372,23 +377,24 @@ fn a_rejoining_voter_keeps_its_ordinary_lock_across_an_absence() {
         [(Participant::new(6), Some(old.config.epoch()))],
     )
     .unwrap();
-    open_ordinary(&mut last, returning, close_ordinary(&middle));
+    open_ordinary(&mut last, returning, close_empty_ordinary(&middle));
 
     let name = old.identities.last().unwrap().as_ref();
     let slot = ChainId::new(0);
     let block = old.transaction_header(slot, digest(b"retained", 1));
     let key = (slot, block.height());
     let seal = Sealed {
-        epoch: old.config.epoch(),
-        signer: Bytes::copy_from_slice(name),
         producers: vec![Bytes::copy_from_slice(old.identities[0].as_ref())],
-        choices: BTreeMap::from([(key, block.digest::<Sha256>())]),
-        produced: BTreeMap::new(),
-        signed: BTreeMap::new(),
+        transfer: seal::Transfer {
+            epoch: old.config.epoch(),
+            signer: Bytes::copy_from_slice(name),
+            choices: BTreeMap::from([(key, block.digest::<Sha256>())]),
+            produced: BTreeMap::new(),
+        },
     };
     assert!(last.config.transfer_for(name).is_err());
     let mut wrong = seal.clone();
-    wrong.epoch = middle.config.epoch();
+    wrong.transfer.epoch = middle.config.epoch();
     assert!(last.config.clone().import(&wrong).is_err());
     let locked = last.config.import(&seal).unwrap();
     assert!(locked.transfer_for(name).unwrap().is_some());
@@ -409,11 +415,18 @@ fn a_rejoining_voter_keeps_its_ordinary_lock_across_an_absence() {
 fn an_offline_signer_can_seal_once_even_without_a_journal_entry() {
     deterministic::Runner::default().start(|context| async move {
         let c = ordinary(8, 6);
-        let ending = close_ordinary(&c);
+        let ending = close_empty_ordinary(&c);
         let signer = &c.signers[5];
         for (prefix, bound) in [("offline", false), ("interrupted", true)] {
-            let bind =
-                || seal::bind::<_, Sha256, _>(context.child("open"), prefix, &c.config, signer);
+            let bind = || {
+                seal::bind::<_, Sha256, _>(
+                    context.child("open"),
+                    prefix,
+                    c.config.clone(),
+                    signer,
+                    bind_limits(&c.config, signer),
+                )
+            };
             if bound {
                 bind().await.unwrap();
             }
@@ -427,12 +440,13 @@ fn an_offline_signer_can_seal_once_even_without_a_journal_entry() {
                         tuning: Tuning::default(),
                         page_cache: CacheRef::new(paged::page_size(4096), NZUsize!(8)),
                         max_choices: NZUsize!(4),
+                        max_bytes: NZUsize!(65536),
                     },
                     &ending,
                 )
             };
             let sealed = finish().await.unwrap();
-            assert!(sealed.choices.is_empty());
+            assert!(sealed.transfer.choices.is_empty());
             assert_eq!(sealed, finish().await.unwrap());
             assert!(matches!(
                 bind().await,

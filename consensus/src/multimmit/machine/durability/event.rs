@@ -357,6 +357,10 @@ pub enum TransitionReason {
     /// A DA vote does not extend its chain's durable safety height by one.
     #[error("DA vote does not extend the safe height")]
     DaHeight,
+    /// An ordinary DA vote or produced header exceeds the durable carry horizon above the safe
+    /// ordered tip.
+    #[error("ordinary signing choice exceeds the durable carry horizon")]
+    CarryHorizon,
     /// Chain state rejects the change.
     #[error("chain state rejects the change")]
     ChainState,
