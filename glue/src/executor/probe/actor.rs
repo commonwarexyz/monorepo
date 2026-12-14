@@ -350,6 +350,7 @@ where
         let message = match wire::Message::<S, B, F>::decode_cfg(message, &self.codec) {
             Ok(message) => message,
             Err(err) => {
+                self.repair.remove(&peer);
                 self.peers_blocked.inc();
                 commonware_p2p::block!(self.blocker, peer, ?err, "invalid probe message");
                 return;
@@ -399,6 +400,7 @@ where
                             .push(async move { (peer, verification.join().await.ok().flatten()) });
                     }
                     Err(reason) => {
+                        self.repair.remove(&peer);
                         self.peers_blocked.inc();
                         commonware_p2p::block!(self.blocker, peer, reason, "invalid checkpoint");
                     }

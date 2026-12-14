@@ -576,7 +576,7 @@ fn invalid_checkpoints_block_their_senders_and_unverifiable_ones_are_ignored() {
         // A block other than the certified one and a block at another height are invalid. A
         // certificate that does not verify may come from a validator set this node does not
         // know.
-        let mut misnamed = validators.checkpoint(4, 40, None);
+        let mut misnamed = validators.checkpoint(4, 40, Some(2));
         misnamed.block = digested(Executed {
             height: misnamed.block.height(),
             value: 41,
@@ -596,13 +596,15 @@ fn invalid_checkpoints_block_their_senders_and_unverifiable_ones_are_ignored() {
 
         // Three faults are tolerated, so the sample waits for a fourth valid reply, and checks
         // every other one meanwhile.
-        let sample = validators.sampler.sample();
+        let sample = validators.sampler.sample_at(Some(OutputIndex::new(5)));
         let fourth = async {
             context.sleep(Duration::from_millis(250)).await;
             validators.sources[7].set(validators.checkpoint(2, 20, None));
         };
         let (sampled, ()) = futures::join!(sample, fourth);
-        assert_eq!(sampled.unwrap().certificate.item.height, Height::new(2));
+        let sampled = sampled.unwrap();
+        assert_eq!(sampled.certificate.item.height, Height::new(2));
+        assert!(sampled.floors.is_empty());
         let mut blocked = validators.blocked_by_first().await;
         blocked.sort();
         let mut expected = validators.participants[1..3].to_vec();
