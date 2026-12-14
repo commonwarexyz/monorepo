@@ -9,6 +9,7 @@ use commonware_consensus::{
     multimmit::{
         epoch::Error,
         marshal::handoff::{Delivery, Handoff},
+        types::ChainId,
     },
 };
 use commonware_cryptography::{
@@ -26,9 +27,8 @@ type Reader = bls12381_threshold::CertificateVerifier<MinSig>;
 const CLOSING: Epoch = Epoch::new(7);
 const NS: &[u8] = b"_COMMONWARE_GLUE_CHECKPOINT_HANDOFF_TEST";
 
-fn base() -> (Authority<Reader>, (Executed, Bytes)) {
+fn checkpoint(block: Executed) -> (Authority<Reader>, (Executed, Bytes)) {
     let f = bls12381_threshold::fixture::<MinSig, _>(&mut test_rng(), NS, 4);
-    let block = Executed::new(0, 10);
     let item = Item {
         epoch: Epoch::new(5),
         height: block.height(),
@@ -60,7 +60,7 @@ async fn open(context: Context) -> Pin<Context, Executed> {
 #[test]
 fn disjoint_successor_recovers_an_older_checkpoint_and_the_selected_empty_boundary() {
     let fixture = committee::Fixture::new();
-    let (authority, pair) = base();
+    let (authority, pair) = checkpoint(Executed::new(0, 10));
     let ((mut epochs, pair), recovery) =
         Runner::default().start_and_recover(|mut context| async move {
             let pins = open(context.child("pins")).await;
@@ -158,7 +158,7 @@ fn invalid_offers_cannot_reserve_a_candidate() {
     Runner::default().start(|mut context| async move {
         let fixture = committee::Fixture::new();
         let candidate = &fixture.candidate;
-        let (mut authority, pair) = base();
+        let (mut authority, pair) = checkpoint(Executed::new(0, 10));
         let mut pins = open(context.child("pins")).await;
         let mut altered = pair.clone();
         altered.0 = Executed::new(0, 11);
@@ -258,5 +258,71 @@ fn before_the_first_checkpoint_genesis_requires_full_replay_custody() {
             })
             .unwrap();
         pins.destroy().await.unwrap();
+    });
+}
+
+#[test]
+fn only_eligible_offers_can_set_the_first_pin() {
+    Runner::default().start(|mut context| async move {
+        let fixture = committee::Fixture::new();
+        let old = &fixture.old;
+        let mut tips = old.config.genesis().tips().to_vec();
+        tips[0] = old
+            .transaction_header(ChainId::new(0), Digest::from([11; 32]))
+            .block_ref::<Sha256>();
+        let candidate = committee::candidate(old, tips);
+        let base = Executed::new(0, 10);
+        let (newer_authority, newer) = checkpoint(Executed::child(&base, 11));
+        let (base_authority, base) = checkpoint(base);
+        let mut pins = open(context.child("pins")).await;
+        let empty = Pin::open(context.child("empty"), "control".into(), CLOSING, (), 1024)
+            .await
+            .unwrap();
+        let mut certify =
+            async |pins: Pin<Context, Executed>, pair, authority: &Authority<Reader>| {
+                pins.certified(
+                    &candidate,
+                    pair,
+                    |_, _| Some(OutputIndex::zero()),
+                    authority,
+                    &mut context,
+                    &Sequential,
+                )
+                .await
+                .unwrap()
+            };
+
+        for authority in [
+            Authority {
+                heights: base_authority.heights.clone(),
+                verifier: newer_authority.verifier.clone(),
+                ..newer_authority
+            },
+            Authority {
+                interval: NonZeroU64::new(2).unwrap(),
+                heights: newer_authority.heights.clone(),
+                verifier: newer_authority.verifier.clone(),
+                ..newer_authority
+            },
+            Authority {
+                heights: newer_authority.heights.clone(),
+                verifier: Reader::new(
+                    b"_COMMONWARE_GLUE_CHECKPOINT_WRONG_AUTHORITY_TEST",
+                    *newer_authority.verifier.identity(),
+                ),
+                ..newer_authority
+            },
+        ] {
+            pins = certify(pins, newer.clone(), &authority).await;
+            assert!(pins.get().is_none());
+        }
+
+        // The same offer can pin the newer base under the correct authority.
+        let empty = certify(empty, newer.clone(), &newer_authority).await;
+        assert_eq!(empty.get(), Some(&(newer.0.clone(), Some(newer.1.clone()))));
+
+        let pins = certify(pins, base.clone(), &base_authority).await;
+        let pins = certify(pins, newer, &newer_authority).await;
+        assert_eq!(pins.get(), Some(&(base.0, Some(base.1))));
     });
 }

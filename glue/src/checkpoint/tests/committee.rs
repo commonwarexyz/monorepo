@@ -6,8 +6,8 @@ use commonware_consensus::{
         marshal::epochs::Epochs,
         mocks::{Committee, Ed25519, Fixture as _},
         types::{
-            CertificateId, ClosingReport, Extension, LeaderBlock, Lqc, Position, TipRecord,
-            VoteBody, genesis_history,
+            BlockRef, CertificateId, ClosingReport, Extension, LeaderBlock, Lqc, Position,
+            TipRecord, VoteBody, genesis_history,
         },
     },
     types::{Round, View},
@@ -32,16 +32,7 @@ impl Fixture {
                 .iter()
                 .all(|key| !next.identities.contains(key))
         );
-        let candidate = Candidate::verify::<Sha256, _>(
-            &old.config,
-            &old.verifier,
-            &closing(&old, None),
-            &mut test_rng(),
-            &Sequential,
-        )
-        .unwrap()
-        .finish()
-        .unwrap();
+        let candidate = candidate(&old, old.config.genesis().tips().to_vec());
         Self {
             old,
             next,
@@ -72,12 +63,32 @@ impl Fixture {
         let selected = Selected::verify::<Sha256, _>(
             &next.config,
             &next.verifier,
-            &closing(&next, Some(self.candidate.id())),
+            &closing(
+                &next,
+                Some(self.candidate.id()),
+                next.config.genesis().tips().to_vec(),
+            ),
             &mut test_rng(),
             &Sequential,
         )?;
         Ok((next, selected))
     }
+}
+
+pub(super) fn candidate(
+    committee: &Committee<Ed25519>,
+    tips: Vec<BlockRef<D>>,
+) -> Arc<Candidate<D>> {
+    Candidate::verify::<Sha256, _>(
+        &committee.config,
+        &committee.verifier,
+        &closing(committee, None, tips),
+        &mut test_rng(),
+        &Sequential,
+    )
+    .unwrap()
+    .finish()
+    .unwrap()
 }
 
 fn committee(epoch: u64) -> Committee<Ed25519> {
@@ -107,6 +118,7 @@ fn configure(committee: &mut Committee<Ed25519>) {
 fn closing(
     committee: &Committee<Ed25519>,
     predecessor: Option<CertificateId<D>>,
+    tips: Vec<BlockRef<D>>,
 ) -> Lqc<Ed25519, D> {
     let genesis = committee.config.genesis();
     let codec = committee.codec();
@@ -114,7 +126,7 @@ fn closing(
         Round::new(genesis.epoch(), View::new(1)),
         genesis.vqc(),
         predecessor,
-        TipRecord::at_tips(genesis_history::<Sha256>(genesis), genesis.tips().to_vec()).unwrap(),
+        TipRecord::at_tips(genesis_history::<Sha256>(genesis), tips).unwrap(),
         codec,
     )
     .unwrap();
