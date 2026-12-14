@@ -1,8 +1,15 @@
 //! A prunable cache for ordered data with index-based lookups.
 //!
-//! A [crate::journal::segmented::variable::Journal] stores frames in append order. The in-memory
-//! index maps each logical index to its frame's byte range in the section. Each map entry
-//! holds three 64-bit integers (index, start and end) plus the map's bookkeeping.
+//! [Cache] looks up items by index. Use [crate::archive::Archive] for lookups by key.
+//! A [crate::journal::segmented::variable::Journal] stores frames in append order. A read
+//! uses the frame's starting offset to locate the item directly.
+//!
+//! # Memory Overhead
+//!
+//! Each entry in the in-memory map holds three 64-bit integers (index, start and end)
+//! plus the map's bookkeeping. The end offset lets pruning retire a frame without reading it.
+//! Within the first retained section, the cache tracks one range per disjoint run of hidden
+//! frames after the first live frame.
 //!
 //! # Pruning
 //!

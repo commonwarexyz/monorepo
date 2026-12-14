@@ -20,8 +20,9 @@ impl PrunedPrefix {
         self.end
     }
 
-    /// Retire a nonempty record exactly once. Each neighbor can touch it at only one end.
+    /// Retire a nonempty record exactly once. Extents are disjoint and use half-open ranges.
     pub(crate) fn retire(&mut self, extent: Range<u64>) {
+        // Absorb the run on the right before extending the prefix or the run on the left.
         let end = self.pending.remove(&extent.end).unwrap_or(extent.end);
         if extent.start == self.end {
             self.end = end;
@@ -61,6 +62,7 @@ mod tests {
         assert!(prefix.retired(8));
         assert!(!prefix.retired(20));
 
+        // Closing the first gap makes the entire run evictable.
         prefix.retire(0..5);
         assert_eq!(prefix.end(), 20);
         assert!(prefix.pending.is_empty());

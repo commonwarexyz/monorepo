@@ -1199,7 +1199,7 @@ mod tests {
             assert!(store.get(0).await.unwrap().is_none());
             assert!(store.get(50).await.unwrap().is_none());
 
-            // Verify remaining data is still there
+            // Blob 1 stays on disk, but only indices from 150 onward are readable.
             assert!(!store.has(100));
             assert!(store.has(150));
             assert!(store.has(200));
@@ -1220,7 +1220,7 @@ mod tests {
             assert!(store.get(100).await.unwrap().is_none());
             assert!(store.get(150).await.unwrap().is_none());
 
-            // Verify remaining data
+            // Index 200 is hidden even though blob 2 is still present.
             assert!(!store.has(200));
             assert!(store.has(300));
             assert_eq!(store.get(200).await.unwrap(), None);
@@ -1267,7 +1267,7 @@ mod tests {
             assert!(!store.has(5));
             assert!(store.get(5).await.unwrap().is_none());
 
-            // Verify remaining data and gaps
+            // Gap queries skip the hidden index in the retained blob.
             assert!(!store.has(105));
             assert!(store.has(305));
 
@@ -1282,7 +1282,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_prune_no_op() {
+    fn test_prune_before_first_record() {
         // Initialize the deterministic context
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
@@ -1303,7 +1303,7 @@ mod tests {
             store = store.put(200, FixedBytes::new([200u8; 32])).await.unwrap();
             store = store.sync().await.unwrap();
 
-            // Try to prune before any data - should be no-op
+            // Raise the write floor below the first stored record.
             store = store.prune(50).await.unwrap();
 
             // Verify no data was actually pruned
@@ -1312,7 +1312,7 @@ mod tests {
             let buffer = context.encode();
             assert!(buffer.contains("pruned_total 0"));
 
-            // Try to prune exactly at blob boundary - should be no-op
+            // Advancing to the first record still removes no blobs.
             store = store.prune(100).await.unwrap();
 
             // Verify still no data pruned
@@ -1445,6 +1445,8 @@ mod tests {
                     store.get(100).await.unwrap(),
                     Some(FixedBytes::new([100; 32]))
                 );
+
+                // The first gap now ends at the restored index.
                 let (current_end, next_start) = store.next_gap(0);
                 assert!(current_end.is_none());
                 assert_eq!(next_start, Some(100));
@@ -1545,7 +1547,7 @@ mod tests {
             assert!(store.has(199));
             assert!(store.has(200));
 
-            // Prune just before next boundary (199) - should not prune blob 1
+            // Keep blob 1 for its last record and hide every earlier index.
             store = store.prune(199).await.unwrap();
             assert!(!store.has(100));
             assert!(store.has(199));

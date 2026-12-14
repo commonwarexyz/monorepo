@@ -489,6 +489,7 @@ fn fuzz(input: FuzzInput) {
                     handle.await.expect("baseline sync failed");
                     durable = durable.max(accepted.len());
                 }
+
                 // Puts below the live boundary leave no record for recovery.
                 if entry.index >= boundary {
                     accepted.push(entry.clone());

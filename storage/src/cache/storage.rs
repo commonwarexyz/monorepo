@@ -74,6 +74,7 @@ struct Inner<E: Storage + Metrics, V: CodecShared> {
 
     /// First allowed index, independent of the oldest section still on disk.
     oldest_allowed: u64,
+    /// Retired byte ranges in the section containing `oldest_allowed`.
     pruned: PrunedPrefix,
     indices: BTreeMap<u64, Range<u64>>,
     intervals: RMap,
@@ -197,20 +198,21 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
 
     /// See [Cache::prune].
     async fn prune(mut self: Box<Self>, min: u64) -> Result<Box<Self>, Error> {
+        // Compare indices before rounding so the boundary can advance within a section.
         if min <= self.oldest_allowed {
             return Ok(self);
         }
+
+        // Deleted sections need no further sync. Keep pending writes in the boundary section.
         let start = self.section(min);
         debug!(min, "pruning cache");
-
-        // Keep the boundary section's writes pending until they have been synced.
         if start > self.section(self.oldest_allowed) {
             (self.journal, _) = self.journal.prune(start).await?;
             self.pending = self.pending.split_off(&start);
             self.pruned = PrunedPrefix::default();
         }
 
-        // The append order can differ from index order. Only retire a complete byte prefix.
+        // Remove every hidden index. Track retired bytes only in the section we keep.
         while let Some(entry) = self.indices.first_entry()
             && *entry.key() < min
         {
@@ -219,10 +221,13 @@ impl<E: Storage + Metrics, V: CodecShared> Inner<E, V> {
                 self.pruned.retire(frame);
             }
         }
+
+        // Out-of-order puts can leave live frames between retired ones. Evict only the prefix.
         if self.pruned.end() > 0 {
             self.journal.prune_prefix(start, self.pruned.end())?;
         }
 
+        // Use the exact boundary for gap queries and late puts.
         self.intervals.remove(0, min - 1);
         self.oldest_allowed = min;
         let _ = self.items_tracked.try_set(self.indices.len());
@@ -329,9 +334,9 @@ impl<E: Storage + Metrics, V: CodecShared> Cache<E, V> {
         self.0.has(index)
     }
 
-    /// Hide indices below `min` until restart. The boundary never decreases.
-    /// Only whole sections are deleted, so reopening can expose earlier indices in the
-    /// first retained section.
+    /// Hide indices below `min` and ignore subsequent puts there until restart.
+    /// The boundary never decreases. Only whole sections are deleted, so reopening can
+    /// expose earlier indices in the first retained section.
     pub async fn prune(mut self, min: u64) -> Result<Self, Error> {
         self.0 = self.0.prune(min).await?;
         Ok(self)
@@ -339,9 +344,8 @@ impl<E: Storage + Metrics, V: CodecShared> Cache<E, V> {
 
     /// Store an item in the [Cache].
     ///
-    /// If the index already exists, put does nothing and returns. A put below the prune
-    /// floor is satisfied without storing: pruning declared that range obsolete, so nothing
-    /// is mutated and nothing below the floor is ever readable.
+    /// Puts at an occupied index or below the live prune boundary do nothing.
+    /// Reopening can expose an earlier value in a retained section.
     pub async fn put(mut self, index: u64, value: V) -> Result<Self, Error> {
         (self.0, _) = self.0.put(index, value).await?;
         Ok(self)
@@ -409,6 +413,8 @@ mod tests {
             let mut cache = Cache::<_, u64>::init(context.child("seed"), cfg.clone())
                 .await
                 .unwrap();
+
+            // Warm all three pages so a miss after pruning demonstrates eviction.
             for index in [1, 3, 2, 4, 5, 6] {
                 cache = cache.put(index, index).await.unwrap();
             }
@@ -422,6 +428,8 @@ mod tests {
             assert_eq!(cache.first(), Some(3));
             assert!(!cache.has(2));
             assert!(cache.0.journal.try_get_sync(0, 0).is_some());
+
+            // Hiding index 3 closes the gap before index 2. Index 4 keeps its page.
             cache = cache.prune(4).await.unwrap();
             assert!(cache.0.journal.try_get_sync(0, 0).is_none());
             assert!(cache.0.journal.try_get_sync(0, 30).is_some());
@@ -429,18 +437,24 @@ mod tests {
             assert!(cache.0.journal.try_get_sync(0, 20).is_none());
             assert!(cache.0.journal.try_get_sync(0, 40).is_some());
 
-            // Empty the visible section, append again, then recover its entire stored prefix.
+            // Empty the live range. A lower request cannot make a late put visible.
             cache = cache.prune(7).await.unwrap();
             cache = cache.prune(1).await.unwrap();
             cache = cache.put(0, 90).await.unwrap();
             assert_eq!(cache.first(), None);
+
+            // Append at the boundary, then delete the first section with a write pending in each.
             cache = cache.put(7, 70).await.unwrap();
             cache = cache.put(8, 80).await.unwrap();
             cache = cache.prune(8).await.unwrap();
             assert_eq!(cache.first(), Some(8));
+
+            // A partial prune keeps the second section's pending writes for sync and replay.
             cache = cache.put(9, 90).await.unwrap();
             cache = cache.prune(9).await.unwrap();
             cache.sync().await.unwrap();
+
+            // Reopening restores index 8 from the retained section.
             let cache = Cache::<_, u64>::init(context.child("reopen"), cfg)
                 .await
                 .unwrap();

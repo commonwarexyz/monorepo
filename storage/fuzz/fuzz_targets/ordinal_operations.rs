@@ -189,6 +189,7 @@ fn fuzz(input: FuzzInput) {
                     if let Some(ordinal) = store.take() {
                         boundary = boundary.max(*min);
                         store = Some(ordinal.prune(*min).await.expect("failed to prune store"));
+
                         // The caller commits only the live indices to its recovery bitmap.
                         expected_data.retain(|&index, _| index >= boundary);
                         synced_data.retain(|&index, _| index >= boundary);

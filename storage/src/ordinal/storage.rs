@@ -325,7 +325,8 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
     async fn put(mut self: Box<Self>, index: u64, value: V) -> Result<Box<Self>, Error> {
         self.puts.inc();
 
-        // A stored record is never rewritten in place, so a torn write cannot damage it.
+        // Hidden records can still be on disk. Reject writes there and at occupied indices
+        // so a torn overwrite cannot damage a stored record.
         if index < self.oldest_allowed || self.intervals.get(index).is_some() {
             return Ok(self);
         }
@@ -427,6 +428,7 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
 
     /// See [Ordinal::prune].
     async fn prune(mut self: Box<Self>, min: u64) -> Result<Box<Self>, Error> {
+        // A lower request must not admit writes to indices hidden by an earlier prune.
         if min <= self.oldest_allowed {
             return Ok(self);
         }

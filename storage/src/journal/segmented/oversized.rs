@@ -860,12 +860,12 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         Ok(journal)
     }
 
-    /// Reject sections below `min` in both journals until restart, even if none exist yet.
-    /// The floor never decreases. Returns true only when a section was removed.
+    /// Remove sections below `min` from both journals and reject access to them until restart.
+    /// The floor never decreases, even if no sections exist. Returns true only on removal.
     ///
-    /// Prunes index first, then glob. This order ensures crash safety:
-    /// - If crash after index prune but before glob: orphan data in glob (acceptable)
-    /// - If crash before index prune: no change, retry works
+    /// Tracked journals retire durable validation markers before deleting their sections.
+    /// Removing each index before its values keeps the prune from stranding a reference
+    /// to deleted bytes. Recovery discards any orphaned values.
     pub async fn prune(mut self, min: u64) -> Result<(Self, bool), Error> {
         // Remove and durably sync tracked floors before their section names can be deleted and
         // later reused.
@@ -884,6 +884,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
             self.tracking = Some(tracking);
         }
 
+        // Remove references before releasing the bytes they name.
         let index_pruned;
         (self.index, index_pruned) = self.index.prune(min).await?;
         let value_pruned;
@@ -891,7 +892,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         Ok((self, index_pruned || value_pruned))
     }
 
-    /// Only index records use the page cache. Values live in an uncached glob.
+    /// Evict complete index pages before `position`. Values live in an uncached glob.
     pub(crate) fn prune_prefix(&self, section: u64, position: u64) -> Result<(), Error> {
         self.index.prune_prefix(section, position)
     }
@@ -1053,7 +1054,9 @@ impl<E: Context, I: Record, V: CodecShared> Recovery<E, I, V> {
         if self.in_progress || self.interrupted || self.validation.failed {
             return Err(Error::ReplayFailed);
         }
-        // Publish the index only after every invalid value's index suffix is durably gone.
+
+        // Durably trim each index at its first invalid value before releasing value bytes.
+        // Stage the next markers only once both journals agree on the retained lengths.
         Pending {
             index: self
                 .index

@@ -232,6 +232,8 @@ fn fuzz(input: FuzzInput) {
                     if let Some(cache) = cache_opt.take() {
                         cache_opt = Some(cache.prune(min).await.expect("Prune should not error"));
 
+                        // Live queries respect the exact floor. Reopen can recover every
+                        // frame in the section containing it.
                         let section_min =
                             (min / input.config.items_per_blob) * input.config.items_per_blob;
                         pruned_min = pruned_min.max(min);

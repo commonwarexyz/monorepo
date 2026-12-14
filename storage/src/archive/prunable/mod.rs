@@ -34,15 +34,14 @@
 //! indices can be stored via [`crate::archive::MultiArchive::put_multi`].
 //!
 //! Keys may be stored at multiple indices with either put variant. A lookup by
-//! [`crate::archive::Identifier::Key`] may return any of the values at that key. Entries
-//! whose index has been pruned are never returned or reported as present, so a key matching
-//! both a pruned and a non-pruned entry resolves to the non-pruned entry.
+//! [`crate::archive::Identifier::Key`] may return any live value at that key. If the key
+//! appears on both sides of the prune boundary, only entries at or above it are candidates.
 //!
 //! ## Indexing
 //!
 //! Each retained `section` (selected by `section = index / items_per_section * items_per_section`
 //! to minimize the number of open blobs) holds the translated key of every record it stores, by
-//! journal position, and the first journal position of every index it stores, in a vector by
+//! journal position, and the first journal position of every live index, in a vector by
 //! offset from the section's start. The vector spans every offset up to the highest one stored,
 //! so a section costs `8` bytes per index from its start to its highest stored index whether or
 //! not the indices between are stored. Contiguous records cost `8` bytes each, while records
@@ -59,7 +58,7 @@
 //! Because a translated representation of a key is only ever stored in memory, it is possible (and
 //! expected) that two keys will eventually be represented by the same translated key. To handle
 //! this case, [Archive] must check the persisted form of all conflicting keys to ensure data from
-//! the correct key is returned. Every record whose translated key matches is a candidate, and its
+//! the correct key is returned. Each live record whose translated key matches is a candidate. Its
 //! stored key is compared before a value is read. Records that share a translated key, whether
 //! through conflicts or one key stored at many indices, occupy one run of the key table, so
 //! storing, pruning, and looking up such records each cost time linear in their number, and storing
@@ -71,13 +70,14 @@
 //!
 //! ## Memory Overhead
 //!
-//! Per retained record, [Archive] keeps `translated(key).len()` bytes and `8` bytes of position
-//! in its section (see [Indexing](#indexing) for sparse sections) and one key-table entry of
-//! `12` bytes per slot, where the table holds between three eighths and three quarters of a
-//! power-of-two number of slots. With a [Translator] that uses the first `8` bytes of a key,
-//! this is between `~32` and `~48` bytes per record depending on how full the key table is. The
-//! table never shrinks, so after a large prune its allocation reflects the most records retained
-//! at once rather than the current count.
+//! Each section stores one translated key per journal record and one `8`-byte position per
+//! index through its highest stored index, including gaps. A partial prune clears positions
+//! in place and keeps both vectors allocated.
+//!
+//! The key table holds one handle per live record and costs `12` bytes per allocated slot.
+//! With dense, unpruned, unique indices and `8`-byte translated keys, the total is about
+//! `32` to `48` bytes per record when the table is three eighths to three quarters full.
+//! The table never shrinks, so occupancy can fall below that range after pruning.
 //!
 //! ### MultiArchive Overhead
 //!
@@ -99,11 +99,14 @@
 //!
 //! ## Index Cleanup
 //!
-//! Pruning a `section` drops its in-memory state and removes its records' handles from the key
-//! table by the translated keys the section holds, so the index journal is never read and the
-//! table is never scanned. Removal shifts the following entries back, leaving no tombstones, so
-//! pruning never forces a rebuild and the table's allocation reflects the most records retained
-//! at once.
+//! A partial prune clears each hidden index's positions and removes all its key handles.
+//! The translated keys stay in journal order so live handles still point to the same slots.
+//! The section tracks disjoint runs of retired positions after the first live record.
+//!
+//! Dropping a whole section removes its remaining handles and frees its in-memory state.
+//! Both paths use the translated keys to find handles without reading the journal or scanning
+//! the table. Removal shifts following entries back, so pruning leaves no tombstones and
+//! never forces a table rebuild.
 //!
 //! # Read Path
 //!

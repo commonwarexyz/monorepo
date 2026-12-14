@@ -100,10 +100,9 @@ where
     }
 }
 
-/// Journal position of the first record stored at each index of a section, by offset from the
-/// section's start.
+/// First journal position of each live index, by offset from the section's start.
 ///
-/// The vector spans every offset up to the highest one present, so a section costs `8` bytes
+/// The vector spans every offset up to the highest one stored, so a section costs `8` bytes
 /// per index from its start to its highest stored index whether or not the indices between are
 /// stored. Records arrive in order in the common case, which keeps that proportional to the
 /// records themselves.
@@ -167,7 +166,7 @@ struct Section<K> {
     start: u64,
     /// Translated key of each record, by journal position.
     keys: Vec<K>,
-    /// First journal position of each index, by offset from `start`.
+    /// First journal position of each live index, by offset from `start`.
     positions: Positions,
 }
 
@@ -319,15 +318,16 @@ struct Inner<T: Translator, E: Context, K: Array, V: CodecShared> {
 
     /// First allowed index, including when its section still contains older records.
     oldest_allowed: u64,
+    /// Retired journal positions in the section containing `oldest_allowed`.
     pruned: PrunedPrefix,
 
     /// Translates keys and hashes their translated form for `keys`.
     translator: T,
 
-    /// Handles of every retained record (see [handle]) by the hash of its translated key.
+    /// Handles of every live record (see [handle]) by the hash of its translated key.
     keys: Table<u64>,
 
-    /// Retained sections, which hold each record's translated key and position.
+    /// Each section keeps translated keys in journal order so surviving handles stay valid.
     sections: Sections<T::Key>,
 
     /// Additional positions for indices that have more than one entry.
@@ -337,7 +337,7 @@ struct Inner<T: Translator, E: Context, K: Array, V: CodecShared> {
     /// Interval tracking for gap detection.
     intervals: RMap,
 
-    /// Number of indices with at least one record.
+    /// Number of indices with at least one live record.
     items: u64,
 
     // Metrics
@@ -603,22 +603,26 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
 
     /// See [Archive::prune].
     async fn prune(mut self: Box<Self>, min: u64) -> Result<Box<Self>, Error> {
+        // Compare indices before rounding so the boundary can advance within a section.
         if min <= self.oldest_allowed {
             return Ok(self);
         }
+
+        // Only crossing a section boundary releases index records, values and recovery markers.
         let start = self.section(min);
         let previous = self.section(self.oldest_allowed);
         debug!(min, "pruning archive");
-
-        // Only whole sections can release their storage and outstanding sync requests.
         let mut removed = 0;
         if start > previous {
             (self.oversized, _) = self.oversized.prune(start).await?;
+
+            // Keep pending writes, sync requests and duplicates for the remaining sections.
             self.pending = self.pending.split_off(&start);
             self.requested = self.requested.split_off(&start);
             self.extra_indices = self.extra_indices.split_off(&start);
 
-            // Skip handles already retired during a partial prune of the previous section.
+            // Remove handles by translated key without reading the index journal. A partial
+            // prune may already have removed a prefix and scattered records after it.
             for (slot, section) in self.sections.split_off(start) {
                 let partial = section.start == previous;
                 let skip = if partial {
@@ -668,12 +672,16 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
                     removed += 1;
                 }
             }
+
+            // A live record between two retired positions still needs its page.
             self.oversized.prune_prefix(start, self.pruned.end())?;
         }
 
         // Publish the same boundary to range queries and subsequent puts.
         self.intervals.remove(0, min - 1);
         self.oldest_allowed = min;
+
+        // Count each hidden index once, even when it had several key handles.
         self.items -= removed;
         self.indices_pruned.inc_by(removed);
         let _ = self.items_tracked.try_set(self.items);
@@ -968,6 +976,8 @@ mod tests {
             let mut archive = Archive::init(context.child("seed"), cfg.clone())
                 .await
                 .unwrap();
+
+            // Reuse a key across the boundary and give index 1 a second, colliding key.
             let key = test_key("same");
             let other = test_key("same-prefix");
             archive = archive.put(1, key.clone(), &10).await.unwrap();
@@ -975,11 +985,13 @@ mod tests {
             archive = archive.put_multi(1, other.clone(), &11).await.unwrap();
             archive = archive.put(5, test_key("kept"), &50).await.unwrap();
             archive = archive.sync().await.unwrap();
+
+            // Warm the index pages before measuring reads through the underlying journal.
             for pos in 0..4 {
                 archive.0.oversized.get(0, pos).await.unwrap();
             }
 
-            // Only page zero precedes the first live record. Its reads stay uncached.
+            // A lower prune cannot restore either handle for index 1.
             recordings.clear();
             archive = archive.prune(3).await.unwrap();
             archive = archive.prune(2).await.unwrap();
@@ -987,6 +999,8 @@ mod tests {
             assert!(!archive.has_at(1, &key).await.unwrap());
             assert!(!archive.has(Identifier::Key(&other)).await.unwrap());
             assert_eq!(archive.ranges().collect::<Vec<_>>(), [(3, 3), (5, 5)]);
+
+            // Only page zero precedes the first live record. Its reads stay uncached.
             archive.0.oversized.get(0, 1).await.unwrap();
             assert_eq!(recordings.snapshot(), Default::default());
             for reads in 1..=2 {
@@ -995,9 +1009,11 @@ mod tests {
             }
             assert_eq!(archive.get(Identifier::Key(&key)).await.unwrap(), Some(30));
 
-            // Closing the gap retires both pages. A new put in the same section still syncs.
+            // A late put at 2 is ignored. The write at 6 still needs to sync.
             archive = archive.put(2, other.clone(), &20).await.unwrap();
             archive = archive.put(6, other.clone(), &60).await.unwrap();
+
+            // Closing the gap retires pages 1 and 2 while page 3 stays cached.
             archive = archive.prune(4).await.unwrap();
             recordings.clear();
             archive.0.oversized.get(0, 3).await.unwrap();
@@ -1010,7 +1026,7 @@ mod tests {
             );
             archive.sync().await.unwrap();
 
-            // Replay restores the hidden prefix, and whole-section retirement counts it once.
+            // Replay restores the duplicate records at 1 and the accepted write at 6.
             let mut archive =
                 Archive::<_, _, FixedBytes<64>, i32>::init(context.child("reopen"), cfg)
                     .await
@@ -1018,6 +1034,8 @@ mod tests {
             assert_eq!(archive.get_all(1).await.unwrap(), Some(vec![10, 11]));
             assert_eq!(archive.get_all(2).await.unwrap(), None);
             assert_eq!(archive.get_all(6).await.unwrap(), Some(vec![60]));
+
+            // Whole-section removal must skip handles already removed by the partial prune.
             archive = archive.prune(3).await.unwrap();
             archive = archive.prune(8).await.unwrap();
             assert_eq!(archive.first_index(), None);

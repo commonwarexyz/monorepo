@@ -187,14 +187,14 @@ pub trait BufferFactory<B: Blob>: Clone + Send + Sync {
 
 /// Open paged sections for replay and tail repair.
 #[derive(Clone)]
-pub struct AppendFactory {
+pub struct RecoveryFactory {
     /// The size of the write buffer.
     pub write_buffer: NonZeroUsize,
     /// The page cache for read caching.
     pub page_cache_ref: CacheRef,
 }
 
-impl<B: Blob> BufferFactory<B> for AppendFactory {
+impl<B: Blob> BufferFactory<B> for RecoveryFactory {
     type Buffer = PagedRecovery<B>;
 
     async fn create(&self, blob: B, size: u64) -> Result<Self::Buffer, RError> {
@@ -210,7 +210,7 @@ impl<B: Blob> BufferFactory<B> for AppendFactory {
 
 /// Open new sections after the journal has finished recovery.
 #[derive(Clone)]
-pub struct LiveFactory(pub AppendFactory);
+pub struct LiveFactory(pub RecoveryFactory);
 
 impl<B: Blob> BufferFactory<B> for LiveFactory {
     type Buffer = Writer<B>;
@@ -274,8 +274,7 @@ pub struct Manager<E: Storage + Metrics, F: BufferFactory<E::Blob>> {
     /// Unopened sections above `ceiling` in ascending order, so removal can run newest-first.
     discarded: Vec<u64>,
 
-    /// A section number before which all sections have been pruned during
-    /// the current execution. Not persisted across restarts.
+    /// Lowest allowed section, even when no blob exists there. Clear and reopen reset it.
     oldest_retained_section: u64,
 
     tracked: Gauge,
@@ -283,7 +282,7 @@ pub struct Manager<E: Storage + Metrics, F: BufferFactory<E::Blob>> {
     pruned: Counter,
 }
 
-impl<E: Storage + Metrics> Manager<E, AppendFactory> {
+impl<E: Storage + Metrics> Manager<E, RecoveryFactory> {
     /// Transfer each cache lease to an append-only writer once all repairs are durable.
     pub fn publish(self) -> Manager<E, LiveFactory> {
         Manager {
@@ -517,7 +516,8 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
         Ok(self)
     }
 
-    /// Prune all sections less than `min`. Returns true if any were pruned.
+    /// Remove sections below `min` and raise the floor even when none exist.
+    /// Return true only if a blob was removed.
     pub async fn prune(mut self, min: u64) -> Result<(Self, bool), Error> {
         // Remove sections below `min`, oldest first.
         let mut pruned = false;
@@ -541,7 +541,7 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
             self.pruned.inc();
         }
 
-        // Reject pruned sections for the rest of this execution.
+        // Even an empty range must exclude late writes until clear or reopen.
         self.oldest_retained_section = self.oldest_retained_section.max(min);
 
         Ok((self, pruned))
