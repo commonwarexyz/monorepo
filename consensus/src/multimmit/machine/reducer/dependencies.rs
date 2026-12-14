@@ -9,6 +9,7 @@ use crate::{
     multimmit::{
         algebra::{CertificateDerivations, ValidatedLqc, ValidatedVqc},
         machine::{
+            ViewRequirement,
             artifact::Dependency,
             capability::Capability,
             durability::Retained,
@@ -525,7 +526,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 self.cancel_resolution(certificate.view());
             }
             Artifact::Vqc(certificate) => {
-                self.cancel_resolution(certificate.view());
+                if self.resolution.requirement(certificate.view()) == Some(ViewRequirement::Exit) {
+                    self.cancel_resolution(certificate.view());
+                }
                 self.carry_certificates(certificate.leader());
             }
             Artifact::Lqc(certificate) => {

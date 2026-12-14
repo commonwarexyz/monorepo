@@ -138,7 +138,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
 
         let view = completion.view();
-        if !completion.proof().covers(view) {
+        if !self
+            .resolution
+            .requirement(view)
+            .is_some_and(|requirement| requirement.accepts(view, completion.proof()))
+        {
             return Err(StepError::CompletionMismatch);
         }
         self.observe_resolution(view, completion.into_proof().into_artifact())
