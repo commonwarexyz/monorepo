@@ -37,7 +37,7 @@ use std::{num::NonZeroUsize, sync::Arc};
 /// Bump the version when the traversal rule changes.
 fn ordering_commitment<H: Hasher>(protocol: &Protocol<H::Digest>, history: H::Digest) -> H::Digest {
     const DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_MARSHAL_ORDER";
-    const VERSION: u8 = 1;
+    const VERSION: u8 = 2;
     let mut hasher = H::default();
     hasher
         .update(DOMAIN)
