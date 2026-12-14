@@ -1,6 +1,7 @@
 use super::router::{Messenger, OwnedMessenger};
 use crate::{
-    Channel, Message as NetworkMessage, Recipients, SendError, utils::limited::LimitedSender,
+    Channel, Message as NetworkMessage, Recipients, SendError,
+    utils::limited::{LimitedSender, Peers},
 };
 use commonware_actor::{
     Feedback, Unreliable,
@@ -91,12 +92,13 @@ impl<N: Array, C: Clock> Sender<N, C> {
         clock: C,
         quota: Quota,
     ) -> Self {
+        let peers = messenger.peers();
         let master_sender = UnlimitedSender {
             channel,
             max_size,
-            messenger: messenger.clone(),
+            messenger,
         };
-        let limited_sender = LimitedSender::new(master_sender, quota, clock, messenger);
+        let limited_sender = LimitedSender::new(master_sender, quota, clock, peers);
         Self { limited_sender }
     }
 
@@ -208,6 +210,12 @@ impl<N: Array> Channels<N> {
     /// Connects every registered channel sender to the router mailbox.
     pub(super) fn bind(&self, mailbox: super::router::Mailbox<N>) {
         self.messenger.bind(mailbox);
+    }
+
+    /// Returns the peers that the router publishes and that every registered channel sender sends
+    /// to for [`Recipients::All`].
+    pub(super) fn peers(&self) -> Peers<N> {
+        self.messenger.peers()
     }
 
     pub fn register<C: Clock + Metrics>(

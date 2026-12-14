@@ -1,18 +1,14 @@
 use crate::{
     Channel, Recipients,
     authenticated::{channels::Channels, data::EncodedData, relay::Relay},
-    utils::limited::Connected,
+    utils::limited::Peers,
 };
 use commonware_actor::{
     Feedback, Unreliable,
     mailbox::{self, UnreliablePolicy},
 };
 use commonware_runtime::IoBufs;
-use commonware_utils::{
-    Array, NZUsize,
-    channel::{oneshot, ring},
-    sync::Mutex,
-};
+use commonware_utils::{Array, channel::oneshot};
 use std::{
     collections::VecDeque,
     fmt,
@@ -37,8 +33,6 @@ pub enum Message<N: Array> {
         encoded: EncodedData,
         priority: bool,
     },
-    /// Register a subscription to peers known by the router.
-    SubscribePeers { sender: ring::Sender<Vec<N>> },
 }
 
 impl<N: Array> UnreliablePolicy for Message<N> {
@@ -134,34 +128,11 @@ impl<N: Array, R> Drop for Registration<N, R> {
     }
 }
 
-// Registered channels subscribe before the router mailbox exists. Retain those subscriptions
-// until start binds the mailbox.
+// Channels register before the router mailbox exists. They share the peers that the router
+// publishes, which stay empty until the router starts.
 struct Shared<N: Array> {
     mailbox: OnceLock<Option<Mailbox<N>>>,
-    pending_subscriptions: Mutex<Vec<ring::Sender<Vec<N>>>>,
-}
-
-impl<N: Array> Shared<N> {
-    const fn new() -> Self {
-        Self {
-            mailbox: OnceLock::new(),
-            pending_subscriptions: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn bind(&self, mailbox: Mailbox<N>) {
-        // Publish the mailbox before draining pending subscriptions. Subscribers that observed it
-        // unbound recheck while holding the same lock, so they are either queued or send directly.
-        assert!(
-            self.mailbox.set(Some(mailbox)).is_ok(),
-            "router messenger already bound or closed"
-        );
-        let mut pending_subscriptions = self.pending_subscriptions.lock();
-        let mailbox = self.mailbox.get().unwrap().as_ref().unwrap();
-        for sender in pending_subscriptions.drain(..) {
-            let _ = mailbox.0.enqueue(Message::SubscribePeers { sender });
-        }
-    }
+    peers: Peers<N>,
 }
 
 /// Sends messages containing content to the router to send to peers.
@@ -177,10 +148,7 @@ pub(in crate::authenticated) struct OwnedMessenger<N: Array> {
 
 impl<N: Array> Drop for OwnedMessenger<N> {
     fn drop(&mut self) {
-        let shared = &self.messenger.shared;
-        if shared.mailbox.set(None).is_ok() {
-            shared.pending_subscriptions.lock().clear();
-        }
+        let _ = self.messenger.shared.mailbox.set(None);
     }
 }
 
@@ -190,7 +158,10 @@ impl<N: Array> OwnedMessenger<N> {
     }
 
     pub(in crate::authenticated) fn bind(&self, mailbox: Mailbox<N>) {
-        self.messenger.shared.bind(mailbox);
+        assert!(
+            self.messenger.shared.mailbox.set(Some(mailbox)).is_ok(),
+            "router messenger already bound or closed"
+        );
     }
 }
 
@@ -215,9 +186,17 @@ impl<N: Array> fmt::Debug for Messenger<N> {
 impl<N: Array> Messenger<N> {
     pub(in crate::authenticated) fn unbound() -> Arc<OwnedMessenger<N>> {
         let messenger = Self {
-            shared: Arc::new(Shared::new()),
+            shared: Arc::new(Shared {
+                mailbox: OnceLock::new(),
+                peers: Peers::default(),
+            }),
         };
         Arc::new(OwnedMessenger { messenger })
+    }
+
+    /// Returns the peers that the router has a connection with.
+    pub(in crate::authenticated) fn peers(&self) -> Peers<N> {
+        self.shared.peers.clone()
     }
 
     /// Sends a message to the given `recipients`.
@@ -251,31 +230,6 @@ impl<N: Array> Messenger<N> {
     }
 }
 
-impl<N: Array> Connected for Messenger<N> {
-    type Name = N;
-
-    fn subscribe(&self) -> ring::Receiver<Vec<Self::Name>> {
-        let (sender, receiver) = ring::channel(NZUsize!(1));
-        if let Some(mailbox) = self.shared.mailbox.get() {
-            if let Some(mailbox) = mailbox {
-                let _ = mailbox.0.enqueue(Message::SubscribePeers { sender });
-            }
-            return receiver;
-        }
-
-        let mut pending_subscriptions = self.shared.pending_subscriptions.lock();
-        match self.shared.mailbox.get() {
-            Some(Some(mailbox)) => {
-                drop(pending_subscriptions);
-                let _ = mailbox.0.enqueue(Message::SubscribePeers { sender });
-            }
-            Some(None) => {}
-            None => pending_subscriptions.push(sender),
-        }
-        receiver
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,6 +238,7 @@ mod tests {
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_runtime::{IoBuf, Runner as _, Supervisor as _, deterministic};
+    use commonware_utils::NZUsize;
 
     #[test]
     fn test_unbound_messenger_accepts_and_drops_content() {
@@ -301,26 +256,6 @@ mod tests {
             );
             messenger.bind(Mailbox::new(sender));
             assert!(receiver.try_recv().is_err());
-        });
-    }
-
-    #[test]
-    fn test_unbound_messenger_defers_subscriptions() {
-        let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
-            let messenger = Messenger::<PublicKey>::unbound();
-            let _subscription = messenger.subscribe();
-            let (sender, mut receiver) = mailbox::new_unreliable::<Message<PublicKey>>(
-                context.child("router_mailbox"),
-                NZUsize!(1),
-            );
-
-            messenger.bind(Mailbox::new(sender));
-
-            assert!(matches!(
-                receiver.try_recv(),
-                Ok(Message::SubscribePeers { .. })
-            ));
         });
     }
 

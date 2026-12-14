@@ -12,7 +12,7 @@ use crate::{
     sizing::{max_retained_peers, peer_set_size},
     utils::{
         PeerSetsAtIndex as PeerSetsAtIndexBase,
-        limited::{Connected, LimitedSender},
+        limited::{LimitedSender, Peers},
     },
 };
 use commonware_actor::{Feedback, Unreliable};
@@ -25,7 +25,7 @@ use commonware_runtime::{
 };
 use commonware_stream::utils::codec::{recv_frame, send_frame};
 use commonware_utils::{
-    Array, NZUsize, Probability, TryCollect,
+    Array, Probability, TryCollect,
     channel::{fallible::FallibleExt, mpsc, oneshot, ring},
     ordered::Set,
 };
@@ -330,10 +330,10 @@ pub struct Network<E: RNetwork + Spawner + Rng + Clock + Metrics, N: Array> {
     // Incremented for each new peer
     next_addr: SocketAddr,
 
-    // Channel to receive messages from the oracle and peer sources.
+    // Channel to receive messages from the oracle and senders.
     ingress: mpsc::UnboundedReceiver<ingress::Message<N, E>>,
 
-    // Sender for peer sources to subscribe through the main ingress path.
+    // Sender that each channel sender uses to submit messages through the main ingress path.
     ingress_sender: mpsc::UnboundedSender<ingress::Message<N, E>>,
 
     // A map from a pair of peer names (from, to) to a link between the two peers
@@ -356,9 +356,6 @@ pub struct Network<E: RNetwork + Spawner + Rng + Clock + Metrics, N: Array> {
 
     // State of the transmitter
     transmitter: transmitter::State<N>,
-
-    // Subscribers to the connectable peer list (used by PeerSource for LimitedSender)
-    peer_subscribers: Vec<(N, ring::Sender<Vec<N>>)>,
 
     // Subscribers to the set of peers a given peer blocks (used by `Blocker::blocked`).
     blocked_subscribers: Vec<(N, ring::Sender<Set<N>>)>,
@@ -409,7 +406,6 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
                 network_tracker: Tracker::new(),
                 blocks: BTreeSet::new(),
                 transmitter: transmitter::State::new(),
-                peer_subscribers: Vec::new(),
                 blocked_subscribers: Vec::new(),
                 received_messages,
                 sent_messages,
@@ -585,19 +581,17 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
                 self.handle_task((channel, origin, recipients, message));
             }
             ingress::Message::Track { owner, id, peers } => {
-                // Broadcast updated tracked membership to SubscribePeers subscribers.
                 if self
                     .register_tracked_peer_set(owner.as_ref(), id, peers)
                     .await
                 {
-                    self.broadcast_peer_list();
+                    self.refresh_connected_peers();
                 }
             }
             ingress::Message::ResetPeerSets { owner } => {
-                // Dropping the peer's tracker ends its subscriptions. Broadcast updated tracked
-                // membership to SubscribePeers subscribers.
+                // Dropping the peer's tracker ends its subscriptions.
                 *self.tracker_mut(Some(&owner)).await = Tracker::new();
-                self.broadcast_peer_list();
+                self.refresh_connected_peers();
             }
             ingress::Message::Register {
                 channel,
@@ -629,7 +623,7 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
                     channel,
                     self.max_size,
                     self.ingress_sender.clone(),
-                    self.connected_peers_for(&name),
+                    self.connected_peers(&name),
                     clock,
                     quota,
                 );
@@ -652,9 +646,6 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
             }
             ingress::Message::Subscribe { owner, response } => {
                 let _ = response.send(self.tracker_mut(owner.as_ref()).await.subscribe());
-            }
-            ingress::Message::SubscribePeers { exclude, sender } => {
-                self.subscribe_connected(exclude, sender);
             }
             ingress::Message::LimitBandwidth {
                 name,
@@ -762,13 +753,6 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
         }
     }
 
-    fn subscribe_connected(&mut self, exclude: N, sender: ring::Sender<Vec<N>>) {
-        let peers = self.connected_peers_for(&exclude);
-        if sender.send_lossy(peers) {
-            self.peer_subscribers.push((exclude, sender));
-        }
-    }
-
     /// Returns the peers that `from` currently blocks.
     fn blocked_by(&self, from: &N) -> Set<N> {
         Set::from_iter_dedup(
@@ -788,23 +772,37 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
         });
     }
 
-    /// Broadcast updated peer list to all connected peer subscribers.
+    /// Returns the [`Peers`] that the senders of `name` send to for [`Recipients::All`].
+    ///
+    /// All channels of `name` share one [`Peers`], which this creates when `name` registers its
+    /// first channel. `name` must exist.
+    fn connected_peers(&mut self, name: &N) -> Peers<N> {
+        if let Some(peers) = &self.peers[name].connected {
+            return peers.clone();
+        }
+        let peers = Peers::default();
+        peers.set(self.connected_peers_for(name));
+        self.peers.get_mut(name).unwrap().connected = Some(peers.clone());
+        peers
+    }
+
+    /// Updates the [`Peers`] of every peer that has registered a channel.
     ///
     /// This runs when tracked membership changes ([`ingress::Message::Track`] or
     /// [`ingress::Message::ResetPeerSets`]), not when peers are first discovered via register,
-    /// links, or bandwidth limits.
-    ///
-    /// Subscribers whose receivers have been dropped are removed to prevent
-    /// memory leaks.
-    fn broadcast_peer_list(&mut self) {
-        let mut subscribers = std::mem::take(&mut self.peer_subscribers);
-        subscribers.retain(|(exclude, subscriber)| {
-            subscriber.send_lossy(self.connected_peers_for(exclude))
-        });
-        self.peer_subscribers = subscribers;
+    /// links, or bandwidth limits. A change to the tracker of one peer can change the connected
+    /// peers of another, because two peers connect only when each tracks the other.
+    fn refresh_connected_peers(&self) {
+        for (name, peer) in &self.peers {
+            if let Some(peers) = &peer.connected {
+                peers.set(self.connected_peers_for(name));
+            }
+        }
     }
 
     /// Peers used when expanding [`Recipients::All`] for a sender.
+    ///
+    /// These come from tracked peer sets and are not a liveness signal.
     fn connected_peers_for(&self, sender: &N) -> Vec<N> {
         self.peers
             .get(sender)
@@ -1012,52 +1010,6 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
     }
 }
 
-/// Provides known peers from the simulated network.
-///
-/// This is derived from tracked peer sets and is not a liveness signal.
-pub struct ConnectedPeerProvider<N: Array, E: Clock> {
-    me: N,
-    ingress: mpsc::UnboundedSender<ingress::Message<N, E>>,
-    peers: Vec<N>,
-}
-
-impl<N: Array, E: Clock> Clone for ConnectedPeerProvider<N, E> {
-    fn clone(&self) -> Self {
-        Self {
-            me: self.me.clone(),
-            ingress: self.ingress.clone(),
-            peers: self.peers.clone(),
-        }
-    }
-}
-
-impl<N: Array, E: Clock> ConnectedPeerProvider<N, E> {
-    const fn new(
-        me: N,
-        ingress: mpsc::UnboundedSender<ingress::Message<N, E>>,
-        peers: Vec<N>,
-    ) -> Self {
-        Self { me, ingress, peers }
-    }
-}
-
-impl<N: Array, E: Clock> Connected for ConnectedPeerProvider<N, E> {
-    type Name = N;
-
-    fn peers(&self) -> Vec<Self::Name> {
-        self.peers.clone()
-    }
-
-    fn subscribe(&self) -> ring::Receiver<Vec<Self::Name>> {
-        let (sender, receiver) = ring::channel(NZUsize!(1));
-        let _ = self.ingress.send_lossy(ingress::Message::SubscribePeers {
-            exclude: self.me.clone(),
-            sender,
-        });
-        receiver
-    }
-}
-
 /// Implementation of a [crate::Sender] for the simulated network without rate limiting.
 ///
 /// This is the inner sender used by [`Sender`] which wraps it with rate limiting.
@@ -1146,20 +1098,19 @@ impl<N: Array, E: Clock> Sender<N, E> {
         channel: Channel,
         max_size: u32,
         ingress: mpsc::UnboundedSender<ingress::Message<N, E>>,
-        connected_peers: Vec<N>,
+        peers: Peers<N>,
         clock: E,
         quota: Quota,
     ) -> (Self, RegistrationGuard) {
         let active = Arc::new(AtomicBool::new(true));
         let unlimited_sender = UnlimitedSender {
-            me: me.clone(),
+            me,
             channel,
             max_size,
-            sender: ingress.clone(),
+            sender: ingress,
             active: active.clone(),
         };
-        let peer_source = ConnectedPeerProvider::new(me, ingress, connected_peers);
-        let limited_sender = LimitedSender::new(unlimited_sender, quota, clock, peer_source);
+        let limited_sender = LimitedSender::new(unlimited_sender, quota, clock, peers);
 
         (Self { limited_sender }, RegistrationGuard { active })
     }
@@ -1349,6 +1300,10 @@ struct Peer<N: Array> {
 
     // Peer sets that the peer tracks
     tracker: Tracker<N>,
+
+    // Peers that the senders of the peer send to for Recipients::All, set when the peer registers
+    // its first channel
+    connected: Option<Peers<N>>,
 }
 
 impl<N: Array> Peer<N> {
@@ -1469,6 +1424,7 @@ impl<N: Array> Peer<N> {
             socket,
             control: control_sender,
             tracker,
+            connected: None,
         }
     }
 

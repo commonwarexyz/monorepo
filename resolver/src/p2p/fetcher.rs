@@ -814,7 +814,7 @@ mod tests {
     };
     use commonware_p2p::{
         Recipients, UnlimitedSender,
-        utils::limited::{self, Connected},
+        utils::limited::{self, Peers},
     };
     use commonware_runtime::{
         Clock, IoBufs, Quota, Runner as _, Supervisor as _,
@@ -919,18 +919,6 @@ mod tests {
             priority: bool,
         ) -> Result<Vec<Self::Name>, SendError> {
             submit(&mut self.0, recipients, message, priority)
-        }
-    }
-
-    // Peer source with no known peers, as the resolver never sends to `Recipients::All`
-    #[derive(Clone)]
-    struct NoPeers;
-
-    impl Connected for NoPeers {
-        type Name = PublicKey;
-
-        fn subscribe(&self) -> commonware_utils::channel::ring::Receiver<Vec<PublicKey>> {
-            commonware_utils::channel::ring::channel(commonware_utils::NZUsize!(1)).1
         }
     }
 
@@ -2043,7 +2031,7 @@ mod tests {
                 SuccessMockSenderInner,
                 Quota::per_second(NZU32!(1)),
                 context.child("rate_limiter"),
-                NoPeers,
+                Peers::default(),
             ));
 
             // Key 1 exhausts its target's quota and schedules a retry.
@@ -2192,7 +2180,7 @@ mod tests {
                 Toggle(accept.clone()),
                 Quota::per_second(NZU32!(1)),
                 context.child("rate_limiter"),
-                NoPeers,
+                Peers::default(),
             ));
             assert_eq!(fetcher.request_id, None);
 
@@ -2257,7 +2245,7 @@ mod tests {
                     Toggle(accept.clone()),
                     Quota::per_second(NZU32!(1)),
                     context.child("rate_limiter"),
-                    NoPeers,
+                    Peers::default(),
                 ));
 
                 // Spend the first peer's token, leaving the second peer available.
@@ -2579,7 +2567,7 @@ mod tests {
                 SuccessMockSenderInner,
                 Quota::per_second(NZU32!(1)),
                 context.child("rate_limiter"),
-                NoPeers,
+                Peers::default(),
             ));
 
             // Exhaust the peer's token before queuing requests at the same instant.
@@ -2635,7 +2623,7 @@ mod tests {
                 SuccessMockSenderInner,
                 quota,
                 context.child("rate_limiter"),
-                NoPeers,
+                Peers::default(),
             ));
 
             // Add three keys with different targets:
@@ -3131,7 +3119,7 @@ mod tests {
                     SuccessMockSenderInner,
                     Quota::per_second(NZU32!(1)),
                     context.child("rate_limiter"),
-                    NoPeers,
+                    Peers::default(),
                 ));
 
                 // Have B report missing data, then let its send token refill for the retry.

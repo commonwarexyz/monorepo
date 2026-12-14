@@ -3,25 +3,46 @@
 use crate::{Recipients, SendError, Sender, UnlimitedSender};
 use commonware_actor::{Feedback, Unreliable};
 use commonware_runtime::{Clock, IoBufs, KeyedRateLimiter, Quota};
-use commonware_utils::{Array, channel::ring, sync::Mutex};
-use std::{cmp, collections::HashSet, fmt, sync::Arc, time::SystemTime};
+use commonware_utils::{Array, sync::Mutex};
+use std::{cmp, collections::HashSet, fmt, mem, sync::Arc, time::SystemTime};
 
-/// Provides peer snapshots for resolving [`Recipients::All`].
-pub trait Connected: Clone + Send + Sync + 'static {
-    type Name: Array;
+/// The peers that a [`LimitedSender`] sends to for [`Recipients::All`].
+///
+/// Clones share one list. Each call to [`Peers::set`] replaces the list and increments its
+/// version. A [`LimitedSender`] reads the version and the list together on each send to
+/// [`Recipients::All`], and prunes its rate limiter when the version changed since it last read
+/// the list.
+///
+/// A sender reads the list while it holds its own lock. [`Peers::set`] takes only the lock of the
+/// list, and holds it only to replace the list.
+#[derive(Clone, Debug)]
+pub struct Peers<N: Array>(Arc<Mutex<(u64, Arc<[N]>)>>);
 
-    /// Return the current peer snapshot.
-    fn peers(&self) -> Vec<Self::Name> {
-        Vec::new()
+impl<N: Array> Default for Peers<N> {
+    /// Returns an empty list at version zero.
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new((0, Vec::new().into()))))
+    }
+}
+
+impl<N: Array> Peers<N> {
+    /// Replaces the list with `peers` without repeats, keeping the first occurrence of each peer.
+    pub fn set(&self, peers: Vec<N>) {
+        let peers: Arc<[N]> = unique(peers).into();
+        let mut snapshot = self.0.lock();
+        snapshot.0 += 1;
+        let old = mem::replace(&mut snapshot.1, peers);
+        drop(snapshot);
+
+        // Drop the old list after the lock is released
+        drop(old);
     }
 
-    /// Subscribe to peer updates.
-    ///
-    /// The receiver yields the current set of known peers whenever it changes.
-    /// New subscriptions should publish the current set promptly so callers do
-    /// not have to wait for the next membership change. The receiver must keep
-    /// yielding updates after this source is dropped.
-    fn subscribe(&self) -> ring::Receiver<Vec<Self::Name>>;
+    /// Returns the version and the list.
+    fn get(&self) -> (u64, Arc<[N]>) {
+        let snapshot = self.0.lock();
+        (snapshot.0, snapshot.1.clone())
+    }
 }
 
 /// A wrapper around a [`UnlimitedSender`] that provides rate limiting with retry-time feedback.
@@ -59,23 +80,15 @@ const MIN_PRUNE_AT: usize = 64;
 struct State<N: Array, E: Clock> {
     // Per-peer rate limiter shared by all clones
     rate_limit: KeyedRateLimiter<N, E>,
-    // Latest peer updates from the source used for Recipients::All
-    peer_subscription: ring::Receiver<Vec<N>>,
-    // Snapshot used until the subscription yields a newer peer list
-    known_peers: Vec<N>,
+    // Peers used for Recipients::All
+    peers: Peers<N>,
+    // Version of peers at the last read
+    peers_version: u64,
     // Number of tracked peers at which an accepted send next prunes the rate limiter
     prune_at: usize,
 }
 
 impl<N: Array, E: Clock> State<N, E> {
-    /// Refreshes the peers used for [`Recipients::All`] from the subscription.
-    fn refresh_known_peers(&mut self) {
-        if let Ok(peers) = self.peer_subscription.try_recv() {
-            self.known_peers = unique(peers);
-            self.prune();
-        }
-    }
-
     /// Returns the unique `recipients` that are not currently rate-limited, without charging
     /// them.
     ///
@@ -91,8 +104,13 @@ impl<N: Array, E: Clock> State<N, E> {
                 filter_rate_limited(unique(peers).iter(), &mut self.rate_limit)
             }
             Recipients::All => {
-                self.refresh_known_peers();
-                filter_rate_limited(self.known_peers.iter(), &mut self.rate_limit)
+                // Prune when the peers changed since the last read
+                let (version, peers) = self.peers.get();
+                if version != self.peers_version {
+                    self.peers_version = version;
+                    self.prune();
+                }
+                filter_rate_limited(peers.iter(), &mut self.rate_limit)
             }
         };
         match max_retry {
@@ -146,9 +164,9 @@ where
     S: UnlimitedSender,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let known_peers = self.state.lock().known_peers.len();
+        let peers = self.state.lock().peers.get().1.len();
         f.debug_struct("LimitedSender")
-            .field("known_peers", &known_peers)
+            .field("peers", &peers)
             .finish_non_exhaustive()
     }
 }
@@ -158,14 +176,14 @@ where
     E: Clock,
     S: UnlimitedSender,
 {
-    /// Create a new [`LimitedSender`] with the given sender, [`Quota`], and peer source.
-    ///
-    /// It takes the first snapshot and the subscription from `peers` and does not keep `peers`.
-    pub fn new(sender: S, quota: Quota, clock: E, peers: impl Connected<Name = S::Name>) -> Self {
+    /// Create a new [`LimitedSender`] with the given sender, [`Quota`], and [`Peers`] for
+    /// [`Recipients::All`].
+    pub fn new(sender: S, quota: Quota, clock: E, peers: Peers<S::Name>) -> Self {
+        let (peers_version, _) = peers.get();
         let state = Arc::new(Mutex::new(State {
             rate_limit: KeyedRateLimiter::new(quota, clock),
-            peer_subscription: peers.subscribe(),
-            known_peers: unique(peers.peers()),
+            peers,
+            peers_version,
             prune_at: MIN_PRUNE_AT,
         }));
         Self { sender, state }
@@ -272,8 +290,7 @@ mod tests {
     use super::*;
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_runtime::{IoBuf, Quota, Runner as _, Supervisor as _, deterministic::Runner};
-    use commonware_utils::{NZU32, NZUsize, channel::ring};
-    use futures::SinkExt;
+    use commonware_utils::NZU32;
     use std::time::Duration;
 
     type PublicKey = ed25519::PublicKey;
@@ -328,53 +345,10 @@ mod tests {
         }
     }
 
-    #[derive(Clone)]
-    struct MockPeers {
-        peers: Vec<PublicKey>,
-    }
-
-    #[derive(Clone)]
-    struct UpdatingPeers {
-        peers: Vec<PublicKey>,
-        receiver: Arc<Mutex<Option<ring::Receiver<Vec<PublicKey>>>>>,
-    }
-
-    impl MockPeers {
-        fn new() -> Self {
-            Self { peers: Vec::new() }
-        }
-
-        fn with_peers(peers: Vec<PublicKey>) -> Self {
-            Self { peers }
-        }
-    }
-
-    impl Connected for MockPeers {
-        type Name = PublicKey;
-
-        fn peers(&self) -> Vec<Self::Name> {
-            self.peers.clone()
-        }
-
-        fn subscribe(&self) -> ring::Receiver<Vec<Self::Name>> {
-            let (_sender, receiver) = ring::channel(NZUsize!(16));
-            receiver
-        }
-    }
-
-    impl Connected for UpdatingPeers {
-        type Name = PublicKey;
-
-        fn peers(&self) -> Vec<Self::Name> {
-            self.peers.clone()
-        }
-
-        fn subscribe(&self) -> ring::Receiver<Vec<Self::Name>> {
-            self.receiver
-                .lock()
-                .take()
-                .expect("subscription should only be created once")
-        }
+    fn with_peers(list: Vec<PublicKey>) -> Peers<PublicKey> {
+        let peers = Peers::default();
+        peers.set(list);
+        peers
     }
 
     fn key(seed: u64) -> PublicKey {
@@ -389,7 +363,7 @@ mod tests {
     fn send_one_not_rate_limited() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = MockPeers::new();
+            let peers = Peers::default();
             let mut limited = LimitedSender::new(sender, quota_per_second(10), context, peers);
 
             let peer = key(1);
@@ -404,7 +378,7 @@ mod tests {
     fn send_one_rate_limited() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = MockPeers::new();
+            let peers = Peers::default();
             let mut limited = LimitedSender::new(sender, quota_per_second(1), context, peers);
 
             let peer = key(1);
@@ -424,7 +398,7 @@ mod tests {
     fn send_some_all_not_rate_limited() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = MockPeers::new();
+            let peers = Peers::default();
             let mut limited =
                 LimitedSender::new(sender.clone(), quota_per_second(1), context, peers);
 
@@ -445,7 +419,7 @@ mod tests {
     fn send_some_filters_rate_limited_peers() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = MockPeers::new();
+            let peers = Peers::default();
             let mut limited =
                 LimitedSender::new(sender.clone(), quota_per_second(1), context, peers);
 
@@ -476,7 +450,7 @@ mod tests {
     fn send_some_all_rate_limited_returns_error() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = MockPeers::new();
+            let peers = Peers::default();
             let mut limited =
                 LimitedSender::new(sender, quota_per_second(1), context.child("limiter"), peers);
 
@@ -515,7 +489,7 @@ mod tests {
     fn send_some_empty_returns_as_is() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = MockPeers::new();
+            let peers = Peers::default();
             let mut limited =
                 LimitedSender::new(sender.clone(), quota_per_second(10), context, peers);
 
@@ -533,7 +507,7 @@ mod tests {
     fn send_all_uses_known_peers() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = MockPeers::new();
+            let peers = Peers::default();
             let mut limited =
                 LimitedSender::new(sender.clone(), quota_per_second(10), context, peers);
 
@@ -554,7 +528,7 @@ mod tests {
             let sender = MockSender::new();
             let peer1 = key(1);
             let peer2 = key(2);
-            let peers = MockPeers::with_peers(vec![peer1.clone(), peer2.clone()]);
+            let peers = with_peers(vec![peer1.clone(), peer2.clone()]);
             let mut limited =
                 LimitedSender::new(sender.clone(), quota_per_second(1), context, peers);
 
@@ -577,7 +551,7 @@ mod tests {
             let sender = MockSender::new();
             let peer1 = key(1);
             let peer2 = key(2);
-            let peers = MockPeers::with_peers(vec![peer1.clone(), peer2.clone()]);
+            let peers = with_peers(vec![peer1.clone(), peer2.clone()]);
             let mut limited = LimitedSender::new(sender, quota_per_second(1), context, peers);
 
             // Rate limit both peers
@@ -600,17 +574,14 @@ mod tests {
             let sender = MockSender::new();
             let initial = key(1);
             let updated = key(2);
-            let (updates, receiver) = ring::channel(NZUsize!(1));
-            let peers = UpdatingPeers {
-                peers: vec![initial],
-                receiver: Arc::new(Mutex::new(Some(receiver))),
-            };
-            let mut limited1 = LimitedSender::new(sender, quota_per_second(10), context, peers);
-
+            let peers = with_peers(vec![initial]);
+            let mut limited1 =
+                LimitedSender::new(sender, quota_per_second(10), context, peers.clone());
             let mut limited2 = limited1.clone();
-            let mut updates = updates;
-            updates.send(vec![updated.clone()]).await.unwrap();
+            peers.set(vec![updated.clone()]);
 
+            // The senders read the last list after every other handle to it is dropped
+            drop(peers);
             assert_eq!(limited2.available(Recipients::All).unwrap(), vec![updated]);
             assert_eq!(limited1.available(Recipients::All).unwrap(), vec![key(2)]);
         });
@@ -620,7 +591,7 @@ mod tests {
     fn send_with_priority() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = MockPeers::new();
+            let peers = Peers::default();
             let mut limited =
                 LimitedSender::new(sender.clone(), quota_per_second(10), context, peers);
 
@@ -639,7 +610,7 @@ mod tests {
     fn rate_limit_shared_across_clones() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = MockPeers::new();
+            let peers = Peers::default();
             let mut limited1 = LimitedSender::new(sender, quota_per_second(1), context, peers);
             let mut limited2 = limited1.clone();
 
@@ -659,7 +630,7 @@ mod tests {
     fn unaccepted_send_does_not_charge() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = MockPeers::new();
+            let peers = Peers::default();
             let mut limited =
                 LimitedSender::new(sender.clone(), quota_per_second(1), context, peers);
             let peer1 = key(1);
@@ -697,14 +668,10 @@ mod tests {
             let peer1 = key(1);
             let peer2 = key(2);
 
-            // The peer source repeats a peer in its first snapshot and in an update
-            let (mut updates, receiver) = ring::channel(NZUsize!(1));
-            let peers = UpdatingPeers {
-                peers: vec![peer1.clone(), peer2.clone(), peer1.clone()],
-                receiver: Arc::new(Mutex::new(Some(receiver))),
-            };
+            // The peers repeat a peer in the first list and in an update
+            let peers = with_peers(vec![peer1.clone(), peer2.clone(), peer1.clone()]);
             let mut limited =
-                LimitedSender::new(sender.clone(), quota_per_second(3), context, peers);
+                LimitedSender::new(sender.clone(), quota_per_second(3), context, peers.clone());
 
             // A repeated recipient is sent to once
             let recipients = Recipients::Some(vec![peer1.clone(), peer2.clone(), peer1.clone()]);
@@ -714,7 +681,7 @@ mod tests {
             );
             assert_sent_to(&sender, 0, &[peer1.clone(), peer2.clone()]);
 
-            // A peer that the first snapshot repeats is sent to once
+            // A peer that the first list repeats is sent to once
             assert_eq!(
                 limited.try_send(Recipients::All, IoBuf::from(b"second"), false),
                 Ok(vec![peer1.clone(), peer2.clone()])
@@ -722,10 +689,7 @@ mod tests {
             assert_sent_to(&sender, 1, &[peer1.clone(), peer2.clone()]);
 
             // A peer that an update repeats is sent to once, in first-occurrence order
-            updates
-                .send(vec![peer2.clone(), peer1.clone(), peer2.clone()])
-                .await
-                .unwrap();
+            peers.set(vec![peer2.clone(), peer1.clone(), peer2.clone()]);
             assert_eq!(
                 limited.try_send(Recipients::All, IoBuf::from(b"third"), false),
                 Ok(vec![peer2.clone(), peer1.clone()])
@@ -743,13 +707,13 @@ mod tests {
             let sender = MockSender::new();
             let stale = key(1);
             let partial = key(2);
-            let (mut updates, receiver) = ring::channel(NZUsize!(1));
-            let peers = UpdatingPeers {
-                peers: vec![stale.clone(), partial.clone()],
-                receiver: Arc::new(Mutex::new(Some(receiver))),
-            };
-            let mut limited =
-                LimitedSender::new(sender, quota_per_second(2), context.child("limiter"), peers);
+            let peers = with_peers(vec![stale.clone(), partial.clone()]);
+            let mut limited = LimitedSender::new(
+                sender,
+                quota_per_second(2),
+                context.child("limiter"),
+                peers.clone(),
+            );
 
             // stale fully replenishes while partial still has one message of its burst spent
             limited
@@ -770,7 +734,7 @@ mod tests {
             assert_eq!(limited.state.lock().rate_limit.len(), 2);
 
             // A membership update prunes the replenished peer and retains the partial one
-            updates.send(vec![stale, partial.clone()]).await.unwrap();
+            peers.set(vec![stale, partial.clone()]);
             limited.available(Recipients::All).unwrap();
             assert_eq!(limited.state.lock().rate_limit.len(), 1);
 
@@ -790,7 +754,7 @@ mod tests {
     fn targeted_sends_prune_replenished_peers() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = MockPeers::new();
+            let peers = Peers::default();
             let mut limited =
                 LimitedSender::new(sender, quota_per_second(1), context.child("limiter"), peers);
 

@@ -9,7 +9,7 @@ use crate::{
 use commonware_actor::mailbox;
 use commonware_macros::select_loop;
 use commonware_runtime::{ContextCell, Handle, Metrics, Spawner, spawn_cell};
-use commonware_utils::{Array, channel::ring};
+use commonware_utils::Array;
 use std::collections::BTreeMap;
 use tracing::debug;
 
@@ -30,7 +30,6 @@ pub struct Actor<E: Spawner + Metrics, N: Array> {
 
     /// Connections ready for each peer with their identifiers, lowest first. Never empty.
     connections: BTreeMap<N, Vec<(u64, Relay<EncodedData>)>>,
-    open_subscriptions: Vec<ring::Sender<Vec<N>>>,
 }
 
 impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
@@ -46,7 +45,6 @@ impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
                 context: ContextCell::new(context),
                 control: control_receiver,
                 connections: BTreeMap::new(),
-                open_subscriptions: Vec::new(),
             },
             Mailbox::new(control_sender),
         )
@@ -97,6 +95,7 @@ impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
     /// Runs the [Actor] event loop, processing incoming control and content messages.
     /// Returns when the `control` channel is closed or shutdown is signaled.
     async fn run(mut self, routing: Channels<N>) {
+        let peers = routing.peers();
         select_loop! {
             self.context,
             on_stopped => {
@@ -119,7 +118,7 @@ impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
                     relays.insert(position, (id, relay));
                     let _ = channels.send(routing.clone());
                     if first {
-                        self.notify_subscribers();
+                        peers.set(self.connections.keys().cloned().collect());
                     }
                 }
                 Message::Release { peer, id } => {
@@ -130,7 +129,7 @@ impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
                     });
                     if last {
                         self.connections.remove(&peer);
-                        self.notify_subscribers();
+                        peers.set(self.connections.keys().cloned().collect());
                     }
                 }
                 Message::Content {
@@ -140,25 +139,8 @@ impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
                 } => {
                     self.route(recipients, encoded, priority);
                 }
-                Message::SubscribePeers { sender } => {
-                    self.subscribe_peers(sender);
-                }
             },
         }
-    }
-
-    fn subscribe_peers(&mut self, sender: ring::Sender<Vec<N>>) {
-        let peers = self.connections.keys().cloned().collect();
-        if sender.send_lossy(peers) {
-            self.open_subscriptions.push(sender);
-        }
-    }
-
-    /// Notifies all open peer subscriptions with the current list of connected peers.
-    fn notify_subscribers(&mut self) {
-        let peers: Vec<N> = self.connections.keys().cloned().collect();
-        self.open_subscriptions
-            .retain(|subscriber| subscriber.send_lossy(peers.clone()));
     }
 }
 
@@ -170,29 +152,42 @@ mod tests {
         Signer as _,
         ed25519::{PrivateKey, PublicKey},
     };
-    use commonware_runtime::{Clock as _, IoBuf, Runner as _, Supervisor as _, deterministic};
-    use commonware_utils::NZUsize;
+    use commonware_runtime::{
+        Clock as _, IoBuf, Quota, Runner as _, Supervisor as _, deterministic,
+    };
+    use commonware_utils::{NZU32, NZUsize};
     use rstest::rstest;
     use std::time::Duration;
 
+    /// Checks that a channel registered before the router starts sends to the peers that connect
+    /// later, and stops sending to a peer once its last connection is released.
     #[test]
-    fn subscribe_retains_only_open_initial_sender() {
+    fn channel_registered_before_start_reads_connected_peers() {
         deterministic::Runner::default().start(|context| async move {
-            let (mut actor, _) = Actor::<deterministic::Context, PublicKey>::new(
-                context,
+            // Register a channel before the router exists. It has no peers to send to.
+            let mut channels = Channels::new(Messenger::unbound(), 1_024, NZUsize!(2));
+            let (mut sender, _receiver) =
+                channels.register(0, Quota::per_second(NZU32!(1)), context.child("channel"));
+            assert_eq!(sender.available(Recipients::All), Ok(Vec::new()));
+
+            // Start the router and connect one peer.
+            let (router, mailbox) = Actor::<_, PublicKey>::new(
+                context.child("router"),
                 Config {
-                    mailbox_size: NZUsize!(1),
+                    mailbox_size: NZUsize!(8),
                 },
             );
-            let (sender, receiver) = ring::channel(NZUsize!(1));
-            drop(receiver);
+            channels.bind(mailbox.clone());
+            let _handle = router.start(channels);
+            let peer = PrivateKey::from_seed(1).public_key();
+            let (relay, _relay_receiver) = Relay::new(context.child("relay"), NZUsize!(8));
+            assert!(mailbox.ready(peer.clone(), 0, relay).await.is_some());
+            assert_eq!(sender.available(Recipients::All), Ok(vec![peer.clone()]));
 
-            actor.subscribe_peers(sender);
-            assert!(actor.open_subscriptions.is_empty());
-
-            let (sender, _receiver) = ring::channel(NZUsize!(1));
-            actor.subscribe_peers(sender);
-            assert_eq!(actor.open_subscriptions.len(), 1);
+            // Release the connection.
+            let _ = mailbox.release(peer, 0);
+            context.sleep(Duration::from_millis(10)).await;
+            assert_eq!(sender.available(Recipients::All), Ok(Vec::new()));
         });
     }
 
