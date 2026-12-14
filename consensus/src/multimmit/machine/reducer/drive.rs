@@ -316,21 +316,21 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if blocks.len() > available {
             return Ok((WorkStatus::Requeue, Capabilities::new()));
         }
-        // Eligibility includes verified certificates that may not be durable yet. Defer a run
-        // whose first height does not extend the DA owner's durable signing-safety height; each
-        // later entry extends the one before it in the same batch.
-        let mut expected: BTreeMap<ChainId, Height> = BTreeMap::new();
-        let deferred = blocks.iter().any(|block| {
-            let header = block.header();
-            let extends = expected.get(&header.chain()).map_or_else(
-                || self.da_vote_extends_durable_safety(header.chain(), header.height()),
-                |next| header.height() == *next,
-            );
-            expected.insert(header.chain(), header.height().next());
-            !extends
-        });
-        if deferred {
-            return Ok((WorkStatus::Requeue, Capabilities::new()));
+        // Each chain contributes one contiguous suffix. Its first link was checked against
+        // the voted tip during selection. Check the links within the run before reserving it.
+        for run in blocks.chunk_by(|a, b| a.header().chain() == b.header().chain()) {
+            let first = run[0].header();
+            if !self.da_vote_extends_durable_safety(first.chain(), first.height()) {
+                return Ok((WorkStatus::Requeue, Capabilities::new()));
+            }
+            if run.windows(2).any(|pair| {
+                let parent = pair[0].header();
+                let child = pair[1].header();
+                parent.height().get().checked_add(1) != Some(child.height().get())
+                    || parent.block_ref::<H>().digest() != child.parent()
+            }) {
+                return Err(StepError::ChainInvariant);
+            }
         }
 
         let requests = blocks
