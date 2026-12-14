@@ -10,8 +10,9 @@ use crate::authenticated::{
 use commonware_codec::Decode;
 use commonware_macros::select_loop;
 use commonware_runtime::{
-    Clock, IoBufs, Metrics, Quota, RateLimiter, Spawner, iobuf::EncodeExt,
-    telemetry::metrics::CounterFamily,
+    Clock, Metrics, Quota, RateLimiter, Spawner,
+    iobuf::EncodeExt,
+    telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use commonware_stream::{Receiver, Sender};
 use commonware_utils::{Array, Widen, channel::ring, time::SYSTEM_TIME_PRECISION};
@@ -31,7 +32,9 @@ impl connection::Control for ring::Receiver<Message> {
         self.next().now_or_never().flatten()
     }
 
-    fn encode(&self, msg: Message) -> Option<IoBufs> {
+    type Payload = types::Message;
+
+    fn prepare(&self, msg: Message) -> Option<(Self::Payload, &Counter)> {
         match msg {
             Message::Kill => None,
         }
@@ -126,21 +129,14 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
                         ping.inc();
                         outbox.append(types::Message::Ping.encode_iobufs());
                         outbox.fill()?;
-                        conn_sender
-                            .send_many(outbox.drain())
-                            .await
-                            .map_err(Error::SendFailed)?;
+                        outbox.flush(&mut conn_sender, Error::SendFailed).await?;
                         deadline = context.current() + self.ping_frequency;
                     },
-                    // Await any outbound message (control, high, or low), then
-                    // drain already-queued messages into one `send_many` call.
-                    msg = outbox.recv() => {
-                        outbox.push(msg)?;
+                    // Fill the remaining slots once the first message is ready.
+                    ready = outbox.ready() => {
+                        ready?;
                         outbox.fill()?;
-                        conn_sender
-                            .send_many(outbox.drain())
-                            .await
-                            .map_err(Error::SendFailed)?;
+                        outbox.flush(&mut conn_sender, Error::SendFailed).await?;
                     },
                 }
 
@@ -183,7 +179,15 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticated::{data::Data, router, stream::test_upgrader};
+    use crate::{
+        Receiver as AppReceiver,
+        authenticated::{
+            data::Data,
+            router,
+            stream::test_upgrader,
+            tests_multihead::{ChannelReceiver, StalledSender},
+        },
+    };
     use commonware_codec::Encode;
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer,
@@ -191,10 +195,13 @@ mod tests {
     };
     use commonware_runtime::{
         Error as RuntimeError, IoBuf, IoBufs, Runner, Spawner, Supervisor as _, deterministic,
-        mocks, telemetry::metrics::MetricsExt as _,
+        mocks, reschedule, telemetry::metrics::MetricsExt as _,
     };
     use commonware_stream::{SakeCups, SakeCupsSuite, Upgrader as _, cups, sake, utils::Timeout};
-    use commonware_utils::{NZDuration, NZUsize};
+    use commonware_utils::{
+        NZDuration, NZUsize,
+        channel::{mpsc, oneshot},
+    };
     use std::{
         num::NonZeroU32,
         sync::{
@@ -653,6 +660,82 @@ mod tests {
             assert!(
                 matches!(result, Err(Error::DecodeFailed(_))),
                 "Expected DecodeFailed error, got: {result:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn test_kill_aborts_stalled_sender() {
+        deterministic::Runner::default().start(|context| async move {
+            let start = context.current();
+            let peer = PrivateKey::from_seed(1).public_key();
+            let cfg = default_peer_config(context.child("config"));
+            let (peer_actor, peer_mailbox, relay) =
+                Actor::<deterministic::Context, PublicKey>::new(context.child("actor"), cfg);
+            let mut channels = create_channels(context.child("channels"));
+            let (_sender, mut app_rx) = channels.register(
+                0,
+                Quota::per_second(NonZeroU32::new(100).unwrap()),
+                context.child("channel"),
+            );
+
+            let (stalled_tx, stalled_rx) = oneshot::channel();
+            let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+            let peer_handle = context.child("peer").spawn({
+                let peer = peer.clone();
+                move |_| {
+                    peer_actor.run(
+                        peer,
+                        (
+                            StalledSender {
+                                allow: 0,
+                                stalled: Some(stalled_tx),
+                            },
+                            ChannelReceiver(inbound_rx),
+                        ),
+                        channels,
+                    )
+                }
+            });
+
+            // Stall send_handler inside conn_sender.send_many().await.
+            assert!(
+                relay
+                    .send(
+                        EncodedData::new(0, IoBuf::from(b"outbound".as_slice()).into()),
+                        false
+                    )
+                    .accepted()
+            );
+            stalled_rx.await.expect("sender must stall in send_many");
+
+            // Confirm receive_handler is still delivering while send_handler is stalled.
+            let frame = types::Message::Data(Data {
+                channel: 0,
+                message: IoBuf::from(b"before-kill".as_slice()),
+            });
+            inbound_tx.send(frame.encode().into()).unwrap();
+            let (from, payload) = AppReceiver::recv(&mut app_rx).await.unwrap();
+            assert_eq!(from, peer);
+            assert_eq!(payload.as_ref(), b"before-kill");
+
+            // A kill must end the peer without waiting for the stalled write.
+            peer_mailbox.kill();
+            let result = peer_handle.await.expect("peer task failed");
+            assert!(
+                matches!(result, Err(Error::Connection(connection::Error::Killed(_)))),
+                "expected Killed error, got: {result:?}"
+            );
+            assert!(
+                context.current() < start + Duration::from_secs(1),
+                "killed peer took too long to terminate"
+            );
+
+            // Give the cancelled receive task a turn to drop its input.
+            reschedule().await;
+            assert!(
+                inbound_tx.is_closed(),
+                "the receive task still owns the input after the sender exited"
             );
         });
     }

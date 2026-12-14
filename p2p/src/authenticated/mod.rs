@@ -22,6 +22,8 @@ pub use mailbox::Mailbox;
 mod relay;
 mod router;
 mod stream;
+#[cfg(test)]
+mod tests_multihead;
 mod throttle;
 
 /// What a tracked peer set registers for each peer: the
