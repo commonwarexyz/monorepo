@@ -39,11 +39,15 @@
 //!
 //! # Serving
 //!
-//! The probe answers requests with its [`Source`]'s newest checkpoint, such as the one
-//! [`Checkpoints`](super::Checkpoints) holds with the engine marshal's floor at or below it
-//! ([`Local`]). It answers from an encoded response it refreshes in the background once a newer
-//! checkpoint is certified, so a request never waits on the executor or marshal; the channel's
-//! quota bounds how often each peer is served. A node without a certified checkpoint stays silent.
+//! The probe serves the newest checkpoint from its [`Source`]. [`Local`] pairs the block
+//! and proof from [`Checkpoints`](super::Checkpoints) with a floor from marshal. A node
+//! without a certified checkpoint stays silent.
+//!
+//! The probe caches an encoded reply for ordinary requests and refreshes it in the
+//! background. For a request with a resume bound, it looks up a floor at or below both
+//! the bound and the block height. It runs one lookup at a time and queues at most one
+//! request per peer. Each validator has a place in the queue. The channel quota limits
+//! how often each peer can ask.
 
 mod actor;
 pub use actor::{Config, Probe};

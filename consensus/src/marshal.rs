@@ -137,8 +137,8 @@ pub trait Floors: Ledger {
 
     /// Verifies a peer's floor and resumes delivery after its authenticated index.
     ///
-    /// Reject the floor if its index exceeds `at_most`, the highest input covered by the
-    /// checkpoint. Return `None` for a rejected, superseded or cancelled floor.
+    /// Reject a floor above `at_most`, the highest index the caller can safely skip.
+    /// Return `None` for a rejected, superseded or cancelled floor.
     ///
     /// Once all required data is available, send on `commit` before changing the resume
     /// point. If the send fails, abandon the attempt. After a successful send, finish the
