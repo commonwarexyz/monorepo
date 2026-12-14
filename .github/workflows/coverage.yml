@@ -74,23 +74,25 @@ jobs:
     # Proc macros run while the tests are built, so only this job records their coverage.
     - name: Generate build coverage report
       run: cargo +"$NIGHTLY_VERSION" llvm-cov report --branch --lcov --output-path lcov-build.info
-    - name: Store build coverage report
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+    - name: Upload build coverage to Codecov
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
       with:
-        name: coverage-lcov-build
-        path: lcov-build.info
-        retention-days: 1
+        files: lcov-build.info
+        disable_search: true
+        name: build
+        fail_ci_if_error: true
+        token: ${{ secrets.CODECOV_TOKEN }}
 
   # Fast runs the slow tests only on macOS, so these partitions, which use the all profile, are the
   # only Linux runs of the slow tests.
   Coverage:
-    name: "Coverage (partition: ${{ matrix.partition }}/20)"
+    name: "Coverage (partition: ${{ matrix.partition }}/32)"
     needs: Build
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       matrix:
-        partition: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+        partition: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -130,19 +132,21 @@ jobs:
         name: coverage-tests
         path: ${{ runner.temp }}
     - name: Generate coverage report
-      run: cargo +"$NIGHTLY_VERSION" llvm-cov nextest --branch --archive-file "$RUNNER_TEMP/coverage.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" --lcov --output-path lcov-${{ matrix.partition }}.info --partition slice:${{ matrix.partition }}/20 --profile all
-    - name: Store coverage report
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      run: cargo +"$NIGHTLY_VERSION" llvm-cov nextest --branch --archive-file "$RUNNER_TEMP/coverage.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" --lcov --output-path lcov-${{ matrix.partition }}.info --partition slice:${{ matrix.partition }}/32 --profile all
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
       with:
-        name: coverage-lcov-${{ matrix.partition }}
-        path: lcov-${{ matrix.partition }}.info
-        retention-days: 1
+        files: lcov-${{ matrix.partition }}.info
+        disable_search: true
+        name: partition-${{ matrix.partition }}
+        fail_ci_if_error: true
+        token: ${{ secrets.CODECOV_TOKEN }}
 
   # Branch protection requires this check, and a skipped job would satisfy it, so it always runs
   # and fails unless every coverage partition succeeded.
   Upload:
     name: Upload
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     needs: Coverage
     if: always()
     steps:
@@ -154,14 +158,9 @@ jobs:
         fi
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-    - name: Download coverage reports
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      with:
-        pattern: coverage-lcov-*
-        merge-multiple: true
-    - name: Upload to Codecov
+    - name: Notify Codecov
       uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
       with:
-        files: lcov-*.info
+        run_command: send-notifications
         fail_ci_if_error: true
         token: ${{ secrets.CODECOV_TOKEN }}

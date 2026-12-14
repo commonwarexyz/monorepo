@@ -1,3 +1,9 @@
+codecov:
+  notify:
+    # Coverage uploads reports directly from the build job and each test partition, then sends
+    # notifications once all partitions pass.
+    manual_trigger: true
+
 comment:
   layout: "header, diff, files, footer"
   behavior: new
