@@ -215,13 +215,37 @@ jobs:
         key: ${{ steps.fuzz-corpus-restore.outputs.cache-primary-key }}
 
   Unsafe:
-    name: "Miri Tests (partition: ${{ matrix.partition }}/12)"
+    name: "Miri Tests (${{ matrix.group }}) (partition: ${{ matrix.partition }}/${{ matrix.partitions }})"
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       matrix:
-        partition: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        include:
+          # Runtime, utils, p2p, and cryptography use strict Stacked Borrows and leak checks.
+          - { group: core, partition: 1, partitions: 12 }
+          - { group: core, partition: 2, partitions: 12 }
+          - { group: core, partition: 3, partitions: 12 }
+          - { group: core, partition: 4, partitions: 12 }
+          - { group: core, partition: 5, partitions: 12 }
+          - { group: core, partition: 6, partitions: 12 }
+          - { group: core, partition: 7, partitions: 12 }
+          - { group: core, partition: 8, partitions: 12 }
+          - { group: core, partition: 9, partitions: 12 }
+          - { group: core, partition: 10, partitions: 12 }
+          - { group: core, partition: 11, partitions: 12 }
+          - { group: core, partition: 12, partitions: 12 }
+          # Allocator (bcmalloc) uses strict provenance (-Zmiri-strict-provenance).
+          - { group: bcmalloc, partition: 1, partitions: 8 }
+          - { group: bcmalloc, partition: 2, partitions: 8 }
+          - { group: bcmalloc, partition: 3, partitions: 8 }
+          - { group: bcmalloc, partition: 4, partitions: 8 }
+          - { group: bcmalloc, partition: 5, partitions: 8 }
+          - { group: bcmalloc, partition: 6, partitions: 8 }
+          - { group: bcmalloc, partition: 7, partitions: 8 }
+          - { group: bcmalloc, partition: 8, partitions: 8 }
+          # Parallel uses Tree Borrows with leak checks disabled (crossbeam-epoch).
+          - { group: parallel, partition: 1, partitions: 1 }
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -232,6 +256,7 @@ jobs:
       with:
         toolchain: nightly-tools
         components: miri
+        additional-cache-key: miri-${{ matrix.group }}
         rust-cache-save: ${{ matrix.partition == 1 }}
         kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
         kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
@@ -245,9 +270,21 @@ jobs:
         tool: just@1.59.0,cargo-nextest@0.9.152
     - name: Run miri tests
       run: |
-        just miri -p commonware-runtime -p commonware-utils -p commonware-p2p -p commonware-cryptography --partition slice:${{matrix.partition}}/12
-        just -f allocator/justfile bcmalloc-miri --partition slice:${{matrix.partition}}/12
-        just miri-lenient -p commonware-parallel --partition slice:${{matrix.partition}}/12
+        case "${{ matrix.group }}" in
+          core)
+            just miri -p commonware-runtime -p commonware-utils -p commonware-p2p -p commonware-cryptography --partition slice:${{ matrix.partition }}/${{ matrix.partitions }}
+            ;;
+          bcmalloc)
+            just -f allocator/justfile bcmalloc-miri --partition slice:${{ matrix.partition }}/${{ matrix.partitions }}
+            ;;
+          parallel)
+            just miri-lenient -p commonware-parallel --partition slice:${{ matrix.partition }}/${{ matrix.partitions }}
+            ;;
+          *)
+            echo "unknown Miri group: ${{ matrix.group }}" >&2
+            exit 1
+            ;;
+        esac
 
   Unsafe-Tests-Gate:
     name: "Unsafe-Tests"
