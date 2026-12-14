@@ -76,7 +76,9 @@ impl Subscriber {
     const fn key(self) -> ResolverKey {
         match self {
             Self::View(job) => match job.requirement {
-                ViewRequirement::Exit => ResolverKey::View(job.view()),
+                ViewRequirement::Exit | ViewRequirement::FloorProbe => {
+                    ResolverKey::View(job.view())
+                }
                 ViewRequirement::Nullification => ResolverKey::Nullification(job.view()),
             },
             Self::Certificate(job) => ResolverKey::Certificate {

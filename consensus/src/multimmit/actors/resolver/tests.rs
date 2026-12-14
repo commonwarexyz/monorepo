@@ -10,7 +10,7 @@ use crate::{
     Epochable as _,
     multimmit::{
         actors::voter::{Inbox, Mailbox as VoterMailbox, Message as VoterMessage},
-        machine::{CertificateJob, Generation, ResolutionJob},
+        machine::{CertificateJob, Generation, ResolutionJob, ViewRequirement},
         mocks::{
             Bls, Committee, Mock, RecordingBlocker,
             cluster::{QUOTA, link_all, start_network},
@@ -653,6 +653,15 @@ fn stalled_codec_worker_keeps_control_and_queries_live() {
 
 #[test]
 fn wrong_view_response_is_rejected_without_blocking_its_peer() {
+    check_peer_retry(ViewRequirement::Exit);
+}
+
+#[test]
+fn floor_probe_bypasses_local_exits_and_fetches_a_covering_lqc() {
+    check_peer_retry(ViewRequirement::FloorProbe);
+}
+
+fn check_peer_retry(requirement: ViewRequirement) {
     Runner::timed(Duration::from_secs(10)).start(|context| async move {
         let committee = committee();
         let local = committee.identities[0].clone();
@@ -701,7 +710,22 @@ fn wrong_view_response_is_rejected_without_blocking_its_peer() {
         let task = actor.start(voter.into_endpoints().resolutions, local_network);
 
         let requested = View::new(4);
-        let job = ResolutionJob::issue(9, Generation::new(13), requested);
+        let mut job = ResolutionJob::issue(9, Generation::new(13), requested);
+        job.requirement = requirement;
+        if requirement == ViewRequirement::FloorProbe {
+            assert!(
+                endpoints
+                    .retain(ViewProof::Vqc(Box::new(committee.vqc(requested))))
+                    .accepted()
+            );
+            assert!(
+                endpoints
+                    .retain(ViewProof::Nullification(Box::new(
+                        committee.nullification(requested)
+                    )))
+                    .accepted()
+            );
+        }
         assert!(
             endpoints
                 .resolve(ResolveRequest {
@@ -740,7 +764,11 @@ fn wrong_view_response_is_rejected_without_blocking_its_peer() {
             .await
             .expect("correct peer receives retry");
         assert_eq!(sender, local);
-        let expected = ViewProof::Vqc(Box::new(committee.vqc(requested)));
+        let expected = if requirement == ViewRequirement::FloorProbe {
+            ViewProof::Lqc(Box::new(committee.lqc(requested.next())))
+        } else {
+            ViewProof::Vqc(Box::new(committee.vqc(requested)))
+        };
         let _ = correct_sender.send(
             Recipients::One(local),
             resolver_response(request, requested, expected.clone()),
