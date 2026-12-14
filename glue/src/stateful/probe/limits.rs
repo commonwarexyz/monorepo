@@ -22,7 +22,7 @@ mod tests {
         },
         types::{Epoch, Round, View},
     };
-    use commonware_cryptography::{Hasher, sha256::Sha256};
+    use commonware_cryptography::{Hasher, ed25519::PublicKey, sha256::Sha256};
     use commonware_parallel::Sequential;
     use commonware_utils::{non_empty, test_rng};
 
@@ -30,7 +30,7 @@ mod tests {
     const NAMESPACE: &[u8] = b"_COMMONWARE_GLUE_STATEFUL_PROBE_LIMITS";
 
     type V = TestVariant;
-    type S = ed25519::Scheme;
+    type S = ed25519::Scheme<PublicKey>;
 
     /// Checks the payload bound against the encoded response and its signature-list prefix.
     fn check(participants: u32) {

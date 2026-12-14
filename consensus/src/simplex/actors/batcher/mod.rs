@@ -1875,15 +1875,15 @@ mod tests {
     struct BufferedFinalization {
         oracle: Oracle<PublicKey, deterministic::Context>,
         participants: Vec<PublicKey>,
-        schemes: Vec<ed25519::Scheme>,
+        schemes: Vec<ed25519::Scheme<PublicKey>>,
         /// Vote-channel senders per participant (`None` for the local node).
         participant_senders: Vec<Option<Sender<PublicKey, deterministic::Context>>>,
         me: PublicKey,
         proposal: Proposal<Sha256Digest>,
         quorum: usize,
-        voter_receiver: mailbox::Receiver<voter::Message<ed25519::Scheme, Sha256Digest>>,
+        voter_receiver: mailbox::Receiver<voter::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         /// Keeps the batcher's mailbox open for the life of the test.
-        _batcher_mailbox: Mailbox<ed25519::Scheme, Sha256Digest>,
+        _batcher_mailbox: Mailbox<ed25519::Scheme<PublicKey>, Sha256Digest>,
         /// Keeps the local node's registered channels open.
         _local_senders: (
             Sender<PublicKey, deterministic::Context>,
@@ -1921,7 +1921,7 @@ mod tests {
         );
         let (batcher, mut batcher_mailbox) = Actor::new(context.child("actor"), batcher_cfg);
         let (voter_sender, voter_receiver) = mailbox::new::<
-            voter::Message<ed25519::Scheme, Sha256Digest>,
+            voter::Message<ed25519::Scheme<PublicKey>, Sha256Digest>,
         >(context.child("mailbox"), NZUsize!(1024));
         let voter_mailbox = voter::Mailbox::new(voter_sender);
 
@@ -2089,7 +2089,8 @@ mod tests {
             let notarization = build_notarization(&s.schemes, &s.proposal, s.quorum);
             certificate_injector.send(
                 Recipients::One(s.me.clone()),
-                Certificate::<ed25519::Scheme, Sha256Digest>::Notarization(notarization).encode(),
+                Certificate::<ed25519::Scheme<PublicKey>, Sha256Digest>::Notarization(notarization)
+                    .encode(),
                 true,
             );
 
@@ -4147,10 +4148,7 @@ mod tests {
     /// A committee member whose scheme cannot sign does not forward to itself.
     #[test_traced]
     fn test_member_without_share_excluded_from_forward_targets() {
-        self_excluded_from_forward_targets(ed25519::fixture, |fixture, namespace| {
-            let participants = Set::try_from(fixture.participants.clone()).unwrap();
-            ed25519::Scheme::member(namespace, participants, &fixture.participants[0]).unwrap()
-        });
+        self_excluded_from_forward_targets(ed25519::fixture, ed25519::first_member);
     }
 
     /// Regression: a peer that voted for a conflicting proposal still needs the
@@ -5589,7 +5587,7 @@ mod tests {
             let (batcher, mut batcher_mailbox) = Actor::new(context.child("actor"), batcher_cfg);
 
             let (voter_sender, mut voter_receiver) = mailbox::new::<
-                voter::Message<ed25519::Scheme, Sha256Digest>,
+                voter::Message<ed25519::Scheme<PublicKey>, Sha256Digest>,
             >(
                 context.child("mailbox"), NZUsize!(1024)
             );
@@ -5639,7 +5637,7 @@ mod tests {
                     .expect("peer nullify");
                 sender.send(
                     Recipients::One(me.clone()),
-                    Vote::<ed25519::Scheme, Sha256Digest>::Nullify(vote).encode(),
+                    Vote::<ed25519::Scheme<PublicKey>, Sha256Digest>::Nullify(vote).encode(),
                     true,
                 );
             }
@@ -5664,7 +5662,7 @@ mod tests {
             .expect("leader nullify");
             leader_sender.send(
                 Recipients::One(me.clone()),
-                Vote::<ed25519::Scheme, Sha256Digest>::Nullify(leader_nullify).encode(),
+                Vote::<ed25519::Scheme<PublicKey>, Sha256Digest>::Nullify(leader_nullify).encode(),
                 true,
             );
             expect_timeout(
@@ -7831,13 +7829,13 @@ mod tests {
     ) -> (
         Oracle<PublicKey, deterministic::Context>,
         Vec<PublicKey>,
-        Vec<ed25519::Scheme>,
+        Vec<ed25519::Scheme<PublicKey>>,
         Vec<Sender<PublicKey, deterministic::Context>>,
-        Mailbox<ed25519::Scheme, Sha256Digest>,
-        mailbox::Receiver<voter::Message<ed25519::Scheme, Sha256Digest>>,
+        Mailbox<ed25519::Scheme<PublicKey>, Sha256Digest>,
+        mailbox::Receiver<voter::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         mocks::reporter::Reporter<
             deterministic::Context,
-            ed25519::Scheme,
+            ed25519::Scheme<PublicKey>,
             RoundRobin,
             Sha256Digest,
         >,

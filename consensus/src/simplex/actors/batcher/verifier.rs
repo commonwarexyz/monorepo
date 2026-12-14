@@ -704,7 +704,7 @@ mod tests {
         let quorum = N3f1::quorum(schemes.len());
         let round = Round::new(Epoch::new(0), View::new(1));
         let mut verifier =
-            Verifier::<ed25519::Scheme, Sha256>::new(round, schemes[0].clone(), quorum);
+            Verifier::<ed25519::Scheme<PublicKey>, Sha256>::new(round, schemes[0].clone(), quorum);
 
         assert_eq!(verifier.notarize.capacities(), (0, 0));
         assert_eq!(verifier.nullify.capacities(), (0, 0));
@@ -1360,7 +1360,7 @@ mod tests {
     fn test_set_leader_twice_same_value_is_noop() {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = ed25519::fixture(&mut rng, NAMESPACE, 3);
-        let mut verifier = Verifier::<ed25519::Scheme, Sha256>::new(
+        let mut verifier = Verifier::<ed25519::Scheme<PublicKey>, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
             3,
@@ -1377,7 +1377,7 @@ mod tests {
     fn test_set_leader_change_panics() {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = ed25519::fixture(&mut rng, NAMESPACE, 3);
-        let mut verifier = Verifier::<ed25519::Scheme, Sha256>::new(
+        let mut verifier = Verifier::<ed25519::Scheme<PublicKey>, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
             3,
@@ -1393,7 +1393,7 @@ mod tests {
     fn test_set_leader_rejects_foreign_notarize() {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = ed25519::fixture(&mut rng, NAMESPACE, 3);
-        let mut verifier = Verifier::<ed25519::Scheme, Sha256>::new(
+        let mut verifier = Verifier::<ed25519::Scheme<PublicKey>, Sha256>::new(
             Round::new(Epoch::new(0), View::new(1)),
             schemes[0].clone(),
             3,

@@ -163,12 +163,12 @@ pub trait Variant: Clone + Send + Sync + 'static {
 ///
 /// // A scope verifies and hides its roster.
 /// fn standard<B: Block + Codec>() {
-///     checks::<Standard<B>, Scoped<Scheme>>();
+///     checks::<Standard<B>, Scoped<Scheme<PublicKey>>>();
 /// }
 ///
 /// // A scheme has a roster.
 /// fn coding<B: CertifiableBlock<Context = Context<Payload<B>, PublicKey>> + Codec>() {
-///     checks::<Coded<B>, Scheme>();
+///     checks::<Coded<B>, Scheme<PublicKey>>();
 /// }
 /// ```
 ///
@@ -190,7 +190,7 @@ pub trait Variant: Clone + Send + Sync + 'static {
 /// fn checks<V: CheckPayload<S>, S>() {}
 ///
 /// fn coding<B: CertifiableBlock<Context = Context<Payload<B>, PublicKey>> + Codec>() {
-///     checks::<Coded<B>, Scoped<Scheme>>();
+///     checks::<Coded<B>, Scoped<Scheme<PublicKey>>>();
 /// }
 /// ```
 pub trait CheckPayload<S>: Variant {

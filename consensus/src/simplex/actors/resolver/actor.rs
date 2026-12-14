@@ -533,7 +533,7 @@ mod tests {
     const EPOCH: Epoch = Epoch::new(9);
     const TERM_LENGTH: TermLength = TermLength::new(NZU32!(5));
 
-    type TestScheme = ed25519::Scheme;
+    type TestScheme = ed25519::Scheme<PublicKey>;
     type TestActor =
         Actor<deterministic::Context, TestScheme, NoopBlocker<PublicKey>, Sha256Digest, Sequential>;
 
@@ -960,18 +960,14 @@ mod tests {
     async fn member_without_share_does_not_fetch_from_itself() {
         let runtime = deterministic::Runner::timed(Duration::from_secs(10));
         runtime.start(|mut context| async move {
+            let fixture = ed25519::fixture(&mut context, NAMESPACE, 4);
+            let member = ed25519::first_member(&fixture, NAMESPACE);
             let Fixture {
                 participants,
                 schemes,
                 verifier,
                 ..
-            } = ed25519::fixture(&mut context, NAMESPACE, 4);
-            let member = ed25519::Scheme::member(
-                NAMESPACE,
-                verifier.participants().clone(),
-                &participants[0],
-            )
-            .expect("requester must be a participant");
+            } = fixture;
             let fetch_timeout = NZDuration!(Duration::from_secs(5));
             let (checked_sender, mut checked_receiver) = mpsc::unbounded_channel();
             let sender = RateLimitedSender {

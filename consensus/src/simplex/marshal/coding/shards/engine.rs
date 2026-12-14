@@ -1767,8 +1767,11 @@ mod tests {
     use commonware_parallel::{Rayon, Sequential, mocks::Explorer, rayon::ThreadPoolBuilder};
     use commonware_runtime::{Quota, Runner, Supervisor as _, deterministic, utils::reschedule};
     use commonware_utils::{
-        N3f1, NZU16, NZU32, NZUsize, Participant, channel::oneshot::error::TryRecvError,
-        ordered::Set, probability, sync::Mutex,
+        N3f1, NZU16, NZU32, NZUsize, Participant,
+        channel::oneshot::error::TryRecvError,
+        ordered::{BiMap, Set},
+        probability,
+        sync::Mutex,
     };
     use futures::FutureExt as _;
     use std::{
@@ -1845,17 +1848,17 @@ mod tests {
     /// epochs with different participant sets.
     #[derive(Clone)]
     struct MultiEpochProvider {
-        schemes: BTreeMap<Epoch, Arc<Scheme>>,
+        schemes: BTreeMap<Epoch, Arc<Scheme<P>>>,
     }
 
     impl MultiEpochProvider {
-        fn single(scheme: Scheme) -> Self {
+        fn single(scheme: Scheme<P>) -> Self {
             let mut schemes = BTreeMap::new();
             schemes.insert(Epoch::zero(), Arc::new(scheme));
             Self { schemes }
         }
 
-        fn with_epoch(mut self, epoch: Epoch, scheme: Scheme) -> Self {
+        fn with_epoch(mut self, epoch: Epoch, scheme: Scheme<P>) -> Self {
             self.schemes.insert(epoch, Arc::new(scheme));
             self
         }
@@ -1863,16 +1866,16 @@ mod tests {
 
     impl Provider for MultiEpochProvider {
         type Scope = Epoch;
-        type Verifier = Scheme;
+        type Verifier = Scheme<P>;
 
-        fn scoped(&self, scope: Epoch) -> Option<Scoped<Scheme>> {
+        fn scoped(&self, scope: Epoch) -> Option<Scoped<Scheme<P>>> {
             self.schemes.get(&scope).cloned().map(Scoped::full)
         }
 
         fn certificate_codec_config_unbounded(
             &self,
         ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
-            Scheme::certificate_codec_config_unbounded()
+            Scheme::<P>::certificate_codec_config_unbounded()
         }
     }
 
@@ -1880,12 +1883,12 @@ mod tests {
     /// of successful scope lookups.
     #[derive(Clone)]
     struct ChurningProvider {
-        scheme: Arc<Scheme>,
+        scheme: Arc<Scheme<P>>,
         remaining_successes: Arc<AtomicIsize>,
     }
 
     impl ChurningProvider {
-        fn new(scheme: Scheme, successes: isize) -> Self {
+        fn new(scheme: Scheme<P>, successes: isize) -> Self {
             Self {
                 scheme: Arc::new(scheme),
                 remaining_successes: Arc::new(AtomicIsize::new(successes)),
@@ -1895,9 +1898,9 @@ mod tests {
 
     impl Provider for ChurningProvider {
         type Scope = Epoch;
-        type Verifier = Scheme;
+        type Verifier = Scheme<P>;
 
-        fn scoped(&self, scope: Epoch) -> Option<Scoped<Scheme>> {
+        fn scoped(&self, scope: Epoch) -> Option<Scoped<Scheme<P>>> {
             if scope != Epoch::zero() {
                 return None;
             }
@@ -1910,7 +1913,7 @@ mod tests {
         fn certificate_codec_config_unbounded(
             &self,
         ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
-            Scheme::certificate_codec_config_unbounded()
+            Scheme::<P>::certificate_codec_config_unbounded()
         }
     }
 
@@ -2247,7 +2250,7 @@ mod tests {
                 private_keys.sort_by_key(|s| s.public_key());
                 let peer_keys: Vec<P> = private_keys.iter().map(|c| c.public_key()).collect();
 
-                let participants: Set<P> = Set::from_iter_dedup(peer_keys.clone());
+                let participants = BiMap::from(Set::from_iter_dedup(peer_keys.clone()));
 
                 let mut np_private_keys = (0..self.num_secondary_peers)
                     .map(|i| PrivateKey::from_seed((self.num_primary_peers + i) as u64))
@@ -2419,8 +2422,12 @@ mod tests {
     ) {
         let participants: Set<P> =
             Set::from_iter_dedup(private_keys.iter().map(|key| key.public_key()));
-        let scheme = Scheme::signer(SCHEME_NAMESPACE, participants, private_keys[index].clone())
-            .expect("signer scheme must be created");
+        let scheme = Scheme::signer(
+            SCHEME_NAMESPACE,
+            BiMap::from(participants),
+            private_keys[index].clone(),
+        )
+        .expect("signer scheme must be created");
         unstarted_with(
             context,
             oracle,
@@ -2438,7 +2445,7 @@ mod tests {
         context: &deterministic::Context,
         oracle: &O,
         key: P,
-        scheme: Scheme,
+        scheme: Scheme<P>,
         records: NonZeroUsize,
         strategy: T,
     ) -> (
@@ -3417,8 +3424,12 @@ mod tests {
             // handler observes the same role.
             if member {
                 engine.verifier_provider = MultiEpochProvider::single(
-                    Scheme::member(SCHEME_NAMESPACE, participants.clone(), &peer_keys[0])
-                        .expect("local key must be a participant"),
+                    Scheme::member(
+                        SCHEME_NAMESPACE,
+                        BiMap::from(participants.clone()),
+                        &peer_keys[0],
+                    )
+                    .expect("local key must be a participant"),
                 );
             }
             let index = participants
@@ -5907,12 +5918,18 @@ mod tests {
             context.sleep(Duration::from_millis(10)).await;
 
             // Set up the receiver's engine with a multi-epoch provider.
-            let scheme_epoch0 =
-                Scheme::signer(SCHEME_NAMESPACE, epoch0_set.clone(), receiver_key.clone())
-                    .expect("signer scheme must be created");
-            let scheme_epoch1 =
-                Scheme::signer(SCHEME_NAMESPACE, epoch1_set.clone(), receiver_key.clone())
-                    .expect("signer scheme must be created");
+            let scheme_epoch0 = Scheme::signer(
+                SCHEME_NAMESPACE,
+                BiMap::from(epoch0_set.clone()),
+                receiver_key.clone(),
+            )
+            .expect("signer scheme must be created");
+            let scheme_epoch1 = Scheme::signer(
+                SCHEME_NAMESPACE,
+                BiMap::from(epoch1_set.clone()),
+                receiver_key.clone(),
+            )
+            .expect("signer scheme must be created");
             let verifier_provider =
                 MultiEpochProvider::single(scheme_epoch0).with_epoch(Epoch::new(1), scheme_epoch1);
 
@@ -6032,7 +6049,7 @@ mod tests {
 
             let broadcaster_scheme = Scheme::signer(
                 SCHEME_NAMESPACE,
-                participants.clone(),
+                BiMap::from(participants.clone()),
                 private_keys[broadcaster_idx].clone(),
             )
             .expect("signer scheme must be created");
@@ -6056,7 +6073,7 @@ mod tests {
 
             let receiver_scheme = Scheme::signer(
                 SCHEME_NAMESPACE,
-                participants.clone(),
+                BiMap::from(participants.clone()),
                 private_keys[receiver_idx].clone(),
             )
             .expect("signer scheme must be created");
@@ -6161,7 +6178,7 @@ mod tests {
                 .expect("receiver should be registered");
             let scheme = Scheme::signer(
                 SCHEME_NAMESPACE,
-                participants.clone(),
+                BiMap::from(participants.clone()),
                 private_keys[2].clone(),
             )
             .expect("signer scheme must be created");
@@ -6248,7 +6265,7 @@ mod tests {
             let participants: Set<P> = Set::from_iter_dedup(peer_keys.clone());
             let scheme = Scheme::signer(
                 SCHEME_NAMESPACE,
-                participants.clone(),
+                BiMap::from(participants.clone()),
                 private_keys[0].clone(),
             )
             .expect("signer scheme must be created");
@@ -7191,7 +7208,7 @@ mod tests {
             let peer_keys: Vec<P> = private_keys.iter().map(|key| key.public_key()).collect();
             let participants: Set<P> = Set::from_iter_dedup(peer_keys.clone());
             let local = PrivateKey::from_seed(4).public_key();
-            let scheme = Scheme::verifier(SCHEME_NAMESPACE, participants.clone());
+            let scheme = Scheme::verifier(SCHEME_NAMESPACE, BiMap::from(participants.clone()));
             assert!(scheme.me().is_none());
             let (mut engine, mut sender) = unstarted_with(
                 &context,
@@ -7476,7 +7493,7 @@ mod tests {
 
             let scheme = Scheme::signer(
                 SCHEME_NAMESPACE,
-                participants.clone(),
+                BiMap::from(participants.clone()),
                 private_keys[receiver_idx].clone(),
             )
             .expect("signer scheme must be created");
@@ -7632,7 +7649,7 @@ mod tests {
             let receiver_control = oracle.control(receiver_pk);
             let scheme = Scheme::signer(
                 SCHEME_NAMESPACE,
-                participants.clone(),
+                BiMap::from(participants.clone()),
                 private_keys[0].clone(),
             )
             .expect("signer scheme must be created");
@@ -7739,12 +7756,18 @@ mod tests {
             oracle.manager().track(0, epoch0_set.clone());
             context.sleep(Duration::from_millis(10)).await;
 
-            let scheme_epoch0 =
-                Scheme::signer(SCHEME_NAMESPACE, epoch0_set.clone(), receiver_key.clone())
-                    .expect("epoch 0 signer scheme must be created");
-            let scheme_epoch1 =
-                Scheme::signer(SCHEME_NAMESPACE, epoch1_set.clone(), receiver_key.clone())
-                    .expect("epoch 1 signer scheme must be created");
+            let scheme_epoch0 = Scheme::signer(
+                SCHEME_NAMESPACE,
+                BiMap::from(epoch0_set.clone()),
+                receiver_key.clone(),
+            )
+            .expect("epoch 0 signer scheme must be created");
+            let scheme_epoch1 = Scheme::signer(
+                SCHEME_NAMESPACE,
+                BiMap::from(epoch1_set.clone()),
+                receiver_key.clone(),
+            )
+            .expect("epoch 1 signer scheme must be created");
 
             let config: Config<_, _, _, _, _, _> = Config {
                 verifier_provider: MultiEpochProvider::single(scheme_epoch0)
@@ -7882,7 +7905,7 @@ mod tests {
 
             let scheme = Scheme::signer(
                 SCHEME_NAMESPACE,
-                participants.clone(),
+                BiMap::from(participants.clone()),
                 private_keys[receiver_idx].clone(),
             )
             .expect("signer scheme must be created");

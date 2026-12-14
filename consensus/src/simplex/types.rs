@@ -2446,6 +2446,7 @@ mod tests {
     use commonware_cryptography::{
         bls12381::primitives::variant::{MinPk, MinSig},
         certificate::mocks::Fixture,
+        ed25519::PublicKey,
         sha256::Digest as Sha256,
     };
     use commonware_cryptography_fn_dsa::FnDsa512;
@@ -3375,7 +3376,7 @@ mod tests {
         notarize.write(&mut buf);
 
         // Decoding should fail
-        let result = ConflictingNotarize::<ed25519::Scheme, Sha256>::decode(buf);
+        let result = ConflictingNotarize::<ed25519::Scheme<PublicKey>, Sha256>::decode(buf);
         assert!(result.is_err());
     }
 
@@ -3410,7 +3411,7 @@ mod tests {
         finalize.write(&mut buf);
 
         // Decoding should fail
-        let result = ConflictingFinalize::<ed25519::Scheme, Sha256>::decode(buf);
+        let result = ConflictingFinalize::<ed25519::Scheme<PublicKey>, Sha256>::decode(buf);
         assert!(result.is_err());
     }
 

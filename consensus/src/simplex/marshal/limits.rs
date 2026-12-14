@@ -244,24 +244,24 @@ mod tests {
     fn standard_limits() {
         // Under standard, backfill grows byte for byte with the block and the buffer sends the
         // block alone, so the backfill bound is the payload bound for the block bound.
-        let backfill = max_backfill_size::<StandardVariant, ed25519::Scheme>(4, 1000);
-        let empty = max_backfill_size::<StandardVariant, ed25519::Scheme>(4, 0);
+        let backfill = max_backfill_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, 1000);
+        let empty = max_backfill_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, 0);
         assert_eq!(backfill, empty + 1000);
         assert_eq!(StandardVariant::max_buffer_payload_size(4, 1000), 1000);
         let application = CodingB::max_encode_size(&());
         assert_eq!(
-            max_payload_size::<StandardVariant, ed25519::Scheme>(4, &()),
-            max_backfill_size::<StandardVariant, ed25519::Scheme>(4, application)
+            max_payload_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, &()),
+            max_backfill_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, application)
         );
     }
 
     #[test]
     fn largest_block() {
         // The response-value bound can reach the resolver's `u32::MAX` byte limit.
-        let empty = max_backfill_size::<StandardVariant, ed25519::Scheme>(4, 0);
+        let empty = max_backfill_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, 0);
         let widest: usize = Widen::widen(u32::MAX);
         let largest = widest - (empty - MAX_RESPONSE_OVERHEAD);
-        let backfill = max_backfill_size::<StandardVariant, ed25519::Scheme>(4, largest);
+        let backfill = max_backfill_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, largest);
         assert_eq!(backfill, widest + MAX_RESPONSE_OVERHEAD);
     }
 
@@ -269,10 +269,10 @@ mod tests {
     #[should_panic(expected = "value must fit the u32 length prefix")]
     fn response_overflow() {
         // One more block byte pushes the response-value bound past `u32::MAX`.
-        let empty = max_backfill_size::<StandardVariant, ed25519::Scheme>(4, 0);
+        let empty = max_backfill_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, 0);
         let widest: usize = Widen::widen(u32::MAX);
         let largest = widest - (empty - MAX_RESPONSE_OVERHEAD);
-        max_backfill_size::<StandardVariant, ed25519::Scheme>(4, largest + 1);
+        max_backfill_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, largest + 1);
     }
 
     #[test]

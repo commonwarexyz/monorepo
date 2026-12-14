@@ -7935,7 +7935,7 @@ pub fn delivered_finalization_skips_cache<H: TestHarness>() {
 }
 
 /// A second certificate scheme, for cases that change the scheme between epochs.
-pub type S2 = ed25519_scheme::Scheme;
+pub type S2 = ed25519_scheme::Scheme<PublicKey>;
 
 /// Flat multi-era verifier over [S] and [S2].
 pub mod both {

@@ -2070,7 +2070,7 @@ mod tests {
     /// Reporter used by the round-robin end-to-end tests.
     type RoundRobinReporter = mocks::reporter::Reporter<
         deterministic::Context,
-        ed25519::Scheme,
+        ed25519::Scheme<PublicKey>,
         RoundRobin<Sha256>,
         Sha256Digest,
     >;
@@ -2108,7 +2108,7 @@ mod tests {
             schemes,
             ..
         } = ed25519::fixture(context, namespace, 5);
-        let mut oracle = start_test_network_with_peers::<ed25519::Scheme, _>(
+        let mut oracle = start_test_network_with_peers::<ed25519::Scheme<PublicKey>, _>(
             context.child("network"),
             participants.clone(),
             true,
@@ -2183,7 +2183,8 @@ mod tests {
         }
 
         let participants_set = participants.clone().try_into().unwrap();
-        let built_elector: RoundRobinElector<ed25519::Scheme> = elector.build(&participants_set);
+        let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
+            elector.build(&participants_set);
         let leader_idx = usize::from(built_elector.elect(Round::new(epoch, View::new(1)), ()));
 
         (reporters, leader_idx, oracle)
@@ -2378,7 +2379,7 @@ mod tests {
                 schemes,
                 ..
             } = ed25519::fixture(&mut context, b"pipelined_handoff_blocked_certification", n);
-            let mut oracle = start_test_network_with_peers::<ed25519::Scheme, _>(
+            let mut oracle = start_test_network_with_peers::<ed25519::Scheme<PublicKey>, _>(
                 context.child("network"),
                 participants.clone(),
                 true,
@@ -2400,7 +2401,7 @@ mod tests {
                 ViewDelta::new(1),
             );
             let participant_set: Set<PublicKey> = participants.clone().try_into().unwrap();
-            let schedule: RoundRobinElector<ed25519::Scheme> =
+            let schedule: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(&participant_set);
             let leader_of =
                 |view: u64| usize::from(schedule.elect(Round::new(epoch, View::new(view)), ()));

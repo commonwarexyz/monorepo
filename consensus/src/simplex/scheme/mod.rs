@@ -236,14 +236,14 @@ mod indexed_tests {
 
         commonware_cryptography::impl_certificate_indexed!(
             Epoch;
-            Ed25519 => ed25519::Scheme,
+            Ed25519 => ed25519::Scheme<PublicKey>,
             Multisig => bls12381_multisig::Scheme<PublicKey, MinPk>,
             Threshold => bls12381_threshold_vrf::Scheme<PublicKey, MinPk>,
         );
     }
 
     type ThreeProvider = three_era::Provider<
-        ConstantProvider<ed25519::Scheme, Epoch>,
+        ConstantProvider<ed25519::Scheme<PublicKey>, Epoch>,
         ConstantProvider<bls12381_multisig::Scheme<PublicKey, MinPk>, Epoch>,
         ConstantProvider<bls12381_threshold_vrf::Scheme<PublicKey, MinPk>, Epoch>,
     >;
@@ -304,7 +304,7 @@ mod indexed_tests {
     }
 
     type Fixtures = (
-        Fixture<ed25519::Scheme>,
+        Fixture<ed25519::Scheme<PublicKey>>,
         Fixture<bls12381_multisig::Scheme<PublicKey, MinPk>>,
         Fixture<bls12381_threshold_vrf::Scheme<PublicKey, MinPk>>,
     );
@@ -320,7 +320,7 @@ mod indexed_tests {
 
     fn make_provider(
         schedule: Index<Epoch, three_era::Kind>,
-        ed: &Fixture<ed25519::Scheme>,
+        ed: &Fixture<ed25519::Scheme<PublicKey>>,
         ms: &Fixture<bls12381_multisig::Scheme<PublicKey, MinPk>>,
         th: &Fixture<bls12381_threshold_vrf::Scheme<PublicKey, MinPk>>,
     ) -> ThreeProvider {
@@ -453,7 +453,7 @@ mod indexed_tests {
     fn static_properties_and_non_signing_contract() {
         assert_eq!(
             three_era::Verifier::max_certificate_size(10),
-            ed25519::Scheme::max_certificate_size(10)
+            ed25519::Scheme::<PublicKey>::max_certificate_size(10)
                 .max(bls12381_multisig::Scheme::<PublicKey, MinPk>::max_certificate_size(10))
                 .max(bls12381_threshold_vrf::Scheme::<PublicKey, MinPk>::max_certificate_size(10))
         );

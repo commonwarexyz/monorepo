@@ -26,11 +26,11 @@
 //! Certificates are generic over the signing scheme, allowing users to choose
 //! the scheme best suited for their requirements:
 //!
-//! - [`ed25519`]: Attributable signatures with individual verification. HSM-friendly, no trusted
+//! - [`ed25519`]: Attributable signatures with batch verification. HSM-friendly, no trusted
 //!   setup required, and widely supported. Certificates contain individual signatures from each
 //!   signer.
 //!
-//! - [`secp256r1`]: Attributable signatures with individual verification. HSM-friendly, no trusted
+//! - `secp256r1`: Attributable signatures with individual verification. HSM-friendly, no trusted
 //!   setup required, and widely supported by hardware security modules. Unlike ed25519, does not
 //!   benefit from batch verification. Certificates contain individual signatures from each signer.
 #![cfg_attr(
@@ -70,14 +70,14 @@
 //! the ordered participant set, and a certificate refers to its signers by that position. The
 //! signing key produces and verifies signatures and certificates. A name is any fixed-size value
 //! ([`Roster::Name`]). Whether it is also a key, and what that key is used for, is up to the
-//! network.
+//! network. See [`crate::impl_certificate_ed25519!`] for examples with shared and separate
+//! identity and signing keys.
 //!
 #![cfg_attr(
     feature = "bls12381",
     doc = "Some cryptographic schemes are only performant when used in batch verification (like
 [`bls12381_multisig`]) and/or are refreshed frequently (like [`bls12381_threshold`])."
 )]
-//! Refer to [ed25519] for an example of a scheme whose signing key is also the name.
 
 use crate::Digest;
 #[cfg(feature = "bls12381")]
@@ -501,9 +501,10 @@ pub trait Scheme: Roster {
     /// Returns whether callers should defer the verification of votes until several signatures
     /// are available.
     ///
-    /// A scheme that verifies a batch of votes faster than one by one returns `true`. A scheme
-    /// that gains nothing from a batch (like [`secp256r1`]) returns `false`, and its votes are
-    /// verified as they arrive.
+    /// A scheme that verifies a batch of votes faster than one by one returns `true`, including
+    /// any individual scheme declared with batch verification (such as [`ed25519`]). A scheme
+    /// that verifies signatures one by one (such as `secp256r1`) returns `false`, and its votes
+    /// are verified as they arrive.
     fn is_batchable() -> bool;
 }
 
@@ -1064,7 +1065,8 @@ mod tests {
         },
     };
     use crate::{
-        Signer as _,
+        Signer,
+        certificate::individual::Generic,
         ed25519::{PrivateKey, Signature},
         sha256::Digest as Sha256Digest,
     };
@@ -1073,15 +1075,17 @@ mod tests {
     use commonware_parallel::Sequential;
     use commonware_utils::{
         N3f1, TestRng, TryCollect, Widen, non_empty,
-        ordered::{Quorum as _, Set},
+        ordered::{BiMap, Quorum as _, Set},
         test_rng,
     };
     #[cfg(feature = "bls12381")]
-    use commonware_utils::{NZU32, ordered::BiMap, sync::Mutex};
+    use commonware_utils::{NZU32, sync::Mutex};
     #[cfg(feature = "bls12381")]
     use core::sync::atomic::{AtomicUsize, Ordering};
-    use ed25519_fixture::{Scheme as Ed25519Scheme, TestSubject};
+    use ed25519_fixture::TestSubject;
     use rand_core::Rng as _;
+
+    type Ed25519Scheme = ed25519_fixture::Scheme<crate::ed25519::PublicKey>;
 
     #[test]
     fn test_max_individual_certificate_size() {
@@ -1238,11 +1242,13 @@ mod tests {
     fn setup_ed25519(n: u32) -> (Vec<Ed25519Scheme>, Ed25519Scheme) {
         let mut rng = test_rng();
         let private_keys: Vec<_> = (0..n).map(|_| PrivateKey::random(&mut rng)).collect();
-        let participants: Set<crate::ed25519::PublicKey> = private_keys
-            .iter()
-            .map(|sk| sk.public_key())
-            .try_collect()
-            .unwrap();
+        let participants = BiMap::from(
+            private_keys
+                .iter()
+                .map(Signer::public_key)
+                .try_collect::<Set<_>>()
+                .unwrap(),
+        );
         let signers: Vec<_> = private_keys
             .into_iter()
             .map(|sk| Ed25519Scheme::signer(NAMESPACE, participants.clone(), sk).unwrap())
@@ -1256,10 +1262,10 @@ mod tests {
     #[test]
     fn membership_reports_index_and_signing() {
         let (signers, verifier) = setup_ed25519(4);
-        let participants = verifier.participants().clone();
+        let participants = BiMap::from(verifier.participants().clone());
         let signer = signers[0].me().unwrap();
         let index = signer.index();
-        let key = participants.key(index).unwrap().clone();
+        let key = participants.keys().key(index).unwrap().clone();
 
         let member = Ed25519Scheme::member(NAMESPACE, participants, &key).unwrap();
         assert_eq!(member.me(), Some(Membership::Member(index)));
@@ -1417,12 +1423,12 @@ mod tests {
         let left = actual.next_u64();
 
         // One batch check of the generic scheme leaves the same randomness.
-        let generic = crate::ed25519::certificate::Generic::<Vec<u8>>::verifier(
+        let generic = Generic::<_, PrivateKey, Vec<u8>>::verifier(
             NAMESPACE,
-            verifier.participants().clone(),
+            BiMap::from(verifier.participants().clone()),
         );
         let mut batch = TestRng::new(0);
-        assert!(generic.verify_certificates::<Ed25519Scheme, _, _, _>(
+        assert!(generic.verify_certificates_batch::<Ed25519Scheme, _, _, _>(
             &mut batch,
             non_empty![@pairs.iter().copied()],
             &Sequential,
@@ -2502,8 +2508,10 @@ mod tests {
 
     #[cfg(feature = "arbitrary")]
     mod conformance {
-        use super::{ed25519_fixture::Scheme, *};
+        use super::*;
         use commonware_codec::conformance::CodecConformance;
+
+        type Scheme = ed25519_fixture::Scheme<crate::ed25519::PublicKey>;
 
         commonware_conformance::conformance_tests! {
             CodecConformance<Signers>,

@@ -28,8 +28,12 @@ use commonware_p2p::{
 };
 use commonware_runtime::{Clock as _, Handle, IoBuf, Supervisor as _, deterministic::Context};
 use commonware_utils::{
-    Acknowledgement, NZU64, NZUsize, TryCollect, acknowledgement::Exact, channel::mpsc,
-    ordered::Set, sync::Mutex, vec::NonEmptyVec,
+    Acknowledgement, NZU64, NZUsize, TryCollect,
+    acknowledgement::Exact,
+    channel::mpsc,
+    ordered::{BiMap, Set},
+    sync::Mutex,
+    vec::NonEmptyVec,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -41,7 +45,7 @@ use std::{
 mod scenarios;
 
 pub(super) const EPOCH_SIZE: NonZeroU64 = NZU64!(32);
-type Ed = ed25519::Scheme;
+type Ed = ed25519::Scheme<PublicKey>;
 type Committee = Set<PublicKey>;
 type NetworkSender = simulated::Sender<PublicKey, Context>;
 type Channel = (SubSender<NetworkSender>, SubReceiver<PublicKey>);
@@ -95,10 +99,11 @@ impl SingleDbEngine<EpochProvider> {
                 let schemes = committees
                     .iter()
                     .map(|roster| {
+                        let participants = BiMap::from(roster.clone());
                         let scheme = if roster.position(&key.public_key()).is_some() {
-                            Ed::signer(NAMESPACE, roster.clone(), key.clone()).unwrap()
+                            Ed::signer(NAMESPACE, participants, key.clone()).unwrap()
                         } else {
-                            Ed::verifier(NAMESPACE, roster.clone())
+                            Ed::verifier(NAMESPACE, participants)
                         };
                         Arc::new(scheme)
                     })
