@@ -271,12 +271,14 @@ mod tests {
         types::{Epoch, Round},
     };
     use commonware_actor::mailbox::Policy;
-    use commonware_cryptography::{certificate::mocks::Fixture, sha256::Digest as Sha256Digest};
+    use commonware_cryptography::{
+        certificate::mocks::Fixture, ed25519::PublicKey, sha256::Digest as Sha256Digest,
+    };
     use commonware_parallel::Sequential;
     use commonware_utils::{non_empty, test_rng};
     use std::collections::VecDeque;
 
-    type TestScheme = ed25519::Scheme;
+    type TestScheme = ed25519::Scheme<PublicKey>;
     const EPOCH: Epoch = Epoch::new(1);
 
     fn fixture() -> (Vec<TestScheme>, TestScheme) {

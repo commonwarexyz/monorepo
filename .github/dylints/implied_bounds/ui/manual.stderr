@@ -26,5 +26,14 @@ LL | pub fn nested<I: Iterator<Item: Copy + Clone>>(mut i: I) -> Option<I::Item>
    = note: implied by `<I as std::iter::Iterator>::Item: std::marker::Copy`
    = help: remove this bound
 
-error: aborting due to 3 previous errors
+error: bound `<<S as Stored>::Value as std::iter::IntoIterator>::IntoIter: std::iter::Iterator` is implied by other bounds
+  --> $DIR/manual.rs:26:38
+   |
+LL |     S::Value: IntoIterator<IntoIter: Iterator>,
+   |                                      ^^^^^^^^
+   |
+   = note: declared on associated type `std::iter::IntoIterator::IntoIter`
+   = help: remove this bound
+
+error: aborting due to 4 previous errors
 

@@ -130,11 +130,11 @@ mod test_helpers {
         },
         types::{Epoch, Round, View},
     };
-    use commonware_cryptography::sha256::Digest as Sha256Digest;
+    use commonware_cryptography::{ed25519::PublicKey, sha256::Digest as Sha256Digest};
     use commonware_parallel::Sequential;
     use commonware_utils::non_empty;
 
-    type TestScheme = ed25519::Scheme;
+    type TestScheme = ed25519::Scheme<PublicKey>;
 
     pub(super) fn build_nullification(
         schemes: &[TestScheme],

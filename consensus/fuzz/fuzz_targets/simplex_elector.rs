@@ -37,7 +37,7 @@ struct FuzzInput {
 
 fn fuzz<S, L>(input: &FuzzInput, elector_config: L, certificate: Option<&S::Certificate>)
 where
-    S: Scheme<PublicKey = PublicKey>,
+    S: Scheme<Name = PublicKey>,
     L: elector::Config<S>,
 {
     let Ok(participants) = (1..=input.participants_count)
@@ -81,7 +81,7 @@ fuzz_target!(|input: FuzzInput| {
                     ViewDelta::new(0),
                 ),
             };
-            fuzz::<ed25519::Scheme, _>(&input, elector, None);
+            fuzz::<ed25519::Scheme<PublicKey>, _>(&input, elector, None);
         }
         FuzzElector::RoundRobinShuffled(seed, term_length) => {
             let elector = match term_length.get() {
@@ -92,7 +92,7 @@ fuzz_target!(|input: FuzzInput| {
                     ViewDelta::new(0),
                 ),
             };
-            fuzz::<ed25519::Scheme, _>(&input, elector, None);
+            fuzz::<ed25519::Scheme<PublicKey>, _>(&input, elector, None);
         }
         FuzzElector::RandomMinPk(certificate) => {
             #[allow(deprecated)]

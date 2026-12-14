@@ -321,15 +321,26 @@ check-stability *args='':
     # wrapper (which breaks sccache). The wrapper script invokes it internally.
     export COMMONWARE_RUSTC_WRAPPER="${RUSTC_WRAPPER:-}"
     export NIGHTLY_VERSION="{{ env_nightly_version }}"
+    has_pkg=false
+    for arg in $extra_args; do
+        case "$arg" in
+            -p|--package|--package=*) has_pkg=true ;;
+        esac
+    done
+    if [ "$has_pkg" = true ]; then
+        scope_args="$extra_args"
+    else
+        scope_args="--workspace $excludes $extra_args"
+    fi
     if [ -z "$level" ]; then
         for name in "${LEVEL_NAMES[@]}"; do
             echo "Checking commonware_stability_${name}..."
-            COMMONWARE_STABILITY_LEVEL="${name}" RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="target/stability-wrappers/wrapper_${name}" cargo check --workspace --lib $excludes $extra_args || exit 1
+            COMMONWARE_STABILITY_LEVEL="${name}" RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="target/stability-wrappers/wrapper_${name}" cargo check --lib $scope_args || exit 1
         done
         echo "All stability levels pass!"
         echo "Checking for unmarked public items..."
         ./scripts/find_unstable_public.sh $extra_args
     else
         echo "Checking commonware_stability_${level}..."
-        COMMONWARE_STABILITY_LEVEL="${level}" RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="target/stability-wrappers/wrapper_${level}" cargo check --workspace --lib $excludes $extra_args
+        COMMONWARE_STABILITY_LEVEL="${level}" RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="target/stability-wrappers/wrapper_${level}" cargo check --lib $scope_args
     fi

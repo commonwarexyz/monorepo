@@ -27,7 +27,7 @@ use commonware_parallel::Strategy;
 use commonware_runtime::{ContextCell, Spawner, telemetry::metrics::GaugeExt};
 use commonware_storage::Context;
 use commonware_utils::{
-    Acknowledgement as _,
+    Acknowledgement as _, Array,
     acknowledgement::Exact,
     channel::{fallible::OneshotExt, oneshot},
 };
@@ -58,11 +58,12 @@ pub(super) struct PendingFinalization<B> {
 }
 
 /// Serves application requests while coordinating state sync and its handoff.
-pub(super) struct Syncing<E, A, V, R, T>
+pub(super) struct Syncing<E, A, V, R, T, N>
 where
     E: Context,
     A: Application<E>,
     V: Variant,
+    N: Array,
 {
     /// Runtime context.
     pub(super) context: ContextCell<E>,
@@ -73,9 +74,9 @@ where
     /// Provider cloned into each proposal after state sync.
     pub(super) provider: A::Provider,
     /// Marshal actor mailbox.
-    pub(super) marshal: MarshalMailbox<A::SigningScheme, V>,
+    pub(super) marshal: MarshalMailbox<A::Verifier, V, N>,
     /// Startup plan carrying the durable sync decision and selected floor.
-    pub(super) plan: SyncPlan<E, A::SigningScheme, V>,
+    pub(super) plan: SyncPlan<E, A::Verifier, V>,
     /// Syncer actor mailbox.
     pub(super) syncer: syncer::Mailbox<E, A>,
 
@@ -102,13 +103,14 @@ where
     pub(super) metrics: StatefulMetrics,
 }
 
-impl<E, A, V, R, T> Syncing<E, A, V, R, T>
+impl<E, A, V, R, T, N> Syncing<E, A, V, R, T, N>
 where
     E: Spawner + Context,
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
+    N: Array,
     R: AttachableResolverSet<A::Databases>,
-    MarshalMailbox<A::SigningScheme, V>: BlockProvider<Block = A::Block>,
+    MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
     T: Strategy,
 {
     pub async fn run(mut self) {
@@ -424,7 +426,7 @@ mod tests {
         types::Height,
     };
     use commonware_cryptography::{
-        Digested, Digestible as _,
+        Digested, Digestible as _, ed25519,
         sha256::{Digest as Sha256Digest, Sha256},
     };
     use commonware_macros::select;
@@ -457,7 +459,7 @@ mod tests {
     where
         E: commonware_storage::Context,
     {
-        syncing: Syncing<E, TestApp, TestVariant, NoopResolver, Sequential>,
+        syncing: Syncing<E, TestApp, TestVariant, NoopResolver, Sequential, ed25519::PublicKey>,
     }
 
     impl TestHarness<deterministic::Context> {
@@ -568,7 +570,7 @@ mod tests {
                     application: TestApp::default(),
                     provider: (),
                     marshal,
-                    plan: SyncPlan::init(context.child("plan"), "syncing-test").await,
+                    plan: SyncPlan::init(context.child("plan"), "syncing-test", ()).await,
                     syncer: syncer::Mailbox::new(syncer_sender),
                     deferred_verifications: Vec::new(),
                     database_subscribers: Vec::new(),
@@ -826,9 +828,12 @@ mod tests {
             );
 
             // The completed height is durable: reopen the metadata partition.
-            let reopened =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), "syncing-test")
-                    .await;
+            let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
+                context.child("plan"),
+                "syncing-test",
+                (),
+            )
+            .await;
             assert_eq!(reopened.completed(), Some(Height::new(9)));
         });
     }
@@ -865,9 +870,12 @@ mod tests {
                 0,
                 "an aborted handoff must not report completion",
             );
-            let reopened =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), "syncing-test")
-                    .await;
+            let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
+                context.child("plan"),
+                "syncing-test",
+                (),
+            )
+            .await;
             assert_eq!(reopened.completed(), None);
         });
     }
@@ -1053,6 +1061,7 @@ mod tests {
                 let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                     context.child("plan"),
                     "syncing-test",
+                    (),
                 )
                 .await;
                 assert!(plan.floor().is_some());
@@ -1202,9 +1211,12 @@ mod tests {
                 assert!(waiter.await.is_ok());
             }
 
-            let reopened =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), "syncing-test")
-                    .await;
+            let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
+                context.child("plan"),
+                "syncing-test",
+                (),
+            )
+            .await;
             assert_eq!(reopened.completed(), Some(Height::new(9)));
         });
     }
@@ -1299,9 +1311,12 @@ mod tests {
             drop(mailbox);
             actor.await.expect("syncing actor failed");
 
-            let reopened =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), "syncing-test")
-                    .await;
+            let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
+                context.child("plan"),
+                "syncing-test",
+                (),
+            )
+            .await;
             assert_eq!(reopened.completed(), Some(Height::new(9)));
         });
     }
@@ -1344,9 +1359,12 @@ mod tests {
             drop(mailbox);
             actor.await.expect("syncing actor failed");
 
-            let reopened =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), "syncing-test")
-                    .await;
+            let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
+                context.child("plan"),
+                "syncing-test",
+                (),
+            )
+            .await;
             assert_eq!(reopened.completed(), Some(Height::new(10)));
         });
     }
@@ -1385,6 +1403,7 @@ mod tests {
             let plan = syncer::SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 "syncing-test",
+                (),
             )
             .await;
             assert!(

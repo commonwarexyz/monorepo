@@ -256,6 +256,19 @@ pub fn boxed(_: TokenStream, item: TokenStream) -> TokenStream {
     quote!(#input).into()
 }
 
+/// Returns the `#[test]` attribute a test macro adds to a function that carries `attrs`.
+///
+/// It is empty when the function is already a test. A macro that generates one test per
+/// case, such as `rstest`, puts `#[test]` on each of them, and a second one would register
+/// the case twice.
+fn test_attribute(attrs: &[syn::Attribute]) -> proc_macro2::TokenStream {
+    if attrs.iter().any(|attr| attr.path().is_ident("test")) {
+        quote!()
+    } else {
+        quote!(#[test])
+    }
+}
+
 #[proc_macro_attribute]
 pub fn test_async(_: TokenStream, item: TokenStream) -> TokenStream {
     // Parse the input tokens into a syntax tree
@@ -274,8 +287,9 @@ pub fn test_async(_: TokenStream, item: TokenStream) -> TokenStream {
         .expect("test_async macro can only be used with async functions");
 
     // Generate output tokens
+    let test = test_attribute(&attrs);
     let expanded = quote! {
-        #[test]
+        #test
         #(#attrs)*
         #vis #sig {
             futures::executor::block_on(async #block);
@@ -315,8 +329,9 @@ pub fn test_traced(attr: TokenStream, item: TokenStream) -> TokenStream {
     let block = input.block;
 
     // Generate output tokens
+    let test = test_attribute(&attrs);
     let expanded = quote! {
-        #[test]
+        #test
         #(#attrs)*
         #vis #sig {
             use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
