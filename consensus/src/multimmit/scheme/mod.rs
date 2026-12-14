@@ -75,14 +75,14 @@ use crate::{
 use bytes::Bytes;
 use commonware_codec::{Encode, Read};
 use commonware_cryptography::{
-    Digest, PublicKey,
+    Digest,
     certificate::{
         self, Aggregator, Namespace as CertificateNamespace, Subject as CertificateSubject,
         Verifier,
     },
     sha256,
 };
-use commonware_utils::{Faults, N5f1, union};
+use commonware_utils::{Array, Faults, N5f1, union};
 use core::{fmt::Debug, hash::Hash};
 use num_traits::ToPrimitive;
 
@@ -277,7 +277,7 @@ impl DaSubject {
     }
 }
 
-impl CertificateSubject for DaSubject {
+impl CertificateSubject for &DaSubject {
     type Namespace = Namespace;
 
     fn namespace<'a>(&self, derived: &'a Namespace) -> &'a [u8] {
@@ -305,7 +305,7 @@ impl NullifySubject {
     }
 }
 
-impl CertificateSubject for NullifySubject {
+impl CertificateSubject for &NullifySubject {
     type Namespace = Namespace;
 
     fn namespace<'a>(&self, derived: &'a Namespace) -> &'a [u8] {
@@ -374,7 +374,7 @@ pub type NullifySignature<S> = <<S as Scheme>::Nullify as certificate::Scheme>::
 ///
 /// Implementors are marker types: protocol objects are generic over a suite, while a [`Generic`]
 /// holds one instance of each role scheme for an epoch. Every role must be constructed over the
-/// same ordered set of [`Self::PublicKey`] identities.
+/// same ordered set of [`Self::Name`] identities.
 ///
 /// # Security
 ///
@@ -383,24 +383,38 @@ pub type NullifySignature<S> = <<S as Scheme>::Nullify as certificate::Scheme>::
 ///   [`bls12381::Roster`] verifies).
 /// - [`Self::Da`] forms certificates at `n - 2f` ([`Available`]), and [`Self::Nullify`] at `2f + 1`.
 pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
-    /// The identity key of every participant.
-    type PublicKey: PublicKey;
+    /// The name identifying each participant in the roster.
+    type Name: Array;
 
     /// Signs transaction blocks, leader blocks, votes, and novotes, and aggregates them.
-    type Ordinary: for<'a> Aggregator<PublicKey = Self::PublicKey, Subject<'a, RoleDigest> = OrdinarySubject>;
+    type Ordinary: for<'a> Aggregator<Name = Self::Name, Subject<'a, RoleDigest> = OrdinarySubject>;
 
     /// Signs data-availability votes and forms DA certificates.
     type Da: for<'a> certificate::Scheme<
-            PublicKey = Self::PublicKey,
+            Name = Self::Name,
             Faults = Available,
-            Subject<'a, RoleDigest> = DaSubject,
+            Subject<'a, RoleDigest> = &'a DaSubject,
         >;
 
     /// Signs nullify shares and forms nullifications.
     type Nullify: for<'a> certificate::Scheme<
-            PublicKey = Self::PublicKey,
+            Name = Self::Name,
             Faults = NullifyFaults,
-            Subject<'a, RoleDigest> = NullifySubject,
+            Subject<'a, RoleDigest> = &'a NullifySubject,
+        >;
+
+    /// Verifies complete DA certificates without requiring the ability to check shares.
+    type DaVerifier: for<'a> Verifier<
+            Faults = Available,
+            Certificate = DaCertificateOf<Self>,
+            Subject<'a, RoleDigest> = &'a DaSubject,
+        >;
+
+    /// Verifies complete nullifications without requiring the ability to check shares.
+    type NullifyVerifier: for<'a> Verifier<
+            Faults = NullifyFaults,
+            Certificate = NullificationOf<Self>,
+            Subject<'a, RoleDigest> = &'a NullifySubject,
         >;
 
     /// Returns the decoding configuration of a DA certificate in a committee of `participants`.
@@ -412,8 +426,8 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     /// Returns how many distinct signers a DA certificate aggregates, or `None` when the suite's
     /// DA certificates do not reveal their signers (threshold signatures).
     ///
-    /// The count is read from the certificate without verifying it.
-    fn da_signers(da: &Self::Da, certificate: &DaCertificateOf<Self>) -> Option<usize>;
+    /// The count is read without verifying the certificate. Only a full role supplies `da`.
+    fn da_signers(da: Option<&Self::Da>, certificate: &DaCertificateOf<Self>) -> Option<usize>;
 }
 
 /// A locally verified message that can stand in for part of a batch-verified artifact.

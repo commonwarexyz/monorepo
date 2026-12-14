@@ -41,12 +41,12 @@ use crate::{
     },
 };
 pub(crate) use chains::ChainUpdate;
-use commonware_cryptography::{Hasher, PublicKey};
+use commonware_cryptography::Hasher;
 use commonware_p2p::{Blocker, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{ContextCell, Handle, Spawner};
 use commonware_storage::Context as StorageContext;
-use commonware_utils::channel::oneshot;
+use commonware_utils::{Array, channel::oneshot};
 pub(crate) use hooks::{Hooks, RetentionBoundary};
 use rand_core::CryptoRng;
 use startup::{Parts, Starting};
@@ -63,17 +63,17 @@ use tracing::{Span, error, info};
 pub(crate) trait VoterTypes: 'static {
     type Context: CryptoRng + Spawner + StorageContext;
     type Hasher: Hasher;
-    type PublicKey: PublicKey;
-    type Scheme: Scheme<PublicKey = Self::PublicKey>;
+    type Name: Array;
+    type Scheme: Scheme<Name = Self::Name>;
     type Automaton: Automaton<Context = Context<DigestOf<Self>>, Digest = DigestOf<Self>>;
-    type Relay: Relay<Digest = DigestOf<Self>, PublicKey = Self::PublicKey, Plan = ()>;
+    type Relay: Relay<Digest = DigestOf<Self>, Name = Self::Name, Plan = ()>;
     type Reporter: Reporter<Activity = Activity<Self::Scheme, DigestOf<Self>>>;
     /// Execution strategy for bulk CPU-heavy cryptography.
     type Strategy: Strategy;
     /// Execution strategy for view-critical CPU-heavy cryptography.
     type CriticalStrategy: Strategy;
     /// Peer blocker for participants the machine proves equivocated.
-    type Blocker: Blocker<PublicKey = Self::PublicKey>;
+    type Blocker: Blocker<Name = Self::Name>;
     /// Observes the voter's typed boundaries.
     type Hooks: Hooks<Self::Scheme, DigestOf<Self>>;
 }
@@ -85,7 +85,7 @@ pub(crate) type DigestOf<T> = <<T as VoterTypes>::Hasher as Hasher>::Digest;
 pub(crate) type ConfigOf<T> = Config<
     <T as VoterTypes>::Context,
     <T as VoterTypes>::Hasher,
-    <T as VoterTypes>::PublicKey,
+    <T as VoterTypes>::Name,
     <T as VoterTypes>::Scheme,
     <T as VoterTypes>::Automaton,
     <T as VoterTypes>::Relay,
@@ -97,25 +97,25 @@ pub(crate) type ConfigOf<T> = Config<
 
 /// The inbound queue endpoints of a voter over `T`.
 pub(crate) type MailboxOf<T> =
-    Mailbox<<T as VoterTypes>::PublicKey, <T as VoterTypes>::Scheme, DigestOf<T>>;
+    Mailbox<<T as VoterTypes>::Name, <T as VoterTypes>::Scheme, DigestOf<T>>;
 
 /// A voter's generic parameters, in [`Config`] order, name its [`VoterTypes`].
 impl<E, H, P, S, A, R, F, T, C, B> VoterTypes for (E, H, P, S, A, R, F, T, C, B)
 where
     E: CryptoRng + Spawner + StorageContext,
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
     A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
-    R: Relay<Digest = H::Digest, PublicKey = P, Plan = ()>,
+    R: Relay<Digest = H::Digest, Name = P, Plan = ()>,
     F: Reporter<Activity = Activity<S, H::Digest>>,
     T: Strategy,
     C: Strategy,
-    B: Blocker<PublicKey = P>,
+    B: Blocker<Name = P>,
 {
     type Context = E;
     type Hasher = H;
-    type PublicKey = P;
+    type Name = P;
     type Scheme = S;
     type Automaton = A;
     type Relay = R;
@@ -131,19 +131,19 @@ impl<E, H, P, S, A, R, F, T, C, B, K> VoterTypes for (E, H, P, S, A, R, F, T, C,
 where
     E: CryptoRng + Spawner + StorageContext,
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
     A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
-    R: Relay<Digest = H::Digest, PublicKey = P, Plan = ()>,
+    R: Relay<Digest = H::Digest, Name = P, Plan = ()>,
     F: Reporter<Activity = Activity<S, H::Digest>>,
     T: Strategy,
     C: Strategy,
-    B: Blocker<PublicKey = P>,
+    B: Blocker<Name = P>,
     K: Hooks<S, H::Digest>,
 {
     type Context = E;
     type Hasher = H;
-    type PublicKey = P;
+    type Name = P;
     type Scheme = S;
     type Automaton = A;
     type Relay = R;
@@ -260,7 +260,7 @@ impl<T, E: Into<Fatal>> AtRoot<T> for Result<T, E> {
 pub(crate) struct Actor<T: VoterTypes> {
     context: ContextCell<T::Context>,
     config: ConfigOf<T>,
-    inbox: Inbox<T::PublicKey, T::Scheme, DigestOf<T>>,
+    inbox: Inbox<T::Name, T::Scheme, DigestOf<T>>,
     metrics: Metrics,
     hooks: T::Hooks,
     /// Overrides the persistence actor's command capacity.
@@ -273,14 +273,14 @@ impl<E, H, P, S, A, R, F, T, C, B> Actor<(E, H, P, S, A, R, F, T, C, B)>
 where
     E: CryptoRng + Spawner + StorageContext,
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
     A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
-    R: Relay<Digest = H::Digest, PublicKey = P, Plan = ()>,
+    R: Relay<Digest = H::Digest, Name = P, Plan = ()>,
     F: Reporter<Activity = Activity<S, H::Digest>>,
     T: Strategy,
     C: Strategy,
-    B: Blocker<PublicKey = P>,
+    B: Blocker<Name = P>,
 {
     /// Creates the voter and the typed endpoints of its inbound queues.
     ///
@@ -298,14 +298,14 @@ impl<E, H, P, S, A, R, F, T, C, B, K> Actor<(E, H, P, S, A, R, F, T, C, B, K)>
 where
     E: CryptoRng + Spawner + StorageContext,
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
     A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
-    R: Relay<Digest = H::Digest, PublicKey = P, Plan = ()>,
+    R: Relay<Digest = H::Digest, Name = P, Plan = ()>,
     F: Reporter<Activity = Activity<S, H::Digest>>,
     T: Strategy,
     C: Strategy,
-    B: Blocker<PublicKey = P>,
+    B: Blocker<Name = P>,
     K: Hooks<S, H::Digest>,
 {
     /// Creates the voter with `hooks` observing its typed boundaries.
@@ -378,7 +378,7 @@ impl<T: VoterTypes> Actor<T> {
         resolver: resolver::Mailbox<T::Scheme, DigestOf<T>>,
     ) -> Handle<()>
     where
-        Sn: Sender<PublicKey = T::PublicKey>,
+        Sn: Sender<Name = T::Name>,
     {
         // `spawn_cell!` spawns on the shared executor; the voter needs its own dedicated thread.
         let context = self.context.take();

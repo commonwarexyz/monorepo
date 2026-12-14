@@ -184,7 +184,7 @@ fn stage_blocks() -> Duration {
         let (broadcast_engine, buffer) = buffered::Engine::new(
             context.child("broadcast"),
             buffered::Config {
-                public_key: identity.clone(),
+                name: identity.clone(),
                 mailbox_size: NZUsize!(1024),
                 deque_size: 16,
                 priority: false,

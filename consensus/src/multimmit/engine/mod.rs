@@ -29,7 +29,7 @@ use crate::{
         types::{Activity, Context, EpochGenesis},
     },
 };
-use commonware_cryptography::{Digest, Hasher, PublicKey};
+use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::select;
 use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_parallel::Strategy;
@@ -38,7 +38,7 @@ use commonware_runtime::{
     telemetry::traces::TracedExt as _,
 };
 use commonware_storage::Context as StorageContext;
-use commonware_utils::{NZU64, NonZeroDuration, channel::oneshot};
+use commonware_utils::{Array, NZU64, NonZeroDuration, channel::oneshot};
 use rand_core::CryptoRng;
 use std::{
     num::{NonZeroU64, NonZeroUsize},
@@ -286,11 +286,11 @@ pub(crate) struct Actors<E, H, P, S, T, C, B, W>
 where
     E: CryptoRng + Spawner + StorageContext,
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
     T: Strategy,
     C: Strategy,
-    B: Blocker<PublicKey = P>,
+    B: Blocker<Name = P>,
 {
     pub(crate) ingress: ingress::Actor<E, H, P, S, T, C>,
     pub(crate) ingress_mailbox: ingress::Mailbox,
@@ -322,14 +322,14 @@ pub(crate) fn wire_actors<E, H, P, S, A, R, F, T, C, B, K>(
 where
     E: CryptoRng + Spawner + StorageContext,
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
     A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
-    R: Relay<Digest = H::Digest, PublicKey = P, Plan = ()>,
+    R: Relay<Digest = H::Digest, Name = P, Plan = ()>,
     F: Reporter<Activity = Activity<S, H::Digest>>,
     T: Strategy,
     C: Strategy,
-    B: Blocker<PublicKey = P>,
+    B: Blocker<Name = P>,
     K: VoterTypes,
 {
     let protocol = profile.protocol();
@@ -417,14 +417,14 @@ pub struct Engine<E, H, P, S, A, R, F, T, C, B>
 where
     E: CryptoRng + Spawner + StorageContext,
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
     A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
-    R: Relay<Digest = H::Digest, PublicKey = P, Plan = ()>,
+    R: Relay<Digest = H::Digest, Name = P, Plan = ()>,
     F: Reporter<Activity = Activity<S, H::Digest>>,
     T: Strategy,
     C: Strategy,
-    B: Blocker<PublicKey = P>,
+    B: Blocker<Name = P>,
 {
     context: ContextCell<E>,
     actors: EngineActors<E, H, P, S, A, R, F, T, C, B>,
@@ -434,14 +434,14 @@ impl<E, H, P, S, A, R, F, T, C, B> Engine<E, H, P, S, A, R, F, T, C, B>
 where
     E: CryptoRng + Spawner + StorageContext,
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
     A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
-    R: Relay<Digest = H::Digest, PublicKey = P, Plan = ()>,
+    R: Relay<Digest = H::Digest, Name = P, Plan = ()>,
     F: Reporter<Activity = Activity<S, H::Digest>>,
     T: Strategy,
     C: Strategy,
-    B: Blocker<PublicKey = P>,
+    B: Blocker<Name = P>,
 {
     /// Validates `config`, recovers the engine's durable state, and builds its actors.
     ///
@@ -525,8 +525,8 @@ where
     /// the initial producer wake is submitted.
     pub fn start<Sn, Rx>(self, planes: Planes<Sn, Rx>) -> Running<H::Digest>
     where
-        Sn: Sender<PublicKey = P>,
-        Rx: Receiver<PublicKey = P>,
+        Sn: Sender<Name = P>,
+        Rx: Receiver<Name = P>,
     {
         let (ready_sender, ready_receiver) = oneshot::channel();
         let Self {
@@ -613,8 +613,8 @@ pub(crate) fn derive_profile<H, P, S, A, R, F, T, C, B>(
 ) -> Result<Profile<H::Digest>, ConfigError>
 where
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
 {
     if !valid_partition_prefix(&config.partition_prefix) {
         return Err(ConfigError::InvalidPartitionPrefix);

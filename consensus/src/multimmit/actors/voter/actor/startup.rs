@@ -48,7 +48,7 @@ pub(crate) struct Starting<T: VoterTypes, S> {
 pub(crate) struct Parts<T: VoterTypes, S> {
     pub(crate) context: T::Context,
     pub(crate) config: ConfigOf<T>,
-    pub(crate) inbox: Inbox<T::PublicKey, T::Scheme, DigestOf<T>>,
+    pub(crate) inbox: Inbox<T::Name, T::Scheme, DigestOf<T>>,
     pub(crate) planes: Planes<S>,
     pub(crate) ingress: ingress::Mailbox,
     pub(crate) verifier: verifier::Mailbox<T::Scheme, DigestOf<T>>,
@@ -62,7 +62,7 @@ pub(crate) struct Parts<T: VoterTypes, S> {
 impl<T, S> Starting<T, S>
 where
     T: VoterTypes,
-    S: Sender<PublicKey = T::PublicKey>,
+    S: Sender<Name = T::Name>,
 {
     /// Builds the voter's live state and starts its persistence actor.
     pub(crate) fn new(parts: Parts<T, S>) -> Self {

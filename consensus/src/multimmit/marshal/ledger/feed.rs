@@ -23,10 +23,11 @@ use crate::{
     },
     types::Height,
 };
-use commonware_cryptography::{Hasher, PublicKey};
+use commonware_cryptography::Hasher;
 use commonware_resolver::{Outcome, Resolution, Resolver};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
+use commonware_utils::Array;
 use std::{sync::Arc, time::SystemTime};
 
 /// A walk of records backward from an L-QC's history toward the stored chain.
@@ -50,7 +51,7 @@ where
     H: Hasher,
     S: Scheme,
     B: Body<H>,
-    P: PublicKey,
+    P: Array,
     R: Resolver<Key = Key<H::Digest>, Subscriber = ()>,
     V: LqcVerifier<H, S> + Clone,
     A: Reporter<Activity = Update<TransactionBlock<H, B>>>,

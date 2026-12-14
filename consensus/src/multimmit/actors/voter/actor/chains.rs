@@ -304,7 +304,7 @@ where
 impl<T, Sn> Live<T, Sn>
 where
     T: VoterTypes,
-    Sn: Sender<PublicKey = T::PublicKey>,
+    Sn: Sender<Name = T::Name>,
 {
     /// Applies one result returned by a chain task.
     ///

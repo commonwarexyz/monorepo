@@ -20,12 +20,12 @@ use crate::{
     },
 };
 use commonware_codec::EncodeSize as _;
-use commonware_cryptography::{Hasher, PublicKey};
+use commonware_cryptography::Hasher;
 use commonware_macros::select;
 use commonware_resolver::Resolver;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
-use commonware_utils::channel::oneshot;
+use commonware_utils::{Array, channel::oneshot};
 use std::{num::NonZeroU16, sync::Arc};
 
 const OVERSIZED: &str = "the encoded block exceeds the configured maximum";
@@ -51,7 +51,7 @@ where
     H: Hasher,
     S: Scheme,
     B: Body<H>,
-    P: PublicKey,
+    P: Array,
     R: Resolver<Key = Key<H::Digest>, Subscriber = ()>,
     V: LqcVerifier<H, S> + Clone,
     A: Reporter<Activity = Update<TransactionBlock<H, B>>>,

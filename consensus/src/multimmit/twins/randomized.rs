@@ -134,7 +134,7 @@ where
         mut inner: R,
         sender: PumpSender<E, Self::Tag>,
     ) where
-        R: commonware_p2p::Receiver<Error = E, PublicKey = ed25519::PublicKey>,
+        R: commonware_p2p::Receiver<Error = E, Name = ed25519::PublicKey>,
     {
         let Self {
             script,

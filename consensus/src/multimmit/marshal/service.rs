@@ -26,11 +26,11 @@ use crate::{
     types::Height,
 };
 use commonware_broadcast::buffered;
-use commonware_cryptography::{Hasher, PublicKey};
+use commonware_cryptography::Hasher;
 use commonware_resolver::Resolver;
 use commonware_runtime::{Handle, Spawner};
 use commonware_storage::Context;
-use commonware_utils::{channel::mpsc, sync::Mutex};
+use commonware_utils::{Array, channel::mpsc, sync::Mutex};
 use std::{num::NonZeroUsize, sync::Arc};
 
 /// Binds the indexed stream to the genesis and chain order, including per-chain bounds.
@@ -94,7 +94,7 @@ where
     H: Hasher,
     S: Scheme,
     B: Body<H>,
-    P: PublicKey,
+    P: Array,
 {
     context: E,
     codec: CodecConfig,
@@ -122,7 +122,7 @@ where
     H: Hasher,
     S: Scheme,
     B: Body<H>,
-    P: PublicKey,
+    P: Array,
 {
     config.validate()?;
     let Config {
@@ -245,7 +245,7 @@ where
     H: Hasher,
     S: Scheme,
     B: Body<H>,
-    P: PublicKey,
+    P: Array,
 {
     /// Returns a relay that broadcasts blocks staged through this service's mailbox.
     ///

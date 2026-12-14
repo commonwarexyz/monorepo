@@ -920,7 +920,7 @@ type TestTypes<S = Bls<MinPk>> = (
 );
 
 /// Drives the core and the persistence pipeline until neither has work left.
-async fn settle<S: Sender<PublicKey = ed25519::PublicKey>>(driver: &mut Live<TestTypes, S>) {
+async fn settle<S: Sender<Name = ed25519::PublicKey>>(driver: &mut Live<TestTypes, S>) {
     loop {
         while driver.machine.has_runnable_work() {
             driver.drive_core_cycle().await.unwrap();
@@ -1307,12 +1307,12 @@ struct RecordingCheck {
 }
 
 impl LimitedSender for RecordingSender {
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
     type Checked<'a> = RecordingCheck;
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, std::time::SystemTime> {
         Ok(RecordingCheck {
             recipients,
@@ -1322,9 +1322,9 @@ impl LimitedSender for RecordingSender {
 }
 
 impl CheckedSender for RecordingCheck {
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         Vec::new()
     }
 
