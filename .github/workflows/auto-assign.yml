@@ -5,20 +5,13 @@ on:
     types: [opened]
 
 permissions:
-  contents: read
   pull-requests: write
 
 jobs:
   assign-creator:
     name: Assign PR Creator
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
-      - name: Checkout swap action
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          sparse-checkout: .github/actions/swap
-      - name: Configure swap
-        uses: ./.github/actions/swap
       - name: Add PR creator as assignee
         env:
           GH_TOKEN: ${{ github.token }}

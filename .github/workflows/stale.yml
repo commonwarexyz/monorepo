@@ -6,7 +6,6 @@ on:
     - cron: '0 8 * * *' # Run at 08:00 UTC every day
 
 permissions:
-  contents: read
   # Persist state in the Actions cache between runs when operations-per-run
   # is exhausted mid-backlog.
   actions: write
@@ -18,15 +17,9 @@ permissions:
 jobs:
   stale:
     name: Close Stale PRs
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 15
     steps:
-      - name: Checkout swap action
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          sparse-checkout: .github/actions/swap
-      - name: Configure swap
-        uses: ./.github/actions/swap
       - name: Label and close stale PRs
         uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
         with:
