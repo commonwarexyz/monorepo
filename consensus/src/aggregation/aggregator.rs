@@ -31,8 +31,8 @@ pub enum Error {
 
 /// Collects acknowledgments and certificates for one epoch and height.
 ///
-/// Discard the collector after it returns an [Activity]. The caller owns retries and persistence.
-pub struct Collector<S: Scheme<D>, D: Digest> {
+/// Discard the aggregator after it returns an [Activity]. The caller owns retries and persistence.
+pub struct Aggregator<S: Scheme<D>, D: Digest> {
     epoch: Epoch,
     height: Height,
     scheme: S,
@@ -77,8 +77,8 @@ impl<S: Scheme<D>, D: Digest> Early<S, D> {
     }
 }
 
-impl<S: Scheme<D>, D: Digest> Collector<S, D> {
-    /// Creates a collector for a signer or a verifier with the full committee.
+impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
+    /// Creates an aggregator for a signer or a verifier with the full committee.
     ///
     /// # Panics
     ///
@@ -118,7 +118,7 @@ impl<S: Scheme<D>, D: Digest> Collector<S, D> {
     /// Checks whether verified evidence conflicts with a digest before [Self::local].
     ///
     /// Each call sees the evidence collected so far. The check holds a weak reference
-    /// and returns `false` once the collector and any concurrent readers release the evidence.
+    /// and returns `false` once the aggregator and any concurrent readers release the evidence.
     pub fn guard(&self) -> impl Fn(D) -> bool + Send + 'static + use<S, D> {
         let early = match &self.state {
             State::Early(early) => Arc::downgrade(early),
@@ -134,7 +134,7 @@ impl<S: Scheme<D>, D: Digest> Collector<S, D> {
 
     /// Supplies the local digest and signs it if the scheme can sign.
     ///
-    /// A change of local digest signals divergence. The collector never signs twice.
+    /// A change of local digest signals divergence. The aggregator never signs twice.
     pub fn local(&mut self, digest: D, strategy: &impl Strategy) -> Option<Activity<S, D>> {
         let item = Item {
             epoch: self.epoch,
@@ -329,18 +329,18 @@ mod tests {
         }
     }
 
-    fn collector(scheme: &TestScheme) -> Collector<TestScheme, Digest> {
-        Collector::new(item(0).epoch, item(0).height, scheme)
+    fn aggregator(scheme: &TestScheme) -> Aggregator<TestScheme, Digest> {
+        Aggregator::new(item(0).epoch, item(0).height, scheme)
     }
 
     fn vote(
-        collector: &mut Collector<TestScheme, Digest>,
+        aggregator: &mut Aggregator<TestScheme, Digest>,
         fixture: &Fixture<TestScheme>,
         index: usize,
         value: u8,
     ) -> Option<Activity<TestScheme, Digest>> {
         let ack = Ack::sign(&fixture.schemes[index], item(value)).unwrap();
-        collector
+        aggregator
             .ack(
                 &mut test_rng(),
                 &fixture.participants[index],
@@ -355,7 +355,7 @@ mod tests {
         let mut rng = test_rng();
         let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
         let scheme = &f.schemes[0];
-        let mut c = collector(scheme);
+        let mut c = aggregator(scheme);
         let ack = Ack::sign(&f.schemes[1], item(0)).unwrap();
         assert!(matches!(
             c.ack(&mut rng, &f.participants[2], ack.clone(), &Sequential),
@@ -392,7 +392,7 @@ mod tests {
     #[test]
     fn observer_requires_local_execution_even_after_a_quorum() {
         let f = ed25519::fixture(&mut test_rng(), NAMESPACE, 4);
-        let mut c = collector(&f.verifier);
+        let mut c = aggregator(&f.verifier);
         let guard = c.guard();
         for i in 0..3 {
             assert!(vote(&mut c, &f, i, 0).is_none());
@@ -411,7 +411,7 @@ mod tests {
     fn dissent_counts_each_signer_once_across_digests_in_either_order() {
         let f = ed25519::fixture(&mut test_rng(), NAMESPACE, 4);
         for local_first in [false, true] {
-            let mut c = collector(&f.schemes[0]);
+            let mut c = aggregator(&f.schemes[0]);
             let guard = c.guard();
             if local_first {
                 assert!(c.local(item(0).digest, &Sequential).is_none());
@@ -438,7 +438,7 @@ mod tests {
     fn changing_the_local_digest_never_signs_a_second_vote() {
         let f = ed25519::fixture(&mut test_rng(), NAMESPACE, 4);
         let scheme = &f.schemes[0];
-        let mut c = collector(scheme);
+        let mut c = aggregator(scheme);
         assert!(c.local(item(0).digest, &Sequential).is_none());
         assert!(matches!(
             c.local(item(1).digest, &Sequential),
@@ -460,7 +460,7 @@ mod tests {
                 .collect::<Vec<_>>();
             Certificate::from_acks(scheme, non_empty![@&acks], &Sequential).unwrap()
         };
-        let mut abandoned = collector(scheme);
+        let mut abandoned = aggregator(scheme);
         let expired = abandoned.guard();
         assert!(
             abandoned
@@ -473,7 +473,7 @@ mod tests {
         assert!(!expired(item(0).digest));
 
         for (first, second) in [(0, None), (1, None), (1, Some(0)), (0, Some(1))] {
-            let mut c = collector(&f.schemes[0]);
+            let mut c = aggregator(&f.schemes[0]);
             let guard = c.guard();
             for value in [Some(first), second].into_iter().flatten() {
                 assert!(
@@ -497,7 +497,7 @@ mod tests {
             }
         }
 
-        let mut c = collector(scheme);
+        let mut c = aggregator(scheme);
         let guard = c.guard();
         let mut invalid = proof(0);
         invalid.item = item(1);
