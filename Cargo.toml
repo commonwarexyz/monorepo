@@ -42,6 +42,7 @@ members = [
     "examples/dkg",
     "examples/estimator",
     "examples/log",
+    "examples/log-multimmit",
 
     # Fuzz builds
     "allocator/fuzz",
