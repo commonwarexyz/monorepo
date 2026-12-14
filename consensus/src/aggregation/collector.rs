@@ -117,8 +117,8 @@ impl<S: Scheme<D>, D: Digest> Collector<S, D> {
 
     /// Checks whether verified evidence conflicts with a digest before [Self::local].
     ///
-    /// Each call sees the evidence collected so far. The check expires when the collector
-    /// receives its local digest or is dropped. An expired check returns `false`.
+    /// Each call sees the evidence collected so far. The check holds a weak reference
+    /// and returns `false` once the collector and any concurrent readers release the evidence.
     pub fn guard(&self) -> impl Fn(D) -> bool + Send + 'static + use<S, D> {
         let early = match &self.state {
             State::Early(early) => Arc::downgrade(early),

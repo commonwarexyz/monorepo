@@ -74,7 +74,7 @@ pub(super) enum Message<B: Digestible> {
         height: Height,
         response: oneshot::Sender<Option<Digested<B>>>,
     },
-    /// Subscribes to a checkpoint digest. Drops the response if the block is unavailable.
+    /// Subscribes to a checkpoint digest. Returns None if the block is unavailable.
     Subscribe {
         height: Height,
         subscriber: Subscriber<B>,

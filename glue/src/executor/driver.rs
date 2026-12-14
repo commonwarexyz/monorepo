@@ -175,8 +175,8 @@ impl<S: Scheme<D>, D: Digest> Slot<S, D> {
 /// For each registered checkpoint the executor checks the evidence already verified
 /// by the driver before it archives or delivers that block. Earlier blocks in the
 /// interval may already have reached the consumer. The driver checks again before
-/// signing and reports later conflicts asynchronously. Peers resend evidence after
-/// a restart.
+/// signing and reports later conflicts asynchronously. A restart loses pending
+/// evidence. Peers retry active votes and serve their newest durable proof.
 pub struct CheckpointDriver<E, S, B, K, T>
 where
     E: Spawner + CryptoRng + Clock,
@@ -592,12 +592,14 @@ where
         let Some(activity) = activity else {
             return Ok(());
         };
+        let Activity::Certified(certificate) = &activity else {
+            // Stop retrying votes as soon as we tell the executor to halt.
+            let _ = self.checkpoints.report(activity);
+            return Err(Stopped);
+        };
         if let Some(slot) = self.slots.get_mut(&position) {
             slot.collector = None;
-            slot.certified = match &activity {
-                Activity::Certified(certificate) => Some(certificate.item.clone()),
-                Activity::Diverged(_) => None,
-            };
+            slot.certified = Some(certificate.item.clone());
         }
         if self.checkpoints.report(activity).accepted() {
             Ok(())
@@ -699,7 +701,8 @@ mod tests {
         diverged: Arc<Mutex<Vec<Height>>>,
         /// Executes the chain up to the height sent.
         tip: ring::Sender<Advance>,
-        _tasks: [Handle<()>; 2],
+        _chain: Handle<()>,
+        driver: Handle<()>,
     }
 
     impl Node {
@@ -794,7 +797,8 @@ mod tests {
                 checkpoints,
                 diverged,
                 tip: tip_sender,
-                _tasks: [chain, driver],
+                _chain: chain,
+                driver,
             }
         }
 
@@ -1093,15 +1097,16 @@ mod tests {
             let validators = Validators::new(&mut context).await;
 
             // More validators than can be faulty vote for another chain than the first one's.
-            let forked = validators.start(&context, 0..1, 1).await;
+            let forked = validators.start(&context, 0..1, 1).await.pop().unwrap();
             let honest = validators.start(&context, 1..4, 0).await;
             validators
                 .link(&validators.fixture.participants[0], 1..4)
                 .await;
-            while forked[0].diverged.lock().is_empty() {
+            while forked.diverged.lock().is_empty() {
                 context.sleep(Duration::from_millis(50)).await;
             }
-            assert_eq!(forked[0].latest(), None);
+            assert_eq!(forked.latest(), None);
+            forked.driver.await.unwrap();
 
             // One dissenting validator does not stop the others.
             certified(&context, &honest).await;
