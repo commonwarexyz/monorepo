@@ -289,7 +289,10 @@ where
 mod tests {
     use super::*;
     use commonware_cryptography::{Signer as _, ed25519};
-    use commonware_runtime::{IoBuf, Quota, Runner as _, Supervisor as _, deterministic::Runner};
+    use commonware_runtime::{
+        IoBuf, Quota, Runner as _, Supervisor as _,
+        deterministic::{self, Runner},
+    };
     use commonware_utils::NZU32;
     use std::time::Duration;
 
@@ -626,6 +629,40 @@ mod tests {
         });
     }
 
+    /// The wrapped sender runs while the lock that all clones share is held.
+    #[test]
+    fn wrapped_send_runs_under_shared_lock() {
+        type Shared = Arc<Mutex<State<PublicKey, deterministic::Context>>>;
+
+        #[derive(Clone)]
+        struct Probe(Option<Shared>);
+
+        impl UnlimitedSender for Probe {
+            type Name = PublicKey;
+
+            fn send(
+                &mut self,
+                _: Recipients<Self::Name>,
+                _: impl Into<IoBufs> + Send,
+                _: bool,
+            ) -> Unreliable<Feedback> {
+                assert!(self.0.as_ref().unwrap().try_lock().is_none());
+                Unreliable::new(Feedback::Ok)
+            }
+        }
+
+        Runner::default().start(|context| async move {
+            let peers = PeerList::default();
+            let mut limited = LimitedSender::new(Probe(None), quota_per_second(1), context, peers);
+            limited.sender.0 = Some(limited.state.clone());
+
+            assert_eq!(
+                limited.try_send(Recipients::One(key(1)), IoBuf::from(b"hello"), false),
+                Ok(vec![key(1)])
+            );
+        });
+    }
+
     #[test]
     fn unaccepted_send_does_not_charge() {
         Runner::default().start(|context| async move {
@@ -767,6 +804,15 @@ mod tests {
                     limited
                         .try_send(Recipients::One(peer), IoBuf::from(b"hello"), false)
                         .unwrap();
+
+                    // The pass at 128 peers kept them all, so the next pass runs at 256 peers and
+                    // removes the first round
+                    if round == 1 && i == 0 {
+                        assert_eq!(limited.state.lock().rate_limit.len(), 129);
+                    }
+                    if round == 1 && i == per_round - 1 {
+                        assert_eq!(limited.state.lock().rate_limit.len(), 128);
+                    }
                 }
                 context.sleep(Duration::from_secs(2)).await;
             }

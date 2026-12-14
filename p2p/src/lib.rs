@@ -117,7 +117,7 @@ stability_scope!(BETA {
     pub enum SendError {
         /// The submission has at least one recipient and every recipient is rate-limited. The
         /// time is the latest retry time among those recipients.
-        #[error("all recipients are rate-limited until {0:?}")]
+        #[error("all recipients are rate-limited (latest retry time {0:?})")]
         Limited(SystemTime),
         /// The sender declined the submission.
         #[error("submission rejected")]
@@ -142,9 +142,9 @@ stability_scope!(BETA {
         ///
         /// # Payload Destructors
         ///
-        /// A payload destructor must not call into any sender, directly or indirectly, and must
-        /// not wait for a send to finish. An implementation can run the destructor, including that
-        /// of a payload from an earlier submission, while it holds a lock.
+        /// An implementation can drop the payload of `message`, or of an earlier submission, while
+        /// it holds a lock. A payload destructor must not call into any sender, directly or
+        /// indirectly, and must not wait for a send to finish.
         ///
         /// # Offline Recipients
         ///

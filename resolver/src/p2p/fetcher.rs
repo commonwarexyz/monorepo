@@ -22,8 +22,9 @@ use std::{
 };
 use tracing::debug;
 
-/// Retry delay for a failed submission when the configured delay is zero. Without it, a sender
-/// that keeps rejecting or closing would be polled continuously because rejections spend no quota.
+/// Retry delay for a failed submission when the configured delay is zero. Without it, the fetcher
+/// would poll a sender that rejects every submission, or that has closed, without a pause, because
+/// such a submission spends no quota.
 const ZERO_DELAY_FALLBACK: Duration = Duration::from_millis(1);
 
 /// When a fetcher with pending keys may next scan for peers.
@@ -46,10 +47,10 @@ struct Peer<N: Array> {
 
 /// Unique identifier for a request.
 ///
-/// The first attempt to send a request draws a random starting ID. Each submission
-/// increments the ID, wrapping to zero after `u64::MAX`. A rate-limited attempt submits
-/// nothing and does not change the ID. With fresh randomness after a restart, a response
-/// to a request sent before the restart is unlikely to match the ID of a new request.
+/// The first attempt to send a request draws a random starting ID. Each attempt that is not
+/// rate-limited increments the ID, wrapping to zero after `u64::MAX`. A rate-limited attempt
+/// does not change it. With fresh randomness after a restart, a response to a request sent
+/// before the restart is unlikely to match the ID of a new request.
 pub type ID = u64;
 
 /// The order in which pending keys are tried. Fields compare in declaration order.
@@ -1785,23 +1786,31 @@ mod tests {
         });
     }
 
-    /// A fresh key that is not yet due, as after the clock steps back, does not hide a due retry.
+    /// A scan skips a fresh key that is not yet due, as after the clock steps back, and continues
+    /// to a due retry.
     #[test]
-    fn test_future_fresh_key_does_not_hide_due_retry() {
+    fn test_scan_continues_past_future_fresh_key() {
         Runner::default().start(|context| async move {
             let mut fetcher = create_test_fetcher(context.child("fetcher"));
             fetcher.reconcile(&[PrivateKey::from_seed(1).public_key()]);
             let mut sender = WrappedSender::new(SuccessMockSender::default());
 
-            // Key 1 is a due retry. Key 2 is fresh, so it comes first, but it is not due.
+            // Key 1 is a due retry
             fetcher.add_retry(MockKey(1));
             context.sleep(fetcher.retry_delay).await;
+
+            // Key 0 is fresh and due, so a scan is due, but its only target is not a peer. Key 2
+            // is fresh and not yet due. Both come before key 1.
+            fetcher.add_targets(MockKey(0), [PrivateKey::from_seed(2).public_key()]);
+            fetcher.add_ready(MockKey(0));
             let later = context.current() + fetcher.retry_delay;
             fetcher.add_pending(MockKey(2), false, later);
+            assert_eq!(fetcher.get_pending_deadline(), Some(context.current()));
 
             fetcher.fetch(&mut sender);
             assert_eq!(fetcher.len_active(), 1);
             assert!(!fetcher.pending.contains(&MockKey(1)));
+            assert!(fetcher.pending.contains(&MockKey(0)));
             assert!(fetcher.pending.contains(&MockKey(2)));
         });
     }
