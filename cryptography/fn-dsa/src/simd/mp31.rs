@@ -1,0 +1,356 @@
+//! Vectorized 31-bit prime arithmetic and NTT over `commonware-simd` 32-bit integer lanes.
+//!
+//! Matches `crate::fn_dsa::kgen::mp31` and `poly::{mp_NTT, mp_iNTT}` bit-for-bit on every backend.
+
+use crate::fn_dsa::kgen::mp31::{REV10, mp_R, mp_add, mp_half, mp_mmul, mp_sub};
+use commonware_simd::Simd;
+
+/// Largest `U32_LANES` of any backend.
+const MAX_LANES: usize = 16;
+
+/// Returns all-ones in each lane whose bit 31 is set, and zero otherwise.
+#[inline(always)]
+pub(crate) fn tbmask_vec<S: Simd>(simd: S, x: S::U32) -> S::U32 {
+    simd.u32_sub(simd.u32_splat(0), simd.u32_shr::<31>(x))
+}
+
+#[inline(always)]
+pub(crate) fn mp_add_vec<S: Simd>(simd: S, a: S::U32, b: S::U32, p: S::U32) -> S::U32 {
+    let d = simd.u32_sub(simd.u32_add(a, b), p);
+    simd.u32_add(d, simd.u32_and(p, tbmask_vec(simd, d)))
+}
+
+#[inline(always)]
+pub(crate) fn mp_sub_vec<S: Simd>(simd: S, a: S::U32, b: S::U32, p: S::U32) -> S::U32 {
+    let d = simd.u32_sub(a, b);
+    simd.u32_add(d, simd.u32_and(p, tbmask_vec(simd, d)))
+}
+
+#[inline(always)]
+pub(crate) fn mp_half_vec<S: Simd>(simd: S, a: S::U32, p: S::U32) -> S::U32 {
+    let odd = simd.u32_and(a, simd.u32_splat(1));
+    let mask = simd.u32_sub(simd.u32_splat(0), odd);
+    simd.u32_shr::<1>(simd.u32_add(a, simd.u32_and(p, mask)))
+}
+
+/// Montgomery multiplication `a * b / 2^32 mod p` across all `U32` lanes.
+#[inline(always)]
+pub(crate) fn mp_mmul_vec<S: Simd>(
+    simd: S,
+    a: S::U32,
+    b: S::U32,
+    p: S::U32,
+    p0i: S::U32,
+) -> S::U32 {
+    let z_even = simd.u32_mul_even(a, b);
+    let z_odd = simd.u32_mul_odd(a, b);
+    let w_even = simd.u32_mul_even(simd.u64_as_u32(z_even), p0i);
+    let w_odd = simd.u32_mul_even(simd.u64_as_u32(z_odd), p0i);
+    let wp_even = simd.u32_mul_even(simd.u64_as_u32(w_even), p);
+    let wp_odd = simd.u32_mul_even(simd.u64_as_u32(w_odd), p);
+    let even_hi = simd.u64_shr::<32>(simd.u64_add(z_even, wp_even));
+    let odd_hi = simd.u64_and(
+        simd.u64_add(z_odd, wp_odd),
+        simd.u64_splat(0xFFFF_FFFF_0000_0000),
+    );
+    let hi = simd.u64_as_u32(simd.u64_or(even_hi, odd_hi));
+    let d = simd.u32_sub(hi, p);
+    simd.u32_add(d, simd.u32_and(p, tbmask_vec(simd, d)))
+}
+
+/// `mp_div` across all `U32` lanes: `x / y mod p`, or zero where `y` is not invertible.
+///
+/// Runs the same 60 constant-time binary GCD iterations as the scalar function.
+#[inline(always)]
+pub(crate) fn mp_div_vec<S: Simd>(simd: S, x: S::U32, y: S::U32, p: S::U32) -> S::U32 {
+    let zero = simd.u32_splat(0);
+    let one = simd.u32_splat(1);
+    let (mut a, mut b, mut u, mut v) = (y, p, x, zero);
+    for _ in 0..60 {
+        let a_odd = simd.u32_sub(zero, simd.u32_and(a, one));
+        let swap = simd.u32_and(tbmask_vec(simd, simd.u32_sub(a, b)), a_odd);
+        let t1 = simd.u32_and(swap, simd.u32_xor(a, b));
+        a = simd.u32_xor(a, t1);
+        b = simd.u32_xor(b, t1);
+        let t2 = simd.u32_and(swap, simd.u32_xor(u, v));
+        u = simd.u32_xor(u, t2);
+        v = simd.u32_xor(v, t2);
+        a = simd.u32_sub(a, simd.u32_and(a_odd, b));
+        u = mp_sub_vec(simd, u, simd.u32_and(a_odd, v), p);
+        a = simd.u32_shr::<1>(a);
+        u = mp_half_vec(simd, u, p);
+    }
+    simd.u32_and(v, tbmask_vec(simd, simd.u32_sub(b, simd.u32_splat(2))))
+}
+
+/// Writes `out[REV10[i << (10 - logn)]] = x0 * (w / R)^i mod p` for `i < 2^logn`, the
+/// Montgomery power chain of `poly::mp_mkgm` and `poly::mp_mkigm`.
+///
+/// The first vector comes from the scalar chain, and each later vector is the previous one
+/// times `(w / R)^U32_LANES`. Every value is canonical, so the results match the chain.
+#[inline(always)]
+pub(crate) fn mp_rev_powers<S: Simd>(
+    simd: S,
+    logn: u32,
+    w: u32,
+    x0: u32,
+    p: u32,
+    p0i: u32,
+    out: &mut [u32],
+) {
+    let n = 1usize << logn;
+    let k = 10 - logn;
+    let lanes = S::U32_LANES;
+    let mut block = [0u32; MAX_LANES];
+    let mut x = x0;
+    for (i, v) in block[..n.min(lanes)].iter_mut().enumerate() {
+        *v = x;
+        out[REV10[i << k] as usize] = x;
+        x = mp_mmul(x, w, p, p0i);
+    }
+    if n <= lanes {
+        return;
+    }
+    let mut step = mp_R(p);
+    for _ in 0..lanes {
+        step = mp_mmul(step, w, p, p0i);
+    }
+    let vstep = simd.u32_splat(step);
+    let vp = simd.u32_splat(p);
+    let vp0i = simd.u32_splat(p0i);
+    let mut v = simd.u32_load(&block);
+    let mut j = lanes;
+    while j < n {
+        v = mp_mmul_vec(simd, v, vstep, vp, vp0i);
+        simd.u32_store(v, &mut block);
+        for (l, &x) in block[..lanes].iter().enumerate() {
+            out[REV10[(j + l) << k] as usize] = x;
+        }
+        j += lanes;
+    }
+}
+
+/// Forward NTT over `GF(p)[X]/(X^n + 1)` in place.
+#[inline(always)]
+pub(crate) fn mp_ntt<S: Simd>(simd: S, logn: u32, a: &mut [u32], gm: &[u32], p: u32, p0i: u32) {
+    if logn == 0 {
+        return;
+    }
+    let n = 1usize << logn;
+    let a = &mut a[..n];
+    let lanes = S::U32_LANES;
+    let vp = simd.u32_splat(p);
+    let vp0i = simd.u32_splat(p0i);
+    let mut t = n;
+    for lm in 0..logn {
+        let m = 1usize << lm;
+        let ht = t >> 1;
+        if ht >= lanes {
+            let mut j0 = 0;
+            for i in 0..m {
+                let s = simd.u32_splat(gm[i + m]);
+                let (lo, hi) = a[j0..j0 + t].split_at_mut(ht);
+                let mut j = 0;
+                while j < ht {
+                    let x1 = simd.u32_load(&lo[j..]);
+                    let x2 = mp_mmul_vec(simd, simd.u32_load(&hi[j..]), s, vp, vp0i);
+                    simd.u32_store(mp_add_vec(simd, x1, x2, vp), &mut lo[j..]);
+                    simd.u32_store(mp_sub_vec(simd, x1, x2, vp), &mut hi[j..]);
+                    j += lanes;
+                }
+                j0 += t;
+            }
+        } else {
+            let mut j0 = 0;
+            for i in 0..m {
+                let s = gm[i + m];
+                for j in 0..ht {
+                    let j1 = j0 + j;
+                    let j2 = j1 + ht;
+                    let x1 = a[j1];
+                    let x2 = mp_mmul(a[j2], s, p, p0i);
+                    a[j1] = mp_add(x1, x2, p);
+                    a[j2] = mp_sub(x1, x2, p);
+                }
+                j0 += t;
+            }
+        }
+        t = ht;
+    }
+}
+
+/// Inverse NTT over `GF(p)[X]/(X^n + 1)` in place.
+#[inline(always)]
+pub(crate) fn mp_intt<S: Simd>(simd: S, logn: u32, a: &mut [u32], igm: &[u32], p: u32, p0i: u32) {
+    if logn == 0 {
+        return;
+    }
+    let n = 1usize << logn;
+    let a = &mut a[..n];
+    let lanes = S::U32_LANES;
+    let vp = simd.u32_splat(p);
+    let vp0i = simd.u32_splat(p0i);
+    let mut t = 1usize;
+    for lm in 0..logn {
+        let hm = 1usize << (logn - 1 - lm);
+        let dt = t << 1;
+        if t >= lanes {
+            let mut j0 = 0;
+            for i in 0..hm {
+                let s = simd.u32_splat(igm[i + hm]);
+                let (lo, hi) = a[j0..j0 + dt].split_at_mut(t);
+                let mut j = 0;
+                while j < t {
+                    let x1 = simd.u32_load(&lo[j..]);
+                    let x2 = simd.u32_load(&hi[j..]);
+                    simd.u32_store(
+                        mp_half_vec(simd, mp_add_vec(simd, x1, x2, vp), vp),
+                        &mut lo[j..],
+                    );
+                    simd.u32_store(
+                        mp_mmul_vec(simd, mp_sub_vec(simd, x1, x2, vp), s, vp, vp0i),
+                        &mut hi[j..],
+                    );
+                    j += lanes;
+                }
+                j0 += dt;
+            }
+        } else {
+            let mut j0 = 0;
+            for i in 0..hm {
+                let s = igm[i + hm];
+                for j in 0..t {
+                    let j1 = j0 + j;
+                    let j2 = j1 + t;
+                    let x1 = a[j1];
+                    let x2 = a[j2];
+                    a[j1] = mp_half(mp_add(x1, x2, p), p);
+                    a[j2] = mp_mmul(mp_sub(x1, x2, p), s, p, p0i);
+                }
+                j0 += dt;
+            }
+        }
+        t = dt;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fn_dsa::kgen::{
+        mp31::{PRIMES, mp_hR},
+        poly::{mp_NTT, mp_iNTT, mp_mkgmigm},
+    };
+    use commonware_simd::{Operation, check_consistent, dispatch};
+
+    struct MpNttOp {
+        logn: u32,
+        data: [u32; 1024],
+        gm: [u32; 1024],
+        igm: [u32; 1024],
+        p: u32,
+        p0i: u32,
+    }
+
+    impl<S: Simd> Operation<S> for MpNttOp {
+        type Output = ([u32; 1024], [u32; 1024]);
+
+        #[inline(always)]
+        fn portable(self, simd: S) -> Self::Output {
+            let mut fwd = self.data;
+            mp_ntt(simd, self.logn, &mut fwd, &self.gm, self.p, self.p0i);
+            let mut inv = fwd;
+            mp_intt(simd, self.logn, &mut inv, &self.igm, self.p, self.p0i);
+            (fwd, inv)
+        }
+    }
+
+    struct RevPowersTestOp {
+        logn: u32,
+        prime: usize,
+    }
+
+    impl<S: Simd> Operation<S> for RevPowersTestOp {
+        type Output = ([u32; 1024], [u32; 1024]);
+
+        #[inline(always)]
+        fn portable(self, simd: S) -> Self::Output {
+            let pr = &PRIMES[self.prime];
+            let (p, p0i) = (pr.p, pr.p0i);
+            let (mut g, mut ig) = (pr.g, pr.ig);
+            for _ in self.logn..10 {
+                g = mp_mmul(g, g, p, p0i);
+                ig = mp_mmul(ig, ig, p, p0i);
+            }
+            let mut gm = [0u32; 1024];
+            let mut igm = [0u32; 1024];
+            mp_rev_powers(simd, self.logn, g, mp_R(p), p, p0i, &mut gm);
+            mp_rev_powers(simd, self.logn, ig, mp_hR(p), p, p0i, &mut igm);
+            (gm, igm)
+        }
+    }
+
+    #[test]
+    fn mp_rev_powers_matches_scalar_across_profiles() {
+        for logn in 0..=10u32 {
+            for prime in [0usize, 1, 77, 300] {
+                check_consistent(|| RevPowersTestOp { logn, prime });
+                let (gm, igm) = dispatch(RevPowersTestOp { logn, prime });
+                let pr = &PRIMES[prime];
+                let n = 1usize << logn;
+                let mut want_gm = [0u32; 1024];
+                let mut want_igm = [0u32; 1024];
+                mp_mkgmigm(
+                    logn,
+                    pr.g,
+                    pr.ig,
+                    pr.p,
+                    pr.p0i,
+                    &mut want_gm[..n],
+                    &mut want_igm[..n],
+                );
+                assert_eq!(gm, want_gm, "gm logn={logn} prime={prime}");
+                assert_eq!(igm, want_igm, "igm logn={logn} prime={prime}");
+            }
+        }
+    }
+
+    #[test]
+    fn mp_ntt_matches_scalar_across_profiles() {
+        let pr = PRIMES[0];
+        for logn in [9u32, 10] {
+            let n = 1usize << logn;
+            let mut gm = [0u32; 1024];
+            let mut igm = [0u32; 1024];
+            mp_mkgmigm(logn, pr.g, pr.ig, pr.p, pr.p0i, &mut gm[..n], &mut igm[..n]);
+            let mut data = [0u32; 1024];
+            for (i, d) in data[..n].iter_mut().enumerate() {
+                *d = ((i as u64 * 1234567 + 89) % u64::from(pr.p)) as u32;
+            }
+            check_consistent(|| MpNttOp {
+                logn,
+                data,
+                gm,
+                igm,
+                p: pr.p,
+                p0i: pr.p0i,
+            });
+
+            let (fwd, inv) = dispatch(MpNttOp {
+                logn,
+                data,
+                gm,
+                igm,
+                p: pr.p,
+                p0i: pr.p0i,
+            });
+            let mut ref_fwd = data;
+            mp_NTT(logn, &mut ref_fwd[..n], &gm[..n], pr.p, pr.p0i);
+            assert_eq!(&fwd[..n], &ref_fwd[..n]);
+            let mut ref_inv = ref_fwd;
+            mp_iNTT(logn, &mut ref_inv[..n], &igm[..n], pr.p, pr.p0i);
+            assert_eq!(&inv[..n], &ref_inv[..n]);
+            assert_eq!(&inv[..n], &data[..n]);
+        }
+    }
+}

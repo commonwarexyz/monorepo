@@ -294,6 +294,20 @@ pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitra
     check!(u64_shr::<0>(na); (ea));
     check!(u64_shr::<1>(na); (ea));
     check!(u64_shr::<63>(na); (ea));
+    let shifts: [u64; 8] = core::array::from_fn(|i| match i {
+        0 => b[i] & 63,
+        1 => 0,
+        2 => 63,
+        3 => 64,
+        4 => 128,
+        5 => 256,
+        6 => u64::MAX,
+        _ => b[i],
+    });
+    check!(u64_shl_var(na, n.u64_load(&shifts)); (ea, e.u64_load(&shifts)));
+    check!(u64_shr_var(na, n.u64_load(&shifts)); (ea, e.u64_load(&shifts)));
+    check!(u64_shl_var(na, nb); (ea, eb));
+    check!(u64_shr_var(na, nb); (ea, eb));
     macro_rules! lanes { ($($lane:literal),*) => { $(
         if $lane < N::U64_LANES {
             assert_eq!(n.u64_extract::<$lane>(na), e.u64_extract::<$lane>(ea));
@@ -668,6 +682,16 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
             bytes(e, e.aes_enc_last(est, erk))
         );
     }
+    {
+        let mut lz: [u64; 8] = u.arbitrary()?;
+        lz[0] = 0;
+        lz[1] = 1;
+        lz[2] = 1u64 << 63;
+        assert_eq!(
+            longs(n, n.u64_leading_zeros(n.u64_load(&lz))),
+            longs(e, e.u64_leading_zeros(e.u64_load(&lz)))
+        );
+    }
     Ok(())
 }
 
@@ -712,6 +736,15 @@ pub fn arm_v9<N: ArmV9, E: ArmV9>(n: N, e: E, u: &mut Unstructured<'_>) -> arbit
     assert_eq!(
         longs(n, n.u64_xor3(na, nb, nc)),
         longs(e, e.u64_xor3(ea, eb, ec))
+    );
+    assert_eq!(
+        longs(n, n.u64_leading_zeros(na)),
+        longs(e, e.u64_leading_zeros(ea))
+    );
+    let edge = [0u64, 1u64 << 63];
+    assert_eq!(
+        longs(n, n.u64_leading_zeros(n.u64_load(&edge))),
+        longs(e, e.u64_leading_zeros(e.u64_load(&edge)))
     );
 
     // Destructive instructions must preserve their Rust source values.

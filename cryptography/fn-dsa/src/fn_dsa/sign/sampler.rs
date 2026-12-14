@@ -39,7 +39,7 @@ const INV_2SQRSIGMA0: FLR = FLR::scaled(5435486223186882, -55);
 // to 53 bits, and the result is a bit off; namely, for all INV_SIGMA[]
 // values, the corresponding constant in the C code is 1 bit higher than
 // here.
-const INV_SIGMA: [FLR; 11] = [
+pub(crate) const INV_SIGMA: [FLR; 11] = [
     FLR::ZERO,                          // unused
     FLR::scaled(7961475618707097, -60), // 0.0069054793295940881528
     FLR::scaled(7851656902127320, -60), // 0.0068102267767177965681
@@ -96,6 +96,19 @@ const LOG2: FLR = FLR::scaled(6243314768165359, -53);
 // 1/log(2)
 const INV_LOG2: FLR = FLR::scaled(6497320848556798, -52);
 
+// Derive the sampler parameters that depend only on the inverse standard
+// deviation isigma for degree logn: dss = isigma^2/2, and ccs =
+// sigma_min*isigma in the fixed-point form of FLR::expm_scale().
+#[inline]
+pub(crate) fn leaf_params(logn: u32, isigma: FLR) -> (FLR, u64) {
+    // dss = 1/(2*sigma^2) = 0.5*(isigma^2)
+    let dss = isigma.square().half();
+
+    // ccs = sigma_min / sigma = sigma_min * isigma
+    let ccs = isigma * SIGMA_MIN[logn as usize];
+    (dss, FLR::expm_scale(ccs))
+}
+
 impl<T: PRNG> Sampler<T> {
     pub(crate) fn new(logn: u32, seed: &[u8]) -> Self {
         let rng = T::new(seed);
@@ -111,17 +124,17 @@ impl<T: PRNG> Sampler<T> {
     // distribution with centre mu and inverse of the standard
     // deviation isigma.
     pub(crate) fn next(&mut self, mu: FLR, isigma: FLR) -> i32 {
+        let (dss, ccs) = leaf_params(self.logn, isigma);
+        self.next_with(mu, dss, ccs)
+    }
+
+    // Same as next(), with (dss, ccs) precomputed by leaf_params().
+    pub(crate) fn next_with(&mut self, mu: FLR, dss: FLR, ccs: u64) -> i32 {
         // Centre is mu. We split it into s + r, for an integer
         // s, and 0 <= r < 1.
         let s = mu.floor();
         let r = mu - FLR::from_i64(s);
         let s = s as i32;
-
-        // dss = 1/(2*sigma^2) = 0.5*(isigma^2)
-        let dss = isigma.square().half();
-
-        // ccs = sigma_min / sigma = sigma_min * isigma
-        let ccs = isigma * SIGMA_MIN[self.logn as usize];
 
         // We need to sample on centre r.
         loop {
@@ -195,8 +208,9 @@ impl<T: PRNG> Sampler<T> {
         (z, b)
     }
 
-    // Sample a bit with probability ccs*exp(-x) (with x >= 0).
-    fn ber_exp(&mut self, x: FLR, ccs: FLR) -> bool {
+    // Sample a bit with probability ccs*exp(-x) (with x >= 0), with ccs
+    // given in the fixed-point form of FLR::expm_scale().
+    fn ber_exp(&mut self, x: FLR, ccs: u64) -> bool {
         // Reduce x modulo log(2): x = s*log(2) + r, with s an integer,
         // and 0 <= r < log(2). We can use trunc() because x >= 0
         // (trunc() is presumably a bit faster than floor()).
@@ -230,7 +244,7 @@ impl<T: PRNG> Sampler<T> {
         // nominally secret, we should use a special shift process because
         // some 32-bit architecture employ a non-constant-time routine
         // in that case.
-        let z = (r.expm_p63(ccs) << 1).wrapping_sub(1);
+        let z = (r.expm_p63_scaled(ccs) << 1).wrapping_sub(1);
         let z = (z ^ ((z ^ (z >> 32)) & ((s >> 5) as u64).wrapping_neg())) >> (s & 31);
 
         // Sample a bit with probability ccs*exp(-x). We lazily compare

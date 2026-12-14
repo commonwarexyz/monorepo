@@ -13,7 +13,7 @@ use core::arch::x86_64::*;
 pub struct NativeX86V4C(());
 
 impl NativeX86V4C {
-    /// Returns a token when the CPU supports SSE4.2, AVX-512F, AVX-512BW, GFNI,
+    /// Returns a token when the CPU supports SSE4.2, AVX-512F, AVX-512CD, AVX-512BW, GFNI,
     /// AVX-512IFMA, SHA-NI, PCLMULQDQ, VAES, and VPCLMULQDQ.
     ///
     /// With `std`, checks the current CPU and operating system's vector support.
@@ -22,6 +22,7 @@ impl NativeX86V4C {
         #[cfg(feature = "std")]
         let supported = std::arch::is_x86_feature_detected!("sse4.2")
             && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512cd")
             && std::arch::is_x86_feature_detected!("avx512bw")
             && std::arch::is_x86_feature_detected!("gfni")
             && std::arch::is_x86_feature_detected!("avx512ifma")
@@ -31,6 +32,7 @@ impl NativeX86V4C {
             && std::arch::is_x86_feature_detected!("vpclmulqdq");
         #[cfg(not(feature = "std"))]
         let supported = cfg!(target_feature = "avx512f")
+            && cfg!(target_feature = "avx512cd")
             && cfg!(target_feature = "avx512bw")
             && cfg!(target_feature = "gfni")
             && cfg!(target_feature = "avx512ifma")
@@ -42,7 +44,7 @@ impl NativeX86V4C {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512bw,gfni,avx512ifma,sha,pclmulqdq,vaes,vpclmulqdq")]
+    #[target_feature(enable = "avx512f,avx512cd,avx512bw,gfni,avx512ifma,sha,pclmulqdq,vaes,vpclmulqdq")]
     unsafe fn execute_x86_v4c<O: Operation<Self>>(self, operation: O) -> O::Output {
         operation.x86_v4c(self)
     }
@@ -637,6 +639,18 @@ impl Simd for NativeX86V4C {
     }
 
     #[inline]
+    fn u64_shl_var(self, value: __m512i, shift: __m512i) -> __m512i {
+        // SAFETY: Token construction established AVX-512F support.
+        unsafe { _mm512_sllv_epi64(value, shift) }
+    }
+
+    #[inline]
+    fn u64_shr_var(self, value: __m512i, shift: __m512i) -> __m512i {
+        // SAFETY: Token construction established AVX-512F support.
+        unsafe { _mm512_srlv_epi64(value, shift) }
+    }
+
+    #[inline]
     fn u64_select(self, mask: __m512i, a: __m512i, b: __m512i) -> __m512i {
         // SAFETY: Token construction established all required instruction features.
         unsafe { _mm512_or_si512(_mm512_and_si512(mask, a), _mm512_andnot_si512(mask, b)) }
@@ -908,5 +922,11 @@ impl X86V4C for NativeX86V4C {
     fn aes_enc_last(self, state: __m512i, round_key: __m512i) -> __m512i {
         // SAFETY: Token construction established AVX-512F and VAES support.
         unsafe { _mm512_aesenclast_epi128(state, round_key) }
+    }
+
+    #[inline]
+    fn u64_leading_zeros(self, value: __m512i) -> __m512i {
+        // SAFETY: Token construction established AVX-512CD support.
+        unsafe { _mm512_lzcnt_epi64(value) }
     }
 }

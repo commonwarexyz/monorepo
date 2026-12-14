@@ -22,15 +22,18 @@ commonware-cryptography.workspace = true
 commonware-formatting.workspace = true
 commonware-macros.workspace = true
 commonware-math.workspace = true
+commonware-simd.workspace = true
 commonware-utils.workspace = true
 rand_core.workspace = true
 zeroize = { workspace = true, features = [ "zeroize_derive" ] }
 
 [dev-dependencies]
+commonware-allocator = { workspace = true, features = [ "mimalloc" ] }
 commonware-conformance.workspace = true
 commonware-cryptography = { workspace = true, features = [ "mocks" ] }
 commonware-parallel.workspace = true
 commonware-utils = { workspace = true, features = [ "std" ] }
+criterion.workspace = true
 num-bigint.workspace = true
 num-traits.workspace = true
 rstest.workspace = true
@@ -38,6 +41,11 @@ sha2.workspace = true
 
 [lib]
 bench = false
+
+[[bench]]
+name = "fn_dsa"
+harness = false
+path = "src/benches/bench.rs"
 
 [features]
 default = [ "std" ]
@@ -56,6 +64,7 @@ std = [
 	"commonware-formatting/std",
 	"commonware-macros/std",
 	"commonware-math/std",
+	"commonware-simd/std",
 	"commonware-utils/std",
 	"zeroize/std",
 ]

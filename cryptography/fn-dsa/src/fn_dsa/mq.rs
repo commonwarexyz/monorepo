@@ -226,8 +226,8 @@ pub fn mqpoly_int_to_ext(logn: u32, a: &mut [u16]) {
     }
 }
 
-#[inline(always)]
-fn mqpoly_int_to_NTT_core(logn: u32, a: &mut [u16]) {
+/// Convert a polynomial from internal representation to NTT (in-place).
+pub fn mqpoly_int_to_NTT(logn: u32, a: &mut [u16]) {
     if logn == 0 {
         return;
     }
@@ -287,8 +287,8 @@ fn mqpoly_int_to_NTT_core(logn: u32, a: &mut [u16]) {
     }
 }
 
-#[inline(always)]
-fn mqpoly_NTT_to_int_core(logn: u32, a: &mut [u16]) {
+/// Convert a polynomial from NTT to internal representation (in-place).
+pub fn mqpoly_NTT_to_int(logn: u32, a: &mut [u16]) {
     if logn == 0 {
         return;
     }
@@ -348,8 +348,9 @@ fn mqpoly_NTT_to_int_core(logn: u32, a: &mut [u16]) {
     }
 }
 
-#[inline(always)]
-fn mqpoly_verify_poly_core(
+/// Fused polynomial verification kernel returning `(norm1, norm2)` for `s1 = c - s2 * h` given
+/// pre-Montgomery `h_mont`.
+pub fn mqpoly_verify_poly(
     logn: u32,
     s2i: &[i16],
     c_ext: &[u16],
@@ -373,7 +374,7 @@ fn mqpoly_verify_poly_core(
     }
 
     // Forward NTT of s2.
-    mqpoly_int_to_NTT_core(logn, t2);
+    mqpoly_int_to_NTT(logn, t2);
 
     // Pointwise multiply by pre-Montgomery verifying key h_mont = h * R^2 mod q.
     for (p, &hm) in t2.iter_mut().zip(h_mont.iter()) {
@@ -381,7 +382,7 @@ fn mqpoly_verify_poly_core(
     }
 
     // Inverse NTT of s2 * h.
-    mqpoly_NTT_to_int_core(logn, t2);
+    mqpoly_NTT_to_int(logn, t2);
 
     // Pass 2: fused (c_ext - t2_int) -> ext, squared norm, and L-infinity check.
     let mut norm1 = 0u32;
@@ -409,66 +410,6 @@ pub fn mqpoly_to_mont(logn: u32, h: &mut [u16]) {
     for p in &mut h[..(1usize << logn)] {
         *p = mq_mmul(*p as u32, R2) as u16;
     }
-}
-
-#[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-fn mqpoly_verify_poly_avx512(
-    logn: u32,
-    s2i: &[i16],
-    c_ext: &[u16],
-    h_mont: &[u16],
-    t2: &mut [u16],
-) -> (u32, u32) {
-    mqpoly_verify_poly_core(logn, s2i, c_ext, h_mont, t2)
-}
-
-#[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
-#[target_feature(enable = "avx2")]
-fn mqpoly_verify_poly_avx2(
-    logn: u32,
-    s2i: &[i16],
-    c_ext: &[u16],
-    h_mont: &[u16],
-    t2: &mut [u16],
-) -> (u32, u32) {
-    mqpoly_verify_poly_core(logn, s2i, c_ext, h_mont, t2)
-}
-
-/// Fused polynomial verification kernel returning `(norm1, norm2)` for `s1 = c - s2 * h` given
-/// pre-Montgomery `h_mont`.
-pub fn mqpoly_verify_poly(
-    logn: u32,
-    s2i: &[i16],
-    c_ext: &[u16],
-    h_mont: &[u16],
-    t2: &mut [u16],
-) -> (u32, u32) {
-    #[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
-    {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vl")
-        {
-            // SAFETY: AVX-512F/BW/VL availability was just verified at runtime.
-            return unsafe { mqpoly_verify_poly_avx512(logn, s2i, c_ext, h_mont, t2) };
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 availability was just verified at runtime.
-            return unsafe { mqpoly_verify_poly_avx2(logn, s2i, c_ext, h_mont, t2) };
-        }
-    }
-    mqpoly_verify_poly_core(logn, s2i, c_ext, h_mont, t2)
-}
-
-/// Convert a polynomial from internal representation to NTT (in-place).
-pub fn mqpoly_int_to_NTT(logn: u32, a: &mut [u16]) {
-    mqpoly_int_to_NTT_core(logn, a);
-}
-
-/// Convert a polynomial from NTT to internal representation (in-place).
-pub fn mqpoly_NTT_to_int(logn: u32, a: &mut [u16]) {
-    mqpoly_NTT_to_int_core(logn, a);
 }
 
 /// Multiply polynomial `a` by polynomial `b`; both must be in NTT
@@ -782,9 +723,8 @@ mod tests {
         }
     }
 
-    #[commonware_macros::test_group("miri")]
     #[test]
-    fn verify_poly_matches_reference_and_portable_core() {
+    fn verify_poly_matches_reference() {
         for logn in [4u32, 9u32, 10u32] {
             let n = 1usize << logn;
             let mut h = vec![0u16; n];
@@ -820,16 +760,12 @@ mod tests {
             mqpoly_int_to_ext(logn, &mut t1_ref);
             let ref_norm1 = mqpoly_sqnorm_binf(logn, &t1_ref);
 
-            // Fused portable and runtime-dispatched kernels must match the reference pipeline.
+            // Fused verification kernel must match the reference multi-pass pipeline.
             let mut h_mont = h.clone();
             mqpoly_to_mont(logn, &mut h_mont);
-            let mut t2_core = vec![0u16; n];
-            let mut t2_fast = vec![0u16; n];
-            let res_core = mqpoly_verify_poly_core(logn, &s2, &c, &h_mont, &mut t2_core);
-            let res_fast = mqpoly_verify_poly(logn, &s2, &c, &h_mont, &mut t2_fast);
-            assert_eq!(res_core, (ref_norm1, ref_norm2));
-            assert_eq!(res_fast, (ref_norm1, ref_norm2));
-            assert_eq!(t2_fast, t2_core);
+            let mut t2 = vec![0u16; n];
+            let res = mqpoly_verify_poly(logn, &s2, &c, &h_mont, &mut t2);
+            assert_eq!(res, (ref_norm1, ref_norm2));
         }
 
         // Exhaustively verify branchless mod-12289 reduction used by hash_to_point.

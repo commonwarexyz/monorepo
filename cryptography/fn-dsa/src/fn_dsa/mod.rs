@@ -18,9 +18,14 @@
 //!   `poly_avx2.rs`, `vect_avx2.rs`, `zint31_avx2.rs`, `sampler_avx2.rs`, `sign_avx2.rs`), the
 //!   runtime check for AVX2, and the `no_avx2` feature.
 //! - Resolved every other choice by `target_arch` or `target_feature` to the branch upstream
-//!   compiles for a target it does not name. The exception is `lzcnt_nz` in `sign/flr_emu.rs`,
-//!   which keeps upstream's choice between the CPU's count of leading zeros and a portable
-//!   search. Both return the same count.
+//!   compiles for a target it does not name. The exceptions are in `sign/flr_emu.rs`, and each
+//!   branch returns the same values as the portable one:
+//!   - `lzcnt_nz` keeps upstream's choice between the CPU's count of leading zeros and a
+//!     portable search.
+//!   - `ursh`, `ulsh` and `irsh` shift natively on 64-bit targets, which shift a 64-bit word
+//!     in constant time for every count.
+//!   - `umulh` and `mul_sticky50` (the mantissa product of `FLR::set_mul`) use a 64x64->128
+//!     product on x86-64, whose multiplier runs in constant time, and 32-bit products elsewhere.
 //! - Marked `FLR::set_add` and `FLR::set_mul` as `#[inline(always)]`. They dominate signing.
 //! - Removed the `small_context` feature. A signing key always holds its precomputed basis.
 //! - Key generation takes its 32 byte seed and signing its 40 byte `rnd` as arguments rather
@@ -35,6 +40,16 @@
 //! - Allows the lints below for the whole module in place of `flr_emu.rs`'s own `dead_code`
 //!   allowance. Trimmed the comments about removed branches and removed the tests that compare
 //!   the AVX2 implementations with the portable ones.
+//! - Widened `kgen`/`sign` submodules, `decode_inner`, `FLR.0`, and `INV_SIGMA` to `pub(crate)`
+//!   so the `commonware-simd` kernels can share vendored helpers and test bit-identity
+//!   against the scalar reference.
+//! - Split `sign::sampler::leaf_params` and `Sampler::next_with` out of `Sampler::next`, and
+//!   replaced `FLR::expm_p63` with `FLR::expm_p63_scaled`, which takes `ccs` in the fixed-point
+//!   form of `FLR::expm_scale`. A signer that keeps the LDL tree of its key computes these
+//!   per-leaf values once.
+//! - Added `SigningKey::sign_shared`, which signs without modifying the key.
+//! - `SHAKE::extract` copies aligned output words whole, and the `SHAKE256_PRNG` reads are
+//!   `#[inline]`.
 //! - Formatted with the workspace `rustfmt` configuration.
 //!
 //! [`fn-dsa`]: https://crates.io/crates/fn-dsa

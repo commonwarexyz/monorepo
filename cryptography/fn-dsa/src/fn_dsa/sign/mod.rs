@@ -43,9 +43,9 @@
 //! FN-DSA standard. This implementation is expected to be adjusted to
 //! the FN-DSA standard when published (before the 1.0 version release).**
 
-mod flr;
-mod poly;
-mod sampler;
+pub(crate) mod flr;
+pub(crate) mod poly;
+pub(crate) mod sampler;
 
 use crate::fn_dsa::{
     DomainContext, HashIdentifier, PRNG, codec, compute_mu, hash_to_point, mq,
@@ -113,6 +113,25 @@ pub trait SigningKey: Sized {
         hv: &[u8],
         sig: &mut [u8],
     ) -> Option<()>;
+
+    /// Generate a signature without modifying the instance, so that
+    /// several threads can sign with one shared key.
+    ///
+    /// Parameters and output are the same as for `sign()`. The default
+    /// implementation signs with a copy of the instance.
+    fn sign_shared(
+        &self,
+        rnd: &[u8; 40],
+        ctx: &DomainContext,
+        id: &HashIdentifier,
+        hv: &[u8],
+        sig: &mut [u8],
+    ) -> Option<()>
+    where
+        Self: Clone,
+    {
+        self.clone().sign(rnd, ctx, id, hv, sig)
+    }
 }
 
 macro_rules! sign_key_impl {
@@ -283,7 +302,7 @@ sign_key_impl!(SigningKey1024, 10, 10);
 sign_key_impl!(SigningKeyWeak, 2, 8);
 
 // Decode a private key.
-fn decode_inner(
+pub(crate) fn decode_inner(
     logn_min: u32,
     logn_max: u32,
     f: &mut [i8],

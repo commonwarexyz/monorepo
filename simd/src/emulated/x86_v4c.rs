@@ -268,6 +268,11 @@ impl X86V4C for EmulatedX86V4C {
         }
         out
     }
+
+    #[inline]
+    fn u64_leading_zeros(self, value: Self::U64) -> Self::U64 {
+        value.map(|v| u64::from(v.leading_zeros()))
+    }
 }
 
 #[cfg(test)]

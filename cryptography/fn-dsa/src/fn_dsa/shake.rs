@@ -671,8 +671,13 @@ impl<const SZ: usize> SHAKE<SZ> {
                 self.state.process();
                 ptr = 0;
             }
-            let clen = core::cmp::min(dst.len() - i, Self::RATE - ptr);
-            for _ in 0..clen {
+            let end = i + core::cmp::min(dst.len() - i, Self::RATE - ptr);
+            while (ptr & 7) == 0 && i + 8 <= end {
+                dst[i..(i + 8)].copy_from_slice(&self.state.0[ptr >> 3].to_le_bytes());
+                i += 8;
+                ptr += 8;
+            }
+            while i < end {
                 dst[i] = (self.state.0[ptr >> 3] >> ((ptr & 7) << 3)) as u8;
                 i += 1;
                 ptr += 1;
@@ -718,6 +723,7 @@ impl PRNG for SHAKE256_PRNG {
         }
     }
 
+    #[inline]
     fn next_u8(&mut self) -> u8 {
         if self.ptr == self.buf.len() {
             self.refill();
@@ -727,6 +733,7 @@ impl PRNG for SHAKE256_PRNG {
         x
     }
 
+    #[inline]
     fn next_u16(&mut self) -> u16 {
         if self.ptr >= (self.buf.len() - 1) {
             let x = self.next_u8() as u16;
@@ -738,6 +745,7 @@ impl PRNG for SHAKE256_PRNG {
         x
     }
 
+    #[inline]
     fn next_u64(&mut self) -> u64 {
         if self.ptr >= (self.buf.len() - 7) {
             let mut x = 0;

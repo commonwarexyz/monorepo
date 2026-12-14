@@ -6,22 +6,23 @@ use core::arch::aarch64::{
     __crc32cb, __crc32cd, __crc32ch, __crc32cw, uint8x16_t, uint8x16x2_t, uint16x8_t, uint32x2_t,
     uint32x4_t, uint64x2_t, vadd_u32, vaddq_u8, vaddq_u16, vaddq_u32, vaddq_u64, vaddv_u8,
     vaeseq_u8, vaesmcq_u8, vandq_u8, vandq_u16, vandq_u32, vandq_u64, vbicq_u64, vbslq_u32,
-    vbslq_u64, vceqq_u8, vcgtq_u8, vcombine_u8, vcombine_u64, vcreate_u64, vdup_n_s32, vdup_n_u8,
-    vdup_n_u32, vdupq_n_s8, vdupq_n_s16, vdupq_n_s32, vdupq_n_s64, vdupq_n_u8, vdupq_n_u16,
-    vdupq_n_u32, vdupq_n_u64, veorq_u8, veorq_u16, veorq_u32, veorq_u64, vextq_u8, vextq_u32,
-    vget_high_u8, vget_low_s16, vget_low_u8, vget_low_u16, vgetq_lane_u8, vgetq_lane_u64, vld1_u8,
-    vld1q_s8, vld1q_u8, vld1q_u16, vld1q_u32, vld1q_u64, vmaxq_u8, vmaxq_u32, vmaxvq_u8, vminq_u8,
-    vminq_u16, vminq_u32, vminvq_u8, vmlal_u32, vmovn_u16, vmovn_u64, vmull_high_s16,
-    vmull_high_u16, vmull_p8, vmull_p64, vmull_s16, vmull_u16, vmull_u32, vmulq_u16, vmulq_u32,
-    vorrq_u8, vorrq_u32, vorrq_u64, vpaddq_s32, vqaddq_u8, vqdmulhq_s16, vqdmulhq_s32, vqsubq_u8,
-    vqtbl1q_u8, vqtbl2q_u8, vreinterpret_p8_u8, vreinterpretq_s16_u16, vreinterpretq_s32_u32,
-    vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u16_p16,
-    vreinterpretq_u16_s16, vreinterpretq_u16_u8, vreinterpretq_u16_u32, vreinterpretq_u32_s32,
-    vreinterpretq_u32_u8, vreinterpretq_u32_u16, vreinterpretq_u32_u64, vreinterpretq_u64_u8,
-    vreinterpretq_u64_u32, vrev32q_u8, vsetq_lane_u64, vsha256h2q_u32, vsha256hq_u32,
-    vsha256su0q_u32, vsha256su1q_u32, vshl_u32, vshlq_u8, vshlq_u16, vshlq_u32, vshlq_u64,
-    vshrn_n_u64, vshrq_n_u8, vst1q_u8, vst1q_u16, vst1q_u32, vst1q_u64, vsubq_u8, vsubq_u16,
-    vsubq_u32, vsubq_u64, vuzp1q_u8, vuzp2q_u8, vuzp2q_u16, vzip1q_u8, vzip2q_u8,
+    vbslq_u64, vceqq_u8, vcgtq_u8, vcleq_u64, vcombine_u8, vcombine_u64, vcreate_u64, vdup_n_s32,
+    vdup_n_u8, vdup_n_u32, vdupq_n_s8, vdupq_n_s16, vdupq_n_s32, vdupq_n_s64, vdupq_n_u8,
+    vdupq_n_u16, vdupq_n_u32, vdupq_n_u64, veorq_u8, veorq_u16, veorq_u32, veorq_u64, vextq_u8,
+    vextq_u32, vget_high_u8, vget_low_s16, vget_low_u8, vget_low_u16, vgetq_lane_u8,
+    vgetq_lane_u64, vld1_u8, vld1q_s8, vld1q_u8, vld1q_u16, vld1q_u32, vld1q_u64, vmaxq_u8,
+    vmaxq_u32, vmaxvq_u8, vminq_u8, vminq_u16, vminq_u32, vminvq_u8, vmlal_u32, vmovn_u16,
+    vmovn_u64, vmull_high_s16, vmull_high_u16, vmull_p8, vmull_p64, vmull_s16, vmull_u16,
+    vmull_u32, vmulq_u16, vmulq_u32, vnegq_s64, vorrq_u8, vorrq_u32, vorrq_u64, vpaddq_s32,
+    vqaddq_u8, vqdmulhq_s16, vqdmulhq_s32, vqsubq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpret_p8_u8,
+    vreinterpretq_s16_u16, vreinterpretq_s32_u32, vreinterpretq_s64_u64, vreinterpretq_u8_u16,
+    vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u16_p16, vreinterpretq_u16_s16,
+    vreinterpretq_u16_u8, vreinterpretq_u16_u32, vreinterpretq_u32_s32, vreinterpretq_u32_u8,
+    vreinterpretq_u32_u16, vreinterpretq_u32_u64, vreinterpretq_u64_u8, vreinterpretq_u64_u32,
+    vrev32q_u8, vsetq_lane_u64, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32,
+    vshl_u32, vshlq_u8, vshlq_u16, vshlq_u32, vshlq_u64, vshrn_n_u64, vshrq_n_u8, vst1q_u8,
+    vst1q_u16, vst1q_u32, vst1q_u64, vsubq_u8, vsubq_u16, vsubq_u32, vsubq_u64, vuzp1q_u8,
+    vuzp2q_u8, vuzp2q_u16, vzip1q_u8, vzip2q_u8,
 };
 
 /// Native NEON execution token for 128-bit vectors.
@@ -652,6 +653,28 @@ impl Simd for NativeNeon {
         assert!(N < 64);
         // SAFETY: Construction of this token established NEON support.
         unsafe { vshlq_u64(value, vdupq_n_s64(-(N as i64))) }
+    }
+
+    #[inline]
+    fn u64_shl_var(self, value: uint64x2_t, shift: uint64x2_t) -> uint64x2_t {
+        // USHL reads the low signed byte of each lane; mask off lanes with shift >= 64.
+        // SAFETY: Construction of this token established NEON support.
+        unsafe {
+            let shifted = vshlq_u64(value, vreinterpretq_s64_u64(shift));
+            let in_range = vcleq_u64(shift, vdupq_n_u64(63));
+            vandq_u64(shifted, in_range)
+        }
+    }
+
+    #[inline]
+    fn u64_shr_var(self, value: uint64x2_t, shift: uint64x2_t) -> uint64x2_t {
+        // USHL shifts right on negative counts; mask off lanes with shift >= 64.
+        // SAFETY: Construction of this token established NEON support.
+        unsafe {
+            let shifted = vshlq_u64(value, vnegq_s64(vreinterpretq_s64_u64(shift)));
+            let in_range = vcleq_u64(shift, vdupq_n_u64(63));
+            vandq_u64(shifted, in_range)
+        }
     }
 
     #[inline]

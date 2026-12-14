@@ -1,6 +1,6 @@
 //! FN-DSA (Falcon) implementation of the [commonware_cryptography::Verifier] and
-//! [commonware_cryptography::Signer] traits, backed by a vendored
-//! [fn-dsa](https://crates.io/crates/fn-dsa) 0.4.0.
+//! [commonware_cryptography::Signer] traits, using integer-only `commonware-simd` kernels
+//! bit-compatible with [fn-dsa](https://crates.io/crates/fn-dsa) 0.4.0.
 //!
 //! Every type takes its parameter set as a [Variant]. Sizes are in bytes:
 //!
@@ -45,10 +45,10 @@
 //!
 //! FN-DSA signs with floating-point arithmetic. If one key ever signs the same message with two
 //! signers that do not compute identical results, the two signatures can reveal the private key
-//! (see [Do Not Disturb a Sleeping Falcon](https://eprint.iacr.org/2024/1709)). The vendored
-//! signer therefore computes floating-point values with integer operations only, which give
-//! the same result on every target. No hardware floating point or rounding mode takes part, at
-//! the cost of slower signing.
+//! (see [Do Not Disturb a Sleeping Falcon](https://eprint.iacr.org/2024/1709)). The
+//! signer therefore computes floating-point values with integer operations only (bit-identical to
+//! the vendored scalar reference), which gives the same result on every target. No hardware
+//! floating point or rounding mode takes part.
 //!
 //! # Warning
 //!
@@ -109,6 +109,7 @@
 )))] // ALPHA
 pub mod certificate;
 commonware_macros::stability_mod!(ALPHA, mod fn_dsa);
+commonware_macros::stability_mod!(ALPHA, mod simd);
 commonware_macros::stability_mod!(ALPHA, mod scheme);
 
 commonware_macros::stability_scope!(ALPHA {
