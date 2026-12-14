@@ -1117,6 +1117,77 @@ mod tests {
     }
 
     #[test]
+    fn only_a_valid_conflicting_proof_stops_the_driver_after_a_match() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            let validators = Validators::new(&mut context).await;
+            let participants = &validators.fixture.participants;
+            let outsider = &validators.outsider;
+            let node = validators.start(&context, 0..1, 0).await.pop().unwrap();
+            let target = Recipients::One(participants[0].clone());
+            validators.link(&participants[1], 0..1).await;
+            validators.link(outsider, 0..1).await;
+            let (mut sender, mut receiver) = validators
+                .oracle
+                .control(participants[1].clone())
+                .register(CHANNEL, QUOTA)
+                .await
+                .unwrap();
+            let (mut forger, _receiver) = validators
+                .oracle
+                .control(outsider.clone())
+                .register(CHANNEL, QUOTA)
+                .await
+                .unwrap();
+
+            let matched = validators.certificate(0);
+            let proof = Message::Proof(matched.clone()).encode();
+            sender.send(target.clone(), proof.clone(), false);
+
+            // A request for checkpoint one confirms that the driver pinned checkpoint zero.
+            let request = Message::<TestScheme, sha256::Digest>::Request(Height::new(1)).encode();
+            while receiver.recv().await.unwrap().1 != request[..] {}
+
+            let height = Height::new(INTERVAL - 1);
+            let mut forged = matched.clone();
+            forged.item.digest = Executed { height, fork: 1 }.digest();
+            let mut blocked = validators.oracle.control(participants[0].clone()).blocked();
+            forger.send(
+                target.clone(),
+                Message::Proof(forged.clone()).encode(),
+                false,
+            );
+            while blocked.recv().await.unwrap().position(outsider).is_none() {}
+
+            // After processing the forgery, the driver still serves the original proof.
+            sender.send(
+                target.clone(),
+                Message::<TestScheme, sha256::Digest>::Request(matched.item.height).encode(),
+                false,
+            );
+            while receiver.recv().await.unwrap().1 != proof[..] {}
+            // The chain processes earlier reports before it answers this request.
+            let digest = || node.checkpoints.subscribe(matched.item.height, |_| false);
+            assert_eq!(digest().await.unwrap(), Some(matched.item.digest));
+            assert!(node.diverged.lock().is_empty());
+
+            // Sign the same conflicting item to supply a genuine proof.
+            let schemes = &validators.fixture.schemes;
+            let votes: Vec<_> = schemes
+                .iter()
+                .filter_map(|scheme| Ack::sign(scheme, forged.item.clone()))
+                .collect();
+            let conflict =
+                Certificate::from_acks(&schemes[0], non_empty![@votes.iter()], &Sequential)
+                    .unwrap();
+            sender.send(target, Message::Proof(conflict).encode(), false);
+            node.driver.await.unwrap();
+
+            assert_eq!(digest().await.unwrap(), Some(matched.item.digest));
+            assert_eq!(node.diverged.lock().as_slice(), &[height]);
+        });
+    }
+
+    #[test]
     fn blocks_a_peer_whose_message_does_not_decode() {
         deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
             let validators = Validators::new(&mut context).await;

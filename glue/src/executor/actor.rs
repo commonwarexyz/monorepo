@@ -115,8 +115,6 @@ struct Syncing<B: Digestible> {
     updates: ring::Sender<Update<B>>,
     /// Updates not yet recorded, by increasing height, each with the signal of its recording.
     unrecorded: VecDeque<(Height, oneshot::Receiver<()>)>,
-    /// Targets at or above the next input, by height, to check against the input at their height.
-    offered: BTreeMap<Height, Digested<B>>,
     /// Resolves to the block the application synced its state to.
     base: BoxFuture<'static, Digested<B>>,
 }
@@ -482,7 +480,7 @@ where
                     return Ok(false);
                 },
                 input = next_input(&mut self.inbox) => match input {
-                    Some(input) => self.hold(input, &mut next),
+                    Some(input) => self.hold(input, &mut next).await,
                     None => self.inbox = None,
                 },
                 message = self.mailbox.recv() => {
@@ -586,7 +584,6 @@ where
         self.store.persist_target(&block, proof).await;
         match &mut self.syncing {
             Some(syncing) => {
-                syncing.offered.insert(block.height(), block.clone());
                 let (recorded, record) = oneshot::channel();
                 syncing.unrecorded.push_back((block.height(), record));
                 syncing.updates.send_lossy(Update {
@@ -611,7 +608,7 @@ where
     /// Marshal may jump to a newly installed floor, which supersedes the inputs held from the old
     /// one. The jump may reach the executor after the first target, but never resumes the stream
     /// above the newest target the sync is certain to reach, which the base is at or above.
-    fn hold(&mut self, input: Finalized<X::Input, A>, next: &mut Option<Height>) {
+    async fn hold(&mut self, input: Finalized<X::Input, A>, next: &mut Option<Height>) {
         let index = Height::new(input.index.get());
         if next.is_some_and(|next| next != index) {
             assert!(
@@ -626,21 +623,18 @@ where
             }
         }
         *next = Some(index.next());
-        let Some(syncing) = &mut self.syncing else {
+        let Some(syncing) = &self.syncing else {
             self.inputs.push_back(input);
             return;
         };
-        while syncing
-            .offered
-            .first_key_value()
-            .is_some_and(|(height, _)| *height < index)
+        let recorded = syncing.recorded;
+        // Before the first base, the archive holds sync targets from this run and earlier runs.
+        if index <= syncing.target.height()
+            && let Some(target) = self.store.get(index).await
         {
-            syncing.offered.pop_first();
+            check_input(target.as_ref(), &input);
         }
-        if let Some(target) = syncing.offered.remove(&index) {
-            check_input(target.inner(), &input);
-        }
-        if index <= syncing.recorded {
+        if index <= recorded {
             input.acknowledgement.acknowledge();
             return;
         }
@@ -670,7 +664,6 @@ where
         let first = target.clone();
         Syncing {
             recorded: target.height(),
-            offered: BTreeMap::from([(target.height(), target.clone())]),
             target,
             updates,
             unrecorded: VecDeque::new(),
