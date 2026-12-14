@@ -15,13 +15,16 @@ use crate::{
     },
     types::{Attributable, Epoch, Participant, Round, View},
 };
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use commonware_codec::{
     Buf, EncodeSize, Error as CodecError, FixedSize as _, RangeCfg, Read, ReadExt, Write,
 };
 use commonware_cryptography::Digest;
 use core::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+// Ordinary rounds in a finite epoch share one empty transcript.
+static EMPTY_REPORT: LazyLock<Arc<Bytes>> = LazyLock::new(Arc::default);
 
 /// A bounded sequence of application commitments extending one voted position.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -110,6 +113,9 @@ pub struct Ballot<D: Digest> {
     leader: D,
     positions: Arc<[Position]>,
     extensions: Arc<[Extension<D>]>,
+    // Present only for epochs with closing views. The bytes are native DA evidence
+    // and headers in payment-chain order, preserved verbatim in a quorum.
+    reports: Option<Arc<Bytes>>,
 }
 
 impl<D: Digest> Ballot<D> {
@@ -124,6 +130,7 @@ impl<D: Digest> Ballot<D> {
             leader,
             positions: positions.into(),
             extensions: extensions.into(),
+            reports: limits.report_limit().map(|_| Arc::clone(&EMPTY_REPORT)),
         };
         ballot.validate(limits)?;
         Ok(ballot)
@@ -201,6 +208,7 @@ impl<D: Digest> Ballot<D> {
             D::SIZE,
             encoded_vec(chains, encoded_len(codec.pipeline_depth())?)?,
             encoded_vec(chains, Extension::<D>::max_encode_size(codec)?)?,
+            codec.report_size()?,
         ])
     }
 }
@@ -210,6 +218,9 @@ impl<D: Digest> Write for Ballot<D> {
         self.leader.write(buf);
         self.positions().write(buf);
         self.extensions().write(buf);
+        if let Some(reports) = &self.reports {
+            reports.write(buf);
+        }
     }
 }
 
@@ -222,14 +233,24 @@ impl<D: Digest> Read for Ballot<D> {
         let positions = Vec::<Position>::read_cfg(buf, &(exact_chains, ()))?;
         let extensions =
             Vec::<Extension<D>>::read_cfg(buf, &(exact_chains, limits.extension_bound()))?;
-        Self::new(leader, positions, extensions, *limits)
-            .map_err(|error| CodecError::Wrapped("Ballot", error.into()))
+        let mut ballot = Self::new(leader, positions, extensions, *limits)
+            .map_err(|error| CodecError::Wrapped("Ballot", error.into()))?;
+        if let Some(limit) = limits.report_limit() {
+            let report = Bytes::read_cfg(buf, &RangeCfg::from(0..=limit))?;
+            if !report.is_empty() {
+                ballot.reports = Some(Arc::new(report));
+            }
+        }
+        Ok(ballot)
     }
 }
 
 impl<D: Digest> EncodeSize for Ballot<D> {
     fn encode_size(&self) -> usize {
-        self.leader.encode_size() + self.positions().encode_size() + self.extensions().encode_size()
+        self.leader.encode_size()
+            + self.positions().encode_size()
+            + self.extensions().encode_size()
+            + self.reports.as_ref().map_or(0, |r| r.encode_size())
     }
 }
 
@@ -258,6 +279,7 @@ impl<D: Digest> VoteBody<D> {
                 leader,
                 positions: positions.into(),
                 extensions: extensions.into(),
+                reports: limits.report_limit().map(|_| Arc::clone(&EMPTY_REPORT)),
             },
         };
         body.validate(limits)?;
@@ -304,6 +326,29 @@ impl<D: Digest> VoteBody<D> {
     /// Returns the vote's round.
     pub const fn round(&self) -> Round {
         self.round
+    }
+
+    /// The signed closing transcript, in payment-chain order.
+    pub fn reports(&self) -> Option<&Bytes> {
+        self.ballot.reports.as_deref().filter(|r| !r.is_empty())
+    }
+
+    pub(crate) fn with_reports(mut self, reports: Bytes) -> Self {
+        self.ballot.reports = Some(Arc::new(reports));
+        self
+    }
+
+    pub(crate) fn valid_phase(&self, codec: CodecConfig) -> bool {
+        if self.ballot.reports.is_some() != codec.report_limit().is_some() {
+            return false;
+        }
+        if !codec.closing(self.view()) {
+            return self.reports().is_none();
+        }
+        self.reports()
+            .is_some_and(|r| r.len() <= codec.report_limit().unwrap_or_default())
+            && self.positions().iter().all(|p| p.get() == 0)
+            && self.extensions().iter().all(Extension::is_empty)
     }
 
     /// Returns the ballot cast by this vote.

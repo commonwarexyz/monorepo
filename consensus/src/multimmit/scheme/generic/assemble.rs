@@ -4,7 +4,6 @@
 use super::DaRecoveryError;
 use super::{Error, Generic};
 use crate::{
-    Epochable,
     multimmit::{
         scheme::{AggregateOf, DaSubject, NullifySubject, OrdinarySubject, RoleDigest, Scheme},
         types::{
@@ -122,8 +121,7 @@ impl<S: Scheme> Generic<S> {
             return Err(Error::Quorum);
         }
         let header = votes[0].header().clone();
-        self.ensure_chain(header.chain())?;
-        self.ensure_epoch(header.epoch())?;
+        self.ensure_header(&header)?;
         if votes.iter().any(|vote| vote.header() != &header) {
             return Err(Error::Transcript);
         }
@@ -302,6 +300,9 @@ impl<S: Scheme> Generic<S> {
                 match message {
                     ViewMessage::Vote(vote) => {
                         self.ensure_vote_body(vote.body())?;
+                if !self.check_reports::<H>(rng, vote.body(), strategy) {
+                    return Err(Error::Transcript);
+                }
                         if vote.body().round() != leader.round() {
                             return Err(Error::Transcript);
                         }
@@ -380,6 +381,9 @@ impl<S: Scheme> Generic<S> {
             let mut signed = Vec::with_capacity(votes.len());
             for vote in votes {
                 self.ensure_vote_body(vote.body())?;
+                if !self.check_reports::<H>(rng, vote.body(), strategy) {
+                    return Err(Error::Transcript);
+                }
                 if !vote.body().valid_for(digested) {
                     return Err(Error::Transcript);
                 }

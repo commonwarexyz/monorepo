@@ -35,6 +35,10 @@ thread_local! {
 
 /// Runs one campaign against the suite the first input byte selects.
 pub(crate) fn exercise(input: &[u8]) {
+    if input.first().is_some_and(|byte| byte % 8 == 7) {
+        crate::multimmit::epoch::fuzz::exercise(input);
+        return;
+    }
     match input.first().copied().unwrap_or(0) % 3 {
         0 => BLS_MIN_PK.with(|committee| campaign(committee, input)),
         1 => BLS_MIN_SIG.with(|committee| campaign(committee, input)),
@@ -330,10 +334,11 @@ fn campaign<S: Fixture>(committee: &Committee<S>, input: &[u8]) {
         authenticated.extend(previous.iter().cloned());
         for message in &authenticated {
             assert!(match message {
-                ViewMessage::Vote(vote) =>
-                    committee
-                        .verifier
-                        .verify_vote(&mut test_rng(), vote, &Sequential),
+                ViewMessage::Vote(vote) => committee.verifier.verify_vote::<_, Sha256, _>(
+                    &mut test_rng(),
+                    vote,
+                    &Sequential
+                ),
                 ViewMessage::NoVote(vote) =>
                     committee
                         .verifier

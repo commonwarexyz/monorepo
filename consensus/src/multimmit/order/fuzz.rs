@@ -4,13 +4,14 @@
 use super::{Cut, Expansion, FinalSweep, Lanes, Slot, SlotStream, SweepFact};
 use crate::{
     multimmit::{
+        epoch::transition::payment_cut,
         fuzz::ByteSchedule,
         types::{BlockRef, ChainId, TipRecord},
     },
     types::Height,
 };
 use commonware_cryptography::{Hasher, Sha256, sha256::Digest};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// A slot coordinate: chain index and height.
 pub(super) type Coordinate = (usize, u64);
@@ -113,6 +114,7 @@ fn check_stream(mut stream: SlotStream<Digest>, expected: &[Coordinate], chains:
 /// Checks slot streams and the symbolic expansion, resumed from a random cut in every round,
 /// against the explicit order.
 pub(crate) fn exercise(input: &[u8]) {
+    closing_suffix(input);
     let mut schedule = ByteSchedule::cycling(input);
     let mut next = || schedule.index();
     let chains = 2 + next() % 7;
@@ -226,6 +228,56 @@ pub(crate) fn exercise(input: &[u8]) {
         history = commitment;
         base = target;
     }
+}
+
+/// Differential check for the payment tail. Explicitly enumerate each
+/// signer's path on two forks. The reducer gets only tops and parent links.
+fn closing_suffix(input: &[u8]) {
+    let mut bytes = ByteSchedule::cycling(input);
+    let faults = bytes.index() % 4;
+    let participants = 5 * faults + 1 + bytes.index() % 5;
+    let voters = participants - faults;
+    let threshold = participants - 3 * faults;
+    let chains = 1 + bytes.index() % 4;
+    let mut expected = Vec::new();
+    let mut tops = BTreeMap::new();
+    let mut parents = BTreeMap::new();
+    let mut frozen = Vec::new();
+    for chain in 0..chains {
+        let floor = bytes.index() % 8;
+        let split = bytes.index() % 8;
+        let tip = reference(chain, floor as u64);
+        frozen.push(tip);
+        let mut support = BTreeMap::new();
+        for _ in 0..voters {
+            let branch = bytes.byte() % 2;
+            let mut top = tip;
+            let count = bytes.index() % 12;
+            for step in 1..=count {
+                let height = floor + step;
+                let fork = if step > split { branch } else { 0 };
+                let block = BlockRef::new(
+                    tip.chain(),
+                    Height::new(height as u64),
+                    Sha256::hash(&[&[chain as u8, height as u8, fork]]),
+                );
+                parents.insert(block, top);
+                *support.entry(block).or_insert(0usize) += 1;
+                top = block;
+            }
+            *tops.entry(top).or_insert(0usize) += 1;
+        }
+        expected.extend(
+            support
+                .into_iter()
+                .filter_map(|(block, count)| (count >= threshold).then_some(block)),
+        );
+    }
+    let (provided, fetched): (BTreeMap<_, _>, BTreeMap<_, _>) =
+        parents.into_iter().partition(|_| bytes.byte() & 1 != 0);
+    let (_, actual) =
+        payment_cut(&frozen, threshold, provided, tops, |key| Ok(fetched[&key])).unwrap();
+    assert_eq!(actual, expected);
 }
 
 #[cfg(test)]

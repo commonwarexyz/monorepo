@@ -678,6 +678,7 @@ fn validation_rejects_expanded_height_overflow() {
     let mut reference_extensions = vec![Extension::empty(); config.chains()];
     reference_extensions[0] = Extension::new(vec![digest(300)], config.extension_bound()).unwrap();
     let tally = Tally {
+        reports: Vec::new(),
         extension_paths: Vec::new(),
         reference_extensions,
         signers: Signers::new(
@@ -698,6 +699,7 @@ fn expanding_untrusted_tally_never_indexes_an_unchecked_chain() {
     let config = config();
     let leader = leader();
     let mut tally = Tally {
+        reports: Vec::new(),
         extension_paths: Vec::new(),
         reference_extensions: vec![Extension::empty(); config.chains()],
         signers: Signers::new(

@@ -360,7 +360,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     pub(crate) fn new(profile: Profile<H::Digest>) -> Self {
         let resources = profile.resources();
         let genesis = profile.protocol().genesis();
-        let available = BTreeSet::from([
+        let mut available = BTreeSet::from([
             Dependency::Vqc(genesis.vqc()),
             Dependency::Leader {
                 round: Round::new(genesis.epoch(), View::zero()),
@@ -368,6 +368,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             },
         ]);
 
+        if let Some(opening) = &profile.protocol().opening {
+            available.extend(opening.bases().map(|base| Dependency::Vqc(base.vqc())));
+        }
         let chain = ChainState::new(&profile);
         let views = ViewState::new::<H>(&profile);
         let finality = FinalityState::new(&profile);
@@ -937,11 +940,18 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let DaVotesOffer {
             generation,
             chain,
-            candidates,
+            mut candidates,
             ready_through,
         } = offer;
         if generation != self.durable.state.generation {
             return StepStatus::StaleCompletion;
+        }
+        if self.chain.imported.is_some()
+            && let Some(first) = candidates
+                .iter()
+                .position(|block| !self.chain.permits_vote::<H>(block.header()))
+        {
+            candidates.truncate(first);
         }
         self.chain
             .da

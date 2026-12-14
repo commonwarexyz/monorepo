@@ -180,6 +180,15 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             );
         }
         if let [SignRequest::TransactionBlock(header)] = requests {
+            ensure!(!self.profile.protocol().opening(), ProducerHeight);
+            ensure!(
+                self.chain
+                    .imported
+                    .as_ref()
+                    .and_then(|previous| previous.produced.get(&(header.chain(), header.height())))
+                    .is_none_or(|prior| prior == header),
+                ProducerHeight
+            );
             let certified = self
                 .durable
                 .state
@@ -234,7 +243,13 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             let SignRequest::DaVote(block) = request else {
                 continue;
             };
+            ensure!(
+                !self.profile.codec().closing(self.durable.state.view)
+                    && !self.profile.protocol().opening(),
+                DaHeight
+            );
             let header = block.header();
+            ensure!(self.chain.permits_vote::<H>(header), DaHeight);
             let safe = self
                 .durable
                 .state

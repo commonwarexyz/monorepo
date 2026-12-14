@@ -372,7 +372,11 @@ impl AccountabilityOracle {
                 if self.targets.contains(&vote.signer())
                     && self
                         .verifier
-                        .verify_vote(&mut test_rng(), vote, &Sequential) =>
+                        .verify_vote::<_, commonware_cryptography::Sha256, _>(
+                            &mut test_rng(),
+                            vote,
+                            &Sequential,
+                        ) =>
             {
                 self.claims(observer)
                     .record_vote(vote.signer(), vote.body());

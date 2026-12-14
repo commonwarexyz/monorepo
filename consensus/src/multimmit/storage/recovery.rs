@@ -85,6 +85,15 @@ pub struct CoreInitializationError(CoreError);
 /// A failure to open an engine: an invalid configuration, or fatal storage recovery.
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
+    /// The old partition was sealed for transfer and can no longer sign.
+    #[error("signing partition has been sealed")]
+    Sealed,
+    /// The supplied transfer budget cannot fit all outstanding choices.
+    #[error("ordinary signing suffix exceeds transfer limit")]
+    TransferLimit,
+    /// The durable signing-authority marker could not be read or written.
+    #[error("signing authority storage failed: {0}")]
+    Authority(#[from] commonware_storage::metadata::Error),
     /// The configuration is invalid; no storage was touched.
     #[error("invalid configuration: {0}")]
     Config(#[from] ConfigError),
@@ -259,6 +268,15 @@ where
         page_cache,
         ..
     } = config;
+    if profile.codec().closing_view().is_some() || profile.codec().successor {
+        crate::multimmit::epoch::seal::bind::<_, H, S>(
+            context.child("seal"),
+            partition_prefix,
+            profile.protocol(),
+            scheme,
+        )
+        .await?;
+    }
     let partitions = partitions(partition_prefix);
     let (checkpoints, checkpoint) = SnapshotStore::open(
         context.child("checkpoints"),
@@ -268,6 +286,18 @@ where
     )
     .instrument(info_span!("multimmit.engine.open_stores.checkpoint"))
     .await?;
+    // Opening consensus cannot make DA choices. Its checkpoint may still carry
+    // a different candidate's starting tips. Rebuild from the retained signing
+    // journal when selection changes that base.
+    let checkpoint = checkpoint.filter(|snapshot| {
+        let protocol = profile.protocol();
+        !protocol.codec_config().successor
+            || !protocol
+                .opening
+                .iter()
+                .flat_map(|opening| opening.bases())
+                .any(|base| base != protocol.genesis() && snapshot.certified_tips() == base.tips())
+    });
     let has_checkpoint = checkpoint.is_some();
     let covered = checkpoint.as_ref().map_or(Cursor::zero(), Snapshot::cursor);
     let mut suffix =

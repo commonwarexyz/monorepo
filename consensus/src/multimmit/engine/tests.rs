@@ -18,7 +18,7 @@ use crate::{
             cluster::{QUOTA, link_all, start_network},
         },
         storage::{OpenError, Recovered, RecoveryConfig, partitions, recover},
-        types::{EpochGenesis, PathLimits, SignedTransactionBlock, ViewProof},
+        types::{PathLimits, SignedTransactionBlock, ViewProof},
         wire::{CertificateMessage, DataMessage, Envelope, EnvelopeConfig},
     },
     types::{Height, Participant, View},
@@ -101,7 +101,7 @@ fn config(
     let application = MockApplication::new();
     Config {
         scheme: committee.signers[index].clone(),
-        genesis: committee.config.genesis().clone(),
+        protocol: committee.config.clone(),
         tuning: tuning(),
         automaton: application.clone(),
         relay: application,
@@ -435,7 +435,7 @@ fn engine_derives_the_protocol_from_the_scheme() {
             profile.protocol().parameters(),
             config.scheme.parameters()
         ));
-        assert_eq!(profile.protocol().genesis(), &config.genesis);
+        assert_eq!(profile.protocol().genesis(), config.protocol.genesis());
     });
 }
 
@@ -458,16 +458,6 @@ fn invalid_configurations_fail_before_touching_storage() {
     DeterministicRunner::default().start(|context| async move {
         let committee = Committee::<Bls<MinPk>>::builder(78, 6).build();
         let other = Committee::<Bls<MinPk>>::builder(79, 6).build();
-        let genesis = other.config.genesis().clone();
-        let foreign_genesis = EpochGenesis::new(
-            genesis.epoch().next(),
-            genesis.leader(),
-            genesis.vqc(),
-            genesis.lqc(),
-            genesis.tips().to_vec(),
-        )
-        .unwrap();
-
         for label in ["prefix", "small_artifact", "large_artifact", "genesis"] {
             let mut invalid = config(&committee, 0, label);
             match label {
@@ -476,7 +466,7 @@ fn invalid_configurations_fail_before_touching_storage() {
                 "large_artifact" => {
                     invalid.tuning.max_artifact_bytes = NonZeroUsize::new(usize::MAX)
                 }
-                _ => invalid.genesis = foreign_genesis.clone(),
+                _ => invalid.protocol = other.config.clone(),
             }
             let partition_prefix = invalid.partition_prefix.clone();
             let Err(OpenError::Config(error)) = Engine::open(context.child(label), invalid).await
@@ -496,7 +486,7 @@ fn invalid_configurations_fail_before_touching_storage() {
                         ..
                     }
                 ),
-                _ => matches!(error, ConfigError::GenesisEpoch { .. }),
+                _ => matches!(error, ConfigError::EpochConfiguration),
             };
             assert!(expected, "{label}: {error:?}");
             let partitions = partitions(&partition_prefix);

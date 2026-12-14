@@ -154,7 +154,7 @@ impl<S: Scheme> Generic<S> {
         if self.producer(block.header().chain()).ok()? != block.signer() {
             return None;
         }
-        self.ensure_epoch(block.header().epoch()).ok()?;
+        self.ensure_header(block.header()).ok()?;
         Some(Checks::ordinary(
             OrdinarySubject::transaction_block(block.header()),
             block.attestation(),
@@ -167,8 +167,7 @@ impl<S: Scheme> Generic<S> {
     ) -> Option<Checks<'k, S>> {
         let header = vote.header();
         if self.da().is_none()
-            || !self.chain_in_range(header.chain())
-            || self.ensure_epoch(header.epoch()).is_err()
+            || self.ensure_header(header).is_err()
             || !self.known_signer(vote.signer())
         {
             return None;
@@ -257,7 +256,7 @@ impl<S: Scheme> Generic<S> {
         certificate: &'k DaCertificate<S, D>,
     ) -> Option<RoleCheck<'k, S::Da, DaSubject>> {
         let header = certificate.header();
-        if !self.chain_in_range(header.chain()) || self.ensure_epoch(header.epoch()).is_err() {
+        if self.ensure_header(header).is_err() {
             return None;
         }
         Some(RoleCheck::Certificate(
@@ -392,14 +391,15 @@ impl<S: Scheme> Generic<S> {
         self.verify_one(rng, self.leader_block_checks(block, &[]), strategy)
     }
 
-    /// Verifies a vote.
-    pub fn verify_vote<R: CryptoRng, D: Digest>(
+    /// Verifies the signature and all closing report paths of a vote.
+    pub fn verify_vote<R: CryptoRng, H: Hasher<Digest = D>, D: Digest>(
         &self,
         rng: &mut R,
         vote: &Vote<S, D>,
         strategy: &impl Strategy,
     ) -> bool {
         self.verify_one(rng, self.vote_checks(vote), strategy)
+            && self.check_reports::<H>(rng, vote.body(), strategy)
     }
 
     /// Verifies an attributed abstention.
@@ -468,8 +468,9 @@ impl<S: Scheme> Generic<S> {
         strategy: &impl Strategy,
     ) -> Option<crate::multimmit::types::CertificateId<D>> {
         let checks = self.vqc_checks::<H, D>(certificate, &[])?;
-        self.verify_one(rng, Some(checks.checks), strategy)
-            .then(|| certificate.id::<H>())
+        (self.verify_one(rng, Some(checks.checks), strategy)
+            && self.check_tally_reports::<H>(rng, checks.votes.as_ref()?, strategy))
+        .then(|| certificate.id::<H>())
     }
 
     /// Verifies every ordinary signature represented by an L-QC's compact transcript.
@@ -481,9 +482,41 @@ impl<S: Scheme> Generic<S> {
         certificate: &Lqc<S, D>,
         strategy: &impl Strategy,
     ) -> Option<crate::multimmit::types::CertificateId<D>> {
-        let checks = self.lqc_checks::<H, D>(certificate, &[])?;
-        self.verify_one(rng, Some(checks.checks), strategy)
+        let votes = self.authenticated_lqc_votes::<H>(rng, certificate, strategy)?;
+        self.check_tally_reports::<H>(rng, &votes, strategy)
             .then(|| certificate.id::<H>())
+    }
+
+    // Authenticate the exact signer transcripts once. The caller must still check
+    // the DA evidence in closing reports, either while counting paths or on its own.
+    pub(crate) fn authenticated_lqc_votes<H: Hasher>(
+        &self,
+        rng: &mut impl CryptoRng,
+        certificate: &Lqc<S, H::Digest>,
+        strategy: &impl Strategy,
+    ) -> Option<super::batch::CertificateVotes<H::Digest>> {
+        let checks = self.lqc_checks::<H, _>(certificate, &[])?;
+        self.verify_one(rng, Some(checks.checks), strategy)
+            .then_some(())?;
+        checks.votes
+    }
+
+    // Outside the reducer there is no dependency graph to authenticate anchors.
+    pub(crate) fn verify_standalone_lqc<H: Hasher>(
+        &self,
+        rng: &mut impl CryptoRng,
+        certificate: &Lqc<S, H::Digest>,
+        strategy: &impl Strategy,
+    ) -> Option<crate::multimmit::types::CertificateId<H::Digest>> {
+        let id = self.verify_lqc::<_, H, _>(rng, certificate, strategy)?;
+        for entry in certificate.leader().proposals() {
+            if let Anchor::Certificate(cert) = entry.anchor()
+                && !self.verify_da_certificate(rng, cert, strategy)
+            {
+                return None;
+            }
+        }
+        Some(id)
     }
 }
 

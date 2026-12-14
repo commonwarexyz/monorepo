@@ -195,6 +195,8 @@ pub struct CodecConfig {
     participants: u32,
     chains: u32,
     limits: PathLimits,
+    pub(crate) successor: bool,
+    closing: Option<(std::num::NonZeroU64, u32)>,
 }
 
 impl CodecConfig {
@@ -219,7 +221,67 @@ impl CodecConfig {
             participants,
             chains,
             limits,
+            closing: None,
+            successor: false,
         })
+    }
+
+    pub(crate) fn with_closing<
+        S: crate::multimmit::scheme::Scheme,
+        D: commonware_cryptography::Digest,
+    >(
+        mut self,
+        first: std::num::NonZeroU64,
+    ) -> Option<Self> {
+        use super::{
+            DaCertificate, TransactionBlockHeader,
+            bounds::{checked_sum, encoded_vec},
+        };
+        // Include the reference extension in each payment header.
+        self.closing = Some((first, 0));
+        let one = checked_sum(&[
+            1,
+            DaCertificate::<S, D>::max_encode_size(self)?,
+            encoded_vec(
+                self.pipeline_window(),
+                TransactionBlockHeader::<D>::max_encode_size(self)?,
+            )?,
+        ])?;
+        let max = one.checked_mul(self.chains())?.checked_add(1)?;
+        self.closing = Some((first, max.try_into().ok()?));
+        Some(self)
+    }
+
+    pub(crate) fn fits_suite<
+        S: crate::multimmit::scheme::Scheme,
+        D: commonware_cryptography::Digest,
+    >(
+        self,
+    ) -> bool {
+        self.closing
+            .is_none_or(|(first, _)| self.with_closing::<S, D>(first) == Some(self))
+    }
+
+    /// First view in which proposals freeze and votes carry payment reports.
+    pub const fn closing_view(self) -> Option<crate::types::View> {
+        match self.closing {
+            Some((view, _)) => Some(crate::types::View::new(view.get())),
+            None => None,
+        }
+    }
+
+    /// Whether this view belongs to the closing phase.
+    pub fn closing(self, view: crate::types::View) -> bool {
+        self.closing_view().is_some_and(|first| view >= first)
+    }
+
+    pub(crate) fn report_limit(self) -> Option<usize> {
+        self.closing.map(|(_, size)| size as usize)
+    }
+
+    pub(crate) fn report_size(self) -> Option<usize> {
+        self.report_limit()
+            .map_or(Some(0), |max| super::bounds::encoded_vec(max, 1))
     }
 
     /// Returns this configuration with `limits` as the largest path limits of any chain.

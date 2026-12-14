@@ -80,6 +80,11 @@ pub struct DomainEventCodecConfig {
 }
 
 impl DomainEventCodecConfig {
+    /// Finite epochs keep signed choices on disk until the local seal.
+    pub(crate) const fn finite(self) -> bool {
+        self.protocol.closing_view().is_some() || self.protocol.successor
+    }
+
     /// Derives journal decoding bounds from the immutable machine profile.
     pub(crate) const fn from_profile<D: Digest>(profile: &Profile<D>) -> Self {
         let resources = profile.resources();

@@ -75,7 +75,11 @@ where
         .sign_vote(fixture.standard_body(&leader))
         .unwrap();
     let novote = fixture.signers[1].sign_novote(fixture.round).unwrap();
-    assert!(fixture.verifier.verify_vote(&mut rng, &vote, &Sequential));
+    assert!(
+        fixture
+            .verifier
+            .verify_vote::<_, Sha256, _>(&mut rng, &vote, &Sequential)
+    );
     assert!(
         fixture
             .verifier

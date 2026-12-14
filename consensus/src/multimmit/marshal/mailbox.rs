@@ -28,6 +28,7 @@ use std::{num::NonZeroUsize, sync::Arc};
 /// fail with [`Error::Busy`] instead. Once dequeued, a request that would exceed its
 /// outstanding key or reply allowance also returns [`Error::Busy`] (see [`super::Limits`]).
 pub struct Mailbox<H: Hasher, S: Scheme, B: Body<H>> {
+    pub(super) ordering: H::Digest,
     sender: mpsc::Sender<Message<H, S, B>>,
     lane: Arc<Lane<S, H::Digest>>,
     staged: Option<Arc<Mutex<Staged<H, B>>>>,
@@ -37,6 +38,7 @@ pub struct Mailbox<H: Hasher, S: Scheme, B: Body<H>> {
 impl<H: Hasher, S: Scheme, B: Body<H>> Clone for Mailbox<H, S, B> {
     fn clone(&self) -> Self {
         Self {
+            ordering: self.ordering,
             sender: self.sender.clone(),
             lane: Arc::clone(&self.lane),
             staged: self.staged.clone(),
@@ -47,12 +49,14 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Clone for Mailbox<H, S, B> {
 
 impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
     pub(super) const fn new(
+        ordering: H::Digest,
         sender: mpsc::Sender<Message<H, S, B>>,
         lane: Arc<Lane<S, H::Digest>>,
         staged: Option<Arc<Mutex<Staged<H, B>>>>,
         max_pending_acks: NonZeroUsize,
     ) -> Self {
         Self {
+            ordering,
             sender,
             lane,
             staged,

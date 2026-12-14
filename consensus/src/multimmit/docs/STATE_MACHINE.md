@@ -115,6 +115,56 @@ All maps and queues below are bounded by the resource rules in this document.
 There is no second durable or authority-bearing protocol state in an actor, worker, scheduler,
 journal owner, chain plane, DA recovery task, or reporter.
 
+## Finite epochs
+
+The application owns the network, committee descriptors, and lifetime of every engine.
+One engine runs one epoch. A finite epoch uses `Parameters::with_closing_view`. Its current
+view is durable, so entering the first closing view (including starting at view one)
+also fences new DA signing. A previously reserved signature can still complete. The report
+includes the contiguous reserved suffix above the highest certificate. Each closing
+vote signs the ordered reports themselves. The tally retains them in signer order.
+
+1. A closing L-QC fixes the emitted tips. `Candidate::verify` expands exactly its own
+   signer set, authenticates the certified bases and walks their parents. Missing ancestors
+   delay completion. The cut includes the highest descendant covered by at least `n - 3f`
+   reports on each payment chain, appended in old slot order.
+2. The application transfers each candidate log and its dependencies. It supplies the
+   exact held set to `Protocol::open_successor`. All admitted candidates share one set of
+   view slots. The local preference determines a proposal only in the absence of an
+   in-epoch anchor. A continuing leader copies its parent's choice. Unknown candidates
+   fail admission before the normal and V-QC-triggered routes. Acquire missing data
+   outside the engine and reopen the same partition with the expanded set.
+3. A successor L-QC selects the log. Marshal finishes the frozen prefix, then
+   `marshal::handoff::Handoff` stores the two native proofs before delivering the tail.
+   The application acknowledges each exact item after durable application, including an end
+   marker for an empty epoch. A crash before acknowledgment can repeat the same item.
+   Deduplicate application writes by global position and boundary proof.
+4. Join the old engine before sealing its partition. The signing journal of a finite epoch
+   retains covered sections through the handoff. Before signing, the engine binds
+   its partition to the epoch, namespace, ordered identities and local signer. Adoption
+   records the selected proof irreversibly. The seal adds the final journal cursor. Import the outstanding ordinary choices under the successor's authenticated
+   slot assignment. Keep sealed partitions and source bodies until recovery no longer
+   needs them. On re-entry, use the last epoch in which this identity participated.
+   Reapply its remaining locks only on chains with an unbroken producer lineage.
+   Bound the imported suffix and fail closed when it cannot fit.
+5. Activate the successor and resume its existing signing journal. Marshal opens a new
+   native segment using the selected bases. Its public index adds the historical
+   contribution of departed chains to the local height sum. An epoch index routes reads of
+   old proofs to the original verifier, including after two switches back to the same suite.
+
+A continuing producer re-offers retained ordinary headers before building new payloads.
+The signed availability envelope names the voting epoch, active slot and original header.
+Application custody checks the original producer signature and chain identity. The voter
+can reaffirm only its prior choice at each height and must establish a current path for
+each higher choice. Carried blocks enter proposals by current DA certificate so the
+hash-only portions of proposals and extensions reconstruct only native headers.
+
+Payment production waits for a current L-QC. Its ID is part of the application context
+and the signed header. The first payment parent commits to the adopted cut. The application
+must verify the proof and ancestry, possess the full path, and validate transactions
+against that executed reference, including when it has executed further. The optional
+prospective payment lane is outside this lifecycle.
+
 ## Transition system
 
 Each input (`Input`) runs one synchronous transition. A transition either rejects without a durable
@@ -133,7 +183,7 @@ intermediate cross-owner state.
 
 ### Public lifecycle
 
-Applications construct the root `Config` with a scheme, the epoch's genesis, the operator's
+Applications construct the root `Config` with a scheme, the epoch's `Protocol`, the operator's
 `Tuning`, and an `Automaton`, `Relay`, and `Reporter`, open the engine, then start it on the four
 network planes. `Engine::open` validates the configuration before touching storage: it pairs the
 scheme's protocol parameters with the genesis, takes the node's role from the scheme's key
@@ -440,7 +490,7 @@ certificate it assembles; forwarding covers a leader that missed it. Once any co
 holds a certificate, forwarding delivers it to leaders until a proposal places it. A payment
 chain's producer that forms a receipt but withholds the certificate leaves its block unplaced until
 the certificate reaches a correct validator: a receipt verifies as a certificate, so its holder can
-deliver it. The specification's epoch close, which would also place it, is not implemented.
+deliver it. In a finite epoch the selected closing quorum also covers every receipt.
 
 1. On each view advance, Core reads each certified-only chain's tip in the anchor the new view's
    proposals build on, and its highest held certificate above that tip.
