@@ -30,7 +30,7 @@ pub(crate) struct CertificateVotes<D: Digest> {
 /// The checks of one artifact, and the vote bodies of a V-QC or L-QC.
 pub(super) struct ArtifactChecks<'k, S: Scheme, D: Digest> {
     pub(super) checks: Checks<'k, S>,
-    votes: Option<CertificateVotes<D>>,
+    pub(super) votes: Option<CertificateVotes<D>>,
 }
 
 impl<'k, S: Scheme, D: Digest> ArtifactChecks<'k, S, D> {
@@ -91,7 +91,28 @@ impl<S: Scheme> Generic<S> {
         valid
             .into_iter()
             .zip(votes)
-            .map(|(valid, votes)| if valid { Ok(votes) } else { Err(()) })
+            .zip(artifacts)
+            .map(|((valid, votes), artifact)| {
+                if !valid {
+                    return Err(());
+                }
+                if self.codec_config().closing_view().is_some() {
+                    match (artifact, &votes) {
+                        (Artifact::Vote(vote), _)
+                            if !self.check_reports::<H>(rng, vote.body(), strategy) =>
+                        {
+                            return Err(());
+                        }
+                        (_, Some(tally))
+                            if !self.check_tally_reports::<H>(rng, tally, strategy) =>
+                        {
+                            return Err(());
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(votes)
+            })
             .collect()
     }
 

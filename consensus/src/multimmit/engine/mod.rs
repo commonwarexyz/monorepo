@@ -26,7 +26,7 @@ use crate::{
         machine::Inspection,
         scheme::{Generic, Scheme},
         storage::{OpenError, Recovered, RecoveryConfig, recover, valid_partition_prefix},
-        types::{Activity, Context, EpochGenesis},
+        types::{Activity, Context},
     },
 };
 use commonware_cryptography::{Digest, Hasher};
@@ -77,8 +77,8 @@ pub struct Config<H: Hasher, S: Scheme, A, R, F, T, C, B> {
     /// A signer runs the engine as the validator it holds keys for; a verifier runs it as an
     /// observer.
     pub scheme: Generic<S>,
-    /// The epoch's genesis facts, checked against the scheme's parameters.
-    pub genesis: EpochGenesis<H::Digest>,
+    /// Validated starting facts, including any acquired predecessor candidates.
+    pub protocol: Protocol<H::Digest>,
     /// The operator's tuning, from which every internal bound is derived.
     pub tuning: Tuning,
     /// Application commitment construction and validation.
@@ -87,7 +87,10 @@ pub struct Config<H: Hasher, S: Scheme, A, R, F, T, C, B> {
     /// durable custody. The application must be able to reconstruct the payload and
     /// its required ancestry after a crash and verify the same context again. Keep
     /// them until `Activity::CertificateRecorded` releases the corresponding heights.
-    /// Recovery checks outstanding custody before starting a new generation.
+    /// A continuing producer also retains every unplaced ordinary block through transfer.
+    /// For carried blocks check the original signature and producer lineage. For payments
+    /// verify the named current-epoch L-QC, acquire and execute its prefix, and validate
+    /// the complete chain suffix against that reference before accepting custody.
     pub automaton: A,
     /// Transaction-header dissemination notification by canonical header digest.
     pub relay: R,
@@ -619,8 +622,20 @@ where
     if !valid_partition_prefix(&config.partition_prefix) {
         return Err(ConfigError::InvalidPartitionPrefix);
     }
-    let protocol =
-        Protocol::from_parameters(config.scheme.parameters().clone(), config.genesis.clone())?;
+    let protocol = config.protocol.clone();
+    if !protocol.matches_committee(&config.scheme) {
+        return Err(ConfigError::EpochConfiguration);
+    }
+    if let Some(me) = config.scheme.me() {
+        let name = config
+            .scheme
+            .participants()
+            .get(usize::from(me))
+            .ok_or(ConfigError::EpochConfiguration)?;
+        protocol
+            .transfer_for(name.as_ref())
+            .map_err(|_| ConfigError::EpochConfiguration)?;
+    }
     let role = config.scheme.me().map_or(Role::Observer, Role::Validator);
     Profile::new::<S>(protocol, role, config.tuning)
 }

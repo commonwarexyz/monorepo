@@ -12,6 +12,7 @@ use crate::{
         actors::{resolver, voter},
         config::{LeaderSchedule, Tuning},
         engine::{Config as EngineConfig, Engine, Overrides, Planes, Running},
+        epoch::Sealed,
         machine::{Generation, Inspection},
         mocks::{Committee, Fixture, MockApplication},
         types::{Activity, PathLimits, ViewProof},
@@ -293,6 +294,7 @@ pub struct LaunchSpec<S: Fixture> {
     signer: usize,
     label: Option<&'static str>,
     reporter: ClusterReporter<S>,
+    transfer: Option<Sealed<Sha256Digest>>,
 }
 
 impl<S: Fixture> LaunchSpec<S> {
@@ -304,7 +306,14 @@ impl<S: Fixture> LaunchSpec<S> {
             signer: slot,
             label: None,
             reporter: ClusterReporter::default(),
+            transfer: None,
         }
+    }
+
+    /// Import this identity's sealed ordinary choices after adoption.
+    pub fn transfer(mut self, transfer: Sealed<Sha256Digest>) -> Self {
+        self.transfer = Some(transfer);
+        self
     }
 
     /// Signs with `signer`'s key material, which a twin half sets to another participant.
@@ -351,7 +360,7 @@ type OwnPlanes = Planes<OwnSender, SimulatedReceiver<ed25519::PublicKey>>;
 /// One deterministic cluster of complete Multimmit engines.
 pub struct Cluster<S: Fixture> {
     options: ClusterOptions,
-    producers: Vec<Participant>,
+    committee: Committee<S>,
     context: deterministic::Context,
     oracle: Oracle<ed25519::PublicKey, deterministic::Context>,
     identities: Vec<ed25519::PublicKey>,
@@ -499,6 +508,16 @@ impl<S: Fixture> Cluster<S> {
         producers: Vec<Participant>,
     ) -> Self {
         let committee = Self::committee(&options, &producers);
+        Self::from_committee(context, options, committee).await
+    }
+
+    /// Runs a prepared committee, including its exact epoch initialization.
+    pub async fn from_committee(
+        context: &deterministic::Context,
+        options: ClusterOptions,
+        committee: Committee<S>,
+    ) -> Self {
+        assert_eq!(committee.identities.len(), options.n as usize);
         let mut identities = committee.identities.clone();
         for extra in 0..options.extras {
             identities.push(
@@ -512,7 +531,7 @@ impl<S: Fixture> Cluster<S> {
 
         let mut cluster = Self {
             options,
-            producers,
+            committee,
             context: context.child("cluster"),
             oracle,
             identities,
@@ -634,7 +653,8 @@ impl<S: Fixture> Cluster<S> {
 
     /// Returns every producer chain, in chain order.
     pub fn all_chains(&self) -> Vec<u32> {
-        let chains = u32::try_from(self.producers.len()).expect("chain count fits in u32");
+        let chains = u32::try_from(self.committee.config.producers().len())
+            .expect("chain count fits in u32");
         (0..chains).collect()
     }
 
@@ -643,9 +663,9 @@ impl<S: Fixture> Cluster<S> {
         self.identities[index].clone()
     }
 
-    /// Rebuilds the deterministic committee fixture for artifact crafting.
+    /// Returns the deterministic committee fixture for artifact crafting.
     pub fn fixture(&self) -> Committee<S> {
-        Self::committee(&self.options, &self.producers)
+        self.committee.clone()
     }
 
     /// Returns one node's shared application handle.
@@ -809,10 +829,11 @@ impl<S: Fixture> Cluster<S> {
             signer,
             label,
             reporter,
+            transfer,
         } = spec;
         let reporter_handle = reporter.clone();
         self.ensure_slot(slot);
-        let committee = Self::committee(&self.options, &self.producers);
+        let committee = &self.committee;
         // Both halves of a twin share the signing participant's one network identity, which is
         // what makes honest nodes attribute them to a single committee weight.
         let me = self.identities[signer].clone();
@@ -829,7 +850,10 @@ impl<S: Fixture> Cluster<S> {
         }
         let config = EngineConfig {
             scheme: committee.signers[signer].clone(),
-            genesis: committee.config.genesis().clone(),
+            protocol: transfer.map_or_else(
+                || committee.config.clone(),
+                |seal| committee.config.clone().import(&seal).unwrap(),
+            ),
             tuning: self.tuning(),
             automaton: application.clone(),
             relay: application,
@@ -1181,7 +1205,7 @@ impl<S: Fixture> Cluster<S> {
     }
 
     /// Returns the storage partition prefix of `slot`'s engine.
-    fn partition_prefix(&self, slot: usize) -> String {
+    pub(crate) fn partition_prefix(&self, slot: usize) -> String {
         format!("cluster_{}_{slot}", self.options.seed)
     }
 

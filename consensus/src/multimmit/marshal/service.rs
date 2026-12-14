@@ -21,12 +21,14 @@ use crate::{
         config::{Protocol, max_outbox_effects},
         order::Lanes,
         scheme::Scheme,
-        types::{Body, ChainId, CodecConfig, TransactionBlock, genesis_history},
+        types::{
+            BlockRef, Body, CertificateId, ChainId, CodecConfig, TransactionBlock, genesis_history,
+        },
     },
     types::Height,
 };
 use commonware_broadcast::buffered;
-use commonware_cryptography::Hasher;
+use commonware_cryptography::{Digest, Hasher};
 use commonware_resolver::Resolver;
 use commonware_runtime::{Handle, Spawner};
 use commonware_storage::Context;
@@ -35,15 +37,30 @@ use std::{num::NonZeroUsize, sync::Arc};
 
 /// Binds the indexed stream to the genesis and chain order, including per-chain bounds.
 /// Bump the version when the traversal rule changes.
-fn ordering_commitment<H: Hasher>(protocol: &Protocol<H::Digest>, history: H::Digest) -> H::Digest {
+pub(super) fn ordering_commitment<H: Hasher>(
+    protocol: &Protocol<H::Digest>,
+    history: H::Digest,
+) -> H::Digest {
     const DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_MARSHAL_ORDER";
-    const VERSION: u8 = 2;
+    const VERSION: u8 = 3;
     let mut hasher = H::default();
     hasher
         .update(DOMAIN)
         .update(&[VERSION])
         .update(history.as_ref());
     let codec = protocol.codec_config();
+    hasher.update(&[
+        u8::from(codec.closing_view().is_some()),
+        u8::from(codec.successor),
+    ]);
+    if let Some(view) = codec.closing_view() {
+        hasher.update(&view.get().to_be_bytes());
+    }
+    if let Some(id) = protocol.predecessor() {
+        hasher
+            .update(id.get().as_ref())
+            .update(&protocol.start_index().to_be_bytes());
+    }
     hasher.update(&(codec.participants() as u64).to_be_bytes());
     hasher.update(&(codec.chains() as u64).to_be_bytes());
     for chain in codec.chain_ids() {
@@ -87,6 +104,42 @@ impl From<StoreError> for OpenError {
 /// Requests a peer delivery or serving queue holds before the bridge drops more.
 const PEER_QUEUE: usize = 1024;
 
+/// A segment orders the active chains locally. Earlier outputs on departed
+/// chains count in every public index but have no position in this segment.
+pub(super) struct Base<D: Digest> {
+    pub(super) offset: u64,
+    pub(super) predecessor: Option<CertificateId<D>>,
+    inherited: Vec<BlockRef<D>>,
+}
+
+impl<D: Digest> Base<D> {
+    fn new(protocol: &Protocol<D>) -> Result<Self, OpenError> {
+        let predecessor = protocol.predecessor();
+        let inherited = if predecessor.is_some() {
+            protocol.genesis().tips().to_vec()
+        } else {
+            Vec::new()
+        };
+        let offset = inherited
+            .iter()
+            .try_fold(protocol.start_index(), |sum, tip| {
+                sum.checked_sub(tip.height().get())
+                    .ok_or(OpenError::Ordering)
+            })?;
+        Ok(Self {
+            offset,
+            predecessor,
+            inherited,
+        })
+    }
+
+    // Boundary bodies belong to the predecessor's stores, possibly under
+    // different slots and a different signature scheme.
+    pub(super) fn inherited(&self, block: &BlockRef<D>) -> bool {
+        block.height().is_zero() || self.inherited.get(block.chain().index()) == Some(block)
+    }
+}
+
 /// An opened marshal, not yet started.
 pub struct Service<E, H, S, B, P>
 where
@@ -97,7 +150,9 @@ where
     P: Array,
 {
     context: E,
+    ordering: H::Digest,
     codec: CodecConfig,
+    base: Base<H::Digest>,
     lanes: Lanes,
     limits: Limits,
     stores: Stores<E, H, S, B>,
@@ -132,7 +187,11 @@ where
         body_codec_config: body_codec,
         limits,
     } = config;
+    if protocol.opening() {
+        return Err(OpenError::Epoch);
+    }
     let genesis = protocol.genesis();
+    let base = Base::new(&protocol)?;
     let codec = protocol.codec_config();
     let lanes = Lanes::from_parameters(protocol.parameters());
     let chains = codec.chains();
@@ -151,7 +210,7 @@ where
             history,
             ordered: genesis.tips().to_vec(),
             emitted: genesis.tips().to_vec(),
-            // The genesis record closes at index zero before delivery starts.
+            // The inherited prefix is already acknowledged.
             closed: true,
         },
         floor: None,
@@ -217,6 +276,8 @@ where
     Ok((
         Service {
             context,
+            ordering,
+            base,
             codec,
             lanes,
             limits,
@@ -273,6 +334,7 @@ where
         A: Reporter<Activity = Update<TransactionBlock<H, B>>>,
     {
         let mailbox = Mailbox::new(
+            self.ordering,
             self.sender,
             Arc::clone(&self.inputs.feed.lane),
             self.staged,
@@ -291,6 +353,7 @@ where
                 let ledger = Ledger::new(
                     context,
                     codec,
+                    self.base,
                     lanes,
                     limits,
                     stores,

@@ -67,6 +67,8 @@ mod accountability;
 mod artifact;
 mod capability;
 mod chain;
+#[cfg(test)]
+pub(crate) use {chain::ChainState, vote_body::VoteBodyProgress};
 mod core_state;
 mod da;
 mod durability;
@@ -96,14 +98,12 @@ pub(crate) use core_state::{
     max_lane_artifacts,
 };
 pub(crate) use da::DaChoice;
-#[cfg(test)]
-pub(crate) use durability::Change;
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) use durability::DischargeKind;
 pub(crate) use durability::{
-    BarrierAck, DomainEvent, DomainEventCodecConfig, DurableEffect, DurableJob, PersistDirective,
-    PersistJob, ProposalParent, ProposalPublication, Publication, SendRequest, SignRequest,
-    SigningCompletion, Snapshot, SnapshotCodecConfig,
+    BarrierAck, Change, DomainEvent, DomainEventCodecConfig, DurableEffect, DurableJob,
+    PersistDirective, PersistJob, ProposalParent, ProposalPublication, Publication, SendRequest,
+    SignRequest, SigningCompletion, Snapshot, SnapshotCodecConfig,
 };
 pub use durability::{BatchId, Cursor, EffectId, ReplayError, SnapshotReason, TransitionReason};
 pub(crate) use eligibility::{

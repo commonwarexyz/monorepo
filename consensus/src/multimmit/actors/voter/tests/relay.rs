@@ -57,7 +57,7 @@ fn mutable_journal_sync_failure_stops_production_engine() {
             engine_context,
             EngineConfig {
                 scheme: committee.signers[0].clone(),
-                genesis: committee.config.genesis().clone(),
+                protocol: committee.config.clone(),
                 tuning: tuning(),
                 automaton: application.clone(),
                 relay: application.clone(),
@@ -255,7 +255,11 @@ fn closed_relay_does_not_withhold_consensus_transmissions() {
                 assert!(
                     node.committee
                         .verifier
-                        .verify_vote(&mut test_rng(), &vote, &Sequential)
+                        .verify_vote::<_, commonware_cryptography::Sha256, _>(
+                            &mut test_rng(),
+                            &vote,
+                            &Sequential
+                        )
                 );
                 break;
             }

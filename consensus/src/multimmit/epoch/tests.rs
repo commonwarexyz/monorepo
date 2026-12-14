@@ -1,0 +1,172 @@
+//! Real signed quorums across a committee and signature-suite change.
+
+mod closing;
+mod handoff;
+mod ordinary;
+
+use super::*;
+use crate::{
+    Epochable, Viewable,
+    multimmit::{
+        config::{Profile, Protocol, Role, Tuning},
+        machine::{ChainState, VoteBodyProgress},
+        marshal::{
+            OutputIndex,
+            epochs::Epochs,
+            handoff::{Delivery, Handoff},
+        },
+        mocks::{
+            Bls, Committee, Fixture, FnDsa, RecordingReporter,
+            cluster::{Cluster, ClusterOptions, LaunchSpec, Plane},
+            keys::digest,
+        },
+        scheme::bls12381::Aggregate,
+        types::{
+            Activity, Anchor, BlockRef, ChainId, ChainProposal, DaCertificate, DigestedLeader,
+            Extension, LeaderBlock, Lqc, PathLimits, Position, TransactionBlockHeader, VoteBody,
+            genesis_tip_commitment,
+        },
+    },
+    types::{Epoch, Height, Participant, Round, View},
+};
+use bytes::{Bytes, BytesMut};
+use commonware_codec::{Decode, Encode, Write};
+use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as D};
+use commonware_cryptography_fn_dsa::FnDsa512;
+use commonware_parallel::Sequential;
+use commonware_runtime::{
+    Clock as _, Runner as _, Supervisor as _,
+    buffer::paged::{self, CacheRef},
+    deterministic,
+};
+use commonware_utils::{NZUsize, TestRng, test_rng};
+use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc, time::Duration};
+
+type Old = Bls<MinPk, Aggregate>;
+type Next = FnDsa<FnDsa512>;
+type Header = TransactionBlockHeader<D>;
+
+fn committee<S: Fixture>(epoch: u64) -> Committee<S> {
+    let mut committee = Committee::<S>::builder(epoch, 6)
+        .payments(true)
+        .producers(vec![Participant::new(0)])
+        .limits(PathLimits::new(0, 0).with_pipeline_window(4).unwrap())
+        .build();
+    let genesis = committee.config.genesis().clone();
+    let parameters = committee
+        .config
+        .parameters()
+        .as_ref()
+        .clone()
+        .with_closing_view::<S, D>(NonZeroU64::new(5).unwrap(), &genesis)
+        .unwrap();
+    let protocol = Protocol::from_parameters(Arc::new(parameters), genesis).unwrap();
+    configure(&mut committee, protocol);
+    committee
+}
+
+fn configure<S: Fixture>(committee: &mut Committee<S>, protocol: Protocol<D>) {
+    (committee.signers, committee.verifier) = S::committee(
+        &mut TestRng::new(protocol.epoch().get()),
+        protocol.parameters(),
+        &committee.network_keys,
+    );
+    committee.config = protocol;
+}
+
+fn leader<S: Fixture>(c: &Committee<S>, view: u64) -> LeaderBlock<S, D> {
+    let genesis = c.config.genesis();
+    let chain = ChainId::new(0);
+    let base = Anchor::Tip(genesis.tips()[0]);
+    LeaderBlock::with_predecessor(
+        Round::new(c.config.epoch(), View::new(view)),
+        genesis.vqc(),
+        c.codec().successor.then_some(genesis.vqc()),
+        genesis_tip_commitment::<Sha256>(genesis),
+        vec![ChainProposal::new(chain, base, vec![], 0).unwrap()],
+        c.codec(),
+    )
+    .unwrap()
+}
+
+fn report(base: Option<&DaCertificate<Old, D>>, suffix: &[Header]) -> Bytes {
+    let mut buf = BytesMut::new();
+    1u8.write(&mut buf);
+    base.cloned().write(&mut buf);
+    suffix.write(&mut buf);
+    buf.freeze()
+}
+
+fn quorum<S: Fixture>(c: &Committee<S>, leader: LeaderBlock<S, D>, reports: &[Bytes]) -> Lqc<S, D> {
+    let subject = DigestedLeader::new::<Sha256>(&leader);
+    let votes = c
+        .signers
+        .iter()
+        .take(c.codec().view_quorum())
+        .enumerate()
+        .map(|(i, signer)| {
+            let mut body = VoteBody::for_leader(
+                subject,
+                vec![Position::new(0)],
+                vec![Extension::empty()],
+                c.codec(),
+            )
+            .unwrap();
+            if let Some(bytes) = reports.get(i) {
+                body = body.with_reports(bytes.clone());
+            }
+            signer.sign_vote(body).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let proof = c
+        .verifier
+        .assemble_lqc::<_, Sha256, _>(&mut test_rng(), leader, &votes, &Sequential)
+        .unwrap();
+    let decoded = Lqc::decode_cfg(proof.encode(), &c.codec()).unwrap();
+    assert_eq!(proof, decoded);
+    for (i, vote) in votes.iter().enumerate() {
+        let expanded = decoded
+            .tally()
+            .vote(
+                DigestedLeader::new::<Sha256>(decoded.leader()),
+                Participant::from_usize(i),
+                c.codec(),
+            )
+            .unwrap();
+        assert_eq!(&expanded, vote.body());
+    }
+    decoded
+}
+
+fn child(c: &Committee<Old>, parent: BlockRef<D>, seed: u64) -> Header {
+    crate::multimmit::types::Context::new(
+        c.config.epoch(),
+        parent.chain(),
+        Height::new(parent.height().get() + 1),
+        parent.digest(),
+    )
+    .unwrap()
+    .payment(c.config.genesis().lqc())
+    .header(digest(b"payment", seed))
+}
+
+fn close(c: &Committee<Old>, supporters: usize) -> Arc<Candidate<D>> {
+    let one = child(c, c.config.genesis().tips()[0], 1);
+    let two = child(c, one.block_ref::<Sha256>(), 2);
+    let reports = (0..5)
+        .map(|i| {
+            let path = [one.clone(), two.clone()];
+            report(None, &path[..if i < supporters { 2 } else { 1 }])
+        })
+        .collect::<Vec<_>>();
+    let q = quorum(c, leader(c, 5), &reports);
+    Candidate::verify::<Sha256, _>(
+        &c.config,
+        &c.verifier,
+        &q,
+        &BTreeMap::new(),
+        &mut test_rng(),
+        &Sequential,
+    )
+    .unwrap()
+}

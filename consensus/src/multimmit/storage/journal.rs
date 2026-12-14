@@ -391,6 +391,12 @@ where
     ///
     /// Sound only once a checkpoint covering all pruned events is durable.
     pub(crate) async fn prune_before(self, section: u64) -> Result<Self, JournalError> {
+        // A per-epoch checkpoint omits old producer reservations and DA
+        // choices. Keep their source records through transfer, even when
+        // rotated out of the hot signing window.
+        if self.config.event_codec.finite() {
+            return Ok(self);
+        }
         let (journal, _) = self.journal.prune(section).await?;
         Ok(Self { journal, ..self })
     }

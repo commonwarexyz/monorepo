@@ -264,7 +264,7 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
         context.child("engine"),
         multimmit::Config::<Sha256, _, _, _, _, _, _, _> {
             scheme: committee.signers[index].clone(),
-            genesis: committee.config.genesis().clone(),
+            protocol: committee.config.clone(),
             tuning: multimmit::config::Tuning {
                 proposal_policy: config.tuning.proposal_policy.into(),
                 ..committee::tuning()

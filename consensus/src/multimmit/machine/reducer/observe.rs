@@ -284,6 +284,29 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if artifact.epoch() != protocol.epoch() {
             return Some(Rejection::Context);
         }
+        if protocol.codec_config().successor {
+            let leader = match artifact {
+                Artifact::LeaderBlock(signed) => Some(signed.block()),
+                Artifact::Vqc(proof) => Some(proof.leader()),
+                Artifact::Lqc(proof) => Some(proof.leader()),
+                _ => None,
+            };
+            if let Some(block) = leader {
+                let Some(id) = block.predecessor() else {
+                    return Some(Rejection::Context);
+                };
+                if protocol.candidate(id).is_none()
+                    || protocol
+                        .predecessor()
+                        .is_some_and(|selected| selected != id)
+                {
+                    return Some(Rejection::Unsolicited);
+                }
+            }
+            if protocol.opening() && artifact.chain_position().is_some() {
+                return Some(Rejection::Unsolicited);
+            }
+        }
         if artifact.signer().is_some_and(|participant| {
             participant.get() as usize >= protocol.codec_config().participants()
         }) {

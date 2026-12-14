@@ -73,7 +73,7 @@ where
         let proof = proof.clone();
         let verified = self.strategy.spawn(1, move |_| {
             scheme
-                .verify_lqc::<_, H, _>(&mut rng, &proof, &strategy)
+                .verify_standalone_lqc::<H>(&mut rng, &proof, &strategy)
                 .is_some()
         });
         async move { verified.await.then_some(()).ok_or(InvalidLqc) }

@@ -44,7 +44,10 @@ impl<D: Digest> Tally<D> {
         {
             return Err(Error::Participants);
         }
-        if votes.iter().any(|(_, body)| !body.valid_for(leader)) {
+        if votes
+            .iter()
+            .any(|(_, body)| !body.valid_for(leader) || !body.valid_phase(config))
+        {
             return Err(Error::Transcript);
         }
 
@@ -85,7 +88,12 @@ impl<D: Digest> Tally<D> {
             votes.iter().map(|(signer, _)| *signer),
         )
         .map_err(|_| Error::Participants)?;
+        let reports = votes
+            .iter()
+            .filter_map(|(_, body)| body.reports().cloned())
+            .collect();
         Ok(Self {
+            reports,
             reference_extensions,
             signers,
             deviations,
