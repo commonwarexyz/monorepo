@@ -4,7 +4,8 @@ use crate::{
     Signer,
     ed25519::PrivateKey,
     handshake::sake::{
-        Ack, Context, Syn, SynAck, Version, dial_end, dial_start, listen_end, listen_start,
+        Ack, Context, Names, Syn, SynAck, Version, X25519, dial_end, dial_start, listen_end,
+        listen_start,
     },
 };
 use commonware_codec::{Encode, conformance::CodecConformance};
@@ -13,9 +14,9 @@ use commonware_math::algebra::Random;
 use commonware_utils::TestRng;
 use rand::RngExt as _;
 
-/// Runs a full handshake for `version`, logging every message and the summary of the resulting
-/// transcript.
-fn exchange(seed: u64, version: Version) -> Vec<u8> {
+/// Runs a full handshake for the version `version` draws, logging every message and the summary of
+/// the resulting transcript.
+fn exchange(seed: u64, version: impl FnOnce(&mut TestRng) -> Version) -> Vec<u8> {
     let mut rng = TestRng::new(seed);
     let mut log = Vec::new();
 
@@ -30,9 +31,21 @@ fn exchange(seed: u64, version: Version) -> Vec<u8> {
     let dialer_key = PrivateKey::random(&mut rng);
     let listener_key = PrivateKey::random(&mut rng);
 
+    // Only V2 commits a scheme byte and names, so earlier versions draw none. The two names
+    // differ in length. That pins their order and their framing.
+    let version = version(&mut rng);
+    let mut dialer_name = Vec::new();
+    let mut listener_name = Vec::new();
+    if matches!(version, Version::V2(_)) {
+        dialer_name.resize(rng.random_range(0..=48), 0);
+        rng.fill(&mut dialer_name[..]);
+        listener_name.resize(dialer_name.len() + rng.random_range(1..=48), 0);
+        rng.fill(&mut listener_name[..]);
+    }
+
     let (dialer_state, dialer_greeting) = dial_start(
         &mut rng,
-        Context::new(
+        Context::<_, _, X25519>::new(
             &namespace,
             dialer_time,
             listener_time..listener_time + 1,
@@ -40,12 +53,13 @@ fn exchange(seed: u64, version: Version) -> Vec<u8> {
             listener_key.public_key(),
             version,
         ),
+        Names::new(&dialer_name, &listener_name),
     );
     log.extend(dialer_greeting.encode());
 
     let (listener_state, listener_greeting_ack) = listen_start(
         &mut rng,
-        Context::new(
+        Context::<_, _, X25519>::new(
             &namespace,
             listener_time,
             dialer_time..dialer_time + 1,
@@ -53,6 +67,7 @@ fn exchange(seed: u64, version: Version) -> Vec<u8> {
             dialer_key.public_key(),
             version,
         ),
+        Names::new(&listener_name, &dialer_name),
         dialer_greeting,
     )
     .unwrap();
@@ -73,7 +88,7 @@ struct SakeV0;
 
 impl Conformance for SakeV0 {
     async fn commit(seed: u64) -> Vec<u8> {
-        exchange(seed, Version::V0)
+        exchange(seed, |_| Version::V0)
     }
 }
 
@@ -81,13 +96,22 @@ struct SakeV1;
 
 impl Conformance for SakeV1 {
     async fn commit(seed: u64) -> Vec<u8> {
-        exchange(seed, Version::V1)
+        exchange(seed, |_| Version::V1)
+    }
+}
+
+struct SakeV2;
+
+impl Conformance for SakeV2 {
+    async fn commit(seed: u64) -> Vec<u8> {
+        exchange(seed, |rng| Version::V2(rng.random_range(1..=u8::MAX)))
     }
 }
 
 conformance_tests! {
     SakeV0 => 4096,
     SakeV1 => 4096,
+    SakeV2 => 4096,
     CodecConformance<Syn<crate::ed25519::Signature>>,
     CodecConformance<SynAck<crate::ed25519::Signature>>,
     CodecConformance<Ack>,

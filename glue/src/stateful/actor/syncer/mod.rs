@@ -6,15 +6,21 @@ use crate::stateful::{
 use commonware_codec::{Buf, EncodeSize, Error, FixedSize, Read, ReadExt, Write};
 use commonware_consensus::{
     Heightable,
-    marshal::{
-        Identifier,
-        core::{CommitmentFallback, Floor, Mailbox as MarshalMailbox, Processed, Variant},
+    simplex::{
+        marshal::{
+            Identifier,
+            core::{CommitmentFallback, Floor, Mailbox as MarshalMailbox, Processed, Variant},
+        },
+        types::Finalization,
     },
-    simplex::types::Finalization,
-    types::Height,
+    types::{Epoch, Height},
 };
-use commonware_cryptography::{Digest, Digested, certificate::Scheme};
+use commonware_cryptography::{
+    Digest, Digested,
+    certificate::{ScopeCfg, Verifier},
+};
 use commonware_runtime::BufMut;
+use commonware_utils::Array;
 
 mod actor;
 pub(crate) use actor::{Config, Syncer};
@@ -29,7 +35,7 @@ pub use plan::SyncPlan;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SyncState<S, C>
 where
-    S: Scheme,
+    S: Verifier,
     C: Digest,
 {
     /// A floor is selected and state sync has not completed.
@@ -40,7 +46,7 @@ where
 
 impl<S, C> Write for SyncState<S, C>
 where
-    S: Scheme,
+    S: Verifier,
     C: Digest,
 {
     fn write(&self, writer: &mut impl BufMut) {
@@ -59,7 +65,7 @@ where
 
 impl<S, C> EncodeSize for SyncState<S, C>
 where
-    S: Scheme,
+    S: Verifier,
     C: Digest,
 {
     fn encode_size(&self) -> usize {
@@ -73,7 +79,7 @@ where
 
 impl<S, C> Read for SyncState<S, C>
 where
-    S: Scheme,
+    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
     C: Digest,
 {
     type Cfg = <S::Certificate as Read>::Cfg;
@@ -90,7 +96,7 @@ where
 #[cfg(feature = "arbitrary")]
 impl<'a, S, C> arbitrary::Arbitrary<'a> for SyncState<S, C>
 where
-    S: Scheme,
+    S: Verifier,
     S::Certificate: for<'b> arbitrary::Arbitrary<'b>,
     C: Digest + for<'b> arbitrary::Arbitrary<'b>,
 {
@@ -120,14 +126,15 @@ where
 /// which case it is the block backing marshal's current processed height: marshal does not
 /// redeliver blocks at or below that height, so starting lower would leave a gap. Panics if
 /// marshal cannot return its processed position or the floor block.
-pub(crate) async fn resolve<S, V>(
-    marshal: &MarshalMailbox<S, V>,
+pub(crate) async fn resolve<S, V, N>(
+    marshal: &MarshalMailbox<S, V, N>,
     floor: Floor,
     finalization: &Finalization<S, V::Commitment>,
 ) -> Digested<V::ApplicationBlock>
 where
-    S: Scheme,
+    S: Verifier,
     V: Variant,
+    N: Array,
 {
     // Marshal skips a startup floor whose round its durable round floor covers. That floor's
     // block may be pruned, so a local wait for it could hang. Resolve from marshal's current
@@ -177,15 +184,16 @@ where
 /// opened at the targets of that block, discarding any suffix beyond them, and the set is returned
 /// with that block as its anchor. Panics if marshal cannot return that block or a database cannot
 /// be opened at its target (for example, because corruption or excessive pruning lost it).
-pub(crate) async fn open<E, A, V>(
+pub(crate) async fn open<E, A, V, N>(
     context: E,
-    marshal: &MarshalMailbox<A::SigningScheme, V>,
+    marshal: &MarshalMailbox<A::Verifier, V, N>,
     db_config: <A::Databases as DatabaseSet<E>>::Config,
     completed: Option<Height>,
 ) -> Artifact<E, A>
 where
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
+    N: Array,
 {
     let anchor = marshal.get_anchor().await;
     let height = completed

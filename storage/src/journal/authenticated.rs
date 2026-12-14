@@ -60,6 +60,7 @@ use commonware_parallel::Strategy;
 use commonware_runtime::{Handle, ReadOptions, Spawner};
 use commonware_utils::{NZU64, channel::mpsc};
 use core::{
+    borrow::Borrow,
     num::{NonZeroU64, NonZeroUsize},
     ops::Range,
 };
@@ -88,8 +89,8 @@ pub enum Error<F: Family> {
     Journal(#[from] super::Error),
 }
 
-/// Strong ref to an ancestor [`MerkleizedBatch`] in the journal-batch chain.
-type MerkleizedParent<F, H, Item, S> = Arc<MerkleizedBatch<F, <H as Hasher>::Digest, Item, S>>;
+/// Strong ref to a [`MerkleizedBatch`] in the journal-batch chain.
+type MerkleizedBatchArc<F, H, Item, S> = Arc<MerkleizedBatch<F, H, Item, S>>;
 
 /// A speculative batch whose root digest has not yet been computed,
 /// in contrast to [`MerkleizedBatch`].
@@ -101,10 +102,8 @@ pub struct UnmerkleizedBatch<F: Family, H: Hasher, Item: Send + Sync, S: Strateg
     // The items to append from this batch.
     items: Vec<Item>,
     // This batch's parent, or None if the parent is the journal itself.
-    parent: Option<MerkleizedParent<F, H, Item, S>>,
+    parent: Option<MerkleizedBatchArc<F, H, Item, S>>,
 }
-
-type MerkleizedBatchArc<F, H, Item, S> = Arc<MerkleizedBatch<F, <H as Hasher>::Digest, Item, S>>;
 
 impl<F: Family, H: Hasher, Item: Encode + Send + Sync, S: Strategy>
     UnmerkleizedBatch<F, H, Item, S>
@@ -120,7 +119,7 @@ impl<F: Family, H: Hasher, Item: Encode + Send + Sync, S: Strategy>
 
     /// Collect the items of `parent` and the ancestors still reachable through its parent chain,
     /// in root-to-tip order. Skips ancestors without items.
-    fn collect_ancestor_items(parent: &MerkleizedParent<F, H, Item, S>) -> Vec<Arc<Vec<Item>>> {
+    fn collect_ancestor_items(parent: &MerkleizedBatchArc<F, H, Item, S>) -> Vec<Arc<Vec<Item>>> {
         let mut items = Vec::new();
         if !parent.items.is_empty() {
             items.push(Arc::clone(&parent.items));
@@ -178,10 +177,9 @@ impl<F: Family, H: Hasher, Item: Encode + Send + Sync, S: Strategy>
 }
 
 /// A speculative batch whose root digest has been computed, in contrast to [`UnmerkleizedBatch`].
-#[derive(Clone, Debug)]
-pub struct MerkleizedBatch<F: Family, D: Digest, Item: Send + Sync, S: Strategy> {
+pub struct MerkleizedBatch<F: Family, H: Hasher, Item: Send + Sync, S: Strategy> {
     /// The inner batch of Merkle leaf digests.
-    pub(crate) inner: Arc<batch::MerkleizedBatch<F, D, S>>,
+    pub(crate) inner: Arc<batch::MerkleizedBatch<F, H::Digest, S>>,
     /// The peak bagging policy inherited from the parent journal or batch.
     bagging: Bagging,
     /// The items to append from this batch.
@@ -192,7 +190,35 @@ pub struct MerkleizedBatch<F: Family, D: Digest, Item: Send + Sync, S: Strategy>
     pub(crate) ancestor_items: Vec<Arc<Vec<Item>>>,
 }
 
-impl<F: Family, D: Digest, Item: Send + Sync, S: Strategy> MerkleizedBatch<F, D, Item, S> {
+impl<F: Family, H: Hasher, Item: Send + Sync, S: Strategy> Clone
+    for MerkleizedBatch<F, H, Item, S>
+{
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            bagging: self.bagging,
+            items: Arc::clone(&self.items),
+            parent: self.parent.clone(),
+            ancestor_items: self.ancestor_items.clone(),
+        }
+    }
+}
+
+impl<F: Family, H: Hasher, Item: Send + Sync + core::fmt::Debug, S: Strategy> core::fmt::Debug
+    for MerkleizedBatch<F, H, Item, S>
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MerkleizedBatch")
+            .field("inner", &self.inner)
+            .field("bagging", &self.bagging)
+            .field("items", &self.items)
+            .field("parent", &self.parent)
+            .field("ancestor_items", &self.ancestor_items)
+            .finish()
+    }
+}
+
+impl<F: Family, H: Hasher, Item: Send + Sync, S: Strategy> MerkleizedBatch<F, H, Item, S> {
     /// The number of items visible through this batch, including ancestors.
     pub(crate) fn size(&self) -> u64 {
         *self.inner.leaves()
@@ -202,31 +228,31 @@ impl<F: Family, D: Digest, Item: Send + Sync, S: Strategy> MerkleizedBatch<F, D,
     /// carried by `hasher`.
     pub fn root(
         &self,
-        hasher: &impl merkle::hasher::Hasher<F, Digest = D>,
+        hasher: &impl merkle::hasher::Hasher<F, Digest = H::Digest>,
         inactive_peaks: usize,
-    ) -> Result<D, merkle::Error<F>> {
+    ) -> Result<H::Digest, merkle::Error<F>> {
         self.inner.root(hasher, inactive_peaks)
     }
 
     /// Inclusion proof for the element at `loc`.
     pub fn proof(
         &self,
-        base: &Mem<F, D>,
-        hasher: &impl merkle::hasher::Hasher<F, Digest = D>,
+        base: &Mem<F, H::Digest>,
+        hasher: &impl merkle::hasher::Hasher<F, Digest = H::Digest>,
         loc: Location<F>,
         inactive_peaks: usize,
-    ) -> Result<Proof<F, D>, merkle::Error<F>> {
+    ) -> Result<Proof<F, H::Digest>, merkle::Error<F>> {
         self.inner.proof(base, hasher, loc, inactive_peaks)
     }
 
     /// Inclusion proof for all elements in `range`.
     pub fn range_proof(
         &self,
-        base: &Mem<F, D>,
-        hasher: &impl merkle::hasher::Hasher<F, Digest = D>,
+        base: &Mem<F, H::Digest>,
+        hasher: &impl merkle::hasher::Hasher<F, Digest = H::Digest>,
         range: core::ops::Range<Location<F>>,
         inactive_peaks: usize,
-    ) -> Result<Proof<F, D>, merkle::Error<F>> {
+    ) -> Result<Proof<F, H::Digest>, merkle::Error<F>> {
         self.inner.range_proof(base, hasher, range, inactive_peaks)
     }
 
@@ -239,7 +265,7 @@ impl<F: Family, D: Digest, Item: Send + Sync, S: Strategy> MerkleizedBatch<F, D,
     ///
     /// The child must be merkleized before unapplied ancestor batches are dropped. Applying a
     /// sibling fork to the base invalidates it.
-    pub fn new_batch<H: Hasher<Digest = D>>(self: &Arc<Self>) -> UnmerkleizedBatch<F, H, Item, S>
+    pub fn new_batch(self: &Arc<Self>) -> UnmerkleizedBatch<F, H, Item, S>
     where
         Item: Encode,
     {
@@ -252,17 +278,17 @@ impl<F: Family, D: Digest, Item: Send + Sync, S: Strategy> MerkleizedBatch<F, D,
     }
 }
 
-impl<F: Family, D: Digest, Item: Send + Sync, S: Strategy> Readable
-    for MerkleizedBatch<F, D, Item, S>
+impl<F: Family, H: Hasher, Item: Send + Sync, S: Strategy> Readable
+    for MerkleizedBatch<F, H, Item, S>
 {
     type Family = F;
-    type Digest = D;
+    type Digest = H::Digest;
 
     fn size(&self) -> Position<F> {
         self.inner.size()
     }
 
-    fn get_node(&self, pos: Position<F>) -> Option<D> {
+    fn get_node(&self, pos: Position<F>) -> Option<H::Digest> {
         self.inner.get_node(pos)
     }
 }
@@ -384,7 +410,7 @@ where
     ///
     /// The batch has no items (the committed items are on disk, not in memory).
     /// This is the starting point for building owned batch chains.
-    pub(crate) fn to_merkleized_batch(&self) -> Arc<MerkleizedBatch<F, H::Digest, C::Item, S>> {
+    pub(crate) fn to_merkleized_batch(&self) -> Arc<MerkleizedBatch<F, H, C::Item, S>> {
         Arc::new(MerkleizedBatch {
             inner: self.merkle.to_batch(),
             bagging: self.hasher.root_bagging(),
@@ -422,7 +448,7 @@ where
     /// the batch's changes are flushed.
     pub fn speculative_proof(
         &self,
-        batch: &MerkleizedBatch<F, H::Digest, C::Item, S>,
+        batch: &MerkleizedBatch<F, H, C::Item, S>,
         inactive_peaks: usize,
     ) -> Result<Proof<F, H::Digest>, Error<F>> {
         let end = batch.size();
@@ -444,18 +470,12 @@ where
     /// the batch's changes are flushed.
     pub fn speculative_pinned_nodes(
         &self,
-        batch: &MerkleizedBatch<F, H::Digest, C::Item, S>,
+        batch: &MerkleizedBatch<F, H, C::Item, S>,
     ) -> Result<Vec<H::Digest>, Error<F>> {
         let start = Location::new(batch.size() - batch.items().len() as u64);
-        let mem = self.merkle.mem();
-        F::nodes_to_pin(start)
-            .map(|pos| {
-                batch
-                    .get_node(pos)
-                    .or_else(|| mem.get_node(pos))
-                    .ok_or(merkle::Error::ElementPruned(pos))
-            })
-            .collect::<Result<Vec<_>, _>>()
+        batch
+            .inner
+            .pinned_nodes_at(self.merkle.mem(), start)
             .map_err(Error::Merkle)
     }
 
@@ -510,9 +530,9 @@ where
     /// assembles its own hits while they are still cache-hot on the probing worker, so bulk
     /// callers that can consume partitioned results (e.g. the floor raise, which classifies
     /// candidates in chunks) skip the serial reassembly a flat result would require.
-    pub(crate) async fn read_many_sharded(
+    pub(crate) async fn read_many_sharded<P: Borrow<u64> + Sync>(
         &self,
-        positions: &[u64],
+        positions: &[P],
     ) -> Result<Vec<Vec<C::Item>>, JournalError> {
         if positions.is_empty() {
             return Ok(Vec::new());
@@ -525,26 +545,32 @@ where
         // violations deterministic: past it, a non-increasing batch would only trip per-shard
         // validation when an inversion lands inside a single shard.
         assert!(
-            positions.is_sorted_by(|a, b| a < b),
+            positions.is_sorted_by(|a, b| a.borrow() < b.borrow()),
             "positions must be strictly increasing"
         );
-        if positions[0] < self.bounds().start {
-            return Err(JournalError::ItemPruned(positions[0]));
+        let first = *positions[0].borrow();
+        if first < self.bounds().start {
+            return Err(JournalError::ItemPruned(first));
         }
         let strategy = self.strategy();
         let journal = &self.journal;
 
-        // Each shard yields its hits densely plus the shard-local indices it declined.
-        let probe = |positions: &[u64]| -> (Vec<C::Item>, Vec<usize>) {
+        // Each shard yields its hits densely plus the shard-local indices it declined. Collecting
+        // the hits out of the probe's own vector lets them reuse its buffer.
+        let probe = |positions: &[P]| -> (Vec<C::Item>, Vec<usize>) {
             let probed = journal.try_read_many_sync(positions);
-            let mut hits = Vec::with_capacity(probed.len());
-            let mut missed = Vec::new();
-            for (idx, item) in probed.into_iter().enumerate() {
-                match item {
-                    Some(item) => hits.push(item),
-                    None => missed.push(idx),
-                }
-            }
+            let mut missed =
+                Vec::with_capacity(probed.iter().filter(|item| item.is_none()).count());
+            let hits = probed
+                .into_iter()
+                .enumerate()
+                .filter_map(|(idx, item)| {
+                    if item.is_none() {
+                        missed.push(idx);
+                    }
+                    item
+                })
+                .collect();
             (hits, missed)
         };
         let shards: Vec<(Vec<C::Item>, Vec<usize>)> =
@@ -555,10 +581,11 @@ where
         // The declined positions are a strictly increasing subsequence of `positions`, so one
         // batched read serves them all. Each shard covers the slice of `positions` starting
         // at the previous shards' total item count, whatever geometry the probe ran with.
-        let mut misses: Vec<u64> = Vec::new();
+        let miss_count = shards.iter().map(|(_, missed)| missed.len()).sum();
+        let mut misses: Vec<u64> = Vec::with_capacity(miss_count);
         let mut offset = 0;
         for (hits, missed) in &shards {
-            misses.extend(missed.iter().map(|idx| positions[offset + idx]));
+            misses.extend(missed.iter().map(|idx| *positions[offset + idx].borrow()));
             offset += hits.len() + missed.len();
         }
         if misses.is_empty() {
@@ -698,7 +725,7 @@ where
     /// Applying a batch from a different fork returns an error.
     pub async fn apply_batch(
         mut self,
-        batch: &MerkleizedBatch<F, H::Digest, C::Item, S>,
+        batch: &MerkleizedBatch<F, H, C::Item, S>,
     ) -> Result<Self, Error<F>> {
         // Validate before appending any item, so a rejected batch writes nothing.
         let start = self.merkle.mem().validate_batch(&batch.inner)?;
@@ -1218,7 +1245,10 @@ where
         self.journal.read(position).await
     }
 
-    async fn read_many(&self, positions: &[u64]) -> Result<Vec<C::Item>, JournalError> {
+    async fn read_many(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<C::Item>, JournalError> {
         let mut shards = self.read_many_sharded(positions).await?;
         if shards.len() == 1 {
             return Ok(shards.pop().expect("length checked"));
@@ -1237,16 +1267,25 @@ where
         self.journal.try_read_sync(position)
     }
 
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<C::Item>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<C::Item>> {
         let mut items = self.journal.try_read_many_sync(positions);
         let start = self.bounds().start;
         for (position, item) in positions.iter().zip(&mut items) {
-            if *position >= start {
+            if *position.borrow() >= start {
                 break;
             }
             *item = None;
         }
         items
+    }
+
+    fn prefetch(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, H, S> {
+        let start = self.bounds().start;
+        let first = positions.partition_point(|&position| position < start);
+        self.journal.prefetch(&positions[first..])
     }
 
     async fn replay(
@@ -1376,10 +1415,9 @@ where
 {
     /// Capture an owned immutable [Snapshot] of the journal and its Merkle structure.
     ///
-    /// Capture writes to the journal's blobs and keeps them open, as
-    /// [`Snapshottable::snapshot`](crate::journal::contiguous::Snapshottable::snapshot) describes.
-    /// The snapshot shares most of the in-memory Merkle state with the journal rather than
-    /// copying it.
+    /// See [`Snapshottable::snapshot`](crate::journal::contiguous::Snapshottable::snapshot) for
+    /// blob behavior. Capture copies a bounded amount of in-memory Merkle state and shares the
+    /// rest with the journal.
     ///
     /// # Errors
     ///
@@ -1389,7 +1427,7 @@ where
         (self.journal, reader) = self.journal.snapshot().await?;
         debug_assert_eq!(reader.bounds().end, *self.merkle.leaves());
         let snapshot = Snapshot {
-            merkle: self.merkle.clone(),
+            merkle: self.merkle.snapshot(),
             journal: reader,
             hasher: self.hasher.clone(),
         };
@@ -1503,11 +1541,15 @@ where
         self.journal.read(position).await
     }
 
-    async fn read_many(&self, positions: &[u64]) -> Result<Vec<R::Item>, JournalError> {
-        if let Some(&position) = positions.first()
-            && position < self.bounds().start
-        {
-            return Err(JournalError::ItemPruned(position));
+    async fn read_many(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<R::Item>, JournalError> {
+        if let Some(position) = positions.first() {
+            let position = *position.borrow();
+            if position < self.bounds().start {
+                return Err(JournalError::ItemPruned(position));
+            }
         }
         self.journal.read_many(positions).await
     }
@@ -1519,11 +1561,11 @@ where
         self.journal.try_read_sync(position)
     }
 
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<R::Item>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<R::Item>> {
         let mut items = self.journal.try_read_many_sync(positions);
         let start = self.bounds().start;
         for (position, item) in positions.iter().zip(&mut items) {
-            if *position >= start {
+            if *position.borrow() >= start {
                 break;
             }
             *item = None;
@@ -1838,8 +1880,11 @@ mod tests {
     };
     use commonware_utils::{NZU16, NZU64, NZUsize, probability};
     use futures::{FutureExt as _, StreamExt as _};
+    use rstest::rstest;
     use std::{
+        collections::BTreeMap,
         future::Future,
+        marker::PhantomData,
         num::{NonZeroU16, NonZeroU64, NonZeroUsize},
         time::Duration,
     };
@@ -1873,7 +1918,7 @@ mod tests {
 
     fn batch_root<F: Family>(
         journal: &TestJournal<F>,
-        batch: &MerkleizedBatch<F, Digest, TestOp<F>, Sequential>,
+        batch: &MerkleizedBatch<F, Sha256, TestOp<F>, Sequential>,
     ) -> Digest {
         batch.root(&journal.hasher, 0).unwrap()
     }
@@ -2001,7 +2046,7 @@ mod tests {
 
             // An empty batch is a no-op, even with a multi-threaded strategy.
             assert!(
-                Contiguous::read_many(&journal, &[])
+                Contiguous::read_many(&journal, &[] as &[u64])
                     .await
                     .unwrap()
                     .is_empty()
@@ -3431,6 +3476,62 @@ mod tests {
         deterministic::Runner::default().start(import_prunes_nothing_before_persist::<mmb::Family>);
     }
 
+    #[test]
+    fn test_prefetch_skips_positions_below_authenticated_bound() {
+        deterministic::Runner::default().start(|context| async move {
+            let suffix = "prefetch-bound";
+            let cfg = journal_config(suffix);
+            let cache = cfg.page_cache.clone();
+            let merkle = merkle_config(suffix);
+            let mut source = TestJournal::<mmr::Family>::new(
+                context.child("source"),
+                merkle.clone(),
+                cfg,
+                |op: &TestOp<mmr::Family>| op.is_commit(),
+                ForwardFold,
+            )
+            .await
+            .unwrap();
+            for i in 0..50 {
+                (source, _) = source.append(&create_operation(i)).await.unwrap();
+            }
+            let source = source.sync().await.unwrap();
+            let start = Location::new(20);
+            let pins = source.pinned_nodes_at(start).await.unwrap();
+            let Journal {
+                journal: ops,
+                frontier,
+                hasher,
+                ..
+            } = source;
+            drop(frontier);
+            let journal = TestJournal::<mmr::Family>::from_components(
+                context.child("import"),
+                &merkle,
+                ops,
+                hasher,
+                start,
+                pins,
+                NZU64!(7),
+            )
+            .await
+            .unwrap()
+            .persist_boundary()
+            .await
+            .unwrap();
+
+            assert_eq!(journal.journal.bounds().start, 14);
+            assert_eq!(journal.bounds().start, 20);
+            cache.clear();
+            assert!(journal.journal.try_read_sync(14).is_none());
+            journal.prefetch(&[14]).await;
+            assert!(journal.journal.try_read_sync(14).is_none());
+            journal.prefetch(&[21]).await;
+            assert!(journal.try_read_sync(21).is_some());
+            journal.destroy().await.unwrap();
+        });
+    }
+
     /// An import outside the durable operation range leaves the existing frontier recoverable.
     async fn from_components_rejects_outside_bounds<F: Family + PartialEq>(
         context: Context,
@@ -4285,7 +4386,7 @@ mod tests {
             let batch_a = journal.new_batch().add(op_a.clone());
             let merkleized_a = batch_a.merkleize(journal.merkle.mem());
 
-            let batch_b = merkleized_a.new_batch::<Sha256>().add(op_b.clone());
+            let batch_b = merkleized_a.new_batch().add(op_b.clone());
             let merkleized_b = batch_b.merkleize(journal.merkle.mem());
             (merkleized_a, merkleized_b)
         };
@@ -4458,9 +4559,9 @@ mod tests {
         // Parent batch, then fork two children.
         let parent_batch = journal.new_batch().add(create_operation::<F>(10));
         let parent = parent_batch.merkleize(journal.merkle.mem());
-        let batch_a = parent.new_batch::<Sha256>().add(create_operation::<F>(20));
+        let batch_a = parent.new_batch().add(create_operation::<F>(20));
         let child_a = batch_a.merkleize(journal.merkle.mem());
-        let batch_b = parent.new_batch::<Sha256>().add(create_operation::<F>(30));
+        let batch_b = parent.new_batch().add(create_operation::<F>(30));
         let child_b = batch_b.merkleize(journal.merkle.mem());
 
         // Apply child_a, then child_b should be stale.
@@ -4494,7 +4595,7 @@ mod tests {
         // Create parent, then child.
         let parent_batch = journal.new_batch().add(create_operation::<F>(1));
         let parent = parent_batch.merkleize(journal.merkle.mem());
-        let child_batch = parent.new_batch::<Sha256>().add(create_operation::<F>(2));
+        let child_batch = parent.new_batch().add(create_operation::<F>(2));
         let child = child_batch.merkleize(journal.merkle.mem());
 
         let expected_root = batch_root(&journal, &child);
@@ -4534,7 +4635,7 @@ mod tests {
             .add(create_operation::<F>(10))
             .add(commit_op.clone());
         let a = batch_a.merkleize(journal.merkle.mem());
-        let batch_b = a.new_batch::<Sha256>().add(create_operation::<F>(20));
+        let batch_b = a.new_batch().add(create_operation::<F>(20));
         let b = batch_b.merkleize(journal.merkle.mem());
         let op_sibling = create_operation::<F>(30);
         let batch_sibling = journal.new_batch().add(op_sibling.clone()).add(commit_op);
@@ -4581,7 +4682,7 @@ mod tests {
             .new_batch()
             .add(create_operation::<F>(10))
             .merkleize(journal.merkle.mem());
-        let child = parent.new_batch::<Sha256>().merkleize(journal.merkle.mem());
+        let child = parent.new_batch().merkleize(journal.merkle.mem());
         journal = journal.apply_batch(&parent).await.unwrap();
         let root = journal_root(&journal);
         let size = journal.size();
@@ -4630,13 +4731,13 @@ mod tests {
             .add(create_operation::<F>(10))
             .merkleize(journal.merkle.mem());
         let b = a
-            .new_batch::<Sha256>()
+            .new_batch()
             .add(create_operation::<F>(20))
             .merkleize(journal.merkle.mem());
         let a_merkle = Arc::clone(&a.inner);
         drop(a);
         let c = b
-            .new_batch::<Sha256>()
+            .new_batch()
             .add(create_operation::<F>(30))
             .add(commit_op)
             .merkleize(journal.merkle.mem());
@@ -4702,7 +4803,7 @@ mod tests {
         // Create parent, then child.
         let parent_batch = journal.new_batch().add(create_operation::<F>(1));
         let parent = parent_batch.merkleize(journal.merkle.mem());
-        let child_batch = parent.new_batch::<Sha256>().add(create_operation::<F>(2));
+        let child_batch = parent.new_batch().add(create_operation::<F>(2));
         let child = child_batch.merkleize(journal.merkle.mem());
 
         // Applying the child first (full chain) makes the parent stale.
@@ -4742,7 +4843,7 @@ mod tests {
 
         // Child: 3 more items.
         let child_batch = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .add(create_operation::<F>(20))
             .add(create_operation::<F>(21))
             .add(create_operation::<F>(22));
@@ -4788,13 +4889,13 @@ mod tests {
 
         // Parent: 2 items.
         let parent_batch = grandparent
-            .new_batch::<Sha256>()
+            .new_batch()
             .add(create_operation::<F>(6))
             .add(create_operation::<F>(7));
         let parent = parent_batch.merkleize(journal.merkle.mem());
 
         // Child: 1 item.
-        let child_batch = parent.new_batch::<Sha256>().add(create_operation::<F>(8));
+        let child_batch = parent.new_batch().add(create_operation::<F>(8));
         let child = child_batch.merkleize(journal.merkle.mem());
 
         // Apply grandparent, then parent, then child sequentially.
@@ -4910,9 +5011,9 @@ mod tests {
         // Build chain: A -> B -> C
         let a_batch = journal.new_batch().add(create_operation::<F>(1));
         let a = a_batch.merkleize(journal.merkle.mem());
-        let b_batch = a.new_batch::<Sha256>().add(create_operation::<F>(2));
+        let b_batch = a.new_batch().add(create_operation::<F>(2));
         let b = b_batch.merkleize(journal.merkle.mem());
-        let c_batch = b.new_batch::<Sha256>().add(create_operation::<F>(3));
+        let c_batch = b.new_batch().add(create_operation::<F>(3));
         let c = c_batch.merkleize(journal.merkle.mem());
 
         // Apply A, then apply C directly (skipping B's apply_batch).
@@ -4953,11 +5054,11 @@ mod tests {
 
         let a_batch = journal.new_batch().add(create_operation::<F>(1));
         let a = a_batch.merkleize(journal.merkle.mem());
-        let b_batch = a.new_batch::<Sha256>().add(create_operation::<F>(2));
+        let b_batch = a.new_batch().add(create_operation::<F>(2));
         let b = b_batch.merkleize(journal.merkle.mem());
 
         drop(a);
-        let c_batch = b.new_batch::<Sha256>().add(create_operation::<F>(3));
+        let c_batch = b.new_batch().add(create_operation::<F>(3));
         let c = c_batch.merkleize(journal.merkle.mem());
         drop(b);
 
@@ -4993,13 +5094,13 @@ mod tests {
             a_batch = a_batch.add(create_operation::<F>(i));
         }
         let a = a_batch.merkleize(journal.merkle.mem());
-        let b_batch = a.new_batch::<Sha256>().add(create_operation::<F>(8));
+        let b_batch = a.new_batch().add(create_operation::<F>(8));
         let b = b_batch.merkleize(journal.merkle.mem());
 
         journal = journal.apply_batch(&a).await.unwrap();
         drop(a);
 
-        let c_batch = b.new_batch::<Sha256>().add(create_operation::<F>(9));
+        let c_batch = b.new_batch().add(create_operation::<F>(9));
         let c = c_batch.merkleize(journal.merkle.mem());
 
         // Only B remains in the retained ancestor suffix.
@@ -5048,6 +5149,13 @@ mod tests {
             .unwrap();
         let (live_historical, live_historical_ops) = journal
             .historical_proof(size, Location::new(5), NZU64!(5), 0)
+            .await
+            .unwrap();
+
+        // A size between the journal's last flush and the capture.
+        let earlier = Location::new(53);
+        let (live_earlier, live_earlier_ops) = journal
+            .historical_proof(earlier, Location::new(5), NZU64!(5), 0)
             .await
             .unwrap();
 
@@ -5133,6 +5241,21 @@ mod tests {
             .iter()
             .map(Encode::encode)
             .collect::<Vec<_>>();
+        let borrowed_positions: Vec<&u64> = positions.iter().collect();
+        assert_eq!(
+            snapshot
+                .read_many(&borrowed_positions)
+                .await
+                .unwrap()
+                .iter()
+                .map(Encode::encode)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            snapshot.try_read_many_sync(&borrowed_positions),
+            snapshot.try_read_many_sync(&positions)
+        );
         let replayed = replay_items(&snapshot, 0..*size, NZUsize!(7), ReadOptions::default())
             .await
             .unwrap()
@@ -5165,6 +5288,21 @@ mod tests {
                 .map(Encode::encode)
                 .collect::<Vec<_>>(),
             live_historical_ops
+                .iter()
+                .map(Encode::encode)
+                .collect::<Vec<_>>()
+        );
+        let (historical, historical_ops) = snapshot
+            .historical_proof(earlier, Location::new(5), NZU64!(5), 0)
+            .await
+            .unwrap();
+        assert_eq!(historical.encode(), live_earlier.encode());
+        assert_eq!(
+            historical_ops
+                .iter()
+                .map(Encode::encode)
+                .collect::<Vec<_>>(),
+            live_earlier_ops
                 .iter()
                 .map(Encode::encode)
                 .collect::<Vec<_>>()
@@ -5259,6 +5397,151 @@ mod tests {
             .start(test_snapshot_after_bounded_initialization_inner::<mmb::Family>);
     }
 
+    /// A snapshot pins exactly the peaks of its size and the boundary pins, however many appends
+    /// the journal has applied since its last flush. A capture leaves the journal's own pins as
+    /// they were, and the snapshot still proves its size and earlier sizes.
+    #[rstest]
+    #[case::mmr(PhantomData::<mmr::Family>)]
+    #[case::mmb(PhantomData::<mmb::Family>)]
+    #[test_traced]
+    fn test_snapshot_pins_own_peaks_and_boundary<F: Family + PartialEq>(
+        #[case] _family: PhantomData<F>,
+    ) {
+        const ROUNDS: usize = 64;
+        deterministic::Runner::default().start(|context| async move {
+            // Prune to a boundary inside the journal, so the boundary pins are not empty.
+            let mut journal = create_journal_with_ops::<F>(context, "snapshot-pins", 50).await;
+            let boundary;
+            (journal, boundary) = journal.prune(Location::new(20)).await.unwrap();
+            let base = journal.size();
+            assert!(*boundary > 0 && boundary < base);
+            let boundary_pins: Vec<_> = F::nodes_to_pin(boundary).collect();
+            assert!(!boundary_pins.is_empty());
+
+            // Each round appends one item and captures a snapshot, with no flush in between.
+            // Entry `i` of `roots` is the root at size `base + i`.
+            let mut roots = vec![journal_root(&journal)];
+            let mut snapshots = Vec::with_capacity(ROUNDS);
+            for round in 0..ROUNDS {
+                (journal, _) = journal
+                    .append(&create_operation::<F>(100 + round as u8))
+                    .await
+                    .unwrap();
+                roots.push(journal_root(&journal));
+
+                // A capture leaves the journal's pins unchanged.
+                let held = journal.merkle.mem().pinned_nodes();
+                let snapshot;
+                (journal, snapshot) = journal.snapshot().await.unwrap();
+                assert_eq!(journal.merkle.mem().pinned_nodes(), held, "round {round}");
+
+                // The journal's map is not shared, so its next append copies nothing.
+                assert!(!Arc::ptr_eq(
+                    &journal.merkle.view(),
+                    &snapshot.merkle.view()
+                ));
+
+                // The journal's digests at capture for the positions the snapshot must pin.
+                let expected: BTreeMap<_, _> = F::nodes_to_pin(snapshot.size())
+                    .chain(boundary_pins.iter().copied())
+                    .map(|pos| (pos, held[&pos]))
+                    .collect();
+                snapshots.push((snapshot, expected));
+            }
+
+            // Every snapshot pins those positions and no others, with the digests held at capture.
+            for (snapshot, expected) in &snapshots {
+                assert_eq!(
+                    snapshot.merkle.mem().pinned_nodes(),
+                    *expected,
+                    "size {}",
+                    snapshot.size()
+                );
+            }
+
+            // The first, middle and last snapshots prove their own size and an earlier size from
+            // the boundary on, against the roots the journal reported at those sizes.
+            for index in [0, ROUNDS / 2, ROUNDS - 1] {
+                let (snapshot, _) = &snapshots[index];
+                let (proof, ops) = snapshot.proof(boundary, NZU64!(1000), 0).await.unwrap();
+                assert_eq!(ops.len() as u64, *snapshot.size() - *boundary);
+                assert!(verify_proof(
+                    &proof,
+                    &journal.hasher,
+                    boundary,
+                    &ops,
+                    &roots[index + 1]
+                ));
+
+                let earlier = base + (index / 2) as u64;
+                let (proof, ops) = snapshot
+                    .historical_proof(earlier, boundary, NZU64!(1000), 0)
+                    .await
+                    .unwrap();
+                assert_eq!(ops.len() as u64, *earlier - *boundary);
+                assert!(verify_proof(
+                    &proof,
+                    &journal.hasher,
+                    boundary,
+                    &ops,
+                    &roots[index / 2]
+                ));
+
+                // The journal still holds the pins of the earlier size, and the snapshot
+                // rebuilds them.
+                assert_eq!(
+                    snapshot.pinned_nodes_at(earlier).await.unwrap(),
+                    journal.pinned_nodes_at(earlier).await.unwrap()
+                );
+            }
+        });
+    }
+
+    /// A capture leaves the journal's pins of earlier sizes in place, so an applied batch keeps
+    /// serving its speculative proof and pinned nodes after it.
+    #[rstest]
+    #[case::mmr(PhantomData::<mmr::Family>)]
+    #[case::mmb(PhantomData::<mmb::Family>)]
+    #[test_traced]
+    fn test_snapshot_keeps_speculative_reads<F: Family + PartialEq>(
+        #[case] _family: PhantomData<F>,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            // Apply a batch whose proof and pinned nodes read peaks of the size before it.
+            let mut journal =
+                create_journal_with_ops::<F>(context, "snapshot-speculative", 10).await;
+            let ops: Vec<_> = (100..103).map(create_operation::<F>).collect();
+            let batch = journal
+                .new_batch()
+                .add_many(ops.clone())
+                .merkleize(journal.merkle.mem());
+            journal = journal.apply_batch(&batch).await.unwrap();
+
+            // The current size has merged a peak of the earlier size, so only the pins of the
+            // earlier size still hold it.
+            let merged = F::nodes_to_pin(Location::new(10))
+                .any(|pos| F::nodes_to_pin(Location::new(13)).all(|tip| tip != pos));
+            assert!(merged);
+
+            // Record what the journal serves for the batch before the capture.
+            let proof = journal.speculative_proof(&batch, 0).unwrap();
+            let pins = journal.speculative_pinned_nodes(&batch).unwrap();
+            assert!(verify_proof(
+                &proof,
+                &journal.hasher,
+                Location::new(10),
+                &ops,
+                &batch_root(&journal, &batch)
+            ));
+
+            // A capture changes neither read.
+            let _snapshot;
+            (journal, _snapshot) = journal.snapshot().await.unwrap();
+            assert_eq!(journal.speculative_proof(&batch, 0).unwrap(), proof);
+            assert_eq!(journal.speculative_pinned_nodes(&batch).unwrap(), pins);
+        });
+    }
+
     /// Merkleization retains a speculative suffix after its committed prefix is released.
     async fn test_merkleize_after_committed_prefix_dropped_inner<F: Family + PartialEq>(
         context: Context,
@@ -5274,7 +5557,7 @@ mod tests {
             .unwrap();
         let pending_items = (8..10u8).map(create_operation::<F>).collect();
         let (pending, _) = journal
-            .merkleize(prefix.new_batch::<Sha256>(), pending_items, 0)
+            .merkleize(prefix.new_batch(), pending_items, 0)
             .await
             .unwrap();
 
@@ -5284,7 +5567,7 @@ mod tests {
 
         // The child batch is the pending suffix's only remaining owner. Merkleization must retain
         // that suffix through root computation.
-        let child_batch = pending.new_batch::<Sha256>();
+        let child_batch = pending.new_batch();
         drop(pending);
         let (child, expected_root) = journal
             .merkleize(child_batch, vec![create_operation::<F>(10)], 0)
@@ -5343,11 +5626,11 @@ mod tests {
                 .map(create_operation::<mmr::Family>)
                 .map(DropMonitor::untracked)
                 .collect();
-            let b_batch = a.new_batch::<Sha256>().add_many(b_items);
+            let b_batch = a.new_batch().add_many(b_items);
             let b = b_batch.merkleize(journal.merkle.mem());
 
             let ancestor = Arc::downgrade(&a.inner);
-            let c_batch = b.new_batch::<Sha256>();
+            let c_batch = b.new_batch();
             drop(b);
 
             let release = block_strategy(&pool, 2);
@@ -5428,10 +5711,23 @@ mod tests {
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/5668.
     ///
     /// A destroy dropped while the operation journal's clear is still being staged has removed
-    /// nothing, so the pruned journal reopens at its last commit.
+    /// nothing. Reopening discards the staged clear and recovers the last commit when the reopen
+    /// does not flush, or flushes the staged clear and recovers an empty journal when it does.
+    #[rstest]
+    #[case::discard(false)]
+    #[case::flush(true)]
     #[test_traced("INFO")]
-    fn issue_5668_regression_destroy_stages_journal_clear_before_removal() {
-        let executor = deterministic::Runner::default();
+    fn issue_5668_regression_destroy_stages_journal_clear_before_removal(
+        #[case] reopen_flush: bool,
+    ) {
+        let faults = deterministic::FaultConfig::default().reopen_flush(if reopen_flush {
+            probability!(1.0)
+        } else {
+            probability!(0.0)
+        });
+        let executor = deterministic::Runner::new(
+            deterministic::Config::new().with_storage_fault_config(faults),
+        );
         executor.start(|context| async move {
             // Commit and prune, so the retained operations depend on the frontier's pins.
             let pending = PendingSyncs::default();
@@ -5459,15 +5755,23 @@ mod tests {
             let root = journal.root(0).unwrap();
             assert!(bounds.start > 0);
 
-            // Park the first durability operation of destroy and drop the destroy there.
+            // Drive destroy until its first durability operation parks on the gate, then drop it.
             pending.arm();
             {
                 let destroy = journal.destroy();
                 futures::pin_mut!(destroy);
-                assert!(futures::poll!(destroy.as_mut()).is_pending());
+                while pending.calls() == 0 {
+                    assert!(
+                        futures::poll!(destroy.as_mut()).is_pending(),
+                        "destroy must park at the armed sync gate"
+                    );
+                    reschedule().await;
+                }
+                assert_eq!(pending.calls(), 1);
             }
 
-            // The unfinished clear is not durable, so the last commit must reopen.
+            // Reopening either discards the unsynced clear (recovering the last commit) or
+            // flushes it (recovering an empty journal).
             let journal = TestJournal::<mmr::Family>::new(
                 context.child("second"),
                 merkle_config("destroy_staged"),
@@ -5476,9 +5780,14 @@ mod tests {
                 ForwardFold,
             )
             .await
-            .expect("a destroy that staged nothing must reopen");
-            assert_eq!(journal.bounds(), bounds);
-            assert_eq!(journal.root(0).unwrap(), root);
+            .expect("an interrupted destroy must reopen");
+            if reopen_flush {
+                assert!(journal.bounds().is_empty());
+                assert_eq!(*journal.size(), 0);
+            } else {
+                assert_eq!(journal.bounds(), bounds);
+                assert_eq!(journal.root(0).unwrap(), root);
+            }
             journal.destroy().await.unwrap();
         });
     }
@@ -5529,9 +5838,13 @@ mod tests {
     /// that destroy stopped at each of its outcomes, in order.
     ///
     /// `journal_partitions` names every partition of the operation journal configured by
-    /// `journal_cfg`. Destroy removes them before the frontier.
-    fn interrupted_destroy_reopens<F, C>(journal_cfg: C::Config, journal_partitions: &[String])
-    where
+    /// `journal_cfg`. Destroy removes them before the frontier. With `reorder`, pending
+    /// storage mutations land in any order the blob contract allows.
+    fn interrupted_destroy_reopens<F, C>(
+        journal_cfg: C::Config,
+        journal_partitions: &[String],
+        reorder: bool,
+    ) where
         F: Family + PartialEq,
         C: Backing<FaultedContext, Item = TestOp<F>>,
     {
@@ -5540,6 +5853,12 @@ mod tests {
         loop {
             let journal_cfg = journal_cfg.clone();
             let outcome = deterministic::Runner::default().start(|context| async move {
+                context.storage_fault_config().write().reorder_rate = if reorder {
+                    probability!(0.75)
+                } else {
+                    probability!(0.0)
+                };
+
                 // Record the digest of empty storage. A completed destroy must restore it.
                 let empty = context.storage_audit();
 
@@ -5714,10 +6033,12 @@ mod tests {
     #[test]
     fn issue_5668_regression_interrupted_destroy_reopens_fixed_mmr() {
         let (cfg, partitions) = fixed_destroy_config();
-        interrupted_destroy_reopens::<
-            mmr::Family,
-            ContiguousJournal<FaultedContext, TestOp<mmr::Family>>,
-        >(cfg, &partitions);
+        for reorder in [false, true] {
+            interrupted_destroy_reopens::<
+                mmr::Family,
+                ContiguousJournal<FaultedContext, TestOp<mmr::Family>>,
+            >(cfg.clone(), &partitions, reorder);
+        }
     }
 
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/5668.
@@ -5727,10 +6048,12 @@ mod tests {
     #[test]
     fn issue_5668_regression_interrupted_destroy_reopens_fixed_mmb() {
         let (cfg, partitions) = fixed_destroy_config();
-        interrupted_destroy_reopens::<
-            mmb::Family,
-            ContiguousJournal<FaultedContext, TestOp<mmb::Family>>,
-        >(cfg, &partitions);
+        for reorder in [false, true] {
+            interrupted_destroy_reopens::<
+                mmb::Family,
+                ContiguousJournal<FaultedContext, TestOp<mmb::Family>>,
+            >(cfg.clone(), &partitions, reorder);
+        }
     }
 
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/5668.
@@ -5740,10 +6063,12 @@ mod tests {
     #[test]
     fn issue_5668_regression_interrupted_destroy_reopens_variable_mmr() {
         let (cfg, partitions) = variable_destroy_config();
-        interrupted_destroy_reopens::<
-            mmr::Family,
-            VariableJournal<FaultedContext, TestOp<mmr::Family>>,
-        >(cfg, &partitions);
+        for reorder in [false, true] {
+            interrupted_destroy_reopens::<
+                mmr::Family,
+                VariableJournal<FaultedContext, TestOp<mmr::Family>>,
+            >(cfg.clone(), &partitions, reorder);
+        }
     }
 
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/5668.
@@ -5753,10 +6078,12 @@ mod tests {
     #[test]
     fn issue_5668_regression_interrupted_destroy_reopens_variable_mmb() {
         let (cfg, partitions) = variable_destroy_config();
-        interrupted_destroy_reopens::<
-            mmb::Family,
-            VariableJournal<FaultedContext, TestOp<mmb::Family>>,
-        >(cfg, &partitions);
+        for reorder in [false, true] {
+            interrupted_destroy_reopens::<
+                mmb::Family,
+                VariableJournal<FaultedContext, TestOp<mmb::Family>>,
+            >(cfg.clone(), &partitions, reorder);
+        }
     }
 
     /// A bounded open that selects no item empties the journal and discards a frontier recorded

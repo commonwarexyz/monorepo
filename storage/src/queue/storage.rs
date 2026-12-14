@@ -1650,7 +1650,13 @@ mod tests {
             pending.arm();
             let second = b"second".to_vec();
             let mut enqueue = Box::pin(queue.enqueue(&second));
-            assert!(futures::poll!(enqueue.as_mut()).is_pending());
+            while pending.calls() == 0 {
+                assert!(
+                    futures::poll!(enqueue.as_mut()).is_pending(),
+                    "enqueue must park at the armed sync gate"
+                );
+                commonware_runtime::reschedule().await;
+            }
             drop(enqueue);
 
             // The reader delivers the published item, then returns None.

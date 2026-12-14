@@ -319,10 +319,8 @@ where
         candidates.sort_unstable_by_key(|&(_, pos)| pos);
 
         let same_pos = |a: &(usize, u64), b: &(usize, u64)| a.1 == b.1;
-        let positions: Vec<u64> = candidates
-            .chunk_by(same_pos)
-            .map(|group| group[0].1)
-            .collect();
+        let mut positions: Vec<u64> = Vec::with_capacity(candidates.len());
+        positions.extend(candidates.chunk_by(same_pos).map(|group| group[0].1));
 
         let ops = self.journal.read_many(&positions).await?;
         assert_eq!(
@@ -518,10 +516,12 @@ where
     ///
     /// Awaiting the returned [Handle] provides the same durability guarantee as [Self::commit],
     /// plus a best-effort attempt to bound the recovery needed on startup. Use [Self::sync] to
-    /// guarantee none is needed. A new sync waits for the prior sync before starting. Failures
-    /// of the deferred durability work surface on the returned handle. A failed data sync also
-    /// fails the next durability operation. A failed recovery-watermark sync is not observed by
-    /// [Self::commit]. It resurfaces on the next [Self::sync].
+    /// guarantee none is needed. A new call waits for the current tail's prior data and offsets
+    /// syncs before starting its own (joining any pending rollover on the returned handle), and
+    /// for the prior watermark sync only if it starts a new one. Failures of the deferred
+    /// durability work surface on the returned handle. A failed data sync also fails the next
+    /// durability operation. A failed offsets or recovery-watermark sync is not observed by
+    /// [Self::commit] and resurfaces on the next [Self::sync].
     #[tracing::instrument(name = "qmdb.immutable.db.start_sync", level = "info", skip_all)]
     pub async fn start_sync(mut self) -> Result<(Self, Handle<()>), Error<F>> {
         self.metrics.start_sync_calls.inc();
@@ -560,7 +560,7 @@ where
     /// fails; callers that want to reject a bad batch and keep the handle can check first.
     pub fn validate_batch(
         &self,
-        batch: &batch::MerkleizedBatch<F, H::Digest, K, V, S>,
+        batch: &batch::MerkleizedBatch<F, H, K, V, S>,
     ) -> Result<(), Error<F>> {
         batch.bounds.validate_apply_to(self.commitment())
     }
@@ -578,7 +578,7 @@ where
     #[tracing::instrument(name = "qmdb.immutable.db.apply_batch", level = "info", skip_all)]
     pub async fn apply_batch(
         mut self,
-        batch: Arc<batch::MerkleizedBatch<F, H::Digest, K, V, S>>,
+        batch: Arc<batch::MerkleizedBatch<F, H, K, V, S>>,
     ) -> Result<Self, Error<F>> {
         let _timer = self.metrics.apply_batch_timer();
         self.metrics.apply_batch_calls.inc();
@@ -587,15 +587,11 @@ where
 
         // Journal writes and index inserts are independent until batch publication.
         let apply_index = async {
-            for (key, entry) in batch.diff.iter() {
-                self.index.insert(key.as_ref(), *entry.loc);
-            }
-            for (i, ancestor_diff) in batch.ancestor_diffs.iter().enumerate() {
-                if batch.bounds.ancestors[i].size <= db_size {
-                    continue;
-                }
-                for (key, entry) in ancestor_diff.iter() {
-                    self.index.insert(key.as_ref(), *entry.loc);
+            for (base, items) in batch.unapplied_chunks(db_size) {
+                for (loc, op) in (base..).zip(items) {
+                    if let Operation::Set(key, _) = op {
+                        self.index.insert(key.as_ref(), loc);
+                    }
                 }
             }
         };

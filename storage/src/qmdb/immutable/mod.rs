@@ -40,11 +40,11 @@
 //!     .set(key_a, value_a)
 //!     .merkleize(&db).await.unwrap();
 //!
-//! let child_a = parent.new_batch::<Sha256>()
+//! let child_a = parent.new_batch()
 //!     .set(key_b, value_b)
 //!     .merkleize(&db).await.unwrap();
 //!
-//! let child_b = parent.new_batch::<Sha256>()
+//! let child_b = parent.new_batch()
 //!     .set(key_c, value_c)
 //!     .merkleize(&db).await.unwrap();
 //!
@@ -214,7 +214,7 @@ pub(super) mod tests {
     >;
 
     /// Reads stay exact after the ancestor batches are dropped, because merkleization
-    /// retains their diffs.
+    /// retains their operations.
     #[boxed]
     pub(crate) async fn run_dropped_ancestor_reads<F: Family, V, C>(
         context: deterministic::Context,
@@ -247,23 +247,23 @@ pub(super) mod tests {
             .await
             .unwrap();
         let b = a
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(Sha256::fill(2u8), Sha256::fill(102u8))
             .merkleize(&db)
             .await
             .unwrap();
         let c = b
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(Sha256::fill(3u8), Sha256::fill(103u8))
             .merkleize(&db)
             .await
             .unwrap();
-        let child = c.new_batch::<Sha256>();
+        let child = c.new_batch();
         drop(a);
         drop(b);
 
         // The merkleized batch and its unmerkleized child both resolve every
-        // ancestor write from the retained diffs.
+        // ancestor write from the retained operations.
         for i in 0..4u8 {
             let key = Sha256::fill(i);
             let expected = Some(Sha256::fill(i.wrapping_add(100)));
@@ -293,7 +293,205 @@ pub(super) mod tests {
         db.destroy().await.unwrap();
     }
 
-    /// Speculative reads binary-search a merkleized batch's diff, so every key of a multi-key
+    /// What happens to the oldest batch of a chain before its leaf is merkleized.
+    #[derive(Clone, Copy)]
+    enum Oldest {
+        /// It stays unapplied and held.
+        Pending,
+        /// It is applied and kept only as a detached clone, so the leaf retains its operations,
+        /// but they end at the database's size and reads skip them.
+        Detached,
+        /// It is applied and still held, so reads still consult its operations.
+        Applied,
+    }
+
+    /// Reads through the leaf of each chain shape find each key in the newest retained chunk that
+    /// sets it. A leaf that raises the floor into the middle of the chain hides exactly the keys
+    /// set below the floor.
+    #[boxed]
+    pub(crate) async fn run_retained_operations_serve_reads<F: Family, V, C>(
+        context: deterministic::Context,
+        open_db: impl Fn(
+            deterministic::Context,
+        ) -> Pin<Box<dyn Future<Output = TestDb<F, V, C>> + Send>>,
+    ) where
+        V: ValueEncoding<Value = Digest>,
+        C: Mutable<Item = Operation<F, Digest, V>>,
+        C::Item: EncodeShared,
+    {
+        let key = |i: u8| Sha256::hash(&[&[b'k', i]]);
+        let value = |batch: u8, i: u8| Sha256::hash(&[&[b'v', batch, i]]);
+        let keys: Vec<_> = (0..15).map(key).collect();
+
+        // The keys each batch of the chain sets. The counts differ, so a chunk whose first
+        // location is computed from the wrong lengths puts a key on the wrong side of a raised
+        // floor. The third batch sets nothing, the last batch is the leaf the reads go through,
+        // and key 14 is never set.
+        let batches: [&[u8]; 6] = [
+            &[1, 2, 3, 4, 5],
+            &[6, 7],
+            &[],
+            &[8, 9, 10],
+            &[11],
+            &[12, 13],
+        ];
+
+        // The location of each key's set, from the operations of the batch that set it.
+        let record = |locations: &mut Vec<Option<u64>>,
+                      start: Location<F>,
+                      ops: &[Operation<F, Digest, V>]| {
+            for (offset, op) in ops.iter().enumerate() {
+                if let Operation::Set(k, _) = op {
+                    let i = keys.iter().position(|candidate| candidate == k).unwrap();
+                    locations[i] = Some(*start + offset as u64);
+                }
+            }
+        };
+
+        // A floored leaf raises the floor to the second operation of the fourth batch, so that
+        // batch's first set falls below it and its other sets do not.
+        for (name, view, oldest, cloned, floored) in [
+            ("direct", false, Oldest::Pending, false, false),
+            ("direct_detached", false, Oldest::Detached, false, false),
+            ("direct_applied", false, Oldest::Applied, false, false),
+            ("direct_cloned", false, Oldest::Pending, true, false),
+            ("direct_floored", false, Oldest::Pending, false, true),
+            ("view", true, Oldest::Pending, false, false),
+            ("view_detached", true, Oldest::Detached, false, false),
+            ("view_applied", true, Oldest::Applied, false, false),
+            ("view_detached_floored", true, Oldest::Detached, false, true),
+        ] {
+            let mut db = open_db(context.child(name)).await;
+
+            // Seed the database with a key the chain never sets.
+            let mut expected = vec![None; keys.len()];
+            let mut locations = vec![None; keys.len()];
+            expected[0] = Some(value(0, 0));
+            let seed = db
+                .new_batch()
+                .set(key(0), value(0, 0))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let (start, ops) = seed.operations();
+            record(&mut locations, start, &ops);
+            db = db.apply_batch(seed).await.unwrap();
+
+            let mut held = Vec::new();
+            if view {
+                held.push(db.to_batch());
+            }
+            let mut detached = None;
+            let mut floor = None;
+            for (n, sets) in (1u8..).zip(batches) {
+                // Before the leaf is built, apply the oldest batch as `oldest` says.
+                if usize::from(n) == batches.len() {
+                    match oldest {
+                        Oldest::Pending => {}
+                        Oldest::Detached => {
+                            let first = held.remove(usize::from(view));
+                            db = db.apply_batch(Arc::clone(&first)).await.unwrap();
+                            detached = Some(Arc::new((*first).clone()));
+                        }
+                        Oldest::Applied => {
+                            let first = Arc::clone(&held[usize::from(view)]);
+                            db = db.apply_batch(first).await.unwrap();
+                        }
+                    }
+                }
+                let batch = held
+                    .last()
+                    .map_or_else(|| db.new_batch(), |parent| parent.new_batch());
+                let batch = sets.iter().fold(batch, |batch, &i| {
+                    expected[usize::from(i)] = Some(value(n, i));
+                    batch.set(key(i), value(n, i))
+                });
+                let batch = match floor {
+                    Some(floor) if usize::from(n) == batches.len() => {
+                        batch.with_inactivity_floor(Location::new(floor))
+                    }
+                    _ => batch,
+                };
+                let batch = batch.merkleize(&db).await.unwrap();
+                let (start, ops) = batch.operations();
+                record(&mut locations, start, &ops);
+                if floored && n == 4 {
+                    floor = Some(*start + 1);
+                }
+
+                // A clone replaces the fourth batch, so the fifth is built on the clone. The clone
+                // shares the original's operations and keeps its link to the third batch.
+                if cloned && n == 4 {
+                    held.push(Arc::new((*batch).clone()));
+                } else {
+                    held.push(batch);
+                }
+            }
+            let leaf = held.pop().unwrap();
+
+            // A raised floor hides every key set below it, the seeded key included.
+            if let Some(floor) = floor {
+                for (expected, location) in expected.iter_mut().zip(&locations) {
+                    if location.is_some_and(|location| location < floor) {
+                        *expected = None;
+                    }
+                }
+                assert!(expected[..8].iter().all(Option::is_none));
+                assert_eq!(expected[8..11].iter().flatten().count(), 2);
+            }
+
+            // The batch from `to_batch` has no operations chunk. The detached clone's
+            // operations stay retained beyond `bounds.ancestors`.
+            let ancestors = leaf.bounds.ancestors.len();
+            let chunks = leaf.journal_batch.ancestor_items.len();
+            match (view, oldest) {
+                (false, Oldest::Pending | Oldest::Applied) => assert_eq!(chunks, ancestors),
+                (true, Oldest::Pending | Oldest::Applied) => assert_eq!(chunks + 1, ancestors),
+                (_, Oldest::Detached) => assert_eq!(chunks, ancestors + 1),
+            }
+
+            // Reads stay exact with every handle held, after the other handles are dropped, and
+            // after the leaf is applied.
+            for phase in 0..3 {
+                if phase == 1 {
+                    held.clear();
+                    drop(detached.take());
+                } else if phase == 2 {
+                    db = db.apply_batch(Arc::clone(&leaf)).await.unwrap();
+                }
+
+                // While the handles are held, reads consult the leaf's own chunk and every
+                // non-empty retained ancestor chunk, including an applied oldest batch's (and
+                // excluding a detached clone). A raised floor also leaves out the chunks that end
+                // at or below it, so only the leaf's, the fifth batch's and the fourth batch's
+                // remain.
+                if phase == 0 {
+                    let expected_chunks = match (floored, view, oldest) {
+                        (true, ..) => 3,
+                        (false, true, Oldest::Pending | Oldest::Applied) => ancestors,
+                        (false, ..) => ancestors + 1,
+                    };
+                    let (db_size, floor) = (db.bounds().end, leaf.bounds.inactivity_floor);
+                    assert_eq!(leaf.read_chunks(db_size, floor).count(), expected_chunks);
+                }
+                let child = leaf.new_batch();
+                for (k, v) in keys.iter().zip(&expected) {
+                    assert_eq!(leaf.get(k, &db).await.unwrap(), *v);
+                    assert_eq!(child.get(k, &db).await.unwrap(), *v);
+                }
+                assert_eq!(leaf.get_many(&keys, &db).await.unwrap(), expected);
+                assert_eq!(child.get_many(&keys, &db).await.unwrap(), expected);
+            }
+
+            // The applied chain leaves exactly the values the reads reported.
+            for (k, v) in keys.iter().zip(&expected) {
+                assert_eq!(db.get(k).await.unwrap(), *v);
+            }
+            db.destroy().await.unwrap();
+        }
+    }
+
+    /// Speculative reads binary-search a merkleized batch's operations, so every key of a multi-key
     /// batch must resolve before apply regardless of the order the keys were set in.
     #[boxed]
     pub(crate) async fn run_multi_key_batch_reads<F: Family, V, C>(
@@ -308,7 +506,7 @@ pub(super) mod tests {
     {
         let db = open_db(context.child("db")).await;
 
-        // Set the keys in descending order so the batch itself must order the diff.
+        // Set the keys in descending order so the batch itself must order its operations.
         let value = |i: u8| Sha256::fill(i.wrapping_add(100));
         let mut batch = db.new_batch();
         for i in (0..8u8).rev() {
@@ -320,10 +518,10 @@ pub(super) mod tests {
         let key_refs: Vec<_> = keys.iter().collect();
         let expected: Vec<_> = (0..8u8).map(|i| Some(value(i))).collect();
 
-        // The batch resolves its own diff, an unmerkleized child resolves it through the parent,
-        // and a merkleized child resolves it as a retained ancestor diff.
+        // The batch resolves its own operations, an unmerkleized child resolves them through the
+        // parent, and a merkleized child resolves them as a retained ancestor chunk.
         assert_eq!(parent.get_many(&key_refs, &db).await.unwrap(), expected);
-        let draft = parent.new_batch::<Sha256>();
+        let draft = parent.new_batch();
         assert_eq!(draft.get_many(&key_refs, &db).await.unwrap(), expected);
         let child = draft.merkleize(&db).await.unwrap();
         assert_eq!(child.get_many(&key_refs, &db).await.unwrap(), expected);
@@ -420,7 +618,7 @@ pub(super) mod tests {
             parent.get(&fresh, &db).await.unwrap(),
             Some(Sha256::fill(102u8))
         );
-        let child = parent.new_batch::<Sha256>();
+        let child = parent.new_batch();
         assert_eq!(child.get(&old, &db).await.unwrap(), None);
         assert_eq!(
             child.get_many(&[&old, &fresh], &db).await.unwrap(),
@@ -554,10 +752,10 @@ pub(super) mod tests {
         // Two identical children built before the apply. One merkleizes now to record the expected
         // root.
         let child = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(Sha256::fill(201u8), Sha256::fill(213u8));
         let twin = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(Sha256::fill(201u8), Sha256::fill(213u8));
         let expected = twin.merkleize(&db).await.unwrap().root();
 
@@ -605,7 +803,7 @@ pub(super) mod tests {
         assert_eq!(winner.bounds().tip.size, loser.bounds().tip.size);
         assert_ne!(winner.root(), loser.root());
 
-        let child = loser.new_batch::<Sha256>().set(k2, Sha256::fill(5u8));
+        let child = loser.new_batch().set(k2, Sha256::fill(5u8));
         let direct = db.new_batch().set(k2, Sha256::fill(6u8));
         let db = db.apply_batch(winner).await.unwrap();
 
@@ -662,7 +860,7 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(parent.get(&k1, &db).await.unwrap(), Some(Sha256::fill(3u8)));
         let child = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(k2, Sha256::fill(4u8))
             .merkleize(&db)
             .await
@@ -1060,7 +1258,7 @@ pub(super) mod tests {
             .await
             .unwrap();
         let child = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(Sha256::fill(4u8), Sha256::fill(14u8))
             .merkleize(&db)
             .await
@@ -1196,12 +1394,7 @@ pub(super) mod tests {
         let v3 = Sha256::fill(13u8);
 
         let parent = db.new_batch().set(k1, v1).merkleize(&db).await.unwrap();
-        let child = parent
-            .new_batch::<Sha256>()
-            .set(k2, v2)
-            .merkleize(&db)
-            .await
-            .unwrap();
+        let child = parent.new_batch().set(k2, v2).merkleize(&db).await.unwrap();
 
         assert_eq!(child.get(&k1, &db).await.unwrap(), Some(v1));
         assert_eq!(child.get(&k2, &db).await.unwrap(), Some(v2));
@@ -1819,7 +2012,7 @@ pub(super) mod tests {
         db.destroy().await.unwrap();
     }
 
-    /// Child batch reads parent diff and adds its own mutations.
+    /// Child batch reads parent operations and adds its own mutations.
     #[boxed]
     pub(crate) async fn run_batch_stacked_get<F: Family, V, C>(
         context: deterministic::Context,
@@ -1840,7 +2033,7 @@ pub(super) mod tests {
         let parent_m = parent.merkleize(&db).await.unwrap();
 
         // Child reads parent's A.
-        let mut child = parent_m.new_batch::<Sha256>();
+        let mut child = parent_m.new_batch();
         assert_eq!(child.get(&key_a, &db).await.unwrap(), Some(val_a));
 
         // Child sets B.
@@ -1889,7 +2082,7 @@ pub(super) mod tests {
         let parent_m = parent.merkleize(&db).await.unwrap();
 
         // Child batch: set keys 5..10.
-        let mut child = parent_m.new_batch::<Sha256>();
+        let mut child = parent_m.new_batch();
         for (k, v) in &kvs_second {
             child = child.set(*k, *v);
         }
@@ -1945,7 +2138,7 @@ pub(super) mod tests {
         db.destroy().await.unwrap();
     }
 
-    /// MerkleizedBatch::get() reads from diff and base DB.
+    /// MerkleizedBatch::get() reads from its operations and base DB.
     #[boxed]
     pub(crate) async fn run_merkleized_batch_get<F: Family, V, C>(
         context: deterministic::Context,
@@ -1983,7 +2176,7 @@ pub(super) mod tests {
         // Read base DB value through merkleized batch.
         assert_eq!(merkleized.get(&key_a, &db).await.unwrap(), Some(val_a));
 
-        // Read this batch's key from the diff.
+        // Read this batch's key from its operations.
         assert_eq!(merkleized.get(&key_b, &db).await.unwrap(), Some(val_b));
 
         // Nonexistent key.
@@ -2167,7 +2360,7 @@ pub(super) mod tests {
         let key_c = Sha256::hash(&[&2u64.to_be_bytes()]);
         let val_c = Sha256::fill(2u8);
         let child_m = parent_m
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(key_c, val_c)
             .merkleize(&db)
             .await
@@ -2176,7 +2369,7 @@ pub(super) mod tests {
         // Child's MerkleizedBatch can read all three layers:
         // base DB value
         assert_eq!(child_m.get(&key_a, &db).await.unwrap(), Some(val_a));
-        // parent diff value
+        // parent's value
         assert_eq!(child_m.get(&key_b, &db).await.unwrap(), Some(val_b));
         // child's own value
         assert_eq!(child_m.get(&key_c, &db).await.unwrap(), Some(val_c));
@@ -2434,9 +2627,7 @@ pub(super) mod tests {
             .merkleize(&db)
             .await
             .unwrap();
-        let child = parent
-            .new_batch::<Sha256>()
-            .set(Sha256::fill(4), Sha256::fill(44));
+        let child = parent.new_batch().set(Sha256::fill(4), Sha256::fill(44));
         let child = child.merkleize(&foreign).await;
         assert!(matches!(direct, Err(Error::StaleBatch)));
         assert!(matches!(child, Err(Error::StaleBatch)));
@@ -2474,9 +2665,7 @@ pub(super) mod tests {
             .merkleize(&db)
             .await
             .unwrap();
-        let child = parent
-            .new_batch::<Sha256>()
-            .set(Sha256::fill(4), Sha256::fill(44));
+        let child = parent.new_batch().set(Sha256::fill(4), Sha256::fill(44));
         let sibling = db
             .new_batch()
             .set(Sha256::fill(5), Sha256::fill(55))
@@ -2558,13 +2747,13 @@ pub(super) mod tests {
             .await
             .unwrap();
         let sibling_a = common_parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(Sha256::hash(&[&[11]]), Sha256::fill(11u8))
             .merkleize(&db)
             .await
             .unwrap();
         let sibling_b = common_parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(Sha256::hash(&[&[12]]), Sha256::fill(12u8))
             .merkleize(&db)
             .await
@@ -2589,7 +2778,7 @@ pub(super) mod tests {
             .await
             .unwrap();
         let child_b = parent_b
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(key3, Sha256::fill(3u8))
             .merkleize(&db)
             .await
@@ -2627,19 +2816,9 @@ pub(super) mod tests {
 
         // Chain: DB <- A <- E <- B <- C, where E is empty.
         let a = db.new_batch().set(key1, v1).merkleize(&db).await.unwrap();
-        let e = a.new_batch::<Sha256>().merkleize(&db).await.unwrap();
-        let b = e
-            .new_batch::<Sha256>()
-            .set(key2, v2)
-            .merkleize(&db)
-            .await
-            .unwrap();
-        let c = b
-            .new_batch::<Sha256>()
-            .set(key3, v3)
-            .merkleize(&db)
-            .await
-            .unwrap();
+        let e = a.new_batch().merkleize(&db).await.unwrap();
+        let b = e.new_batch().set(key2, v2).merkleize(&db).await.unwrap();
+        let c = b.new_batch().set(key3, v3).merkleize(&db).await.unwrap();
 
         let expected_root = c.root();
 
@@ -2696,29 +2875,14 @@ pub(super) mod tests {
         let v3 = Sha256::fill(3u8);
 
         let a = db.new_batch().set(key1, v1).merkleize(&db).await.unwrap();
-        let b = a
-            .new_batch::<Sha256>()
-            .set(key2, v2)
-            .merkleize(&db)
-            .await
-            .unwrap();
-        let pending = b
-            .new_batch::<Sha256>()
-            .set(key3, v3)
-            .merkleize(&db)
-            .await
-            .unwrap();
+        let b = a.new_batch().set(key2, v2).merkleize(&db).await.unwrap();
+        let pending = b.new_batch().set(key3, v3).merkleize(&db).await.unwrap();
         let expected_root = pending.root();
-        let c = b.new_batch::<Sha256>().set(key3, v3);
+        let c = b.new_batch().set(key3, v3);
 
         // The database may advance to a held intermediate ancestor.
         let db = db.apply_batch(Arc::clone(&a)).await.unwrap();
-        let live = b
-            .new_batch::<Sha256>()
-            .set(key3, v3)
-            .merkleize(&db)
-            .await
-            .unwrap();
+        let live = b.new_batch().set(key3, v3).merkleize(&db).await.unwrap();
         assert_eq!(live.root(), expected_root);
 
         // Retiring that ancestor advances the effective database boundary.
@@ -2727,7 +2891,7 @@ pub(super) mod tests {
         assert_eq!(retired.bounds().db, db.commitment());
         assert_eq!(retired.root(), expected_root);
 
-        let c = b.new_batch::<Sha256>().set(key3, v3);
+        let c = b.new_batch().set(key3, v3);
         let db = db.apply_batch(b).await.unwrap();
         let c = c.merkleize(&db).await.unwrap();
         assert_eq!(c.root(), expected_root);
@@ -2764,7 +2928,7 @@ pub(super) mod tests {
 
         // Child batch built on parent.
         let child_m = parent_m
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(key2, v2)
             .merkleize(&db)
             .await
@@ -2805,7 +2969,7 @@ pub(super) mod tests {
             .await
             .unwrap();
         let pending_child = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(key2, Sha256::fill(2u8))
             .merkleize(&db)
             .await
@@ -2854,7 +3018,7 @@ pub(super) mod tests {
 
         // Child batch.
         let child_m = parent_m
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(key2, Sha256::fill(2u8))
             .merkleize(&db)
             .await
@@ -2896,12 +3060,7 @@ pub(super) mod tests {
         // Chain a child from `view` and apply it.
         let key2 = Sha256::hash(&[&[2]]);
         let v2 = Sha256::fill(20u8);
-        let child = view
-            .new_batch::<Sha256>()
-            .set(key2, v2)
-            .merkleize(&db)
-            .await
-            .unwrap();
+        let child = view.new_batch().set(key2, v2).merkleize(&db).await.unwrap();
         let db = db.apply_batch(child).await.unwrap();
 
         assert_eq!(db.get(&key1).await.unwrap(), Some(v1));
@@ -2911,7 +3070,7 @@ pub(super) mod tests {
     }
 
     /// Regression: applying a batch after its unapplied ancestor's Arc is
-    /// dropped must still apply the ancestor's index diffs.
+    /// dropped must still index the ancestor's keys.
     #[boxed]
     pub(crate) async fn run_apply_after_ancestor_dropped<F: Family, V, C>(
         context: deterministic::Context,
@@ -2934,18 +3093,8 @@ pub(super) mod tests {
 
         // Chain: DB <- A <- B <- C
         let a = db.new_batch().set(key1, v1).merkleize(&db).await.unwrap();
-        let b = a
-            .new_batch::<Sha256>()
-            .set(key2, v2)
-            .merkleize(&db)
-            .await
-            .unwrap();
-        let c = b
-            .new_batch::<Sha256>()
-            .set(key3, v3)
-            .merkleize(&db)
-            .await
-            .unwrap();
+        let b = a.new_batch().set(key2, v2).merkleize(&db).await.unwrap();
+        let c = b.new_batch().set(key3, v3).merkleize(&db).await.unwrap();
 
         // Drop A and B without committing. Their Weak refs in C are now dead.
         drop(a);
@@ -3249,7 +3398,7 @@ pub(super) mod tests {
             .unwrap();
 
         let Err(err) = a
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(Sha256::fill(3u8), Sha256::fill(4u8))
             .with_inactivity_floor(Location::new(1))
             .merkleize(&db)
@@ -3294,7 +3443,7 @@ pub(super) mod tests {
         // b: 1 set + commit at loc 4, declaring floor=5 (one past its commit). The error names
         // commit location 4, so the bound counts a's operations.
         let Err(err) = a
-            .new_batch::<Sha256>()
+            .new_batch()
             .set(Sha256::fill(3u8), Sha256::fill(4u8))
             .with_inactivity_floor(Location::new(5))
             .merkleize(&db)
@@ -3620,15 +3769,15 @@ pub(super) mod tests {
         let results = batch.get_many(&[k3, k1, k_missing], &db).await.unwrap();
         assert_eq!(results, vec![Some(v3), Some(v1), None]);
 
-        // Merkleized batch: diff + parent chain + DB fallthrough.
+        // Merkleized batch: its operations, then the parent chain, then the DB.
         let parent = db.new_batch().set(k3, v3).merkleize(&db).await.unwrap();
         let results = parent.get_many(&[k1, k3, k_missing], &db).await.unwrap();
         assert_eq!(results, vec![Some(v1), Some(v3), None]);
 
-        // Child of merkleized parent reads parent diff.
+        // Child of merkleized parent reads the parent's operations.
         let k4 = Sha256::fill(4u8);
         let v4 = Sha256::fill(14u8);
-        let child = parent.new_batch::<Sha256>().set(k4, v4);
+        let child = parent.new_batch().set(k4, v4);
         let results = child
             .get_many(&[&k1, &k3, &k4, &k_missing], &db)
             .await

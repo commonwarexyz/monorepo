@@ -10,18 +10,22 @@ permissions:
 jobs:
   All:
     runs-on: ubuntu-latest
+    # The crates.io token belongs to the publish environment, which only main may use. A copy of
+    # this workflow on any other branch does not get it.
+    environment: publish
+    # Verify each package in the view consumers build. RUSTFLAGS replaces the rustflags in
+    # .cargo/config.toml, which would otherwise let a package that depends on WIP code pass.
+    env:
+      RUSTFLAGS: --cfg commonware_stability_ALPHA
     steps:
     - name: Checkout repository
-      uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Configure swap
       uses: ./.github/actions/swap
+    # Do not restore kache here: pull requests write executables and proc macros to the shared
+    # prefix, and this job holds CARGO_REGISTRY_TOKEN.
     - name: Run setup
       uses: ./.github/actions/setup
-      with:
-        kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
-        kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
-        kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
-        kache-r2-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
     - name: Publish macros-impl
       run: cargo publish --manifest-path macros/impl/Cargo.toml
       continue-on-error: true
@@ -92,6 +96,11 @@ jobs:
       continue-on-error: true
       env:
         CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    - name: Publish cryptography-crc
+      run: cargo publish --manifest-path cryptography/crc/Cargo.toml
+      continue-on-error: true
+      env:
+        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     - name: Publish cryptography
       run: cargo publish --manifest-path cryptography/Cargo.toml
       continue-on-error: true
@@ -99,6 +108,21 @@ jobs:
         CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     - name: Publish cryptography-curve25519
       run: cargo publish --manifest-path cryptography/curve25519/Cargo.toml
+      continue-on-error: true
+      env:
+        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    - name: Publish cryptography-fn-dsa
+      run: cargo publish --manifest-path cryptography/fn-dsa/Cargo.toml
+      continue-on-error: true
+      env:
+        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    - name: Publish cryptography-ml-dsa
+      run: cargo publish --manifest-path cryptography/ml-dsa/Cargo.toml
+      continue-on-error: true
+      env:
+        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    - name: Publish cryptography-ml-kem
+      run: cargo publish --manifest-path cryptography/ml-kem/Cargo.toml
       continue-on-error: true
       env:
         CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -169,31 +193,6 @@ jobs:
         CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     - name: Publish glue
       run: cargo publish --manifest-path glue/Cargo.toml
-      continue-on-error: true
-      env:
-        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-    - name: Publish chat
-      run: cargo publish --manifest-path examples/chat/Cargo.toml
-      continue-on-error: true
-      env:
-        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-    - name: Publish log
-      run: cargo publish --manifest-path examples/log/Cargo.toml
-      continue-on-error: true
-      env:
-        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-    - name: Publish dkg
-      run: cargo publish --manifest-path examples/dkg/Cargo.toml
-      continue-on-error: true
-      env:
-        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-    - name: Publish bridge
-      run: cargo publish --manifest-path examples/bridge/Cargo.toml
-      continue-on-error: true
-      env:
-        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-    - name: Publish estimator
-      run: cargo publish --manifest-path examples/estimator/Cargo.toml
       continue-on-error: true
       env:
         CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

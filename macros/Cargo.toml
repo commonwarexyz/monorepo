@@ -21,6 +21,7 @@ tokio = { workspace = true, features = ["macros"], optional = true }
 [dev-dependencies]
 futures.workspace = true
 futures-timer.workspace = true
+rstest.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }

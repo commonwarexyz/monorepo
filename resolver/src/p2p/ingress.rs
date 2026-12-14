@@ -1,15 +1,14 @@
 use crate::{Fetch, Resolver, TargetedResolver, ingress};
 use commonware_actor::{Feedback, mailbox::Sender};
-use commonware_cryptography::PublicKey;
-use commonware_utils::{Span, vec::NonEmptyVec};
+use commonware_utils::{Array, Span, vec::NonEmptyVec};
 
 /// A key to fetch data for, optionally with target peers.
-pub type FetchKey<K, P, S> = ingress::FetchKey<K, S, Option<NonEmptyVec<P>>>;
+pub type FetchKey<K, N, S> = ingress::FetchKey<K, S, Option<NonEmptyVec<N>>>;
 
 /// Messages that can be sent to the peer actor.
-pub type Message<K, P, S> = ingress::Message<K, S, Option<NonEmptyVec<P>>>;
+pub type Message<K, N, S> = ingress::Message<K, S, Option<NonEmptyVec<N>>>;
 
-fn fetch_key<K, P, S>(fetch: Fetch<K, S>, targets: Option<NonEmptyVec<P>>) -> FetchKey<K, P, S> {
+fn fetch_key<K, N, S>(fetch: Fetch<K, S>, targets: Option<NonEmptyVec<N>>) -> FetchKey<K, N, S> {
     FetchKey {
         key: fetch.key,
         subscribers: NonEmptyVec::new((fetch.subscriber, fetch.span)),
@@ -19,22 +18,22 @@ fn fetch_key<K, P, S>(fetch: Fetch<K, S>, targets: Option<NonEmptyVec<P>>) -> Fe
 
 /// A way to send messages to the peer actor.
 #[derive(Clone)]
-pub struct Mailbox<K: Span, P: Eq, S: Eq = ()> {
+pub struct Mailbox<K: Span, N: Eq, S: Eq = ()> {
     /// The channel that delivers messages to the peer actor.
-    sender: Sender<Message<K, P, S>>,
+    sender: Sender<Message<K, N, S>>,
 }
 
-impl<K: Span, P: Eq, S: Eq> Mailbox<K, P, S> {
+impl<K: Span, N: Eq, S: Eq> Mailbox<K, N, S> {
     /// Create a new mailbox.
-    pub(super) const fn new(sender: Sender<Message<K, P, S>>) -> Self {
+    pub(super) const fn new(sender: Sender<Message<K, N, S>>) -> Self {
         Self { sender }
     }
 }
 
-impl<K, P, S> Resolver for Mailbox<K, P, S>
+impl<K, N, S> Resolver for Mailbox<K, N, S>
 where
     K: Span,
-    P: PublicKey,
+    N: Array,
     S: Clone + Eq + Send + 'static,
 {
     type Key = K;
@@ -92,13 +91,13 @@ where
     }
 }
 
-impl<K, P, S> TargetedResolver for Mailbox<K, P, S>
+impl<K, N, S> TargetedResolver for Mailbox<K, N, S>
 where
     K: Span,
-    P: PublicKey,
+    N: Array,
     S: Clone + Eq + Send + 'static,
 {
-    type PublicKey = P;
+    type Name = N;
 
     /// Send a targeted fetch to the peer actor.
     ///
@@ -118,7 +117,7 @@ where
     fn fetch_targeted(
         &mut self,
         key: impl Into<Fetch<Self::Key, Self::Subscriber>> + Send,
-        targets: NonEmptyVec<Self::PublicKey>,
+        targets: NonEmptyVec<Self::Name>,
     ) -> Feedback {
         let Fetch {
             key,
@@ -137,7 +136,7 @@ where
     /// If the engine has shut down, this is a no-op.
     fn fetch_all_targeted<D>(
         &mut self,
-        keys: impl IntoIterator<Item = (D, NonEmptyVec<Self::PublicKey>)>,
+        keys: impl IntoIterator<Item = (D, NonEmptyVec<Self::Name>)>,
     ) -> Feedback
     where
         D: Into<Fetch<Self::Key, Self::Subscriber>> + Send,

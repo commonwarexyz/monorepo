@@ -204,7 +204,7 @@ fn decode(bytes: &[u8]) -> Option<Message> {
 struct Muted<S>(S);
 
 impl<S: LimitedSender> LimitedSender for Muted<S> {
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
     type Checked<'a>
         = CheckedMuted<S::Checked<'a>>
     where
@@ -212,7 +212,7 @@ impl<S: LimitedSender> LimitedSender for Muted<S> {
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         self.0.check(recipients).map(CheckedMuted)
     }
@@ -222,9 +222,9 @@ impl<S: LimitedSender> LimitedSender for Muted<S> {
 struct CheckedMuted<C>(C);
 
 impl<C: CheckedSender> CheckedSender for CheckedMuted<C> {
-    type PublicKey = C::PublicKey;
+    type Name = C::Name;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         self.0.recipients()
     }
 
@@ -291,7 +291,7 @@ struct RecordingHandler {
 }
 
 impl Handler for RecordingHandler {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
     type Request = FuzzRequest;
     type Response = FuzzResponse;
 
@@ -324,7 +324,7 @@ struct RecordingMonitor {
 }
 
 impl Monitor for RecordingMonitor {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
     type Response = FuzzResponse;
 
     fn collected(&mut self, handler: PublicKey, response: FuzzResponse, count: usize) {
@@ -586,7 +586,7 @@ impl Model {
     /// response must answer a request the Byzantine peer sent the engine it comes from.
     fn drain(
         &mut self,
-        receiver: &mut impl Receiver<PublicKey = PublicKey>,
+        receiver: &mut impl Receiver<Name = PublicKey>,
         peers: &[PublicKey],
         byzantine: &PublicKey,
     ) -> Vec<(PublicKey, FuzzRequest)> {
@@ -636,7 +636,7 @@ impl Model {
 /// picks. Records in `model` whether that engine may serve it or must block its sender.
 fn send_byzantine(
     model: &mut Model,
-    sender: &mut impl Sender<PublicKey = PublicKey>,
+    sender: &mut impl Sender<Name = PublicKey>,
     peers: &[PublicKey],
     to: u8,
     mut message: Vec<u8>,

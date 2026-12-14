@@ -52,11 +52,10 @@ impl<K: Key, V: ValueEncoding> UpdateTrait for Update<K, V> {
         self.1
     }
 
-    // The payload is empty, so `update` is never called.
-    fn cached<'a>(_: impl FnOnce() -> &'a Self)
-    where
-        Self: 'a,
-    {
+    fn cached(&self) {}
+
+    fn into_value_and_cached(self) -> (V::Value, ()) {
+        (self.1, ())
     }
 
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -94,7 +94,7 @@
 //! # Lazy Recovery
 //!
 //! When a parent has no pending or applied state, [`Stateful`] walks its ancestry through a
-//! [`BlockProvider`](commonware_consensus::marshal::ancestry::BlockProvider) to the nearest known
+//! [`BlockProvider`](commonware_consensus::simplex::marshal::ancestry::BlockProvider) to the nearest known
 //! state, then processes the missing blocks forward with [`Application::process`] as
 //! [`Finality::Candidate`] blocks. Each recovered state is retained once its processing
 //! completes, even if the request is later cancelled, and it answers the block's own verification.
@@ -125,14 +125,16 @@
 //! [`Stateful`] supports [`Deferred`] and [`coding::Marshaled`]. [`Inline`] is incompatible
 //! because it does not verify the embedded context within the [`CertifiableBlock`].
 //!
-//! [`Deferred`]: commonware_consensus::marshal::standard::Deferred
-//! [`Inline`]: commonware_consensus::marshal::standard::Inline
-//! [`coding::Marshaled`]: commonware_consensus::marshal::coding::Marshaled
+//! [`Deferred`]: commonware_consensus::simplex::marshal::standard::Deferred
+//! [`Inline`]: commonware_consensus::simplex::marshal::standard::Inline
+//! [`coding::Marshaled`]: commonware_consensus::simplex::marshal::coding::Marshaled
 
+use commonware_codec::Read;
 use commonware_consensus::{
-    CertifiableBlock, Epochable, Handoff, Viewable, marshal::ancestry::Ancestry,
+    CertifiableBlock, Epochable, Handoff, Viewable, simplex::marshal::ancestry::Ancestry,
+    types::Epoch,
 };
-use commonware_cryptography::certificate::Scheme;
+use commonware_cryptography::certificate::{ScopeCfg, Verifier};
 use commonware_storage::{merkle::Family, qmdb};
 use db::DatabaseSet;
 use std::future::Future;
@@ -145,7 +147,7 @@ pub mod db;
 pub mod probe;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Why an [`Application`] call failed to execute a block.
 ///
@@ -222,9 +224,9 @@ pub struct Input<Upstream, Provider> {
 /// every clone must produce the same state transition. Mutable state that affects execution
 /// must live in the supplied database batches.
 pub trait Application<E>: Clone + Send + 'static {
-    /// The signing scheme used by the application and by the marshal supplied through
+    /// The verifier of consensus certificates, shared with the marshal supplied through
     /// [`Config::marshal`](crate::stateful::Config::marshal).
-    type SigningScheme: Scheme;
+    type Verifier: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>;
 
     /// Consensus metadata for a block (for example its proposer, epoch, and view).
     type Context: Clone + Epochable + Viewable + Send;

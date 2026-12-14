@@ -12,13 +12,16 @@ use crate::stateful::{
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Reporter,
-    marshal::{
-        self,
-        core::{Actor as MarshalActor, Processed},
-        resolver::handler,
-        standard::Standard,
+    simplex::{
+        marshal::{
+            self,
+            core::{Actor as MarshalActor, Processed},
+            resolver::handler,
+            standard::Standard,
+        },
+        mocks::scheme as scheme_mocks,
+        types::Activity,
     },
-    simplex::{mocks::scheme as scheme_mocks, types::Activity},
     types::{FixedEpocher, Height, ViewDelta},
 };
 use commonware_cryptography::{Digestible as _, certificate::ConstantProvider};
@@ -113,7 +116,7 @@ fn live_floor_preserves_application_recovery(#[case] floor_height: u64) {
                     .unwrap();
 
             // Every boot recovers from marshal. No state sync floor is configured.
-            let plan = SyncPlan::init(context.child("plan"), "floor-stateful").await;
+            let plan = SyncPlan::init(context.child("plan"), "floor-stateful", ()).await;
             if boot > 0 {
                 assert!(!plan.should_sync(true));
             }
