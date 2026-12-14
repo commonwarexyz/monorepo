@@ -11,7 +11,7 @@ use crate::{
         marshal::{
             input::Delivered,
             store::{blocks::Stream, meta::State},
-            types::{Cause, LqcVerifier, OutputIndex, Update},
+            types::{Cause, LqcVerifier, Update},
             wire::{Key, MAX_BLOCKS},
         },
         scheme::Scheme,
@@ -159,7 +159,7 @@ where
         }
         let boundary = self.order.pop_boundary().expect("a boundary is first");
         let update = Update::Boundary {
-            through: OutputIndex::new(boundary.through),
+            through: self.global_index(boundary.through)?,
             record: boundary.record,
             acknowledgement: self.delivery.boundary(boundary),
         };
@@ -181,7 +181,7 @@ where
         self.metrics.delivered.set(index as i64);
         self.write_cut_entries(index);
         let update = Update::Block {
-            index: OutputIndex::new(index),
+            index: self.global_index(index)?,
             block: body,
             acknowledgement,
         };

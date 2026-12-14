@@ -217,9 +217,9 @@ where
         let durable = self.meta.durable();
         MarshalProgress {
             floor: durable.floor,
-            proven: OutputIndex::new(self.order.cut().index()),
-            delivered: OutputIndex::new(self.delivery.index()),
-            acknowledged: OutputIndex::new(durable.ack.index()),
+            proven: OutputIndex::new(self.base.offset.saturating_add(self.order.cut().index())),
+            delivered: OutputIndex::new(self.base.offset.saturating_add(self.delivery.index())),
+            acknowledged: OutputIndex::new(self.base.offset.saturating_add(durable.ack.index())),
         }
     }
 

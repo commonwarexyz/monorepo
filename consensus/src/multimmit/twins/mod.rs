@@ -209,7 +209,11 @@ fn identify_consensus<F: Fixture>(
         }
         ConsensusMessage::Vote(vote) => {
             verifier
-                .verify_vote(&mut test_rng(), &vote, &Sequential)
+                .verify_vote::<_, commonware_cryptography::Sha256, _>(
+                    &mut test_rng(),
+                    &vote,
+                    &Sequential,
+                )
                 .then_some(())?;
             Artifact::Vote(vote)
         }

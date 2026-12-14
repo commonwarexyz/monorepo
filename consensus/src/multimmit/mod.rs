@@ -88,10 +88,11 @@
 //! [`config::Tuning::view_timeout`] must cover the specification's `2 * delta` deadline plus those
 //! admission bounds, runtime scheduling, and verification.
 //!
-//! The committee is fixed for an epoch, and Multimmit defines no in-band reconfiguration. The epoch
-//! in [`config::Parameters`] is a label bound into every signed subject: a deployment changes the
-//! committee by stopping the engine and starting the next from new genesis facts under a new label,
-//! and nothing unfinalized carries across.
+//! Each engine serves one committee. Use [`config::Parameters::with_closing_view`] for a finite
+//! epoch. The application authenticates the next committee, supplies its network planes and
+//! transfers the completed log. [`epoch`] derives the closing candidates and verifies the
+//! successor's choice. A returning signer must seal its old partition and preserve its
+//! outstanding ordinary choices before activating the next data plane.
 //!
 //! # Finality and Delivery
 //!
@@ -110,6 +111,7 @@
 //! - [`scheme`]: the aggregate and threshold signatures behind votes and certificates.
 
 pub mod config;
+pub mod epoch;
 pub mod faults;
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) mod fuzz;

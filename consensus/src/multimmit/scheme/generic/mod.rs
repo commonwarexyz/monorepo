@@ -29,6 +29,7 @@ macro_rules! mocks_pub {
 mod assemble;
 mod batch;
 mod checks;
+mod closing;
 #[cfg(not(target_arch = "wasm32"))]
 mod sign;
 mod transcript;
@@ -245,16 +246,15 @@ impl<S: Scheme> Generic<S> {
         Ok(())
     }
 
-    /// Returns this scheme bound to `parameters`, which must differ from its own only in their
-    /// leader schedule.
-    #[cfg(any(test, feature = "mocks"))]
+    /// Rebind after selecting the initial tips, or changing a test leader schedule.
+    #[cfg(any(test, feature = "mocks", not(target_arch = "wasm32")))]
     pub(crate) fn with_parameters(mut self, parameters: Arc<Parameters>) -> Self {
         debug_assert!(
             self.parameters.epoch() == parameters.epoch()
                 && self.parameters.namespace() == parameters.namespace()
                 && self.parameters.codec_config() == parameters.codec_config()
                 && self.parameters.producers() == parameters.producers(),
-            "only the leader schedule may change"
+            "committee, namespace and encoding must match"
         );
         self.parameters = parameters;
         self
@@ -347,6 +347,9 @@ impl<S: Scheme> Generic<S> {
     fn ensure_vote_body<D: Digest>(&self, body: &VoteBody<D>) -> Result<(), Error> {
         self.ensure_epoch(body.epoch())?;
         body.validate(self.codec_config())?;
+        if !body.valid_phase(self.codec_config()) {
+            return Err(Error::Transcript);
+        }
         if let Some(limits) = self.distinct_chain_limits() {
             body.validate_chain_limits(limits)?;
         }
@@ -356,6 +359,30 @@ impl<S: Scheme> Generic<S> {
     /// Returns whether `chain` is one of the configured producer chains.
     fn chain_in_range(&self, chain: ChainId) -> bool {
         (chain.get() as usize) < self.codec_config().chains()
+    }
+
+    fn ensure_header<D: Digest>(
+        &self,
+        header: &crate::multimmit::types::TransactionBlockHeader<D>,
+    ) -> Result<(), Error> {
+        self.ensure_chain(header.chain())?;
+        self.ensure_epoch(header.epoch())?;
+        let payment = self.parameters.payment_chain(header.chain())
+            && (self.codec_config().closing_view().is_some() || self.codec_config().successor);
+        if header.context().reference().is_some() != payment {
+            return Err(Error::Transcript);
+        }
+        if let Some(origin) = header.context().origin()
+            && (self.parameters.payment_chain(header.chain())
+                || self
+                    .parameters
+                    .origins(header.chain())
+                    .binary_search(&origin)
+                    .is_err())
+        {
+            return Err(Error::Transcript);
+        }
+        Ok(())
     }
 
     fn ensure_chain(&self, chain: ChainId) -> Result<(), Error> {

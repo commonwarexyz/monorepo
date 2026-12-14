@@ -16,7 +16,7 @@ use super::{
 use crate::{
     multimmit::{
         scheme::Scheme,
-        types::{BlockRef, ChainId, TransactionBlockHeader},
+        types::{BlockRef, CertificateId, ChainId, Context, TransactionBlockHeader},
     },
     types::Height,
 };
@@ -38,6 +38,7 @@ impl SequenceId for BuildId {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BuildJob<D: Digest> {
     issued: Issued<BuildId>,
+    reference: Option<CertificateId<D>>,
     parent: BlockRef<D>,
 }
 
@@ -45,6 +46,18 @@ impl<D: Digest> BuildJob<D> {
     /// Returns the job's identity and issuing generation.
     pub(crate) const fn issued(&self) -> Issued<BuildId> {
         self.issued
+    }
+
+    /// Freeze the payment reference across asynchronous construction and custody.
+    pub(crate) fn context(&self, epoch: crate::types::Epoch) -> Context<D> {
+        let context = Context::new(
+            epoch,
+            self.parent.chain(),
+            self.parent.height().next(),
+            self.parent.digest(),
+        )
+        .expect("a build always has a live height");
+        self.reference.map_or(context, |id| context.payment(id))
     }
 
     /// Returns the producer parent.
@@ -399,20 +412,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             .pending_build
             .take()
             .expect("the matched build remains pending");
-        let height = job
-            .parent
-            .height()
-            .get()
-            .checked_add(1)
-            .ok_or(ChainError::HeightOverflow)?;
-        let header = TransactionBlockHeader::new(
-            self.epoch,
-            job.parent.chain(),
-            Height::new(height),
-            job.parent.digest(),
-            commitment,
-        )
-        .map_err(|_| ChainError::HeightOverflow)?;
+        let header = job.context(self.epoch).header(commitment);
         producer.prepared.push_back(PreparedBuild {
             issued: job.issued,
             header: header.clone(),
@@ -658,6 +658,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         &mut self,
         generation: Generation,
         finalized: &[Height],
+        floor: Option<&crate::multimmit::types::Artifact<S, D>>,
     ) -> Result<(), ChainError> {
         let Some(chain) = self.producer.as_ref().map(|producer| producer.chain) else {
             return Ok(());
@@ -689,15 +690,50 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         if next.saturating_sub(certified.get()) > window {
             return Ok(());
         }
+        let reference = if self.payments
+            && self
+                .limits
+                .get(chain)
+                .is_some_and(|l| l.certified_only() && l.extension_bound() == 0)
+            && (self.config.successor || self.config.closing_view().is_some())
+        {
+            let Some(crate::multimmit::types::Artifact::Lqc(proof)) = floor else {
+                return Ok(());
+            };
+            Some(proof.id::<H>())
+        } else {
+            None
+        };
         let id = producer
             .next_job
             .issue()
             .ok_or(ChainError::IdentifierExhausted)?;
         let job = BuildJob {
+            reference,
             issued: Issued::new(id, generation),
             parent,
         };
         producer.wake = false;
+        if let Some(header) = self
+            .imported
+            .as_ref()
+            .and_then(|transfer| transfer.produced.get(&(chain, Height::new(next))))
+        {
+            if header.parent_ref() != parent {
+                return Err(ChainError::Context);
+            }
+            producer.prepared.push_back(PreparedBuild {
+                issued: job.issued,
+                header: header.clone(),
+                state: PreparedState::AwaitingCustody,
+            });
+            self.capabilities
+                .push(Capability::Application(AppJob::Custody(CustodyJob {
+                    issued: job.issued,
+                    header: header.clone(),
+                })));
+            return Ok(());
+        }
         producer.pending_build = Some(job.clone());
         self.capabilities
             .push(Capability::Application(AppJob::Build(job)));

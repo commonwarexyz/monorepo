@@ -164,7 +164,7 @@ fn skipped_view_nullification_resolves_from_a_peer_node() {
             vote = second_view_vote(&node, &mut replies) => {
                 assert_eq!(vote.signer(), Participant::new(0));
                 assert_eq!(vote.body().leader(), leader);
-                assert!(node.committee.verifier.verify_vote(&mut test_rng(), &vote, &Sequential));
+                assert!(node.committee.verifier.verify_vote::<_,commonware_cryptography::Sha256,_>(&mut test_rng(), &vote, &Sequential));
             },
             () = context.sleep(Duration::from_millis(450)) => panic!("gap retrieval did not enable a vote before timeout"),
         }

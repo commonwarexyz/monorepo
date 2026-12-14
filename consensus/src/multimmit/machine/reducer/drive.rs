@@ -218,6 +218,23 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     }
 
     pub(super) fn drive_da_component(&mut self, budget: &mut Budget) -> WorkResult<S, H::Digest> {
+        let deferred = (self.view_proof_slots() > 0)
+            .then(|| {
+                self.views
+                    .deferred_certificate_view(self.durable.state.view)
+            })
+            .flatten();
+        if deferred.is_some() {
+            self.view_certificates = ViewCertificates::WithDeferred;
+            self.scheduler
+                .enqueue(WorkKey::Drive(ProtocolComponent::View));
+        }
+
+        if self.profile.protocol().opening()
+            || self.profile.codec().closing(self.durable.state.view)
+        {
+            return Ok((WorkStatus::Complete, Capabilities::new()));
+        }
         if let Some(request) = self.chain.pending_build_sign_request() {
             let effect = DurableEffect::sign(request);
             if self.effect_fits(&effect, 1, &[])? {
@@ -235,22 +252,13 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
 
         capabilities.extend(self.chain.take_capabilities());
-        let deferred = (self.view_proof_slots() > 0)
-            .then(|| {
-                self.views
-                    .deferred_certificate_view(self.durable.state.view)
-            })
-            .flatten();
-        if deferred.is_some() {
-            self.view_certificates = ViewCertificates::WithDeferred;
-            self.scheduler
-                .enqueue(WorkKey::Drive(ProtocolComponent::View));
-        }
-
         let production_credit = self.can_reserve_build_credit();
         self.chain.set_production_credit(production_credit);
-        self.chain
-            .drive::<H>(self.durable.state.generation, self.finality.finalized())?;
+        self.chain.drive::<H>(
+            self.durable.state.generation,
+            self.finality.finalized(),
+            self.durable.state.signing_floor.as_deref(),
+        )?;
         capabilities.extend(self.chain.take_capabilities());
         capabilities.extend(self.drive_certificate_resolution()?);
 
@@ -276,6 +284,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     fn reserve_ready_da_votes(&mut self, budget: &mut Budget) -> WorkResult<S, H::Digest> {
         if budget.remaining() == 0 {
             return Ok((WorkStatus::Requeue, Capabilities::new()));
+        }
+        // View entry is journaled before any closing message. Even after a
+        // crash the same cursor therefore fences all new availability choices.
+        if self.profile.codec().closing(self.durable.state.view) {
+            return Ok((WorkStatus::Complete, Capabilities::new()));
         }
         // One DA-vote reservation is unacknowledged at a time. Blocks that become eligible while
         // its barrier is in flight join the next reservation instead of each staging its own

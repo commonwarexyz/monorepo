@@ -157,15 +157,23 @@ fn chains_are_held_to_their_own_extension_bound<S: Suite>() {
         Error::Types(TypesError::ExtensionLength)
     );
     let forged = uniform.signers[1].sign_vote(body(0)).unwrap();
-    assert!(uniform.verifier.verify_vote(&mut rng, &forged, &Sequential));
+    assert!(
+        uniform
+            .verifier
+            .verify_vote::<_, Sha256, _>(&mut rng, &forged, &Sequential)
+    );
     assert!(
         !receipts
             .verifier
-            .verify_vote(&mut rng, &forged, &Sequential)
+            .verify_vote::<_, Sha256, _>(&mut rng, &forged, &Sequential)
     );
 
     let vote = receipts.signers[1].sign_vote(body(1)).unwrap();
-    assert!(receipts.verifier.verify_vote(&mut rng, &vote, &Sequential));
+    assert!(
+        receipts
+            .verifier
+            .verify_vote::<_, Sha256, _>(&mut rng, &vote, &Sequential)
+    );
 }
 
 #[test]

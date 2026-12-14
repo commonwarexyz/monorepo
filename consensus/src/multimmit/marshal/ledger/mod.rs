@@ -214,6 +214,7 @@ where
 {
     context: E,
     codec: CodecConfig,
+    base: super::service::Base<H::Digest>,
     limits: Limits,
     metrics: Metrics,
 
@@ -328,6 +329,7 @@ where
     pub(crate) fn new(
         context: E,
         codec: CodecConfig,
+        base: super::service::Base<H::Digest>,
         lanes: Lanes,
         limits: Limits,
         stores: Stores<E, H, S, B>,
@@ -377,6 +379,7 @@ where
         Ok(Self {
             metrics,
             codec,
+            base,
             blocks,
             proofs,
             mailbox: inputs.mailbox,
@@ -430,6 +433,13 @@ where
             meta,
             context,
         })
+    }
+
+    fn global_index(&self, local: u64) -> Result<super::OutputIndex, Error> {
+        local
+            .checked_add(self.base.offset)
+            .map(super::OutputIndex::new)
+            .ok_or_else(|| failed(Cause::Safety("cumulative output index overflow")))
     }
 
     /// Runs until the public mailbox closes or a failure stops marshal.

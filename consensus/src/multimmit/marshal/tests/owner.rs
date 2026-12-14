@@ -15,7 +15,7 @@ use crate::{
 };
 use commonware_actor::Feedback;
 use commonware_codec::EncodeSize as _;
-use commonware_cryptography::Sha256;
+use commonware_cryptography::{Digest as _, Sha256};
 use commonware_resolver::{Consumer as _, Delivery, Outcome, p2p::Producer as _};
 use commonware_runtime::{
     Clock as _, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
@@ -573,7 +573,7 @@ fn staging_waits_behind_subscriptions_for_room_in_a_full_queue() {
         let (sender, mut queue) = mpsc::channel(1);
         let feed = Feed::new(&context, CHAINS, 1024);
         let lane = Arc::clone(&feed.lane);
-        let mailbox: TestMailbox = Mailbox::new(sender, lane, None, NZUsize!(1));
+        let mailbox: TestMailbox = Mailbox::new(D::EMPTY, sender, lane, None, NZUsize!(1));
 
         // One subscription fills the queue and another waits for room.
         for block in blocks {

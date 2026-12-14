@@ -22,6 +22,8 @@ use crate::{
     },
     types::{Height, Round},
 };
+use bytes::{Bytes, BytesMut};
+use commonware_codec::Write;
 use commonware_cryptography::{Digest, Hasher};
 use std::{collections::BTreeMap, mem::take};
 
@@ -175,7 +177,12 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             };
             let Some(choice) = votes
                 .get(&height)
-                .filter(|choice| choice.header().parent() == parent.digest())
+                // A compact path reconstructs headers under the current epoch.
+                // Carried blocks enter through a full, current DA certificate.
+                .filter(|choice| {
+                    choice.header().context().origin().is_none()
+                        && choice.header().parent() == parent.digest()
+                })
             else {
                 break;
             };
@@ -183,6 +190,47 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             parent = choice.block_ref();
         }
         (payloads, parent)
+    }
+
+    // Freeze one complete transcript together. Include a reserved vote even
+    // while its private signature is in flight. An older fork contributes
+    // nothing once a higher certified base has displaced it.
+    fn closing_reports(&self) -> Result<Bytes, ChainError> {
+        let mut out = BytesMut::new();
+        1u8.write(&mut out);
+        for chain in self.config.chain_ids() {
+            let limits = self.chain_limits(chain)?;
+            if !self.payments || limits.pipeline_depth() != 0 || limits.extension_bound() != 0 {
+                continue;
+            }
+            let state = &self.da.chains[chain.index()];
+            let (_, base) = state
+                .certified
+                .last_key_value()
+                .ok_or(ChainError::Context)?;
+            base.certificate.write(&mut out);
+            let mut tip = base.block;
+            let mut suffix = Vec::new();
+            for choice in state
+                .local_da_votes
+                .range((
+                    std::ops::Bound::Excluded(tip.height()),
+                    std::ops::Bound::Unbounded,
+                ))
+                .map(|(_, choice)| choice)
+            {
+                if choice.header().parent_ref() != tip {
+                    break;
+                }
+                suffix.push(choice.header());
+                tip = choice.block_ref();
+            }
+            suffix.len().write(&mut out);
+            for header in suffix {
+                header.write(&mut out);
+            }
+        }
+        Ok(out.freeze())
     }
 
     /// Starts a resumable vote-body pass for `leader` against the current DA frontiers.
@@ -219,23 +267,20 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
     ) -> Result<VoteBodyProgress<D>, ChainError> {
         if pass.chain == pass.leader.proposals().len() {
             let stats = self.vote_build_stats(pass);
-            let body = VoteBody::for_leader(
-                DigestedLeader::new::<H>(&pass.leader),
+            let body = self.finish_vote_body::<H>(
+                &pass.leader,
                 take(&mut pass.positions),
                 take(&mut pass.extensions),
-                self.config,
-            )
-            .map_err(|_| ChainError::Context)?;
+            )?;
             return Ok(VoteBodyProgress::Complete { body, stats });
         }
 
-        let proposal = &pass.leader.proposals()[pass.chain];
         let frontier = *pass
             .da_frontiers
             .get(pass.chain)
             .ok_or(ChainError::Context)?;
         let (position, extension) =
-            self.chain_vote_body::<H>(proposal, pass.chain, Some(frontier))?;
+            self.chain_vote_body::<H>(&pass.leader, pass.chain, Some(frontier))?;
         pass.positions.push(position);
         pass.extensions.push(extension);
         pass.chain += 1;
@@ -282,10 +327,14 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
     /// one is given. The extension holds at most the chain's own extension bound.
     fn chain_vote_body<H: Hasher<Digest = D>>(
         &self,
-        proposal: &ChainProposal<S, D>,
+        leader: &LeaderBlock<S, D>,
         chain: usize,
         frontier: Option<Height>,
     ) -> Result<(Position, Extension<D>), ChainError> {
+        if self.config.closing(leader.round().view()) {
+            return Ok((Position::new(0), Extension::empty()));
+        }
+        let proposal = &leader.proposals()[chain];
         let extension_bound = self
             .chain_limits(proposal.anchor().chain())?
             .extension_bound() as usize;
@@ -334,8 +383,10 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             return None;
         }
         let choice = votes.get(&height)?;
-        (choice.header().chain().index() == chain && choice.header().parent() == parent.digest())
-            .then_some(choice)
+        (choice.header().context().origin().is_none()
+            && choice.header().chain().index() == chain
+            && choice.header().parent() == parent.digest())
+        .then_some(choice)
     }
 
     /// Builds the full vote body for `leader` in one call.
@@ -343,22 +394,33 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         &self,
         leader: &LeaderBlock<S, D>,
     ) -> Result<VoteBody<D>, ChainError> {
-        let config = self.config;
-        let mut positions = Vec::with_capacity(config.chains());
-        let mut extensions = Vec::with_capacity(config.chains());
-
-        for (index, proposal) in leader.proposals().iter().enumerate() {
-            let (position, extension) = self.chain_vote_body::<H>(proposal, index, None)?;
+        let mut positions = Vec::with_capacity(self.config.chains());
+        let mut extensions = Vec::with_capacity(self.config.chains());
+        for chain in 0..leader.proposals().len() {
+            let (position, extension) = self.chain_vote_body::<H>(leader, chain, None)?;
             positions.push(position);
             extensions.push(extension);
         }
+        self.finish_vote_body::<H>(leader, positions, extensions)
+    }
 
-        VoteBody::for_leader(
+    // The scheduled, timeout and V-QC-triggered paths sign the same transcript.
+    fn finish_vote_body<H: Hasher<Digest = D>>(
+        &self,
+        leader: &LeaderBlock<S, D>,
+        positions: Vec<Position>,
+        extensions: Vec<Extension<D>>,
+    ) -> Result<VoteBody<D>, ChainError> {
+        let body = VoteBody::for_leader(
             DigestedLeader::new::<H>(leader),
             positions,
             extensions,
-            config,
+            self.config,
         )
-        .map_err(|_| ChainError::Context)
+        .map_err(|_| ChainError::Context)?;
+        if self.config.closing(leader.round().view()) {
+            return Ok(body.with_reports(self.closing_reports()?));
+        }
+        Ok(body)
     }
 }

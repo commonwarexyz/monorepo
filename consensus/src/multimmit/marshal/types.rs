@@ -202,8 +202,8 @@ pub type Custody = Completion<Error>;
 /// A state-sync floor from which marshal can resume ordering.
 ///
 /// The application snapshot is assumed to contain every block through `emitted`. Producer chains
-/// start at height zero and every output advances one chain by one height, so the floor's index
-/// is the sum of `emitted`'s heights, and delivery resumes at the index after it.
+/// advance one height per output. The public index includes earlier outputs on departed
+/// chains in addition to the sum of `emitted`'s heights. Delivery resumes after it.
 ///
 /// Decoding checks only the floor's shape. Marshal authenticates a floor when it is installed.
 #[derive(Clone, Debug, PartialEq, Eq)]

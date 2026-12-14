@@ -282,36 +282,35 @@ macro_rules! bls_family_tests {
                 );
                 let mut rng = test_rng();
                 for artifact in &artifacts {
-                    let verdict = match artifact {
-                        Artifact::TransactionBlock(block) => certificate_verifier
-                            .verify_transaction_block(&mut rng, block, &Sequential),
-                        Artifact::DaVote(vote) => {
-                            assert!(!certificate_verifier.precheck_da_vote(vote));
-                            certificate_verifier.verify_da_vote(&mut rng, vote, &Sequential)
-                        }
-                        Artifact::DaCertificate(certificate) => certificate_verifier
-                            .verify_da_certificate(&mut rng, certificate, &Sequential),
-                        Artifact::LeaderBlock(block) => {
-                            certificate_verifier.verify_leader_block(&mut rng, block, &Sequential)
-                        }
-                        Artifact::Vote(vote) => {
-                            certificate_verifier.verify_vote(&mut rng, vote, &Sequential)
-                        }
-                        Artifact::NoVote(novote) => {
-                            certificate_verifier.verify_novote(&mut rng, novote, &Sequential)
-                        }
-                        Artifact::Nullify(nullify) => {
-                            certificate_verifier.verify_nullify(&mut rng, nullify, &Sequential)
-                        }
-                        Artifact::Nullification(nullification) => certificate_verifier
-                            .verify_nullification(&mut rng, nullification, &Sequential),
-                        Artifact::Vqc(certificate) => certificate_verifier
-                            .verify_vqc::<_, Sha256, _>(&mut rng, certificate, &Sequential)
-                            .is_some(),
-                        Artifact::Lqc(certificate) => certificate_verifier
-                            .verify_lqc::<_, Sha256, _>(&mut rng, certificate, &Sequential)
-                            .is_some(),
-                    };
+                    let verdict =
+                        match artifact {
+                            Artifact::TransactionBlock(block) => certificate_verifier
+                                .verify_transaction_block(&mut rng, block, &Sequential),
+                            Artifact::DaVote(vote) => {
+                                assert!(!certificate_verifier.precheck_da_vote(vote));
+                                certificate_verifier.verify_da_vote(&mut rng, vote, &Sequential)
+                            }
+                            Artifact::DaCertificate(certificate) => certificate_verifier
+                                .verify_da_certificate(&mut rng, certificate, &Sequential),
+                            Artifact::LeaderBlock(block) => certificate_verifier
+                                .verify_leader_block(&mut rng, block, &Sequential),
+                            Artifact::Vote(vote) => certificate_verifier
+                                .verify_vote::<_, Sha256, _>(&mut rng, vote, &Sequential),
+                            Artifact::NoVote(novote) => {
+                                certificate_verifier.verify_novote(&mut rng, novote, &Sequential)
+                            }
+                            Artifact::Nullify(nullify) => {
+                                certificate_verifier.verify_nullify(&mut rng, nullify, &Sequential)
+                            }
+                            Artifact::Nullification(nullification) => certificate_verifier
+                                .verify_nullification(&mut rng, nullification, &Sequential),
+                            Artifact::Vqc(certificate) => certificate_verifier
+                                .verify_vqc::<_, Sha256, _>(&mut rng, certificate, &Sequential)
+                                .is_some(),
+                            Artifact::Lqc(certificate) => certificate_verifier
+                                .verify_lqc::<_, Sha256, _>(&mut rng, certificate, &Sequential)
+                                .is_some(),
+                        };
                     let index = artifacts
                         .iter()
                         .position(|other| std::ptr::eq(*other, *artifact))

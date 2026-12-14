@@ -13,8 +13,8 @@
 //!    producers stage their blocks with [`Mailbox::stage_block`], and [`Service::relay`] gives the
 //!    engine a [`Relay`] that broadcasts them.
 //! 5. The application receives one [`Update`] per block in [`OutputIndex`] order and acknowledges
-//!    each once it has durably applied it. An output's index is the sum of the producer-chain
-//!    heights once it is emitted, so it is the same on every node. Between blocks it also receives
+//!    each once it has durably applied it. An output's index is the sum of active chain
+//!    heights plus previous outputs on departed chains. Between blocks it also receives
 //!    a [`Update::Boundary`] each time a tip-history record of the finalized leader chain closes,
 //!    at the same place on every node, and acknowledges it the same way.
 //! 6. [`ServiceHandle::abort`] stops marshal; [`ServiceHandle::join`] returns its failure.
@@ -28,6 +28,15 @@
 //! sweep. A block is delivered only when its proof, the parent-linked path from its authenticated
 //! tip down to it, and its body are all durable. Placement reports only hint at fetches, and a
 //! direct finality result never authorizes delivery.
+//!
+//! # Changing committees
+//!
+//! A segment stores one epoch under its native signature suite. Register the
+//! authenticated descriptors in [`epochs::Epochs`] and connect the live mailboxes
+//! for historical lookups. [`handoff::Handoff`] persists the selected proof pair,
+//! delivers any remaining payments in old chain order and acknowledges the epoch
+//! boundary before the next segment opens. Keep the old segment available until
+//! all transfer and application custody obligations are released.
 //!
 //! # Structure
 //!
@@ -51,6 +60,8 @@
 //! A storage failure stops marshal; no store is used after a failed mutation.
 
 mod config;
+pub mod epochs;
+pub mod handoff;
 mod input;
 mod ledger;
 mod mailbox;

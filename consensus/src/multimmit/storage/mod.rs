@@ -12,9 +12,7 @@ mod snapshot;
 
 pub use journal::JournalError;
 pub(crate) use journal::{Config as JournalConfig, JournalRecord, SafetyJournal};
-#[cfg(test)]
-pub(crate) use recovery::partitions;
 pub use recovery::{CoreInitializationError, OpenError};
-pub(crate) use recovery::{Recovered, RecoveryConfig, recover, valid_partition_prefix};
+pub(crate) use recovery::{Recovered, RecoveryConfig, partitions, recover, valid_partition_prefix};
 pub use snapshot::SnapshotError;
 pub(crate) use snapshot::SnapshotStore;

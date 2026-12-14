@@ -26,6 +26,14 @@ use commonware_cryptography::{Digest, Digestible, Hasher};
 use core::{fmt, marker::PhantomData};
 use std::sync::Arc;
 
+/// Additional data covered by a producer signature and every DA vote.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum Evidence<D: Digest> {
+    Native,
+    Carried(Epoch, ChainId),
+    Payment(CertificateId<D>),
+}
+
 /// Consensus metadata associated with one application payload.
 ///
 /// The same value is supplied when a producer builds a payload and when another validator checks
@@ -34,6 +42,7 @@ use std::sync::Arc;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Context<D: Digest> {
     epoch: Epoch,
+    evidence: Evidence<D>,
     chain: ChainId,
     height: Height,
     parent: D,
@@ -52,10 +61,36 @@ impl<D: Digest> Context<D> {
         }
         Ok(Self {
             epoch,
+            evidence: Evidence::Native,
             chain,
             height,
             parent,
         })
+    }
+
+    /// Origin of a carried ordinary block. The application must verify the
+    /// original producer signature and the authorized chain mapping at custody.
+    pub const fn origin(self) -> Option<(Epoch, ChainId)> {
+        match self.evidence {
+            Evidence::Carried(epoch, chain) => Some((epoch, chain)),
+            _ => None,
+        }
+    }
+
+    /// Current-epoch L-QC whose executed prefix the application must use to
+    /// validate this payment and the complete path above that prefix.
+    pub const fn reference(self) -> Option<CertificateId<D>> {
+        match self.evidence {
+            Evidence::Payment(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Bind a payment block to a checked leader certificate. For the first
+    /// block above a cut its signed parent digest also commits to that cut.
+    pub const fn payment(mut self, reference: CertificateId<D>) -> Self {
+        self.evidence = Evidence::Payment(reference);
+        self
     }
 
     /// Returns the producer chain.
@@ -128,15 +163,49 @@ impl<D: Digest> TransactionBlockHeader<D> {
         }
     }
 
+    /// The immutable producer header, before the current committee authenticated
+    /// the availability of this block. Its digest stays fixed when slots change.
+    pub fn original(&self) -> Self {
+        let mut header = self.clone();
+        if let Some((epoch, chain)) = header.context.origin() {
+            header.context.evidence = Evidence::Native;
+            header.context.epoch = epoch;
+            header.context.chain = chain;
+        }
+        header
+    }
+
+    pub(crate) fn carry(&self, epoch: Epoch, chain: ChainId) -> Result<Self, Error> {
+        if epoch <= self.epoch() || self.context.reference().is_some() {
+            return Err(Error::Context);
+        }
+        let mut header = self.clone();
+        if self.context.origin().is_none() {
+            header.context.evidence = Evidence::Carried(self.epoch(), self.chain());
+        }
+        header.context.epoch = epoch;
+        header.context.chain = chain;
+        Ok(header)
+    }
+
     /// Encoded size of [`Self::write_fixed`].
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) const FIXED_SIZE: usize = u64::SIZE + u32::SIZE + u64::SIZE + D::SIZE * 2;
+    pub(crate) const FIXED_SIZE: usize = 3 * u64::SIZE + 2 * u32::SIZE + D::SIZE * 3 + 1;
 
     /// Writes the header with every integer at full width, for fixed-size storage records.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn write_fixed(&self, buf: &mut impl BufMut) {
         self.context.epoch.get().write(buf);
         self.context.chain.get().write(buf);
+        let (epoch, chain) = self
+            .context
+            .origin()
+            .unwrap_or((self.epoch(), self.chain()));
+        epoch.get().write(buf);
+        chain.get().write(buf);
+        let reference = self.context.reference();
+        reference.is_some().write(buf);
+        reference.map_or(D::EMPTY, CertificateId::get).write(buf);
         self.context.height.get().write(buf);
         self.context.parent.write(buf);
         self.body_digest.write(buf);
@@ -145,14 +214,36 @@ impl<D: Digest> TransactionBlockHeader<D> {
     /// Reads a header written by [`Self::write_fixed`], validating it as [`Self::new`] does.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn read_fixed(buf: &mut impl Buf) -> Result<Self, CodecError> {
-        Self::new(
-            Epoch::new(u64::read(buf)?),
-            ChainId::new(u32::read(buf)?),
+        let epoch = Epoch::new(u64::read(buf)?);
+        let chain = ChainId::new(u32::read(buf)?);
+        let origin = (Epoch::new(u64::read(buf)?), ChainId::new(u32::read(buf)?));
+        let payment = bool::read(buf)?;
+        let reference = D::read(buf)?;
+        if (payment && origin != (epoch, chain)) || (!payment && reference != D::EMPTY) {
+            return Err(CodecError::Invalid(
+                "TransactionBlockHeader",
+                "noncanonical reference",
+            ));
+        }
+        let mut header = Self::new(
+            origin.0,
+            origin.1,
             Height::new(u64::read(buf)?),
             D::read(buf)?,
             D::read(buf)?,
         )
-        .map_err(|error| CodecError::Wrapped("TransactionBlockHeader", error.into()))
+        .and_then(|header| {
+            if origin == (epoch, chain) {
+                Ok(header)
+            } else {
+                header.carry(epoch, chain)
+            }
+        })
+        .map_err(|error| CodecError::Wrapped("TransactionBlockHeader", error.into()))?;
+        if payment {
+            header.context = header.context.payment(CertificateId::new(reference));
+        }
+        Ok(header)
     }
 
     /// Returns the application context this header names.
@@ -182,6 +273,9 @@ impl<D: Digest> TransactionBlockHeader<D> {
 
     /// Returns the digest of this canonical header.
     pub fn digest<H: Hasher<Digest = D>>(&self) -> D {
+        if self.context.origin().is_some() {
+            return canonical_digest::<H>(&self.original());
+        }
         canonical_digest::<H>(self)
     }
 
@@ -201,8 +295,13 @@ impl<D: Digest> TransactionBlockHeader<D> {
 
     /// Returns the largest encoding of a header without its chain identifier, whose width varies
     /// by chain.
-    pub(super) fn max_encode_size_without_chain() -> Option<usize> {
+    pub(super) fn max_encode_size_without_chain(codec: CodecConfig) -> Option<usize> {
         checked_sum(&[
+            if codec.successor || codec.closing_view().is_some() {
+                2 + D::SIZE.max(MAX_U64_VARINT_SIZE + 5)
+            } else {
+                0
+            },
             checked_product(2, MAX_U64_VARINT_SIZE)?,
             checked_product(2, D::SIZE)?,
         ])
@@ -211,7 +310,7 @@ impl<D: Digest> TransactionBlockHeader<D> {
     /// Returns the largest encoding of a header under `codec`.
     pub(super) fn max_encode_size(codec: CodecConfig) -> Option<usize> {
         checked_sum(&[
-            Self::max_encode_size_without_chain()?,
+            Self::max_encode_size_without_chain(codec)?,
             max_index_width(codec.chains())?,
         ])
     }
@@ -233,6 +332,22 @@ impl<D: Digest> Write for TransactionBlockHeader<D> {
     fn write(&self, buf: &mut impl BufMut) {
         self.context.epoch.write(buf);
         self.context.chain.write(buf);
+        // Height zero is reserved. It introduces an origin-qualified header
+        // without changing the encoding of native blocks.
+        match self.context.evidence {
+            Evidence::Native => {}
+            Evidence::Carried(epoch, chain) => {
+                Height::zero().write(buf);
+                0u8.write(buf);
+                epoch.write(buf);
+                chain.write(buf);
+            }
+            Evidence::Payment(reference) => {
+                Height::zero().write(buf);
+                1u8.write(buf);
+                reference.write(buf);
+            }
+        }
         self.context.height.write(buf);
         self.context.parent.write(buf);
         self.body_digest.write(buf);
@@ -243,20 +358,47 @@ impl<D: Digest> Read for TransactionBlockHeader<D> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        Self::new(
-            Epoch::read(buf)?,
-            ChainId::read(buf)?,
-            Height::read(buf)?,
-            D::read(buf)?,
-            D::read(buf)?,
-        )
-        .map_err(|error| CodecError::Wrapped("TransactionBlockHeader", error.into()))
+        let epoch = Epoch::read(buf)?;
+        let chain = ChainId::read(buf)?;
+        let height = Height::read(buf)?;
+        let header = if height.is_zero() {
+            match u8::read(buf)? {
+                0 => Self::new(
+                    Epoch::read(buf)?,
+                    ChainId::read(buf)?,
+                    Height::read(buf)?,
+                    D::read(buf)?,
+                    D::read(buf)?,
+                )
+                .and_then(|header| header.carry(epoch, chain)),
+                1 => {
+                    let reference = CertificateId::read(buf)?;
+                    let context = Context::new(epoch, chain, Height::read(buf)?, D::read(buf)?);
+                    let body = D::read(buf)?;
+                    context.map(|ctx| ctx.payment(reference).header(body))
+                }
+                _ => {
+                    return Err(CodecError::Invalid(
+                        "TransactionBlockHeader",
+                        "unknown evidence",
+                    ));
+                }
+            }
+        } else {
+            Self::new(epoch, chain, height, D::read(buf)?, D::read(buf)?)
+        };
+        header.map_err(|error| CodecError::Wrapped("TransactionBlockHeader", error.into()))
     }
 }
 
 impl<D: Digest> EncodeSize for TransactionBlockHeader<D> {
     fn encode_size(&self) -> usize {
         self.context.epoch.encode_size()
+            + match self.context.evidence {
+                Evidence::Native => 0,
+                Evidence::Carried(epoch, chain) => 2 + epoch.encode_size() + chain.encode_size(),
+                Evidence::Payment(_) => 2 + D::SIZE,
+            }
             + self.context.chain.encode_size()
             + self.context.height.encode_size()
             + self.context.parent.encode_size()
@@ -771,7 +913,7 @@ impl<S: Scheme, D: Digest> ChainProposal<S, D> {
     pub(super) fn max_encode_size_without_chain(codec: CodecConfig) -> Option<usize> {
         checked_sum(&[
             1,
-            TransactionBlockHeader::<D>::max_encode_size_without_chain()?,
+            TransactionBlockHeader::<D>::max_encode_size_without_chain(codec)?,
             max_da_certificate_size::<S>(codec)?,
             encoded_vec(codec.pipeline_depth(), D::SIZE)?,
         ])
@@ -808,6 +950,7 @@ impl<S: Scheme, D: Digest> EncodeSize for ChainProposal<S, D> {
 pub struct LeaderBlock<S: Scheme, D: Digest> {
     round: Round,
     parent: CertificateId<D>,
+    predecessor: Option<CertificateId<D>>,
     history: D,
     proposals: Vec<ChainProposal<S, D>>,
 }
@@ -821,9 +964,23 @@ impl<S: Scheme, D: Digest> LeaderBlock<S, D> {
         proposals: Vec<ChainProposal<S, D>>,
         limits: CodecConfig,
     ) -> Result<Self, Error> {
+        Self::with_predecessor(round, parent, None, history, proposals, limits)
+    }
+
+    /// A successor leader names the same closing proof as its parent, or names
+    /// that proof directly as its view-zero parent when opening the epoch.
+    pub fn with_predecessor(
+        round: Round,
+        parent: CertificateId<D>,
+        predecessor: Option<CertificateId<D>>,
+        history: D,
+        proposals: Vec<ChainProposal<S, D>>,
+        limits: CodecConfig,
+    ) -> Result<Self, Error> {
         let block = Self {
             round,
             parent,
+            predecessor,
             history,
             proposals,
         };
@@ -835,10 +992,20 @@ impl<S: Scheme, D: Digest> LeaderBlock<S, D> {
         if self.round.view().is_zero() {
             return Err(Error::GenesisView);
         }
+        if self.predecessor.is_some() != limits.successor {
+            return Err(Error::Context);
+        }
         if self.proposals.len() != limits.chains() {
             return Err(Error::ChainCount);
         }
 
+        if limits.closing(self.view())
+            && self.proposals.iter().any(|proposal| {
+                !proposal.is_empty() || !matches!(proposal.anchor(), Anchor::Tip(_))
+            })
+        {
+            return Err(Error::Context);
+        }
         for (index, proposal) in self.proposals.iter().enumerate() {
             proposal.validate(ChainId::new(index as u32), limits.pipeline_depth())?;
             if let Anchor::Certificate(certificate) = proposal.anchor()
@@ -873,7 +1040,12 @@ impl<S: Scheme, D: Digest> LeaderBlock<S, D> {
         self.round
     }
 
-    /// Returns the referenced parent V-QC identifier.
+    /// Exact closing L-QC chosen by this leader's ancestry.
+    pub const fn predecessor(&self) -> Option<CertificateId<D>> {
+        self.predecessor
+    }
+
+    /// Returns the parent V-QC identifier or, at opening, the predecessor proof ID.
     pub const fn parent(&self) -> CertificateId<D> {
         self.parent
     }
@@ -914,7 +1086,7 @@ impl<S: Scheme, D: Digest> LeaderBlock<S, D> {
         ])?;
         checked_sum(&[
             checked_product(2, MAX_U64_VARINT_SIZE)?,
-            checked_product(2, D::SIZE)?,
+            checked_product(if codec.successor { 3 } else { 2 }, D::SIZE)?,
             proposals,
         ])
     }
@@ -980,6 +1152,9 @@ impl<S: Scheme, D: Digest> Write for LeaderBlock<S, D> {
     fn write(&self, buf: &mut impl BufMut) {
         self.round.write(buf);
         self.parent.write(buf);
+        if let Some(predecessor) = self.predecessor {
+            predecessor.write(buf);
+        }
         self.history.write(buf);
         self.proposals.write(buf);
     }
@@ -991,6 +1166,10 @@ impl<S: Scheme, D: Digest> Read for LeaderBlock<S, D> {
     fn read_cfg(buf: &mut impl Buf, limits: &Self::Cfg) -> Result<Self, CodecError> {
         let round = Round::read(buf)?;
         let parent = CertificateId::read(buf)?;
+        let predecessor = limits
+            .successor
+            .then(|| CertificateId::read(buf))
+            .transpose()?;
         let history = D::read(buf)?;
         let exact_chains = RangeCfg::from(limits.chains()..=limits.chains());
         let proposal_count = usize::read_cfg(buf, &exact_chains)?;
@@ -1001,7 +1180,7 @@ impl<S: Scheme, D: Digest> Read for LeaderBlock<S, D> {
             proposals.push(ChainProposal::read_cfg(buf, &(chain, *limits))?);
         }
 
-        Self::new(round, parent, history, proposals, *limits)
+        Self::with_predecessor(round, parent, predecessor, history, proposals, *limits)
             .map_err(|error| CodecError::Wrapped("LeaderBlock", error.into()))
     }
 }
@@ -1010,6 +1189,7 @@ impl<S: Scheme, D: Digest> EncodeSize for LeaderBlock<S, D> {
     fn encode_size(&self) -> usize {
         self.round.encode_size()
             + self.parent.encode_size()
+            + self.predecessor.as_ref().map_or(0, EncodeSize::encode_size)
             + self.history.encode_size()
             + self.proposals.encode_size()
     }

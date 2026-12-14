@@ -312,7 +312,7 @@ impl<S: Fixture> NodeBuilder<S> {
                 }
                 Role::Observer => committee.verifier.clone(),
             },
-            genesis: committee.config.genesis().clone(),
+            protocol: committee.config.clone(),
             tuning: tuning(),
             automaton: application,
             relay,

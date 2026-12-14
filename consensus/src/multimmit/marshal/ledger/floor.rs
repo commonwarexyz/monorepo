@@ -154,6 +154,10 @@ where
         at: OutputIndex,
         reply: crate::multimmit::marshal::input::FloorReply<S, H::Digest>,
     ) {
+        let Some(at) = at.get().checked_sub(self.base.offset) else {
+            let _ = reply.send(Ok(None));
+            return;
+        };
         let limit = self.limits.mailbox_size.get();
         if self.floor_waiters.len() >= limit {
             self.floor_waiters.retain(
@@ -165,10 +169,8 @@ where
             let _ = reply.send(Err(Error::Busy));
             return;
         }
-        self.floor_waiters.push(super::floor::Waiter::FloorAt {
-            at: at.get(),
-            reply,
-        });
+        self.floor_waiters
+            .push(super::floor::Waiter::FloorAt { at, reply });
     }
 
     /// Starts installing `floor`.
@@ -176,6 +178,10 @@ where
         if self.install.is_some() {
             self.metrics.waiters_busy.inc();
             let _ = reply.send(Err(Error::Busy));
+            return;
+        }
+        if floor.anchor().leader().predecessor() != self.base.predecessor {
+            let _ = reply.send(Err(Error::Rejected("wrong predecessor proof")));
             return;
         }
         let commitment = floor.history().commitment::<H>();
@@ -345,8 +351,7 @@ where
                         self.reject("a boundary block is not on the authenticated path");
                         return Ok(());
                     }
-                    // A chain that emitted nothing ends at its genesis tip, which is not a block.
-                    if !boundary.height().is_zero() && !self.blocks.known(*boundary) {
+                    if !self.base.inherited(boundary) && !self.blocks.known(*boundary) {
                         wants.push((*boundary, boundary.height()));
                         done = false;
                     }
@@ -405,7 +410,7 @@ where
                     .floor
                     .emitted()
                     .iter()
-                    .all(|block| block.height().is_zero() || self.blocks.durable(*block));
+                    .all(|block| self.base.inherited(block) || self.blocks.durable(*block));
                 if !parts || !bodies || self.writing.is_some() {
                     return Ok(());
                 }
@@ -540,8 +545,12 @@ where
             let _ = reply.send(Err(Error::Busy));
             return;
         }
+        let Some(below) = below.get().checked_sub(self.base.offset) else {
+            let _ = reply.send(Ok(()));
+            return;
+        };
         self.floor_waiters.push(Waiter::Prune {
-            below: below.get(),
+            below,
             reply,
             writing: None,
         });
@@ -579,7 +588,7 @@ where
                 let Some(parts) = self.floor_parts(id, history) else {
                     return Ok(Some(Waiter::FloorAt { at, reply }));
                 };
-                let _ = reply.send(Ok(Some((OutputIndex::new(index), parts))));
+                let _ = reply.send(Ok(Some((self.global_index(index)?, parts))));
                 Ok(None)
             }
             Waiter::Prune {

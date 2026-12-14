@@ -9,6 +9,7 @@ use crate::{
     types::{Epoch, Participant, Round, View},
 };
 use bytes::Bytes;
+use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::Digest;
 use commonware_utils::{Faults as _, N5f1};
 use std::{collections::HashSet, sync::Arc};
@@ -174,6 +175,8 @@ pub struct Parameters {
     producers: Arc<[Participant]>,
     leaders: LeaderSchedule,
     payments: bool,
+    initial: Option<Arc<[Bytes]>>,
+    origins: Arc<[Vec<(Epoch, ChainId)>]>,
 }
 
 impl Parameters {
@@ -209,6 +212,8 @@ impl Parameters {
             producers: producers.into(),
             leaders: LeaderSchedule::round_robin(participants)?,
             payments: false,
+            initial: None,
+            origins: Arc::default(),
         })
     }
 
@@ -218,6 +223,9 @@ impl Parameters {
     ///
     /// Returns an error unless `limits` names exactly one entry per producer chain.
     pub fn with_chain_limits(mut self, limits: Vec<PathLimits>) -> Result<Self, Error> {
+        if self.initial.is_some() {
+            return Err(Error::EpochConfiguration);
+        }
         if limits.len() != self.producers.len() {
             return Err(Error::ChainLimits {
                 expected: self.producers.len(),
@@ -227,6 +235,38 @@ impl Parameters {
         self.chain_limits = ChainLimits::new(limits)?;
         self.codec_config = self.codec_config.with_limits(self.chain_limits.max());
         Ok(self)
+    }
+
+    /// Enables the paper's closing views, starting at `first`. Set all chain limits first.
+    /// Use the same native suite and initial tips as the engine and verifier.
+    pub fn with_closing_view<S: crate::multimmit::scheme::Scheme, D: Digest>(
+        mut self,
+        first: std::num::NonZeroU64,
+        genesis: &EpochGenesis<D>,
+    ) -> Result<Self, Error> {
+        if genesis.epoch() != self.epoch || genesis.tips().len() != self.producers.len() {
+            return Err(Error::EpochConfiguration);
+        }
+        self.codec_config = self
+            .codec_config
+            .with_closing::<S, D>(first)
+            .ok_or(Error::EncodedSizeOverflow)?;
+        self.initial = Some(genesis.tips().iter().map(Encode::encode).collect());
+        Ok(self)
+    }
+
+    pub(crate) fn origins(&self, chain: ChainId) -> &[(Epoch, ChainId)] {
+        self.origins.get(chain.index()).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn initial<D: Digest>(
+        &self,
+        chain: ChainId,
+    ) -> Option<crate::multimmit::types::BlockRef<D>> {
+        crate::multimmit::types::BlockRef::decode(
+            self.initial.as_ref()?.get(chain.index())?.clone(),
+        )
+        .ok()
     }
 
     /// Enables or disables payment chains for the epoch (off by default).
@@ -334,6 +374,7 @@ pub struct Protocol<D: Digest> {
     // Copied out of the parameters so the machine's const size derivations can read it.
     codec_config: CodecConfig,
     genesis: EpochGenesis<D>,
+    pub(crate) opening: Option<Arc<crate::multimmit::epoch::Opening<D>>>,
 }
 
 impl<D: Digest> Protocol<D> {
@@ -363,6 +404,9 @@ impl<D: Digest> Protocol<D> {
         parameters: Arc<Parameters>,
         genesis: EpochGenesis<D>,
     ) -> Result<Self, Error> {
+        if parameters.codec_config().successor {
+            return Err(Error::EpochConfiguration);
+        }
         if genesis.epoch() != parameters.epoch() {
             return Err(Error::GenesisEpoch {
                 expected: parameters.epoch(),
@@ -376,10 +420,19 @@ impl<D: Digest> Protocol<D> {
                 actual: genesis.tips().len(),
             });
         }
+        if parameters.initial.is_some()
+            && genesis
+                .tips()
+                .iter()
+                .any(|tip| parameters.initial(tip.chain()) != Some(*tip))
+        {
+            return Err(Error::EpochConfiguration);
+        }
         Ok(Self {
             codec_config: parameters.codec_config(),
             parameters,
             genesis,
+            opening: None,
         })
     }
 
@@ -395,7 +448,57 @@ impl<D: Digest> Protocol<D> {
             parameters: Arc::new(parameters),
             codec_config: self.codec_config,
             genesis: self.genesis,
+            opening: self.opening,
         })
+    }
+
+    pub(crate) fn parameters_for(&self, genesis: &EpochGenesis<D>) -> Arc<Parameters> {
+        if genesis == self.genesis() {
+            return self.parameters.clone();
+        }
+        let mut params = self.parameters.as_ref().clone();
+        params.initial = Some(genesis.tips().iter().map(Encode::encode).collect());
+        Arc::new(params)
+    }
+
+    pub(crate) fn begin(mut self, opening: crate::multimmit::epoch::Opening<D>) -> Self {
+        self.genesis = opening.preferred().clone();
+        self.opening = Some(Arc::new(opening));
+        self.codec_config.successor = true;
+        let origins = self
+            .codec_config
+            .chain_ids()
+            .map(|chain| self.lineage(chain).to_vec())
+            .collect();
+        let parameters = Arc::make_mut(&mut self.parameters);
+        parameters.origins = origins;
+        parameters.codec_config = self.codec_config;
+        parameters.initial = Some(self.genesis.tips().iter().map(Encode::encode).collect());
+        self
+    }
+
+    /// Returns the adopted predecessor, if this epoch has one.
+    pub fn predecessor(&self) -> Option<crate::multimmit::types::CertificateId<D>> {
+        self.opening.as_ref()?.selected()
+    }
+
+    /// Cumulative number of blocks before this epoch.
+    pub fn start_index(&self) -> u64 {
+        self.predecessor()
+            .and_then(|id| self.candidate(id))
+            .map_or(0, |c| c.through())
+    }
+
+    pub(crate) fn candidate(
+        &self,
+        id: crate::multimmit::types::CertificateId<D>,
+    ) -> Option<&Arc<crate::multimmit::epoch::Candidate<D>>> {
+        self.opening.as_ref()?.candidate(id)
+    }
+
+    /// True while selecting a predecessor, before production and DA may resume.
+    pub fn opening(&self) -> bool {
+        self.opening.is_some() && self.predecessor().is_none()
     }
 
     /// Returns the epoch's parameters, shared with its signing scheme.

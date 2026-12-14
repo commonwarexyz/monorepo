@@ -6,14 +6,14 @@ use super::{
     Cursor, DurableState, EffectId, OutboxEntry, ReplayError, SignRequest, TransitionReason,
 };
 #[cfg(test)]
-use crate::multimmit::types::{ArtifactId, BlockRef};
+use crate::multimmit::types::ArtifactId;
 use crate::{
     Epochable, Viewable,
     multimmit::{
         config::{Profile, Role},
         machine::view::{ViewSlotSnapshot, ViewStance, ViewTransition},
         scheme::Scheme,
-        types::{Artifact, ArtifactKind},
+        types::{Artifact, ArtifactKind, BlockRef},
     },
     types::{Epoch, Height, View},
 };
@@ -50,7 +50,6 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
     }
 
     /// Returns the greatest genesis or witnessed DA certificate on every producer chain.
-    #[cfg(test)]
     pub(crate) fn certified_tips(&self) -> &[BlockRef<D>] {
         &self.state.certified_tips
     }
