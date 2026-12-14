@@ -1,0 +1,426 @@
+//! Batched SHAKE256 for the `PRF`, `F` and `H` functions in FIPS 205.
+//!
+//! The public seed, address and one or two nodes occupy at most 128 bytes. Padding fits in the same
+//! 136-byte rate block. One `Keccak-f[1600]` permutation supplies all `n` output bytes.
+//!
+//! ```text
+//!     PK.seed  | ADRS      | M          | padding
+//!     n bytes  | 32 bytes  | n or 2n    | 0x1f ... 0x80
+//! ```
+//!
+//! At the maximum input length both padding bytes occupy word 16. For WOTS+ chains the last address
+//! word holds the chain and hash indices. The hash index occupies the high 32 bits in big-endian
+//! byte order. Only those bits of the address change between steps.
+
+use super::{
+    Adrs, clear_rows,
+    lanes::{self, LaneKernel, Msgs},
+};
+use commonware_cryptography_keccak::{self as keccak, WORDS};
+use commonware_simd::{ArmV9, Operation, Simd, dispatch};
+use core::marker::PhantomData;
+
+/// Largest vector group of 64-bit Keccak lanes.
+const MAX_U64_LANES: usize = 8;
+
+/// Most scalar lanes a [Permute] implementation adds to the vector lanes.
+const MAX_SCALAR_LANES: usize = 1;
+
+/// A `Keccak-f[1600]` implementation for backend `S`, permuting the vector state `a` and
+/// [Self::SCALAR_LANES] scalar states `scalar` side by side.
+trait Permute<S: Simd> {
+    /// Additional states permuted in scalar registers alongside the vector group.
+    const SCALAR_LANES: usize;
+
+    fn permute(simd: S, a: &mut [S::U64; WORDS], scalar: &mut [[u64; WORDS]; MAX_SCALAR_LANES]);
+}
+
+struct Portable;
+struct Arm;
+
+impl<S: Simd> Permute<S> for Portable {
+    const SCALAR_LANES: usize = 0;
+
+    #[inline(always)]
+    fn permute(simd: S, a: &mut [S::U64; WORDS], _: &mut [[u64; WORDS]; MAX_SCALAR_LANES]) {
+        keccak::permute_many(simd, a);
+    }
+}
+
+impl<S: ArmV9> Permute<S> for Arm {
+    const SCALAR_LANES: usize = 1;
+
+    #[inline(always)]
+    fn permute(simd: S, a: &mut [S::U64; WORDS], scalar: &mut [[u64; WORDS]; MAX_SCALAR_LANES]) {
+        keccak::permute_hybrid(simd, a, &mut scalar[0]);
+    }
+}
+
+/// One job uses `MW` message words and returns `NW = n / 8` words. Scalar jobs follow the vector
+/// lanes.
+struct ShakeLanes<'a, S: Simd, P, const NW: usize, const MW: usize> {
+    simd: S,
+    pk_seed: [S::U64; NW],
+    pk_words: [u64; NW],
+    adrs: &'a [Adrs],
+    msgs: Msgs<'a>,
+    adrs_words: [[u64; MAX_U64_LANES]; 4],
+    msg_words: [[u64; MAX_U64_LANES]; MW],
+    hash: [u32; MAX_U64_LANES],
+    permute: PhantomData<P>,
+}
+
+impl<S: Simd, P: Permute<S>, const NW: usize, const MW: usize> LaneKernel
+    for ShakeLanes<'_, S, P, NW, MW>
+{
+    #[inline(always)]
+    fn lanes(&self) -> usize {
+        S::U64_LANES + P::SCALAR_LANES
+    }
+
+    #[inline(always)]
+    fn load(&mut self, lane: usize, job: usize) {
+        let bytes = self.adrs[job].as_bytes();
+        for (w, chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
+            self.adrs_words[w][lane] = u64::from_le_bytes(*chunk);
+        }
+        self.hash[lane] = u32::from_be_bytes(bytes[28..32].try_into().unwrap());
+        let chunks = self
+            .msgs
+            .message(job, NW * 8)
+            .into_iter()
+            .flat_map(|half| half.as_chunks::<8>().0.iter());
+        for (w, chunk) in chunks.enumerate() {
+            self.msg_words[w][lane] = u64::from_le_bytes(*chunk);
+        }
+    }
+
+    #[inline(always)]
+    fn save(&mut self, lane: usize, job: usize) {
+        let out = self.msgs.output(job);
+        for (chunk, words) in out
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(&self.msg_words[..NW])
+        {
+            *chunk = words[lane].to_le_bytes();
+        }
+    }
+
+    #[inline(always)]
+    fn advance(&mut self, lane: usize) {
+        self.hash[lane] = self.hash[lane].wrapping_add(1);
+        self.adrs_words[3][lane] = (self.adrs_words[3][lane] & 0xFFFF_FFFF)
+            | (u64::from(self.hash[lane].swap_bytes()) << 32);
+    }
+
+    #[inline(always)]
+    fn step(&mut self) {
+        // Build one rate block per lane, including both padding bytes when they share a word.
+        let simd = self.simd;
+        let mut a = [simd.u64_splat(0); WORDS];
+        a[..NW].copy_from_slice(&self.pk_seed);
+        for (dst, words) in a[NW..NW + 4].iter_mut().zip(&self.adrs_words) {
+            *dst = simd.u64_load(words);
+        }
+        for (dst, words) in a[NW + 4..NW + 4 + MW].iter_mut().zip(&self.msg_words) {
+            *dst = simd.u64_load(words);
+        }
+        a[NW + 4 + MW] = simd.u64_splat(0x1f);
+        a[16] = simd.u64_xor(a[16], simd.u64_splat(0x80 << 56));
+
+        // Use the same padding positions for the optional scalar state.
+        let first = S::U64_LANES;
+        let mut scalar = [[0u64; WORDS]; MAX_SCALAR_LANES];
+        for (k, s) in scalar.iter_mut().enumerate().take(P::SCALAR_LANES) {
+            s[..NW].copy_from_slice(&self.pk_words);
+            for (dst, words) in s[NW..NW + 4].iter_mut().zip(&self.adrs_words) {
+                *dst = words[first + k];
+            }
+            for (dst, words) in s[NW + 4..NW + 4 + MW].iter_mut().zip(&self.msg_words) {
+                *dst = words[first + k];
+            }
+            s[NW + 4 + MW] = 0x1f;
+            s[16] ^= 0x80 << 56;
+        }
+
+        // Feed each truncated output back into its own lane.
+        P::permute(simd, &mut a, &mut scalar);
+        for (w, words) in self.msg_words.iter_mut().enumerate().take(NW) {
+            simd.u64_store(a[w], words);
+            for (k, s) in scalar.iter().enumerate().take(P::SCALAR_LANES) {
+                words[first + k] = s[w];
+            }
+        }
+    }
+}
+
+struct ShakeJobs<'a> {
+    pk_seed: &'a [u8],
+    adrs: &'a [Adrs],
+    steps: &'a [u8],
+    msgs: Msgs<'a>,
+}
+
+impl ShakeJobs<'_> {
+    #[inline(always)]
+    fn run<S: Simd, P: Permute<S>>(self, simd: S) {
+        macro_rules! go {
+            ($nw:literal, $mw:literal) => {
+                self.kernel::<S, P, $nw, $mw>(simd)
+            };
+        }
+        match (self.pk_seed.len(), self.msgs.is_pairs()) {
+            (16, false) => go!(2, 2),
+            (16, true) => go!(2, 4),
+            (24, false) => go!(3, 3),
+            (24, true) => go!(3, 6),
+            (32, false) => go!(4, 4),
+            (32, true) => go!(4, 8),
+            _ => unreachable!("the SLH-DSA hash width must be 16, 24 or 32 bytes"),
+        }
+    }
+
+    #[inline(always)]
+    fn kernel<S: Simd, P: Permute<S>, const NW: usize, const MW: usize>(self, simd: S) {
+        debug_assert!(S::U64_LANES + P::SCALAR_LANES <= MAX_U64_LANES);
+        let pk_words: [u64; NW] = core::array::from_fn(|w| {
+            u64::from_le_bytes(self.pk_seed[8 * w..8 * w + 8].try_into().unwrap())
+        });
+        let mut kernel = ShakeLanes::<S, P, NW, MW> {
+            simd,
+            pk_seed: pk_words.map(|w| simd.u64_splat(w)),
+            pk_words,
+            adrs: self.adrs,
+            msgs: self.msgs,
+            adrs_words: [[0; MAX_U64_LANES]; 4],
+            msg_words: [[0; MAX_U64_LANES]; MW],
+            hash: [0; MAX_U64_LANES],
+            permute: PhantomData,
+        };
+        lanes::run(&mut kernel, self.steps);
+        clear_rows(&mut kernel.msg_words);
+    }
+}
+
+impl<S: Simd> Operation<S> for ShakeJobs<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        self.run::<S, Portable>(simd);
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, simd: S)
+    where
+        S: ArmV9,
+    {
+        self.run::<S, Arm>(simd);
+    }
+}
+
+/// Runs `steps[j]` SHAKE256 tweakable-hash calls `SHAKE256(PK.seed || ADRS || M)[..n]` for every
+/// job `j` (at most [lanes::MAX_JOBS]), with `n = pk_seed.len()`.
+#[inline]
+pub(super) fn hash_jobs(pk_seed: &[u8], adrs: &[Adrs], steps: &[u8], msgs: Msgs<'_>) {
+    msgs.check(adrs, steps);
+    if msgs.len() == 0 {
+        return;
+    }
+    dispatch(ShakeJobs {
+        pk_seed,
+        adrs,
+        steps,
+        msgs,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        backends,
+        slh_dsa::{ADRS_LEN, MAX_N},
+    };
+    use commonware_invariants::minifuzz;
+    use sha3::{
+        Shake256,
+        digest::{ExtendableOutput as _, Update as _, XofReader as _},
+    };
+
+    struct RunJobs {
+        pk_seed: Vec<u8>,
+        adrs: Vec<Adrs>,
+        steps: Vec<u8>,
+        vals: Vec<[u8; MAX_N]>,
+        pairs: bool,
+    }
+
+    impl<S: Simd> Operation<S> for &RunJobs {
+        type Output = Vec<[u8; MAX_N]>;
+
+        fn portable(self, simd: S) -> Self::Output {
+            let mut out = self.vals.clone();
+            let msgs = if self.pairs {
+                out.truncate(self.adrs.len());
+                Msgs::Pairs {
+                    input: &self.vals,
+                    out: &mut out,
+                }
+            } else {
+                Msgs::Chain(&mut out)
+            };
+            simd.execute(ShakeJobs {
+                pk_seed: &self.pk_seed,
+                adrs: &self.adrs,
+                steps: &self.steps,
+                msgs,
+            });
+            out
+        }
+    }
+
+    fn reference(job: &RunJobs, j: usize) -> [u8; MAX_N] {
+        let n = job.pk_seed.len();
+        let mut adrs = job.adrs[j];
+        if job.pairs {
+            let mut h = Shake256::default();
+            h.update(&job.pk_seed);
+            h.update(adrs.as_bytes());
+            h.update(&job.vals[2 * j][..n]);
+            h.update(&job.vals[2 * j + 1][..n]);
+            let mut out = [0u8; MAX_N];
+            h.finalize_xof().read(&mut out[..n]);
+            return out;
+        }
+        let mut val = job.vals[j];
+        let start = u32::from_be_bytes(adrs.as_bytes()[28..32].try_into().unwrap());
+        for s in 0..u32::from(job.steps[j]) {
+            adrs.set_hash_address(start + s);
+            let mut h = Shake256::default();
+            h.update(&job.pk_seed);
+            h.update(adrs.as_bytes());
+            h.update(&val[..n]);
+            h.finalize_xof().read(&mut val[..n]);
+        }
+        val
+    }
+
+    fn check_jobs(job: &RunJobs) {
+        let n = job.pk_seed.len();
+        let got = backends::run!(job);
+        for (j, got) in got.iter().enumerate().take(job.adrs.len()) {
+            assert_eq!(
+                got[..n],
+                reference(job, j)[..n],
+                "SHAKE256 job {j} must match the reference"
+            );
+        }
+
+        // The dispatched API must preserve the job order for both input layouts.
+        let mut api = job.vals.clone();
+        if job.pairs {
+            let mut out = vec![[0u8; MAX_N]; job.adrs.len()];
+            hash_jobs(
+                &job.pk_seed,
+                &job.adrs,
+                &job.steps,
+                Msgs::Pairs {
+                    input: &api,
+                    out: &mut out,
+                },
+            );
+            api = out;
+        } else {
+            hash_jobs(&job.pk_seed, &job.adrs, &job.steps, Msgs::Chain(&mut api));
+        }
+        for j in 0..job.adrs.len() {
+            assert_eq!(
+                api[j][..n],
+                got[j][..n],
+                "dispatch must preserve the result for job {j}"
+            );
+        }
+    }
+
+    /// Compare SHAKE256 chains and pairs with the scalar reference on each backend.
+    #[test]
+    fn shake256_jobs_match_reference_on_all_backends() {
+        for n in [16usize, 24, 32] {
+            for pairs in [false, true] {
+                for count in [1usize, 3, 17, 40] {
+                    let adrs = (0..count)
+                        .map(|j| {
+                            let mut a = Adrs::default();
+                            a.set_layer_address(3);
+                            a.set_tree_address(0x0102_0304_0506 + j as u64);
+                            a.set_key_pair_address(j as u32 * 7);
+                            a.set_chain_address(j as u32);
+                            a.set_hash_address((j % 5) as u32);
+                            a
+                        })
+                        .collect();
+                    let steps = (0..count)
+                        .map(|j| if pairs { 1 } else { ((j * 7) % 16) as u8 })
+                        .collect();
+                    let inputs = if pairs { 2 * count } else { count };
+                    let vals = (0..inputs)
+                        .map(|j| core::array::from_fn(|b| (j * 41 + b * 11 + n) as u8))
+                        .collect();
+                    check_jobs(&RunJobs {
+                        pk_seed: (0..n).map(|b| (b * 3 + 1) as u8).collect(),
+                        adrs,
+                        steps,
+                        vals,
+                        pairs,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Vary job counts and chain lengths across the vector and scalar lanes.
+    #[test]
+    fn minifuzz_shake256_jobs() {
+        minifuzz::Builder::default()
+            .with_seed(0)
+            .with_search_limit(64)
+            .test(|u| {
+                let n = *u.choose(&[16usize, 24, 32])?;
+                let pairs = u.arbitrary::<bool>()?;
+                let count = u.int_in_range(1usize..=40)?;
+                let mut pk_seed = vec![0u8; n];
+                u.fill_buffer(&mut pk_seed)?;
+                let mut adrs = Vec::with_capacity(count);
+                let mut steps = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let mut bytes = [0u8; ADRS_LEN];
+                    u.fill_buffer(&mut bytes)?;
+                    let mut a = Adrs::default();
+                    a.set_layer_address(u32::from_be_bytes(bytes[0..4].try_into().unwrap()));
+                    a.set_tree_address(u64::from_be_bytes(bytes[8..16].try_into().unwrap()));
+                    a.set_type_and_clear(u.int_in_range(0u32..=6)?);
+                    a.set_key_pair_address(u32::from_be_bytes(bytes[20..24].try_into().unwrap()));
+                    a.set_chain_address(u32::from_be_bytes(bytes[24..28].try_into().unwrap()));
+                    a.set_hash_address(u.int_in_range(0u32..=15)?);
+                    adrs.push(a);
+                    steps.push(if pairs { 1 } else { u.int_in_range(0u8..=15)? });
+                }
+                let inputs = if pairs { 2 * count } else { count };
+                let mut vals = vec![[0u8; MAX_N]; inputs];
+                for v in &mut vals {
+                    u.fill_buffer(&mut v[..n])?;
+                }
+                check_jobs(&RunJobs {
+                    pk_seed,
+                    adrs,
+                    steps,
+                    vals,
+                    pairs,
+                });
+                Ok(())
+            });
+    }
+}
