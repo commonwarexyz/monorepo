@@ -86,7 +86,11 @@ fn fuzz(input: FuzzInput) {
             write_buffer: NZUsize!(4096),
             replay_buffer: NZUsize!(64 * 1024),
         };
-        let mut store = Some(Ordinal::<_, FixedBytes<32>>::init(context.child("storage"), cfg.clone(), None).await.expect("failed to init ordinal"));
+        let mut store = Some(
+            Ordinal::<_, FixedBytes<32>>::init(context.child("storage"), cfg.clone(), None)
+                .await
+                .expect("failed to init ordinal"),
+        );
         let mut restarts = 0usize;
         let mut boundary = 0u64;
 
@@ -119,7 +123,11 @@ fn fuzz(input: FuzzInput) {
                     if let Some(ordinal) = store.as_ref() {
                         let value = ordinal.get(*index).await.expect("failed to read ordinal");
                         let expected = retained.get(index).filter(|_| *index >= boundary);
-                        assert_eq!(value.as_ref(), expected, "unexpected value at index {index}");
+                        assert_eq!(
+                            value.as_ref(),
+                            expected,
+                            "unexpected value at index {index}"
+                        );
                     }
                 }
 
@@ -256,7 +264,9 @@ fn fuzz(input: FuzzInput) {
                             .map(|(section, bitmap)| (*section, bitmap))
                             .collect();
                         let new_ordinal = Ordinal::<_, FixedBytes<32>>::init(
-                            context.child("ordinal").with_attribute("instance", restarts),
+                            context
+                                .child("ordinal")
+                                .with_attribute("instance", restarts),
                             cfg.clone(),
                             Some(bits),
                         )
@@ -265,10 +275,14 @@ fn fuzz(input: FuzzInput) {
 
                         // A late put below the boundary must leave the original value intact.
                         for (&index, value) in &retained {
-                            let actual = new_ordinal.get(index).await.expect("failed to read ordinal");
+                            let actual = new_ordinal
+                                .get(index)
+                                .await
+                                .expect("failed to read ordinal");
                             let expected = committed(&index).then_some(value);
                             assert_eq!(
-                                actual.as_ref(), expected,
+                                actual.as_ref(),
+                                expected,
                                 "unexpected value after reopening index {index}",
                             );
                         }
