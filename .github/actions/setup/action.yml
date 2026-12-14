@@ -229,11 +229,12 @@ runs:
         # key in the remote first, which takes over a minute, so the shim skips it.
         printf '#!/bin/sh\nif [ "$1" = sync ] && [ "$2" = --push ]; then exit 0; fi\nexec env -u GITHUB_ACTIONS "%s" "$@"\n' "$real" >"$shim/kache"
         chmod +x "$shim/kache"
-        "$shim/kache" daemon stop >/dev/null
-        "$shim/kache" daemon start >/dev/null
-        # Later steps, and the action's post step, run kache through the shim.
+        # Register the shim before restarting the daemon so the action's post step still skips
+        # `kache sync --push` if the restart fails under continue-on-error.
         echo "$shim" >> "$GITHUB_PATH"
         echo "RUSTC_WRAPPER=$shim/kache" >> "$GITHUB_ENV"
+        "$shim/kache" daemon stop >/dev/null
+        "$shim/kache" daemon start >/dev/null
         mode="$("$shim/kache" doctor --json 2>/dev/null | jq -r '.checks[]? | select(.label == "Remote writes") | .detail')"
         echo "Remote writes: $mode"
         if [ "$mode" != "read-write" ]; then

@@ -9,6 +9,7 @@ use crate::X86V4C;
 pub struct EmulatedX86V4C;
 
 super::common::impl_common!(EmulatedX86V4C, 64, 32, 16, 8, x86_v4c);
+super::common::impl_clmul!(EmulatedX86V4C);
 
 impl X86V4C for EmulatedX86V4C {
     #[inline]

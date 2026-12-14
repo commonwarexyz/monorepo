@@ -162,7 +162,7 @@ mod tests {
     }
 
     impl Buffer<TestVariant> for TestBuffer {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
         async fn find_by_digest(&self, _digest: Digest) -> Option<Digested<TestBlock>> {
             None

@@ -15,7 +15,7 @@ use commonware_cryptography::{
 };
 use libfuzzer_sys::fuzz_target;
 
-type Ed25519Scheme = ed25519::Scheme;
+type Ed25519Scheme = ed25519::Scheme<PublicKey>;
 type Bls12381MultisigMinPk = bls12381_multisig::Scheme<PublicKey, MinPk>;
 type Bls12381MultisigMinSig = bls12381_multisig::Scheme<PublicKey, MinSig>;
 type ThresholdSchemeMinPk = bls12381_threshold_vrf::Scheme<PublicKey, MinPk>;
