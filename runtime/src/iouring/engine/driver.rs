@@ -1138,11 +1138,13 @@ pub mod tests {
                 },
                 sys::tests::{cq_entries, fail_next_enter, last_enter, set_dropped_completions},
             },
+            operation::Operation,
+            sched::local::{Local, Scope},
             wheel::BUDGET,
         },
         storage::{hold::Hold, iouring::open::Shared},
     };
-    use commonware_utils::{NZU32, NZUsize, TestRng, channel::oneshot};
+    use commonware_utils::{NZU32, NZUsize, TestRng, channel::oneshot, sync::Mutex};
     use rand::RngExt as _;
     use std::{
         cell::{Cell, RefCell},
@@ -1154,6 +1156,7 @@ pub mod tests {
         },
         panic::{AssertUnwindSafe, catch_unwind},
         path::PathBuf,
+        rc::Rc,
         sync::Arc,
         task::Wake,
         thread,
@@ -3362,6 +3365,68 @@ pub mod tests {
             // The drop kept no handle, so the word can be freed.
             assert_eq!(handles(&parker), handles_without_driver);
         }
+    }
+
+    /// Cleanup destroys the driver it has taken while the worker is still
+    /// installed. A subscriber to the warning of a failed cancel can then drop
+    /// an operation of that worker, whose release finds nothing to release.
+    #[test]
+    fn test_cancel_warning_can_drop_an_operation_after_retirement() {
+        /// A tracing layer that drops the held operation on the first event.
+        struct Release(Arc<Mutex<Option<Operation>>>);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Release {
+            fn on_event(
+                &self,
+                _: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let operation = self.0.lock().take().unwrap();
+                assert!(!Local::current().unwrap().borrow().has_driver());
+                drop(operation);
+            }
+        }
+
+        // A park with a short deadline leaves its ring wait queued.
+        let parker = Parker::new();
+        let local = Local::new(&parker, NZU32!(128), NZU32!(128), None).unwrap();
+        let owner = Rc::new(RefCell::new(local));
+        let _scope = Scope::install(owner.clone());
+        assert!(
+            owner
+                .borrow_mut()
+                .park(&parker, 0, Some(Instant::now() + Duration::from_millis(2)))
+                .unwrap()
+        );
+
+        // An unstaged receive holds the identity of this worker.
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let operation = Operation::register(recv(socket, 1, None));
+
+        // Close the worker as cleanup does. No request remains.
+        owner.borrow_mut().begin_closing();
+        assert!(owner.borrow().mailbox().close().is_empty());
+        assert_eq!(owner.borrow_mut().close_io(), 0);
+
+        // Run the callbacks that closing produced.
+        let mut deferred = Deferred::default();
+        owner.borrow_mut().swap_deferred(&mut deferred);
+        drop(deferred);
+
+        // Take the driver as cleanup does, and fail the cancel of its ring wait
+        // when it is destroyed.
+        let driver = owner.borrow_mut().take_driver().unwrap();
+        let _fault = inject(&driver, Fault::FailCancel);
+
+        // Destroy the driver with the worker still installed. A subscriber to
+        // the warning of the failed cancel drops the operation.
+        let held = Arc::new(Mutex::new(Some(operation)));
+        let subscriber = tracing_subscriber::registry().with(Release(held.clone()));
+        tracing::subscriber::with_default(subscriber, || drop(driver));
+        assert!(
+            held.lock().is_none(),
+            "the warning did not reach the subscriber"
+        );
     }
 
     /// A drop whose cancel fails keeps the word allocated before it reports
