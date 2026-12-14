@@ -73,6 +73,13 @@ pub mod committees {
         FnDsa => FnDsa,
         Rekeyed => FnDsa,
     );
+
+    impl<D: commonware_cryptography::Digest>
+        commonware_consensus::simplex::scheme::CertificateVerifier<D> for Verifier
+    {
+        #[commonware_macros::stability(ALPHA)]
+        const TRANSFERABLE: bool = true;
+    }
 }
 
 /// Who signs the certificates of an epoch: a certificate scheme over one set of validator keys.

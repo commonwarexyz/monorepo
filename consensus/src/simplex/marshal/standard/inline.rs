@@ -71,6 +71,7 @@ use crate::{
                 },
             },
         },
+        scheme::{CertificateVerifier, is_transferable},
         types::{Activity, CertificateActivity, Context},
     },
     types::{Epocher, Round},
@@ -484,7 +485,7 @@ where
                 // (the view exited via nullification or finalization), even though
                 // certification can still fire for a nullified view. That is
                 // deliberate: inline certification does not need the local app
-                // verdict (a notarization implies f+1 honest validators already
+                // verdict (a notarization implies at least one honest validator already
                 // verified), and the store still completes through the join.
                 let store = async {
                     if marshal.verified(round, block.clone()).await {
@@ -539,7 +540,7 @@ where
 impl<E, S, A, B, ES, N> CertifiableAutomaton for Inline<E, S, A, B, ES, N>
 where
     E: Spawner + Metrics + Clock,
-    S: Verifier,
+    S: CertificateVerifier<B::Digest>,
     A: Application<E, Block = B, Verifier = S, Context = Context<B::Digest, N>, Input = ()>,
     B: Block + Codec,
     ES: Epocher,
@@ -591,9 +592,12 @@ where
         // instead of freezing certify with a fresh fsync. A proposal still staged here is this
         // node's own proposal, so `verified_deferred` stores it and defers only its durable-sync
         // handle, which it delivers through the staged ack.
-        let task = self.gates.claim(round, digest, |block, ack| {
-            self.marshal.verified_deferred(round, block, ack)
-        });
+        let task = self.gates.claim_with(
+            round,
+            digest,
+            is_transferable::<B::Digest, S>(),
+            |block, ack| self.marshal.verified_deferred(round, block, ack),
+        );
 
         // `verify()` waits only on local broadcast delivery, so nudge a
         // round-bound notarized fetch that can unblock the existing waiter
@@ -634,11 +638,11 @@ where
 
                 // No local certification gate task (for example after an unclean restart):
                 // fetch the notarized block and persist it. A Byzantine leader can form a
-                // notarization after sending the proposal to only f+1 honest validators, so
+                // notarization after sending the proposal to a subset of honest validators, so
                 // the validators left without the block must fetch it here to certify and
                 // avoid getting stuck.
-                let block_rx =
-                    marshal.subscribe_by_digest(digest, DigestFallback::FetchByRound { round });
+                let block_rx = marshal
+                    .subscribe_by_commitment(digest, CommitmentFallback::FetchByRound { round });
                 let Some(block) =
                     await_block_subscription(&mut tx, block_rx, &digest, "certification").await
                 else {
@@ -752,7 +756,7 @@ mod tests {
     use commonware_codec::Codec;
     use commonware_cryptography::{
         Digested, Digestible, Hasher as _,
-        certificate::{ConstantProvider, Scheme, mocks::Fixture},
+        certificate::{ConstantProvider, mocks::Fixture},
         sha256::Sha256,
     };
     use commonware_macros::{select, test_traced};
@@ -765,7 +769,7 @@ mod tests {
     fn assert_non_certifiable_block_supported<E, S, A, B, ES>()
     where
         E: Spawner + Metrics + Clock,
-        S: Scheme,
+        S: crate::simplex::scheme::Scheme<B::Digest>,
         A: Application<
                 E,
                 Block = B,

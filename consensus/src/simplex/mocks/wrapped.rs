@@ -1,5 +1,8 @@
 use crate::{
-    simplex::elector::{self, Input, Terms},
+    simplex::{
+        elector::{self, Input, Terms},
+        scheme::CertificateVerifier,
+    },
     types::Round,
 };
 use bytes::Bytes;
@@ -334,6 +337,10 @@ where
     fn is_batchable() -> bool {
         S::is_batchable()
     }
+}
+
+impl<D: Digest, S: CertificateVerifier<D>> CertificateVerifier<D> for Scheme<S> {
+    const TRANSFERABLE: bool = S::TRANSFERABLE;
 }
 
 #[cfg(test)]

@@ -32,6 +32,15 @@ pub enum Start<S: Verifier, C: Digest, B> {
     /// or below the anchor. Durable progress above the anchor takes precedence on restart. The anchor height must be less than `u64::MAX`.
     Anchor(B),
     /// Start from a finalized commitment.
+    ///
+    /// With a transferable scheme, marshal verifies the finalization certificate before installing
+    /// the floor. With a non-transferable scheme, the floor is trusted and installed without
+    /// verification or a provider lookup, and marshal logs a warning. Callers must obtain the floor
+    /// from a trusted source such as operator configuration, because an untrusted floor can
+    /// redirect sync onto an arbitrary chain. If marshal lacks the floor's block, it waits until
+    /// the block becomes available or the pending floor is superseded. The floor's round must be
+    /// the block's true round, because a round that is too high permanently denies fetches below
+    /// it.
     Floor(Finalization<S, C>),
 }
 

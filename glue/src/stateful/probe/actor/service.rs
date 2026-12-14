@@ -85,7 +85,9 @@ where
                         continue;
                     }
                 };
-                if tag != wire::Tag::Request {
+                // A receipt of a non-transferable scheme convinces no reader, so answer no
+                // request.
+                if tag != wire::Tag::Request || !S::TRANSFERABLE {
                     continue;
                 }
                 let Some(finalization) = sample::latest_finalization(&self.marshal).await else {

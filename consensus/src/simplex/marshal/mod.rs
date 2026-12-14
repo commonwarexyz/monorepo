@@ -164,8 +164,8 @@
 //! The actor uses a combination of internal and external ([`store::Certificates`],
 //! [`store::Blocks`]) storage to store blocks and finalizations. Internal storage (prunable
 //! on-disk caches) is used for data that is only needed for a short period of time, such as
-//! unverified blocks or notarizations. External storage (archive backends) is used to persist
-//! finalized blocks and certificates.
+//! unverified blocks or, with a transferable scheme, notarizations. External storage (archive
+//! backends) is used to persist finalized blocks and certificates.
 //!
 //! Marshal stores finalized blocks from a configurable starting height (or, floor) onward.
 //! This allows for state sync from a specific height rather than from genesis. The floor
@@ -185,7 +185,9 @@
 //! epoch. The wrapper preserves each scheme's native certificate encoding with no tag byte, so
 //! marshal can read certificates stored or served by peers running the original schemes. It
 //! never signs, so each era's engine runs on its own scheme and marshal takes the engine's
-//! certificates through `report_certificate`.
+//! certificates through `report_certificate`. The application implements
+//! [`CertificateVerifier`](crate::simplex::scheme::CertificateVerifier) for the generated verifier
+//! and declares its transferability there.
 //!
 //! ```text
 //!   epochs         0..5                5..9                9..
@@ -247,7 +249,8 @@
 //!   its block is written, so at startup marshal restores the cached finalization of the highest
 //!   such block that has one. A finalization delivered by the resolver is not cached, and marshal
 //!   does not request one. Its block waits until its height is hinted again with
-//!   [`core::Mailbox::hint_finalized`] or a finalization at or above its height is stored.
+//!   [`core::Mailbox::hint_finalized`] (with a transferable scheme) or a finalization at or above
+//!   its height is stored.
 //!
 //! After a restart that follows an interrupted sync:
 //!
@@ -265,10 +268,44 @@
 //! never receive a finalization of its own. [`core::Mailbox::get_finalization`] can return `None`
 //! for such a block even after marshal delivers it.
 //!
+//! ## Certificate Transferability
+//!
+//! Each simplex [`CertificateVerifier`](crate::simplex::scheme::CertificateVerifier) declares
+//! through [`TRANSFERABLE`](crate::simplex::scheme::CertificateVerifier::TRANSFERABLE) whether a
+//! peer can verify its certificates without counting the votes itself. A verifier that sets
+//! `true` is transferable, and one that sets `false` is non-transferable. The text below uses
+//! the word scheme for any such verifier. Marshal trusts the certificates of local reports from
+//! consensus with both kinds of scheme. It requests, verifies and serves certificates from or to
+//! peers only with a transferable scheme. The schemes of [`crate::simplex::scheme`] are
+//! transferable.
+//!
+//! | Area | Transferable | Non-transferable |
+//! |---|---|---|
+//! | Local reports | Trusts without verifying; consensus notarizes at most one payload per view | Trusts without verifying; consensus can notarize and certify multiple payloads per view |
+//! | Sibling certification gates | `certify` drops other gates of the same round | Sibling gates of the same round stay live until claimed or pruned |
+//! | `CommitmentFallback::FetchByRound` and `hint_notarized` | Fetches `Key::Notarized { round }` (served once notarized) | Fetches `Key::Block(commitment)` with the same round bound (served by any peer holding the block) |
+//! | `DigestFallback::FetchByRound` | Fetches `Key::Notarized { round }` | Issues no network fetch and waits for local availability only |
+//! | Gap repair | Parent walkback plus up to `max_repair` parallel `Key::Finalized { height }` | Serial parent walkback via `Key::Block` only (`get_finalization` is `None` for walked ancestors, round floor holds until processed reaches head) |
+//! | Serving `Key::Finalized` / `Key::Notarized` | Serves both to peers | Answers both as unavailable without faulting the requester |
+//! | Notarizations archive | Keeps at most one notarization per round, and `certified` waits for its sync and the block's | Keeps none (no partition, write or sync), and `certified` waits for the block's sync alone |
+//! | `hint_finalized` | Issues targeted `Key::Finalized { height }` | Does nothing |
+//! | `Start::Floor` and `set_floor` | Verifies certificate via `provider.scoped(epoch)` (panics if invalid or missing) | Logs a warning and installs without verification or provider lookup (waits for a missing floor block until it becomes available or the pending floor is superseded, too-high round permanently denies fetches below it) |
+//! | `get_finalization` | Returns the stored finalization | Returns the stored finalization, which no peer can verify (`None` on walked ancestors) |
+//! | Stored block above every finalization | Released by `hint_finalized` or a later finalization | Released only by a later finalization or a floor |
+//!
+//! ### Epoch Boundaries
+//!
+//! With a non-transferable scheme, marshal cannot learn the finality of a height from peers. A
+//! lagging node learns that the last block of an epoch is final only from the consensus engine of
+//! that epoch, so an orchestrator must keep a finished epoch's engine and Marshal wrapper running
+//! (without pruning the boundary block) while peers may still need to cross that boundary. A node
+//! further behind than the oldest running epoch needs a trusted floor installed out of band via
+//! [`Start::Floor`] or [`core::Mailbox::set_floor`].
+//!
 //! ## Limitations and Future Work
 //!
 //! - Only works with [crate::simplex] rather than general consensus.
-//! - Assumes at-most one notarization per view, incompatible with some consensus protocols.
+//! - With a transferable scheme, assumes at most one notarization per view.
 //! - Uses [`broadcast::buffered`](`commonware_broadcast::buffered`) for broadcasting and receiving
 //!   uncertified blocks from the network.
 
@@ -298,6 +335,9 @@ mod conformance;
 
 #[cfg(test)]
 pub mod mocks;
+
+#[cfg(test)]
+mod transfer_tests;
 
 /// An identifier for a block request.
 pub enum Identifier<D: Digest> {

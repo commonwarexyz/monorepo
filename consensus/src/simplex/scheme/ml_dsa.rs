@@ -11,8 +11,16 @@
 //! Simplex requires a scheme to produce the same signature encoding every time it signs the same
 //! subject, and ML-DSA does so by using the deterministic variant of FIPS 204.
 
-use crate::simplex::{scheme::Namespace, types::Subject};
-use commonware_cryptography_ml_dsa::impl_certificate_ml_dsa;
-use commonware_utils::N3f1;
+use crate::simplex::{
+    scheme::{CertificateVerifier, Namespace},
+    types::Subject,
+};
+use commonware_cryptography::Digest;
+use commonware_cryptography_ml_dsa::{Variant, impl_certificate_ml_dsa};
+use commonware_utils::{Array, N3f1};
 
 impl_certificate_ml_dsa!(Subject<'a, D>, Namespace, N3f1);
+
+impl<D: Digest, N: Array, V: Variant> CertificateVerifier<D> for Scheme<N, V> {
+    const TRANSFERABLE: bool = true;
+}

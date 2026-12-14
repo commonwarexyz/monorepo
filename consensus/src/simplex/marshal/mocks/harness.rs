@@ -7949,6 +7949,10 @@ pub mod both {
 /// Holds the certificates of [S] and [S2].
 pub type Both = both::Verifier;
 
+impl<C: commonware_cryptography::Digest> crate::simplex::scheme::CertificateVerifier<C> for Both {
+    const TRANSFERABLE: bool = true;
+}
+
 /// Longest a scheme change case waits for marshal to deliver the blocks below an announced tip.
 ///
 /// Repair fetches the missing blocks in round trips over [LINK], and a case repairs fewer than

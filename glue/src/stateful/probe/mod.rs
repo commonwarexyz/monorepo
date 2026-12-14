@@ -22,6 +22,12 @@
 //! _Callers that need a floor must keep a subscription alive until it resolves, and should attach a
 //! marshal only after consuming the floor._
 //!
+//! With a non-transferable scheme (see
+//! [`CertificateVerifier::TRANSFERABLE`](commonware_consensus::simplex::scheme::CertificateVerifier::TRANSFERABLE)),
+//! no reply can verify, so the probe selects no floor. Every subscription closes without
+//! resolving, discovery sends no request and skips every message, and service answers no request.
+//! A node that needs a floor configures one out of band.
+//!
 //! # Protocol
 //!
 //! ## Solicit
@@ -195,7 +201,10 @@ mod test {
                 resolver::p2p as marshal_resolver,
                 standard::Standard,
             },
-            mocks::scheme::{self as scheme_mocks, Scheme as MockScheme},
+            mocks::{
+                receipt,
+                scheme::{self as scheme_mocks, Scheme as MockScheme},
+            },
             types::{Activity, Context as SimplexContext, Finalization, Finalize, Proposal},
         },
         types::{Epoch, FixedEpocher, Height, Round, View, ViewDelta},
@@ -211,13 +220,13 @@ mod test {
     };
     use commonware_macros::test_collect_traces;
     use commonware_p2p::{
-        Recipients, Sender as _,
+        Receiver as _, Recipients, Sender as _,
         simulated::{Config as SimConfig, Link, Network, Oracle, Sender},
     };
     use commonware_parallel::{Sequential, Strategy};
     use commonware_runtime::{
-        Clock, Handle, Metrics, Quota, Runner as _, Supervisor, buffer::paged::CacheRef,
-        deterministic, telemetry::traces::collector::TraceStorage,
+        Clock, Handle, Metrics, Quota, Runner as _, Spawner as _, Supervisor,
+        buffer::paged::CacheRef, deterministic, telemetry::traces::collector::TraceStorage,
     };
     use commonware_storage::archive::immutable;
     use commonware_utils::{
@@ -450,6 +459,13 @@ mod test {
         }
     }
 
+    impl<D: commonware_cryptography::Digest>
+        commonware_consensus::simplex::scheme::CertificateVerifier<D> for MaybeEnumerableScheme
+    {
+        const TRANSFERABLE: bool =
+            <Scheme as commonware_consensus::simplex::scheme::CertificateVerifier<D>>::TRANSFERABLE;
+    }
+
     impl certificate::Roster for MaybeEnumerableScheme {
         type Name = ed25519::PublicKey;
 
@@ -655,31 +671,7 @@ mod test {
                 ..
             } = scheme_mocks::fixture(&mut rng, NAMESPACE, n);
 
-            // Simulated network with all participants tracked in a single peer set.
-            let (network, oracle) = Network::new_with_peers(
-                context.child("network"),
-                SimConfig {
-                    max_size: 1024 * 1024,
-                    max_peers_per_set: NZUsize!(participants.len()),
-                    disconnect_on_block: true,
-                    tracked_peer_sets: NZUsize!(1),
-                },
-                participants.clone(),
-            )
-            .await;
-            let network = network.start();
-
-            // All-to-all links so every node can reach every other node.
-            for a in &participants {
-                for b in &participants {
-                    if a != b {
-                        oracle
-                            .add_link(a.clone(), b.clone(), LINK)
-                            .await
-                            .expect("failed to add link");
-                    }
-                }
-            }
+            let (oracle, network) = start_network(context, &participants).await;
 
             let genesis = Block::new(0, 0);
             let mut nodes = Vec::with_capacity(n as usize);
@@ -690,67 +682,16 @@ mod test {
                 let page_cache = CacheRef::new(NZU16!(1024), NZUsize!(10));
                 let control = oracle.control(public_key.clone());
 
-                // Marshal backfill resolver.
-                let backfill = control
-                    .register(BACKFILL_CHANNEL, TEST_QUOTA)
-                    .await
-                    .expect("failed to register backfill channel");
-                let resolver = marshal_resolver::init(
-                    node_ctx.child("marshal_resolver"),
-                    marshal_resolver::Config {
-                        name: public_key.clone(),
-                        peer_provider: oracle.manager(),
-                        blocker: oracle.control(public_key.clone()),
-                        mailbox_size: NZUsize!(100),
-                        fetch_timeout: NZDuration!(Duration::from_secs(2)),
-                        fetch_retry_delay: Duration::from_millis(100),
-                        priority_requests: false,
-                        priority_responses: false,
-                    },
-                    backfill,
-                );
-
-                // Marshal storage archives.
-                let finalizations_by_height = immutable::Archive::init(
-                    node_ctx.child("finalizations_by_height"),
-                    archive_config(&partition_prefix, "finalizations", page_cache.clone()),
-                )
-                .await
-                .expect("failed to init finalizations archive");
-                let finalized_blocks = immutable::Archive::init(
-                    node_ctx.child("finalized_blocks"),
-                    archive_config(&partition_prefix, "blocks", page_cache.clone()),
-                )
-                .await
-                .expect("failed to init blocks archive");
-
-                // Marshal actor (unbuffered: blocks arrive via `proposed`/resolver, not a buffer).
-                let marshal_config = marshal::Config {
-                    provider: ConstantProvider::new(scheme.clone()),
-                    epocher: FixedEpocher::new(EPOCH_LENGTH),
-                    start: Start::Genesis(digested(genesis.clone())),
-                    partition_prefix: partition_prefix.clone(),
-                    mailbox_size: NZUsize!(100),
-                    view_retention: ViewDelta::new(10),
-                    prunable_items_per_section: NZU64!(10),
+                let (marshal_mailbox, marshal_handle) = start_marshal(
+                    &node_ctx,
+                    &oracle,
+                    public_key,
+                    scheme.clone(),
+                    &partition_prefix,
                     page_cache,
-                    replay_buffer: NZUsize!(2048),
-                    key_write_buffer: NZUsize!(2048),
-                    value_write_buffer: NZUsize!(2048),
-                    block_codec_config: (),
-                    max_repair: NZUsize!(10),
-                    max_pending_acks: NZUsize!(1),
-                    strategy: Sequential,
-                };
-                let (marshal_actor, marshal_mailbox, _) =
-                    MarshalActor::<_, Variant, _, _, _, _, _>::init(
-                        node_ctx.child("marshal"),
-                        finalizations_by_height,
-                        finalized_blocks,
-                        marshal_config,
-                    )
-                    .await;
-                let marshal_handle = marshal_actor.start_unbuffered(NoopReporter, resolver);
+                    genesis.clone(),
+                )
+                .await;
 
                 // Probe.
                 let probe_network = control
@@ -839,6 +780,123 @@ mod test {
         }
     }
 
+    /// Starts a simulated network with `participants` tracked in a single peer set and a link
+    /// between every pair, so every node can reach every other node.
+    async fn start_network(
+        context: &deterministic::Context,
+        participants: &[ed25519::PublicKey],
+    ) -> (
+        Oracle<ed25519::PublicKey, deterministic::Context>,
+        Handle<()>,
+    ) {
+        let (network, oracle) = Network::new_with_peers(
+            context.child("network"),
+            SimConfig {
+                max_size: 1024 * 1024,
+                max_peers_per_set: NZUsize!(participants.len()),
+                disconnect_on_block: true,
+                tracked_peer_sets: NZUsize!(1),
+            },
+            participants.to_vec(),
+        )
+        .await;
+        let network = network.start();
+        for a in participants {
+            for b in participants {
+                if a != b {
+                    oracle
+                        .add_link(a.clone(), b.clone(), LINK)
+                        .await
+                        .expect("failed to add link");
+                }
+            }
+        }
+        (oracle, network)
+    }
+
+    /// Starts an unbuffered marshal actor for `scheme`, seeded with only `genesis`, with its
+    /// backfill resolver on `public_key`'s backfill channel.
+    async fn start_marshal<S>(
+        context: &deterministic::Context,
+        oracle: &Oracle<ed25519::PublicKey, deterministic::Context>,
+        public_key: &ed25519::PublicKey,
+        scheme: S,
+        partition_prefix: &str,
+        page_cache: CacheRef,
+        genesis: Block,
+    ) -> (MarshalMailbox<S, Variant>, Handle<()>)
+    where
+        S: commonware_consensus::simplex::scheme::Scheme<Sha256Digest, Name = ed25519::PublicKey>
+            + certificate::UnboundedCodec,
+    {
+        let backfill = oracle
+            .control(public_key.clone())
+            .register(BACKFILL_CHANNEL, TEST_QUOTA)
+            .await
+            .expect("failed to register backfill channel");
+        let resolver = marshal_resolver::init(
+            context.child("marshal_resolver"),
+            marshal_resolver::Config {
+                name: public_key.clone(),
+                peer_provider: oracle.manager(),
+                blocker: oracle.control(public_key.clone()),
+                mailbox_size: NZUsize!(100),
+                fetch_timeout: NZDuration!(Duration::from_secs(2)),
+                fetch_retry_delay: Duration::from_millis(100),
+                priority_requests: false,
+                priority_responses: false,
+            },
+            backfill,
+        );
+
+        // Marshal storage archives.
+        let finalizations_by_height = immutable::Archive::init(
+            context.child("finalizations_by_height"),
+            archive_config(
+                partition_prefix,
+                "finalizations",
+                page_cache.clone(),
+                S::certificate_codec_config_unbounded(),
+            ),
+        )
+        .await
+        .expect("failed to init finalizations archive");
+        let finalized_blocks = immutable::Archive::init(
+            context.child("finalized_blocks"),
+            archive_config(partition_prefix, "blocks", page_cache.clone(), ()),
+        )
+        .await
+        .expect("failed to init blocks archive");
+
+        // Marshal actor (unbuffered: blocks arrive via `proposed`/resolver, not a buffer).
+        let marshal_config = marshal::Config {
+            provider: ConstantProvider::new(scheme),
+            epocher: FixedEpocher::new(EPOCH_LENGTH),
+            start: Start::Genesis(digested(genesis)),
+            partition_prefix: partition_prefix.to_string(),
+            mailbox_size: NZUsize!(100),
+            view_retention: ViewDelta::new(10),
+            prunable_items_per_section: NZU64!(10),
+            page_cache,
+            replay_buffer: NZUsize!(2048),
+            key_write_buffer: NZUsize!(2048),
+            value_write_buffer: NZUsize!(2048),
+            block_codec_config: (),
+            max_repair: NZUsize!(10),
+            max_pending_acks: NZUsize!(1),
+            strategy: Sequential,
+        };
+        let (marshal_actor, marshal_mailbox, _) = MarshalActor::<_, Variant, _, _, _, _, _>::init(
+            context.child("marshal"),
+            finalizations_by_height,
+            finalized_blocks,
+            marshal_config,
+        )
+        .await;
+        let handle = marshal_actor.start_unbuffered(NoopReporter, resolver);
+        (marshal_mailbox, handle)
+    }
+
     /// Builds an epoch-0 finalization. See [`build_finalization_at`].
     fn build_finalization(
         schemes: &[Scheme],
@@ -849,9 +907,9 @@ mod test {
     }
 
     /// Builds a finalization in `epoch` at `height` over a block whose digest is
-    /// `[digest_byte; 32]`, signed by `schemes`. Verifiable only against the matching verifier;
-    /// signing with a foreign scheme set yields a structurally valid but unverifiable
-    /// finalization.
+    /// `[digest_byte; 32]` from the finalize votes of `schemes`. It verifies only against the
+    /// matching verifier: votes of a foreign scheme set yield a structurally valid but unverifiable
+    /// finalization, and votes of the receipt mock yield a receipt that never verifies.
     fn build_finalization_at<S>(
         schemes: &[S],
         epoch: Epoch,
@@ -910,7 +968,12 @@ mod test {
     }
 
     /// Storage configuration for one of marshal's immutable archives.
-    fn archive_config(prefix: &str, name: &str, page_cache: CacheRef) -> immutable::Config<()> {
+    fn archive_config<C>(
+        prefix: &str,
+        name: &str,
+        page_cache: CacheRef,
+        codec_config: C,
+    ) -> immutable::Config<C> {
         immutable::Config {
             metadata_partition: format!("{prefix}-{name}-metadata"),
             freezer_table_partition: format!("{prefix}-{name}-freezer-table"),
@@ -924,7 +987,7 @@ mod test {
             freezer_value_compression: None,
             ordinal_partition: format!("{prefix}-{name}-ordinal"),
             items_per_section: NZU64!(10),
-            codec_config: (),
+            codec_config,
             replay_buffer: NZUsize!(2048),
             freezer_key_write_buffer: NZUsize!(2048),
             freezer_value_write_buffer: NZUsize!(2048),
@@ -1798,6 +1861,213 @@ mod test {
             );
             let blocked = harness.oracle.blocked().await.unwrap();
             assert!(blocked.is_empty(), "no peer should be blocked");
+        });
+    }
+
+    type Receipt = receipt::Scheme;
+
+    /// A probe of the receipt mock over the simulated network.
+    type ReceiptProbe = Probe<
+        deterministic::Context,
+        Receipt,
+        ConstantProvider<Receipt, Epoch>,
+        Variant,
+        Sequential,
+        ed25519::PublicKey,
+        commonware_p2p::simulated::Control<ed25519::PublicKey, deterministic::Context>,
+    >;
+
+    /// Creates a probe of the receipt mock for `scheme` at `public_key`.
+    fn receipt_probe(
+        context: &deterministic::Context,
+        oracle: &Oracle<ed25519::PublicKey, deterministic::Context>,
+        public_key: &ed25519::PublicKey,
+        scheme: Receipt,
+    ) -> (ReceiptProbe, Mailbox<Receipt, Variant>) {
+        Probe::new(Config {
+            context: context.child("probe"),
+            provider: ConstantProvider::new(scheme),
+            strategy: Sequential,
+            mailbox_size: NZUsize!(100),
+            blocker: oracle.control(public_key.clone()),
+            minimum_epoch: Epoch::zero(),
+            retry_timeout: NZDuration!(Duration::from_millis(100)),
+        })
+    }
+
+    /// Runs a raw peer on the probe channel of `public_key`. It sends `first` to `target` once,
+    /// then counts every message it receives and answers each with `reply`, if any. Returns the
+    /// count.
+    async fn raw_peer(
+        context: &deterministic::Context,
+        oracle: &Oracle<ed25519::PublicKey, deterministic::Context>,
+        public_key: &ed25519::PublicKey,
+        target: &ed25519::PublicKey,
+        first: Vec<u8>,
+        reply: Option<Vec<u8>>,
+    ) -> Arc<Mutex<usize>> {
+        let (mut sender, mut receiver) = oracle
+            .control(public_key.clone())
+            .register(PROBE_CHANNEL, TEST_QUOTA)
+            .await
+            .expect("failed to register probe channel");
+        sender.send(Recipients::One(target.clone()), first, false);
+        let received = Arc::new(Mutex::new(0));
+        let count = received.clone();
+        context.child("raw_peer").spawn(move |_| async move {
+            while let Ok((peer, _)) = receiver.recv().await {
+                *count.lock() += 1;
+                if let Some(reply) = &reply {
+                    sender.send(Recipients::One(peer), reply.clone(), false);
+                }
+            }
+        });
+        received
+    }
+
+    /// With a non-transferable scheme, discovery selects no floor. Three peers answer every message
+    /// with a receipt finalization. Two of them also send one unsolicited, and the third first
+    /// sends a message with an invalid tag. The subscription closes without resolving, the probe
+    /// blocks no peer, and it sends nothing. Fails if discovery selects a floor from replies it
+    /// cannot verify, decodes a message before it skips it (and blocks the sender of the invalid
+    /// tag), judges a receipt (and blocks its sender), or solicits peers.
+    #[test]
+    fn test_non_transferable_discovery_selects_no_floor() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|context| async move {
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = receipt::fixture(&mut test_rng(), NAMESPACE, 4);
+            let (oracle, _network) = start_network(&context, &participants).await;
+
+            let probe_network = oracle
+                .control(participants[0].clone())
+                .register(PROBE_CHANNEL, TEST_QUOTA)
+                .await
+                .expect("failed to register probe channel");
+            let (probe, mailbox) =
+                receipt_probe(&context, &oracle, &participants[0], schemes[0].clone());
+            let _probe = probe.start(probe_network);
+
+            let mut received = Vec::new();
+            for index in 1..=3u8 {
+                let (_, finalization) =
+                    build_finalization_at(&schemes[..3], Epoch::zero(), index.into(), index);
+                let response = finalization_bytes(finalization);
+                let first = if index == 3 {
+                    vec![0xFF]
+                } else {
+                    response.clone()
+                };
+                received.push(
+                    raw_peer(
+                        &context,
+                        &oracle,
+                        &participants[index as usize],
+                        &participants[0],
+                        first,
+                        Some(response),
+                    )
+                    .await,
+                );
+            }
+            let mut subscription = mailbox.subscribe();
+            context.sleep(Duration::from_secs(1)).await;
+
+            assert!(
+                matches!(
+                    subscription.try_recv(),
+                    Err(oneshot::error::TryRecvError::Closed)
+                ),
+                "the subscription must close without a floor"
+            );
+            let blocked = oracle.blocked().await.unwrap();
+            assert!(blocked.is_empty(), "no peer should be blocked: {blocked:?}");
+            for count in received {
+                assert_eq!(*count.lock(), 0, "the probe must send nothing");
+            }
+        });
+    }
+
+    /// With a non-transferable scheme, a probe in service answers no request, because a receipt
+    /// convinces no reader. Its marshal holds a receipt finalization, and the requester receives
+    /// nothing. The service still blocks the sender of a message with an invalid tag. Fails if the
+    /// service sends that finalization or skips the tag check.
+    #[test]
+    fn test_non_transferable_service_sends_no_reply() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|context| async move {
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = receipt::fixture(&mut test_rng(), NAMESPACE, 4);
+            let (oracle, _network) = start_network(&context, &participants).await;
+
+            // Node 1 serves from a marshal that holds a receipt finalization.
+            let (mut marshal, _marshal) = start_marshal(
+                &context,
+                &oracle,
+                &participants[1],
+                schemes[1].clone(),
+                "node-1",
+                CacheRef::new(NZU16!(1024), NZUsize!(10)),
+                Block::new(0, 0),
+            )
+            .await;
+            let (block, finalization) = build_finalization_at(&schemes[..3], Epoch::zero(), 1, 1);
+            assert!(
+                marshal
+                    .verified(finalization.proposal.round, digested(block))
+                    .await
+            );
+            let _ = marshal.report(Activity::Finalization(finalization));
+            while super::sample::latest_finalization(&marshal).await.is_none() {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            let probe_network = oracle
+                .control(participants[1].clone())
+                .register(PROBE_CHANNEL, TEST_QUOTA)
+                .await
+                .expect("failed to register probe channel");
+            let (probe, mailbox) =
+                receipt_probe(&context, &oracle, &participants[1], schemes[1].clone());
+            mailbox.attach(marshal);
+            let _probe = probe.start(probe_network);
+
+            // Node 0 requests node 1's latest finalization.
+            let received = raw_peer(
+                &context,
+                &oracle,
+                &participants[0],
+                &participants[1],
+                wire::Message::<Receipt, Variant>::Request.encode().to_vec(),
+                None,
+            )
+            .await;
+            context.sleep(Duration::from_millis(100)).await;
+
+            // Node 2 sends a message with an invalid tag.
+            raw_peer(
+                &context,
+                &oracle,
+                &participants[2],
+                &participants[1],
+                vec![0xFF],
+                None,
+            )
+            .await;
+            context.sleep(Duration::from_secs(1)).await;
+
+            assert_eq!(*received.lock(), 0, "the service must not reply");
+            let blocked = oracle.blocked().await.unwrap();
+            assert_eq!(
+                blocked,
+                vec![(participants[1].clone(), participants[2].clone())],
+                "only the sender of the invalid tag should be blocked"
+            );
         });
     }
 }

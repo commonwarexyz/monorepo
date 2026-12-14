@@ -8,13 +8,21 @@
 //! Ed25519 benefits from batch verification, so the batcher defers vote verification to check
 //! signatures in batches.
 
-use crate::simplex::{scheme::Namespace, types::Subject};
-use commonware_cryptography::impl_certificate_ed25519;
+use crate::simplex::{
+    scheme::{CertificateVerifier, Namespace},
+    types::Subject,
+};
+use commonware_cryptography::{Digest, impl_certificate_ed25519};
 #[cfg(test)]
 use commonware_cryptography::{certificate::mocks::Fixture, ed25519::PublicKey};
-use commonware_utils::N3f1;
+use commonware_utils::{Array, N3f1};
 
 impl_certificate_ed25519!(Subject<'a, D>, Namespace, N3f1);
+
+impl<D: Digest, N: Array> CertificateVerifier<D> for Scheme<N> {
+    #[commonware_macros::stability(ALPHA)]
+    const TRANSFERABLE: bool = true;
+}
 
 /// Returns participant zero as a non-signing member of the fixture's committee.
 #[cfg(test)]
