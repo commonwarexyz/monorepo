@@ -198,6 +198,42 @@ impl<P: Clone + Ord + Debug, M: Buf> Scheduler<P, M> {
         self.cut_links(now, [(origin.clone(), recipient.clone())]);
     }
 
+    /// Cancels one pipe without changing the order of surviving sibling traffic.
+    /// The fabric drains due arrivals before closing the pipe.
+    pub(crate) fn cancel(&mut self, now: SystemTime, origin: &P, recipient: &P, tag: u64) {
+        self.assert_settled(now);
+        let key = (origin.clone(), recipient.clone());
+        if let Some(queue) = self.arrivals.get_mut(&key) {
+            let head = queue.front().expect("arrival queue has a head");
+            self.heads.remove(&(head.at, head.order, key.clone()));
+            queue.retain(|arrival| arrival.tag != tag);
+            self.schedule_head(&key, now);
+        }
+
+        // Remove matching waiting items from both priority queues while preserving siblings.
+        if let Entry::Occupied(mut backlog) = self.queued.entry(key.clone()) {
+            let Backlog { high, low } = backlog.get_mut();
+            high.retain(|entry| entry.tag != tag);
+            low.retain(|entry| entry.tag != tag);
+            if high.is_empty() && low.is_empty() {
+                backlog.remove();
+            }
+        }
+
+        let active_matches = self
+            .active_flows
+            .get(&key)
+            .is_some_and(|meta| meta.item.tag == tag);
+        if active_matches {
+            self.active_flows.remove(&key);
+
+            // A socket follower carries bytes and shares the canceled transfer's
+            // caps. It cannot finish at the instant it starts.
+            let _ = self.stage_next(origin.clone(), recipient.clone());
+            self.redistribute(now);
+        }
+    }
+
     /// Ends every directed link matching `predicate` in a single allocation pass.
     pub(crate) fn disconnect_where<F>(&mut self, now: SystemTime, predicate: F)
     where
@@ -228,6 +264,13 @@ impl<P: Clone + Ord + Debug, M: Buf> Scheduler<P, M> {
         if removed_active {
             self.redistribute(now);
         }
+    }
+
+    /// Returns an iterator over all configured `(node, egress_cap, ingress_cap)` limits.
+    pub(crate) fn limits(&self) -> impl Iterator<Item = (&P, Option<usize>, Option<usize>)> {
+        self.bandwidth_caps
+            .iter()
+            .map(|(node, bw)| (node, bw.egress, bw.ingress))
     }
 
     /// Returns whether `(origin, recipient)` is unconstrained by both egress and ingress caps
@@ -884,6 +927,32 @@ mod tests {
             assert_eq!(c.tag, i as u64);
             assert_arrival(&mut sched, t(100), i as u64);
         }
+        assert!(sched.next_bandwidth_event.is_none());
+    }
+
+    #[test]
+    fn cancel_and_disconnect_preserve_unaffected_flows() {
+        let mut sched = Scheduler::new();
+        let t0 = t(0);
+        let _ = sched.limit(t0, &1u32, Some(100), None);
+        assert_eq!(
+            sched.limits().collect::<Vec<_>>(),
+            vec![(&1u32, Some(100), None)]
+        );
+
+        let _ = sched.enqueue(t0, 1u32, 2u32, item(1, 100, Duration::ZERO));
+        let _ = sched.enqueue(t0, 1u32, 2u32, item(2, 100, Duration::ZERO));
+        let _ = sched.enqueue(t0, 1u32, 3u32, item(3, 100, Duration::ZERO));
+
+        // Cancel the active item and start its waiting follower.
+        sched.cancel(t0, &1, &2, 1);
+
+        // Disconnecting (1, 3) gives the follower on (1, 2) the full 100 B/s.
+        sched.disconnect_where(t0, |o, r| *o == 1 && *r == 3);
+        assert_eq!(sched.next_bandwidth_event, Some(t(1000)));
+        let done = sched.advance(t(1000));
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].tag, 2);
         assert!(sched.next_bandwidth_event.is_none());
     }
 }
