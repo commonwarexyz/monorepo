@@ -428,6 +428,12 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     ///
     /// The count is read without verifying the certificate. Only a full role supplies `da`.
     fn da_signers(da: Option<&Self::Da>, certificate: &DaCertificateOf<Self>) -> Option<usize>;
+
+    /// Writes a stable, domain-unique identifier for this signature suite into `hasher`.
+    ///
+    /// Implementations must feed fixed protocol constants rather than Rust type names so suite
+    /// commitments are portable across compilers and builds.
+    fn write_suite_id(hasher: &mut sha256::Sha256);
 }
 
 /// A locally verified message that can stand in for part of a batch-verified artifact.

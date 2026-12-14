@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     multimmit::{
-        config::ProposalPolicy,
+        config::{EpochState, ProposalPolicy},
         scheme::Scheme,
         types::{
             Anchor, BlockRef, ChainProposal, ClosingReport, DigestedLeader, Extension, LeaderBlock,
@@ -197,33 +197,34 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
     // nothing once a higher certified base has displaced it.
     fn closing_reports(&self, leader: &LeaderBlock<S, D>) -> Result<Bytes, ChainError> {
         let mut reports = Vec::new();
-        if let Some(opening) = &self.opening
-            && opening.selected().is_none()
-        {
-            // During opening, before adoption, no DA work is authorized and the voter inherits
-            // tips from the leader's named candidate rather than its local preference.
-            let id = leader.predecessor().ok_or(ChainError::Context)?;
-            let genesis = opening.genesis(id).ok_or(ChainError::Context)?;
-            for chain in self.config.chain_ids() {
-                if !self.payment_chain(chain) {
-                    continue;
+        let expected_predecessor = match &self.epoch_state {
+            EpochState::Adopted(active) => active.checkpoint.predecessor(),
+            EpochState::Root => None,
+            EpochState::Opening(opening) => {
+                // During opening, before adoption, no DA work is authorized and the voter inherits
+                // tips from the leader's named candidate rather than its local preference.
+                let id = leader.predecessor().ok_or(ChainError::Context)?;
+                let genesis = opening.genesis(id).ok_or(ChainError::Context)?;
+                for chain in self.config.chain_ids() {
+                    if !self.payment_chain(chain) {
+                        continue;
+                    }
+                    let state = &self.da.chains[chain.index()];
+                    if state.certified.values().any(|c| c.certificate.is_some())
+                        || !state.local_da_votes.is_empty()
+                    {
+                        return Err(ChainError::Context);
+                    }
+                    let tip = *genesis.tip(chain).ok_or(ChainError::Context)?;
+                    let window = self.chain_limits(chain)?.pipeline_window() as usize;
+                    reports.push(
+                        PaymentReport::new(ReportBase::Inherited(tip), Vec::new(), window)
+                            .map_err(|_| ChainError::Context)?,
+                    );
                 }
-                let state = &self.da.chains[chain.index()];
-                if state.certified.values().any(|c| c.certificate.is_some())
-                    || !state.local_da_votes.is_empty()
-                {
-                    return Err(ChainError::Context);
-                }
-                let tip = *genesis.tip(chain).ok_or(ChainError::Context)?;
-                let window = self.chain_limits(chain)?.pipeline_window() as usize;
-                reports.push(
-                    PaymentReport::new(ReportBase::Inherited(tip), Vec::new(), window)
-                        .map_err(|_| ChainError::Context)?,
-                );
+                return Ok(ClosingReport::<S, D>::new(reports).encode());
             }
-            return Ok(ClosingReport::<S, D>::new(reports).encode());
-        }
-        let expected_predecessor = self.opening.as_ref().and_then(|opening| opening.selected());
+        };
         if leader.predecessor() != expected_predecessor {
             return Err(ChainError::Context);
         }

@@ -351,6 +351,11 @@ impl Scheme for Counting {
     fn da_signers(_: Option<&Self::Da>, certificate: &DaCertificateOf<Self>) -> Option<usize> {
         Some(certificate.signers().count())
     }
+
+    fn write_suite_id(hasher: &mut commonware_cryptography::Sha256) {
+        use commonware_cryptography::Hasher as _;
+        hasher.update(b"counting_ed25519");
+    }
 }
 
 impl Suite for Counting {
@@ -371,7 +376,7 @@ impl Suite for Counting {
         let signers = network_keys
             .iter()
             .map(|key| {
-                Generic::new(
+                Generic::from_identities(
                     parameters,
                     Counted::new(
                         ed25519_suite::ordinary::Scheme::signer(
@@ -401,7 +406,7 @@ impl Suite for Counting {
                 .unwrap()
             })
             .collect();
-        let verifier = Generic::new(
+        let verifier = Generic::from_identities(
             parameters,
             Counted::new(ed25519_suite::ordinary::Scheme::verifier(
                 namespace,

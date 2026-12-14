@@ -26,6 +26,7 @@ pub(crate) use profile::{
     Profile, RETRY_CEILING_VIEWS, ResourceLimits, Role, VERIFIED_BLOCKS_PER_HEIGHT,
     max_outbox_effects,
 };
+pub(crate) use protocol::EpochState;
 pub use protocol::{LeaderSchedule, Parameters, Protocol};
 use std::time::Duration;
 
