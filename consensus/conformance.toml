@@ -2,6 +2,10 @@
 hash = "29cea2b644248bfa021a4bc7df9fd467ce3335510f85ff42a25df0974b93d70c"
 n_cases = 128
 
+["commonware_consensus::multimmit::epoch::tests::conformance::EpochBoundary"]
+hash = "bf6e075bb79fde96a98653cba6ea902b8657cfbd89aed86b6700325f0012962c"
+n_cases = 4
+
 ["commonware_consensus::multimmit::machine::durability::codec::tests::SnapshotMinPkConformance"]
 hash = "5bfab249377d3b8080a521f446406245cac9bc78d615e73c759b3fc877d8d384"
 n_cases = 128
@@ -11,7 +15,7 @@ hash = "379995b4bc3bef16f53780540cec9a04a3969dbcb4634a0516cd5c98203010ac"
 n_cases = 128
 
 ["commonware_consensus::multimmit::marshal::store::blocks::tests::conformance::RowConformance"]
-hash = "1186d3b0184572bf345487410ef413047bf5aea35f2f2dbc2c9dc7c91038b4fd"
+hash = "842f8ecf0e2b05a98339acea6a3a3e7f7ea78c6cbbe98f268e7e74bcf1facddc"
 n_cases = 256
 
 ["commonware_consensus::multimmit::marshal::store::log::tests::conformance::ManifestConformance"]

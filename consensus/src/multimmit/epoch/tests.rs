@@ -23,8 +23,8 @@ use crate::{
         scheme::bls12381::Aggregate,
         types::{
             Activity, Anchor, BlockRef, ChainId, ChainProposal, DaCertificate, DigestedLeader,
-            Extension, LeaderBlock, Lqc, PathLimits, Position, TransactionBlockHeader, VoteBody,
-            genesis_tip_commitment,
+            Extension, LeaderBlock, Lqc, PathLimits, Position, TipRecord, TransactionBlockHeader,
+            VoteBody, genesis_history, genesis_tip_commitment,
         },
     },
     types::{Epoch, Height, Participant, Round, View},
@@ -77,6 +77,17 @@ pub(crate) fn configure<S: Fixture>(committee: &mut Committee<S>, protocol: Prot
 fn leader<S: Fixture>(c: &Committee<S>, view: u64) -> LeaderBlock<S, D> {
     let genesis = c.config.genesis();
     let chain = ChainId::new(0);
+    if c.codec().closing(View::new(view)) {
+        return LeaderBlock::closing::<Sha256>(
+            Round::new(c.config.epoch(), View::new(view)),
+            genesis.vqc(),
+            c.codec().successor.then_some(genesis.vqc()),
+            TipRecord::at_tips(genesis_history::<Sha256>(genesis), genesis.tips().to_vec())
+                .unwrap(),
+            c.codec(),
+        )
+        .unwrap();
+    }
     let base = Anchor::Tip(genesis.tips()[0]);
     LeaderBlock::with_predecessor(
         Round::new(c.config.epoch(), View::new(view)),

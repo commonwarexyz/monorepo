@@ -100,7 +100,7 @@ pub use generic::SignatureVerification;
 #[cfg(not(any(test, feature = "mocks", target_arch = "wasm32")))]
 pub(crate) use generic::SignatureVerification;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use generic::{CertificateVotes, DaRecoveryError};
+pub(crate) use generic::{BatchError, CertificateVotes, DaRecoveryError};
 pub use generic::{Error, Generic};
 
 const TRANSACTION_BLOCK_SUFFIX: &[u8] = b"_TRANSACTION_BLOCK";

@@ -16,7 +16,10 @@ use commonware_codec::Encode;
 use commonware_cryptography::{Digest, Hasher};
 use commonware_parallel::Strategy;
 use rand_core::CryptoRng;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// A boundary could not be verified or materialized.
 #[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
@@ -110,7 +113,7 @@ impl<D: Digest> Candidate<D> {
             payments.push(protocol.payment_chain(tip.chain()));
         }
 
-        let mut verified = std::collections::BTreeSet::new();
+        let mut verified = BTreeSet::new();
         let mut paths = BTreeMap::new();
         let mut coverage = BTreeMap::new();
         for (_, body) in votes.designated {
@@ -378,7 +381,7 @@ impl<D: Digest> Protocol<D> {
         {
             return Err(Error::Configuration);
         }
-        let mut used = std::collections::BTreeSet::new();
+        let mut used = BTreeSet::new();
         for source in sources.iter().flatten() {
             if !used.insert(*source) {
                 return Err(Error::Configuration);
@@ -427,6 +430,35 @@ impl<D: Digest> Protocol<D> {
             #[cfg(not(target_arch = "wasm32"))]
             imported: None,
         }))
+    }
+
+    /// Add acquired logs to an opening engine's held set. Preserve the
+    /// original proposal preference and every committee and slot assignment.
+    pub fn acquire(
+        mut self,
+        candidates: &[Arc<Candidate<D>>],
+        mut holds: impl FnMut(&Candidate<D>) -> bool,
+    ) -> Result<Self, Error> {
+        if !self.opening() || candidates.len() > self.codec_config().participants() {
+            return Err(Error::Configuration);
+        }
+        let prior = self.opening.take().ok_or(Error::Configuration)?;
+        let mut choices = vec![prior.prepared[&prior.preferred].0.clone()];
+        choices.extend(
+            prior
+                .prepared
+                .iter()
+                .filter(|(id, _)| **id != prior.preferred)
+                .map(|(_, (candidate, _))| candidate.clone()),
+        );
+        for candidate in candidates {
+            if prior.candidate(candidate.id()).is_none() {
+                choices.push(candidate.clone());
+            }
+        }
+        self.open_successor(&prior.sources, &choices, |candidate| {
+            prior.candidate(candidate.id()).is_some() || holds(candidate)
+        })
     }
 
     /// Activate the chosen log after durably recording its selection. Reopen

@@ -341,25 +341,6 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         if parent.child_history != Some(source.history) {
             return;
         }
-        // A frozen parent contributes no record. During selection its
-        // history still opens the corresponding candidate's genesis.
-        let parent = if parent.history == source.history {
-            let ParentProof::Vqc(proof) = &parent.proof else {
-                return;
-            };
-            let Some(base) = proof
-                .get()
-                .leader()
-                .predecessor()
-                .and_then(|id| self.parents.get(&id))
-                .filter(|base| base.child_history == Some(source.history))
-            else {
-                return;
-            };
-            base
-        } else {
-            parent
-        };
         let Ok(record) = parent.tip_record() else {
             return;
         };

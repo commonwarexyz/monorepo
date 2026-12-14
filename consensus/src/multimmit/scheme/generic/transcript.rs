@@ -32,6 +32,9 @@ where
     D: Digest,
     H: Hasher<Digest = D>,
 {
+    if !leader.valid_history::<H>() {
+        return Err(Error::Transcript);
+    }
     let leader = DigestedLeader::new::<H>(leader);
     let mut votes = CertificateVotes {
         leader: leader.digest(),
