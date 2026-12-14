@@ -81,7 +81,7 @@ use commonware_utils::{
     test_rng,
     vec::NonEmptyVec,
 };
-use futures::StreamExt;
+use futures::{FutureExt as _, StreamExt};
 use rand::{
     RngExt as _,
     seq::{IteratorRandom, SliceRandom},
@@ -91,6 +91,7 @@ use std::{
     collections::BTreeMap,
     future::Future,
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
+    panic::AssertUnwindSafe,
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
@@ -8652,16 +8653,11 @@ pub fn pending_anchor_without_block_clears_on_restart<H: TestHarness>() {
     });
 }
 
-/// A `Mailbox::set_anchor` that conflicts with the block stored at its height stops the actor
-/// before it records a pending anchor, so a restart keeps the earlier processed height instead of
-/// adopting the conflicting height.
-pub fn conflicting_set_anchor_keeps_processed_height<H: TestHarness>() {
-    const PREFIX: &str = "conflicting-set-anchor";
-    let runner = deterministic::Runner::new(
-        deterministic::Config::new()
-            .with_catch_panics(true)
-            .with_timeout(Some(Duration::from_secs(30))),
-    );
+/// A conflicting startup anchor must fail before recording a pending height that a later
+/// restart could mistake for processed progress.
+pub fn conflicting_start_anchor_keeps_processed_height<H: TestHarness>() {
+    const PREFIX: &str = "conflicting-start-anchor";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
     let ((provider, stored), checkpoint) = runner.start_and_recover(|context| async move {
         let Fixture { schemes, .. } = bls12381_threshold_vrf::fixture::<V, _>(
             &mut TestRng::new(1),
@@ -8690,29 +8686,31 @@ pub fn conflicting_set_anchor_keeps_processed_height<H: TestHarness>() {
         // Store a block above the processed genesis without a finalization.
         let seed = context.child("seed");
         seed_stores::<H, Prunable>(&seed, PREFIX, &[&genesis, &stored], &[]).await;
+        seed_processed_height(seed, PREFIX, Height::zero(), None).await;
+
+        // Only the commitment mismatch may stop startup.
         let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
-        let config = actor_config::<H>(PREFIX, provider.clone(), NZUsize!(1));
-        let application = Application::<H::ApplicationBlock>::default();
-        let marshal = start_actor::<H, _, _, _>(
-            &context,
+        let config = Config {
+            start: Start::Anchor(conflicting.into()),
+            ..actor_config::<H>(PREFIX, provider.clone(), NZUsize!(1))
+        };
+        let init = Actor::<_, H::Variant, _, _, _, _, _>::init(
+            context.child("actor"),
             certificates,
             blocks,
             config,
-            application.clone(),
-            None,
-        )
-        .await;
-        while marshal.mailbox.get_processed().await != Some(Processed::Block(Height::zero())) {
-            context.sleep(Duration::from_millis(10)).await;
-        }
-
-        // The conflicting anchor stops the actor without acknowledging it.
-        assert!(!marshal.mailbox.set_anchor(conflicting).await);
-        assert!(marshal.handle.await.is_err());
+        );
+        let Err(panic) = AssertUnwindSafe(init).catch_unwind().await else {
+            panic!("conflicting anchor must stop startup");
+        };
+        assert_eq!(
+            panic.downcast_ref::<String>().map(String::as_str),
+            Some("stored anchor block does not match configured anchor")
+        );
         (provider, stored)
     });
 
-    // Restart from Start::Genesis: processed height stays at genesis and the stored block is kept.
+    // Genesis remains processed and the stored block survives the failed startup.
     deterministic::Runner::from(checkpoint).start(move |context| async move {
         let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
         let config = actor_config::<H>(PREFIX, provider, NZUsize!(1));
@@ -8832,13 +8830,14 @@ pub fn genesis_restart_after_height_one_floor_stores_genesis<H: TestHarness>() {
     });
 }
 
-/// `Mailbox::set_anchor` stores a local anchor, advances the processed height and closed-epoch
-/// round floor without pruning earlier history, ignores stale anchors, and survives restarts.
-pub fn set_anchor_advances_floor_and_keeps_history<H: TestHarness>() {
-    const PREFIX: &str = "set-anchor-keeps-history";
+/// A startup anchor advances past a gap without pruning earlier finalized history.
+/// Equal and older anchors preserve that progress on subsequent starts.
+pub fn start_anchor_advances_floor_and_keeps_history<H: TestHarness>() {
+    const PREFIX: &str = "start-anchor-keeps-history";
     let runner = deterministic::Runner::timed(Duration::from_secs(30));
-    let ((provider, block_1, anchor_19, block_20), checkpoint) =
+    let ((provider, one, anchor_19, block_20, fin_20), mut checkpoint) =
         runner.start_and_recover(|context| async move {
+            // Seed the durable history through block one.
             let Fixture { schemes, .. } = bls12381_threshold_vrf::fixture::<V, _>(
                 &mut TestRng::new(1),
                 NAMESPACE,
@@ -8846,23 +8845,11 @@ pub fn set_anchor_advances_floor_and_keeps_history<H: TestHarness>() {
             );
             let provider = ConstantProvider::new(schemes[0].clone());
             let genesis = H::genesis_block(NUM_VALIDATORS as u16);
-            let block_1 = H::make_test_block(
-                H::digest(&genesis),
-                H::commitment(&genesis),
-                Height::new(1),
-                10,
-                NUM_VALIDATORS as u16,
-            );
-            let fin_1 = H::make_finalization(
-                Proposal::new(
-                    Round::new(Epoch::zero(), View::new(1)),
-                    View::zero(),
-                    H::commitment(&block_1),
-                ),
-                &schemes,
-                QUORUM,
-            );
+            let [one] = finalized_chain::<H, 1>(&schemes);
+            seed_stores::<H, Prunable>(&context, PREFIX, &[&genesis, &one.0], &[&one]).await;
+            seed_processed_height(context, PREFIX, H::height(&one.0), Some(one.1.round())).await;
 
+            // The trusted anchor skips heights 2 through 18. Its child starts epoch one.
             let anchor_height = Height::new(BLOCKS_PER_EPOCH.get() - 1);
             let anchor_19 = H::make_test_block(
                 Sha256::hash(&[b"external-18"]),
@@ -8888,114 +8875,89 @@ pub fn set_anchor_advances_floor_and_keeps_history<H: TestHarness>() {
                 QUORUM,
             );
 
-            let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
-            let config = actor_config::<H>(PREFIX, provider.clone(), NZUsize!(1));
-            let application = Application::<H::ApplicationBlock>::default();
-            let buffer = HeldBlocks::<H>::default();
-            buffer.insert(block_1.clone());
-            buffer.insert(block_20.clone());
-            let marshal = start_actor::<H, _, _, _>(
-                &context,
-                certificates,
-                blocks,
-                config,
-                application.clone(),
-                Some(buffer),
-            )
-            .await;
-
-            // Finalize and process height 1 in epoch 0.
-            let mut mailbox = marshal.mailbox.clone();
-            H::report_finalization(&mut mailbox, fin_1).await;
-            while marshal.mailbox.get_processed().await != Some(Processed::Block(Height::new(1))) {
-                context.sleep(Duration::from_millis(10)).await;
-            }
-
-            // Advance the anchor to height 19, skipping heights 2..=18 without pruning height 1.
-            assert!(marshal.mailbox.set_anchor(anchor_19.clone()).await);
-            assert_eq!(
-                marshal.mailbox.get_processed().await,
-                Some(Processed::Block(anchor_height))
-            );
-            assert!(marshal.mailbox.set_anchor(anchor_19.clone()).await);
-            assert!(marshal.mailbox.set_anchor(block_1.clone()).await);
-            assert_eq!(
-                marshal.mailbox.get_processed().await,
-                Some(Processed::Block(anchor_height))
-            );
-
-            // Height 1 and its finalization remain readable for late peers.
-            assert_eq!(
-                marshal
-                    .mailbox
-                    .get_block(Height::new(1))
-                    .await
-                    .expect("height 1 must not be pruned")
-                    .digest(),
-                H::digest(&block_1)
-            );
-            assert!(
-                marshal
-                    .mailbox
-                    .get_finalization(Height::new(1))
-                    .await
-                    .is_some()
-            );
-
-            // Epoch 0 is closed, so a notarized hint in epoch 0 for a block marshal does not hold
-            // issues no fetch.
-            let unknown = H::make_test_block(
-                Sha256::hash(&[b"unknown"]),
-                H::genesis_parent_commitment(NUM_VALIDATORS as u16),
-                Height::new(7),
-                70,
-                NUM_VALIDATORS as u16,
-            );
-            marshal.mailbox.hint_notarized(
-                Round::new(Epoch::zero(), View::new(50)),
-                H::commitment(&unknown),
-            );
-            assert_eq!(
-                marshal.mailbox.get_processed().await,
-                Some(Processed::Block(anchor_height))
-            );
-            assert!(marshal.resolver.fetches().is_empty());
-
-            // The same hint in the open epoch 1 issues a fetch.
-            let open_round = Round::new(Epoch::new(1), View::new(50));
-            marshal
-                .mailbox
-                .hint_notarized(open_round, H::commitment(&unknown));
-            assert_eq!(
-                marshal.mailbox.get_processed().await,
-                Some(Processed::Block(anchor_height))
-            );
-            assert!(
-                marshal
-                    .resolver
-                    .fetches()
-                    .iter()
-                    .any(|fetch| fetch.key == handler::Key::Notarized { round: open_round })
-            );
-
-            // Finalize height 20. Delivery skips 2..=19 and emits height 20 directly.
-            H::report_finalization(&mut mailbox, fin_20).await;
-            while marshal.mailbox.get_processed().await
-                != Some(Processed::Block(anchor_height.next()))
-            {
-                context.sleep(Duration::from_millis(10)).await;
-            }
-            assert_eq!(
-                application.blocks().keys().copied().collect::<Vec<_>>(),
-                vec![Height::zero(), Height::new(1), anchor_height.next()]
-            );
-
-            marshal.handle.abort();
-            let _ = marshal.handle.await;
-            (provider, block_1, anchor_19, block_20)
+            (provider, one, anchor_19, block_20, fin_20)
         });
 
-    // Restart from Start::Genesis: processed height stays at 20 and height 1 remains readable.
+    // Install the anchor, reopen at the same height, then reopen with an older anchor.
+    let anchor_height = H::height(&anchor_19);
+    for anchor in [&anchor_19, &anchor_19, &one.0] {
+        let (_, recovered) =
+            deterministic::Runner::from(checkpoint).start_and_recover(async |context| {
+                let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+                let config = Config {
+                    start: Start::Anchor(anchor.clone().into()),
+                    ..actor_config::<H>(PREFIX, provider.clone(), NZUsize!(1))
+                };
+                let application = Application::<H::ApplicationBlock>::default();
+                let buffer = HeldBlocks::<H>::default();
+                buffer.insert(block_20.clone());
+                let mut marshal = start_actor::<H, _, _, _>(
+                    &context,
+                    certificates,
+                    blocks,
+                    config,
+                    application.clone(),
+                    Some(buffer),
+                )
+                .await;
+                assert_eq!(
+                    marshal.mailbox.get_processed().await,
+                    Some(Processed::Block(anchor_height))
+                );
+                assert!(application.blocks().is_empty());
+                assert!(marshal.resolver.fetches().is_empty());
+
+                // Height 1 and its finalization remain readable for late peers.
+                assert_eq!(
+                    marshal
+                        .mailbox
+                        .get_block(Height::new(1))
+                        .await
+                        .expect("height 1 must not be pruned")
+                        .digest(),
+                    H::digest(&one.0)
+                );
+                assert_eq!(
+                    marshal
+                        .mailbox
+                        .get_finalization(Height::new(1))
+                        .await
+                        .as_ref(),
+                    Some(&one.1)
+                );
+
+                // The cutoff covers epoch zero and leaves epoch one open.
+                assert!(
+                    marshal
+                        .floor
+                        .cutoff()
+                        .covers(Round::new(Epoch::zero(), View::new(50)))
+                );
+                assert!(
+                    !marshal
+                        .floor
+                        .cutoff()
+                        .covers(Round::new(Epoch::new(1), View::new(1)))
+                );
+
+                // After the stale start, only the successor is delivered.
+                if H::height(anchor) < anchor_height {
+                    H::report_finalization(&mut marshal.mailbox, fin_20.clone()).await;
+                    while marshal.mailbox.get_processed().await
+                        != Some(Processed::Block(anchor_height.next()))
+                    {
+                        commonware_runtime::utils::reschedule().await;
+                    }
+                    assert_eq!(
+                        application.blocks().keys().copied().collect::<Vec<_>>(),
+                        vec![anchor_height.next()]
+                    );
+                }
+            });
+        checkpoint = recovered;
+    }
+
+    // Restart from genesis and check progress and both retained blocks.
     deterministic::Runner::from(checkpoint).start(move |context| async move {
         let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
         let config = actor_config::<H>(PREFIX, provider, NZUsize!(1));
@@ -9020,7 +8982,7 @@ pub fn set_anchor_advances_floor_and_keeps_history<H: TestHarness>() {
                 .await
                 .expect("height 1 must survive restart")
                 .digest(),
-            H::digest(&block_1)
+            H::digest(&one.0)
         );
         assert_eq!(
             marshal
@@ -9036,156 +8998,4 @@ pub fn set_anchor_advances_floor_and_keeps_history<H: TestHarness>() {
         marshal.handle.abort();
         let _ = marshal.handle.await;
     });
-}
-
-/// `Mailbox::set_anchor` must not persist a round floor raised by a finalization whose archive
-/// sync is still pending. A crash would lose the finalization and keep the raised floor.
-///
-/// ```text
-///   height:        5 (anchor)      6 (finalized, certificate sync withheld)
-///   live actor:    set_anchor(5) waits for the certificate sync and never acks
-///   after crash:   finalization at 6 lost, anchor 5 recovered as processed, block 6 delivered once
-/// ```
-pub fn set_anchor_waits_for_buffered_finalization<H: TestHarness>() {
-    const PREFIX: &str = "set-anchor-buffered-finalization";
-    let runner = deterministic::Runner::timed(Duration::from_secs(30));
-    let ((provider, anchor, block, finalization), checkpoint) =
-        runner.start_and_recover(|context| async move {
-            let Fixture { schemes, .. } = bls12381_threshold_vrf::fixture::<V, _>(
-                &mut TestRng::new(1),
-                NAMESPACE,
-                NUM_VALIDATORS,
-            );
-            let provider = ConstantProvider::new(schemes[0].clone());
-            let anchor = H::make_test_block(
-                Sha256::hash(&[b"external-5"]),
-                H::genesis_parent_commitment(NUM_VALIDATORS as u16),
-                Height::new(5),
-                50,
-                NUM_VALIDATORS as u16,
-            );
-            let block = H::make_test_block(
-                H::digest(&anchor),
-                H::commitment(&anchor),
-                Height::new(6),
-                60,
-                NUM_VALIDATORS as u16,
-            );
-            let finalization = H::make_finalization(
-                Proposal::new(
-                    Round::new(Epoch::zero(), View::new(6)),
-                    View::zero(),
-                    H::commitment(&block),
-                ),
-                &schemes,
-                QUORUM,
-            );
-
-            // Marshal runs on a certificate archive whose syncs never complete.
-            let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
-            let certificates = WithheldSync::new(certificates);
-            let sync_started = certificates.sync_started();
-            let mut marshal = start_actor::<H, _, _, _>(
-                &context,
-                certificates,
-                blocks,
-                actor_config::<H>(PREFIX, provider.clone(), NZUsize!(1)),
-                Application::<H::ApplicationBlock>::default(),
-                None,
-            )
-            .await;
-            while marshal.mailbox.get_processed().await != Some(Processed::Block(Height::zero())) {
-                context.sleep(Duration::from_millis(10)).await;
-            }
-
-            // Finalize height 6. Its finalization is buffered and its sync never completes.
-            assert!(
-                marshal
-                    .mailbox
-                    .verified(finalization.round(), block.clone().into())
-                    .await
-            );
-            H::report_finalization(&mut marshal.mailbox, finalization.clone()).await;
-            assert_eq!(
-                marshal.mailbox.get_info(Identifier::Latest).await,
-                Some((Height::new(6), H::digest(&block)))
-            );
-            assert!(sync_started.load(Ordering::Acquire));
-
-            // The anchor below it must wait for the finalization to become durable.
-            select! {
-                _ = marshal.mailbox.set_anchor(anchor.clone()) => {
-                    panic!("set_anchor must not ack before buffered finalizations are durable");
-                },
-                _ = context.sleep(Duration::from_secs(1)) => {},
-            }
-            (provider, anchor, block, finalization)
-        });
-
-    // Restart from Start::Genesis on the stores the crash left.
-    deterministic::Runner::from(checkpoint).start(move |context| async move {
-        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
-        assert_eq!(
-            certificates.last_index(),
-            None,
-            "the buffered finalization must be lost in the crash"
-        );
-        let application = Application::<H::ApplicationBlock>::manual_ack();
-        let marshal = start_actor::<H, _, _, _>(
-            &context,
-            certificates,
-            blocks,
-            actor_config::<H>(PREFIX, provider, NZUsize!(1)),
-            application.clone(),
-            None,
-        )
-        .await;
-
-        // The recovered round floor does not cover the lost finalization's round.
-        assert!(!marshal.floor.cutoff().covers(finalization.round()));
-
-        // The pending anchor finishes advancing, and only the durable block above it is delivered.
-        assert_eq!(application.acknowledged().await, H::height(&block));
-        while marshal.mailbox.get_processed().await != Some(Processed::Block(H::height(&block))) {
-            context.sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(
-            marshal
-                .mailbox
-                .get_block(H::height(&anchor))
-                .await
-                .expect("anchor must survive restart")
-                .digest(),
-            H::digest(&anchor)
-        );
-        assert_eq!(
-            application
-                .blocks()
-                .into_iter()
-                .map(|(height, delivered)| (height, delivered.digest()))
-                .collect::<Vec<_>>(),
-            vec![(H::height(&block), H::digest(&block))]
-        );
-
-        // Block 6 is delivered once: nothing else waits for an acknowledgement.
-        context.sleep(Duration::from_millis(100)).await;
-        assert!(application.pending_ack_heights().is_empty());
-        marshal.handle.abort();
-        let _ = marshal.handle.await;
-    });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn set_anchor_waits_for_buffered_finalization_standard() {
-        set_anchor_waits_for_buffered_finalization::<StandardHarness>();
-    }
-
-    #[test]
-    fn set_anchor_waits_for_buffered_finalization_coding() {
-        set_anchor_waits_for_buffered_finalization::<CodingHarness>();
-    }
 }

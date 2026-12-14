@@ -1052,12 +1052,6 @@ where
                     .install_floor(finalization, resolver, buffer, waiters, application)
                     .await;
             }
-            Message::SetAnchor { anchor, ack, .. } => {
-                self = self
-                    .install_anchor(anchor, resolver, buffer, application)
-                    .await;
-                ack.send_lossy(());
-            }
             Message::Prune { height, .. } => {
                 // Only allow pruning at or below the current floor.
                 if height > self.floor.processed_height() {
@@ -1317,86 +1311,6 @@ where
         }
         self.block_subscriptions
             .insert(span, key, response, waiters, buffer);
-    }
-
-    /// Stores a locally trusted anchor block and advances the processed floor without pruning.
-    async fn install_anchor<Buf, R>(
-        mut self: Box<Self>,
-        anchor: V::Block,
-        resolver: &mut R,
-        buffer: &mut Buf,
-        application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
-    ) -> Box<Self>
-    where
-        Buf: Buffer<V, Name = N>,
-        R: Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
-    {
-        let height = anchor.height();
-        assert!(
-            height.get() < u64::MAX,
-            "anchor height must have a successor"
-        );
-
-        // Store the local anchor block in finalized storage. A live anchor at or below the
-        // processed height changes nothing once any block stored at its height matches it.
-        let existing_processed = self.floor.processed().map(Processed::height);
-        let advances = existing_processed.is_none_or(|existing| height > existing);
-        (self.finalized_blocks, self.stream) = Self::ensure_local_anchor(
-            self.finalized_blocks,
-            self.stream,
-            anchor.clone(),
-            existing_processed.filter(|existing| height <= *existing),
-            advances,
-            &self.strategy,
-        )
-        .await;
-
-        if !advances {
-            return self;
-        }
-
-        // Make both finalization archives durable before deriving the round floor. The anchor may
-        // already be present as a buffered write, and a buffered finalization above it must not
-        // raise the persisted floor before it is durable.
-        self = self.sync_finalized().await;
-        self.block_subscriptions.notify(&anchor);
-
-        // Supersede any pending floor transition and drop acks, staged blocks, and certified
-        // entries at or below the anchor while preserving in-flight acks strictly above it.
-        self.floor.clear_pending();
-        self.pending_acks.retain_above(height);
-        self.staged.retain(height.next());
-        self.certified.retain(height.next());
-        self.stream.clear_pending_anchor();
-        self.update_processed(Processed::Block(height), resolver);
-
-        // Derive the round floor from the archives as a restart does, so both agree.
-        let (derived, witnessed) = Self::derive_cutoff(
-            &self.finalizations_by_height,
-            &self.finalized_blocks,
-            Some(height),
-            &self.epocher,
-            &self.strategy,
-        )
-        .await;
-        self = self
-            .witness_round(height, witnessed, buffer, application, resolver)
-            .await
-            .raise_cutoff(derived, buffer, application, resolver)
-            .await;
-        self.stream = self
-            .stream
-            .sync()
-            .await
-            .expect("failed to sync anchor metadata");
-
-        // Repair any gaps now reachable above the anchor and dispatch ready blocks.
-        let repaired;
-        (self, repaired) = self.try_repair_gaps(buffer, resolver, application).await;
-        if repaired {
-            self = self.sync_finalized().await;
-        }
-        self.try_dispatch_blocks(application).await
     }
 
     /// Verifies and installs a floor, awaiting the anchor block from the buffer or peers if needed.
