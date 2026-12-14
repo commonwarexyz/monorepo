@@ -1,9 +1,11 @@
 import CommonwareSimplex.Holds
 import CommonwareSimplex.Interfaces
+import CommonwareSimplex.Lawful
 
 /-! # Simplex verification
 
-Checks every extracted claim in `consensus/src/simplex/formal/claims.rs`.
+Checks every extracted claim in `consensus/src/simplex/formal/claims.rs`, every guarantee in
+`formal/impl-spec.rs`, and every law of every extracted implementation of a lawful trait.
 Checked; nothing here is trusted.
 -/
 
@@ -42,7 +44,8 @@ info: 'CommonwareSimplex.accepted_certificate_epoch' depends on axioms: [propext
 #print axioms CommonwareSimplex.accepted_certificate_epoch
 
 /--
-info: checked the claims [catch_up_deadline,
+info: checked the claims [admitted_epoch_contains_height,
+ catch_up_deadline,
  crash_frontier_safety,
  epoch_parameter_agreement,
  follower_forkchoice,
@@ -65,3 +68,25 @@ info: 'CommonwareSimplex.InterfaceProof.serviced_rounds_reach_target' depends on
 -/
 #guard_msgs (whitespace := lax) in
 #print axioms CommonwareSimplex.InterfaceProof.serviced_rounds_reach_target
+
+/--
+info: checked the laws of
+commonware_verification_simplex.formal.environment.harness.FixedEpochs.Insts.Commonware_verification_simplexImpl_specLawfulEpocher
+  [contains_height, monotone, adjacent]
+commonware_verification_simplex.formal.environment.harness.ThreeFPlusOne.Insts.Commonware_verification_simplexImpl_specLawfulFaults
+  [quorum_within, quorum_complements_faults, quorum_exceeds_faults, quorums_share_honest, quorum_honest_exceeds_faults]
+-/
+#guard_msgs (whitespace := lax) in
+#check_lawful commonware_verification_simplex
+
+/--
+info: 'CommonwareSimplex.LawfulProof.admitted_height_in_epoch' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms CommonwareSimplex.LawfulProof.admitted_height_in_epoch
+
+/--
+info: 'CommonwareSimplex.LawfulProof.fixed_admitted_epoch' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms CommonwareSimplex.LawfulProof.fixed_admitted_epoch

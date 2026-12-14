@@ -8,8 +8,17 @@
 //! The caller handles current-view/lookahead admission, parent binding,
 //! same-term coverage, and journal replay separately. A reservation may
 //! be consumed without a signature if this instance has no signing key.
+//!
+//! `ThreeFPlusOne` and `FixedEpochs` adapt production's quorum and epoch arithmetic
+//! to the lawful traits of `impl_spec`.
 
-use crate::{signing::Signing, slot_core::Slot};
+use crate::{
+    fixed_epoch,
+    impl_spec::{LawfulEpocher, LawfulFaults},
+    signing::Signing,
+    slot_core::Slot,
+    threshold::{max_faults_3f1, quorum_size},
+};
 
 #[derive(Clone, Copy)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
@@ -53,4 +62,41 @@ pub(crate) fn blocking_timeout(
         Some(vote) if start <= vote && vote < end => Some(vote),
         _ => None,
     })
+}
+
+/// The `3f + 1` fault model. Its methods call `max_faults_3f1` and `quorum_size`,
+/// the same functions that production's `N3f1` calls after converting its argument.
+pub struct ThreeFPlusOne;
+
+impl LawfulFaults for ThreeFPlusOne {
+    fn max_faults(n: u32) -> u32 {
+        max_faults_3f1(n)
+    }
+
+    fn quorum(n: u32) -> u32 {
+        quorum_size(n, max_faults_3f1(n))
+    }
+}
+
+/// The fixed epoch strategy of the given length. Its lookups call `fixed_epoch::containing`
+/// and `fixed_epoch::bounds`, the same functions that production's `FixedEpocher` calls.
+/// Production rejects a length below two at construction; such a strategy supports no height.
+pub struct FixedEpochs {
+    pub length: u64,
+}
+
+impl LawfulEpocher for FixedEpochs {
+    fn containing(&self, height: u64) -> Option<(u64, u64, u64)> {
+        if self.length <= 1 {
+            return None;
+        }
+        fixed_epoch::containing(self.length, height)
+    }
+
+    fn bounds(&self, epoch: u64) -> Option<(u64, u64)> {
+        if self.length <= 1 {
+            return None;
+        }
+        fixed_epoch::bounds(self.length, epoch)
+    }
 }

@@ -599,3 +599,91 @@ fn interface_evidence_rejects_mismatched_inputs() {
     assert!(!services_boundary(5, 8, 7));
     assert!(services_boundary(8, 8, 8));
 }
+
+#[test]
+fn production_arithmetic_is_lawful() {
+    use crate::{
+        formal::environment::harness::{FixedEpochs, ThreeFPlusOne},
+        impl_spec::{LawfulEpocher, LawfulFaults},
+    };
+
+    struct Majority;
+    impl LawfulFaults for Majority {
+        fn max_faults(n: u32) -> u32 {
+            (n - 1) / 2
+        }
+
+        fn quorum(n: u32) -> u32 {
+            n - Self::max_faults(n)
+        }
+    }
+
+    for n in (0..=100).chain(u32::MAX - 100..=u32::MAX) {
+        assert!(ThreeFPlusOne::quorum_within(n));
+        assert!(ThreeFPlusOne::quorum_complements_faults(n));
+        assert!(ThreeFPlusOne::quorum_exceeds_faults(n));
+        assert!(ThreeFPlusOne::quorums_share_honest(n));
+        assert!(ThreeFPlusOne::quorum_honest_exceeds_faults(n));
+    }
+    assert!(Majority::quorum_complements_faults(5));
+    assert!(!Majority::quorums_share_honest(5));
+    assert!(!Majority::quorum_honest_exceeds_faults(5));
+
+    for length in [0, 1, 2, 3, 7, u64::MAX / 2, u64::MAX] {
+        let fixed = FixedEpochs { length };
+        for point in (0..=20).chain(u64::MAX - 20..=u64::MAX) {
+            assert!(fixed.contains_height(point));
+            assert!(fixed.adjacent(point));
+            assert!(fixed.monotone(point, point.saturating_add(length)));
+            assert!(fixed.monotone(point / 2, point));
+        }
+    }
+    let fixed = FixedEpochs { length: 10 };
+    assert_eq!(fixed.containing(25), Some((2, 20, 29)));
+    assert_eq!(fixed.bounds(2), Some((20, 29)));
+    assert_eq!(fixed.containing(u64::MAX), None);
+    assert_eq!(FixedEpochs { length: 1 }.containing(5), None);
+}
+
+#[test]
+fn admission_law_separates_epoch_binding() {
+    use crate::{
+        formal::environment::harness::FixedEpochs,
+        impl_spec::{LawfulEpochAdmission, LawfulEpocher, guarantees},
+    };
+
+    struct Admission {
+        fixed: FixedEpochs,
+        checks_epoch: bool,
+    }
+    impl LawfulEpochAdmission for Admission {
+        type Epocher = FixedEpochs;
+
+        fn epocher(&self) -> &FixedEpochs {
+            &self.fixed
+        }
+
+        fn admits(&self, height: u64, certificate_epoch: u64) -> bool {
+            !self.checks_epoch
+                || matches!(self.fixed.containing(height), Some((epoch, _, _)) if epoch == certificate_epoch)
+        }
+    }
+
+    for checks_epoch in [false, true] {
+        let admission = Admission {
+            fixed: FixedEpochs { length: 10 },
+            checks_epoch,
+        };
+        for height in (0..40).chain(u64::MAX - 5..=u64::MAX) {
+            for epoch in 0..5 {
+                assert_eq!(
+                    admission.binds_epoch(height, epoch),
+                    checks_epoch || height / 10 == epoch
+                );
+                assert!(guarantees::admitted_epoch_contains_height(
+                    &admission, height, epoch
+                ));
+            }
+        }
+    }
+}

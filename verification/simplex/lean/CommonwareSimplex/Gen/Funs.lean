@@ -1204,7 +1204,7 @@ def
 }
 
 /-- [commonware_verification_simplex::formal::environment::harness::notarize_verified]:
-    Source: '../../consensus/src/simplex/formal/environment/harness.rs', lines 30:0-43:1 -/
+    Source: '../../consensus/src/simplex/formal/environment/harness.rs', lines 39:0-52:1 -/
 def formal.environment.harness.notarize_verified
   (signing1 : signing.Signing Unit Unit) («local» : Bool) :
   RustM (Bool × (signing.Signing Unit Unit))
@@ -6444,7 +6444,7 @@ def
   ok false
 
 /-- [commonware_verification_simplex::formal::environment::harness::blocking_timeout::{impl core::ops::function::FnOnce<(u64, u64), core::option::Option<u64>> for commonware_verification_simplex::formal::environment::harness::blocking_timeout::{closure}<'_0>}::call_once]:
-    Source: '../../consensus/src/simplex/formal/environment/harness.rs', lines 52:67-55:5 -/
+    Source: '../../consensus/src/simplex/formal/environment/harness.rs', lines 61:67-64:5 -/
 def
   formal.environment.harness.blocking_timeout.closure.Insts.CoreOpsFunctionFnOncePairU64U64OptionU64.call_once
   (c : formal.environment.harness.blocking_timeout.closure)
@@ -6462,7 +6462,7 @@ def
     else ok none
 
 /-- Trait implementation: [commonware_verification_simplex::formal::environment::harness::blocking_timeout::{impl core::ops::function::FnOnce<(u64, u64), core::option::Option<u64>> for commonware_verification_simplex::formal::environment::harness::blocking_timeout::{closure}<'_0>}]
-    Source: '../../consensus/src/simplex/formal/environment/harness.rs', lines 52:67-55:5 -/
+    Source: '../../consensus/src/simplex/formal/environment/harness.rs', lines 61:67-64:5 -/
 @[reducible]
 def
   formal.environment.harness.blocking_timeout.closure.Insts.CoreOpsFunctionFnOncePairU64U64OptionU64
@@ -6474,7 +6474,7 @@ def
 }
 
 /-- [commonware_verification_simplex::formal::environment::harness::blocking_timeout]:
-    Source: '../../consensus/src/simplex/formal/environment/harness.rs', lines 46:0-56:1 -/
+    Source: '../../consensus/src/simplex/formal/environment/harness.rs', lines 55:0-65:1 -/
 def formal.environment.harness.blocking_timeout
   (term_start : Std.U64) (view : Std.U64) (finalized : Std.U64)
   (recorded : Option Std.U64) :
@@ -7375,6 +7375,285 @@ def formal.claims.sync_releases_publication
       let writes2 ← recovery.JournalWrites.record_sync writes1
       recovery.JournalWrites.can_publish writes2
 
+/-- [commonware_verification_simplex::formal::environment::harness::{impl core::clone::Clone for commonware_verification_simplex::formal::environment::harness::Request}::clone]:
+    Source: '../../consensus/src/simplex/formal/environment/harness.rs', lines 23:9-23:14
+    Visibility: public -/
+def formal.environment.harness.Request.Insts.CoreCloneClone.clone
+  (self : formal.environment.harness.Request) :
+  RustM formal.environment.harness.Request
+  := do
+  ok self
+
+/-- Trait implementation: [commonware_verification_simplex::formal::environment::harness::{impl core::clone::Clone for commonware_verification_simplex::formal::environment::harness::Request}]
+    Source: '../../consensus/src/simplex/formal/environment/harness.rs', lines 23:9-23:14 -/
+@[reducible]
+def formal.environment.harness.Request.Insts.CoreCloneClone : core.clone.Clone
+  formal.environment.harness.Request := {
+  clone := formal.environment.harness.Request.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [commonware_verification_simplex::formal::environment::harness::{impl core::marker::Copy for commonware_verification_simplex::formal::environment::harness::Request}]
+    Source: '../../consensus/src/simplex/formal/environment/harness.rs', lines 23:16-23:20 -/
+@[reducible]
+def formal.environment.harness.Request.Insts.CoreMarkerCopy : core.marker.Copy
+  formal.environment.harness.Request := {
+  cloneInst := formal.environment.harness.Request.Insts.CoreCloneClone
+}
+
+/-- [commonware_verification_simplex::impl_spec::LawfulFaults::quorum_honest_exceeds_faults]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 305:4-307:5
+    Visibility: public -/
+@[trait_default]
+def impl_spec.LawfulFaults.quorum_honest_exceeds_faults.default
+  {Self : Type _} (LawfulFaultsInst : impl_spec.LawfulFaults Self)
+  (n : Std.U32) :
+  RustM Bool
+  := do
+  if n = 0#u32
+  then ok true
+  else
+    let i ← LawfulFaultsInst.quorum n
+    let i1 ← lift (UScalar.cast .U64 i)
+    let i2 ← LawfulFaultsInst.max_faults n
+    let i3 ← lift (UScalar.cast .U64 i2)
+    let i4 ← 2#u64 * i3
+    ok (i1 > i4)
+
+/-- [commonware_verification_simplex::impl_spec::LawfulFaults::quorums_share_honest]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 300:4-302:5
+    Visibility: public -/
+@[trait_default]
+def impl_spec.LawfulFaults.quorums_share_honest.default
+  {Self : Type _} (LawfulFaultsInst : impl_spec.LawfulFaults Self)
+  (n : Std.U32) :
+  RustM Bool
+  := do
+  if n = 0#u32
+  then ok true
+  else
+    let i ← LawfulFaultsInst.quorum n
+    let i1 ← lift (UScalar.cast .U64 i)
+    let i2 ← 2#u64 * i1
+    let i3 ← lift (UScalar.cast .U64 n)
+    let i4 ← LawfulFaultsInst.max_faults n
+    let i5 ← lift (UScalar.cast .U64 i4)
+    let i6 ← i3 + i5
+    ok (i2 > i6)
+
+/-- [commonware_verification_simplex::impl_spec::LawfulFaults::quorum_exceeds_faults]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 295:4-297:5
+    Visibility: public -/
+@[trait_default]
+def impl_spec.LawfulFaults.quorum_exceeds_faults.default
+  {Self : Type _} (LawfulFaultsInst : impl_spec.LawfulFaults Self)
+  (n : Std.U32) :
+  RustM Bool
+  := do
+  if n = 0#u32
+  then ok true
+  else
+    let i ← LawfulFaultsInst.quorum n
+    let i1 ← LawfulFaultsInst.max_faults n
+    ok (i > i1)
+
+/-- [commonware_verification_simplex::impl_spec::LawfulFaults::quorum_complements_faults]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 286:4-292:5
+    Visibility: public -/
+@[trait_default]
+def impl_spec.LawfulFaults.quorum_complements_faults.default
+  {Self : Type _} (LawfulFaultsInst : impl_spec.LawfulFaults Self)
+  (n : Std.U32) :
+  RustM Bool
+  := do
+  if n = 0#u32
+  then ok true
+  else
+    let faults ← LawfulFaultsInst.max_faults n
+    if faults <= n
+    then let i ← LawfulFaultsInst.quorum n
+         let i1 ← n - faults
+         ok (i = i1)
+    else ok false
+
+/-- [commonware_verification_simplex::impl_spec::LawfulFaults::quorum_within]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 281:4-283:5
+    Visibility: public -/
+@[trait_default]
+def impl_spec.LawfulFaults.quorum_within.default
+  {Self : Type _} (LawfulFaultsInst : impl_spec.LawfulFaults Self)
+  (n : Std.U32) :
+  RustM Bool
+  := do
+  if n = 0#u32
+  then ok true
+  else let i ← LawfulFaultsInst.quorum n
+       ok (i <= n)
+
+/-- [commonware_verification_simplex::formal::environment::harness::{impl commonware_verification_simplex::impl_spec::LawfulFaults for commonware_verification_simplex::formal::environment::harness::ThreeFPlusOne}::quorum]:
+    Source: '../../consensus/src/simplex/formal/environment/harness.rs', lines 76:4-78:5
+    Visibility: public -/
+def
+  formal.environment.harness.ThreeFPlusOne.Insts.Commonware_verification_simplexImpl_specLawfulFaults.quorum
+  (n : Std.U32) : RustM Std.U32 := do
+  let i ← threshold.max_faults_3f1 n
+  threshold.quorum_size n i
+
+/-- [commonware_verification_simplex::formal::environment::harness::{impl commonware_verification_simplex::impl_spec::LawfulFaults for commonware_verification_simplex::formal::environment::harness::ThreeFPlusOne}::max_faults]:
+    Source: '../../consensus/src/simplex/formal/environment/harness.rs', lines 72:4-74:5
+    Visibility: public -/
+def
+  formal.environment.harness.ThreeFPlusOne.Insts.Commonware_verification_simplexImpl_specLawfulFaults.max_faults
+  (n : Std.U32) : RustM Std.U32 := do
+  threshold.max_faults_3f1 n
+
+/-- Trait implementation: [commonware_verification_simplex::formal::environment::harness::{impl commonware_verification_simplex::impl_spec::LawfulFaults for commonware_verification_simplex::formal::environment::harness::ThreeFPlusOne}]
+    Source: '../../consensus/src/simplex/formal/environment/harness.rs', lines 71:0-79:1 -/
+@[reducible]
+impl_def
+  formal.environment.harness.ThreeFPlusOne.Insts.Commonware_verification_simplexImpl_specLawfulFaults
+  : impl_spec.LawfulFaults formal.environment.harness.ThreeFPlusOne := {
+  max_faults :=
+    formal.environment.harness.ThreeFPlusOne.Insts.Commonware_verification_simplexImpl_specLawfulFaults.max_faults
+  quorum :=
+    formal.environment.harness.ThreeFPlusOne.Insts.Commonware_verification_simplexImpl_specLawfulFaults.quorum
+  quorum_within := impl_spec.LawfulFaults.quorum_within.default
+    formal.environment.harness.ThreeFPlusOne.Insts.Commonware_verification_simplexImpl_specLawfulFaults
+  quorum_complements_faults :=
+    impl_spec.LawfulFaults.quorum_complements_faults.default
+    formal.environment.harness.ThreeFPlusOne.Insts.Commonware_verification_simplexImpl_specLawfulFaults
+  quorum_exceeds_faults := impl_spec.LawfulFaults.quorum_exceeds_faults.default
+    formal.environment.harness.ThreeFPlusOne.Insts.Commonware_verification_simplexImpl_specLawfulFaults
+  quorums_share_honest := impl_spec.LawfulFaults.quorums_share_honest.default
+    formal.environment.harness.ThreeFPlusOne.Insts.Commonware_verification_simplexImpl_specLawfulFaults
+  quorum_honest_exceeds_faults :=
+    impl_spec.LawfulFaults.quorum_honest_exceeds_faults.default
+    formal.environment.harness.ThreeFPlusOne.Insts.Commonware_verification_simplexImpl_specLawfulFaults
+}
+
+/-- [commonware_verification_simplex::impl_spec::LawfulEpocher::adjacent]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 343:4-351:5
+    Visibility: public -/
+@[trait_default]
+def impl_spec.LawfulEpocher.adjacent.default
+  {Self : Type _} (LawfulEpocherInst : impl_spec.LawfulEpocher Self)
+  (self : Self) (epoch : Std.U64) :
+  RustM Bool
+  := do
+  let o ← lift (U64.checked_add epoch 1#u64)
+  match o with
+  | none => ok true
+  | some next =>
+    let o1 ← LawfulEpocherInst.bounds self epoch
+    let o2 ← LawfulEpocherInst.bounds self next
+    match o1 with
+    | none => ok true
+    | some p =>
+      match o2 with
+      | none => ok true
+      | some p1 =>
+        let (_, last) := p
+        let (first, _) := p1
+        let o3 ← lift (U64.checked_add last 1#u64)
+        core.option.Option.Insts.CoreCmpPartialEqOption.eq
+          core.cmp.PartialEqU64 o3 (some first)
+
+/-- [commonware_verification_simplex::impl_spec::LawfulEpocher::monotone]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 332:4-340:5
+    Visibility: public -/
+@[trait_default]
+def impl_spec.LawfulEpocher.monotone.default
+  {Self : Type _} (LawfulEpocherInst : impl_spec.LawfulEpocher Self)
+  (self : Self) (low : Std.U64) (high : Std.U64) :
+  RustM Bool
+  := do
+  if low > high
+  then ok true
+  else
+    let o ← LawfulEpocherInst.containing self low
+    let o1 ← LawfulEpocherInst.containing self high
+    match o with
+    | none => ok true
+    | some t =>
+      match o1 with
+      | none => ok true
+      | some t1 =>
+        let (before, _, _) := t
+        let (after, _, _) := t1
+        ok (before <= after)
+
+/-- [commonware_verification_simplex::impl_spec::LawfulEpocher::contains_height]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 322:4-329:5
+    Visibility: public -/
+@[trait_default]
+def impl_spec.LawfulEpocher.contains_height.default
+  {Self : Type _} (LawfulEpocherInst : impl_spec.LawfulEpocher Self)
+  (self : Self) (height : Std.U64) :
+  RustM Bool
+  := do
+  let o ← LawfulEpocherInst.containing self height
+  match o with
+  | none => ok true
+  | some t =>
+    let (epoch, first, last) := t
+    if first <= height
+    then
+      if height <= last
+      then
+        let o1 ← LawfulEpocherInst.bounds self epoch
+        match o1 with
+        | none => ok false
+        | some p =>
+          let (low, high) := p
+          if low = first
+          then if high = last
+               then ok true
+               else ok false
+          else ok false
+      else ok false
+    else ok false
+
+/-- [commonware_verification_simplex::formal::environment::harness::{impl commonware_verification_simplex::impl_spec::LawfulEpocher for commonware_verification_simplex::formal::environment::harness::FixedEpochs}::bounds]:
+    Source: '../../consensus/src/simplex/formal/environment/harness.rs', lines 96:4-101:5
+    Visibility: public -/
+def
+  formal.environment.harness.FixedEpochs.Insts.Commonware_verification_simplexImpl_specLawfulEpocher.bounds
+  (self : formal.environment.harness.FixedEpochs) (epoch : Std.U64) :
+  RustM (Option (Std.U64 × Std.U64))
+  := do
+  if self.length <= 1#u64
+  then ok none
+  else fixed_epoch.bounds self.length epoch
+
+/-- [commonware_verification_simplex::formal::environment::harness::{impl commonware_verification_simplex::impl_spec::LawfulEpocher for commonware_verification_simplex::formal::environment::harness::FixedEpochs}::containing]:
+    Source: '../../consensus/src/simplex/formal/environment/harness.rs', lines 89:4-94:5
+    Visibility: public -/
+def
+  formal.environment.harness.FixedEpochs.Insts.Commonware_verification_simplexImpl_specLawfulEpocher.containing
+  (self : formal.environment.harness.FixedEpochs) (height : Std.U64) :
+  RustM (Option (Std.U64 × Std.U64 × Std.U64))
+  := do
+  if self.length <= 1#u64
+  then ok none
+  else fixed_epoch.containing self.length height
+
+/-- Trait implementation: [commonware_verification_simplex::formal::environment::harness::{impl commonware_verification_simplex::impl_spec::LawfulEpocher for commonware_verification_simplex::formal::environment::harness::FixedEpochs}]
+    Source: '../../consensus/src/simplex/formal/environment/harness.rs', lines 88:0-102:1 -/
+@[reducible]
+impl_def
+  formal.environment.harness.FixedEpochs.Insts.Commonware_verification_simplexImpl_specLawfulEpocher
+  : impl_spec.LawfulEpocher formal.environment.harness.FixedEpochs := {
+  containing :=
+    formal.environment.harness.FixedEpochs.Insts.Commonware_verification_simplexImpl_specLawfulEpocher.containing
+  bounds :=
+    formal.environment.harness.FixedEpochs.Insts.Commonware_verification_simplexImpl_specLawfulEpocher.bounds
+  contains_height := impl_spec.LawfulEpocher.contains_height.default
+    formal.environment.harness.FixedEpochs.Insts.Commonware_verification_simplexImpl_specLawfulEpocher
+  monotone := impl_spec.LawfulEpocher.monotone.default
+    formal.environment.harness.FixedEpochs.Insts.Commonware_verification_simplexImpl_specLawfulEpocher
+  adjacent := impl_spec.LawfulEpocher.adjacent.default
+    formal.environment.harness.FixedEpochs.Insts.Commonware_verification_simplexImpl_specLawfulEpocher
+}
+
 /-- [commonware_verification_simplex::formal::environment::model::history::outputs_admitted]:
     Source: '../../consensus/src/simplex/formal/environment/model/history.rs', lines 447:0-459:1
     Visibility: public -/
@@ -7562,7 +7841,7 @@ def formal.environment.model.quorum.matching_witness
             formal.environment.model.quorum.MatchingWitness residual
 
 /-- [commonware_verification_simplex::impl_spec::position]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 21:0-45:1 -/
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 29:0-53:1 -/
 def impl_spec.position
   (epoch : formal.claims.inputs.CausalRotatingPrefix) (floor : Std.U64)
   (offset : Std.Usize) :
@@ -7634,7 +7913,7 @@ def impl_spec.position
       else ok impl_spec.Position.Missing
 
 /-- [commonware_verification_simplex::impl_spec::epoch_outputs_at]: loop 0:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 60:4-72:1
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 68:4-80:1
     Visibility: public -/
 @[rust_loop]
 def impl_spec.epoch_outputs_at_loop
@@ -7657,7 +7936,7 @@ def impl_spec.epoch_outputs_at_loop
 partial_fixpoint
 
 /-- [commonware_verification_simplex::impl_spec::epoch_outputs_at]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 53:0-72:1
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 61:0-80:1
     Visibility: public -/
 @[reducible]
 def impl_spec.epoch_outputs_at
@@ -7669,14 +7948,14 @@ def impl_spec.epoch_outputs_at
   impl_spec.epoch_outputs_at_loop epochs offset genesis 0#usize
 
 /-- Trait implementation: [commonware_verification_simplex::impl_spec::{impl core::marker::StructuralPartialEq for commonware_verification_simplex::impl_spec::Parameters}]
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 75:9-75:18 -/
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 83:9-83:18 -/
 @[reducible]
 def impl_spec.Parameters.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq impl_spec.Parameters := {
 }
 
 /-- [commonware_verification_simplex::impl_spec::{impl core::cmp::PartialEq<commonware_verification_simplex::impl_spec::Parameters> for commonware_verification_simplex::impl_spec::Parameters}::eq]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 75:9-75:18
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 83:9-83:18
     Visibility: public -/
 def impl_spec.Parameters.Insts.CoreCmpPartialEqParameters.eq
   (self : impl_spec.Parameters) (other : impl_spec.Parameters) :
@@ -7699,7 +7978,7 @@ def impl_spec.Parameters.Insts.CoreCmpPartialEqParameters.eq
   else ok false
 
 /-- Trait implementation: [commonware_verification_simplex::impl_spec::{impl core::cmp::PartialEq<commonware_verification_simplex::impl_spec::Parameters> for commonware_verification_simplex::impl_spec::Parameters}]
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 75:9-75:18 -/
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 83:9-83:18 -/
 @[reducible]
 impl_def impl_spec.Parameters.Insts.CoreCmpPartialEqParameters :
   core.cmp.PartialEq impl_spec.Parameters impl_spec.Parameters := {
@@ -7709,14 +7988,14 @@ impl_def impl_spec.Parameters.Insts.CoreCmpPartialEqParameters :
 }
 
 /-- [commonware_verification_simplex::impl_spec::{impl core::cmp::Eq for commonware_verification_simplex::impl_spec::Parameters}::assert_fields_are_eq]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 75:20-75:22
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 83:20-83:22
     Visibility: public -/
 def impl_spec.Parameters.Insts.CoreCmpEq.assert_fields_are_eq
   (self : impl_spec.Parameters) : RustM Unit := do
   ok ()
 
 /-- Trait implementation: [commonware_verification_simplex::impl_spec::{impl core::cmp::Eq for commonware_verification_simplex::impl_spec::Parameters}]
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 75:20-75:22 -/
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 83:20-83:22 -/
 @[reducible]
 def impl_spec.Parameters.Insts.CoreCmpEq : core.cmp.Eq impl_spec.Parameters
   := {
@@ -7726,7 +8005,7 @@ def impl_spec.Parameters.Insts.CoreCmpEq : core.cmp.Eq impl_spec.Parameters
 }
 
 /-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::Entry}::parameters]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 99:4-111:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 107:4-119:5
     Visibility: public -/
 def impl_spec.Entry.parameters
   (self : impl_spec.Entry) : RustM impl_spec.Parameters := do
@@ -7753,7 +8032,7 @@ def impl_spec.Entry.parameters
       }
 
 /-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::Entry}::binds_engine]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 113:4-115:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 121:4-123:5
     Visibility: public -/
 def impl_spec.Entry.binds_engine
   (self : impl_spec.Entry) (installed : impl_spec.Parameters) :
@@ -7763,7 +8042,7 @@ def impl_spec.Entry.binds_engine
   impl_spec.Parameters.Insts.CoreCmpPartialEqParameters.eq p installed
 
 /-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::Authority}::allows]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 135:4-152:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 143:4-160:5
     Visibility: public -/
 def impl_spec.Authority.allows
   (self : impl_spec.Authority) (next : impl_spec.Authority)
@@ -7800,7 +8079,7 @@ def impl_spec.Authority.allows
         else ok false
 
 /-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::Checkpoint}::permits_restart]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 166:4-173:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 174:4-181:5
     Visibility: public -/
 def impl_spec.Checkpoint.permits_restart
   (self : impl_spec.Checkpoint) (anchor : impl_spec.Authority)
@@ -7827,7 +8106,7 @@ def impl_spec.Checkpoint.permits_restart
   else ok false
 
 /-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::Verification}::refines]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 191:4-193:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 199:4-201:5
     Visibility: public -/
 def impl_spec.Verification.refines
   {T0 : Type _} (CertificateCheckInst : impl_spec.CertificateCheck T0)
@@ -7838,7 +8117,7 @@ def impl_spec.Verification.refines
   ok (self.accepted = b)
 
 /-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::VoteWitness}::binds_completion]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 212:4-217:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 220:4-225:5
     Visibility: public -/
 def impl_spec.VoteWitness.binds_completion
   (self : impl_spec.VoteWitness) (deferred : Bool)
@@ -7855,7 +8134,7 @@ def impl_spec.VoteWitness.binds_completion
   else ok false
 
 /-- [commonware_verification_simplex::impl_spec::verdict_refines]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 222:0-227:1
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 230:0-235:1
     Visibility: public -/
 def impl_spec.verdict_refines
   (available : Bool) (semantic : Bool) (observed : Option Bool) :
@@ -7868,7 +8147,7 @@ def impl_spec.verdict_refines
                     else ok false
 
 /-- [commonware_verification_simplex::impl_spec::admission_binds_epoch]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 231:0-237:1
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 239:0-245:1
     Visibility: public -/
 def impl_spec.admission_binds_epoch
   (accepted : Bool) (block_epoch : Option Std.U64)
@@ -7885,7 +8164,7 @@ def impl_spec.admission_binds_epoch
   else ok true
 
 /-- [commonware_verification_simplex::impl_spec::accepted_certificate_epoch]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 241:0-257:1
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 249:0-265:1
     Visibility: public -/
 def impl_spec.accepted_certificate_epoch
   (length : Std.U64) (height : Std.U64) (certificate_epoch : Std.U64)
@@ -7910,8 +8189,28 @@ def impl_spec.accepted_certificate_epoch
       else ok true
     else ok true
 
+/-- [commonware_verification_simplex::impl_spec::LawfulEpochAdmission::binds_epoch]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 368:4-374:5
+    Visibility: public -/
+@[trait_default]
+def impl_spec.LawfulEpochAdmission.binds_epoch.default
+  {Self : Type _} {Clause0_Epocher : Type _} (LawfulEpochAdmissionInst :
+  impl_spec.LawfulEpochAdmission Self Clause0_Epocher) (self : Self)
+  (height : Std.U64) (certificate_epoch : Std.U64) :
+  RustM Bool
+  := do
+  let admitted ←
+    LawfulEpochAdmissionInst.admits self height certificate_epoch
+  let t ← LawfulEpochAdmissionInst.epocher self
+  let o ← LawfulEpochAdmissionInst.LawfulEpocherInst.containing t height
+  match o with
+  | none => impl_spec.admission_binds_epoch admitted none certificate_epoch
+  | some t1 =>
+    let (epoch, _, _) := t1
+    impl_spec.admission_binds_epoch admitted (some epoch) certificate_epoch
+
 /-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::Persistence}::permits_ack]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 271:4-275:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 389:4-393:5
     Visibility: public -/
 def impl_spec.Persistence.permits_ack
   (self : impl_spec.Persistence) : RustM Bool := do
@@ -7923,7 +8222,7 @@ def impl_spec.Persistence.permits_ack
   else ok false
 
 /-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::ReopenedFloor}::binds_receipt]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 289:4-296:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 407:4-414:5
     Visibility: public -/
 def impl_spec.ReopenedFloor.binds_receipt
   (self : impl_spec.ReopenedFloor) (receipt : impl_spec.Persistence) :
@@ -7946,7 +8245,7 @@ def impl_spec.ReopenedFloor.binds_receipt
   else ok false
 
 /-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::CertifiedBlock}::authorizes]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 320:4-325:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 438:4-443:5
     Visibility: public -/
 def impl_spec.CertifiedBlock.authorizes
   (self : impl_spec.CertifiedBlock) (target : Std.U64) : RustM Bool := do
@@ -7964,7 +8263,7 @@ def impl_spec.CertifiedBlock.authorizes
   else ok false
 
 /-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::SyncedPair}::available]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 329:4-334:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 447:4-452:5
     Visibility: public -/
 def impl_spec.SyncedPair.available
   (self : impl_spec.SyncedPair) (block : impl_spec.CertifiedBlock)
@@ -7982,7 +8281,7 @@ def impl_spec.SyncedPair.available
   else ok false
 
 /-- [commonware_verification_simplex::impl_spec::services_boundary]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 341:0-347:1
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 459:0-465:1
     Visibility: public -/
 def impl_spec.services_boundary
   (before : Std.U64) (target : Std.U64) (after : Std.U64) : RustM Bool := do
@@ -7994,7 +8293,7 @@ def impl_spec.services_boundary
   else ok (after = before)
 
 /-- [commonware_verification_simplex::impl_spec::frame_bounds]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 350:0-366:1
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 468:0-484:1
     Visibility: public -/
 def impl_spec.frame_bounds
   (payload : Std.U32) («prefix» : Std.U32) (family_bound : Std.U32)
@@ -8019,7 +8318,7 @@ def impl_spec.frame_bounds
     else ok false
 
 /-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::Timing}::validated]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 378:4-385:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 496:4-503:5
     Visibility: public -/
 def impl_spec.Timing.validated (self : impl_spec.Timing) : RustM Bool := do
   if self.leader > 0#u64
@@ -8039,7 +8338,7 @@ def impl_spec.Timing.validated (self : impl_spec.Timing) : RustM Bool := do
   else ok false
 
 /-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::Timing}::installed_as]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 387:4-393:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 505:4-511:5
     Visibility: public -/
 def impl_spec.Timing.installed_as
   (self : impl_spec.Timing) (engine : impl_spec.Timing) : RustM Bool := do
@@ -8057,7 +8356,7 @@ def impl_spec.Timing.installed_as
   else ok false
 
 /-- [commonware_verification_simplex::impl_spec::guarantees::multi_epoch_consistency]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 403:4-412:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 521:4-530:5
     Visibility: public -/
 def impl_spec.guarantees.multi_epoch_consistency
   (genesis : Std.U64)
@@ -8072,7 +8371,7 @@ def impl_spec.guarantees.multi_epoch_consistency
               ok (left = right)
 
 /-- [commonware_verification_simplex::impl_spec::guarantees::epoch_parameter_agreement]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 415:4-417:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 533:4-535:5
     Visibility: public -/
 def impl_spec.guarantees.epoch_parameter_agreement
   (entry : impl_spec.Entry) (left : impl_spec.Parameters)
@@ -8089,7 +8388,7 @@ def impl_spec.guarantees.epoch_parameter_agreement
   else ok true
 
 /-- [commonware_verification_simplex::impl_spec::guarantees::scheme_upgrade_integrity]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 421:4-436:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 539:4-554:5
     Visibility: public -/
 def impl_spec.guarantees.scheme_upgrade_integrity
   (old : impl_spec.Authority) (new : impl_spec.Authority)
@@ -8124,7 +8423,7 @@ def impl_spec.guarantees.scheme_upgrade_integrity
   else ok true
 
 /-- [commonware_verification_simplex::impl_spec::guarantees::restart_authority]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 440:4-449:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 558:4-567:5
     Visibility: public -/
 def impl_spec.guarantees.restart_authority
   (anchor : impl_spec.Authority) (installed : impl_spec.Authority)
@@ -8146,7 +8445,7 @@ def impl_spec.guarantees.restart_authority
   else ok true
 
 /-- [commonware_verification_simplex::impl_spec::guarantees::sign_verify_agreement]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 452:4-464:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 570:4-582:5
     Visibility: public -/
 def impl_spec.guarantees.sign_verify_agreement
   {T0 : Type _} (CertificateCheckInst : impl_spec.CertificateCheck T0)
@@ -8179,7 +8478,7 @@ def impl_spec.guarantees.sign_verify_agreement
   else ok true
 
 /-- [commonware_verification_simplex::impl_spec::guarantees::mode_validity]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 468:4-477:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 586:4-595:5
     Visibility: public -/
 def impl_spec.guarantees.mode_validity
   (subject : Std.U64) (deferred : Bool) (vote : impl_spec.VoteWitness)
@@ -8200,7 +8499,7 @@ def impl_spec.guarantees.mode_validity
     else ok true
 
 /-- [commonware_verification_simplex::impl_spec::guarantees::verification_verdicts]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 481:4-494:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 599:4-612:5
     Visibility: public -/
 def impl_spec.guarantees.verification_verdicts
   (semantic : Bool) (a_ready : Bool) (b_ready : Bool) (a : Option Bool)
@@ -8291,8 +8590,79 @@ def impl_spec.guarantees.verification_verdicts
     else ok true
   else ok true
 
+/-- [commonware_verification_simplex::impl_spec::guarantees::admitted_epoch_contains_height]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 619:4-637:5
+    Visibility: public -/
+def impl_spec.guarantees.admitted_epoch_contains_height
+  {A : Type _} {Clause0_Epocher : Type _} (LawfulEpochAdmissionInst :
+  impl_spec.LawfulEpochAdmission A Clause0_Epocher) (admission : A)
+  (height : Std.U64) (certificate_epoch : Std.U64) :
+  RustM Bool
+  := do
+  let epocher ← LawfulEpochAdmissionInst.epocher admission
+  let admitted ←
+    LawfulEpochAdmissionInst.admits admission height certificate_epoch
+  let o ←
+    LawfulEpochAdmissionInst.LawfulEpocherInst.containing epocher height
+  match o with
+  | none =>
+    let b ← impl_spec.admission_binds_epoch admitted none certificate_epoch
+    if b
+    then ok (¬ admitted)
+    else ok true
+  | some t =>
+    let (epoch, first, last) := t
+    let b ←
+      impl_spec.admission_binds_epoch admitted (some epoch) certificate_epoch
+    let lawful ←
+      if b
+      then
+        if first <= height
+        then
+          if height <= last
+          then
+            do
+            let o1 ←
+              LawfulEpochAdmissionInst.LawfulEpocherInst.bounds epocher epoch
+            match o1 with
+            | none => ok false
+            | some p =>
+              let (low, high) := p
+              if low = first
+              then if high = last
+                   then ok true
+                   else ok false
+              else ok false
+          else ok false
+        else ok false
+      else ok false
+    if lawful
+    then
+      if admitted
+      then
+        let o1 ←
+          LawfulEpochAdmissionInst.LawfulEpocherInst.bounds epocher
+            certificate_epoch
+        match o1 with
+        | none => ok false
+        | some p =>
+          let (low, high) := p
+          if low = first
+          then
+            if high = last
+            then
+              if low <= height
+              then if height <= high
+                   then ok true
+                   else ok false
+              else ok false
+            else ok false
+          else ok false
+      else ok true
+    else ok true
+
 /-- [commonware_verification_simplex::impl_spec::guarantees::crash_frontier_safety]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 499:4-505:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 642:4-648:5
     Visibility: public -/
 def impl_spec.guarantees.crash_frontier_safety
   (receipt : impl_spec.Persistence) (floor : impl_spec.ReopenedFloor) :
@@ -8314,7 +8684,7 @@ def impl_spec.guarantees.crash_frontier_safety
   else ok true
 
 /-- [commonware_verification_simplex::impl_spec::guarantees::follower_forkchoice]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 509:4-523:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 652:4-666:5
     Visibility: public -/
 def impl_spec.guarantees.follower_forkchoice
   (target : Std.U64) («at» : Std.U64) (block : impl_spec.CertifiedBlock)
@@ -8350,7 +8720,7 @@ def impl_spec.guarantees.follower_forkchoice
   else ok true
 
 /-- [commonware_verification_simplex::impl_spec::guarantees::catch_up_deadline]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 528:4-533:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 671:4-676:5
     Visibility: public -/
 def impl_spec.guarantees.catch_up_deadline
   (before : Std.U64) (target : Std.U64) (after : Std.U64) (rounds : Std.U64) :
@@ -8371,7 +8741,7 @@ def impl_spec.guarantees.catch_up_deadline
     else ok true
 
 /-- [commonware_verification_simplex::impl_spec::guarantees::frame_admissibility]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 538:4-550:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 681:4-693:5
     Visibility: public -/
 def impl_spec.guarantees.frame_admissibility
   (payload : Std.U32) («prefix» : Std.U32) (family_bound : Std.U32)
@@ -8398,7 +8768,7 @@ def impl_spec.guarantees.frame_admissibility
   else ok true
 
 /-- [commonware_verification_simplex::impl_spec::guarantees::timing_admissibility]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 554:4-556:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 697:4-699:5
     Visibility: public -/
 def impl_spec.guarantees.timing_admissibility
   (configured : impl_spec.Timing) (engine : impl_spec.Timing) :
@@ -8414,7 +8784,7 @@ def impl_spec.guarantees.timing_admissibility
   else ok true
 
 /-- [commonware_verification_simplex::impl_spec::guarantees::retention_covers_lag]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 560:4-564:5
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 703:4-707:5
     Visibility: public -/
 def impl_spec.guarantees.retention_covers_lag
   (current : Std.U64) (requested : Std.U64) (retained : Std.U64) :

@@ -6,8 +6,8 @@ and [proposal slot](../../consensus/src/simplex/actors/voter/slot_core.rs), the 
 [parent-span](../../consensus/src/simplex/parent_span.rs) and
 [finality](../../consensus/src/simplex/finality.rs) rules, and the batcher's
 [synchronous construction worker](../../consensus/src/simplex/collector_rules.rs).
-The [Lean entry point](lean/CommonwareSimplex.lean) checks the extracted claims and their
-proof dependencies.
+The [Lean entry point](lean/CommonwareSimplex.lean) checks the extracted claims, the laws of
+the extracted [lawful trait](#lawful-traits) implementations, and their proof dependencies.
 
 ## What an auditor reads
 
@@ -18,7 +18,7 @@ proof dependencies.
 | [`claims/terms.rs`](../../consensus/src/simplex/formal/claims/terms.rs) | The statement IDs and which votes conflict. |
 | [`environment.rs`](../../consensus/src/simplex/formal/environment.rs) | Module declarations. |
 | [`environment/model.rs`](../../consensus/src/simplex/formal/environment/model.rs) and [`model/`](../../consensus/src/simplex/formal/environment/model) | How the claims represent journal replay, admitted votes, certificate receipts, ancestry, term boundaries, and delivery. |
-| [`environment/harness.rs`](../../consensus/src/simplex/formal/environment/harness.rs) | Focused production selector adapters for proposal evidence and the same-term timeout lookup. |
+| [`environment/harness.rs`](../../consensus/src/simplex/formal/environment/harness.rs) | Focused production selector adapters for proposal evidence and the same-term timeout lookup, and the [lawful](#lawful-traits) fault model and epoch strategy over production's arithmetic. |
 | [`fuzz.rs`](../../consensus/src/simplex/formal/fuzz.rs) and [`tests.rs`](../../consensus/src/simplex/formal/tests.rs) | Arbitrary claim dispatch and native exercises of the production decisions. |
 
 ## Ranked claim index
@@ -66,10 +66,49 @@ consequences for the extracted functions.
 | Epoch parameter agreement | Two engines satisfying `Entry::binds_engine` on the same boundary and policy agree on all six parameters. | Bind the full floor, ordered participants, polynomial and timestamp to the authenticated boundary. Use the same namespace, activation schedule and effective override, and check the actual installed configuration. The application selector describes standard inline/deferred mode. |
 | Scheme upgrades and startup | `Authority::allows` preserves a key on same-epoch upgrades or advances exactly one authenticated rotation. `Checkpoint::permits_restart` constrains reinstalling a trusted key. | Establish provenance from the configured anchor, including all authenticated DKG transitions to any checkpoint. A fallback hit or historical bootstrap exception supplies no fresh authority. Prove capability monotonicity if required of the provider. |
 | Sign/verify and application modes | Full and identity-only verifiers that refine the same honest reference certificate accept the same transcript. Inline and deferred witness gates bind fresh finality to an earlier positive application verdict. An unavailable verifier abstains. | Prove honest threshold assembly, crypto round trip, complete transcript and vote attribution. Bind proposal/parent/state, clock and DKG context to the same deterministic verdict. Show honest build validity and eventual availability separately. |
-| Epoch-height binding | The admitted certificate's epoch is the fixed-height quotient with a representable last height. | [Existing Tempo implementation](#certificate-ingestion-across-fixed-epochs) discharges the Rust guard for live RPC and archive-tip admission. Other ingress paths need their own evidence. |
+| Epoch-height binding | The admitted certificate's epoch is the fixed-height quotient with a representable last height. For any strategy with the `contains_height` law, the signed epoch's bounds contain the height. | [Existing Tempo implementation](#certificate-ingestion-across-fixed-epochs) discharges the Rust guard for live RPC and archive-tip admission. Other ingress paths need their own evidence. An implementor of `LawfulEpochAdmission` proves its `binds_epoch` [law](#lawful-traits). |
 | Crash and persistence | An acknowledged floor bound to a matching canonical receipt remains covered and has the same hash on successful reopen. | Establish event ordering, the real masked durable frontier, ancestry at the queried height, WAL replay and recovery of acknowledged writes. Check restart at partial-write cuts. |
 | Follower forkchoice | A target authorized by the epoch verifier and a matched pair of completed syncs is submitted only after both syncs. | Check those witnesses at every actual submission. Ordinary Marshal Tip delivery may precede both syncs; the stronger premise is open for that path. |
 | Catch-up and configuration | Completed service rounds reach a fixed target within the initial epoch gap. Finite checks cover retention cutoffs, timeout inequalities, and sender/receiver/transport frame bounds including the mux prefix. | Establish fair and authenticated successor fetch/installation, pending-ack service and repair beyond retention. Prove actual codec bounds and positivity of the configured leader/retry durations. Safety of admission alone implies no fair round occurs. |
+
+## Lawful traits
+
+[impl-spec.rs](../../consensus/src/simplex/formal/impl-spec.rs) declares traits whose names
+start with `Lawful`. Their provided methods returning `bool` are laws: a law holds for an
+implementation when it returns true on every input. Required methods, including those
+returning `bool` such as `admits`, carry no obligation.
+
+| Trait | Required methods | Laws |
+| --- | --- | --- |
+| `LawfulFaults` | `max_faults`, `quorum` | For a nonempty committee the quorum is attainable, equals the size less the tolerated faults, exceeds the faults, leaves more honest members than faults, and any two quorums share an honest member. |
+| `LawfulEpocher` | `containing`, `bounds` | A successful lookup returns the bounds of its epoch and they contain the height. Epochs do not decrease with height. An epoch starts right after its predecessor ends. |
+| `LawfulEpochAdmission` | `epocher`, `admits` | An admitted certificate is signed for the epoch containing the block's height (`admission_binds_epoch`). |
+
+`#check_lawful ns` in the trusted [Check.lean](../lean/CommonwareVerification/Check.lean)
+finds every extracted implementation of such a trait under the namespace `ns`. For each law
+it requires that the implementation leaves the law at the trait's default and has a theorem
+`<implementation>.<law>.holds`, depending only on Lean's standard axioms, stating that the
+law returns true for all arguments. The only hypotheses are that the methods of a generic
+implementation's parameters return. It fails when it finds no implementation or a law
+without that theorem. `lawful% implementation law` writes the statement. A consumer may
+rely on the laws of an implementation only after this check has covered it; a law of a
+generic parameter is an unproved method like any other.
+
+[harness.rs](../../consensus/src/simplex/formal/environment/harness.rs) implements
+`LawfulFaults` for `ThreeFPlusOne` with `max_faults_3f1` and `quorum_size` from
+[threshold.rs](../../utils/src/faults/threshold.rs), which `N3f1` calls. It implements
+`LawfulEpocher` for `FixedEpochs` with `containing` and `bounds` from
+[fixed_epoch.rs](../../consensus/src/types/fixed_epoch.rs), which `FixedEpocher` calls.
+The production types take generic integers and height and epoch wrappers that the
+extraction does not cover, so these adapters stand in for them: that `N3f1` and
+`FixedEpocher` only convert their arguments around the same calls is read from their source.
+A `FixedEpochs` of length below two, which `FixedEpocher::new` rejects, supports no height.
+[Lawful.lean](lean/CommonwareSimplex/Lawful.lean) proves their laws, and two corollaries for
+an implementor of `LawfulEpochAdmission` whose `binds_epoch` law is checked:
+`admitted_height_in_epoch` over any strategy with `contains_height`, and
+`fixed_admitted_epoch`, the height's quotient, over `FixedEpochs`. The guarantee
+`admitted_epoch_contains_height` states the first in Rust for every implementation, with
+both laws as its hypothesis.
 
 ## Certificate ingestion across fixed epochs
 
@@ -170,6 +209,7 @@ in the worker's result.
 ## Running it
 
 Run `verification/simplex/check.sh` from the repository root. It enables `arbitrary` for the
-native claim checks, then compares a fresh extraction with `Gen/` and builds Lean. The check uses
+native claim checks, then compares a fresh extraction with `Gen/` and builds Lean, which runs
+`#check_claims` and `#check_lawful`. The check uses
 the [Lean toolchain](lean/lean-toolchain) and the Charon and Aeneas versions pinned in
 [extract.sh](../extract.sh).

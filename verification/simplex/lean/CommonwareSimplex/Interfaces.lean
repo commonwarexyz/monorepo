@@ -169,6 +169,25 @@ theorem _root_.commonware_verification_simplex.impl_spec.guarantees.follower_for
     simp [follower_forkchoice, CertifiedBlock.authorizes, SyncedPair.available, admission_binds_epoch,
       h, v, opt_eq] <;> split_ifs <;> simp_all
 
+theorem _root_.commonware_verification_simplex.impl_spec.guarantees.admitted_epoch_contains_height.holds : claim% admitted_epoch_contains_height := by
+  intro A E inst admission height epoch looks ranges _ _ _ configures admits _
+  obtain ⟨strategy, hs⟩ := configures admission
+  obtain ⟨admitted, ha⟩ := admits admission height epoch
+  obtain ⟨row, hr⟩ := looks strategy height
+  rcases row with _ | ⟨found, first, last⟩
+  · cases admitted <;> simp [admitted_epoch_contains_height, hs, ha, hr, admission_binds_epoch]
+  · obtain ⟨own, ho⟩ := ranges strategy found
+    obtain ⟨signed, hg⟩ := ranges strategy epoch
+    by_cases same : found = epoch
+    · subst same
+      rw [ho, Result.ok.injEq] at hg; subst hg
+      rcases own with _ | ⟨low, high⟩ <;> cases admitted <;>
+        simp [admitted_epoch_contains_height, hs, ha, hr, ho, admission_binds_epoch] <;>
+        split_ifs <;> simp_all
+    · rcases own with _ | ⟨low, high⟩ <;> cases admitted <;>
+        simp [admitted_epoch_contains_height, hs, ha, hr, ho, hg, admission_binds_epoch, same] <;>
+        split_ifs <;> simp_all
+
 private theorem sat_sub (x y : U64) : (core.num.U64.saturating_sub x y).val = x.val - y.val := by
   change (BitVec.ofNat 64 (max 0 (x.val - y.val))).toNat = _
   simp only [BitVec.toNat_ofNat, Nat.zero_le, max_eq_right]

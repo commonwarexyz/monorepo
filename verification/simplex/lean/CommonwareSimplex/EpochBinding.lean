@@ -13,11 +13,11 @@ open commonware_verification_simplex
 
 namespace CommonwareSimplex
 
-private theorem spec_result {run : Result α} {post : α → Prop} (h : WP.spec run post) :
+theorem spec_result {run : Result α} {post : α → Prop} (h : WP.spec run post) :
     ∃ value, run = .ok value ∧ post value := by
   cases run using Result.cases <;> simp_all
 
-private theorem bounds_spec (length epoch : U64) (hlen : 1 < length.val) :
+theorem bounds_spec (length epoch : U64) (hlen : 1 < length.val) :
     fixed_epoch.bounds length epoch ⦃
       fun result => match result with
       | none => U64.max < epoch.val * length.val + (length.val - 1)

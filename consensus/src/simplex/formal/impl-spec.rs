@@ -5,6 +5,14 @@
 //! commitments). Their interpretation must preserve and reflect equality on the trace.
 //! Times are event positions in one causal history. A proof of an implication does
 //! not establish that an implementor supplies authentic evidence or satisfies its premise.
+//!
+//! A `Lawful` trait states the laws of an interface as provided methods returning `bool`.
+//! A law holds for an implementation when it returns true on every input, and it returns
+//! true when its hypothesis fails. The Lean command `#check_lawful` requires a proof of
+//! every law for every implementation extracted with a verification crate, and rejects an
+//! implementation that overrides a law. A consumer may assume the laws of an implementation
+//! that it checked, and of no other. `formal/environment/harness.rs` implements the traits
+//! for the production `3f + 1` fault model and fixed epoch strategy.
 
 use crate::formal::{
     claims::inputs::CausalRotatingPrefix,
@@ -256,6 +264,116 @@ pub fn accepted_certificate_epoch(
         || certificate_epoch == height / length
 }
 
+/// A fault model's quorum arithmetic for `n` participants.
+///
+/// The provided methods are the laws. A law returns true when its hypothesis fails,
+/// and holds for an implementation when it returns true on every input.
+/// `#check_lawful` requires a Lean proof of every law of every extracted
+/// implementation; an implementation that overrides a law is rejected.
+pub trait LawfulFaults {
+    /// The most participants that may be faulty among `n`.
+    fn max_faults(n: u32) -> u32;
+
+    /// The number of participants whose agreement decides among `n`.
+    fn quorum(n: u32) -> u32;
+
+    /// A quorum is attainable.
+    fn quorum_within(n: u32) -> bool {
+        n == 0 || Self::quorum(n) <= n
+    }
+
+    /// A quorum is everyone but the tolerated faults.
+    fn quorum_complements_faults(n: u32) -> bool {
+        if n == 0 {
+            return true;
+        }
+        let faults = Self::max_faults(n);
+        faults <= n && Self::quorum(n) == n - faults
+    }
+
+    /// Every quorum contains an honest participant.
+    fn quorum_exceeds_faults(n: u32) -> bool {
+        n == 0 || Self::quorum(n) > Self::max_faults(n)
+    }
+
+    /// Any two quorums share an honest participant.
+    fn quorums_share_honest(n: u32) -> bool {
+        n == 0 || 2 * (Self::quorum(n) as u64) > n as u64 + Self::max_faults(n) as u64
+    }
+
+    /// The honest participants of a quorum outnumber the tolerated faults.
+    fn quorum_honest_exceeds_faults(n: u32) -> bool {
+        n == 0 || Self::quorum(n) as u64 > 2 * (Self::max_faults(n) as u64)
+    }
+}
+
+/// An epoch strategy: a partition of supported heights into consecutive epochs.
+/// A lookup returns `None` for an unsupported height or epoch.
+///
+/// The provided methods are the laws, as for [`LawfulFaults`].
+pub trait LawfulEpocher {
+    /// The epoch containing `height` with its first and last heights.
+    fn containing(&self, height: u64) -> Option<(u64, u64, u64)>;
+
+    /// The first and last heights of `epoch`.
+    fn bounds(&self, epoch: u64) -> Option<(u64, u64)>;
+
+    /// A successful lookup returns the bounds of its epoch, and they contain the height.
+    fn contains_height(&self, height: u64) -> bool {
+        let Some((epoch, first, last)) = self.containing(height) else {
+            return true;
+        };
+        first <= height
+            && height <= last
+            && matches!(self.bounds(epoch), Some((low, high)) if low == first && high == last)
+    }
+
+    /// Epochs do not decrease with height.
+    fn monotone(&self, low: u64, high: u64) -> bool {
+        if low > high {
+            return true;
+        }
+        match (self.containing(low), self.containing(high)) {
+            (Some((before, _, _)), Some((after, _, _))) => before <= after,
+            _ => true,
+        }
+    }
+
+    /// An epoch starts right after its predecessor ends.
+    fn adjacent(&self, epoch: u64) -> bool {
+        let Some(next) = epoch.checked_add(1) else {
+            return true;
+        };
+        match (self.bounds(epoch), self.bounds(next)) {
+            (Some((_, last)), Some((first, _))) => last.checked_add(1) == Some(first),
+            _ => true,
+        }
+    }
+}
+
+/// Certificate admission against an epoch strategy. The implementor's `admits` reports
+/// its actual admission outcome for a block height and the certificate's signed epoch.
+///
+/// The law [`Self::binds_epoch`] is the implementor obligation [`admission_binds_epoch`].
+pub trait LawfulEpochAdmission {
+    type Epocher: LawfulEpocher;
+
+    /// The strategy that the admission looks heights up in.
+    fn epocher(&self) -> &Self::Epocher;
+
+    /// Whether a certificate signed for `certificate_epoch` is admitted for a block at `height`.
+    fn admits(&self, height: u64, certificate_epoch: u64) -> bool;
+
+    /// An admitted certificate is signed for the epoch containing the block's height.
+    fn binds_epoch(&self, height: u64, certificate_epoch: u64) -> bool {
+        let admitted = self.admits(height, certificate_epoch);
+        match self.epocher().containing(height) {
+            Some((epoch, _, _)) => admission_binds_epoch(admitted, Some(epoch), certificate_epoch),
+            None => admission_binds_epoch(admitted, None, certificate_epoch),
+        }
+    }
+}
+
 /// A durability observation and a later acknowledgement for the queried block.
 /// The canonical hash is read at the queried height, independently of the ack.
 pub struct Persistence {
@@ -491,6 +609,31 @@ pub mod guarantees {
                 || !b_ready
                 || matches!((a, b), (Some(left), Some(right)) if left == right))
                 && (!semantic || (!matches!(a, Some(false)) && !matches!(b, Some(false)))))
+    }
+
+    /// Composes the laws [`LawfulEpochAdmission::binds_epoch`] and
+    /// [`LawfulEpocher::contains_height`] for any implementations: an admitted certificate's
+    /// signed epoch has the bounds that the height's lookup returned, and they contain the
+    /// height. The hypothesis `lawful` restates the two laws on the required methods, since
+    /// a statement about every implementation cannot assume laws checked per implementation.
+    pub fn admitted_epoch_contains_height<A: LawfulEpochAdmission>(
+        admission: &A,
+        height: u64,
+        certificate_epoch: u64,
+    ) -> bool {
+        let epocher = admission.epocher();
+        let admitted = admission.admits(height, certificate_epoch);
+        let Some((epoch, first, last)) = epocher.containing(height) else {
+            return !admission_binds_epoch(admitted, None, certificate_epoch) || !admitted;
+        };
+        let lawful = admission_binds_epoch(admitted, Some(epoch), certificate_epoch)
+            && first <= height
+            && height <= last
+            && matches!(epocher.bounds(epoch), Some((low, high)) if low == first && high == last);
+        !lawful
+            || !admitted
+            || matches!(epocher.bounds(certificate_epoch), Some((low, high))
+                if low == first && high == last && low <= height && height <= high)
     }
 
     /// At a crash cut, a persisted Marshal floor must have an earlier ack. Durable ancestry
