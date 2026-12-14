@@ -288,13 +288,18 @@ impl<D: Digest> Tally<D> {
                 extension_paths.len(),
             )?);
         }
-        let mut reports = Vec::new();
-        if config.closing(leader.view()) {
+        let reports = if config.closing(leader.view()) {
             let limit = config.report_limit().expect("closing epoch");
-            for _ in 0..signers.count() {
-                reports.push(Bytes::read_cfg(reader, &RangeCfg::from(1..=limit))?);
+            let range = RangeCfg::from(1..=limit);
+            let count = signers.count();
+            let mut reports = Vec::with_capacity(count.min(reader.remaining()));
+            for _ in 0..count {
+                reports.push(Bytes::read_cfg(reader, &range)?);
             }
-        }
+            reports
+        } else {
+            Vec::new()
+        };
         let tally = Self {
             reports,
             reference_extensions,
