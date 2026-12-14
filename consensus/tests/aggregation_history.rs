@@ -36,11 +36,14 @@ fn batch(scheme: &Scheme, width: usize) -> History<Scheme, Digest> {
     )
 }
 
-async fn archive(context: deterministic::Context) -> Metadata<deterministic::Context, U64, Proof> {
+async fn archive(
+    context: &deterministic::Context,
+    partition: &'static str,
+) -> Metadata<deterministic::Context, U64, Proof> {
     Metadata::init(
-        context,
+        context.child(partition),
         Config {
-            partition: "summaries-1".into(),
+            partition: partition.into(),
             codec_config: (),
         },
     )
@@ -51,12 +54,12 @@ async fn archive(context: deterministic::Context) -> Metadata<deterministic::Con
 #[test]
 fn repair_a_missing_summary_after_restarting_with_a_smaller_window() {
     let summaries: [&[u8]; 3] = [b"progress 1", b"progress 2", b"progress 3"];
-    let ((verifier, missing), checkpoint) =
+    let (verifier, checkpoint) =
         deterministic::Runner::default().start_and_recover(|mut context| async move {
             let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, NAMESPACE, 4);
             let mut history = batch(&committee.schemes[0], 3);
-            let mut archive = archive(context.child("archive")).await;
-            let mut missing = None;
+            let mut local = archive(&context, "local").await;
+            let mut remote = archive(&context, "remote").await;
             for (index, summary) in summaries.iter().enumerate() {
                 let item = Item {
                     epoch: EPOCH,
@@ -71,14 +74,13 @@ fn repair_a_missing_summary_after_restarting_with_a_smaller_window() {
                         .iter()
                         .map(|s| Ack::sign(s, item.clone()).unwrap())
                         .collect::<Vec<_>>();
-                    missing = Some(
-                        Certificate::from_acks(
-                            &committee.verifier,
-                            non_empty![@&votes],
-                            &Sequential,
-                        )
-                        .unwrap(),
-                    );
+                    let proof = Certificate::from_acks(
+                        &committee.verifier,
+                        non_empty![@&votes],
+                        &Sequential,
+                    )
+                    .unwrap();
+                    remote.put(U64::new(item.height.get()), proof);
                     continue;
                 }
                 for peer in 1..=2 {
@@ -96,41 +98,55 @@ fn repair_a_missing_summary_after_restarting_with_a_smaller_window() {
             assert_eq!(history.own().count(), 1);
             // Crash after syncing the other two proofs but before confirming the writes.
             for proof in history.pending() {
-                archive.put(U64::new(proof.item.height.get()), proof.clone());
+                local.put(U64::new(proof.item.height.get()), proof.clone());
             }
-            let archive = archive.sync().await.unwrap();
-            assert!(archive.get(&U64::new(1)).is_none());
+            remote.sync().await.unwrap();
+            let local = local.sync().await.unwrap();
+            assert!(local.get(&U64::new(1)).is_none());
             assert!(!history.complete());
-            (committee.verifier, missing.unwrap())
+            committee.verifier
         });
 
-    deterministic::Runner::from(checkpoint).start(|mut context| async move {
-        // Reopen with a narrower window. Heights 2 and 3 are initially out of range.
-        let mut history = batch(&verifier, 1);
-        let mut archive = archive(context.child("archive")).await;
-        let mut peer = Some(missing);
-        while let Some(height) = history.first() {
-            let key = U64::new(height.get());
-            if let Some(proof) = archive.get(&key) {
+    let (identity, checkpoint) =
+        deterministic::Runner::from(checkpoint).start_and_recover(|mut context| async move {
+            // Reopen with a narrower window. Heights 2 and 3 are initially out of range.
+            let mut history = batch(&verifier, 1);
+            let mut local = archive(&context, "local").await;
+            let remote = archive(&context, "remote").await;
+
+            // A valid proof for height 2 cannot repair height 1.
+            let later = local.get(&U64::new(2)).unwrap();
+            history
+                .certificate(&mut context, later.clone(), &Sequential)
+                .unwrap();
+            assert!(!history.durable(&later.item));
+            assert!(history.missing().eq([Height::new(1)]));
+
+            for expected in 1..=3 {
+                let height = history.first().unwrap();
+                assert_eq!(height, Height::new(expected));
+                let key = U64::new(height.get());
+                let stored = local.get(&key);
+                let proof = stored.unwrap_or_else(|| remote.get(&key).unwrap());
                 assert_eq!(proof.item.height, height);
                 history
                     .certificate(&mut context, proof.clone(), &Sequential)
                     .unwrap();
-                assert!(history.durable(&proof.item));
-                continue;
+                let recovered = history.pending().next().unwrap().clone();
+                if stored.is_none() {
+                    local = local.put_sync(key, recovered.clone()).await.unwrap();
+                }
+                assert!(history.durable(&recovered.item));
             }
-            assert!(history.missing().eq([Height::new(1)]));
-            history
-                .certificate(&mut context, peer.take().unwrap(), &Sequential)
-                .unwrap();
-            let recovered = history.pending().next().unwrap().clone();
-            archive = archive.put_sync(key, recovered.clone()).await.unwrap();
-            assert!(history.durable(&recovered.item));
-        }
-        assert!(history.complete());
+            assert!(history.complete());
 
-        // The recipient only needs the group key. Check the exact summary at each height.
-        let reader = CertificateVerifier::new(NAMESPACE, *verifier.identity());
+            *verifier.identity()
+        });
+
+    // After collection stops, a new reader needs only the local archive and group key.
+    deterministic::Runner::from(checkpoint).start(|mut context| async move {
+        let archive = archive(&context, "local").await;
+        let reader = CertificateVerifier::new(NAMESPACE, identity);
         for (index, summary) in summaries.iter().enumerate() {
             let height = index as u64 + 1;
             let proof = archive.get(&U64::new(height)).unwrap();
