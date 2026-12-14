@@ -113,7 +113,7 @@ impl<N: Array> Participants<N> {
 enum Candidates {
     /// Uses the shared participant index.
     All,
-    /// Uses the participant indices of the eligible targets, in public-key order.
+    /// Uses the participant indices of the eligible targets, sorted by peer name.
     Targets(Vec<usize>),
 }
 
