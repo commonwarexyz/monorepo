@@ -41,8 +41,9 @@
 //
 // An `Operation` can carry a second method for one backend beside the portable one, for a kernel
 // that an instruction of that backend speeds up. `sample` packs the candidates it keeps with one
-// instruction of AVX-512, and `field` takes the high half of a product with one instruction of
-// NEON.
+// instruction of AVX-512 and with table lookups of NEON, and `field` takes the high half of a
+// product with one instruction of NEON. On Armv9, `keccak` rotates with XAR and permutes one more
+// state in 64-bit registers alongside each vector.
 //
 // # Tests
 //

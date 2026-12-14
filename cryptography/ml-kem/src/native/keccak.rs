@@ -19,7 +19,7 @@
 //! its lanes, so a backend whose vectors have `n` lanes of 64 bits permutes `n` states in the time
 //! of one. The permutation is the same for every function, so the eight states can belong to
 //! different functions. [super::stream] gives a state to each computation of ML-KEM.
-use commonware_simd::{Operation, Simd, X86V4C};
+use commonware_simd::{ArmV9, Operation, Simd, X86V4C};
 use zeroize::ZeroizeOnDrop;
 
 /// Rate in bytes of SHAKE128.
@@ -98,6 +98,17 @@ trait Words: Copy {
 
     /// Returns `a` rotated left by `N` bits.
     fn rotate_left<const N: u32>(self, a: Self::Word) -> Self::Word;
+
+    /// Returns `a ^ b` rotated left by `LEFT` bits, which is `RIGHT = (64 - LEFT) % 64` bits to
+    /// the right.
+    #[inline(always)]
+    fn xor_rotate_left<const LEFT: u32, const RIGHT: u32>(
+        self,
+        a: Self::Word,
+        b: Self::Word,
+    ) -> Self::Word {
+        self.rotate_left::<LEFT>(self.xor(a, b))
+    }
 }
 
 /// Words of as many states as a vector of the backend `S` has lanes.
@@ -166,6 +177,98 @@ impl Words for Registers {
     }
 }
 
+/// Words of as many states as a vector of an Armv9 backend `S` has lanes, rotated by XAR.
+///
+/// XAR, BCAX, and EOR3 each replace several instructions, but Neoverse V2 issues them to one
+/// pipeline only, where it issues the plain logical instructions to four. Only the rotations of rho
+/// use XAR, which replaces an exclusive or and the two shifts of a rotation. The other operations
+/// stay plain, so the four pipelines share them.
+#[derive(Clone, Copy)]
+struct Xar<S>(S);
+
+impl<S: ArmV9> Words for Xar<S> {
+    type Word = S::U64;
+
+    #[inline(always)]
+    fn constant(self, value: u64) -> S::U64 {
+        self.0.u64_splat(value)
+    }
+
+    #[inline(always)]
+    fn xor(self, a: S::U64, b: S::U64) -> S::U64 {
+        self.0.u64_xor(a, b)
+    }
+
+    #[inline(always)]
+    fn xor3(self, a: S::U64, b: S::U64, c: S::U64) -> S::U64 {
+        self.0.u64_xor(self.0.u64_xor(a, b), c)
+    }
+
+    #[inline(always)]
+    fn andnot(self, a: S::U64, b: S::U64) -> S::U64 {
+        self.0.u64_andnot(a, b)
+    }
+
+    #[inline(always)]
+    fn rotate_left<const N: u32>(self, a: S::U64) -> S::U64 {
+        self.0.u64_rotate_left::<N>(a)
+    }
+
+    #[inline(always)]
+    fn xor_rotate_left<const LEFT: u32, const RIGHT: u32>(self, a: S::U64, b: S::U64) -> S::U64 {
+        self.0.u64_xor_rotate_right::<RIGHT>(a, b)
+    }
+}
+
+/// The words of [Words] `W` and the words of one more state in 64-bit registers.
+///
+/// A round on these words interleaves the vector instructions of one with the integer instructions
+/// of the other. The two kinds run on separate pipelines, so the extra state costs less than a
+/// permutation of its own.
+#[derive(Clone, Copy)]
+struct Hybrid<W>(W);
+
+impl<W: Words> Words for Hybrid<W> {
+    type Word = (W::Word, u64);
+
+    #[inline(always)]
+    fn constant(self, value: u64) -> Self::Word {
+        (self.0.constant(value), value)
+    }
+
+    #[inline(always)]
+    fn xor(self, a: Self::Word, b: Self::Word) -> Self::Word {
+        (self.0.xor(a.0, b.0), a.1 ^ b.1)
+    }
+
+    #[inline(always)]
+    fn xor3(self, a: Self::Word, b: Self::Word, c: Self::Word) -> Self::Word {
+        (self.0.xor3(a.0, b.0, c.0), a.1 ^ b.1 ^ c.1)
+    }
+
+    #[inline(always)]
+    fn andnot(self, a: Self::Word, b: Self::Word) -> Self::Word {
+        (self.0.andnot(a.0, b.0), a.1 & !b.1)
+    }
+
+    #[inline(always)]
+    fn rotate_left<const N: u32>(self, a: Self::Word) -> Self::Word {
+        (self.0.rotate_left::<N>(a.0), a.1.rotate_left(N))
+    }
+
+    #[inline(always)]
+    fn xor_rotate_left<const LEFT: u32, const RIGHT: u32>(
+        self,
+        a: Self::Word,
+        b: Self::Word,
+    ) -> Self::Word {
+        (
+            self.0.xor_rotate_left::<LEFT, RIGHT>(a.0, b.0),
+            (a.1 ^ b.1).rotate_left(LEFT),
+        )
+    }
+}
+
 /// Applies one round of Keccak-p to the states in `a` (the function `Rnd` of FIPS 202,
 /// Section 3.3).
 ///
@@ -190,7 +293,7 @@ fn round<W: Words>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
     let mut b = *a;
     macro_rules! rho_pi {
         ($($from:literal => $to:literal, $offset:literal;)*) => {$(
-            b[$to] = words.rotate_left::<$offset>(words.xor(a[$from], d[$from % 5]));
+            b[$to] = words.xor_rotate_left::<$offset, { (64 - $offset) % 64 }>(a[$from], d[$from % 5]);
         )*};
     }
     rho_pi! {
@@ -221,6 +324,36 @@ fn rounds<W: Words>(words: W, a: &mut [W::Word; WORDS]) {
     }
 }
 
+/// Applies Keccak-p[1600, 24] with [Xar] to the states in the lanes of `vectors`.
+///
+/// The compiler must not inline this kernel into an Armv9 kernel. There it would enable SVE2 and
+/// merge the plain exclusive ors, rotations, and bit clears of the round into EOR3, XAR, and BCAX,
+/// which issue to one pipeline only. Compiled on its own with the baseline features of the target,
+/// the kernel keeps them plain and uses XAR only where [Xar] asks for it.
+#[inline(never)]
+fn rounds_xar<S: ArmV9>(simd: S, vectors: &mut [S::U64; WORDS]) {
+    rounds(Xar(simd), vectors);
+}
+
+/// Applies Keccak-p[1600, 24] with [Xar] to the states in the lanes of `vectors`, and with
+/// [Registers] to the state in `registers`, in the same rounds. The compiler must not inline it,
+/// for the reason that [rounds_xar] gives.
+#[inline(never)]
+fn rounds_xar_hybrid<S: ArmV9>(
+    simd: S,
+    vectors: &mut [S::U64; WORDS],
+    registers: &mut [u64; WORDS],
+) {
+    let mut a = [(simd.u64_splat(0), 0); WORDS];
+    for ((word, vector), register) in a.iter_mut().zip(vectors.iter()).zip(registers.iter()) {
+        *word = (*vector, *register);
+    }
+    rounds(Hybrid(Xar(simd)), &mut a);
+    for ((word, vector), register) in a.iter().zip(vectors.iter_mut()).zip(registers.iter_mut()) {
+        (*vector, *register) = *word;
+    }
+}
+
 /// Applies Keccak-p[1600, 24] to the states of `words` whose bit is set in `active`, and to any
 /// other state that shares a vector with one of them.
 struct Permute<'a> {
@@ -246,14 +379,73 @@ impl Permute<'_> {
 
     /// Permutes state `state` in 64-bit registers.
     fn registers(&mut self, state: usize) {
-        let mut a = [0; WORDS];
-        for (word, states) in a.iter_mut().zip(self.words.iter()) {
-            *word = states[state];
-        }
+        let mut a = self.state(state);
         rounds(Registers, &mut a);
-        for (states, word) in self.words.iter_mut().zip(a) {
+        self.set_state(state, a);
+    }
+
+    /// Returns the words of state `state`.
+    #[inline(always)]
+    fn state(&self, state: usize) -> [u64; WORDS] {
+        core::array::from_fn(|word| self.words[word][state])
+    }
+
+    /// Sets the words of state `state`.
+    #[inline(always)]
+    fn set_state(&mut self, state: usize, words: [u64; WORDS]) {
+        for (states, word) in self.words.iter_mut().zip(words) {
             states[state] = word;
         }
+    }
+
+    /// Returns vectors that hold word `i` of state `states[j]` in lane `j` of vector `i`. The
+    /// lanes past the end of `states` hold zeros.
+    #[inline(always)]
+    fn gather<S: Simd>(&self, simd: S, states: &[usize]) -> [S::U64; WORDS] {
+        let mut a = [simd.u64_splat(0); WORDS];
+        if let Some(first) = Self::adjacent::<S>(states) {
+            for (vector, words) in a.iter_mut().zip(self.words.iter()) {
+                *vector = simd.u64_load(&words[first..]);
+            }
+            return a;
+        }
+        for (vector, words) in a.iter_mut().zip(self.words.iter()) {
+            let mut lanes = [0; STATES];
+            for (lane, &state) in lanes.iter_mut().zip(states) {
+                *lane = words[state];
+            }
+            *vector = simd.u64_load(&lanes);
+        }
+        a
+    }
+
+    /// Writes lane `j` of the vectors `a` back to state `states[j]`, the inverse of
+    /// [Self::gather].
+    #[inline(always)]
+    fn scatter<S: Simd>(&mut self, simd: S, states: &[usize], a: [S::U64; WORDS]) {
+        if let Some(first) = Self::adjacent::<S>(states) {
+            for (vector, words) in a.into_iter().zip(self.words.iter_mut()) {
+                simd.u64_store(vector, &mut words[first..]);
+            }
+            return;
+        }
+        for (vector, words) in a.into_iter().zip(self.words.iter_mut()) {
+            let mut lanes = [0; STATES];
+            simd.u64_store(vector, &mut lanes);
+            for (lane, &state) in lanes.iter().zip(states) {
+                words[state] = *lane;
+            }
+        }
+    }
+
+    /// Returns the first of `states` if they follow one another and a whole vector from the first
+    /// fits in the eight states, so that [Self::gather] and [Self::scatter] can load and store whole
+    /// vectors. The lanes past the end of `states` then belong to states that are not active.
+    #[inline(always)]
+    fn adjacent<S: Simd>(states: &[usize]) -> Option<usize> {
+        let first = states[0];
+        let adjacent = states.iter().zip(first..).all(|(&state, next)| state == next);
+        (adjacent && first + S::U64_LANES <= STATES).then_some(first)
     }
 
     /// Returns the bits of `active` for the states of the vector that starts at state `first`.
@@ -276,6 +468,44 @@ impl<S: Simd> Operation<S> for Permute<'_> {
                 self.registers(first + lanes.trailing_zeros() as usize);
             } else if lanes != 0 {
                 self.vector(simd, first);
+            }
+        }
+    }
+
+    /// Permutes the active states in groups of a vector and one state in registers, with
+    /// [rounds_xar_hybrid]. The last states take a vector alone if more than one is left, or
+    /// registers alone if one is. A vector need not hold adjacent states.
+    #[inline(always)]
+    fn arm_v9(mut self, simd: S)
+    where
+        S: ArmV9,
+    {
+        let mut active = [0; STATES];
+        let mut count = 0;
+        for state in 0..STATES {
+            if self.active & (1 << state) != 0 {
+                active[count] = state;
+                count += 1;
+            }
+        }
+        let mut active = &active[..count];
+        while !active.is_empty() {
+            if active.len() == 1 {
+                self.registers(active[0]);
+                active = &[];
+            } else if active.len() <= S::U64_LANES {
+                let mut a = self.gather(simd, active);
+                rounds_xar(simd, &mut a);
+                self.scatter(simd, active, a);
+                active = &[];
+            } else {
+                let (vector, rest) = active.split_at(S::U64_LANES);
+                let mut a = self.gather(simd, vector);
+                let mut words = self.state(rest[0]);
+                rounds_xar_hybrid(simd, &mut a, &mut words);
+                self.scatter(simd, vector, a);
+                self.set_state(rest[0], words);
+                active = &rest[1..];
             }
         }
     }

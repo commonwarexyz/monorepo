@@ -9,8 +9,13 @@
 //! vectors have `n` lanes of 64 bits therefore permutes `n` states in the time of one. ML-DSA
 //! expands its matrix and its vectors from many short inputs, which [Batch] hashes side by side.
 //! [Shake] hashes a single input of any length, and permutes its state alone: in 64-bit registers
-//! with 256-bit vectors, and in every lane of a vector on the other backends.
-use commonware_simd::{Neon, Operation, Simd, X86V4C};
+//! with 256-bit vectors and on Armv9, and in every lane of a vector on the other backends.
+//!
+//! On Armv9, a vector of two states and a third state in 64-bit registers permute in the same
+//! rounds, in about the time that the vector alone takes. [Batch] permutes its streams in such
+//! groups of three. [Batch::squeeze_alongside] lets a [Shake] absorb a long input in the same
+//! permutations, which on Armv9 fills the registers that a group of two streams leaves free.
+use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Rate in bytes of SHAKE128.
@@ -75,6 +80,17 @@ trait Words: Copy {
 
     /// Returns `a` rotated left by `N` bits.
     fn rotate_left<const N: u32>(self, a: Self::Word) -> Self::Word;
+
+    /// Returns `a ^ b` rotated left by `LEFT` bits, which is `RIGHT = (64 - LEFT) % 64` bits to
+    /// the right.
+    #[inline(always)]
+    fn xor_rotate_left<const LEFT: u32, const RIGHT: u32>(
+        self,
+        a: Self::Word,
+        b: Self::Word,
+    ) -> Self::Word {
+        self.rotate_left::<LEFT>(self.xor(a, b))
+    }
 }
 
 /// Words of as many states as a vector of the backend `S` has lanes.
@@ -143,6 +159,98 @@ impl Words for Registers {
     }
 }
 
+/// Words of as many states as a vector of an Armv9 backend `S` has lanes, rotated by XAR.
+///
+/// XAR, BCAX, and EOR3 each replace several instructions, but Neoverse V2 issues them to one
+/// pipeline only, where it issues the plain logical instructions to four. Only the rotations of rho
+/// use XAR, which replaces an exclusive or and the two shifts of a rotation. The other operations
+/// stay plain, so the four pipelines share them.
+#[derive(Clone, Copy)]
+struct Xar<S>(S);
+
+impl<S: ArmV9> Words for Xar<S> {
+    type Word = S::U64;
+
+    #[inline(always)]
+    fn constant(self, value: u64) -> S::U64 {
+        self.0.u64_splat(value)
+    }
+
+    #[inline(always)]
+    fn xor(self, a: S::U64, b: S::U64) -> S::U64 {
+        self.0.u64_xor(a, b)
+    }
+
+    #[inline(always)]
+    fn xor3(self, a: S::U64, b: S::U64, c: S::U64) -> S::U64 {
+        self.0.u64_xor(self.0.u64_xor(a, b), c)
+    }
+
+    #[inline(always)]
+    fn andnot(self, a: S::U64, b: S::U64) -> S::U64 {
+        self.0.u64_andnot(a, b)
+    }
+
+    #[inline(always)]
+    fn rotate_left<const N: u32>(self, a: S::U64) -> S::U64 {
+        self.0.u64_rotate_left::<N>(a)
+    }
+
+    #[inline(always)]
+    fn xor_rotate_left<const LEFT: u32, const RIGHT: u32>(self, a: S::U64, b: S::U64) -> S::U64 {
+        self.0.u64_xor_rotate_right::<RIGHT>(a, b)
+    }
+}
+
+/// The words of [Words] `W` and the words of one more state in 64-bit registers.
+///
+/// A round on these words interleaves the vector instructions of one with the integer instructions
+/// of the other. The two kinds run on separate pipelines, so the extra state costs less than a
+/// permutation of its own.
+#[derive(Clone, Copy)]
+struct Hybrid<W>(W);
+
+impl<W: Words> Words for Hybrid<W> {
+    type Word = (W::Word, u64);
+
+    #[inline(always)]
+    fn constant(self, value: u64) -> Self::Word {
+        (self.0.constant(value), value)
+    }
+
+    #[inline(always)]
+    fn xor(self, a: Self::Word, b: Self::Word) -> Self::Word {
+        (self.0.xor(a.0, b.0), a.1 ^ b.1)
+    }
+
+    #[inline(always)]
+    fn xor3(self, a: Self::Word, b: Self::Word, c: Self::Word) -> Self::Word {
+        (self.0.xor3(a.0, b.0, c.0), a.1 ^ b.1 ^ c.1)
+    }
+
+    #[inline(always)]
+    fn andnot(self, a: Self::Word, b: Self::Word) -> Self::Word {
+        (self.0.andnot(a.0, b.0), a.1 & !b.1)
+    }
+
+    #[inline(always)]
+    fn rotate_left<const N: u32>(self, a: Self::Word) -> Self::Word {
+        (self.0.rotate_left::<N>(a.0), a.1.rotate_left(N))
+    }
+
+    #[inline(always)]
+    fn xor_rotate_left<const LEFT: u32, const RIGHT: u32>(
+        self,
+        a: Self::Word,
+        b: Self::Word,
+    ) -> Self::Word {
+        (
+            self.0.xor_rotate_left::<LEFT, RIGHT>(a.0, b.0),
+            (a.1 ^ b.1).rotate_left(LEFT),
+        )
+    }
+}
+
 /// Applies one round of Keccak-p to the states in `a` (the function `Rnd` of FIPS 202,
 /// Section 3.3).
 ///
@@ -166,7 +274,7 @@ fn round<W: Words>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
     let mut b = *a;
     macro_rules! rho_pi {
         ($($from:literal => $to:literal, $offset:literal;)*) => {$(
-            b[$to] = words.rotate_left::<$offset>(words.xor(a[$from], d[$from % 5]));
+            b[$to] = words.xor_rotate_left::<$offset, { (64 - $offset) % 64 }>(a[$from], d[$from % 5]);
         )*};
     }
     rho_pi! {
@@ -194,6 +302,36 @@ fn round<W: Words>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
 fn rounds<W: Words>(words: W, a: &mut [W::Word; WORDS]) {
     for constant in ROUND_CONSTANTS {
         round(words, a, constant);
+    }
+}
+
+/// Applies Keccak-p[1600, 24] with [Xar] to the states in the lanes of `vectors`.
+///
+/// The compiler must not inline this kernel into an Armv9 kernel. There it would enable SVE2 and
+/// merge the plain exclusive ors, rotations, and bit clears of the round into EOR3, XAR, and BCAX,
+/// which issue to one pipeline only. Compiled on its own with the baseline features of the target,
+/// the kernel keeps them plain and uses XAR only where [Xar] asks for it.
+#[inline(never)]
+fn rounds_xar<S: ArmV9>(simd: S, vectors: &mut [S::U64; WORDS]) {
+    rounds(Xar(simd), vectors);
+}
+
+/// Applies Keccak-p[1600, 24] with [Xar] to the states in the lanes of `vectors`, and with
+/// [Registers] to the state in `registers`, in the same rounds. The compiler must not inline it,
+/// for the reason that [rounds_xar] gives.
+#[inline(never)]
+fn rounds_xar_hybrid<S: ArmV9>(
+    simd: S,
+    vectors: &mut [S::U64; WORDS],
+    registers: &mut [u64; WORDS],
+) {
+    let mut a = [(simd.u64_splat(0), 0); WORDS];
+    for ((word, vector), register) in a.iter_mut().zip(vectors.iter()).zip(registers.iter()) {
+        *word = (*vector, *register);
+    }
+    rounds(Hybrid(Xar(simd)), &mut a);
+    for ((word, vector), register) in a.iter().zip(vectors.iter_mut()).zip(registers.iter_mut()) {
+        (*vector, *register) = *word;
     }
 }
 
@@ -243,8 +381,18 @@ impl<S: Simd> Operation<S> for Permute<'_> {
         self.vectors(simd);
     }
 
-    /// Permutes the state in every lane of a vector, on NEON and on SVE2. This kernel has not been
-    /// measured against 64-bit registers on these backends.
+    /// Permutes the state in 64-bit registers. On Neoverse V2 that takes less time than a vector
+    /// does.
+    #[inline(always)]
+    fn arm_v9(self, _: S)
+    where
+        S: ArmV9,
+    {
+        rounds(Registers, self.0);
+    }
+
+    /// Permutes the state in every lane of a vector. This kernel has not been measured against
+    /// 64-bit registers on NEON without SVE2.
     #[inline(always)]
     fn neon(self, simd: S)
     where
@@ -260,28 +408,122 @@ fn permute<S: Simd>(simd: S, state: &mut [u64; WORDS]) {
 }
 
 /// Applies Keccak-p[1600, 24] to the first `streams` states of `state`, where `state[i][j]` is word
-/// `i` of state `j`.
+/// `i` of state `j`, and to the state `alongside` if there is one.
 ///
-/// A vector permutes every one of its lanes, so the kernel also permutes the states past `streams`
+/// A vector permutes every one of its lanes, so the kernel may also permute states past `streams`
 /// that share a vector with an earlier state.
-fn permute_streams<S: Simd>(simd: S, state: &mut [[u64; STREAMS]; WORDS], streams: usize) {
-    const { assert!(STREAMS.is_multiple_of(S::U64_LANES)) };
-    simd.execute(
-        #[inline(always)]
-        |simd: S| {
-            for first in (0..streams).step_by(S::U64_LANES) {
-                let words = Vectors(simd);
-                let mut a = [words.constant(0); WORDS];
-                for (vector, lanes) in a.iter_mut().zip(state.iter()) {
-                    *vector = simd.u64_load(&lanes[first..]);
-                }
-                rounds(words, &mut a);
-                for (lanes, vector) in state.iter_mut().zip(a) {
-                    simd.u64_store(vector, &mut lanes[first..]);
-                }
+struct PermuteStreams<'a> {
+    state: &'a mut [[u64; STREAMS]; WORDS],
+    streams: usize,
+    alongside: Option<&'a mut [u64; WORDS]>,
+}
+
+impl PermuteStreams<'_> {
+    /// Returns the vectors that hold the states from `first` on, one state in each lane.
+    #[inline(always)]
+    fn load<S: Simd>(&self, simd: S, first: usize) -> [S::U64; WORDS] {
+        let mut a = [simd.u64_splat(0); WORDS];
+        for (vector, lanes) in a.iter_mut().zip(self.state.iter()) {
+            *vector = simd.u64_load(&lanes[first..]);
+        }
+        a
+    }
+
+    /// Writes back the vectors that [Self::load] returned for the states from `first` on.
+    #[inline(always)]
+    fn store<S: Simd>(&mut self, simd: S, first: usize, a: [S::U64; WORDS]) {
+        for (lanes, vector) in self.state.iter_mut().zip(a) {
+            simd.u64_store(vector, &mut lanes[first..]);
+        }
+    }
+
+    /// Returns state `stream` as words.
+    #[inline(always)]
+    fn words(&self, stream: usize) -> [u64; WORDS] {
+        core::array::from_fn(|word| self.state[word][stream])
+    }
+
+    /// Writes back the words that [Self::words] returned for state `stream`.
+    #[inline(always)]
+    fn set_words(&mut self, stream: usize, words: [u64; WORDS]) {
+        for (lanes, word) in self.state.iter_mut().zip(words) {
+            lanes[stream] = word;
+        }
+    }
+}
+
+impl<S: Simd> Operation<S> for PermuteStreams<'_> {
+    type Output = ();
+
+    /// Permutes the streams a vector at a time, and the state alongside them as [Shake] would.
+    #[inline(always)]
+    fn portable(mut self, simd: S) {
+        for first in (0..self.streams).step_by(S::U64_LANES) {
+            let mut a = self.load(simd, first);
+            rounds(Vectors(simd), &mut a);
+            self.store(simd, first, a);
+        }
+        if let Some(alongside) = self.alongside {
+            simd.execute(Permute(alongside));
+        }
+    }
+
+    /// Permutes the states in groups of a vector and one state in registers, with
+    /// [rounds_xar_hybrid]. The state alongside the streams, if there is one, takes the registers of
+    /// the first group. The last streams take a vector alone if more than one is left, or registers
+    /// alone if one is.
+    #[inline(always)]
+    fn arm_v9(mut self, simd: S)
+    where
+        S: ArmV9,
+    {
+        let mut alongside = self.alongside.take();
+        let mut first = 0;
+        while first < self.streams || alongside.is_some() {
+            let left = self.streams - first;
+            if left == 0 {
+                rounds(Registers, alongside.take().expect("a state must be left"));
+            } else if let Some(alongside) = alongside.take() {
+                let mut a = self.load(simd, first);
+                rounds_xar_hybrid(simd, &mut a, alongside);
+                self.store(simd, first, a);
+                first += left.min(S::U64_LANES);
+            } else if left == 1 {
+                let mut words = self.words(first);
+                rounds(Registers, &mut words);
+                self.set_words(first, words);
+                first += 1;
+            } else if left <= S::U64_LANES {
+                let mut a = self.load(simd, first);
+                rounds_xar(simd, &mut a);
+                self.store(simd, first, a);
+                first += left;
+            } else {
+                let mut a = self.load(simd, first);
+                let mut words = self.words(first + S::U64_LANES);
+                rounds_xar_hybrid(simd, &mut a, &mut words);
+                self.store(simd, first, a);
+                self.set_words(first + S::U64_LANES, words);
+                first += S::U64_LANES + 1;
             }
-        },
-    )
+        }
+    }
+}
+
+/// Applies Keccak-p[1600, 24] to the first `streams` states of `state`, and to `alongside` if it
+/// is a state.
+fn permute_streams<S: Simd>(
+    simd: S,
+    state: &mut [[u64; STREAMS]; WORDS],
+    streams: usize,
+    alongside: Option<&mut [u64; WORDS]>,
+) {
+    const { assert!(STREAMS.is_multiple_of(S::U64_LANES)) };
+    simd.execute(PermuteStreams {
+        state,
+        streams,
+        alongside,
+    })
 }
 
 /// Adds `bytes` to the bytes of `state` that start at `offset`, one byte at a time.
@@ -372,6 +614,20 @@ impl<const RATE: usize> Shake<RATE> {
                 self.absorbed = 0;
             }
         }
+    }
+
+    /// Absorbs the bytes of `input` up to the end of the current block, and advances `input` past
+    /// them. Returns the state if they fill the block, and the caller then permutes it before this
+    /// computation absorbs or finishes. [Batch::squeeze_alongside] permutes it with its streams.
+    pub fn absorb_block(&mut self, input: &mut &[u8]) -> Option<&mut [u64; WORDS]> {
+        let (block, rest) = input.split_at(input.len().min(RATE - self.absorbed));
+        add_bytes(&mut self.state, self.absorbed, block);
+        self.absorbed += block.len();
+        *input = rest;
+        (self.absorbed == RATE).then(|| {
+            self.absorbed = 0;
+            &mut self.state
+        })
     }
 
     /// Ends the input and returns the state that squeezes the output.
@@ -483,7 +739,23 @@ impl<const RATE: usize> Batch<RATE> {
         outputs: &mut [[u8; LEN]],
         offset: usize,
     ) {
-        permute_streams(simd, &mut self.state, self.streams);
+        self.squeeze_alongside(simd, outputs, offset, None);
+    }
+
+    /// Does what [Self::squeeze] does, and permutes `alongside`, if it is a state, in the same
+    /// kernel. Where the streams leave a vector or registers idle, that permutation costs little.
+    ///
+    /// # Panics
+    ///
+    /// Panics as [Self::squeeze] does.
+    pub fn squeeze_alongside<S: Simd, const LEN: usize>(
+        &mut self,
+        simd: S,
+        outputs: &mut [[u8; LEN]],
+        offset: usize,
+        alongside: Option<&mut [u64; WORDS]>,
+    ) {
+        permute_streams(simd, &mut self.state, self.streams, alongside);
         for (stream, output) in outputs[..self.streams].iter_mut().enumerate() {
             let block = &mut output[offset..offset + RATE];
             for (bytes, lanes) in block.as_chunks_mut::<8>().0.iter_mut().zip(&self.state) {

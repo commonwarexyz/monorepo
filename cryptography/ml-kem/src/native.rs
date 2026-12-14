@@ -47,7 +47,9 @@
 // that an instruction of that backend speeds up. `sample` packs the candidates it keeps with one
 // instruction of AVX-512, and `field` takes the high half of a product with one instruction of
 // NEON. `keccak` permutes a state that is alone in its vector in 64-bit registers, except on
-// AVX-512, where a vector of eight states takes less time.
+// AVX-512, where a vector of eight states takes less time. On Armv9, `keccak` rotates with XAR
+// and permutes one more state in 64-bit registers alongside each vector, and `sample` keeps
+// candidates with NEON table lookups.
 //
 // # Hashes
 //

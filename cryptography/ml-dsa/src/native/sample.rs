@@ -17,16 +17,41 @@ use super::{
     field::Q,
     keccak::{Batch, SHAKE128, SHAKE256, STREAMS, Shake},
     params::Parameters,
-    poly::{N, Poly},
+    poly::{MAX_LANES, N, Poly},
 };
 #[cfg(not(feature = "std"))]
 use alloc::vec;
-use commonware_simd::{Operation, Simd, X86V4C};
+use commonware_simd::{Neon, Operation, Simd, X86V4C};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Length in bytes of the whole blocks of SHAKE256 that hold the 576 or 640 bytes of an encoded
 /// mask polynomial.
 pub const MASK_BYTES: usize = 5 * SHAKE256;
+
+/// Byte indices that move the lanes of 32 bits whose bits are set in the index of the entry to
+/// the first lanes of a vector, in order, for the NEON path of [RejectUniform]. The other lanes
+/// become zero. A static, since the kernel indexes it at run time.
+static COMPACT: [[u8; 16]; 16] = {
+    let mut compact = [[16; 16]; 16];
+    let mut mask = 0;
+    while mask < 16 {
+        let mut kept = 0;
+        let mut lane = 0;
+        while lane < 4 {
+            if mask & (1 << lane) != 0 {
+                let mut byte = 0;
+                while byte < 4 {
+                    compact[mask][4 * kept + byte] = (4 * lane + byte) as u8;
+                    byte += 1;
+                }
+                kept += 1;
+            }
+            lane += 1;
+        }
+        mask += 1;
+    }
+    compact
+};
 
 /// Reads a 23-bit candidate from every three bytes of a block of SHAKE128 and writes the candidates
 /// below `q` to `coefficients`, until the block ends or `coefficients` is full. Returns how many
@@ -39,9 +64,6 @@ struct RejectUniform<'a> {
 }
 
 impl RejectUniform<'_> {
-    /// Number of candidates that a vector of x86v4c holds.
-    const CANDIDATES: usize = 16;
-
     /// The top bit of a lane, which marks a candidate to keep.
     const KEEP: u32 = 1 << 31;
 
@@ -86,6 +108,17 @@ impl RejectUniform<'_> {
         }
         spread
     };
+
+    /// Number of vectors of four candidates that NEON tests in a block.
+    const NEON_VECTORS: usize = SHAKE128 / 12;
+
+    /// Byte indices that widen each of four candidates of twelve bytes from three bytes to a lane of
+    /// 32 bits. An index of 16 or more gives a zero byte.
+    const WIDEN: [u8; 16] = [0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16];
+
+    /// [Self::WIDEN] for a load that starts four bytes before its candidates. NEON loads the last
+    /// candidates of a block so, since the sixteen bytes after them end past the block.
+    const WIDEN_LAST: [u8; 16] = [4, 5, 6, 16, 7, 8, 9, 16, 10, 11, 12, 16, 13, 14, 15, 16];
 }
 
 impl<S: Simd> Operation<S> for RejectUniform<'_> {
@@ -141,20 +174,108 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
             let kept = simd.u32_compress(candidates, keep);
             let top_bits = simd.u8_movemask(simd.u32_as_u8(keep));
 
-            // Store the whole vector where there is room for it.
-            let rest = &mut self.coefficients[accepted..];
-            if rest.len() >= Self::CANDIDATES {
-                simd.u32_store(kept, rest);
-                accepted += top_bits.count_ones() as usize;
-            } else {
-                let mut lanes = [0; Self::CANDIDATES];
-                simd.u32_store(kept, &mut lanes);
-                let count = rest.len().min(top_bits.count_ones() as usize);
-                rest[..count].copy_from_slice(&lanes[..count]);
-                accepted += count;
-            }
+            accepted += write(
+                simd,
+                kept,
+                top_bits.count_ones() as usize,
+                &mut self.coefficients[accepted..],
+            );
         }
         accepted
+    }
+
+    /// Tests sixteen candidates at a time, in four vectors of four. One table lookup widens the
+    /// candidates of a vector to lanes, and another packs the lanes to keep, with indices from
+    /// [COMPACT].
+    #[inline(always)]
+    fn neon(self, simd: S) -> usize
+    where
+        S: Neon,
+    {
+        const { assert!(S::U32_LANES == 4) };
+        let widen = simd.u8_load(&Self::WIDEN);
+        let mut accepted = 0;
+        for first in (0..Self::NEON_VECTORS - 2).step_by(4) {
+            if accepted == self.coefficients.len() {
+                return accepted;
+            }
+
+            // Gather the top byte of each difference, in the order of the candidates, so that bit
+            // `i` of the mask marks candidate `i` to keep.
+            let [(c0, k0), (c1, k1), (c2, k2), (c3, k3)] = core::array::from_fn(|vector| {
+                let bytes = &self.block[12 * (first + vector)..];
+                neon_candidates(simd, bytes, widen)
+            });
+            let top = simd.u8_unzip_odd(simd.u8_unzip_odd(k0, k1), simd.u8_unzip_odd(k2, k3));
+            let bits = simd.u8_movemask(top) as usize;
+            for (vector, candidates) in [c0, c1, c2, c3].into_iter().enumerate() {
+                let lanes = (bits >> (4 * vector)) & 15;
+                accepted += neon_keep(simd, candidates, lanes, &mut self.coefficients[accepted..]);
+            }
+        }
+
+        // The last two vectors. The sixteen bytes after the last candidates end past the block, so
+        // the last vector loads the last sixteen bytes of the block instead.
+        if accepted == self.coefficients.len() {
+            return accepted;
+        }
+        let (c0, k0) = neon_candidates(simd, &self.block[SHAKE128 - 24..], widen);
+        let (c1, k1) = neon_candidates(
+            simd,
+            &self.block[SHAKE128 - 16..],
+            simd.u8_load(&Self::WIDEN_LAST),
+        );
+        let bits = simd.u8_movemask(simd.u8_unzip_odd(simd.u8_unzip_odd(k0, k1), k0)) as usize;
+        for (candidates, lanes) in [(c0, bits & 15), (c1, (bits >> 4) & 15)] {
+            accepted += neon_keep(simd, candidates, lanes, &mut self.coefficients[accepted..]);
+        }
+        accepted
+    }
+}
+
+/// Returns the four candidates of the bytes of `bytes` that `widen` selects, in lanes of 32 bits,
+/// and the bytes of each candidate minus `q`. The top byte of the difference has its top bit set
+/// if the candidate is below `q`.
+#[inline(always)]
+fn neon_candidates<S: Neon>(simd: S, bytes: &[u8], widen: S::U8) -> (S::U32, S::U8) {
+    // Clear bit 23, which is not part of a candidate.
+    let bytes = simd.u8_table(simd.u8_load(bytes));
+    let words = simd.u8_as_u32(simd.u8_table_lookup(bytes, widen));
+    let candidates = simd.u32_and(words, simd.u32_splat(0x7f_ffff));
+    let below = simd.u32_sub(candidates, simd.u32_splat(Q));
+    (candidates, simd.u32_as_u8(below))
+}
+
+/// Writes the lanes of `candidates` whose bits are set in `lanes` to `coefficients`, in order, or
+/// as many as fit, and returns how many it wrote. It may overwrite coefficients after them.
+#[inline(always)]
+fn neon_keep<S: Neon>(simd: S, candidates: S::U32, lanes: usize, coefficients: &mut [u32]) -> usize {
+    let kept = simd.u8_table_lookup(
+        simd.u8_table(simd.u32_as_u8(candidates)),
+        simd.u8_load(&COMPACT[lanes]),
+    );
+    write(
+        simd,
+        simd.u8_as_u32(kept),
+        lanes.count_ones() as usize,
+        coefficients,
+    )
+}
+
+/// Writes the first `count` lanes of `kept` to `coefficients`, or as many as fit, and returns how
+/// many it wrote. The function may overwrite coefficients after the ones it wrote.
+#[inline(always)]
+fn write<S: Simd>(simd: S, kept: S::U32, count: usize, coefficients: &mut [u32]) -> usize {
+    // Store the whole vector where there is room for it.
+    if coefficients.len() >= S::U32_LANES {
+        simd.u32_store(kept, coefficients);
+        count
+    } else {
+        let mut lanes = [0; MAX_LANES];
+        simd.u32_store(kept, &mut lanes);
+        let count = coefficients.len().min(count);
+        coefficients[..count].copy_from_slice(&lanes[..count]);
+        count
     }
 }
 
@@ -189,8 +310,13 @@ fn reject_bounded<P: Parameters>(bytes: &[u8], coefficients: &mut [u32]) -> usiz
     accepted
 }
 
+/// A SHAKE256 computation, and the rest of its input, that absorbs its input in the permutations of
+/// an expansion.
+pub type Alongside<'a, 'b> = (&'a mut Shake<SHAKE256>, &'a mut &'b [u8]);
+
 /// Fills each of at most [STREAMS] polynomials from its own stream of `batch`, with the candidates
-/// that `reject` keeps of each block.
+/// that `reject` keeps of each block. The computation `alongside`, if there is one, absorbs a
+/// block of its input in each permutation of the streams, until its input ends.
 ///
 /// `blocks` receives the output of the streams. The output is secret when the seed is, and the
 /// caller then zeroizes `blocks`.
@@ -200,10 +326,14 @@ fn fill<S: Simd, const RATE: usize>(
     polys: &mut [Poly],
     blocks: &mut [[u8; RATE]],
     reject: impl Fn(S, &[u8; RATE], &mut [u32]) -> usize,
+    alongside: &mut Option<Alongside<'_, '_>>,
 ) {
     let mut filled = [0; STREAMS];
     while filled[..polys.len()].iter().any(|&filled| filled < N) {
-        batch.squeeze(simd, blocks, 0);
+        let state = alongside
+            .as_mut()
+            .and_then(|(shake, input)| shake.absorb_block(input));
+        batch.squeeze_alongside(simd, blocks, 0, state);
         for ((poly, block), filled) in polys.iter_mut().zip(&*blocks).zip(&mut filled) {
             *filled += reject(simd, block, &mut poly.0[*filled..]);
         }
@@ -212,8 +342,15 @@ fn fill<S: Simd, const RATE: usize>(
 
 /// Expands `rho` into the matrix `A`, in the domain of the NTT (FIPS 204, Algorithm 32).
 ///
-/// `rows` holds the rows of the matrix. Every value is below `q`.
-pub fn expand_a<S: Simd, const L: usize>(simd: S, rho: &[u8; 32], rows: &mut [[Poly; L]]) {
+/// `rows` holds the rows of the matrix. Every value is below `q`. The computation `alongside`, if
+/// there is one, absorbs the first blocks of the rest of its input in the same permutations, and
+/// the rest of its input then holds the bytes that it has not absorbed.
+pub fn expand_a<S: Simd, const L: usize>(
+    simd: S,
+    rho: &[u8; 32],
+    rows: &mut [[Poly; L]],
+    mut alongside: Option<Alongside<'_, '_>>,
+) {
     let polys = rows.as_flattened_mut();
     let mut blocks = [[0; SHAKE128]; STREAMS];
     for (batch, polys) in polys.chunks_mut(STREAMS).enumerate() {
@@ -235,6 +372,7 @@ pub fn expand_a<S: Simd, const L: usize>(simd: S, rho: &[u8; 32], rows: &mut [[P
                     coefficients,
                 })
             },
+            &mut alongside,
         );
     }
 }
@@ -258,9 +396,14 @@ pub fn expand_s<S: Simd, P: Parameters>(
             index += 1;
         }
         let batch = Batch::<SHAKE256>::new(seed, &suffixes[..polys.len()]);
-        fill(simd, batch, polys, blocks, |_, block, coefficients| {
-            reject_bounded::<P>(block, coefficients)
-        });
+        fill(
+            simd,
+            batch,
+            polys,
+            blocks,
+            |_, block, coefficients| reject_bounded::<P>(block, coefficients),
+            &mut None,
+        );
     }
 }
 
@@ -464,6 +607,8 @@ pub mod fuzz {
         seed: [u8; 64],
         kappa: u16,
         challenge: Vec<u8>,
+        /// The input of the hash that absorbs alongside the matrix.
+        alongside: Vec<u8>,
         parameters: PhantomData<P>,
     }
 
@@ -475,6 +620,8 @@ pub mod fuzz {
         s2: Vec<Poly>,
         y: Vec<Poly>,
         c: Poly,
+        /// SHAKE256 of the input that absorbs alongside the matrix.
+        hash: Vec<u8>,
     }
 
     impl<S: Simd, P: Parameters, const K: usize, const L: usize> Operation<S> for &Expand<P, K, L> {
@@ -482,7 +629,12 @@ pub mod fuzz {
 
         fn portable(self, simd: S) -> Expanded {
             let mut a = vec![[Poly::ZERO; L]; K];
-            expand_a(simd, &self.rho, &mut a);
+            let mut shake = Shake::<SHAKE256>::new();
+            let mut unhashed = self.alongside.as_slice();
+            expand_a(simd, &self.rho, &mut a, Some((&mut shake, &mut unhashed)));
+            shake.absorb(simd, unhashed);
+            let mut hash = vec![0; 64];
+            shake.finish().squeeze(simd, &mut hash);
             let mut s1 = vec![Poly::ZERO; L];
             let mut s2 = vec![Poly::ZERO; K];
             expand_s::<S, P>(simd, &self.seed, &mut s1, &mut s2);
@@ -497,6 +649,7 @@ pub mod fuzz {
                 s2,
                 y,
                 c,
+                hash,
             }
         }
     }
@@ -509,6 +662,13 @@ pub mod fuzz {
                 seed: u.arbitrary()?,
                 kappa: u.int_in_range(0..=u16::MAX - L as u16)?,
                 challenge: u.bytes(P::CHALLENGE)?.to_vec(),
+                // An input longer than the permutations of the matrix, or ending in any block of
+                // them. Its bytes come from one drawn byte, so that a short draw still gives it.
+                alongside: {
+                    let len = u.int_in_range(0..=40 * SHAKE256 + 1)?;
+                    let byte: u8 = u.arbitrary()?;
+                    (0..len).map(|i| byte ^ (i as u8).wrapping_mul(29)).collect()
+                },
                 parameters: PhantomData,
             })
         }
@@ -527,6 +687,11 @@ pub mod fuzz {
                 s2: s(L..L + K),
                 y: reference_expand_mask::<P>(&self.seed, self.kappa, L),
                 c: reference_sample_in_ball::<P>(&self.challenge),
+                hash: {
+                    let mut hash = vec![0; 64];
+                    h(&[&self.alongside]).read(&mut hash);
+                    hash
+                },
             };
             assert_eq!(expanded, expected);
         }
@@ -602,8 +767,8 @@ pub mod fuzz {
                 .collect();
 
             // Room for every candidate kept, for none, and for counts that end inside each vector
-            // of the x86v4c path.
-            for room in [SHAKE128 / 3, 0, 1, 15, 16, 17, 23, 31, 32, 33] {
+            // of the x86v4c path and of the NEON path.
+            for room in [SHAKE128 / 3, 0, 1, 2, 3, 5, 6, 7, 9, 15, 16, 17, 23, 31, 32, 33] {
                 let expected = &kept[..room.min(kept.len())];
                 assert_eq!(
                     backends::run!(&Reject(block, room)),

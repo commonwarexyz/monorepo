@@ -177,7 +177,7 @@ pub fn generate<S: Simd, P: Parameters, const K: usize, const L: usize>(
         s2: [Poly::ZERO; K],
         t0: [Poly::ZERO; K],
     };
-    sample::expand_a(simd, rho, &mut key.a);
+    sample::expand_a(simd, rho, &mut key.a, None);
     sample::expand_s::<S, P>(simd, rho_prime, &mut key.s1, &mut key.s2);
 
     // t = A * s1 + s2. The public key holds its high bits t1 and the private key its low bits t0.
@@ -348,8 +348,15 @@ pub fn verify<S: Simd, P: Parameters, const K: usize, const L: usize>(
             *coefficient <<= D;
         }
     }
+    // Hash the public key into `tr` in the permutations that expand the matrix, which leave
+    // room for one more state on some backends.
     let mut a = matrix::<K, L>();
-    sample::expand_a(simd, rho, &mut a);
+    let mut hash = Shake::<SHAKE256>::new();
+    let mut unhashed = public_key;
+    sample::expand_a(simd, rho, &mut a, Some((&mut hash, &mut unhashed)));
+    hash.absorb(simd, unhashed);
+    let mut tr = [0; 64];
+    hash.finish().squeeze(simd, &mut tr);
 
     // Recover w1 from w' = A * z - c * t1 * 2^d and the hint.
     let mut c = Poly::ZERO;
@@ -379,7 +386,6 @@ pub fn verify<S: Simd, P: Parameters, const K: usize, const L: usize>(
     round::use_hint::<S, P>(simd, &hint, &mut w);
 
     // The signature is valid if the signer committed to the same w1.
-    let tr = h::<S, 64>(simd, &[public_key]);
     let mu = representative(simd, &tr, context, message);
     let mut expected = [0; CHALLENGE];
     let expected = &mut expected[..P::CHALLENGE];
@@ -423,7 +429,7 @@ impl<const K: usize, const L: usize> SigningKey<K, L> {
             encode::unpack_signed(encoded, 1 << (D - 1), Self::T0_BITS, t0);
         }
         let mut a = matrix::<K, L>();
-        sample::expand_a(simd, rho, &mut a);
+        sample::expand_a(simd, rho, &mut a, None);
         ntt::forward(simd, &mut s1);
         ntt::forward(simd, &mut s2);
         ntt::forward(simd, &mut t0);
@@ -663,7 +669,7 @@ pub mod fuzz {
             let message = b"message";
             let mu = representative(simd, &h(simd, &[&public_key]), &[], message);
             let mut a = matrix::<K, L>();
-            sample::expand_a(simd, &[0; 32], &mut a);
+            sample::expand_a(simd, &[0; 32], &mut a, None);
             let bound = P::GAMMA1 - P::BETA;
             for (coefficient, valid) in [
                 (bound - 1, true),

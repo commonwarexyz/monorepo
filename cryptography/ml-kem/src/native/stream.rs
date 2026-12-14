@@ -8,7 +8,8 @@
 //! stream.
 //!
 //! On a backend whose vectors have fewer than eight lanes of 64 bits, a permutation costs one
-//! pass per vector of states in use. [run] starts a stream in the first state that is free.
+//! pass per vector of states in use. On Armv9, a pass permutes a vector of two states and a third
+//! state in 64-bit registers. [run] starts a stream in the first state that is free.
 use super::{
     keccak::{SHA3, SHA3_256, SHA3_512, SHAKE, SHAKE256, STATES, States},
     poly::Poly,
