@@ -206,6 +206,6 @@ environment must supply.
 
 ## Keeping this document current
 
-`just check-properties`, which CI runs, fails when a cited test no longer exists. It checks names
-only, so whoever cites a test must make sure it runs the mapped production code and asserts the
-stated property.
+CI runs `python3 .github/scripts/check_multimmit_properties_evidence.py` to check that every
+cited test exists. When citing a test, verify that it exercises the mapped production code
+and asserts the stated property.

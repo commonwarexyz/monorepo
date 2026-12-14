@@ -16,8 +16,8 @@ statically, without compiling: its module segments select a source file (a
 
 Usage
 -----
-  ./check_properties.py
-  ./check_properties.py /path/to/repo
+  python3 .github/scripts/check_multimmit_properties_evidence.py
+  python3 .github/scripts/check_multimmit_properties_evidence.py /path/to/repo
 """
 
 from __future__ import annotations
