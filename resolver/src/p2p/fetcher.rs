@@ -403,16 +403,19 @@ where
         let mut next_deadline: Option<SystemTime> = None;
         let mut failed_submission = false;
 
-        // Detach the queue to leave skipped entries untouched and remove only the sent key.
-        let pending = mem::replace(&mut self.pending, PrioritySet::new());
         let mut sent = None;
         let mut tried = AHashSet::new();
-        for (key, Order { deadline, .. }) in pending.iter() {
-            // Each key must wait for its own deadline. Preserve the earliest future
-            // wakeup and keep scanning: fresh keys precede retries, so later keys
-            // may already be due.
-            if *deadline > now {
-                next_deadline = Some(next_deadline.map_or(*deadline, |next| next.min(*deadline)));
+        for (key, order) in self.pending.iter() {
+            // Each key must wait for its own deadline. Preserve the earliest future wakeup. Every
+            // entry after a future retry is a retry with the same or a later deadline, so the scan
+            // ends there. A future fresh key can precede due retries after the clock steps back,
+            // so the scan continues past it.
+            let deadline = order.deadline;
+            if deadline > now {
+                next_deadline = Some(next_deadline.map_or(deadline, |next| next.min(deadline)));
+                if order.retry {
+                    break;
+                }
                 continue;
             }
 
@@ -489,8 +492,6 @@ where
             }
         }
 
-        // Restore the pending queue before moving a successful request to active tracking.
-        self.pending = pending;
         if let Some((key, id, peer, start)) = sent {
             assert!(self.pending.remove(&key));
             let deadline = start
@@ -1785,6 +1786,27 @@ mod tests {
                 assert!(fetcher.requests.values().any(|req| req.key == MockKey(key)));
                 assert!(!fetcher.pending.contains(&MockKey(key)));
             }
+        });
+    }
+
+    /// A fresh key that is not yet due, as after the clock steps back, does not hide a due retry.
+    #[test]
+    fn test_future_fresh_key_does_not_hide_due_retry() {
+        Runner::default().start(|context| async move {
+            let mut fetcher = create_test_fetcher(context.child("fetcher"));
+            fetcher.reconcile(&[PrivateKey::from_seed(1).public_key()]);
+            let mut sender = WrappedSender::new(SuccessMockSender::default());
+
+            // Key 1 is a due retry. Key 2 is fresh, so it comes first, but it is not due.
+            fetcher.add_retry(MockKey(1));
+            context.sleep(fetcher.retry_delay).await;
+            let later = context.current() + fetcher.retry_delay;
+            fetcher.add_pending(MockKey(2), false, later);
+
+            fetcher.fetch(&mut sender);
+            assert_eq!(fetcher.len_active(), 1);
+            assert!(!fetcher.pending.contains(&MockKey(1)));
+            assert!(fetcher.pending.contains(&MockKey(2)));
         });
     }
 
