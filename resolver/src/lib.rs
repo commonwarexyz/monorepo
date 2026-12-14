@@ -7,8 +7,7 @@
 
 commonware_macros::stability_scope!(BETA {
     use commonware_actor::Feedback;
-    use commonware_cryptography::PublicKey;
-    use commonware_utils::{Span, channel::oneshot, vec::NonEmptyVec};
+    use commonware_utils::{Array, Span, channel::oneshot, vec::NonEmptyVec};
     use core::cmp::Ordering;
 
     pub mod delivery;
@@ -190,6 +189,10 @@ commonware_macros::stability_scope!(BETA {
         /// subscribers, without crediting or penalizing the source. Any remaining
         /// subscribers receive the same response.
         ///
+        /// A verdict, or a dropped sender, does not retire a fetch issued after it. A
+        /// fetch issued before it for a delivered subscriber may be retired with that
+        /// subscriber.
+        ///
         /// Implementations of [`Resolver`] must only invoke `deliver` for keys that were
         /// previously requested via [`Resolver::fetch`] (or [`TargetedResolver`] variants).
         ///
@@ -228,7 +231,7 @@ commonware_macros::stability_scope!(BETA {
             F: Into<Fetch<Self::Key, Self::Subscriber>> + Send;
 
         /// Initiate fetches for a batch of keys.
-        fn fetch_all<F>(&mut self, keys: Vec<F>) -> Feedback
+        fn fetch_all<F>(&mut self, keys: impl IntoIterator<Item = F>) -> Feedback
         where
             F: Into<Fetch<Self::Key, Self::Subscriber>> + Send;
 
@@ -248,7 +251,7 @@ commonware_macros::stability_scope!(BETA {
     /// Extension for resolvers that accept target peer hints.
     pub trait TargetedResolver: Resolver {
         /// Type used to identify peers for targeted fetch hints.
-        type PublicKey: PublicKey;
+        type Name: Array;
 
         /// Initiate a fetch with target peer hints.
         ///
@@ -257,7 +260,7 @@ commonware_macros::stability_scope!(BETA {
         fn fetch_targeted(
             &mut self,
             fetch: impl Into<Fetch<Self::Key, Self::Subscriber>> + Send,
-            targets: NonEmptyVec<Self::PublicKey>,
+            targets: NonEmptyVec<Self::Name>,
         ) -> Feedback;
 
         /// Initiate fetches for multiple keys, each with their own target hints.
@@ -265,7 +268,7 @@ commonware_macros::stability_scope!(BETA {
         /// See [`fetch_targeted`](Self::fetch_targeted) for details on target behavior.
         fn fetch_all_targeted<F>(
             &mut self,
-            keys: Vec<(F, NonEmptyVec<Self::PublicKey>)>,
+            keys: impl IntoIterator<Item = (F, NonEmptyVec<Self::Name>)>,
         ) -> Feedback
         where
             F: Into<Fetch<Self::Key, Self::Subscriber>> + Send;

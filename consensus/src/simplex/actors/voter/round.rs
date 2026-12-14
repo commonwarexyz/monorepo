@@ -3,13 +3,13 @@ use crate::{
     simplex::{
         actors::span::ViewSpan,
         metrics::TimeoutReason,
-        types::{Artifact, Attributable, Finalization, Notarization, Nullification, Proposal},
+        types::{Artifact, Finalization, Notarization, Nullification, Proposal},
     },
-    types::{Participant, Round as Rnd, View},
+    types::{Attributable, Participant, Round as Rnd, View},
 };
-use commonware_cryptography::{Digest, PublicKey, certificate::Scheme};
+use commonware_cryptography::{Digest, certificate::Scheme};
 use commonware_runtime::telemetry::traces::TracedExt as _;
-use commonware_utils::{futures::Aborter, ordered::Quorum};
+use commonware_utils::{Array, futures::Aborter, ordered::Quorum};
 use std::time::{Duration, SystemTime};
 use tracing::{Span, debug, info_span};
 
@@ -56,9 +56,9 @@ impl Decision {
 
 /// Tracks the leader of a round.
 #[derive(Debug, Clone)]
-pub struct Leader<P: PublicKey> {
+pub struct Leader<N: Array> {
     pub idx: Participant,
-    pub key: P,
+    pub key: N,
 }
 
 /// Tracks the certification state for a round.
@@ -71,6 +71,20 @@ enum CertifyState {
     Certified(bool),
     /// Certification was cancelled due to finalization.
     Aborted,
+}
+
+/// Outcome of [`Round::request_verify`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyRequest {
+    /// The request is claimed and must be sent to the automaton.
+    Send,
+    /// The request is claimed and must not be sent, because certification of the round was
+    /// requested. Certification judges the notarized proposal on its own. A verification verdict
+    /// could only add a notarize vote to a view that is already notarized, or cast our nullify
+    /// vote before certification concludes.
+    Withhold,
+    /// The round is not pending verification, so nothing is claimed.
+    Skip,
 }
 
 /// Per-[Rnd] state machine.
@@ -91,7 +105,7 @@ pub struct Round<S: Scheme, D: Digest> {
     span: ViewSpan,
 
     // Leader is set as soon as we know the seed for the view (if any).
-    leader: Option<Leader<S::PublicKey>>,
+    leader: Option<Leader<S::Name>>,
 
     proposal: ProposalSlot<D>,
 
@@ -149,7 +163,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     }
 
     /// Returns the leader info if we should propose.
-    fn propose_ready(&self) -> Option<Leader<S::PublicKey>> {
+    fn propose_ready(&self) -> Option<Leader<S::Name>> {
         let leader = self.leader.as_ref()?;
         if !self.is_signer(leader.idx)
             || self.decision.is_nullify()
@@ -166,7 +180,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     }
 
     /// Returns the leader info when we should start building a proposal locally.
-    pub fn try_propose(&mut self) -> Option<Leader<S::PublicKey>> {
+    pub fn try_propose(&mut self) -> Option<Leader<S::Name>> {
         let leader = self.propose_ready()?;
         self.proposal.set_building();
         Some(leader)
@@ -178,8 +192,8 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         self.proposal.clear_request();
     }
 
-    /// Returns the leader info if we should verify a proposal.
-    fn verify_ready(&self) -> Option<&Leader<S::PublicKey>> {
+    /// Returns the leader info if the round's verification request can be claimed.
+    fn verify_ready(&self) -> Option<&Leader<S::Name>> {
         let leader = self.leader.as_ref()?;
         if self.is_signer(leader.idx)
             || self.decision.is_nullify()
@@ -190,21 +204,26 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         Some(leader)
     }
 
-    /// Returns the leader key and proposal ready for verification, without
-    /// recording the request. Resolve ancestry before calling
-    /// [`Self::request_verify`], after which this method returns `None`.
-    pub fn pending_verification(&self) -> Option<(Leader<S::PublicKey>, Proposal<D>)> {
+    /// Returns the leader and proposal if the round's verification request can be claimed,
+    /// without claiming it. Resolve ancestry before calling [`Self::request_verify`], after which
+    /// this method returns `None`.
+    pub fn pending_verification(&self) -> Option<(Leader<S::Name>, Proposal<D>)> {
         let leader = self.verify_ready()?;
         let proposal = self.proposal.proposal().cloned()?;
         Some((leader.clone(), proposal))
     }
 
-    /// Marks that verification is in-flight; returns `false` to avoid duplicate requests.
-    pub fn request_verify(&mut self) -> bool {
-        if self.verify_ready().is_none() {
-            return false;
+    /// Claims the round's single verification request and returns what to do with it.
+    pub fn request_verify(&mut self) -> VerifyRequest {
+        if self.verify_ready().is_none() || !self.proposal.request_verify() {
+            return VerifyRequest::Skip;
         }
-        self.proposal.request_verify()
+        match self.certify {
+            CertifyState::Ready => VerifyRequest::Send,
+            CertifyState::Outstanding(_) | CertifyState::Certified(_) | CertifyState::Aborted => {
+                VerifyRequest::Withhold
+            }
+        }
     }
 
     /// Records the ancestry view that proposal verification requested. Returns
@@ -303,7 +322,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     }
 
     /// Returns the elected leader (if any) for this round.
-    pub const fn leader(&self) -> Option<&Leader<S::PublicKey>> {
+    pub const fn leader(&self) -> Option<&Leader<S::Name>> {
         self.leader.as_ref()
     }
 
@@ -610,8 +629,8 @@ impl<S: Scheme, D: Digest> Round<S, D> {
 
     /// Adds a proposal recovered from a certificate (notarization or finalization).
     ///
-    /// Returns the leader's public key if equivocation is detected (conflicting proposals).
-    pub fn add_recovered_proposal(&mut self, proposal: &Proposal<D>) -> Option<S::PublicKey> {
+    /// Returns the leader's name if equivocation is detected (conflicting proposals).
+    pub fn add_recovered_proposal(&mut self, proposal: &Proposal<D>) -> Option<S::Name> {
         match self.proposal.update_certificate(proposal) {
             ProposalChange::New => {
                 debug!(?proposal, "setting proposal from certificate");
@@ -637,11 +656,11 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     /// Adds a verified notarization certificate to the round.
     ///
     /// Returns `(true, equivocator)` if newly added, `(false, None)` if already existed.
-    /// Returns the leader's public key if equivocation is detected.
+    /// Returns the leader's name if equivocation is detected.
     pub fn add_notarization(
         &mut self,
         notarization: Notarization<S, D>,
-    ) -> (bool, Option<S::PublicKey>) {
+    ) -> (bool, Option<S::Name>) {
         // Conflicting notarization certificates cannot exist unless safety already failed.
         // Once we've accepted one we simply ignore subsequent duplicates.
         if self.notarization.is_some() {
@@ -671,11 +690,11 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     /// Adds a verified finalization certificate to the round.
     ///
     /// Returns `(true, equivocator)` if newly added, `(false, None)` if already existed.
-    /// Returns the leader's public key if equivocation is detected.
+    /// Returns the leader's name if equivocation is detected.
     pub fn add_finalization(
         &mut self,
         finalization: Finalization<S, D>,
-    ) -> (bool, Option<S::PublicKey>) {
+    ) -> (bool, Option<S::Name>) {
         // Only one finalization certificate can exist unless safety already failed, so we ignore
         // later duplicates.
         if self.finalization.is_some() {
@@ -853,9 +872,13 @@ mod tests {
         },
         types::{Epoch, Participant, View},
     };
-    use commonware_cryptography::{certificate::mocks::Fixture, sha256::Digest as Sha256Digest};
+    use commonware_cryptography::{
+        certificate::mocks::Fixture, ed25519::PublicKey, sha256::Digest as Sha256Digest,
+    };
     use commonware_parallel::Sequential;
     use commonware_utils::{futures::AbortablePool, non_empty, test_rng};
+
+    type TestScheme = ed25519::Scheme<PublicKey>;
 
     #[test]
     fn ancestry_request_deduplicates_view() {
@@ -1414,8 +1437,9 @@ mod tests {
         assert!(round.broadcast_notarize);
 
         // No verification request should be emitted.
-        assert!(
-            !round.request_verify(),
+        assert_eq!(
+            round.request_verify(),
+            VerifyRequest::Skip,
             "leader-owned replay must not request verification again"
         );
 
@@ -1912,7 +1936,7 @@ mod tests {
 
         // Recovery alone does not verify the proposal.
         assert!(round.construct_notarize().is_none());
-        assert!(round.request_verify());
+        assert_eq!(round.request_verify(), VerifyRequest::Send);
 
         // But a successful certification still allows us to help finalize.
         round.certified(true);
@@ -1923,14 +1947,48 @@ mod tests {
         assert_eq!(round.construct_notarize(), Some(&proposal));
     }
 
+    /// Once certification is requested, `request_verify` claims the verification request and
+    /// withholds it, whether certification is outstanding, succeeded, failed, or was aborted.
+    /// The proposal stays pending verification until that claim.
+    #[test]
+    fn request_verify_withholds_once_certification_requested() {
+        let mut rng = test_rng();
+        let Fixture { schemes, .. } = ed25519::fixture(&mut rng, b"ns", 4);
+        let round_info = Rnd::new(Epoch::new(1), View::new(1));
+        let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([4u8; 32]));
+
+        // Certification stays outstanding, succeeds, fails, or is aborted.
+        let outcomes: [fn(&mut Round<TestScheme, Sha256Digest>); 4] = [
+            |_| {},
+            |round| round.certified(true),
+            |round| round.certified(false),
+            |round| round.abort_certify(),
+        ];
+        for outcome in outcomes {
+            // A recovered notarization leaves its proposal unverified. Its certification is
+            // requested and reaches the outcome.
+            let mut round = notarized_round(&schemes, &proposal, Participant::new(1));
+            let mut pool = AbortablePool::<()>::default();
+            round.set_certify_handle(pool.push(futures::future::pending()));
+            outcome(&mut round);
+
+            // The proposal stays pending verification until `request_verify` claims the request
+            // without sending it. Nothing is left to claim afterwards.
+            assert!(round.pending_verification().is_some());
+            assert_eq!(round.request_verify(), VerifyRequest::Withhold);
+            assert!(round.pending_verification().is_none());
+            assert_eq!(round.request_verify(), VerifyRequest::Skip);
+        }
+    }
+
     /// Builds a round led by `leader` that holds a notarization of `proposal`
     /// signed by every participant but this node, so the proposal is recovered
     /// without a local vote or verification.
     fn notarized_round(
-        schemes: &[ed25519::Scheme],
+        schemes: &[TestScheme],
         proposal: &Proposal<Sha256Digest>,
         leader: Participant,
-    ) -> Round<ed25519::Scheme, Sha256Digest> {
+    ) -> Round<TestScheme, Sha256Digest> {
         let mut round = Round::new(schemes[0].clone(), proposal.round);
         round.set_leader(leader);
         let votes: Vec<_> = schemes
@@ -1976,7 +2034,7 @@ mod tests {
         assert_eq!(round.proposal.proposal(), Some(&proposal));
         assert_eq!(round.proposal.status(), ProposalStatus::Verified);
         assert!(round.elapsed_since_start(std::time::UNIX_EPOCH).is_some());
-        assert!(!round.request_verify());
+        assert_eq!(round.request_verify(), VerifyRequest::Skip);
     }
 
     #[test]
@@ -1996,7 +2054,7 @@ mod tests {
         assert_eq!(round.proposal.proposal(), Some(&proposal));
         assert_eq!(round.proposal.status(), ProposalStatus::Verified);
         assert!(round.broadcast_notarize);
-        assert!(!round.request_verify());
+        assert_eq!(round.request_verify(), VerifyRequest::Skip);
     }
 
     #[test]
@@ -2014,6 +2072,6 @@ mod tests {
         assert_eq!(round.proposal.proposal(), Some(&certified));
         assert_eq!(round.proposal.status(), ProposalStatus::Unverified);
         assert!(round.broadcast_notarize);
-        assert!(round.request_verify());
+        assert_eq!(round.request_verify(), VerifyRequest::Send);
     }
 }

@@ -30,7 +30,7 @@ use crate::{
     },
     metadata::{Config as MConfig, Metadata},
 };
-use commonware_codec::{Copying, DecodeExt, Write};
+use commonware_codec::{Copying, DecodeExt};
 use commonware_cryptography::Digest;
 use commonware_parallel::Strategy;
 use commonware_runtime::{Handle, buffer::paged::CacheRef};
@@ -65,17 +65,6 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
     pub fn add_leaf_digest(self, digest: D) -> Self {
         Self {
             inner: self.inner.add_leaf_digest(digest),
-        }
-    }
-
-    /// Encode and hash `items` across the strategy, adding their leaf digests in order.
-    pub(crate) fn add_many<Item: Write + Send + Sync>(
-        self,
-        hasher: &impl Hasher<F, Digest = D>,
-        items: &[Item],
-    ) -> Self {
-        Self {
-            inner: self.inner.add_many(hasher, items),
         }
     }
 
@@ -158,11 +147,8 @@ pub struct Merkle<F: Family, E: Context, D: Digest, S: Strategy> {
     /// all un-synced nodes, and the pinned node set as derived from both its own pruning boundary
     /// and the full structure's pruning boundary.
     ///
-    /// Held in an [`Arc`] so [`Merkle::snapshot`] can hand a zero-copy, immutable view to jobs
-    /// running off the calling task. Mutations go through [`Arc::make_mut`]: they are in-place
-    /// while no snapshot is alive and copy-on-write otherwise, so a snapshot never observes
-    /// later mutations.
-    mem: Arc<Mem<F, D>>,
+    /// Stored on the heap to keep this by-value handle small.
+    mem: Box<Mem<F, D>>,
 
     /// The highest position for which this structure has been pruned, or 0 if it has never been
     /// pruned.
@@ -181,6 +167,14 @@ pub struct Merkle<F: Family, E: Context, D: Digest, S: Strategy> {
 
     /// The strategy to use for parallelization.
     pub(crate) strategy: S,
+}
+
+/// The leaves a recovery may retain.
+pub(crate) enum Retain<F: Family> {
+    /// Every leaf the persisted structure can reconstruct.
+    All,
+    /// At most this many leaves. The persisted pruning boundary must not exceed it.
+    AtMost(Location<F>),
 }
 
 /// A validated Merkle prefix whose storage has not yet been deliberately truncated.
@@ -203,11 +197,6 @@ pub(crate) struct Recovery<F: Family, E: Context, D: Digest, S: Strategy> {
 }
 
 impl<F: Family, E: Context, D: Digest, S: Strategy> Recovery<F, E, D, S> {
-    /// Number of leaves available before operation replay.
-    pub(crate) fn leaves(&self) -> Location<F> {
-        self.mem.leaves()
-    }
-
     /// Finalize a validated prefix and publish its Merkle handle.
     pub(crate) async fn finish(mut self) -> Result<Merkle<F, E, D, S>, Error<F>> {
         // Reconcile the journal with the validated complete size and durable metadata boundary.
@@ -220,7 +209,7 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Recovery<F, E, D, S> {
         // any reconstructed nodes.
         let journal = (*self.journal).finish(*self.retained_size).await?;
         Merkle {
-            mem: Arc::new(self.mem),
+            mem: Box::new(self.mem),
             pruned_to_pos: self.effective_prune_pos,
             journal,
             metadata: self.metadata,
@@ -271,7 +260,7 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
         hasher: &impl Hasher<F, Digest = D>,
         cfg: Config<S>,
     ) -> Result<Self, Error<F>> {
-        Self::prepare(context, hasher, cfg, None)
+        Self::prepare(context, hasher, cfg, Retain::All)
             .await?
             .finish()
             .await
@@ -280,14 +269,15 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
     /// Recover at most `max_leaves` leaves and durably discard the remaining suffix.
     ///
     /// A cap above the recovered end preserves that end. The cap must permit the persisted
-    /// pruning boundary.
+    /// pruning boundary. Node blobs that lie wholly past the capped tree are removed without
+    /// being opened.
     pub async fn init_at_most(
         context: E,
         hasher: &impl Hasher<F, Digest = D>,
         cfg: Config<S>,
         max_leaves: Location<F>,
     ) -> Result<Self, Error<F>> {
-        Self::prepare(context, hasher, cfg, Some(max_leaves))
+        Self::prepare(context, hasher, cfg, Retain::AtMost(max_leaves))
             .await?
             .finish()
             .await
@@ -297,16 +287,19 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
     ///
     /// A persisted pruning boundary beyond the recovered journal fails with [Error::MissingNode].
     /// An interrupted [Self::init_sync] can leave this state until its retry completes the reset.
-    /// A pruned journal with no persisted boundary is the remnant of an interrupted
-    /// [Self::destroy] and is cleared before any leaf cap applies, so the store reopens empty.
+    /// A pruned journal with no persisted boundary has lost its pins. An interrupted
+    /// [Self::destroy] leaves one, and it is cleared before any leaf cap applies, so the store
+    /// reopens empty.
     pub(crate) async fn prepare(
         context: E,
         hasher: &impl Hasher<F, Digest = D>,
         cfg: Config<S>,
-        max_leaves: Option<Location<F>>,
+        retain: Retain<F>,
     ) -> Result<Recovery<F, E, D, S>, Error<F>> {
-        // Metadata records a leaf pruning boundary. Reject caps that cannot retain it before
-        // opening the node journal.
+        let max_leaves = match retain {
+            Retain::All => None,
+            Retain::AtMost(leaves) => Some(leaves),
+        };
         let metadata = Metadata::<_, U64, Vec<u8>>::init(
             context.child("metadata"),
             MConfig {
@@ -315,6 +308,9 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
             },
         )
         .await?;
+
+        // Metadata records a leaf pruning boundary. Reject caps that cannot retain it before
+        // opening the node journal.
         let key = U64::new(PRUNED_TO_PREFIX, 0);
         let persisted_pruned_to = match metadata.get(&key) {
             Some(bytes) => Some(Location::<F>::new(u64::from_be_bytes(
@@ -345,16 +341,17 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
             replay_buffer: cfg.replay_buffer,
         };
 
-        // Only a destroy interrupted after removing the metadata leaves a pruned journal with no
-        // persisted boundary: prune and init_sync make the boundary durable first. Its pins went
-        // with the metadata, so clear it before a leaf cap could reject its start.
+        // A pruned journal with no persisted boundary lost its pins with the metadata. A destroy
+        // interrupted after removing the metadata leaves one. Prune and init_sync make the
+        // boundary durable first. Clear the journal before
+        // a leaf cap could reject its start.
         let orphaned = persisted_pruned_to.is_none()
             && Journal::<E, D>::span(context.child("span"), &journal_cfg)
                 .await?
                 .start
                 > 0;
         let journal = if orphaned {
-            warn!("crash repair: discarding pruned node journal without a persisted boundary");
+            warn!("discarding pruned node journal without a persisted boundary");
             Journal::<E, D>::clear(context.child("journal"), journal_cfg, 0).await?
         } else {
             Journal::<E, D>::recover(context.child("journal"), journal_cfg, node_cap).await?
@@ -586,7 +583,7 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
         let journal = (*journal).finish(*journal_size).await?;
 
         Ok(Self {
-            mem: Arc::new(mem),
+            mem: Box::new(mem),
             pruned_to_pos: prune_pos,
             journal,
             metadata,
@@ -774,7 +771,7 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
 
         // Now that the missing nodes are readable from the journal, it's safe to prune them from
         // the mem. We prune to the previously captured leaf count.
-        let mem = Arc::make_mut(&mut self.mem);
+        let mem = &mut self.mem;
         mem.prune(sync_target_leaves)
             .expect("captured leaves is in bounds");
         mem.add_pinned_nodes(pinned_nodes);
@@ -807,7 +804,7 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
         (self, pinned_nodes) = self.update_metadata(pos).await?;
 
         (self.journal, _) = self.journal.prune(*pos).await?;
-        Arc::make_mut(&mut self.mem).add_pinned_nodes(pinned_nodes);
+        self.mem.add_pinned_nodes(pinned_nodes);
         self.pruned_to_pos = pos;
 
         Ok(self)
@@ -832,16 +829,25 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
         Ok(self)
     }
 
+    /// Wait for every started sync to complete, surfacing a failure without changing storage.
+    pub(crate) async fn wait_for_sync(mut self) -> Result<Self, Error<F>> {
+        self.journal = self.journal.wait_for_sync().await?;
+        Ok(self)
+    }
+
     /// Close and permanently remove any disk resources.
     ///
     /// An interrupted destroy leaves a store that reopens as the tree a crash would recover or
     /// empty, and that a retried destroy empties.
     pub async fn destroy(self) -> Result<(), Error<F>> {
-        // Remove the metadata first. A journal that outlives the interruption reopens whole while
-        // its start is still zero and is discarded by prepare once pruned, since its pins went with
-        // the metadata; either way a retried destroy empties the store.
-        self.metadata.destroy().await?;
-        self.journal.destroy().await?;
+        // A failed node journal sync must surface before the metadata is removed.
+        let merkle = self.wait_for_sync().await?;
+
+        // Remove the metadata first. A node journal that outlives an interruption reopens whole
+        // while its start is still zero. Once pruned, prepare discards it because its pins went
+        // with the metadata. Either way, a retried destroy empties the store.
+        merkle.metadata.destroy().await?;
+        merkle.journal.destroy().await?;
         Ok(())
     }
 
@@ -904,30 +910,13 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
         mut self,
         batch: &batch::MerkleizedBatch<F, D, S>,
     ) -> Result<Self, Error<F>> {
-        Arc::make_mut(&mut self.mem).apply_batch(batch)?;
+        self.mem.apply_batch(batch)?;
         Ok(self)
-    }
-
-    /// Create an owned [`batch::MerkleizedBatch`] representing the current committed state.
-    ///
-    /// The batch has no data (the committed items are on disk, not in memory).
-    /// This is the starting point for building owned batch chains.
-    pub(crate) fn to_batch(&self) -> Arc<batch::MerkleizedBatch<F, D, S>> {
-        batch::MerkleizedBatch::from_mem_with_strategy(&self.mem, self.strategy.clone())
     }
 
     /// The committed [`Mem`].
     pub fn mem(&self) -> &Mem<F, D> {
         &self.mem
-    }
-
-    /// Return a zero-copy, immutable snapshot of the committed Mem.
-    ///
-    /// The snapshot never observes later mutations: mutators copy-on-write while a snapshot is
-    /// alive. Use this to move committed node fallback into a job running off the calling task;
-    /// prefer [`Merkle::mem()`] when a borrow suffices.
-    pub(crate) fn snapshot(&self) -> Arc<Mem<F, D>> {
-        Arc::clone(&self.mem)
     }
 
     /// Create a new speculative batch with this structure as its parent.
@@ -1310,6 +1299,77 @@ mod tests {
         interrupted_destroy_reopens_all_seeds::<mmb::Family>();
     }
 
+    /// A failed sync that nobody observed surfaces at destroy before the metadata is removed, so
+    /// the pruned tree reopens whole.
+    async fn destroy_observes_failed_sync_before_removal<F: Family>(
+        context: deterministic::Context,
+    ) {
+        // Pin the reopen that discards unsynced writes, so it shows only the synced tree.
+        context.storage_fault_config().write().reopen_flush_rate = probability!(0.0);
+
+        // Prune a tree of 100 leaves to 60, so the metadata holds the boundary and the pins for
+        // nodes the journal has pruned.
+        let pending = PendingSyncs::default();
+        let hasher: Standard<Sha256> = Standard::new(ForwardFold);
+        let cfg = test_config();
+        let delayed = DelayedSyncContext {
+            inner: context.child("first"),
+            pending: pending.clone(),
+        };
+        let init = Merkle::<F, _, Digest, Sequential>::init(delayed, &hasher, cfg.clone());
+        let mut merkle = drive_pending_syncs(&pending, init).await.unwrap();
+        let mut batch = merkle.new_batch();
+        for i in 0..100 {
+            batch = batch.add(&hasher, &test_digest(i));
+        }
+        let batch = batch.merkleize(merkle.mem(), &hasher);
+        merkle = merkle.apply_batch(&batch).unwrap();
+        let merkle = drive_pending_syncs(&pending, merkle.prune(Location::new(60)))
+            .await
+            .unwrap();
+        let root = merkle.root(&hasher, 0).unwrap();
+
+        // Start a sync of one more leaf, drop its handle, and fail it.
+        let batch = merkle.new_batch().add(&hasher, &test_digest(100));
+        let batch = batch.merkleize(merkle.mem(), &hasher);
+        let merkle = merkle.apply_batch(&batch).unwrap();
+        let (merkle, handle) = merkle.start_sync().await.unwrap();
+        drop(handle);
+        assert!(!pending.lock().is_empty());
+        fail_pending_syncs(&pending);
+        pending.unblock();
+
+        // Destroy returns the failure and the synced tree survives it.
+        assert!(merkle.destroy().await.is_err());
+        let merkle =
+            Merkle::<F, _, Digest, Sequential>::init(context.child("second"), &hasher, cfg)
+                .await
+                .unwrap();
+        assert_eq!(*merkle.leaves(), 100);
+        assert_eq!(merkle.root(&hasher, 0).unwrap(), root);
+        merkle.destroy().await.unwrap();
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/5668.
+    ///
+    /// A failed sync that nobody observed surfaces at destroy before the metadata of an MMR is
+    /// removed.
+    #[test]
+    fn issue_5668_regression_destroy_observes_failed_sync_before_removal_mmr() {
+        deterministic::Runner::default()
+            .start(destroy_observes_failed_sync_before_removal::<mmr::Family>);
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/5668.
+    ///
+    /// A failed sync that nobody observed surfaces at destroy before the metadata of an MMB is
+    /// removed.
+    #[test]
+    fn issue_5668_regression_destroy_observes_failed_sync_before_removal_mmb() {
+        deterministic::Runner::default()
+            .start(destroy_observes_failed_sync_before_removal::<mmb::Family>);
+    }
+
     async fn full_empty_inner<F: Family>(context: deterministic::Context) {
         let hasher: Standard<Sha256> = Standard::new(ForwardFold);
         let mut mmr = Merkle::<F, _, Digest, Sequential>::init(
@@ -1369,13 +1429,13 @@ mod tests {
         let root = mmr.root(&hasher, 0).unwrap();
         assert!(empty_proof.verify_range_inclusion(
             &hasher,
-            &[] as &[Digest],
             Location::<F>::new(0),
+            &[] as &[Digest],
             &root
         ));
         assert!(empty_proof.verify_multi_inclusion(
             &hasher,
-            &[] as &[(Digest, Location<F>)],
+            &[] as &[(Location<F>, Digest)],
             &root
         ));
 
@@ -1386,13 +1446,13 @@ mod tests {
         let root = mmr.root(&hasher, 0).unwrap();
         assert!(!empty_proof.verify_range_inclusion(
             &hasher,
-            &[] as &[Digest],
             Location::<F>::new(0),
+            &[] as &[Digest],
             &root
         ));
         assert!(!empty_proof.verify_multi_inclusion(
             &hasher,
-            &[] as &[(Digest, Location<F>)],
+            &[] as &[(Location<F>, Digest)],
             &root
         ));
 
@@ -1731,8 +1791,8 @@ mod tests {
         let root = mmr.root(&hasher, 0).unwrap();
         assert!(proof.verify_element_inclusion(
             &hasher,
-            &leaves[TEST_ELEMENT],
             test_element_loc,
+            &leaves[TEST_ELEMENT],
             &root
         ));
 
@@ -1749,8 +1809,8 @@ mod tests {
         let proof = mmr.range_proof(&hasher, range.clone(), 0).await.unwrap();
         assert!(proof.verify_range_inclusion(
             &hasher,
-            &leaves[range.to_usize_range()],
             test_element_loc,
+            &leaves[range.to_usize_range()],
             &root
         ));
 
@@ -1894,7 +1954,7 @@ mod tests {
         const TEST_ELEMENT: usize = 42;
         let loc: Location<F> = Location::new(TEST_ELEMENT as u64);
         let proof = mmr.proof(&hasher, loc, 0).await.unwrap();
-        assert!(proof.verify_element_inclusion(&hasher, &leaves[TEST_ELEMENT], loc, &root));
+        assert!(proof.verify_element_inclusion(&hasher, loc, &leaves[TEST_ELEMENT], &root));
 
         // Sync after flush succeeds (and must fsync the journal even though there is nothing
         // left to flush).
@@ -2425,8 +2485,8 @@ mod tests {
         let root = mmr.root(&hasher, 0).unwrap();
         assert!(historical_proof.verify_range_inclusion(
             &hasher,
-            &elements[2..6],
             Location::<F>::new(2),
+            &elements[2..6],
             &root
         ));
         let regular_proof = mmr
@@ -2538,8 +2598,8 @@ mod tests {
         // Verify proof works despite pruning
         assert!(historical_proof.verify_range_inclusion(
             &hasher,
-            &elements[35..39],
             Location::<F>::new(35),
+            &elements[35..39],
             &historical_root
         ));
 
@@ -2626,8 +2686,8 @@ mod tests {
 
         assert!(proof.verify_range_inclusion(
             &hasher,
-            &elements[range.to_usize_range()],
             range.start,
+            &elements[range.to_usize_range()],
             &expected_root, // Compare to historical (reference) root
         ));
 
@@ -2673,8 +2733,8 @@ mod tests {
         let root = mmr.root(&hasher, 0).unwrap();
         assert!(single_proof.verify_range_inclusion(
             &hasher,
-            &[element],
             Location::<F>::new(0),
+            &[element],
             &root
         ));
 
@@ -3713,7 +3773,7 @@ mod tests {
                             context.child("cap"),
                             &hasher,
                             cfg.clone(),
-                            Some(Location::new(8)),
+                            Retain::AtMost(Location::new(8)),
                         )
                         .await
                         .unwrap();
@@ -3731,7 +3791,7 @@ mod tests {
                                 context.child("ordinary"),
                                 &hasher,
                                 cfg,
-                                None,
+                                Retain::All,
                             )
                             .await
                             .unwrap();
@@ -3981,7 +4041,7 @@ mod tests {
 
             // The newest node blob starts at or past `end_pos`, so the open bounded at the range
             // end discards it without opening it.
-            let newest = (*merkle.size() - 1) / cfg.items_per_blob.get();
+            let newest = (*merkle.size() - 1) / cfg.items_per_blob;
             assert!(newest * cfg.items_per_blob.get() >= *end_pos);
             drop(merkle);
 
@@ -4099,7 +4159,7 @@ mod tests {
             let merkle = merkle.prune(Location::new(30)).await.unwrap();
             let merkle = merkle.sync().await.unwrap();
             assert!(merkle.bounds().start > end);
-            let newest = (*merkle.size() - 1) / cfg.items_per_blob.get();
+            let newest = (*merkle.size() - 1) / cfg.items_per_blob;
             drop(merkle);
             if torn {
                 tear_node_blob(&context, &cfg, newest).await;
@@ -5818,7 +5878,7 @@ mod tests {
         // Attempt to update leaf 0 which has been synced out of memory.
         // Use the inner batch type directly since the full wrapper
         // intentionally hides update_leaf.
-        let batch = mmr.to_batch().new_batch();
+        let batch = mmr.mem().new_batch();
         let result = batch.update_leaf(&hasher, Location::<F>::new(0), b"updated");
         assert!(matches!(result, Err(Error::ElementPruned(_))));
 

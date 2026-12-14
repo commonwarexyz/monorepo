@@ -12,17 +12,17 @@ use crate::stateful::{
 use commonware_actor::mailbox as actor_mailbox;
 use commonware_consensus::{
     Heightable,
-    marshal::{
+    simplex::marshal::{
         ancestry::BlockProvider,
         core::{Mailbox as MarshalMailbox, Variant},
     },
     types::Height,
 };
-use commonware_macros::{select, select_loop};
+use commonware_macros::{boxed, select, select_loop};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, ContextCell, Handle, Spawner};
 use commonware_utils::{
-    Acknowledgement as _, acknowledgement::Exact, channel::fallible::OneshotExt,
+    Acknowledgement as _, Array, acknowledgement::Exact, channel::fallible::OneshotExt,
 };
 use futures::{
     FutureExt as _,
@@ -165,10 +165,10 @@ impl Durability {
 ///
 /// Speculative work keeps running while the barrier waits for database access. Returns `false` if
 /// the actor stops before the barrier starts. Panics unless [`Durability::needs_barrier`] holds.
-async fn start_barrier<E, A, V>(
+async fn start_barrier<E, A, V, N>(
     context: &E,
     durability: &mut Durability,
-    verifications: &mut Verifications<E, A, V>,
+    verifications: &mut Verifications<E, A, V, N>,
     actions: &mut VecDeque<Action<E, A>>,
     databases: &A::Databases,
 ) -> bool
@@ -176,7 +176,8 @@ where
     E: Spawner + Clock,
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
-    MarshalMailbox<A::SigningScheme, V>: BlockProvider<Block = A::Block>,
+    N: Array,
+    MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
 {
     assert!(
         durability.needs_barrier(),
@@ -193,10 +194,11 @@ where
 }
 
 /// Serves proposals, verifications, and finalizations against the live database set.
-pub(super) struct Processing<E, A, V, T>
+pub(super) struct Processing<E, A, V, T, N>
 where
     A: Application<E>,
     V: Variant,
+    N: Array,
 {
     /// Runtime context.
     pub(super) context: ContextCell<E>,
@@ -205,7 +207,7 @@ where
     /// Provider cloned into each proposal.
     pub(super) provider: A::Provider,
     /// Marshal mailbox used for lazy block lookup.
-    pub(super) marshal: MarshalMailbox<A::SigningScheme, V>,
+    pub(super) marshal: MarshalMailbox<A::Verifier, V, N>,
     /// The processing state of the actor.
     pub(super) processor: Processor<E, A, T>,
 
@@ -213,12 +215,13 @@ where
     pub(super) deferred_verifications: Vec<VerificationRequest<E, A>>,
 }
 
-impl<E, A, V, T> Processing<E, A, V, T>
+impl<E, A, V, T, N> Processing<E, A, V, T, N>
 where
     E: Spawner + Clock,
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
-    MarshalMailbox<A::SigningScheme, V>: BlockProvider<Block = A::Block>,
+    N: Array,
+    MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
     T: Strategy,
 {
     /// Serves requests until the mailbox closes or the actor stops.
@@ -226,6 +229,7 @@ where
     /// At most one barrier is active, and blocks finalized while it runs are covered by a later
     /// barrier. A marshal acknowledgement is released only once its block is durable. If shutdown
     /// interrupts a barrier, processing stops and every pending acknowledgement is cancelled.
+    #[boxed]
     pub async fn run(mut self) {
         let mut pending_prune = None;
         let mut actions = VecDeque::new();
@@ -517,13 +521,16 @@ mod tests {
     use commonware_consensus::{
         Application as _, Automaton as _, Block as _, CertifiableAutomaton as _,
         CertifiableBlock as _, Handoff, Heightable as _, Reporter as _, Reporters,
-        marshal::{
-            Update,
-            ancestry::{self, Ancestry, BoxedAncestry},
-            core::{Mailbox as MarshalMailbox, Processed},
-            standard::Deferred,
+        simplex::{
+            marshal::{
+                Update,
+                ancestry::{self, Ancestry, BoxedAncestry},
+                core::{Mailbox as MarshalMailbox, Processed},
+                standard::Deferred,
+            },
+            mocks::scheme as scheme_mocks,
+            types::Activity,
         },
-        simplex::{mocks::scheme as scheme_mocks, types::Activity},
         types::{FixedEpocher, Height},
     };
     use commonware_cryptography::{Digested, Digestible as _};
@@ -590,7 +597,7 @@ mod tests {
     }
 
     impl Application<deterministic::Context> for GatedApp {
-        type SigningScheme = TestScheme;
+        type Verifier = TestScheme;
         type Context = <TestApp as Application<deterministic::Context>>::Context;
         type Block = TestBlock;
         type Databases = TestDatabases;
@@ -677,7 +684,7 @@ mod tests {
     }
 
     impl Application<deterministic::Context> for ReadGatedApp {
-        type SigningScheme = TestScheme;
+        type Verifier = TestScheme;
         type Context = <TestApp as Application<deterministic::Context>>::Context;
         type Block = TestBlock;
         type Databases = TestDatabases;
@@ -787,7 +794,7 @@ mod tests {
     }
 
     impl Application<deterministic::Context> for ReplayGatedApp {
-        type SigningScheme = TestScheme;
+        type Verifier = TestScheme;
         type Context = <TestApp as Application<deterministic::Context>>::Context;
         type Block = TestBlock;
         type Databases = TestDatabases;

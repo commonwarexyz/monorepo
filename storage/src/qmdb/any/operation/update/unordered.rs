@@ -1,13 +1,10 @@
 use crate::qmdb::{
-    any::{
-        FixedValue, VariableValue,
-        operation::{
-            Update as UpdateTrait,
-            update::{Parts, sealed::Sealed},
-        },
-        value::{FixedEncoding, ValueEncoding, VariableEncoding},
+    any::operation::{
+        Update as UpdateTrait,
+        update::{Parts, sealed::Sealed},
     },
     operation::Key,
+    value::{FixedEncoding, FixedValue, ValueEncoding, VariableEncoding, VariableValue},
 };
 use commonware_codec::{
     Buf, Encode as _, EncodeSize, Error as CodecError, FixedSize, Read, ReadExt as _, Write,
@@ -55,15 +52,19 @@ impl<K: Key, V: ValueEncoding> UpdateTrait for Update<K, V> {
         self.1
     }
 
-    // The payload is empty, so `update` is never called.
-    fn cached<'a>(_: impl FnOnce() -> &'a Self)
-    where
-        Self: 'a,
-    {
+    fn cached(&self) {}
+
+    fn into_value_and_cached(self) -> (V::Value, ()) {
+        (self.1, ())
     }
 
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[key:{} value:{}]", hex(&self.0), hex(&self.1.encode()))
+        write!(
+            f,
+            "[key:{} value:{}]",
+            hex(self.0.as_ref()),
+            hex(&self.1.encode())
+        )
     }
 }
 

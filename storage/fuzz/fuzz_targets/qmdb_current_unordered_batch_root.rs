@@ -5,14 +5,13 @@ use commonware_cryptography::{Sha256, sha256::Digest};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner, Supervisor as _, buffer::paged::CacheRef, deterministic};
 use commonware_storage::{
-    journal::contiguous::fixed::Config as FConfig,
-    merkle::{Graftable, Location, full::Config as MerkleConfig, mmb, mmr},
+    journal::{authenticated::Config as MerkleConfig, contiguous::fixed::Config as FConfig},
+    merkle::{Graftable, Location, mmb, mmr},
     qmdb::{
-        any::{traits::DbAny as _, unordered::fixed::Update},
+        any::unordered::fixed::Update,
         current::{
-            FixedConfig as Config,
             batch::{MerkleizedBatch, UnmerkleizedBatch},
-            unordered::fixed::Db as CurrentDb,
+            unordered::fixed::{Config, Db as CurrentDb},
         },
     },
     translator::OneCap,
@@ -116,16 +115,13 @@ impl<'a> Arbitrary<'a> for FuzzInput {
 fn test_config(name: &str) -> Config<OneCap, Sequential> {
     let page_cache = CacheRef::new(PAGE_SIZE, NZUsize!(2));
     Config {
-        merkle_config: MerkleConfig {
-            journal_partition: format!("{name}-merkle"),
-            metadata_partition: format!("{name}-meta"),
-            items_per_blob: NZU64!(17),
-            write_buffer: NZUsize!(1024),
+        merkle: MerkleConfig {
+            partition: format!("{name}-meta"),
             replay_buffer: NZUsize!(1024),
             strategy: Sequential,
-            page_cache: page_cache.clone(),
+            resident_height: Default::default(),
         },
-        journal_config: FConfig {
+        log: FConfig {
             partition: format!("{name}-log"),
             items_per_blob: NZU64!(13),
             write_buffer: NZUsize!(1024),
@@ -136,7 +132,7 @@ fn test_config(name: &str) -> Config<OneCap, Sequential> {
         translator: OneCap,
         init_cache: Some(NZUsize!(3)),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(2),
     }
 }
 
@@ -188,7 +184,7 @@ async fn merkleize<F: Graftable>(
     model: &mut BTreeMap<Key, Value>,
 ) -> (Arc<Merkleized<F>>, Recorder<Key, Value>) {
     let mut policy = Recorder::new(plan, |seed| Value::new([seed; 32]));
-    let merkleized = batch.merkleize(db, None, &mut policy).await.unwrap();
+    let merkleized = batch.merkleize_with(db, &mut policy).await.unwrap();
     let bounds = merkleized.bounds();
     policy.check(
         model,
@@ -208,7 +204,7 @@ async fn rebuild<F: Graftable>(
     original: &Recorder<Key, Value>,
 ) -> Arc<Merkleized<F>> {
     let mut policy = Recorder::new(plan, |seed| Value::new([seed; 32]));
-    let merkleized = batch.merkleize(db, None, &mut policy).await.unwrap();
+    let merkleized = batch.merkleize_with(db, &mut policy).await.unwrap();
     policy.assert_same_walk(original);
     merkleized
 }
@@ -236,7 +232,7 @@ async fn assert_recovers<F: Graftable>(
     let db = db.commit().await.unwrap();
     assert_matches_model(&db, model).await;
     let roots = (db.root(), db.ops_root());
-    let floor = db.inactivity_floor_loc();
+    let floor = db.inactivity_floor();
     drop(db);
 
     let db: Db<F> = Db::init(context.child("reopened"), test_config(name), None)
@@ -247,11 +243,7 @@ async fn assert_recovers<F: Graftable>(
         roots,
         "roots changed across reopen"
     );
-    assert_eq!(
-        db.inactivity_floor_loc(),
-        floor,
-        "floor changed across reopen"
-    );
+    assert_eq!(db.inactivity_floor(), floor, "floor changed across reopen");
     assert_matches_model(&db, model).await;
     db.destroy().await.unwrap();
 }
@@ -277,7 +269,7 @@ fn fuzz_family<F: Graftable>(input: &FuzzInput, test_name: &str) {
             );
             model.insert(key_from_seed(write.key), value_from_bytes(write.value));
         }
-        let floor = db.inactivity_floor_loc();
+        let floor = db.inactivity_floor();
         let (initial, _) = merkleize(&db, batch, floor, &input.initial_plan, &mut model).await;
         let db = db.apply_batch(initial).await.unwrap();
         let db = db.commit().await.unwrap();
@@ -287,7 +279,7 @@ fn fuzz_family<F: Graftable>(input: &FuzzInput, test_name: &str) {
                 // Build the child while the parent is still pending.
                 let batch = apply_mutations(db.new_batch(), &input.parent);
                 apply_to_model(&mut model, &input.parent);
-                let floor = db.inactivity_floor_loc();
+                let floor = db.inactivity_floor();
                 let (parent, _) =
                     merkleize(&db, batch, floor, &input.parent_plan, &mut model).await;
                 let batch = apply_mutations(parent.new_batch::<Sha256>(), &input.child);
@@ -336,7 +328,7 @@ fn fuzz_family<F: Graftable>(input: &FuzzInput, test_name: &str) {
                 // ancestor walk against a committed-only reference.
                 let batch = apply_mutations(db.new_batch(), &input.parent);
                 apply_to_model(&mut model, &input.parent);
-                let floor = db.inactivity_floor_loc();
+                let floor = db.inactivity_floor();
                 let (parent, _) =
                     merkleize(&db, batch, floor, &input.parent_plan, &mut model).await;
                 let batch = apply_mutations(parent.new_batch::<Sha256>(), &input.child);
@@ -391,7 +383,7 @@ fn fuzz_family<F: Graftable>(input: &FuzzInput, test_name: &str) {
                 // re-deletes and re-creates the same colliding keys.
                 let batch = apply_mutations(db.new_batch(), &input.parent);
                 apply_to_model(&mut model, &input.parent);
-                let floor = db.inactivity_floor_loc();
+                let floor = db.inactivity_floor();
                 let (a, _) = merkleize(&db, batch, floor, &input.parent_plan, &mut model).await;
                 let batch = apply_mutations(a.new_batch::<Sha256>(), &input.child);
                 apply_to_model(&mut model, &input.child);

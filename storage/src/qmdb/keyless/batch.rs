@@ -1,19 +1,20 @@
 //! Batch mutation API for Keyless QMDBs.
 
-use super::{Keyless, operation::Operation};
+use super::{Db, operation::Operation};
 use crate::{
     Context,
     journal::{authenticated, contiguous::Mutable},
     merkle::{Family, Location, Proof},
     qmdb::{
         Error,
-        any::value::ValueEncoding,
         chain::{self, Bounds, Commitment, Compatible},
+        value::ValueEncoding,
     },
 };
 use commonware_codec::EncodeShared;
 use commonware_cryptography::{Digest, DigestOf, Hasher};
 use commonware_parallel::Strategy;
+use commonware_utils::iter::zip_eq;
 use std::sync::{Arc, Weak};
 
 /// Strong ref to an ancestor [`MerkleizedBatch`] in the keyless-batch chain.
@@ -34,11 +35,17 @@ where
     H: Hasher,
     Operation<F, V>: EncodeShared,
 {
+    /// Metadata for this batch's commit.
+    metadata: Option<V::Value>,
+
+    /// Application-declared floor, inherited when this batch is created.
+    inactivity_floor: Location<F>,
+
     /// Authenticated journal batch for computing the speculative Merkle root.
     journal_batch: authenticated::UnmerkleizedBatch<F, H, Operation<F, V>, S>,
 
-    /// Pending appends.
-    appends: Vec<V::Value>,
+    /// Pending appends, held as the operations the batch records for them.
+    appends: Vec<Operation<F, V>>,
 
     /// Parent batch in the chain. `None` for batches created directly from the DB.
     parent: Option<MerkleizedParent<F, H, V, S>>,
@@ -72,22 +79,22 @@ where
 ///
 /// `loc` must be at or above the chain's recorded database boundary. Nonempty ancestor chunks
 /// align with the newest end of the journal batch's ancestor chunks, and detached clones can hold
-/// older chunks beyond those. A batch from [`Keyless::to_batch`] has no chunk, but its tip is its
+/// older chunks beyond those. A batch from [`Db::to_batch`] has no chunk, but its tip is its
 /// recorded boundary, so no location in range selects it.
-fn read_chain_op<F: Family, D: Digest, V: ValueEncoding, S: Strategy>(
-    batch: &MerkleizedBatch<F, D, V, S>,
+fn read_chain_op<'a, F: Family, D: Digest, V: ValueEncoding, S: Strategy>(
+    batch: &'a MerkleizedBatch<F, D, V, S>,
     loc: u64,
-) -> Option<Operation<F, V>>
+) -> Option<&'a Operation<F, V>>
 where
     Operation<F, V>: EncodeShared,
 {
     // A chunk holds one batch's operations and ends at that batch's tip, so it covers the
     // locations in `[end - items.len(), end)`.
-    let read = |end: u64, items: &[Operation<F, V>]| {
+    let read = |end: u64, items: &'a [Operation<F, V>]| -> Option<&'a Operation<F, V>> {
         let start = end - items.len() as u64;
         (start..end)
             .contains(&loc)
-            .then(|| items[(loc - start) as usize].clone())
+            .then(|| &items[(loc - start) as usize])
     };
 
     // This batch's own chunk ends at its tip.
@@ -122,8 +129,8 @@ where
 /// Whether the journal still retains such a location depends on local pruning, so every database
 /// at the same commitment rejects it alike. The journal retains every location at or above the
 /// floor, unless the database was recovered or synced with its floor below its retained start
-/// (see [`Keyless::init`]).
-fn check_floor<F: Family>(loc: Location<F>, floor: Location<F>) -> Result<(), Error<F>> {
+/// (see [`Db::init`]).
+pub(super) fn check_floor<F: Family>(loc: Location<F>, floor: Location<F>) -> Result<(), Error<F>> {
     if loc < floor {
         return Err(Error::BelowInactivityFloor(loc));
     }
@@ -137,26 +144,27 @@ where
     H: Hasher,
     Operation<F, V>: EncodeShared,
 {
-    /// Create a batch from the DB (no parent chain).
-    pub(super) fn new<E, C>(
-        keyless: &Keyless<F, E, V, C, H, S>,
-        base: Commitment<F, H::Digest>,
-    ) -> Self
-    where
-        E: Context,
-        C: Mutable<Item = Operation<F, V>>,
-    {
-        Self {
-            journal_batch: keyless.journal.new_batch(),
-            appends: Vec::new(),
-            parent: None,
-            base,
-        }
-    }
-
     /// The location that the next appended value will be placed at.
     pub fn size(&self) -> Location<F> {
         self.base.size + self.appends.len() as u64
+    }
+
+    /// Set the metadata recorded in this batch's commit. Defaults to `None` and is not inherited by
+    /// child batches.
+    pub fn with_metadata(mut self, metadata: impl Into<Option<V::Value>>) -> Self {
+        self.metadata = metadata.into();
+        self
+    }
+
+    /// Set the inactivity floor recorded in this batch's commit. Defaults to the database or parent
+    /// batch's floor when the batch is created.
+    ///
+    /// The floor must be at least the parent batch's (or database's) floor and at most this
+    /// batch's commit location. Merkleizing the batch checks both bounds.
+    /// A floor past the commit would let a later `prune(floor)` remove the last readable commit.
+    pub const fn with_inactivity_floor(mut self, floor: Location<F>) -> Self {
+        self.inactivity_floor = floor;
+        self
     }
 
     /// The recorded database boundary for this batch chain.
@@ -170,13 +178,13 @@ where
 
     /// The inactivity floor this batch builds on: its parent's, or `db`'s for a batch with no
     /// parent.
-    fn floor<E, C>(&self, db: &Keyless<F, E, V, C, H, S>) -> Location<F>
+    fn floor<E, C>(&self, db: &Db<F, E, V, C, H, S>) -> Location<F>
     where
         E: Context,
         C: Mutable<Item = Operation<F, V>>,
     {
         self.parent.as_ref().map_or_else(
-            || db.inactivity_floor_loc(),
+            || db.inactivity_floor(),
             |parent| parent.bounds.inactivity_floor,
         )
     }
@@ -186,8 +194,8 @@ where
     #[allow(clippy::type_complexity)]
     fn compatible<'a, E, C>(
         &self,
-        db: &'a Keyless<F, E, V, C, H, S>,
-    ) -> Result<Compatible<'a, Keyless<F, E, V, C, H, S>>, Error<F>>
+        db: &'a Db<F, E, V, C, H, S>,
+    ) -> Result<Compatible<'a, Db<F, E, V, C, H, S>>, Error<F>>
     where
         E: Context,
         C: Mutable<Item = Operation<F, V>>,
@@ -200,7 +208,7 @@ where
 
     /// Append a value.
     pub fn append(mut self, value: V::Value) -> Self {
-        self.appends.push(value);
+        self.appends.push(Operation::Append(value));
         self
     }
 
@@ -217,11 +225,11 @@ where
     /// Returns [`crate::journal::Error::ItemPruned`] (as [`Error::Journal`]) for a location
     /// between the floor and the database's retained start that neither this batch nor its chain
     /// holds. Only a database recovered or synced with its floor below its retained start has such
-    /// locations (see [`Keyless::init`]).
+    /// locations (see [`Db::init`]).
     pub async fn get<E, C>(
         &self,
         loc: Location<F>,
-        db: &Keyless<F, E, V, C, H, S>,
+        db: &Db<F, E, V, C, H, S>,
     ) -> Result<Option<V::Value>, Error<F>>
     where
         E: Context,
@@ -237,7 +245,7 @@ where
         // Check this batch's pending appends.
         if loc_val >= self.base.size {
             let idx = (loc_val - *self.base.size) as usize;
-            return Ok(Some(self.appends[idx].clone()));
+            return Ok(self.appends[idx].as_value().cloned());
         }
         check_floor(loc, self.floor(&*db))?;
 
@@ -245,7 +253,7 @@ where
             && loc_val >= parent.bounds.db.size
             && let Some(op) = read_chain_op(parent, loc_val)
         {
-            return Ok(op.into_value());
+            return Ok(op.as_value().cloned());
         }
 
         // Fall through to base DB.
@@ -266,7 +274,7 @@ where
     pub async fn get_many<E, C>(
         &self,
         locs: &[Location<F>],
-        db: &Keyless<F, E, V, C, H, S>,
+        db: &Db<F, E, V, C, H, S>,
     ) -> Result<Vec<Option<V::Value>>, Error<F>>
     where
         E: Context,
@@ -276,7 +284,7 @@ where
         if locs.is_empty() {
             return Ok(Vec::new());
         }
-        super::check_locations(locs, self.size())?;
+        super::db::check_locations(locs, self.size())?;
         check_floor(locs[0], self.floor(&*db))?;
         let mut results = Vec::with_capacity(locs.len());
         let mut db_indices = Vec::new();
@@ -288,7 +296,7 @@ where
             // Check this batch's pending appends.
             if loc_val >= self.base.size {
                 let idx = (loc_val - *self.base.size) as usize;
-                results.push(Some(self.appends[idx].clone()));
+                results.push(self.appends[idx].as_value().cloned());
                 continue;
             }
 
@@ -297,7 +305,7 @@ where
                 && loc_val >= parent.bounds.db.size
                 && let Some(op) = read_chain_op(parent, loc_val)
             {
-                results.push(op.into_value());
+                results.push(op.as_value().cloned());
                 continue;
             }
 
@@ -309,7 +317,7 @@ where
 
         if !db_locs.is_empty() {
             let db_results = db.get_many(&db_locs).await?;
-            for (slot, value) in db_indices.into_iter().zip(db_results) {
+            for (slot, value) in zip_eq(db_indices, db_results) {
                 results[slot] = value;
             }
         }
@@ -319,28 +327,25 @@ where
 
     /// Resolve appends into operations, merkleize, and return the batch.
     ///
-    /// `inactivity_floor` is the application-declared floor embedded in the commit. It must be at
-    /// least the floor this batch builds on (its parent's, or the database's) and at most this
-    /// batch's own commit location (`total_size - 1`). A floor past the commit would let a later
-    /// `prune(floor)` remove the last readable commit.
+    /// The commit records the batch's inactivity floor (see [`Self::with_inactivity_floor`]).
     ///
     /// # Errors
     ///
     /// - Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
     ///   unapplied ancestor was dropped.
     /// - Returns [`Error::FloorRegressed`] if `inactivity_floor` is below the floor this batch
-    ///   builds on, and [`Error::FloorBeyondSize`] if it is past the commit location.
+    ///   builds on, and [`Error::FloorBeyondCommit`] if it is past the commit location.
     #[tracing::instrument(name = "qmdb.keyless.batch.merkleize", level = "info", skip_all)]
     pub async fn merkleize<E, C>(
-        self,
-        db: &Keyless<F, E, V, C, H, S>,
-        metadata: Option<V::Value>,
-        inactivity_floor: Location<F>,
+        mut self,
+        db: &Db<F, E, V, C, H, S>,
     ) -> MerkleizeResult<F, H::Digest, V, S>
     where
         E: Context,
         C: Mutable<Item = Operation<F, V>>,
     {
+        let metadata = self.metadata.take();
+        let inactivity_floor = self.inactivity_floor;
         let live_ancestors: Vec<_> =
             chain::parent_and_ancestors(self.parent.as_ref(), |parent| parent.ancestors())
                 .collect();
@@ -357,8 +362,8 @@ where
         let start_floor = self.floor(&*db);
 
         // Build operations: one Append per value, then Commit.
-        let mut ops: Vec<Operation<F, V>> = Vec::with_capacity(self.appends.len() + 1);
-        ops.extend(self.appends.into_iter().map(Operation::Append));
+        let mut ops = self.appends;
+        ops.reserve_exact(1); // Keeps a full vector from doubling to fit the Commit.
         ops.push(Operation::Commit(metadata, inactivity_floor));
 
         let total_size = self.base.size + ops.len() as u64;
@@ -381,7 +386,10 @@ where
             bounds: chain::Bounds {
                 base: self.base,
                 db: boundary,
-                tip: Commitment::new(total_size, root),
+                tip: Commitment {
+                    size: total_size,
+                    root,
+                },
                 ancestors,
                 inactivity_floor,
             },
@@ -395,7 +403,7 @@ where
 {
     /// Iterate over ancestor batches (parent first, then grandparent, etc.).
     pub(super) fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, D, V, S> {
-        chain::ancestors(self.parent.clone(), |batch| batch.parent.as_ref())
+        chain::ancestors(self.parent.as_ref(), |batch| batch.parent.as_ref())
     }
 
     /// The [`Commitment`] this batch commits to.
@@ -406,11 +414,6 @@ where
     /// Return the speculative root.
     pub const fn root(&self) -> D {
         self.bounds.tip.root
-    }
-
-    /// The number of operations in the database once this batch is applied.
-    pub const fn size(&self) -> Location<F> {
-        self.bounds.tip.size
     }
 
     /// Return the [`Bounds`] of the batch.
@@ -428,21 +431,21 @@ where
 
     /// Inclusion proof for the operations returned by [`Self::operations`], anchored at
     /// this batch's tip. The pair verifies against [`Self::root`] via
-    /// [`crate::qmdb::verify_proof`]. Together with [`Self::pinned_nodes`] they verify via
-    /// [`crate::qmdb::verify_proof_and_pinned_nodes`].
+    /// [`crate::qmdb::ProofExt::verify`]. Together with [`Self::pinned_nodes`] they verify via
+    /// [`crate::qmdb::ProofExt::verify_with_pinned_nodes`].
     ///
-    /// Nodes of unapplied ancestors are read through the chain, so those ancestors must still be
-    /// held. Nodes below the chain are read from `db`'s [Merkle store][crate::merkle::mem::Mem],
-    /// which retains them at least until this batch's changes are flushed (by a commit or sync
-    /// after apply).
+    /// Nodes appended by unapplied ancestors come from the records this batch retained when it
+    /// was merkleized. Nodes below the chain are read from `db`'s
+    /// [Merkle store][crate::merkle::mem::Mem], which retains them at least until this batch's
+    /// changes are flushed (by a commit or sync after apply).
     ///
     /// # Errors
     ///
     /// Returns [`Error::StaleRead`] if `db` is not at a state of this batch's chain,
-    /// [`crate::merkle::Error::ElementPruned`] if a required node has been pruned or belongs to a
-    /// dropped unapplied ancestor, and [`crate::merkle::Error::Empty`] if the batch has no
-    /// operations (such as a batch from [`Keyless::to_batch`]).
-    pub fn proof<E, C, H>(&self, db: &Keyless<F, E, V, C, H, S>) -> Result<Proof<F, D>, Error<F>>
+    /// [`crate::merkle::Error::ElementPruned`] if a required node has been pruned, and
+    /// [`crate::merkle::Error::Empty`] if the batch has no operations (such as a batch from
+    /// [`Db::to_batch`]).
+    pub fn proof<E, C, H>(&self, db: &Db<F, E, V, C, H, S>) -> Result<Proof<F, D>, Error<F>>
     where
         E: Context,
         C: Mutable<Item = Operation<F, V>>,
@@ -458,19 +461,18 @@ where
     /// The Merkle frontier at the first operation returned by [`Self::operations`]
     /// ([`Family::nodes_to_pin`]), which lets a consumer holding only this batch's base rebuild
     /// compact state and replay the operations. The operations, [`Self::proof`], and pinned
-    /// nodes verify against [`Self::root`] via [`crate::qmdb::verify_proof_and_pinned_nodes`].
+    /// nodes verify against [`Self::root`] via [`crate::qmdb::ProofExt::verify_with_pinned_nodes`].
     ///
-    /// Nodes of unapplied ancestors are read through the chain, so those ancestors must still be
-    /// held. Nodes below the chain are read from `db`'s [Merkle store][crate::merkle::mem::Mem],
-    /// which retains them at least until this batch's changes are flushed (by a commit or sync
-    /// after apply).
+    /// Nodes appended by unapplied ancestors come from the records this batch retained when it
+    /// was merkleized. Nodes below the chain are read from `db`'s
+    /// [Merkle store][crate::merkle::mem::Mem], which retains them at least until this batch's
+    /// changes are flushed (by a commit or sync after apply).
     ///
     /// # Errors
     ///
     /// Returns [`Error::StaleRead`] if `db` is not at a state of this batch's chain, and
-    /// [`crate::merkle::Error::ElementPruned`] if a required node has been pruned or belongs to a
-    /// dropped unapplied ancestor.
-    pub fn pinned_nodes<E, C, H>(&self, db: &Keyless<F, E, V, C, H, S>) -> Result<Vec<D>, Error<F>>
+    /// [`crate::merkle::Error::ElementPruned`] if a required node has been pruned.
+    pub fn pinned_nodes<E, C, H>(&self, db: &Db<F, E, V, C, H, S>) -> Result<Vec<D>, Error<F>>
     where
         E: Context,
         C: Mutable<Item = Operation<F, V>>,
@@ -487,25 +489,25 @@ where
     /// # Errors
     ///
     /// Returns [`Error::StaleRead`] if `db` is not at a state of this batch's chain,
-    /// [`Error::LocationOutOfBounds`] if `loc` is at or past [`Self::size`], and
+    /// [`Error::LocationOutOfBounds`] if `loc` is at or past the tip size in [`Self::bounds`], and
     /// [`Error::BelowInactivityFloor`] if `loc` is below this batch's inactivity floor.
     ///
     /// Returns [`crate::journal::Error::ItemPruned`] (as [`Error::Journal`]) for a location
     /// between the floor and the database's retained start that neither this batch nor its chain
     /// holds. Only a database recovered or synced with its floor below its retained start has such
-    /// locations (see [`Keyless::init`]).
-    pub async fn get<E, H, C>(
+    /// locations (see [`Db::init`]).
+    pub async fn get<E, C, H>(
         &self,
         loc: Location<F>,
-        db: &Keyless<F, E, V, C, H, S>,
+        db: &Db<F, E, V, C, H, S>,
     ) -> Result<Option<V::Value>, Error<F>>
     where
         E: Context,
-        H: Hasher<Digest = D>,
         C: Mutable<Item = Operation<F, V>>,
+        H: Hasher<Digest = D>,
     {
         let db = self.bounds.compatible(db, db.commitment())?;
-        let size = self.size();
+        let size = self.bounds.tip.size;
         if loc >= size {
             return Err(Error::LocationOutOfBounds(loc, size));
         }
@@ -515,7 +517,7 @@ where
         if loc_val >= self.bounds.db.size
             && let Some(op) = read_chain_op(self, loc_val)
         {
-            return Ok(op.into_value());
+            return Ok(op.as_value().cloned());
         }
 
         // Fall through to base DB.
@@ -532,22 +534,23 @@ where
     /// Returns [`Error::StaleRead`] if `db` is not at a state of this batch's chain, including
     /// for an empty input. Otherwise returns [`Error::LocationOutOfOrder`] if the locations are
     /// not strictly increasing, [`Error::LocationOutOfBounds`] if any location is at or past
-    /// [`Self::size`], or the error [`Self::get`] returns for a requested location.
-    pub async fn get_many<E, H, C>(
+    /// the tip size in [`Self::bounds`], or the error [`Self::get`] returns for a requested
+    /// location.
+    pub async fn get_many<E, C, H>(
         &self,
         locs: &[Location<F>],
-        db: &Keyless<F, E, V, C, H, S>,
+        db: &Db<F, E, V, C, H, S>,
     ) -> Result<Vec<Option<V::Value>>, Error<F>>
     where
         E: Context,
-        H: Hasher<Digest = D>,
         C: Mutable<Item = Operation<F, V>>,
+        H: Hasher<Digest = D>,
     {
         let db = self.bounds.compatible(db, db.commitment())?;
         if locs.is_empty() {
             return Ok(Vec::new());
         }
-        super::check_locations(locs, self.size())?;
+        super::db::check_locations(locs, self.bounds.tip.size)?;
         check_floor(locs[0], self.bounds.inactivity_floor)?;
         let mut results = Vec::with_capacity(locs.len());
         let mut db_indices = Vec::new();
@@ -559,7 +562,7 @@ where
             if loc_val >= self.bounds.db.size
                 && let Some(op) = read_chain_op(self, loc_val)
             {
-                results.push(op.into_value());
+                results.push(op.as_value().cloned());
                 continue;
             }
 
@@ -570,7 +573,7 @@ where
 
         if !db_locs.is_empty() {
             let db_results = db.get_many(&db_locs).await?;
-            for (slot, value) in db_indices.into_iter().zip(db_results) {
+            for (slot, value) in zip_eq(db_indices, db_results) {
                 results[slot] = value;
             }
         }
@@ -594,7 +597,64 @@ where
             journal_batch: self.journal_batch.new_batch::<H>(),
             appends: Vec::new(),
             parent: Some(Arc::clone(self)),
+            metadata: None,
+            inactivity_floor: self.bounds.inactivity_floor,
             base: self.commitment(),
+        }
+    }
+}
+
+impl<F, E, V, C, H, S> Db<F, E, V, C, H, S>
+where
+    F: Family,
+    E: Context,
+    V: ValueEncoding,
+    C: Mutable<Item = Operation<F, V>>,
+    H: Hasher,
+    S: Strategy,
+    Operation<F, V>: EncodeShared,
+{
+    /// Create a new speculative batch of operations with this database as its parent.
+    pub fn new_batch(&self) -> UnmerkleizedBatch<F, H, V, S> {
+        UnmerkleizedBatch {
+            journal_batch: self.journal.new_batch(),
+            appends: Vec::new(),
+            parent: None,
+            metadata: None,
+            inactivity_floor: self.inactivity_floor_loc,
+            base: self.commitment(),
+        }
+    }
+
+    /// Create an initial [`MerkleizedBatch`] from the DB's current state.
+    pub fn to_batch(&self) -> Arc<MerkleizedBatch<F, H::Digest, V, S>> {
+        Arc::new(MerkleizedBatch {
+            journal_batch: self.journal.to_merkleized_batch(),
+            parent: None,
+            bounds: Bounds::from_db(self.commitment(), self.inactivity_floor_loc),
+        })
+    }
+}
+
+impl<F: Family, D: Digest, V: ValueEncoding, S: Strategy> crate::qmdb::sync::MerkleizedBatch
+    for MerkleizedBatch<F, D, V, S>
+where
+    Operation<F, V>: EncodeShared,
+{
+    type Family = F;
+    type Digest = D;
+
+    fn root(&self) -> D {
+        self.root()
+    }
+
+    fn target(&self) -> crate::qmdb::sync::Target<F, D> {
+        crate::qmdb::sync::Target {
+            root: self.root(),
+            range: commonware_utils::non_empty_range!(
+                self.bounds.inactivity_floor,
+                self.bounds.tip.size
+            ),
         }
     }
 }

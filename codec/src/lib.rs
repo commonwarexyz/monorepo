@@ -277,8 +277,14 @@ commonware_macros::stability_scope!(BETA {
 });
 
 commonware_macros::stability_scope!(ALPHA {
+    mod uint;
+    pub use uint::{U256, Uint};
+
     #[cfg(feature = "arbitrary")]
     pub mod conformance;
+
+    #[cfg(any(test, feature = "fuzz"))]
+    pub mod fuzz;
 
     // Re-export paste for use in conformance macros
     #[cfg(feature = "arbitrary")]

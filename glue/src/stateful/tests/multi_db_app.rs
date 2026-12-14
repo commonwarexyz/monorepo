@@ -21,17 +21,17 @@ use commonware_codec::{
 };
 use commonware_consensus::{
     Block as ConsensusBlock, BoundedBlock, CertifiableBlock, Heightable,
-    marshal::{
-        self,
-        ancestry::Ancestry,
-        core::{Actor as MarshalActor, CommitmentFallback},
-        resolver::p2p as marshal_resolver,
-        standard::{Deferred, Standard},
-    },
     simplex::{
         self,
         config::{ForwardPolicy, SkipPolicy},
         elector::RoundRobin,
+        marshal::{
+            self,
+            ancestry::Ancestry,
+            core::{Actor as MarshalActor, CommitmentFallback},
+            resolver::p2p as marshal_resolver,
+            standard::{Deferred, Standard},
+        },
         mocks::scheme::{self as scheme_mocks, Scheme as MockScheme},
         types::Context,
     },
@@ -53,13 +53,12 @@ use commonware_runtime::{
 use commonware_storage::{
     Context as StorageContext,
     archive::prunable,
-    journal::contiguous::{fixed::Config as FixedLogConfig, variable::Config as VariableLogConfig},
-    mmr::{self, Location, full::Config as MmrJournalConfig},
-    qmdb::{
-        any::{FixedConfig, unordered::fixed},
-        immutable,
-        sync::{CompactTarget, Target},
+    journal::{
+        authenticated::Config as MerkleConfig,
+        contiguous::{fixed::Config as FixedLogConfig, variable::Config as VariableLogConfig},
     },
+    mmr::{self, Location},
+    qmdb::{any::unordered::fixed, immutable, sync::Target},
     translator::TwoCap,
 };
 use commonware_utils::{
@@ -88,20 +87,17 @@ pub(super) fn qmdb_config(
     prefix: &str,
     page_cache: CacheRef,
 ) -> (
-    FixedConfig<TwoCap, Sequential>,
+    fixed::Config<TwoCap, Sequential>,
     immutable::fixed::CompactConfig<Sequential>,
 ) {
-    let db_a = FixedConfig {
-        merkle_config: MmrJournalConfig {
-            journal_partition: format!("{prefix}-qmdb-a-mmr-journal"),
-            metadata_partition: format!("{prefix}-qmdb-a-mmr-metadata"),
-            items_per_blob: NZU64!(11),
-            write_buffer: IO_BUFFER_SIZE,
+    let db_a = fixed::Config {
+        merkle: MerkleConfig {
+            partition: format!("{prefix}-qmdb-a-mmr-metadata"),
             replay_buffer: IO_BUFFER_SIZE,
             strategy: Sequential,
-            page_cache: page_cache.clone(),
+            resident_height: Default::default(),
         },
-        journal_config: FixedLogConfig {
+        log: FixedLogConfig {
             partition: format!("{prefix}-qmdb-a-log-journal"),
             items_per_blob: NZU64!(7),
             page_cache: page_cache.clone(),
@@ -111,7 +107,7 @@ pub(super) fn qmdb_config(
         translator: TwoCap,
         init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(2),
     };
 
     // One witness entry per section so periodic pruning drops entries.
@@ -126,7 +122,6 @@ pub(super) fn qmdb_config(
             write_buffer: IO_BUFFER_SIZE,
             replay_buffer: IO_BUFFER_SIZE,
         },
-        commit_codec_config: (),
     };
     (db_a, db_b)
 }
@@ -300,7 +295,7 @@ impl App {
 }
 
 impl<E: Spawner + StorageContext> Application<E> for App {
-    type SigningScheme = MockScheme<ed25519::PublicKey>;
+    type Verifier = MockScheme<ed25519::PublicKey>;
     type Context = Context<sha256::Digest, ed25519::PublicKey>;
     type Block = Block;
     type Databases = MultiDatabaseSet<E>;
@@ -323,14 +318,13 @@ impl<E: Spawner + StorageContext> Application<E> for App {
         let parent = ancestry.next().await?;
         let height = Height::new(parent.height().get() + 1);
         let (merkleized_a, merkleized_b) = Self::execute(height, batches).await;
-        let bounds_a = merkleized_a.bounds();
         let bounds_b = merkleized_b.bounds();
         let block = Block {
             context: context.1.clone(),
             parent: parent.digest(),
             height,
             root_a: merkleized_a.root(),
-            range_a: non_empty_range!(bounds_a.inactivity_floor, bounds_a.tip.size),
+            range_a: merkleized_a.target().range,
             root_b: merkleized_b.root(),
             range_b: non_empty_range!(bounds_b.inactivity_floor, bounds_b.tip.size),
         };
@@ -351,8 +345,8 @@ impl<E: Spawner + StorageContext> Application<E> for App {
         let (height, range_b) = (block.height(), block.range_b.clone());
         let (merkleized_a, merkleized_b) = Self::execute(height, batches).await;
 
-        // Database B's sync target covers its root and size but not its inactivity floor, so the
-        // floor is checked here.
+        // Database B's sync target covers its root and last commit but not its inactivity floor, so
+        // the floor is checked here.
         let bounds_b = merkleized_b.bounds();
         if non_empty_range!(bounds_b.inactivity_floor, bounds_b.tip.size) != range_b {
             return None;
@@ -380,10 +374,14 @@ impl<E: Spawner + StorageContext> Application<E> for App {
 
     fn sync_targets(block: &Self::Block) -> <Self::Databases as DatabaseSet<E>>::SyncTargets {
         (
-            Target::new(block.root_a, block.range_a.clone()),
-            CompactTarget {
+            Target {
+                root: block.root_a,
+                range: block.range_a.clone(),
+            },
+            // Database B is compact, so its target covers only the last commit.
+            Target {
                 root: block.root_b,
-                size: block.range_b.end(),
+                range: non_empty_range!(block.range_b.end() - 1, block.range_b.end()),
             },
         )
     }
@@ -397,6 +395,7 @@ pub(crate) struct MultiDbEngine {
     enable_state_sync: bool,
     sync_config: SyncEngineConfig,
     retained_marshal_blocks: usize,
+    elector: RoundRobin,
 }
 
 impl MultiDbEngine {
@@ -418,6 +417,7 @@ impl MultiDbEngine {
                 max_outstanding_requests: NZUsize!(8),
             },
             retained_marshal_blocks: 10,
+            elector: RoundRobin::default(),
         }
     }
 
@@ -436,14 +436,27 @@ impl MultiDbEngine {
         self.retained_marshal_blocks = SLOW_SYNC_MARSHAL_RETENTION;
         self
     }
+
+    /// Retains enough marshal blocks for a validator restarted without state sync to fetch those
+    /// it missed while down.
+    pub(crate) fn with_restart_retention(mut self) -> Self {
+        self.retained_marshal_blocks = RESTART_MARSHAL_RETENTION;
+        self
+    }
+
+    /// Sets the leader election. The default rotates the leader every view.
+    pub(crate) fn with_elector(mut self, elector: RoundRobin) -> Self {
+        self.elector = elector;
+        self
+    }
 }
 
 impl EngineDefinition for MultiDbEngine {
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
     type Engine = Handle<()>;
     type State = MockValidatorState<Standard<Block>>;
 
-    fn participants(&self) -> Vec<Self::PublicKey> {
+    fn participants(&self) -> Vec<Self::Name> {
         self.participants.clone()
     }
 
@@ -468,7 +481,7 @@ impl EngineDefinition for MultiDbEngine {
             .max(immutable::fixed::Operation::<mmr::Family, sha256::Digest, sha256::Digest>::SIZE);
         let qmdb =
             qmdb_resolver::max_payload_size::<mmr::Family, sha256::Digest>(SYNC_BATCH_SIZE, op);
-        max_message_size(&[
+        max_message_size([
             simplex::max_payload_size::<MockScheme<ed25519::PublicKey>, sha256::Digest>(
                 participants,
             ),
@@ -483,12 +496,12 @@ impl EngineDefinition for MultiDbEngine {
         ])
     }
 
-    async fn init(&self, ctx: InitContext<'_, Self::PublicKey>) -> (Self::Engine, Self::State) {
+    async fn init(&self, ctx: InitContext<'_, Self::Name>) -> (Self::Engine, Self::State) {
         let InitContext {
             context,
             index,
             delayed,
-            public_key,
+            name: public_key,
             oracle,
             channels,
             participants: _,
@@ -524,7 +537,7 @@ impl EngineDefinition for MultiDbEngine {
 
         // Marshal resolver
         let resolver_cfg = marshal_resolver::Config {
-            public_key: public_key.clone(),
+            name: public_key.clone(),
             peer_provider: oracle.manager(),
             blocker: oracle.control(public_key.clone()),
             mailbox_size: NZUsize!(100),
@@ -541,12 +554,13 @@ impl EngineDefinition for MultiDbEngine {
 
         // Buffered broadcast engine
         let broadcast_config = buffered::Config {
-            public_key: public_key.clone(),
+            name: public_key.clone(),
             mailbox_size: NZUsize!(100),
             deque_size: 10,
             priority: false,
             codec_config: (),
             peer_provider: oracle.manager(),
+            blocker: oracle.control(public_key.clone()),
             strategy: Sequential,
         };
         let (broadcast_engine, buffer) =
@@ -573,13 +587,14 @@ impl EngineDefinition for MultiDbEngine {
             initial_a.root,
             initial_a.range,
             initial_b.root,
-            non_empty_range!(Location::new(0), initial_b.size),
+            non_empty_range!(Location::new(0), initial_b.range.end()),
         );
 
         let stateful_startup_context = context.child("stateful_startup");
         let mut plan = SyncPlan::init(
             stateful_startup_context.child("plan"),
             partition_prefix.clone(),
+            (),
         )
         .await;
         let requested = self.enable_state_sync && delayed;
@@ -646,6 +661,7 @@ impl EngineDefinition for MultiDbEngine {
                     peer_provider: oracle.manager(),
                     blocker: oracle.control(public_key.clone()),
                     database: None,
+                    operation_codec_config: (),
                     mailbox_size: NZUsize!(100),
                     me: Some(public_key.clone()),
                     fetch_timeout: NZDuration!(Duration::from_secs(2)),
@@ -664,6 +680,7 @@ impl EngineDefinition for MultiDbEngine {
                     peer_provider: oracle.manager(),
                     blocker: oracle.control(public_key.clone()),
                     database: None,
+                    operation_codec_config: (),
                     mailbox_size: NZUsize!(100),
                     me: Some(public_key.clone()),
                     fetch_timeout: NZDuration!(Duration::from_secs(2)),
@@ -742,7 +759,7 @@ impl EngineDefinition for MultiDbEngine {
         // Simplex engine
         let simplex_config = simplex::Config {
             scheme,
-            elector: RoundRobin::<Sha256>::default(),
+            elector: self.elector.clone(),
             blocker: oracle.control(public_key.clone()),
             automaton: deferred.clone(),
             relay: deferred.clone(),
@@ -755,9 +772,9 @@ impl EngineDefinition for MultiDbEngine {
             replay_buffer: IO_BUFFER_SIZE,
             write_buffer: IO_BUFFER_SIZE,
             page_cache,
-            leader_timeout: Duration::from_secs(1),
+            leader_timeout: NZDuration!(Duration::from_secs(1)),
             certification_timeout: Duration::from_secs(2),
-            timeout_retry: Duration::from_millis(500),
+            timeout_retry: NZDuration!(Duration::from_millis(500)),
             view_retention: ViewDelta::new(10),
             skip: SkipPolicy::Enabled {
                 timeout: Duration::from_secs(5),

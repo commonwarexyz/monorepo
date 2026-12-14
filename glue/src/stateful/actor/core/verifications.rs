@@ -21,12 +21,13 @@ use crate::stateful::{
         },
     },
 };
-use commonware_consensus::marshal::{
+use commonware_consensus::simplex::marshal::{
     ancestry::BlockProvider,
     core::{Mailbox as MarshalMailbox, Variant},
 };
 use commonware_macros::select;
 use commonware_runtime::{Clock, Supervisor};
+use commonware_utils::Array;
 use futures::{FutureExt as _, StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use std::{
     collections::VecDeque,
@@ -210,13 +211,14 @@ impl<D: Copy + Eq + std::hash::Hash> Admission<D> {
 
 /// Runs speculative requests concurrently. Finished recoveries queue their builds for the actor,
 /// and [`Handler::pause`] holds back execution steps that conflict with maintenance.
-pub(super) struct Handler<E, A, V>
+pub(super) struct Handler<E, A, V, N>
 where
     A: Application<E>,
     V: Variant,
+    N: Array,
 {
     /// Source of blocks for acquisition and for ancestry reads during execution.
-    marshal: MarshalMailbox<A::SigningScheme, V>,
+    marshal: MarshalMailbox<A::Verifier, V, N>,
     /// Template for the application instance each execution step runs on.
     verifier: Verifier<E, A>,
     /// Runtime context for acquisition and shared processing. Shared processing may outlive
@@ -228,15 +230,16 @@ where
     admission: Admission<BlockDigest<A, E>>,
 }
 
-impl<E, A, V> Handler<E, A, V>
+impl<E, A, V, N> Handler<E, A, V, N>
 where
     E: Supervisor + Clock,
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
-    MarshalMailbox<A::SigningScheme, V>: BlockProvider<Block = A::Block>,
+    N: Array,
+    MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
 {
     pub(super) fn new(
-        marshal: MarshalMailbox<A::SigningScheme, V>,
+        marshal: MarshalMailbox<A::Verifier, V, N>,
         verifier: Verifier<E, A>,
         context: E,
     ) -> Self {

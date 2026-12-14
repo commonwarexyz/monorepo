@@ -5,8 +5,8 @@ use std::{
     sync::{Arc, Weak},
 };
 
-/// Delay reaping dropped children until enough stale weak pointers accumulate to
-/// amortize the cleanup cost for child-heavy parents.
+/// Minimum stale-child count a parent accumulates before [`Children::push`]
+/// compacts its child list, so short lists batch their cleanup.
 const STALE_CHILD_THRESHOLD: usize = 32;
 
 /// Tracks the relationship between runtime contexts.
@@ -34,10 +34,11 @@ struct Children {
 }
 
 impl Children {
-    /// Appends a weak reference to `child`, compacting stale entries first if
-    /// the stale count has reached [`STALE_CHILD_THRESHOLD`].
+    /// Appends a weak reference to `child`, first compacting the list when the
+    /// stale count reaches both [`STALE_CHILD_THRESHOLD`] and half the list, so
+    /// compaction costs amortized constant time per push.
     fn push(&mut self, child: &Arc<Tree>) {
-        if self.stale >= STALE_CHILD_THRESHOLD {
+        if self.stale >= STALE_CHILD_THRESHOLD.max(self.links.len() / 2) {
             self.links.retain(|weak| weak.strong_count() > 0);
             self.stale = 0;
         }
@@ -143,49 +144,64 @@ impl Tree {
 
     /// Aborts the task and all descendants rooted at this node.
     pub(crate) fn abort(self: &Arc<Self>) {
+        // A node that was already aborted has nothing left to abort.
+        let Some(children) = self.abort_node() else {
+            return;
+        };
+
+        // A leaf, the common case for a finished task, needs no work list.
+        if children.is_empty() {
+            return;
+        }
+
         // Walk the supervision tree iteratively so deep clone/spawn chains do
         // not exhaust the thread stack while propagating aborts.
-        let mut pending = vec![Arc::clone(self)];
+        let mut pending: Vec<Arc<Self>> = children
+            .into_iter()
+            .filter_map(|child| child.upgrade())
+            .collect();
         while let Some(node) = pending.pop() {
-            // Keep the parent link until `Drop` so stale-child accounting
-            // stays centralized in one place.
-            let result = {
-                let mut inner = node.inner.lock();
-                inner.abort()
-            };
-            let Some((task, children)) = result else {
-                continue;
-            };
-
-            // Abort the task before descending so observers see the parent
-            // transition before any surviving children are visited.
-            if let Some(aborter) = task {
-                aborter.abort();
+            if let Some(children) = node.abort_node() {
+                pending.extend(children.into_iter().filter_map(|child| child.upgrade()));
             }
-
-            // `abort()` drained this node's child list, so each upgraded child
-            // is visited at most once even if the subtree is shared by weak
-            // pointers elsewhere.
-            pending.extend(children.into_iter().filter_map(|child| child.upgrade()));
         }
     }
 
+    /// Abort this node and its task, returning the children it held, or `None`
+    /// if it was already aborted.
+    fn abort_node(&self) -> Option<Vec<Weak<Self>>> {
+        // Keep the parent link until `Drop` so stale-child accounting stays
+        // centralized in one place.
+        let (task, children) = self.inner.lock().abort()?;
+
+        // Abort the task outside the lock and before descending, so observers
+        // see the parent transition before any surviving children are visited.
+        if let Some(aborter) = task {
+            aborter.abort();
+        }
+
+        // `abort()` drained this node's child list, so each upgraded child is
+        // visited at most once even if the subtree is shared by weak pointers
+        // elsewhere.
+        Some(children)
+    }
+
     /// Drops a strong ancestry chain iteratively to avoid recursive `Arc`
-    /// teardown.
+    /// teardown. Each node has at most one parent, so the walk needs one cursor
+    /// rather than a work list.
     fn drop_ancestry(parent: Arc<Self>) {
-        let mut pending = vec![parent];
-        while let Some(node) = pending.pop() {
+        let mut next = Some(parent);
+        while let Some(node) = next.take() {
             // Only continue walking upward when this loop owns the final strong
             // reference to `node`. Child links are weak, so `strong_count == 1`
             // means no live descendant or external handle still depends on it.
             if Arc::strong_count(&node) == 1
                 && let Some(parent) = node.parent.lock().take()
             {
-                // Move the parent `Arc` out of `node` before dropping
-                // `node`. This leaves `node.parent = None`, so `drop(node)`
-                // cannot recurse into the parent. The local `parent`
-                // variable now owns that strong reference until we push it
-                // onto `pending` for the next iteration.
+                // Move the parent `Arc` out of `node` before dropping `node`.
+                // This leaves `node.parent = None`, so `drop(node)` cannot
+                // recurse into the parent. The cursor now owns that strong
+                // reference for the next iteration.
                 //
                 // Because `Drop` will no longer observe this parent edge,
                 // account for the stale weak child entry before releasing
@@ -193,8 +209,9 @@ impl Tree {
                 let mut parent_inner = parent.inner.lock();
                 parent_inner.children.mark_stale();
                 drop(parent_inner);
-                pending.push(parent);
+                next = Some(parent);
             }
+
             // If another strong owner still exists, dropping our handle only
             // decrements that count and the remaining ancestry stays reachable
             // through those owners.
@@ -221,8 +238,14 @@ impl Drop for Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{telemetry::metrics::raw::Gauge, utils::MetricHandle};
-    use futures::future::{AbortHandle, Abortable, pending};
+    use crate::{
+        telemetry::metrics::raw::Gauge,
+        utils::{
+            MetricHandle,
+            abort::{AbortHandle, Abortable},
+        },
+    };
+    use futures::future::pending;
 
     fn aborter() -> (Aborter, Abortable<futures::future::Pending<()>>) {
         let gauge = Gauge::default();
@@ -380,6 +403,63 @@ mod tests {
         }
 
         drop(child);
+        drop(root);
+    }
+
+    #[test]
+    fn child_reaping_scales_with_list_length() {
+        let root = Tree::root();
+
+        // Fill the list with 1,000 live children, so half of it (500) is well
+        // above `STALE_CHILD_THRESHOLD`.
+        let mut children: Vec<_> = (0..1_000)
+            .map(|_| {
+                let (child, aborted) = Tree::child(&root);
+                assert!(!aborted, "child node unexpectedly aborted");
+                child
+            })
+            .collect();
+
+        // A stale count above `STALE_CHILD_THRESHOLD` but below half the list
+        // does not compact.
+        children.drain(..33);
+        let (first, _) = Tree::child(&root);
+        {
+            let inner = root.inner.lock();
+            assert_eq!(inner.children.links.len(), 1_001);
+            assert_eq!(inner.children.stale, 33);
+        }
+
+        // Half of 1,001 entries is 500, so 499 stale entries do not compact.
+        children.drain(..466);
+        let (second, _) = Tree::child(&root);
+        {
+            let inner = root.inner.lock();
+            assert_eq!(inner.children.links.len(), 1_002);
+            assert_eq!(inner.children.stale, 499);
+        }
+
+        // Each push lengthens the list, so 500 stale entries fall one short of
+        // half of 1,002.
+        children.drain(..1);
+        let (third, _) = Tree::child(&root);
+        {
+            let inner = root.inner.lock();
+            assert_eq!(inner.children.links.len(), 1_003);
+            assert_eq!(inner.children.stale, 500);
+        }
+
+        // Reaching half the list (501 of 1,003) removes every stale entry
+        // before the new child is appended.
+        children.drain(..1);
+        let (fourth, _) = Tree::child(&root);
+        {
+            let inner = root.inner.lock();
+            assert_eq!(inner.children.links.len(), 1_003 - 501 + 1);
+            assert_eq!(inner.children.stale, 0);
+        }
+
+        drop((children, first, second, third, fourth));
         drop(root);
     }
 

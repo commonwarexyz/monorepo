@@ -263,11 +263,11 @@ fn execute_child<S: Simd, O: Operation<S>>(simd: S, child: O) -> O::Output {
 }
 
 fn expected_backend() -> (Path, usize) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if crate::native::NativeX86V4C::new().is_some() {
         return (Path::X86V4C, 8);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if crate::native::NativeX86V3::new().is_some() {
         return (Path::Portable, 4);
     }
@@ -282,11 +282,9 @@ fn expected_backend() -> (Path, usize) {
     SCALAR
 }
 
-/// Compares native x86-64-v3 with its emulator, independently of dispatch.
-///
-/// Dispatch selects x86-64-v3 only on CPUs without x86v4c, and its portable path skips
-/// instruction checks, so this check covers it on every host with AVX2.
-#[cfg(target_arch = "x86_64")]
+/// Check x86-64-v3 directly. Dispatch prefers x86v4c when available and skips
+/// instruction checks on the portable path.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 fn x86_v3(plan: Plan, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     use crate::{emulated::EmulatedX86V3, native::NativeX86V3};
     let Some(simd) = NativeX86V3::new() else {
@@ -303,12 +301,11 @@ fn x86_v3(plan: Plan, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
 }
 
 impl Plan {
-    /// Runs the selected check through runtime dispatch.
+    /// Runs the selected check on the dispatched backend.
     ///
-    /// Instruction checks compare native results with the matching emulator. Portable
-    /// selection skips those checks without consuming inputs. On x86-64 CPUs with AVX2,
-    /// instruction checks also compare native x86-64-v3 with its emulator, whichever
-    /// backend dispatch selects.
+    /// Instruction checks compare the selected native backend with its emulator. The
+    /// portable path skips them without consuming input. A separate check covers
+    /// x86-64-v3 whenever it is available, even if dispatch selects x86v4c.
     pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
         match self {
             Self::Execute => {
@@ -330,7 +327,7 @@ impl Plan {
             }
             plan => {
                 dispatch(Instructions(plan, &mut *u))?;
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
                 x86_v3(plan, u)?;
             }
         }

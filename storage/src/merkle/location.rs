@@ -2,6 +2,7 @@ use super::{Family, position::Position};
 use bytes::BufMut;
 use commonware_codec::{Buf, ReadExt, varint::UInt};
 use core::{
+    borrow::Borrow,
     convert::TryFrom,
     fmt,
     marker::PhantomData,
@@ -176,6 +177,13 @@ impl<F: Family> From<Location<F>> for u64 {
     #[inline]
     fn from(loc: Location<F>) -> Self {
         *loc
+    }
+}
+
+impl<F: Family> Borrow<u64> for Location<F> {
+    #[inline]
+    fn borrow(&self) -> &u64 {
+        &self.0
     }
 }
 

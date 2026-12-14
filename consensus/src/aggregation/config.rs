@@ -3,7 +3,7 @@ use super::{
     types::{Certificate, Scope},
 };
 use crate::{Automaton, Reporter, types::Height};
-use commonware_cryptography::{Digest, certificate::Verifier};
+use commonware_cryptography::{Digest, certificate::Roster};
 use commonware_p2p::Blocker;
 use commonware_parallel::Strategy;
 use commonware_runtime::buffer::paged::CacheRef;
@@ -16,7 +16,7 @@ pub struct Config<
     D: Digest,
     A: Automaton<Context = Height, Digest = D>,
     Z: Reporter<Activity = Certificate<S, D>>,
-    B: Blocker<PublicKey = <S as Verifier>::PublicKey>,
+    B: Blocker<Name = <S as Roster>::Name>,
     T: Strategy,
     R: Recoverer,
 > {

@@ -205,14 +205,13 @@ where
         let storage_config = StorageConfig {
             partition: config.partition,
             compression: config.compression,
-            codec_config: S::certificate_codec_config_unbounded(),
+            codec_config: scheme.certificate_codec_config(),
             page_cache: config.page_cache,
             write_buffer: config.write_buffer,
+            replay_buffer: config.replay_buffer,
         };
-        let journal = StorageJournal::init(context, storage_config).await?;
-        let mut replay = journal
-            .replay(0, 0, config.replay_buffer, ReadOptions::DONT_CACHE)
-            .await?;
+        let mut replay =
+            StorageJournal::init(context, storage_config, ReadOptions::DONT_CACHE).await?;
         let mut header = false;
         let mut restarted = false;
         let mut certificates = Vec::new();
@@ -263,7 +262,7 @@ where
     }
 
     pub async fn append(&mut self, certificate: Certificate<S, D>) -> Result<(), JournalError> {
-        let section = certificate.item.position.get() / self.positions_per_section.get();
+        let section = certificate.item.position.get() / self.positions_per_section;
         let record = Record::Certificate(certificate);
         rebind(&mut self.inner, |journal| journal.append(section, &record)).await?;
         rebind(&mut self.inner, |journal| journal.sync(section)).await?;
@@ -279,13 +278,17 @@ mod tests {
         types::{Ack, Item},
     };
     use commonware_codec::DecodeExt as _;
-    use commonware_cryptography::certificate::{Verifier, mocks::Fixture};
+    use commonware_cryptography::{
+        certificate::{Roster as _, UnboundedCodec, Verifier, mocks::Fixture},
+        ed25519::PublicKey,
+    };
     use commonware_macros::test_traced;
     use commonware_parallel::Sequential;
     use commonware_runtime::{
-        Blob as _, Runner as _, Supervisor as _, deterministic, mocks::SyncFaultContext,
+        Blob as _, Runner as _, Supervisor as _, WriteOptions, deterministic,
+        mocks::SyncFaultContext,
     };
-    use commonware_utils::{NZU16, NZUsize, non_empty, ordered::Quorum as _, probability};
+    use commonware_utils::{NZU16, NZUsize, TestRng, non_empty, ordered::Quorum as _, probability};
 
     const NAMESPACE: &[u8] = b"aggregation journal test";
     const EPOCH: Epoch = Epoch::new(3);
@@ -309,9 +312,9 @@ mod tests {
     }
 
     fn certificate(
-        fixture: &Fixture<ed25519::Scheme>,
+        fixture: &Fixture<ed25519::Scheme<PublicKey>>,
         position: Height,
-    ) -> Certificate<ed25519::Scheme, Sha256Digest> {
+    ) -> Certificate<ed25519::Scheme<PublicKey>, Sha256Digest> {
         let item = Item {
             epoch: EPOCH,
             position,
@@ -319,7 +322,7 @@ mod tests {
         };
         let quorum = fixture.schemes[0]
             .participants()
-            .quorum::<<ed25519::Scheme as Verifier>::Faults>();
+            .quorum::<<ed25519::Scheme<PublicKey> as Verifier>::Faults>();
         let quorum = usize::try_from(quorum).unwrap();
         let acks: Vec<_> = fixture.schemes[..quorum]
             .iter()
@@ -331,11 +334,11 @@ mod tests {
     async fn open(
         context: &mut deterministic::Context,
         config: JournalConfig,
-        scheme: &ed25519::Scheme,
+        scheme: &ed25519::Scheme<PublicKey>,
     ) -> Result<
         (
-            Journal<deterministic::Context, ed25519::Scheme, Sha256Digest>,
-            Vec<Certificate<ed25519::Scheme, Sha256Digest>>,
+            Journal<deterministic::Context, ed25519::Scheme<PublicKey>, Sha256Digest>,
+            Vec<Certificate<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         ),
         JournalError,
     > {
@@ -346,21 +349,27 @@ mod tests {
     async fn write_raw(
         context: &deterministic::Context,
         config: &JournalConfig,
-        records: &[Record<ed25519::Scheme, Sha256Digest>],
+        records: &[Record<ed25519::Scheme<PublicKey>, Sha256Digest>],
     ) {
         let storage_config = StorageConfig {
             partition: config.partition.clone(),
             compression: config.compression,
-            codec_config: <ed25519::Scheme as Verifier>::certificate_codec_config_unbounded(),
+            codec_config:
+                <ed25519::Scheme<PublicKey> as UnboundedCodec>::certificate_codec_config_unbounded(),
             page_cache: config.page_cache.clone(),
             write_buffer: config.write_buffer,
+            replay_buffer: config.replay_buffer,
         };
-        let mut journal = StorageJournal::<_, Record<ed25519::Scheme, Sha256Digest>>::init(
-            context.child("raw"),
-            storage_config,
-        )
-        .await
-        .unwrap();
+        let mut replay =
+            StorageJournal::<_, Record<ed25519::Scheme<PublicKey>, Sha256Digest>>::init(
+                context.child("raw"),
+                storage_config,
+                ReadOptions::DONT_CACHE,
+            )
+            .await
+            .unwrap();
+        assert!(replay.next().await.is_none());
+        let mut journal = replay.finish().unwrap();
         for record in records {
             let (next, _, _) = journal.append(0, record).await.unwrap();
             journal = next;
@@ -370,11 +379,12 @@ mod tests {
 
     #[test]
     fn test_record_rejects_unknown_tags() {
-        let cfg = <ed25519::Scheme as Verifier>::certificate_codec_config_unbounded();
+        let cfg =
+            <ed25519::Scheme<PublicKey> as UnboundedCodec>::certificate_codec_config_unbounded();
         for tag in [2u8, u8::MAX] {
             let mut reader = tag.encode();
             assert!(matches!(
-                Record::<ed25519::Scheme, Sha256Digest>::read_cfg(&mut reader, &cfg),
+                Record::<ed25519::Scheme<PublicKey>, Sha256Digest>::read_cfg(&mut reader, &cfg),
                 Err(CodecError::InvalidEnum(actual)) if actual == tag
             ));
         }
@@ -458,35 +468,30 @@ mod tests {
             .start_and_recover(|mut context| async move {
                 let fixture = ed25519::fixture(&mut context, NAMESPACE, 4);
                 let scheme = &fixture.schemes[0];
-                let config = config(&context, "unsynced");
+                let mut config = config(&context, "source");
                 let (mut journal, _) = open(&mut context, config.clone(), scheme).await.unwrap();
-
-                // Bypass the aggregation wrapper's sync to model an interrupted append.
-                let mut raw = journal.inner.take().unwrap();
                 for position in [FIRST, LAST] {
-                    let section = position.get() / config.positions_per_section.get();
-                    let (next, _, _) = raw
-                        .append(
-                            section,
-                            &Record::Certificate(certificate(&fixture, position)),
-                        )
+                    journal
+                        .append(certificate(&fixture, position))
                         .await
                         .unwrap();
-                    raw = next;
                 }
-                // Replay flushes complete frames to the blob without making them durable.
-                let mut replay = raw
-                    .replay(0, 0, config.replay_buffer, ReadOptions::DONT_CACHE)
-                    .await
-                    .unwrap();
-                let mut count = 0;
-                while let Some(record) = replay.next().await {
-                    record.unwrap();
-                    count += 1;
-                }
-                assert_eq!(count, 3);
-                drop(replay.finish().unwrap());
                 drop(journal);
+
+                // Copy the complete sections without syncing them to simulate a crash before sync.
+                config.partition = "unsynced".into();
+                for name in context.scan("source").await.unwrap() {
+                    let (source, len) = context.open("source", &name).await.unwrap();
+                    let bytes = source
+                        .read_at(0, len.try_into().unwrap(), ReadOptions::DONT_CACHE)
+                        .await
+                        .unwrap();
+                    let (target, _) = context.open(&config.partition, &name).await.unwrap();
+                    target
+                        .write_at(0, bytes.freeze(), WriteOptions::default())
+                        .await
+                        .unwrap();
+                }
                 (fixture, config)
             });
 
@@ -591,20 +596,16 @@ mod tests {
     #[test_traced]
     fn test_rejects_identity_mismatch() {
         deterministic::Runner::default().start(|mut context| async move {
-            let fixture = ed25519::fixture(&mut context, NAMESPACE, 4);
+            let fixture = ed25519::fixture(&mut TestRng::new(7), NAMESPACE, 4);
             let other = ed25519::fixture(&mut context, NAMESPACE, 4);
             let scheme = &fixture.schemes[0];
             let config = config(&context, "identity");
             open(&mut context, config.clone(), scheme).await.unwrap();
 
-            let renamespaced = ed25519::Scheme::signer(
-                b"other namespace",
-                scheme.participants().clone(),
-                fixture.private_keys[0].clone(),
-            )
-            .unwrap();
+            // Use the same participant names and signing keys under a different namespace.
+            let renamespaced = ed25519::fixture(&mut TestRng::new(7), b"other namespace", 4);
             let schemes = [
-                ("namespace", renamespaced),
+                ("namespace", renamespaced.schemes[0].clone()),
                 ("committee", other.schemes[0].clone()),
             ];
             for (name, scheme) in &schemes {

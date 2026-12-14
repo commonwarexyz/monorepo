@@ -20,14 +20,13 @@ use crate::{
     subscribers,
 };
 use commonware_actor::{Feedback, mailbox};
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell,
     telemetry::metrics::{MetricsExt as _, status, status::Status},
 };
 use commonware_utils::{
-    Span,
+    Array, NonZeroDuration, Span,
     futures::{AbortablePool, Aborter},
     vec::NonEmptyVec,
 };
@@ -58,21 +57,21 @@ pub trait Fetcher {
 }
 
 /// Handle to an opaque-fetcher resolver actor.
-pub struct Resolver<K, S, P>
+pub struct Resolver<K, S, N>
 where
     K: Span,
     S: Clone + Eq + Send + 'static,
-    P: PublicKey,
+    N: Array,
 {
     mailbox: mailbox::Sender<Message<K, S>>,
-    _peer: PhantomData<P>,
+    _peer: PhantomData<N>,
 }
 
-impl<K, S, P> Clone for Resolver<K, S, P>
+impl<K, S, N> Clone for Resolver<K, S, N>
 where
     K: Span,
     S: Clone + Eq + Send + 'static,
-    P: PublicKey,
+    N: Array,
 {
     fn clone(&self) -> Self {
         Self {
@@ -82,11 +81,11 @@ where
     }
 }
 
-impl<K, S, P> crate::Resolver for Resolver<K, S, P>
+impl<K, S, N> crate::Resolver for Resolver<K, S, N>
 where
     K: Span,
     S: Clone + Eq + Send + 'static,
-    P: PublicKey,
+    N: Array,
 {
     type Key = K;
     type Subscriber = S;
@@ -98,7 +97,7 @@ where
         self.send(Message::Fetch(vec![FetchKey::from(fetch.into())]))
     }
 
-    fn fetch_all<F>(&mut self, fetches: Vec<F>) -> Feedback
+    fn fetch_all<F>(&mut self, fetches: impl IntoIterator<Item = F>) -> Feedback
     where
         F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,
     {
@@ -120,38 +119,38 @@ where
     }
 }
 
-impl<K, S, P> TargetedResolver for Resolver<K, S, P>
+impl<K, S, N> TargetedResolver for Resolver<K, S, N>
 where
     K: Span,
     S: Clone + Eq + Send + 'static,
-    P: PublicKey,
+    N: Array,
 {
-    type PublicKey = P;
+    type Name = N;
 
     fn fetch_targeted(
         &mut self,
         fetch: impl Into<Fetch<Self::Key, Self::Subscriber>> + Send,
-        _targets: NonEmptyVec<Self::PublicKey>,
+        _targets: NonEmptyVec<Self::Name>,
     ) -> Feedback {
         <Self as crate::Resolver>::fetch(self, fetch)
     }
 
-    fn fetch_all_targeted<F>(&mut self, fetches: Vec<(F, NonEmptyVec<Self::PublicKey>)>) -> Feedback
+    fn fetch_all_targeted<F>(
+        &mut self,
+        fetches: impl IntoIterator<Item = (F, NonEmptyVec<Self::Name>)>,
+    ) -> Feedback
     where
         F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,
     {
-        <Self as crate::Resolver>::fetch_all(
-            self,
-            fetches.into_iter().map(|(fetch, _)| fetch).collect(),
-        )
+        <Self as crate::Resolver>::fetch_all(self, fetches.into_iter().map(|(fetch, _)| fetch))
     }
 }
 
-impl<K, S, P> Resolver<K, S, P>
+impl<K, S, N> Resolver<K, S, N>
 where
     K: Span,
     S: Clone + Eq + Send + 'static,
-    P: PublicKey,
+    N: Array,
 {
     const fn new(mailbox: mailbox::Sender<Message<K, S>>) -> Self {
         Self {
@@ -166,20 +165,20 @@ where
 }
 
 /// Spawn an opaque-fetcher resolver actor.
-pub fn init<E, F, Con, P>(
+pub fn init<E, F, Con, N>(
     context: E,
     fetcher: F,
     consumer: Con,
     mailbox_size: NonZeroUsize,
-    fetch_retry_delay: Duration,
-) -> Resolver<F::Key, Con::Subscriber, P>
+    fetch_retry_delay: NonZeroDuration,
+) -> Resolver<F::Key, Con::Subscriber, N>
 where
     E: Clock + Spawner + Metrics,
     F: Fetcher + Clone + Send + 'static,
     F::Value: Clone + Send + 'static,
     Con: Consumer<Key = F::Key, Value = F::Value>,
     Con::Subscriber: Ord,
-    P: PublicKey,
+    N: Array,
 {
     let (mailbox_tx, mailbox_rx) = mailbox::new(context.child("mailbox"), mailbox_size);
     Actor::new(
@@ -187,7 +186,7 @@ where
         fetcher,
         mailbox_rx,
         consumer,
-        fetch_retry_delay,
+        fetch_retry_delay.get(),
     )
     .start();
     Resolver::new(mailbox_tx)
@@ -305,6 +304,12 @@ where
         let FetchKey {
             key, subscribers, ..
         } = fetch;
+
+        // Apply a verdict the consumer already sent before adding these subscribers so
+        // it cannot retire them. They then start a new fetch or join those that remain.
+        if let Some(completed) = self.deliveries.try_completion(&key) {
+            self.handle_delivered(completed);
+        }
         let is_new = self.subscribers.insert(key.clone(), subscribers);
 
         if is_new {
@@ -528,8 +533,8 @@ mod tests {
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic, deterministic::Runner};
-    use commonware_utils::{channel::oneshot, non_empty_vec, sync::Mutex};
-    use futures::FutureExt as _;
+    use commonware_utils::{NZDuration, channel::oneshot, non_empty_vec, sync::Mutex};
+    use futures::{FutureExt as _, future::Aborted};
     use std::{
         collections::{HashMap, VecDeque},
         sync::{
@@ -671,7 +676,7 @@ mod tests {
             fetcher,
             consumer,
             NonZeroUsize::new(16).unwrap(),
-            RETRY_DELAY,
+            NZDuration!(RETRY_DELAY),
         )
     }
 
@@ -724,16 +729,11 @@ mod tests {
                 assert_eq!(first.value, Bytes::from_static(b"value"));
                 assert!(
                     resolver
-                        .fetch_all(
-                            [11, 12]
-                                .into_iter()
-                                .map(|subscriber| Fetch {
-                                    key: 1,
-                                    subscriber,
-                                    span: tracing::Span::none(),
-                                })
-                                .collect()
-                        )
+                        .fetch_all([11, 12].into_iter().map(|subscriber| Fetch {
+                            key: 1,
+                            subscriber,
+                            span: tracing::Span::none(),
+                        }))
                         .accepted()
                 );
                 context.sleep(Duration::from_millis(10)).await;
@@ -1001,6 +1001,140 @@ mod tests {
         }
     }
 
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/5720.
+    ///
+    /// A verdict sent before the consumer fetches the key again does not retire that fetch,
+    /// even when the actor takes the fetch before it polls the verdict.
+    #[test]
+    fn issue_5720_regression() {
+        // When no other subscriber keeps the key in flight, the repeat starts a second
+        // source fetch and is delivered the new response, whether the consumer accepts,
+        // ignores, or drops the first delivery.
+        for outcome in [
+            Some(Outcome::Resolved(Resolution::Complete)),
+            Some(Outcome::Ignored),
+            None,
+        ] {
+            Runner::default().start(move |context| async move {
+                // The source holds an old and a new response. The actor is never
+                // started, so the test calls its handlers in the order under test. The
+                // first fetch is served the old response, and its delivery to
+                // subscriber 10 awaits a verdict.
+                let fetcher = MockFetcher::default();
+                fetcher.push(1, Some(Bytes::from_static(b"old")));
+                fetcher.push(1, Some(Bytes::from_static(b"new")));
+                let consumer = MockConsumer::default();
+                let (_sender, receiver) =
+                    mailbox::new(context.child("mailbox"), NonZeroUsize::new(16).unwrap());
+                let mut actor = Actor::new(
+                    context.child("actor"),
+                    fetcher.clone(),
+                    receiver,
+                    consumer.clone(),
+                    RETRY_DELAY,
+                );
+                let fetch = || FetchKey {
+                    key: 1,
+                    metadata: (),
+                    subscribers: non_empty_vec![(10, tracing::Span::none())],
+                };
+                actor.add_fetch(fetch());
+                let completed = actor.fetches.next_completed().await.unwrap();
+                actor.handle_fetched(completed.key, completed.value);
+                let first = consumer.pop().unwrap();
+
+                // The consumer answers, then fetches again. The actor takes the fetch
+                // before it polls the verdict.
+                match outcome {
+                    Some(outcome) => first.response.send(outcome).unwrap(),
+                    None => drop(first.response),
+                }
+                actor.add_fetch(fetch());
+
+                // The fetch applied the verdict, so the wait for the first delivery aborts
+                // and cannot complete the repeat.
+                assert!(
+                    matches!(
+                        actor.deliveries.next_completion().now_or_never(),
+                        Some(Err(Aborted))
+                    ),
+                    "the wait for the first delivery must abort"
+                );
+
+                // The repeat causes a second source fetch and a second delivery.
+                let completed = actor
+                    .fetches
+                    .next_completed()
+                    .now_or_never()
+                    .expect("fetch issued after the verdict must start")
+                    .unwrap();
+                actor.handle_fetched(completed.key, completed.value);
+                let second = consumer.pop().unwrap();
+                assert_eq!(second.value, Bytes::from_static(b"new"));
+                assert_eq!(fetcher.calls(), 2);
+            });
+        }
+
+        // When a later subscriber keeps the key in flight, the repeat joins it and
+        // both are served from the accepted response.
+        Runner::default().start(|context| async move {
+            // The source holds one response. The first fetch is served that response,
+            // and its delivery to subscriber 10 awaits a verdict.
+            let fetcher = MockFetcher::default();
+            fetcher.push(1, Some(Bytes::from_static(b"value")));
+            let consumer = MockConsumer::default();
+            let (_sender, receiver) =
+                mailbox::new(context.child("mailbox"), NonZeroUsize::new(16).unwrap());
+            let mut actor = Actor::new(
+                context.child("actor"),
+                fetcher.clone(),
+                receiver,
+                consumer.clone(),
+                RETRY_DELAY,
+            );
+            let fetch = |subscriber| FetchKey {
+                key: 1,
+                metadata: (),
+                subscribers: non_empty_vec![(subscriber, tracing::Span::none())],
+            };
+            actor.add_fetch(fetch(10));
+            let completed = actor.fetches.next_completed().await.unwrap();
+            actor.handle_fetched(completed.key, completed.value);
+            let first = consumer.pop().unwrap();
+
+            // Subscriber 11 joins while the delivery to 10 is judged. The consumer then
+            // accepts that delivery and fetches for 10 again before the actor polls the
+            // verdict.
+            actor.add_fetch(fetch(11));
+            first
+                .response
+                .send(Outcome::Resolved(Resolution::Complete))
+                .unwrap();
+            actor.add_fetch(fetch(10));
+
+            // The accepted response is redelivered to 11 and then to the repeat for 10,
+            // each after the previous verdict is applied, and the source is not asked
+            // again.
+            for subscriber in [11, 10] {
+                while let Some(completed) = actor.deliveries.next_completion().now_or_never() {
+                    if let Ok(completed) = completed {
+                        actor.handle_delivered(completed);
+                    }
+                }
+                let delivery = consumer
+                    .pop()
+                    .expect("fetch issued after the verdict must be delivered");
+                assert_eq!(delivery.delivery.subscribers.len().get(), 1);
+                assert_eq!(delivery.delivery.subscribers.first().0, subscriber);
+                delivery
+                    .response
+                    .send(Outcome::Resolved(Resolution::Complete))
+                    .unwrap();
+            }
+            assert_eq!(fetcher.calls(), 1);
+        });
+    }
+
     #[test]
     fn missing_fetch_retries_until_value_is_available() {
         Runner::default().start(|context| async move {
@@ -1049,16 +1183,11 @@ mod tests {
 
             assert!(
                 resolver
-                    .fetch_all(
-                        [10, 11]
-                            .into_iter()
-                            .map(|subscriber| Fetch {
-                                key: 1,
-                                subscriber,
-                                span: tracing::Span::none(),
-                            })
-                            .collect()
-                    )
+                    .fetch_all([10, 11].into_iter().map(|subscriber| Fetch {
+                        key: 1,
+                        subscriber,
+                        span: tracing::Span::none(),
+                    }))
                     .accepted()
             );
             let expected = Delivery {

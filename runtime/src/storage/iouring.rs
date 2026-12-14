@@ -1,24 +1,37 @@
-//! This module provides an io_uring-based implementation of the [crate::Storage] trait,
-//! offering fast, high-throughput file operations on Linux systems.
+//! This module provides an io_uring-based implementation of the [crate::Storage] trait, offering
+//! fast, high-throughput file operations on Linux systems.
 //!
 //! ## Architecture
 //!
-//! Reads, writes, and syncs register requests with the worker that first polls them.
-//! Requests stay on that worker, with completion forwarded when their futures are
-//! polled elsewhere. Storage and blob handles retain no ring identity and can move
-//! between workers. Moving a future does not keep its original worker alive.
-//! Empty reads and writes return without touching the ring. Metadata, resize, and
-//! flushing a dirty predecessor during reopen run synchronously on the calling worker.
+//! Reads, writes, syncs, and resizes register requests with the worker that first polls them.
+//! Requests stay on that worker, with completion forwarded when their futures are polled elsewhere.
+//! Storage and blob handles retain no ring identity and can move between workers. Moving a future
+//! does not keep its original worker alive. Empty reads and writes return without touching the
+//! ring. Metadata and flushing a dirty predecessor during reopen run synchronously on the calling
+//! worker. The kernel runs every resize on an io-wq thread. A later operation on the same open can
+//! complete before a pending resize. On XFS, for example, a write issued while a truncation is
+//! pending, or after its future was dropped, lands first and is then truncated.
 //!
-//! Registered requests retain the open they were issued through, with its file,
-//! directory hold, and durability debt. Dropping a caller never releases them
-//! while the kernel can still access the file. Registered writes and syncs finish
-//! their logical work after caller cancellation, including requests still queued
-//! for staging capacity or another durability operation on the same open.
+//! Registered requests retain the open they were issued through, with its file, directory hold, and
+//! durability debt. Dropping a caller never releases them while the kernel can still access the
+//! file. Registered writes, syncs, and resizes finish their logical work after caller cancellation,
+//! including requests still queued for staging capacity or another durability operation on the same
+//! open.
 //!
-//! Dropping the last handle of an open performs no I/O. It records what the open
-//! left unflushed, and the next open of the blob establishes that durability
-//! before it returns.
+//! Dropping the last handle of an open performs no I/O. It records what the open left unflushed,
+//! and the next open of the blob establishes that durability before it returns.
+//!
+//! ## Durable Writes
+//!
+//! A nonempty [crate::WriteOptions::SYNC] write issues plain writes until all of its bytes are
+//! written, then one data sync of the whole file. A failure of either phase poisons the open, since
+//! either may have consumed the kernel's writeback error. A filesystem syncs within a write on a
+//! synchronous file or mount, so a failed write may be the only report of lost data. A failed write
+//! reports the kernel's error as [crate::Error::Io], or [crate::Error::WriteFailed] when the kernel
+//! gave none, and a failed sync reports [crate::Error::BlobSyncFailed]. Later durability requests
+//! and opens report the retained kernel error of either phase as [crate::Error::BlobSyncFailed].
+//! The sync also makes the writes completed before the request durable and the open credits them,
+//! but callers must not rely on that coverage, since `SYNC` is not a barrier for earlier writes.
 //!
 //! ## Uncached Reads
 //!
@@ -56,45 +69,41 @@
 //! ## Linux Only
 //!
 //! This implementation is only available on Linux systems that support io_uring.
-//! It requires Linux kernel 6.1 or newer. See [crate::iouring] for details.
+//! It requires Linux kernel 7.0 or newer. See [crate::iouring] for details.
 
 use super::{
-    Generation, Layout, Pending, Sender, Tracker, create_header,
-    hold::{Held, Hold},
-    resolve_header, sync_dir,
+    Generation, Layout, Pending, create_header, hold::Hold, open_partition_dir, resolve_header,
+    sync_dir, sync_open_dir,
 };
 use crate::{
     BlobVersion, Buf, Error, Handle, IoBufMut, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
     iouring::{
-        operation::{self, Operation},
-        request::{
-            Cache, IOVEC_BATCH_SIZE, ReadAtRequest, Request, RequestOutput, SyncRequest,
-            WriteAtRequest, WriteAtState,
+        engine::request::{
+            Cache, ReadAtRequest, Request, RequestOutput, ResizeRequest, SyncRequest,
+            WriteAtRequest, WriteIntent,
         },
+        operation::{self, Operation},
     },
 };
 use commonware_formatting::{from_hex, hex};
-use commonware_utils::{
-    Widen,
-    sync::{AsyncMutex, Mutex},
-};
+use commonware_utils::{Widen, sync::Mutex};
 use futures::{
     FutureExt as _, Stream, StreamExt as _,
     stream::{self, FuturesUnordered},
 };
-use once_cell::sync::OnceCell;
+use open::Shared;
 use std::{
-    alloc,
     fs::{self, File},
     future::Future,
     io::{Error as IoError, ErrorKind},
-    ops::{Deref, RangeInclusive},
-    os::fd::{AsRawFd as _, RawFd},
+    ops::RangeInclusive,
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, OnceLock, atomic::AtomicBool},
+    sync::Arc,
     task::{Context, Poll},
 };
+
+pub(crate) mod open;
 
 /// Configuration for a [Storage].
 #[derive(Clone, Debug)]
@@ -108,9 +117,18 @@ pub struct Config {
 /// Filesystem storage with one logical open per blob. Each request executes on the worker
 /// that registers it.
 ///
-/// Failed durability barriers during content sync remain errors on later opens through this
-/// instance until the blob is removed or recreated. Creation failures are retained only when
-/// the header is complete.
+/// Namespace operations (open, scan, and removal) run synchronously on the calling worker, so
+/// [crate::Storage::start_remove_many] removes its whole batch before it returns.
+///
+/// A blob removal holds the blob open across its unlink and closes that descriptor after
+/// releasing the namespace lock, so namespace operations on other workers do not wait for the
+/// close. The call returns after the close. Another handle or link to the file keeps its space in
+/// use after the call returns.
+///
+/// Errors from a durability barrier during content sync, or from the filesystem write of a
+/// [crate::WriteOptions::SYNC] request, remain errors on later opens through this instance until
+/// the blob is removed or recreated. Creation failures are retained only when the header is
+/// complete.
 #[derive(Clone)]
 pub struct Storage {
     /// Serialize metadata operations across cloned contexts and workers.
@@ -146,6 +164,42 @@ impl Storage {
             pending: Arc::new(Pending::default()),
         }
     }
+
+    /// Remove a blob or a partition and make the removal durable. The caller holds the
+    /// namespace lock. A removed blob is left open in `unlinked` on success and on a failed
+    /// directory sync, so the caller decides where it is closed.
+    fn remove_locked(
+        &self,
+        partition: &str,
+        name: Option<&[u8]>,
+        unlinked: &mut Option<File>,
+    ) -> Result<(), Error> {
+        let path = self.storage_directory.join(partition);
+        if let Some(name) = name {
+            // Open the directory for the sync below before the blob can take a descriptor.
+            let dir = open_partition_dir(&path, partition, name)?;
+            // Distinguish a missing blob from other filesystem failures.
+            *unlinked =
+                super::unlink(&path.join(hex(name))).map_err(|error| match error.kind() {
+                    ErrorKind::NotFound => Error::BlobMissing(partition.into(), hex(name)),
+                    _ => Error::Io(error.into()),
+                })?;
+
+            // Retire the removed name before the directory sync makes the removal durable.
+            self.pending.forget(partition, Some(name));
+            return sync_open_dir(&dir, &path);
+        }
+
+        // Distinguish missing partitions from other filesystem failures.
+        fs::remove_dir_all(&path).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
+            _ => Error::Io(error.into()),
+        })?;
+
+        // Retire the removed names before the directory sync makes the removal durable.
+        self.pending.forget(partition, None);
+        sync_dir(&self.storage_directory)
+    }
 }
 
 impl crate::Storage for Storage {
@@ -157,7 +211,7 @@ impl crate::Storage for Storage {
         name: &[u8],
         versions: RangeInclusive<BlobVersion>,
     ) -> Result<(Blob, u64, BlobVersion), Error> {
-        super::validate_partition_name(partition)?;
+        super::validate_names(partition, Some(name))?;
 
         let (blob, mut logical_len, blob_version, wait, owed) = {
             // Acquire the filesystem lock
@@ -182,7 +236,7 @@ impl crate::Storage for Storage {
                 .open(&path)
                 .map_err(|e| Error::BlobOpenFailed(partition.into(), hex(name), e.into()))?;
 
-            let raw_len = file.metadata().map_err(|_| Error::ReadFailed)?.len();
+            let raw_len = file.metadata()?.len();
 
             // Handle the header. Existing blobs have their header read. New blobs and blobs left
             // torn by an interrupted creation get a fresh header written.
@@ -221,7 +275,7 @@ impl crate::Storage for Storage {
             // With no predecessor work or debt, the captured file's length is final. Otherwise,
             // it is read below once outstanding work settles and any debt is flushed.
             if !owed {
-                logical_len = file.metadata().map_err(|_| Error::ReadFailed)?.len() - data_offset;
+                logical_len = file.metadata()?.len() - data_offset;
             }
 
             let blob = Blob::new(file, self.hold.clone(), data_offset, generation);
@@ -238,35 +292,26 @@ impl crate::Storage for Storage {
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
-        super::validate_partition_name(partition)?;
+        super::validate_names(partition, name)?;
 
-        // Acquire the filesystem lock
-        let _guard = self.lock.lock();
+        // Remove under the filesystem lock. A removed blob stays open past it.
+        let guard = self.lock.lock();
+        let mut unlinked = None;
+        let result = self.remove_locked(partition, name, &mut unlinked);
+        drop(guard);
 
-        let path = self.storage_directory.join(partition);
-        let sync_path = if let Some(name) = name {
-            let blob_path = path.join(hex(name));
-            fs::remove_file(blob_path)
-                .map_err(|_| Error::BlobMissing(partition.into(), hex(name)))?;
-
-            &path
-        } else {
-            // Distinguish missing partitions from other filesystem failures.
-            fs::remove_dir_all(&path).map_err(|error| match error.kind() {
-                ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
-                _ => Error::Io(error.into()),
-            })?;
-
-            &self.storage_directory
-        };
-
-        // Retire the removed names before the directory sync makes the removal durable.
-        self.pending.forget(partition, name);
-        sync_dir(sync_path)
+        // Closing the removed blob can free its blocks, which takes time. The close runs with
+        // the lock released, so namespace operations on other workers do not wait for it.
+        #[cfg(test)]
+        if unlinked.is_some() {
+            self.pending.before_close();
+        }
+        drop(unlinked);
+        result
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
-        super::validate_partition_name(partition)?;
+        super::validate_names(partition, None)?;
 
         // Acquire the filesystem lock
         let _guard = self.lock.lock();
@@ -276,13 +321,13 @@ impl crate::Storage for Storage {
         // Distinguish missing partitions from other filesystem failures.
         let entries = fs::read_dir(&path).map_err(|error| match error.kind() {
             ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
-            _ => Error::ReadFailed,
+            _ => error.into(),
         })?;
 
         let mut blobs = Vec::new();
         for entry in entries {
-            let entry = entry.map_err(|_| Error::ReadFailed)?;
-            let file_type = entry.file_type().map_err(|_| Error::ReadFailed)?;
+            let entry = entry?;
+            let file_type = entry.file_type()?;
 
             if !file_type.is_file() {
                 return Err(Error::PartitionCorrupt(partition.into()));
@@ -315,173 +360,11 @@ pub struct Blob {
     data_offset: u64,
 }
 
-/// A blob's file with the writes no completed sync covers.
-///
-/// Every request issued through the open retains it, so it carries the directory hold into the
-/// ring and keeps the open's settlement pending until the kernel has finished with the file.
-/// Dropping the last reference performs no I/O: it records what the open left unflushed for the
-/// next open of the blob to establish before that open returns.
-pub(crate) struct Shared {
-    /// The `O_DIRECT` descriptor on `file`'s inode, memoized by [super::open_direct]. Empty until
-    /// an open succeeds or is rejected, and `None` once the filesystem rejected direct I/O for this
-    /// open. Declared before `file` so both descriptors close before the directory hold is
-    /// released.
-    direct: OnceCell<Option<File>>,
-    file: Held,
-    pub(crate) tracker: Tracker,
-    /// Serializes kernel durability operations through terminal accounting.
-    /// Only driver-owned futures may wait on this mutex. Permits are released while
-    /// the worker is borrowed, so their wakers must not borrow the worker again.
-    pub(crate) durability: Arc<AsyncMutex<()>>,
-    pending: Arc<Pending>,
-    key: (String, Vec<u8>),
-    /// Settles the open once its last handle dropped and every request finished.
-    promise: OnceLock<Sender>,
-    /// Whether the kernel and filesystem may support `RWF_DONTCACHE`.
-    /// Cleared on the first EOPNOTSUPP to avoid probing on every hinted I/O operation.
-    pub(crate) dont_cache_supported: AtomicBool,
-}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        let Some(sender) = self.promise.take() else {
-            return;
-        };
-        self.pending.settle(
-            &self.key,
-            sender,
-            self.tracker.is_dirty(),
-            self.tracker.failure(),
-        );
-    }
-}
-
-impl Shared {
-    /// Check whether this open needs a full-file barrier, rejecting retained failures.
-    pub(crate) fn needs_sync(&self) -> Result<bool, Error> {
-        if let Some(error) = self.tracker.failure() {
-            return Err(error);
-        }
-        if !self.tracker.is_dirty() {
-            #[cfg(test)]
-            self.tracker.skip_sync();
-            return Ok(false);
-        }
-        #[cfg(test)]
-        if let Some(error) = self.pending.take_flush_failure() {
-            self.tracker.poison(&error);
-            return Err(error);
-        }
-        Ok(true)
-    }
-
-    /// Settle a write's mutation debt from the outcome the ring observed.
-    ///
-    /// The ring sees every completion, including those the caller stopped waiting for. A plain
-    /// write recorded its mutation before submission and completes it here. A durable write
-    /// covers itself, so a failure records a mutation. A failed barrier poisons the open:
-    /// it may have consumed the kernel's writeback error. Durable completions reject any
-    /// previously retained failure before acknowledging success.
-    pub(crate) fn wrote(
-        &self,
-        durable: bool,
-        synced: bool,
-        result: Result<(), Error>,
-    ) -> Result<(), Error> {
-        match (durable, &result) {
-            (false, Ok(())) => self.tracker.complete(),
-            (true, Err(error)) => {
-                self.tracker.write();
-
-                // Only a failed fused write or trailing sync may have consumed the kernel's
-                // writeback error.
-                if synced {
-                    self.sync_failed(error);
-                }
-            }
-            _ => {}
-        }
-        if durable
-            && result.is_ok()
-            && let Some(error) = self.tracker.failure()
-        {
-            return Err(error);
-        }
-        result
-    }
-
-    /// Retain a failed barrier under the name the caller sees.
-    pub(crate) fn sync_failed(&self, error: &Error) {
-        let (partition, name) = &self.key;
-        let error = match error {
-            Error::Io(error) => Error::BlobSyncFailed(partition.clone(), hex(name), error.clone()),
-            error => error.clone(),
-        };
-        self.tracker.poison(&error);
-    }
-
-    /// Establish a settled predecessor's debt through this open's file.
-    ///
-    /// This runs on the calling worker: the predecessor already finished, so no ring request
-    /// can be lost to a dropped open or rejected by a closing worker.
-    fn complete(&self) -> Result<(), Error> {
-        #[cfg(test)]
-        self.pending.before_complete();
-        let (partition, name) = &self.key;
-        let result = self
-            .file
-            .sync_data()
-            .map_err(|e| Error::BlobSyncFailed(partition.clone(), hex(name), e.into()));
-        #[cfg(test)]
-        let result = self.pending.take_flush_failure().map_or(result, Err);
-
-        // Poison this open so its settlement carries the flush failure to later opens.
-        if let Err(error) = &result {
-            self.tracker.poison(error);
-        }
-        #[cfg(test)]
-        if result.is_ok() {
-            self.pending.completed();
-        }
-        result
-    }
-
-    /// Return the direct descriptor, opening it with [super::open_direct] on first use.
-    fn open_direct(&self) -> Option<&File> {
-        super::open_direct(&self.direct, &self.file)
-    }
-}
-
-impl Deref for Shared {
-    type Target = File;
-
-    fn deref(&self) -> &File {
-        &self.file
-    }
-}
-
-#[cfg(test)]
-impl Shared {
-    /// Retain a file and directory hold for requests issued outside any open.
-    pub(crate) fn detached(file: File, hold: Arc<Hold>) -> Arc<Self> {
-        Arc::new(Self {
-            direct: OnceCell::new(),
-            file: Held::new(file, hold),
-            tracker: Tracker::default(),
-            durability: Arc::new(AsyncMutex::new(())),
-            pending: Arc::new(Pending::default()),
-            key: (String::new(), Vec::new()),
-            promise: OnceLock::new(),
-            dont_cache_supported: AtomicBool::new(true),
-        })
-    }
-}
-
 impl Drop for Blob {
     fn drop(&mut self) {
         // Register settlement before releasing the file and namespace identity.
         if let Some(sender) = self.generation.release() {
-            let _ = self.shared.promise.set(sender);
+            self.shared.set_promise(sender);
         }
     }
 }
@@ -489,16 +372,7 @@ impl Drop for Blob {
 impl Blob {
     /// Construct a blob handle that retains its file and storage directory hold.
     fn new(file: File, hold: Arc<Hold>, data_offset: u64, generation: Arc<Generation>) -> Self {
-        let shared = Arc::new(Shared {
-            direct: OnceCell::new(),
-            file: Held::new(file, hold),
-            tracker: Tracker::default(),
-            durability: Arc::new(AsyncMutex::new(())),
-            pending: generation.pending.clone(),
-            key: generation.key.clone(),
-            promise: OnceLock::new(),
-            dont_cache_supported: AtomicBool::new(true),
-        });
+        let shared = Shared::new(file, hold, &generation);
         Self {
             shared,
             generation,
@@ -511,15 +385,8 @@ impl Blob {
     fn complete(&self) -> Result<u64, Error> {
         let shared = &self.shared;
         let identity = Arc::downgrade(&self.generation);
-        if shared.pending.debt(&shared.key, &identity)? {
-            let result = shared.complete();
-            shared.pending.clear(&shared.key, &identity, &result);
-            result?;
-        }
-        shared
-            .metadata()
-            .map(|metadata| metadata.len() - self.data_offset)
-            .map_err(|_| Error::ReadFailed)
+        shared.settle_predecessor(&identity)?;
+        Ok(shared.metadata()?.len() - self.data_offset)
     }
 
     /// Build the ring barrier that covers this open's mutations, returning `None` when clean.
@@ -554,18 +421,11 @@ impl Blob {
 
     /// Map the logical range of `len` bytes at `offset` to its physical offset.
     ///
-    /// Fails with [Error::OffsetOverflow] when the range's physical offset or end overflows, or
-    /// when `len` exceeds `isize::MAX` so that no buffer can hold it. A representable end keeps
-    /// every partial read below `u64::MAX`, so no read reaches the current-position sentinel.
+    /// Fails with [Error::OffsetOverflow] when [super::read_offset] rejects the range. A
+    /// representable end keeps every partial read below `u64::MAX`, so no read reaches the
+    /// current-position sentinel.
     fn physical_offset(&self, offset: u64, len: usize) -> Result<u64, Error> {
-        let offset = offset
-            .checked_add(self.data_offset)
-            .ok_or(Error::OffsetOverflow)?;
-        offset
-            .checked_add(Widen::widen(len))
-            .ok_or(Error::OffsetOverflow)?;
-        alloc::Layout::array::<u8>(len).map_err(|_| Error::OffsetOverflow)?;
-        Ok(offset)
+        super::read_offset(self.data_offset, offset, len).ok_or(Error::OffsetOverflow)
     }
 
     /// Map the logical `ranges` of a batch to physical ranges.
@@ -578,38 +438,30 @@ impl Blob {
             .collect()
     }
 
-    /// Return the direct descriptor for an uncached read that has bytes to read, opening it on
-    /// first use.
+    /// Open the direct descriptor on first use for a nonempty uncached read.
     ///
-    /// `None` for any other read, when the filesystem rejected direct I/O for this open, or when
-    /// opening the descriptor failed.
-    fn direct_fd(&self, options: ReadOptions, reads_bytes: bool) -> Option<RawFd> {
-        (reads_bytes && options.contains(ReadOptions::DONT_CACHE))
-            .then(|| self.shared.open_direct())
-            .flatten()
-            .map(|direct| direct.as_raw_fd())
+    /// Returns whether this read can use the descriptor. Filesystem rejection or any other failure
+    /// to open the descriptor selects buffered I/O for this read.
+    fn prepare_direct_read(&self, options: ReadOptions, reads_bytes: bool) -> bool {
+        reads_bytes
+            && options.contains(ReadOptions::DONT_CACHE)
+            && self.shared.open_direct().is_some()
     }
 
     /// Register a read of the `len` bytes at physical `offset` on the current worker.
     ///
-    /// An empty range succeeds without a request, because a read of no bytes completes with 0
-    /// and a read reports 0 as the end of the blob. Given the direct descriptor `fd`, a range
-    /// whose aligned superset is representable is read directly. Any other range is read
-    /// buffered into a new buffer, with the `RWF_DONTCACHE` hint when uncached and while the
-    /// open supports it.
-    fn register(
-        &self,
-        fd: Option<RawFd>,
-        offset: u64,
-        len: usize,
-        options: ReadOptions,
-    ) -> RangeRead {
+    /// An empty range succeeds without a request, because a read of no bytes completes with 0 and a
+    /// read reports 0 as the end of the blob. When `direct` is set, a range with a representable
+    /// aligned superset uses the open's direct descriptor. Other ranges use a buffered read into a
+    /// new buffer, with the `RWF_DONTCACHE` hint when uncached and while the open supports it.
+    fn register(&self, direct: bool, offset: u64, len: usize, options: ReadOptions) -> RangeRead {
         if len == 0 {
             return RangeRead::Ready(Some(Ok(IoBufsMut::default())));
         }
 
-        let request = fd
-            .and_then(|fd| ReadAtRequest::direct(self.shared.clone(), fd, offset, len))
+        let request = direct
+            .then(|| ReadAtRequest::direct(self.shared.clone(), offset, len))
+            .flatten()
             .unwrap_or_else(|| {
                 let (buf, _) = Self::read_buffers(IoBufMut::with_capacity(len).into(), len);
                 let cache = if options.contains(ReadOptions::DONT_CACHE) {
@@ -630,10 +482,10 @@ impl Blob {
     fn register_all(&self, ranges: &[(u64, usize)], options: ReadOptions) -> Vec<RangeRead> {
         // An uncached batch opens the direct descriptor at most once, and only when it has a
         // range to read.
-        let fd = self.direct_fd(options, ranges.iter().any(|&(_, len)| len > 0));
+        let direct = self.prepare_direct_read(options, ranges.iter().any(|&(_, len)| len > 0));
         ranges
             .iter()
-            .map(|&(offset, len)| self.register(fd, offset, len, options))
+            .map(|&(offset, len)| self.register(direct, offset, len, options))
             .collect()
     }
 }
@@ -674,8 +526,8 @@ impl crate::Blob for Blob {
         // The registered read's own buffer is returned, so an uncached direct read hands out its
         // aligned buffer narrowed to the range without a copy.
         let offset = self.physical_offset(offset, len)?;
-        let fd = self.direct_fd(options, len > 0);
-        self.register(fd, offset, len, options).await
+        let direct = self.prepare_direct_read(options, len > 0);
+        self.register(direct, offset, len, options).await
     }
 
     async fn read_at_buf(
@@ -701,8 +553,9 @@ impl crate::Blob for Blob {
         // into the caller's buffers. Any other read fills the caller's buffers through the open's
         // file, with the RWF_DONTCACHE hint when uncached.
         let direct = self
-            .direct_fd(options, true)
-            .and_then(|fd| ReadAtRequest::direct(self.shared.clone(), fd, offset, len));
+            .prepare_direct_read(options, true)
+            .then(|| ReadAtRequest::direct(self.shared.clone(), offset, len))
+            .flatten();
         let (request, original_bufs) = match direct {
             Some(request) => (request, Some(bufs)),
             None => {
@@ -781,8 +634,11 @@ impl crate::Blob for Blob {
         options: WriteOptions,
     ) -> Result<(), Error> {
         let bufs = bufs.into();
+
+        // Reject a start a file cannot represent, even for an empty write.
         let offset = offset
             .checked_add(self.data_offset)
+            .filter(|start| *start <= i64::MAX as u64)
             .ok_or(Error::OffsetOverflow)?;
 
         if !bufs.has_remaining() {
@@ -802,32 +658,27 @@ impl crate::Blob for Blob {
             Cache::Enabled
         };
 
-        // Sync writes that fit one vectored batch use per-write durability, which covers only
-        // their own range. Larger ones finish all batches before a trailing sync.
         let sync = options.contains(WriteOptions::SYNC);
-        if sync && let Some(error) = self.shared.tracker.failure() {
+        if sync && let Some(error) = self.shared.retained_failure() {
             return Err(error);
         }
-        let state = if !sync {
-            WriteAtState::Writing
-        } else if bufs.chunk_count() > IOVEC_BATCH_SIZE {
-            WriteAtState::WritingBeforeSync
+        let intent = if sync {
+            WriteIntent::Durable
         } else {
-            WriteAtState::WritingSync
+            WriteIntent::Plain
         };
 
         // A plain write records its mutation before submission. The ring settles the debt at
-        // completion, and credits a trailing sync while the request holds the open's durability
+        // completion, and credits a successful sync while the request holds the open's durability
         // permit, so a caller that stops waiting changes nothing.
         if !sync {
-            self.shared.tracker.write();
+            self.shared.record_mutation();
         }
-        let trailing = state == WriteAtState::WritingBeforeSync;
-        let result = match Operation::register(Request::WriteAt(WriteAtRequest::new(
+        match Operation::register(Request::WriteAt(WriteAtRequest::new(
             self.shared.clone(),
             offset,
             bufs.into(),
-            state,
+            intent,
             cache,
         )))
         .await
@@ -835,37 +686,49 @@ impl crate::Blob for Blob {
             Ok(RequestOutput::WriteAt(result)) => result,
             Ok(_) => unreachable!("write request returned another output kind"),
             Err(_) => Err(Error::WriteFailed),
-        };
-
-        // In a multi-batch write, only the trailing sync reports `Error::Io`. Name it like `sync`.
-        match result {
-            Err(Error::Io(error)) if trailing => {
-                let (partition, name) = &self.shared.key;
-                Err(Error::BlobSyncFailed(partition.clone(), hex(name), error))
-            }
-            result => result,
         }
     }
 
-    // TODO: Make this async. See https://github.com/commonwarexyz/monorepo/issues/831
     async fn resize(&self, len: u64) -> Result<(), Error> {
+        // Validate the signed file length before mutation accounting or ring registration.
         let len = len
             .checked_add(self.data_offset)
+            .filter(|len| *len <= i64::MAX as u64)
             .ok_or(Error::OffsetOverflow)?;
-        self.shared.tracker.write();
-        self.shared.file.set_len(len).map_err(|e| {
-            let (partition, name) = &self.shared.key;
-            Error::BlobResizeFailed(partition.clone(), hex(name), IoError::other(e).into())
-        })?;
-        self.shared.tracker.complete();
-        Ok(())
+
+        // Record the mutation before submission. The ring settles it at completion, including
+        // when this future is dropped, so a caller that stops waiting changes nothing.
+        self.shared.record_mutation();
+        let result = Operation::register(Request::Resize(ResizeRequest::new(
+            self.shared.clone(),
+            len,
+        )))
+        .await
+        .and_then(|output| {
+            let RequestOutput::Resize(result) = output else {
+                unreachable!("resize request returned another output kind");
+            };
+            result
+        });
+
+        // A worker that closed before accepting the request leaves the mutation uncovered. One
+        // that accepted it settles the mutation at the CQE during shutdown. Report every failure
+        // as `BlobResizeFailed`, keeping the kernel's errno when there is one.
+        result.map_err(|error| {
+            let (partition, name) = self.shared.key();
+            let error = match error {
+                Error::Io(error) => error,
+                error => IoError::other(error).into(),
+            };
+            Error::BlobResizeFailed(partition.clone(), hex(name), error)
+        })
     }
 
     async fn sync(&self) -> Result<(), Error> {
         let Some(request) = self.barrier()? else {
             return Ok(());
         };
-        let (partition, name) = &self.shared.key;
+        let (partition, name) = self.shared.key();
         let output = Operation::register(Request::Sync(request))
             .await
             .map_err(|error| {
@@ -874,10 +737,7 @@ impl crate::Blob for Blob {
         let RequestOutput::Sync(result) = output else {
             unreachable!("sync request returned another output kind");
         };
-        result.map_err(|error| match error {
-            Error::Io(error) => Error::BlobSyncFailed(partition.clone(), hex(name), error),
-            error => error,
-        })
+        result
     }
 
     async fn start_sync(&self) -> Handle<()> {
@@ -886,16 +746,8 @@ impl crate::Blob for Blob {
             Ok(None) => return Handle::ready(Ok(())),
             Err(error) => return Handle::ready(Err(error)),
         };
-        let (partition, name) = self.shared.key.clone();
         let receiver = operation::start_sync(request);
-        Handle::from_future(async move {
-            match receiver.await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(Error::Io(e))) => Err(Error::BlobSyncFailed(partition, hex(&name), e)),
-                Ok(Err(err)) => Err(err),
-                Err(_) => Err(Error::Closed),
-            }
-        })
+        Handle::from_future(async move { receiver.await.unwrap_or(Err(Error::Closed)) })
     }
 }
 
@@ -907,10 +759,14 @@ mod tests {
         BLOB_PAGE_SIZE, Blob as _, Clock as _, IoBuf, IoBufMut, Runner as _, Spawner as _,
         Storage as _, Supervisor as _,
         buffer::paged::{CHECKSUM_SIZE, CacheRef, Writer},
-        iouring::{self, operation::tests::admitted},
+        iouring::{
+            self,
+            engine::request::IOVEC_BATCH_SIZE,
+            operation::tests::{admitted, close_current_worker},
+        },
         storage::{Header, Layout, shared, tests::run_storage_tests},
     };
-    use commonware_utils::{NZU16, NZUsize, channel::oneshot};
+    use commonware_utils::{NZU16, NZU32, NZUsize, channel::oneshot};
     use futures::TryStreamExt as _;
     use std::{
         collections::VecDeque,
@@ -918,7 +774,7 @@ mod tests {
         ffi::OsString,
         io::IoSlice,
         os::{
-            fd::{OwnedFd, RawFd},
+            fd::{AsRawFd as _, OwnedFd},
             unix::{
                 ffi::OsStringExt,
                 fs::{FileExt as _, OpenOptionsExt as _},
@@ -930,23 +786,6 @@ mod tests {
         thread,
         time::Duration,
     };
-
-    impl Shared {
-        /// Use `file` as the direct descriptor, returning its raw descriptor.
-        pub(crate) fn set_direct(&self, file: File) -> RawFd {
-            let fd = file.as_raw_fd();
-            assert!(
-                self.direct.set(Some(file)).is_ok(),
-                "the direct descriptor must not be set yet"
-            );
-            fd
-        }
-
-        /// Return the direct descriptor if it is open, without opening it.
-        pub(crate) fn direct_file(&self) -> Option<&File> {
-            self.direct.get().and_then(Option::as_ref)
-        }
-    }
 
     /// Distinguish temporary directories created within one test process.
     static NEXT_STORAGE_TEST_DIR: AtomicU64 = AtomicU64::new(0);
@@ -1057,6 +896,19 @@ mod tests {
             .await
             .unwrap();
         (blob, data)
+    }
+
+    /// A blob over a regular file opened read-only, whose truncation the kernel rejects with
+    /// `EINVAL` while its data syncs succeed.
+    fn read_only_blob(directory: &std::path::Path, pending: &Arc<Pending>) -> Blob {
+        let path = directory.join("read_only");
+        fs::write(&path, [0; 16]).unwrap();
+        Blob::new(
+            File::open(path).unwrap(),
+            Hold::acquire(directory).unwrap(),
+            Layout::V0.data_offset(),
+            pending.admit("partition", b"blob", false).unwrap().0,
+        )
     }
 
     /// A blob that holds back the results of its first batch read until a gate opens, after that
@@ -1172,8 +1024,31 @@ mod tests {
         iouring::Runner::default().start(|_| async move {
             assert!(matches!(
                 blob.write_at(0, buf, WriteOptions::default()).await,
-                Err(Error::WriteFailed)
+                Err(Error::Io(error)) if error.raw_os_error() == Some(libc::ENOSPC)
             ));
+        });
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn test_kernel_errors_keep_their_code() {
+        let directory = create_test_directory();
+        let hold = Hold::acquire(&directory).unwrap();
+        let pending = Arc::new(Pending::default());
+        let open = |file, name: &[u8]| {
+            Blob::new(
+                file,
+                hold.clone(),
+                0,
+                pending.admit("partition", name, false).unwrap().0,
+            )
+        };
+        let path = directory.join("file");
+        iouring::Runner::default().start(|_| async {
+            shared::check_kernel_errors(&path, IOVEC_BATCH_SIZE, open, |blob| {
+                (blob.shared.is_dirty(), blob.shared.retained_failure())
+            })
+            .await;
         });
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -1770,8 +1645,62 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.to_string(), "blob missing: partition/6d697373696e67");
 
+            // A removal that fails for another reason is not reported as a missing blob.
+            std::fs::create_dir(storage_directory.join("partition").join(hex(b"directory")))
+                .unwrap();
+            let err = storage
+                .remove("partition", Some(b"directory"))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Io(_)), "{err}");
+
             let _ = std::fs::remove_dir_all(&storage_directory);
         });
+    }
+
+    /// A blob removal releases the namespace lock before it closes the blob it unlinked, so
+    /// another thread's open and scan do not wait for that close.
+    #[test]
+    fn test_remove_releases_namespace_before_blob_closes() {
+        let (storage, storage_directory) = create_test_storage();
+        drop(futures::executor::block_on(storage.open("partition", b"blob")).unwrap());
+
+        // Hold the removal between releasing the lock and closing the blob.
+        let (mut entering, release) = storage.pending.pause_close();
+        let remover = thread::spawn({
+            let storage = storage.clone();
+            move || futures::executor::block_on(storage.remove("partition", Some(b"blob")))
+        });
+        while entering.try_recv().is_err() {
+            assert!(
+                !remover.is_finished(),
+                "removal must pause ahead of its close"
+            );
+            thread::yield_now();
+        }
+
+        // Another thread recreates the removed name and scans the partition while the blob is
+        // open.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let opener = thread::spawn({
+            let storage = storage.clone();
+            move || {
+                let opened = futures::executor::block_on(storage.open("partition", b"blob"));
+                let names = futures::executor::block_on(storage.scan("partition"));
+                tx.send((opened.unwrap().1, names.unwrap())).unwrap();
+            }
+        });
+        let (len, names) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the namespace must be free while the removed blob is open");
+        assert_eq!(len, 0);
+        assert_eq!(names, vec![b"blob".to_vec()]);
+        assert!(!remover.is_finished());
+        release.send(()).unwrap();
+        remover.join().unwrap().unwrap();
+        opener.join().unwrap();
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&storage_directory);
     }
 
     #[test]
@@ -1914,9 +1843,10 @@ mod tests {
                     // The physical offset must never become io_uring's current
                     // file-position sentinel, including writes needing restaging.
                     let offset = u64::MAX - blob.data_offset;
-                    blob.write_at(offset, IoBufs::default(), options)
-                        .await
-                        .unwrap();
+                    assert!(matches!(
+                        blob.write_at(offset, IoBufs::default(), options).await,
+                        Err(Error::OffsetOverflow)
+                    ));
                     let bufs = (0..chunks).map(|_| IoBuf::from(b"x")).collect::<IoBufs>();
                     assert!(matches!(
                         blob.write_at(offset, bufs, options).await,
@@ -1936,8 +1866,8 @@ mod tests {
                             ),
                             "physical={physical} chunks={chunks} options={options:?}"
                         );
-                        assert!(!blob.shared.tracker.is_dirty());
-                        assert!(blob.shared.tracker.failure().is_none());
+                        assert!(!blob.shared.is_dirty());
+                        assert!(blob.shared.retained_failure().is_none());
                     }
 
                     drop(blob);
@@ -1988,7 +1918,7 @@ mod tests {
             );
 
             // No uncached read opened the direct descriptor.
-            assert!(blob.shared.direct.get().is_none());
+            assert!(blob.shared.direct_slot_empty());
 
             drop(blob);
             drop(storage);
@@ -2024,7 +1954,7 @@ mod tests {
                     .await
                     .unwrap_err()
                     .to_string(),
-                "read failed"
+                "offset overflow"
             );
             assert_eq!(
                 blob.write_at(u64::MAX, b"x".to_vec(), WriteOptions::default())
@@ -2063,15 +1993,11 @@ mod tests {
     #[test]
     fn test_resize_reports_kernel_error() {
         iouring::Runner::default().start(|_| async {
-            // Verify resize preserves its storage-specific wrapper when the
-            // underlying descriptor is a socket rather than a regular file.
+            // Verify resize preserves its storage-specific wrapper and the kernel's errno when
+            // the underlying descriptor is a socket rather than a regular file.
             let storage_directory = create_test_directory();
             let (socket, _peer) = UnixStream::pair().unwrap();
             let file = File::from(OwnedFd::from(socket));
-
-            // `set_len` on a socket-backed file descriptor should fail in the
-            // kernel, letting the wrapper expose `BlobResizeFailed`.
-
             let blob = Blob::new(
                 file,
                 Hold::acquire(&storage_directory).unwrap(),
@@ -2081,44 +2007,221 @@ mod tests {
                     .unwrap()
                     .0,
             );
-            let err = blob
-                .resize(0)
-                .await
-                .expect_err("resize should fail on a socket fd");
-            assert!(err.to_string().starts_with(&format!(
-                "blob resize failed: partition/{} error:",
-                hex(b"blob")
-            )));
+
+            // A length the file cannot represent fails before the kernel, without recording a
+            // mutation.
+            let limit = i64::MAX as u64 - blob.data_offset;
+            for len in [limit + 1, u64::MAX] {
+                assert!(matches!(blob.resize(len).await, Err(Error::OffsetOverflow)));
+            }
+            assert!(!blob.shared.is_dirty());
+
+            // Truncating a socket-backed file descriptor fails in the kernel, including at the
+            // largest representable length, letting the wrapper expose `BlobResizeFailed`.
+            for len in [limit, 0] {
+                let err = blob
+                    .resize(len)
+                    .await
+                    .expect_err("resize should fail on a socket fd");
+                assert!(err.to_string().starts_with(&format!(
+                    "blob resize failed: partition/{} error:",
+                    hex(b"blob")
+                )));
+                assert!(matches!(
+                    &err,
+                    Error::BlobResizeFailed(_, _, error)
+                        if error.raw_os_error() == Some(libc::EINVAL)
+                ));
+            }
+            assert!(blob.shared.is_dirty());
 
             let _ = std::fs::remove_dir_all(&storage_directory);
         });
     }
 
+    /// A failed resize leaves its mutation uncovered without poisoning the open, whether it is
+    /// awaited, orphaned, or rejected by a closing worker. Later barriers still run and succeed,
+    /// and the next open of the name is admitted to flush the debt.
+    #[test]
+    fn test_resize_failure_leaves_debt() {
+        // Awaited: every later barrier reaches the kernel and succeeds, and none covers the
+        // failed mutation.
+        iouring::Runner::default().start(|_| async {
+            let directory = create_test_directory();
+            let pending = Arc::new(Pending::default());
+            let blob = read_only_blob(&directory, &pending);
+            assert!(matches!(
+                blob.resize(0).await,
+                Err(Error::BlobResizeFailed(_, _, error))
+                    if error.raw_os_error() == Some(libc::EINVAL)
+            ));
+            assert!(blob.shared.is_dirty());
+            assert!(blob.shared.retained_failure().is_none());
+            blob.sync().await.unwrap();
+            blob.start_sync().await.await.unwrap();
+            assert_eq!(blob.shared.skipped_syncs(), 0);
+            assert!(blob.shared.is_dirty());
+            drop(blob);
+            let _ = std::fs::remove_dir_all(&directory);
+        });
+
+        // Orphaned: the ring settles the failure at its CQE, and the name keeps only the debt.
+        let directory = create_test_directory();
+        let pending = Arc::new(Pending::default());
+        let blob = read_only_blob(&directory, &pending);
+        iouring::Runner::default().start(|_| async move {
+            let mut resize = Box::pin(blob.resize(0));
+            assert!(futures::poll!(resize.as_mut()).is_pending());
+            drop(resize);
+            drop(blob);
+        });
+        assert!(pending.owes("partition", b"blob"));
+        assert!(pending.admit("partition", b"blob", true).is_ok());
+        std::fs::remove_dir_all(directory).unwrap();
+
+        // A worker that closed before accepting the resize leaves the file unchanged and the
+        // mutation uncovered.
+        iouring::Runner::default().start(|_| async {
+            let (storage, directory) = create_test_storage();
+            let (blob, _) = storage.open("partition", b"rejected").await.unwrap();
+            let path = directory.join("partition").join(hex(b"rejected"));
+            let raw = fs::metadata(&path).unwrap().len();
+            close_current_worker();
+            assert!(matches!(
+                blob.resize(5).await,
+                Err(Error::BlobResizeFailed(..))
+            ));
+            assert_eq!(fs::metadata(&path).unwrap().len(), raw);
+            assert!(blob.shared.is_dirty());
+            assert_eq!(blob.shared.begin_sync(), 0);
+            assert!(blob.shared.retained_failure().is_none());
+            drop(blob);
+            drop(storage);
+            fs::remove_dir_all(directory).unwrap();
+        });
+    }
+
+    /// Resizes dropped by their caller before any driver service finish at shutdown in
+    /// registration order, including those queued behind a full ring, and keep the file and
+    /// directory hold until they do.
+    #[test]
+    fn test_orphaned_resize_finishes_at_shutdown() {
+        let (storage, directory) = create_test_storage();
+        let (blob, _) =
+            futures::executor::block_on(storage.open("partition", b"orphaned")).unwrap();
+        let raw = blob.data_offset;
+        drop(storage);
+        let contender = File::options()
+            .write(true)
+            .open(directory.join(".hold"))
+            .unwrap();
+
+        iouring::Runner::new(
+            iouring::Config::default()
+                .with_ring_size(NZU32!(1))
+                .with_storage_queue_depth(NZU32!(1)),
+        )
+        .start(|_| async {
+            // With a ring of one, each resize waits for the one before it to complete.
+            let mut resizes = Vec::new();
+            for len in [50, 100, 7] {
+                let mut resize = Box::pin(blob.resize(len));
+                assert!(futures::poll!(resize.as_mut()).is_pending());
+                resizes.push(resize);
+            }
+            drop(resizes);
+            drop(blob);
+            assert!(matches!(
+                contender.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+        });
+
+        // The runner returned, so the orphaned resizes landed in order and released their hold.
+        contender
+            .try_lock()
+            .expect("retired request must release its hold");
+        let path = directory.join("partition").join(hex(b"orphaned"));
+        assert_eq!(fs::metadata(path).unwrap().len(), raw + 7);
+        drop(contender);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    /// The first poll of a resize registers it without truncating inline. A barrier covers only
+    /// the resizes that completed before it began, whether the resize is awaited first or still
+    /// pending when the barrier is issued.
+    #[test]
+    fn test_resize_sync_ordering() {
+        iouring::Runner::default().start(|_| async {
+            let (storage, directory) = create_test_storage();
+            let (blob, _) = storage.open("partition", b"ordering").await.unwrap();
+            let path = directory.join("partition").join(hex(b"ordering"));
+            let raw = fs::metadata(&path).unwrap().len();
+
+            // The first poll leaves the file unchanged, and the resize lands once awaited, here
+            // past 32-bit offsets.
+            let mut resize = Box::pin(blob.resize(5 << 30));
+            assert!(futures::poll!(resize.as_mut()).is_pending());
+            assert_eq!(fs::metadata(&path).unwrap().len(), raw);
+            resize.await.unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().len(), raw + (5 << 30));
+
+            // A completed resize is covered by the next barrier, which is not skipped.
+            assert!(blob.shared.is_dirty());
+            blob.sync().await.unwrap();
+            assert!(!blob.shared.is_dirty());
+            assert_eq!(blob.shared.skipped_syncs(), 0);
+
+            // A barrier issued while a resize is registered but uncompleted cannot credit it.
+            let (resized, synced) = futures::join!(blob.resize(20), blob.sync());
+            resized.unwrap();
+            synced.unwrap();
+            assert!(blob.shared.is_dirty());
+            blob.sync().await.unwrap();
+            assert!(!blob.shared.is_dirty());
+            assert_eq!(blob.shared.skipped_syncs(), 0);
+
+            // Clean again, so the next barrier is skipped.
+            blob.sync().await.unwrap();
+            assert_eq!(blob.shared.skipped_syncs(), 1);
+            drop(blob);
+            drop(storage);
+            fs::remove_dir_all(directory).unwrap();
+        });
+    }
+
     #[test]
     fn test_pending_blob_operations_observe_worker_closure() {
-        let (read, write, sync, directory) = iouring::Runner::default().start(|_| async {
-            let (storage, directory) = create_test_storage();
-            let (blob, _) = storage.open("partition", b"closed").await.unwrap();
-            let blob = Arc::new(blob);
-            let reader = Arc::clone(&blob);
-            let writer = Arc::clone(&blob);
-            let mut read =
-                Box::pin(async move { reader.read_at(0, 1, ReadOptions::default()).await });
-            let mut write =
-                Box::pin(async move { writer.write_at(0, b"x", WriteOptions::default()).await });
+        let (blob, read, write, sync, resize, directory) =
+            iouring::Runner::default().start(|_| async {
+                let (storage, directory) = create_test_storage();
+                let (blob, _) = storage.open("partition", b"closed").await.unwrap();
+                let blob = Arc::new(blob);
+                let reader = Arc::clone(&blob);
+                let writer = Arc::clone(&blob);
+                let syncer = Arc::clone(&blob);
+                let resizer = Arc::clone(&blob);
+                let mut read =
+                    Box::pin(async move { reader.read_at(0, 1, ReadOptions::default()).await });
+                let mut write =
+                    Box::pin(
+                        async move { writer.write_at(0, b"x", WriteOptions::default()).await },
+                    );
 
-            // Record an uncovered mutation so the sync reaches the ring.
-            blob.shared.tracker.write();
-            let mut sync = Box::pin(async move { blob.sync().await });
+                // Record an uncovered mutation so the sync reaches the ring.
+                blob.shared.record_mutation();
+                let mut sync = Box::pin(async move { syncer.sync().await });
+                let mut resize = Box::pin(async move { resizer.resize(5).await });
 
-            // Register each operation before allowing worker shutdown. Keeping
-            // these futures tests closure of their original worker identity.
-            assert!(futures::poll!(read.as_mut()).is_pending());
-            assert!(futures::poll!(write.as_mut()).is_pending());
-            assert!(futures::poll!(sync.as_mut()).is_pending());
+                // Register each operation before allowing worker shutdown. Keeping
+                // these futures tests closure of their original worker identity.
+                assert!(futures::poll!(read.as_mut()).is_pending());
+                assert!(futures::poll!(write.as_mut()).is_pending());
+                assert!(futures::poll!(sync.as_mut()).is_pending());
+                assert!(futures::poll!(resize.as_mut()).is_pending());
 
-            (read, write, sync, directory)
-        });
+                (blob, read, write, sync, resize, directory)
+            });
 
         assert!(matches!(
             futures::executor::block_on(read),
@@ -2132,16 +2235,27 @@ mod tests {
             futures::executor::block_on(sync),
             Err(Error::BlobSyncFailed(..))
         ));
+        assert!(matches!(
+            futures::executor::block_on(resize),
+            Err(Error::BlobResizeFailed(..))
+        ));
+
+        // The write and the resize finished at shutdown, each completion counted once, and the
+        // failures the callers saw poisoned nothing.
+        let path = directory.join("partition").join(hex(b"closed"));
+        assert_eq!(fs::metadata(path).unwrap().len(), blob.data_offset + 5);
+        assert_eq!(blob.shared.begin_sync(), 2);
+        assert!(blob.shared.retained_failure().is_none());
+        drop(blob);
         std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn test_queued_write_and_start_sync_finish_through_shutdown() {
         let (blob, handle, directory) = iouring::Runner::new(
-            iouring::Config::default().with_ring_config(iouring::RingConfig {
-                size: 1,
-                ..Default::default()
-            }),
+            iouring::Config::default()
+                .with_ring_size(NZU32!(1))
+                .with_storage_queue_depth(NZU32!(1)),
         )
         .start(|_| async {
             let (storage, directory) = create_test_storage();
@@ -2190,7 +2304,7 @@ mod tests {
 
                 // A clean open skips the sync, so record an uncovered mutation first. Syncing
                 // a socket then reaches the kernel and fails through the adapter.
-                blob.shared.tracker.write();
+                blob.shared.record_mutation();
                 let result = if detached {
                     blob.start_sync().await.await
                 } else {
@@ -2318,7 +2432,7 @@ mod tests {
 
             assert!(matches!(
                 storage.scan("partition").await,
-                Err(Error::ReadFailed)
+                Err(Error::Io(error)) if error.kind() == ErrorKind::NotADirectory
             ));
             assert!(matches!(
                 storage.scan("missing").await,
@@ -2340,6 +2454,13 @@ mod tests {
         });
     }
 
+    /// Wait until every request on the blob's open has retired its file reference.
+    async fn retired(blob: &Blob) {
+        while Arc::strong_count(&blob.shared) > 1 {
+            crate::utils::reschedule().await;
+        }
+    }
+
     /// Wait until every settling open has published its outcome.
     async fn settle(pending: &Pending) {
         while pending.outstanding() > 0 {
@@ -2358,57 +2479,89 @@ mod tests {
     }
 
     #[test]
-    fn test_durable_writes_need_no_reopen_sync() {
+    fn test_failed_creation_over_torn_header_recreates() {
         iouring::Runner::default().start(|_| async {
             let (storage, storage_directory) = create_test_storage();
-            shared::check_sync_writes(&storage, &storage.pending).await;
+            shared::check_failed_creation_over_torn_header(&storage, &storage.pending).await;
             drop(storage);
             let _ = std::fs::remove_dir_all(storage_directory);
         });
     }
 
-    /// A durable write that fails after its caller stopped waiting dirties the open. A fused
-    /// write also poisons it, since its failure may have consumed the kernel's writeback error,
-    /// so its name retains the failure until removed or recreated. A batched write that fails
-    /// before its trailing sync only leaves the open dirty.
     #[test]
-    fn test_orphaned_failed_durable_write_poisons_the_open() {
-        // One batch fuses the sync into the write. More batches end in a trailing sync.
-        for chunks in [1, IOVEC_BATCH_SIZE + 1] {
+    fn test_durable_writes_need_no_reopen_sync() {
+        iouring::Runner::default().start(|_| async {
+            let (storage, storage_directory) = create_test_storage();
+            // A SYNC write ends in a whole-file data sync, which also covers an earlier plain write.
+            shared::check_sync_writes(&storage, &storage.pending, false).await;
+            drop(storage);
+            let _ = std::fs::remove_dir_all(storage_directory);
+        });
+    }
+
+    /// A failed durable write poisons the open in either phase, including when shutdown
+    /// finishes the request after its caller stopped waiting. A failed write reports the
+    /// kernel's error as is, and a failed data sync reports it as `BlobSyncFailed`. Later
+    /// durability requests and the next open return the retained failure.
+    #[test]
+    fn test_failed_durable_write_poisons_the_open() {
+        for (write_fails, orphan) in [(true, false), (true, true), (false, false), (false, true)] {
             let directory = create_test_directory();
-            let path = directory.join("readonly");
-            fs::write(&path, b"").unwrap();
             let hold = Hold::acquire(&directory).unwrap();
             let pending = Arc::new(Pending::default());
+
+            // A read-only descriptor fails the write. The null device accepts positioned
+            // writes and rejects the data sync.
+            let (file, code) = if write_fails {
+                let path = directory.join("readonly");
+                fs::write(&path, b"").unwrap();
+                (File::options().read(true).open(&path).unwrap(), libc::EBADF)
+            } else {
+                let file = File::options().write(true).open("/dev/null").unwrap();
+                (file, libc::EINVAL)
+            };
             let blob = Blob::new(
-                File::options().read(true).open(&path).unwrap(),
+                file,
                 hold,
                 0,
-                pending.admit("partition", b"readonly", false).unwrap().0,
+                pending.admit("partition", b"blob", false).unwrap().0,
             );
+            let retained = move |result: Result<(), Error>| {
+                matches!(
+                    result,
+                    Err(Error::BlobSyncFailed(partition, name, error))
+                        if partition == "partition"
+                            && name == hex(b"blob")
+                            && error.raw_os_error() == Some(code)
+                )
+            };
 
             iouring::Runner::default().start(|_| async move {
-                let bufs = IoBufs::from((0..chunks).map(|_| IoBuf::from(b"x")).collect::<Vec<_>>());
-                let mut write = Box::pin(blob.write_at(0, bufs, WriteOptions::SYNC));
-                assert!(futures::poll!(write.as_mut()).is_pending());
-                drop(write);
+                let mut write = Box::pin(blob.write_at(0, b"x", WriteOptions::SYNC));
+                if orphan {
+                    assert!(futures::poll!(write.as_mut()).is_pending());
+                    drop(write);
+                } else {
+                    let result = write.await;
+                    if write_fails {
+                        assert!(matches!(result, Err(Error::Io(error))
+                            if error.raw_os_error() == Some(code)));
+                    } else {
+                        assert!(retained(result));
+                    }
+                    assert!(retained(blob.sync().await));
+                    assert!(retained(blob.write_at(0, b"y", WriteOptions::SYNC).await));
+                }
                 drop(blob);
             });
 
-            // The write failed against the read-only descriptor after its caller left, so the
-            // retired request left the name dirty, and poisoned when the sync was fused.
-            assert!(pending.owes("partition", b"readonly"), "chunks={chunks}");
-            let admitted = pending.admit("partition", b"readonly", true);
-            if chunks == 1 {
-                assert!(
-                    matches!(admitted, Err(Error::BlobSyncFailed(_, _, error))
-                        if error.raw_os_error() == Some(libc::EBADF)),
-                    "chunks={chunks}"
-                );
-            } else {
-                let (_, wait, owed) = admitted.unwrap();
-                assert!(wait.is_none() && owed, "chunks={chunks}");
-            }
+            // The retired request left the name dirty and poisoned.
+            let case = format!("write_fails={write_fails} orphan={orphan}");
+            assert!(pending.owes("partition", b"blob"), "{case}");
+            assert!(
+                retained(pending.admit("partition", b"blob", true).map(|_| ())),
+                "{case}"
+            );
             std::fs::remove_dir_all(directory).unwrap();
         }
     }
@@ -2418,6 +2571,16 @@ mod tests {
         iouring::Runner::default().start(|_| async {
             let (storage, storage_directory) = create_test_storage();
             shared::check_orphaned_write(&storage).await;
+            drop(storage);
+            let _ = std::fs::remove_dir_all(storage_directory);
+        });
+    }
+
+    #[test]
+    fn test_orphaned_resize_lands_before_reopen() {
+        iouring::Runner::default().start(|_| async {
+            let (storage, storage_directory) = create_test_storage();
+            shared::check_orphaned_resize(&storage).await;
             drop(storage);
             let _ = std::fs::remove_dir_all(storage_directory);
         });
@@ -2486,23 +2649,16 @@ mod tests {
         });
     }
 
-    /// Only a multi-batch durable write covers the plain writes before it.
+    /// A durable write's whole-file sync covers the plain writes before it, also when the write
+    /// spans several batches or carries the cache hint. An empty durable write issues no sync.
     #[test]
-    fn test_multibatch_durable_write_covers_prior_mutations() {
+    fn test_durable_write_covers_prior_mutations() {
         iouring::Runner::default().start(|_| async {
             let (storage, storage_directory) = create_test_storage();
-            for (case, (chunks, options, later_plain, expected)) in [
-                (1025, WriteOptions::SYNC, false, 0),
-                (
-                    1025,
-                    WriteOptions::SYNC | WriteOptions::DONT_CACHE,
-                    false,
-                    0,
-                ),
-                (1024, WriteOptions::SYNC, false, 1),
-                (0, WriteOptions::SYNC, false, 1),
-                (1025, WriteOptions::default(), false, 1),
-                (1025, WriteOptions::SYNC, true, 1),
+            for (case, (chunks, options, expected)) in [
+                (IOVEC_BATCH_SIZE + 1, WriteOptions::SYNC, 0),
+                (1, WriteOptions::SYNC | WriteOptions::DONT_CACHE, 0),
+                (0, WriteOptions::SYNC, 1),
             ]
             .into_iter()
             .enumerate()
@@ -2517,11 +2673,6 @@ mod tests {
                     bufs.append(IoBuf::from(vec![7u8]));
                 }
                 blob.write_at(6, bufs, options).await.unwrap();
-                if later_plain {
-                    blob.write_at(0, b"suffix", WriteOptions::default())
-                        .await
-                        .unwrap();
-                }
                 drop(blob);
                 let (blob, size) = storage.open("large_durable", &[case as u8]).await.unwrap();
                 assert_eq!(
@@ -2529,16 +2680,13 @@ mod tests {
                     expected,
                     "case={case}"
                 );
-                assert_eq!(size, 6 + chunks);
+                assert_eq!(size, 6 + chunks as u64);
                 let actual = blob
                     .read_at(0, size as usize, ReadOptions::default())
                     .await
                     .unwrap()
                     .coalesce();
-                assert_eq!(
-                    &actual.as_ref()[..6],
-                    if later_plain { b"suffix" } else { b"prefix" }
-                );
+                assert_eq!(&actual.as_ref()[..6], b"prefix");
                 assert!(actual.as_ref()[6..].iter().all(|byte| *byte == 7));
                 drop(blob);
             }
@@ -2547,51 +2695,51 @@ mod tests {
         });
     }
 
-    /// A multi-batch durable write credits the plain writes before it when its trailing sync
-    /// completes, not when its caller resumes. A dropped caller leaves no debt, and a failure
-    /// retained after completion does not fail the finished write.
+    /// A durable write credits the plain writes before it when its sync completes, not when
+    /// its caller resumes. A caller that stopped waiting leaves no debt, and a failure retained
+    /// after completion does not fail the finished write.
     #[test]
-    fn test_trailing_sync_credits_at_completion() {
+    fn test_durable_write_credits_at_completion() {
         iouring::Runner::default().start(|_| async {
             let (storage, storage_directory) = create_test_storage();
             for orphan in [true, false] {
                 let name = [u8::from(orphan)];
-                let (blob, _) = storage.open("trailing_credit", &name).await.unwrap();
+                let (blob, _) = storage.open("durable_credit", &name).await.unwrap();
                 blob.write_at(0, b"prefix", WriteOptions::default())
                     .await
                     .unwrap();
+                assert!(blob.shared.is_dirty());
 
-                // Submit a write spanning more than one iovec batch, then wait for the request
-                // to retire its file reference without polling the caller again.
-                let bufs = (0..IOVEC_BATCH_SIZE + 1)
-                    .map(|_| IoBuf::from(b"x"))
-                    .collect::<IoBufs>();
-                let mut write = Box::pin(blob.write_at(6, bufs, WriteOptions::SYNC));
+                // Submit the write, then wait for the request to retire its file reference. An
+                // orphaned caller stops waiting once the write is queued, and the other is not
+                // polled again.
+                let mut write = Box::pin(blob.write_at(6, b"x", WriteOptions::SYNC));
                 assert!(futures::poll!(write.as_mut()).is_pending());
-                while Arc::strong_count(&blob.shared) > 1 {
-                    crate::utils::reschedule().await;
-                }
-                assert!(!blob.shared.tracker.is_dirty());
-
                 if orphan {
-                    // The dropped caller leaves nothing for the next open to flush.
                     drop(write);
+                    retired(&blob).await;
+                    assert!(!blob.shared.is_dirty());
+
+                    // The orphaned write leaves nothing for the next open to flush.
                     drop(blob);
                     settle(&storage.pending).await;
-                    assert!(!storage.pending.owes("trailing_credit", &name));
+                    assert!(!storage.pending.owes("durable_credit", &name));
                     let completions = storage.pending.completions();
-                    drop(storage.open("trailing_credit", &name).await.unwrap());
+                    drop(storage.open("durable_credit", &name).await.unwrap());
                     assert_eq!(storage.pending.completions(), completions);
                 } else {
+                    retired(&blob).await;
+                    assert!(!blob.shared.is_dirty());
+
                     // A later barrier's failure does not fail the finished write. Later
                     // durability claims still observe it.
-                    blob.shared.tracker.poison(&Error::Closed);
+                    blob.shared.poison(&Error::Closed);
                     write.await.unwrap();
                     assert!(matches!(blob.sync().await, Err(Error::Closed)));
                     drop(blob);
                 }
             }
-            storage.remove("trailing_credit", None).await.unwrap();
+            storage.remove("durable_credit", None).await.unwrap();
             drop(storage);
             let _ = std::fs::remove_dir_all(storage_directory);
         });
@@ -2762,19 +2910,19 @@ mod tests {
             let (blob, _) = storage.open("partition", b"clean").await.unwrap();
             blob.sync().await.unwrap();
             blob.start_sync().await.await.unwrap();
-            assert_eq!(blob.shared.tracker.skipped(), 2);
+            assert_eq!(blob.shared.skipped_syncs(), 2);
 
             // A mutation makes the next sync real, and only the next one.
             blob.write_at(0, b"hello", WriteOptions::default())
                 .await
                 .unwrap();
             blob.sync().await.unwrap();
-            assert_eq!(blob.shared.tracker.skipped(), 2);
+            assert_eq!(blob.shared.skipped_syncs(), 2);
             blob.sync().await.unwrap();
             blob.resize(3).await.unwrap();
             blob.start_sync().await.await.unwrap();
             blob.start_sync().await.await.unwrap();
-            assert_eq!(blob.shared.tracker.skipped(), 4);
+            assert_eq!(blob.shared.skipped_syncs(), 4);
             drop(blob);
             settle(&storage.pending).await;
             assert!(!storage.pending.owes("partition", b"clean"));
@@ -2789,14 +2937,14 @@ mod tests {
             let (storage, directory) = create_test_storage();
             let (blob, _) = storage.open("gate", b"first").await.unwrap();
             let (unrelated, _) = storage.open("gate", b"second").await.unwrap();
-            let permit = blob.shared.durability.try_lock().unwrap();
+            let permit = blob.shared.gate().try_lock().unwrap();
 
-            // A fused write leaves the tracker clean until its terminal result.
+            // A durable write leaves the open clean until its terminal result.
             let mut durable = Box::pin(blob.write_at(0, b"durable", WriteOptions::SYNC));
             assert!(futures::poll!(durable.as_mut()).is_pending());
-            assert!(!blob.shared.tracker.is_dirty());
+            assert!(!blob.shared.is_dirty());
 
-            // Clean syncs owe no barrier for the unfinished fused write.
+            // Clean syncs owe no barrier for the unfinished durable write.
             let mut clean = Box::pin(async {
                 blob.sync().await?;
                 blob.start_sync().await.await
@@ -2811,7 +2959,7 @@ mod tests {
             blob.write_at(7, b"plain", WriteOptions::default())
                 .await
                 .unwrap();
-            assert!(blob.shared.tracker.is_dirty());
+            assert!(blob.shared.is_dirty());
 
             // start_sync must transfer ownership on its first poll, even while
             // another durability decision for this open owns the permit.
@@ -2849,17 +2997,14 @@ mod tests {
             let (storage, directory) = create_test_storage();
             for remove_name in [true, false] {
                 let (old, _) = storage.open("recreated_gate", b"blob").await.unwrap();
-                let permit = old.shared.durability.try_lock().unwrap();
+                let permit = old.shared.gate().try_lock().unwrap();
                 storage
                     .remove("recreated_gate", remove_name.then_some(b"blob".as_slice()))
                     .await
                     .unwrap();
                 let (current, len) = storage.open("recreated_gate", b"blob").await.unwrap();
                 assert_eq!(len, 0);
-                assert!(!Arc::ptr_eq(
-                    &old.shared.durability,
-                    &current.shared.durability
-                ));
+                assert!(!Arc::ptr_eq(old.shared.gate(), current.shared.gate()));
                 current
                     .write_at(0, b"new", WriteOptions::SYNC)
                     .await
@@ -2918,9 +3063,12 @@ mod tests {
                 .unwrap();
 
             *storage.pending.test.fail_flush.lock() = Some(Error::WriteFailed);
-            assert!(matches!(blob.shared.complete(), Err(Error::WriteFailed)));
             assert!(matches!(
-                blob.shared.tracker.failure(),
+                blob.shared.complete_for_test(),
+                Err(Error::WriteFailed)
+            ));
+            assert!(matches!(
+                blob.shared.retained_failure(),
                 Some(Error::WriteFailed)
             ));
             assert!(matches!(blob.sync().await, Err(Error::WriteFailed)));
@@ -3306,9 +3454,10 @@ mod tests {
         }
     }
 
-    /// A batch maps its ranges to physical ones. A range whose physical offset or end overflows,
-    /// or that no buffer can hold, fails the batch before any read is registered, and a single
-    /// read of such a range fails the same way, cached or not.
+    /// A batch maps its ranges to physical ones. A range whose physical offset overflows, whose
+    /// nonempty physical end exceeds `i64::MAX`, or that no buffer can hold, fails the batch
+    /// before any read is registered, and a single read of such a range fails the same way,
+    /// cached or not.
     #[test]
     fn test_read_many_reports_unservable_range() {
         let (storage, directory) = create_test_storage();
@@ -3319,18 +3468,23 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Every range up to the largest representable end is valid, empty or not.
+            // A nonempty range can end at the signed limit. An empty one can start at u64::MAX.
             let data_offset = blob.data_offset;
             assert!(data_offset > 0);
+            let last = i64::MAX as u64;
             assert_eq!(
-                blob.physical_ranges(&[(0, 4096), (7, 0), (u64::MAX - data_offset - 1, 1)])
-                    .unwrap(),
-                [(data_offset, 4096), (data_offset + 7, 0), (u64::MAX - 1, 1)]
+                blob.physical_ranges(&[
+                    (0, 4096),
+                    (u64::MAX - data_offset, 0),
+                    (last - data_offset - 1, 1)
+                ])
+                .unwrap(),
+                [(data_offset, 4096), (u64::MAX, 0), (last - 1, 1)]
             );
 
-            // A physical offset or end past u64::MAX, or a length no buffer can hold, fails the
-            // mapping.
+            // An unrepresentable range or a length no buffer can hold fails the mapping.
             for ranges in [
+                vec![(0, 1), (last - data_offset, 1)],
                 vec![(0, 1), (u64::MAX, 1)],
                 vec![(0, 1), (u64::MAX - data_offset - 100, 101)],
                 vec![(0, isize::MAX as usize + 1)],
@@ -3470,7 +3624,7 @@ mod tests {
             // Simulate the filesystem rejecting direct I/O after a stream was constructed. That
             // stream reads buffered too.
             let early = blob.read_many(&ranges, ReadOptions::DONT_CACHE);
-            assert!(blob.shared.direct.set(None).is_ok());
+            blob.shared.set_direct_slot(None);
             check_indexed(&data, &ranges, early.try_collect().await.unwrap());
 
             // Later batches read buffered too, and never open a direct descriptor.
@@ -3559,7 +3713,7 @@ mod tests {
                 blob.write_at(0, data.clone(), WriteOptions::default())
                     .await
                     .unwrap();
-                assert!(blob.shared.direct.set(direct).is_ok());
+                blob.shared.set_direct_slot(direct);
 
                 // read_at and read_at_buf return the open's own bytes, in the caller's buffer
                 // for read_at_buf.
@@ -3600,10 +3754,7 @@ mod tests {
     #[rstest::rstest]
     fn test_read_many_serves_more_ranges_than_the_ring_holds(#[values(1, 2, 128)] size: u32) {
         // Every ring size here holds fewer entries than the batch has ranges.
-        let config = iouring::Config::default().with_ring_config(iouring::RingConfig {
-            size,
-            ..Default::default()
-        });
+        let config = iouring::Config::default().with_ring_size(NZU32!(size));
         iouring::Runner::new(config).start(|context| async move {
             // Sixteen 2048-byte chunks, read as 257 ranges cycling through them.
             let data: Vec<u8> = (0..16 * 2048).map(|i| (i % 251) as u8).collect();

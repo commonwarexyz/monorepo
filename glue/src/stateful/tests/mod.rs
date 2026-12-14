@@ -1,7 +1,9 @@
 //! E2E tests for `stateful`
 
 use self::{
-    common::{EPOCH_LENGTH, IO_BUFFER_SIZE, PAGE_CACHE_SIZE, PAGE_SIZE, archive_config},
+    common::{
+        EPOCH_LENGTH, IO_BUFFER_SIZE, PAGE_CACHE_SIZE, PAGE_SIZE, archive_config, stable_leaders,
+    },
     mocks::digested,
     multi_db_app::{
         App as MultiApp, Block as MultiBlock, MultiDatabaseSet, MultiDbEngine, QmdbB,
@@ -26,22 +28,22 @@ use crate::{
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Application as _, CertifiableAutomaton as _, Reporter,
-    marshal::{
-        self,
-        ancestry::{self, Ancestry},
-        core::Actor as MarshalActor,
-        resolver::handler,
-        standard::{Deferred, Standard},
-    },
     simplex::{
+        elector::RoundRobin,
+        marshal::{
+            self,
+            ancestry::{self, Ancestry},
+            core::Actor as MarshalActor,
+            resolver::handler,
+            standard::{Deferred, Standard},
+        },
         mocks::scheme as scheme_mocks,
         types::{Activity, Context},
     },
     types::{Epoch, FixedEpocher, Height, Round, View, ViewDelta},
 };
 use commonware_cryptography::{
-    Digested, Digestible as _, PublicKey, Signer as _, certificate::ConstantProvider, ed25519,
-    sha256,
+    Digested, Digestible as _, Signer as _, certificate::ConstantProvider, ed25519, sha256,
 };
 use commonware_macros::{select, test_group, test_traced};
 use commonware_p2p::simulated::Link;
@@ -62,7 +64,7 @@ use commonware_storage::{
     },
 };
 use commonware_utils::{
-    Acknowledgement as _, NZU64, NZUsize,
+    Acknowledgement as _, Array, NZU64, NZUsize,
     acknowledgement::Exact,
     channel::{mpsc, oneshot},
     non_empty_range, probability,
@@ -72,6 +74,7 @@ use properties::{
     BlockAgreementAtHeight, CrashDuringStateSyncRecovery, LateJoinerStateSyncHandoff,
     MarshalPrunedBelow, QmdbPruned,
 };
+use rstest::rstest;
 use std::{
     collections::VecDeque,
     convert::Infallible,
@@ -93,131 +96,243 @@ mod single_db_app;
 
 const NUM_VALIDATORS: u32 = 5;
 
-fn delay_first<P: PublicKey>(participants: &[P], view: u64) -> Crash<P> {
+fn delay_first<N: Array>(participants: &[N], view: u64) -> Crash<N> {
     Crash::DelayRound {
         participants: vec![participants[0].clone()],
         round: Round::new(Epoch::zero(), View::new(view)),
     }
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
-fn all_validators_finalize_and_commit() {
-    run_finalize(SingleDbEngine::new(NUM_VALIDATORS));
-    run_finalize(MultiDbEngine::new(NUM_VALIDATORS));
+fn all_validators_finalize_and_commit(
+    #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
+) {
+    run_finalize(SingleDbEngine::new(NUM_VALIDATORS).with_elector(elector.clone()));
+    run_finalize(MultiDbEngine::new(NUM_VALIDATORS).with_elector(elector));
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
-fn all_validators_finalize_and_commit_with_storage_faults() {
-    run_finalize_with_storage_faults(SingleDbEngine::new(NUM_VALIDATORS));
-    run_finalize_with_storage_faults(MultiDbEngine::new(NUM_VALIDATORS));
+fn all_validators_finalize_and_commit_with_storage_faults(
+    #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
+) {
+    run_finalize_with_storage_faults(
+        SingleDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector.clone())
+            .with_restart_retention(),
+    );
+    run_finalize_with_storage_faults(
+        MultiDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector)
+            .with_restart_retention(),
+    );
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
-fn deterministic_across_seeds() {
-    run_determinism(SingleDbEngine::new(NUM_VALIDATORS));
-    run_determinism(MultiDbEngine::new(NUM_VALIDATORS));
+fn deterministic_across_seeds(
+    #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
+) {
+    run_determinism(SingleDbEngine::new(NUM_VALIDATORS).with_elector(elector.clone()));
+    run_determinism(MultiDbEngine::new(NUM_VALIDATORS).with_elector(elector));
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
-fn crash_and_restart_one_validator() {
-    run_crash_restart(SingleDbEngine::new(NUM_VALIDATORS));
-    run_crash_restart(MultiDbEngine::new(NUM_VALIDATORS));
+fn crash_and_restart_one_validator(
+    #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
+) {
+    run_crash_restart(
+        SingleDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector.clone())
+            .with_restart_retention(),
+    );
+    run_crash_restart(
+        MultiDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector)
+            .with_restart_retention(),
+    );
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
-fn pruning_bounds_finalized_history() {
-    run_pruning(SingleDbEngine::new(NUM_VALIDATORS));
-    run_pruning(MultiDbEngine::new(NUM_VALIDATORS));
+fn pruning_bounds_finalized_history(
+    #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
+) {
+    run_pruning(SingleDbEngine::new(NUM_VALIDATORS).with_elector(elector.clone()));
+    run_pruning(MultiDbEngine::new(NUM_VALIDATORS).with_elector(elector));
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
-fn delayed_start_one_validator() {
-    run_delayed_start(SingleDbEngine::new(NUM_VALIDATORS));
-    run_delayed_start(MultiDbEngine::new(NUM_VALIDATORS));
+fn delayed_start_one_validator(
+    #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
+) {
+    run_delayed_start(SingleDbEngine::new(NUM_VALIDATORS).with_elector(elector.clone()));
+    run_delayed_start(MultiDbEngine::new(NUM_VALIDATORS).with_elector(elector));
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
-fn state_sync_hands_off_to_marshal() {
-    run_state_sync(SingleDbEngine::new(NUM_VALIDATORS).with_state_sync());
-    run_state_sync(MultiDbEngine::new(NUM_VALIDATORS).with_state_sync());
+fn state_sync_hands_off_to_marshal(
+    #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
+) {
+    run_state_sync(
+        SingleDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector.clone())
+            .with_state_sync(),
+    );
+    run_state_sync(
+        MultiDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector)
+            .with_state_sync(),
+    );
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
-fn state_sync_hands_off_to_marshal_with_storage_faults() {
-    run_state_sync_with_storage_faults(SingleDbEngine::new(NUM_VALIDATORS).with_state_sync());
-    run_state_sync_with_storage_faults(MultiDbEngine::new(NUM_VALIDATORS).with_state_sync());
+fn state_sync_hands_off_to_marshal_with_storage_faults(
+    #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
+) {
+    run_state_sync_with_storage_faults(
+        SingleDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector.clone())
+            .with_state_sync(),
+    );
+    run_state_sync_with_storage_faults(
+        MultiDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector)
+            .with_state_sync(),
+    );
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
-fn state_sync_deterministic() {
-    run_state_sync_deterministic(SingleDbEngine::new(NUM_VALIDATORS).with_state_sync());
-    run_state_sync_deterministic(MultiDbEngine::new(NUM_VALIDATORS).with_state_sync());
+fn state_sync_deterministic(
+    #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
+) {
+    run_state_sync_deterministic(
+        SingleDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector.clone())
+            .with_state_sync(),
+    );
+    run_state_sync_deterministic(
+        MultiDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector)
+            .with_state_sync(),
+    );
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
-fn state_sync_random_crashes() {
-    run_state_sync_random_crashes(SingleDbEngine::new(NUM_VALIDATORS).with_state_sync());
-    run_state_sync_random_crashes(MultiDbEngine::new(NUM_VALIDATORS).with_state_sync());
+fn state_sync_random_crashes(
+    #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
+) {
+    run_state_sync_random_crashes(
+        SingleDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector.clone())
+            .with_state_sync()
+            .with_restart_retention(),
+    );
+    run_state_sync_random_crashes(
+        MultiDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector)
+            .with_state_sync()
+            .with_restart_retention(),
+    );
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
-fn state_sync_lossy_network() {
+fn state_sync_lossy_network(
+    #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
+) {
     let link = Link {
         latency: Duration::from_millis(200),
         jitter: Duration::from_millis(150),
         success_rate: probability!(0.7),
     };
     run_state_sync_lossy(
-        SingleDbEngine::new(NUM_VALIDATORS).with_state_sync(),
+        SingleDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector.clone())
+            .with_state_sync(),
         link.clone(),
     );
-    run_state_sync_lossy(MultiDbEngine::new(NUM_VALIDATORS).with_state_sync(), link);
+    run_state_sync_lossy(
+        MultiDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector)
+            .with_state_sync(),
+        link,
+    );
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
-fn lossy_network() {
+fn lossy_network(#[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin) {
     let link = Link {
         latency: Duration::from_millis(200),
         jitter: Duration::from_millis(150),
         success_rate: probability!(0.7),
     };
-    run_lossy(SingleDbEngine::new(NUM_VALIDATORS), link.clone());
-    run_lossy(MultiDbEngine::new(NUM_VALIDATORS), link);
+    run_lossy(
+        SingleDbEngine::new(NUM_VALIDATORS).with_elector(elector.clone()),
+        link.clone(),
+    );
+    run_lossy(
+        MultiDbEngine::new(NUM_VALIDATORS).with_elector(elector),
+        link,
+    );
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
-fn random_crashes() {
-    run_random_crashes(SingleDbEngine::new(NUM_VALIDATORS));
-    run_random_crashes(MultiDbEngine::new(NUM_VALIDATORS));
+fn random_crashes(#[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin) {
+    run_random_crashes(
+        SingleDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector.clone())
+            .with_restart_retention(),
+    );
+    run_random_crashes(
+        MultiDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector)
+            .with_restart_retention(),
+    );
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
-fn many_concurrent_crashes() {
-    run_many_crashes(SingleDbEngine::new(NUM_VALIDATORS));
-    run_many_crashes(MultiDbEngine::new(NUM_VALIDATORS));
+fn many_concurrent_crashes(#[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin) {
+    run_many_crashes(SingleDbEngine::new(NUM_VALIDATORS).with_elector(elector.clone()));
+    run_many_crashes(MultiDbEngine::new(NUM_VALIDATORS).with_elector(elector));
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
-fn full_cluster_outage_and_recovery() {
-    run_total_shutdown(SingleDbEngine::new(NUM_VALIDATORS));
-    run_total_shutdown(MultiDbEngine::new(NUM_VALIDATORS));
+fn full_cluster_outage_and_recovery(
+    #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
+) {
+    run_total_shutdown(SingleDbEngine::new(NUM_VALIDATORS).with_elector(elector.clone()));
+    run_total_shutdown(MultiDbEngine::new(NUM_VALIDATORS).with_elector(elector));
 }
 
+/// Runs with rotating leaders only. Its crash at 6.25s is timed to land while the late joiner
+/// syncs, and stable leaders reach the exit height before then.
 #[test_group("slow")]
 #[test_traced("DEBUG")]
 fn state_sync_crash_during_sync() {
@@ -233,45 +348,57 @@ fn state_sync_crash_during_sync() {
     );
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
 #[should_panic(expected = "runtime timeout")]
-fn state_sync_partitioned_restart_stays_stuck_until_network_heals_single_db() {
+fn state_sync_partitioned_restart_stays_stuck_until_network_heals_single_db(
+    #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
+) {
     run_state_sync_partitioned_restart_stays_stuck_until_network_heals(
         SingleDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector)
             .with_state_sync()
             .with_slow_state_sync(),
     );
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
 #[should_panic(expected = "runtime timeout")]
-fn state_sync_partitioned_restart_stays_stuck_until_network_heals_multi_db() {
+fn state_sync_partitioned_restart_stays_stuck_until_network_heals_multi_db(
+    #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
+) {
     run_state_sync_partitioned_restart_stays_stuck_until_network_heals(
         MultiDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector)
             .with_state_sync()
             .with_slow_state_sync(),
     );
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
-fn rapid_crashes() {
-    run_rapid_crashes(SingleDbEngine::new(NUM_VALIDATORS));
-    run_rapid_crashes(MultiDbEngine::new(NUM_VALIDATORS));
+fn rapid_crashes(#[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin) {
+    run_rapid_crashes(SingleDbEngine::new(NUM_VALIDATORS).with_elector(elector.clone()));
+    run_rapid_crashes(MultiDbEngine::new(NUM_VALIDATORS).with_elector(elector));
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("DEBUG")]
-fn network_partition_and_rejoin() {
-    run_network_partition(SingleDbEngine::new(NUM_VALIDATORS));
-    run_network_partition(MultiDbEngine::new(NUM_VALIDATORS));
+fn network_partition_and_rejoin(
+    #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
+) {
+    run_network_partition(SingleDbEngine::new(NUM_VALIDATORS).with_elector(elector.clone()));
+    run_network_partition(MultiDbEngine::new(NUM_VALIDATORS).with_elector(elector));
 }
 
 fn run_finalize<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -280,7 +407,7 @@ where
 
 fn run_finalize_with_storage_faults<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -296,7 +423,7 @@ where
 
 fn finalize_plan<D>(engine: D) -> PlanBuilder<D>
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -310,9 +437,9 @@ fn storage_fault_config() -> deterministic::FaultConfig {
     deterministic::FaultConfig::default().sync(probability!(0.01))
 }
 
-fn default_storage_fault_schedule<P>(restart_order: impl IntoIterator<Item = P>) -> Schedule<P>
+fn default_storage_fault_schedule<N>(restart_order: impl IntoIterator<Item = N>) -> Schedule<N>
 where
-    P: PublicKey,
+    N: Array,
 {
     storage_fault_schedule(
         restart_order,
@@ -322,14 +449,14 @@ where
     )
 }
 
-fn storage_fault_schedule<P>(
-    restart_order: impl IntoIterator<Item = P>,
+fn storage_fault_schedule<N>(
+    restart_order: impl IntoIterator<Item = N>,
     fault_at: Duration,
     clear_at: Duration,
     restart_at: Duration,
-) -> Schedule<P>
+) -> Schedule<N>
 where
-    P: PublicKey,
+    N: Array,
 {
     let mut schedule = Schedule::new()
         .at(fault_at, Action::SetStorageFault(storage_fault_config()))
@@ -350,7 +477,7 @@ where
 
 fn run_determinism<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     D::State: PartialEq,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
@@ -378,7 +505,7 @@ where
 
 fn run_crash_restart<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -395,8 +522,11 @@ where
         ))
         .exit_condition(ProcessedHeightAtLeast::new(50))
         .property(BlockAgreementAtHeight::new(50))
+        .timeout(Duration::from_secs(60))
         .run()
-        .unwrap();
+        .unwrap()
+        .into_iter()
+        .for_each(|result| assert_eq!(result.crashes, 1));
 }
 
 /// Run long enough to cross the prune maintenance interval many times and
@@ -412,7 +542,7 @@ where
 /// location can only be produced by the deferred `Step::Prune` path running.
 fn run_pruning<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     MarshalPrunedBelow: Property<ed25519::PublicKey, D::State>,
     QmdbPruned: Property<ed25519::PublicKey, D::State>,
@@ -430,7 +560,7 @@ where
 
 fn run_delayed_start<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -446,7 +576,7 @@ where
 
 fn run_state_sync<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
@@ -456,16 +586,16 @@ where
 
 fn run_state_sync_with_storage_faults<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
-    let participants = engine.participants();
+    // The late joiner is not running during the fault window, and a restart would start it
+    // before its delay round.
+    let active = engine.participants().into_iter().skip(1);
     state_sync_plan(engine)
-        .crash(Crash::Schedule(default_storage_fault_schedule(
-            state_sync_restart_order(&participants),
-        )))
+        .crash(Crash::Schedule(default_storage_fault_schedule(active)))
         .timeout(Duration::from_secs(90))
         .run()
         .unwrap();
@@ -473,7 +603,7 @@ where
 
 fn state_sync_plan<D>(engine: D) -> PlanBuilder<D>
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
@@ -487,19 +617,9 @@ where
         .property(BlockAgreementAtHeight::new(150))
 }
 
-fn state_sync_restart_order<P: PublicKey>(participants: &[P]) -> Vec<P> {
-    let Some((late_joiner, active)) = participants.split_first() else {
-        return Vec::new();
-    };
-
-    let mut restart_order = active.to_vec();
-    restart_order.push(late_joiner.clone());
-    restart_order
-}
-
-fn state_sync_partitioned_restart_schedule<P>(participants: &[P], late_joiner: P) -> Schedule<P>
+fn state_sync_partitioned_restart_schedule<N>(participants: &[N], late_joiner: N) -> Schedule<N>
 where
-    P: PublicKey,
+    N: Array,
 {
     let dead_link = Link {
         latency: Duration::from_secs(1),
@@ -539,7 +659,7 @@ where
 
 fn run_lossy<D>(engine: D, link: Link)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -554,7 +674,7 @@ where
 
 fn run_random_crashes<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -567,13 +687,14 @@ where
         })
         .exit_condition(ProcessedHeightAtLeast::new(50))
         .property(BlockAgreementAtHeight::new(50))
+        .timeout(Duration::from_secs(60))
         .run()
         .unwrap();
 }
 
 fn run_many_crashes<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -592,7 +713,7 @@ where
 
 fn run_total_shutdown<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -627,7 +748,7 @@ where
 
 fn run_state_sync_deterministic<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     D::State: PartialEq,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
@@ -661,7 +782,7 @@ where
 
 fn run_state_sync_random_crashes<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
@@ -678,13 +799,14 @@ where
         .exit_condition(ProcessedHeightAtLeast::new(150))
         .property(LateJoinerStateSyncHandoff)
         .property(BlockAgreementAtHeight::new(150))
+        .timeout(Duration::from_secs(60))
         .run()
         .unwrap();
 }
 
 fn run_state_sync_lossy<D>(engine: D, link: Link)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
@@ -705,7 +827,7 @@ where
 /// partitions. The restarted node should resume state sync from a compatible floor.
 fn run_state_sync_crash_during_sync<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     CrashDuringStateSyncRecovery: Property<ed25519::PublicKey, D::State>,
     LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
@@ -743,7 +865,7 @@ where
 /// recover until the network partition heals.
 fn run_state_sync_partitioned_restart_stays_stuck_until_network_heals<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
@@ -772,7 +894,7 @@ where
 /// processor's lazy recovery path being interrupted by cancellation.
 fn run_rapid_crashes<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -793,7 +915,7 @@ where
 /// testing lazy recovery without a full restart.
 fn run_network_partition<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -963,7 +1085,7 @@ struct GatedMultiApp {
 }
 
 impl Application<deterministic::Context> for GatedMultiApp {
-    type SigningScheme = <MultiApp as Application<deterministic::Context>>::SigningScheme;
+    type Verifier = <MultiApp as Application<deterministic::Context>>::Verifier;
     type Context = <MultiApp as Application<deterministic::Context>>::Context;
     type Block = MultiBlock;
     type Databases = MultiDatabaseSet<deterministic::Context>;
@@ -1113,7 +1235,6 @@ async fn build_chain(context: &deterministic::Context, blocks: u64) -> (Block, V
     for height in 1..=blocks {
         let height = Height::new(height);
         let merkleized = App::execute(height, batches).await;
-        let bounds = merkleized.bounds();
         let block = Block {
             context: Context {
                 round: Round::new(Epoch::zero(), View::new(height.get())),
@@ -1123,7 +1244,7 @@ async fn build_chain(context: &deterministic::Context, blocks: u64) -> (Block, V
             parent: parent.digest(),
             height,
             state_root: merkleized.root(),
-            range: non_empty_range!(bounds.inactivity_floor, bounds.tip.size),
+            range: merkleized.target().range,
         };
         speculative.push(merkleized);
         batches = <SingleDatabaseSet<deterministic::Context> as DatabaseSet<_>>::fork_batches(
@@ -1146,7 +1267,7 @@ async fn build_multi_chain(
         initial_a.root,
         initial_a.range,
         initial_b.root,
-        non_empty_range!(mmr::Location::new(0), initial_b.size),
+        non_empty_range!(mmr::Location::new(0), initial_b.range.end()),
     );
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
     let databases = <MultiDatabaseSet<deterministic::Context> as DatabaseSet<_>>::init(
@@ -1166,7 +1287,6 @@ async fn build_multi_chain(
     for height in 1..=blocks {
         let height = Height::new(height);
         let (merkleized_a, merkleized_b) = MultiApp::execute(height, batches).await;
-        let bounds_a = merkleized_a.bounds();
         let bounds_b = merkleized_b.bounds();
         let block = MultiBlock {
             context: Context {
@@ -1177,7 +1297,7 @@ async fn build_multi_chain(
             parent: parent.digest(),
             height,
             root_a: merkleized_a.root(),
-            range_a: non_empty_range!(bounds_a.inactivity_floor, bounds_a.tip.size),
+            range_a: merkleized_a.target().range,
             root_b: merkleized_b.root(),
             range_b: non_empty_range!(bounds_b.inactivity_floor, bounds_b.tip.size),
         };
@@ -1252,7 +1372,12 @@ fn out_of_order_certifications_complete_on_qmdb() {
             (resolver_receiver, fixtures::IgnoreResolver),
         );
 
-        let plan = SyncPlan::init(context.child("plan"), "certify-qmdb-stateful".to_string()).await;
+        let plan = SyncPlan::init(
+            context.child("plan"),
+            "certify-qmdb-stateful".to_string(),
+            (),
+        )
+        .await;
         let (stateful, stateful_mailbox) = StatefulActor::new(
             context.child("stateful"),
             StatefulConfig {
@@ -1371,8 +1496,12 @@ fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qm
             (resolver_receiver, fixtures::IgnoreResolver),
         );
 
-        let plan =
-            SyncPlan::init(context.child("plan"), "deferred-qmdb-stateful".to_string()).await;
+        let plan = SyncPlan::init(
+            context.child("plan"),
+            "deferred-qmdb-stateful".to_string(),
+            (),
+        )
+        .await;
         let (stateful, stateful_mailbox) = StatefulActor::new(
             context.child("stateful"),
             StatefulConfig {
@@ -1574,12 +1703,11 @@ fn stable_leader_finalizations_outpace_slow_qmdb_sync() {
                 DelayedContext,
                 scheme_mocks::Scheme<ed25519::PublicKey>,
                 Standard<Block>,
-            >::init(delayed.child("metadata"), "stable-leader-qmdb-stateful"),
+            >::init(delayed.child("metadata"), "stable-leader-qmdb-stateful", ()),
         )
         .await;
         let mut db_config = qmdb_config("stable-leader-qmdb-stateful", page_cache);
-        db_config.journal_config.items_per_blob = NZU64!(1024);
-        db_config.merkle_config.items_per_blob = NZU64!(1024);
+        db_config.log.items_per_blob = NZU64!(1024);
         let (stateful, mut stateful_mailbox) = StatefulActor::new(
             delayed.child("stateful"),
             StatefulConfig {
@@ -1756,6 +1884,7 @@ fn overlapping_finalizations_complete_on_multi_qmdb() {
         let plan = SyncPlan::init(
             context.child("plan"),
             "certify-multi-qmdb-stateful".to_string(),
+            (),
         )
         .await;
         let (stateful, stateful_mailbox) = StatefulActor::new(
@@ -1993,6 +2122,7 @@ fn deferred_finalizations_keep_verifications_on_multi_qmdb() {
         let plan = SyncPlan::init(
             context.child("plan"),
             "deferred-multi-qmdb-stateful".to_string(),
+            (),
         )
         .await;
         let (stateful, stateful_mailbox) = StatefulActor::new(
@@ -2227,6 +2357,7 @@ fn pruning_joins_verification_on_real_qmdbs() {
         let plan = SyncPlan::init(
             context.child("plan"),
             "prune-overlap-multi-qmdb-stateful".to_string(),
+            (),
         )
         .await;
         let (stateful, stateful_mailbox) = StatefulActor::new(

@@ -1,14 +1,14 @@
 //! Simulation action types for testing.
 
 use commonware_consensus::types::Round;
-use commonware_cryptography::PublicKey;
 use commonware_p2p::simulated::Link;
 use commonware_runtime::deterministic;
+use commonware_utils::{Array, vec::NonEmptyVec};
 use std::{ops::RangeInclusive, time::Duration};
 
 /// Crash strategy for a simulation run.
 #[derive(Clone)]
-pub enum Crash<P: PublicKey> {
+pub enum Crash<N: Array> {
     /// Periodically crash random validators and restart them after
     /// a downtime period.
     Random {
@@ -23,34 +23,42 @@ pub enum Crash<P: PublicKey> {
     /// Delay specific validators until the given round is observed.
     DelayRound {
         /// Validators to delay.
-        participants: Vec<P>,
+        participants: Vec<N>,
         /// Round to wait for before starting delayed validators.
         round: Round,
     },
 
-    /// Crash a validator when its application enters a processed-height window,
-    /// then restart it after the configured downtime.
+    /// Crash validators together once all of them are running and report a
+    /// processed height inside the window, then restart them after the
+    /// configured downtime. The run fails if a reported height is past the
+    /// window or the crash never happens.
+    ///
+    /// Heights are read one validator at a time, and a read can suspend. A
+    /// validator can therefore process further between its read and the crash.
+    ///
+    /// Validators that stop independently of each other take one entry each.
     ProcessedHeight {
-        /// Validator to crash.
-        participant: P,
-        /// Processed-height window in which the crash must occur.
+        /// Validators to crash.
+        participants: NonEmptyVec<N>,
+        /// Window that every participant's reported processed height must be
+        /// inside for the crash to fire.
         heights: RangeInclusive<u64>,
-        /// How long the validator remains offline.
+        /// How long the validators remain offline.
         downtime: Duration,
     },
 
     /// Time-indexed action schedule for precise control.
-    Schedule(Schedule<P>),
+    Schedule(Schedule<N>),
 }
 
 /// A time-ordered sequence of simulation actions.
 #[derive(Clone)]
-pub struct Schedule<P: PublicKey> {
+pub struct Schedule<N: Array> {
     /// Time-indexed actions.
-    pub events: Vec<(Duration, Action<P>)>,
+    pub events: Vec<(Duration, Action<N>)>,
 }
 
-impl<P: PublicKey> Schedule<P> {
+impl<N: Array> Schedule<N> {
     /// Create an empty schedule.
     pub const fn new() -> Self {
         Self { events: vec![] }
@@ -59,7 +67,7 @@ impl<P: PublicKey> Schedule<P> {
     /// Add an action at the given simulation time.
     ///
     /// Panics if `time` is earlier than the most recently added event.
-    pub fn at(mut self, time: Duration, action: Action<P>) -> Self {
+    pub fn at(mut self, time: Duration, action: Action<N>) -> Self {
         if let Some((last_time, _)) = self.events.last() {
             assert!(
                 time >= *last_time,
@@ -71,7 +79,7 @@ impl<P: PublicKey> Schedule<P> {
     }
 }
 
-impl<P: PublicKey> Default for Schedule<P> {
+impl<N: Array> Default for Schedule<N> {
     fn default() -> Self {
         Self::new()
     }
@@ -79,7 +87,7 @@ impl<P: PublicKey> Default for Schedule<P> {
 
 /// A single simulation action to apply at a specific time.
 #[derive(Clone)]
-pub enum Action<P: PublicKey> {
+pub enum Action<N: Array> {
     /// Update deterministic storage fault injection.
     SetStorageFault(deterministic::FaultConfig),
 
@@ -89,18 +97,18 @@ pub enum Action<P: PublicKey> {
     /// Update a specific directed link by removing and re-adding it.
     UpdateLink {
         /// Source peer.
-        from: P,
+        from: N,
         /// Destination peer.
-        to: P,
+        to: N,
         /// New link configuration.
         link: Link,
     },
 
     /// Crash a specific validator.
-    Crash(P),
+    Crash(N),
 
     /// Restart a previously crashed validator.
-    Restart(P),
+    Restart(N),
 }
 
 #[cfg(test)]

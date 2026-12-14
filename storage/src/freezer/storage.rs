@@ -636,10 +636,10 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
             }
         }
 
-        // Initialize oversized journal. A checkpoint is only published after the
-        // oversized journal is durably synced (see Self::sync), so recovery restores
-        // exactly the checkpointed state: committed data it covers cannot be silently
-        // repaired away, and anything beyond it is discarded.
+        // Initialize the oversized journal. Self::sync returns a checkpoint only after the
+        // oversized journal is durable, so recovery restores exactly the checkpointed state. It
+        // never repairs away committed data the checkpoint covers, and it discards anything beyond
+        // it. A reset restores the empty checkpoint over the wiped partitions.
         let oversized_cfg = OversizedConfig {
             index_partition: config.key_partition.clone(),
             value_partition: config.value_partition.clone(),
@@ -651,16 +651,13 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
             codec_config: config.codec_config,
         };
         let oversized_context = context.child("oversized");
-        let oversized: Oversized<E, Record<K>, V> = match checkpoint
+        let restored = checkpoint
             .filter(|checkpoint| !checkpoint.is_empty())
-            .map(|checkpoint| (checkpoint.section, checkpoint.oversized_size))
-        {
-            Some(checkpoint) => {
-                Oversized::init_with_checkpoint(oversized_context, oversized_cfg, checkpoint)
-                    .await?
-            }
-            None => Oversized::init(oversized_context, oversized_cfg).await?,
-        };
+            .map_or((0, 0), |checkpoint| {
+                (checkpoint.section, checkpoint.oversized_size)
+            });
+        let oversized: Oversized<E, Record<K>, V> =
+            Oversized::init_with_checkpoint(oversized_context, oversized_cfg, restored).await?;
 
         // Open table blob
         let (table, table_len) = context
@@ -699,7 +696,7 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
                 let (table_modified, resizable) = Self::recover_table(
                     &table,
                     checkpoint.table_size,
-                    config.table_resize_frequency,
+                    config.table_resize_frequency.get(),
                     checkpoint.epoch,
                     config.table_replay_buffer,
                 )
@@ -744,8 +741,8 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
             table_partition: config.table_partition,
             table_size: checkpoint.table_size,
             table_resize_threshold: checkpoint.table_size as u64 * RESIZE_THRESHOLD / 100,
-            table_resize_frequency: config.table_resize_frequency,
-            table_resize_chunk_size: config.table_resize_chunk_size,
+            table_resize_frequency: config.table_resize_frequency.get(),
+            table_resize_chunk_size: config.table_resize_chunk_size.get(),
             table,
             oversized,
             blob_target_size: config.value_target_size,
@@ -1181,6 +1178,10 @@ impl<E: Context, K: Array, V: CodecShared> Freezer<E, K, V> {
     }
 
     /// Close and remove any underlying blobs created by the [Freezer].
+    ///
+    /// A [Checkpoint] returned earlier stops describing the stored data once this is called, even
+    /// if the call is interrupted. Retire it first and reopen with `None`, which removes whatever
+    /// an interrupted destroy left behind.
     pub async fn destroy(self) -> Result<(), Error> {
         self.0.destroy().await
     }
@@ -1230,7 +1231,7 @@ mod tests {
         deterministic::Context,
     };
     use commonware_utils::{
-        NZU16, NZUsize,
+        NZU8, NZU16, NZU32, NZUsize, Widen,
         sequence::{FixedBytes, U64},
     };
 
@@ -1274,6 +1275,82 @@ mod tests {
         is_send(freezer.destroy());
     }
 
+    /// Recovery durably zeroes a table slot that a torn write left invalid, so the bucket's next
+    /// put finds an empty slot beside the committed head.
+    #[test_traced]
+    fn recovery_zeroes_torn_table_slot() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = super::super::Config {
+                key_partition: "test-key-index".into(),
+                key_write_buffer: NZUsize!(1024),
+                key_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
+                value_partition: "test-value-journal".into(),
+                value_compression: None,
+                value_write_buffer: NZUsize!(1024),
+                value_target_size: 10 * 1024 * 1024,
+                table_partition: "test-table".into(),
+                table_initial_size: 4,
+                table_resize_frequency: NZU8!(4),
+                table_resize_chunk_size: NZU32!(4),
+                table_replay_buffer: NZUsize!(64 * 1024),
+                codec_config: (),
+            };
+
+            // Commit one key, leaving its bucket with a valid slot beside an empty one.
+            let key = test_key_at_index(4, 0);
+            let freezer =
+                Freezer::<_, FixedBytes<64>, i32>::init(context.child("first"), cfg.clone(), None)
+                    .await
+                    .unwrap();
+            let (freezer, _) = freezer.put(key.clone(), &42).await.unwrap();
+            let checkpoint = freezer.close().await.unwrap();
+            let (blob, _) = context.open(&cfg.table_partition, b"table").await.unwrap();
+            let bucket = blob
+                .read_at(0, Entry::FULL_SIZE, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce();
+            let (slot0, slot1) =
+                Inner::<Context, FixedBytes<64>, i32>::parse_entries(Copying(bucket.as_ref()))
+                    .unwrap();
+            assert!(slot0.is_valid() && slot1.is_empty());
+
+            // Tear a write of the next epoch's entry into the empty slot so that everything lands
+            // except its CRC.
+            let torn = Entry::new(checkpoint.epoch + 1, 0, 1, 2).encode();
+            let offset: u64 = Widen::widen(Entry::SIZE);
+            blob.write_at(
+                offset,
+                torn.as_ref()[..Entry::SIZE - crc32::Digest::SIZE].to_vec(),
+                WriteOptions::SYNC,
+            )
+            .await
+            .unwrap();
+            drop(blob);
+
+            // Recovery keeps the committed head.
+            let freezer = Freezer::<_, FixedBytes<64>, i32>::init(
+                context.child("second"),
+                cfg.clone(),
+                Some(checkpoint),
+            )
+            .await
+            .unwrap();
+            assert_eq!(freezer.get(Identifier::Key(&key)).await.unwrap(), Some(42));
+            drop(freezer);
+
+            // The torn slot is zeroed, and the zeroing is durable.
+            let (blob, _) = context.open(&cfg.table_partition, b"table").await.unwrap();
+            let slot = blob
+                .read_at(offset, Entry::SIZE, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce();
+            assert_eq!(slot.as_ref(), &[0u8; Entry::SIZE]);
+        });
+    }
+
     #[test_traced]
     fn issue_2966_regression() {
         let executor = deterministic::Runner::default();
@@ -1289,8 +1366,8 @@ mod tests {
                 table_partition: "test-table".into(),
                 // Use 4 entries but only insert to 2, leaving 2 empty
                 table_initial_size: 4,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 4,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(4),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1347,8 +1424,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 4,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 4,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(4),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1413,8 +1490,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 2,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 1,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(1),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1459,8 +1536,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 2,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 1,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(1),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1511,8 +1588,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 2,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 1,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(1),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1555,8 +1632,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 2,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 2,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(2),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1601,8 +1678,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 2,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 2,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(2),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1654,8 +1731,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 2,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 1,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(1),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1693,8 +1770,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 2,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 1,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(1),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1747,8 +1824,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 4,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 4,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(4),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1839,8 +1916,8 @@ mod tests {
                 value_target_size: 8,
                 table_partition: "test-table".into(),
                 table_initial_size: 4,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 4,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(4),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };

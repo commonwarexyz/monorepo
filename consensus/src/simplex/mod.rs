@@ -94,6 +94,11 @@
 //! [`CertifiableAutomaton::certify`](crate::CertifiableAutomaton::certify) method. By default, `certify`
 //! returns `true` for all payloads, meaning finalization proceeds immediately after notarization.
 //!
+//! `certify` is requested for the notarized payload whether or not this participant verified it.
+//! When a leader equivocates, that payload can differ from the one `verify` was requested for in
+//! the view, and that request is dropped. Once `certify` is requested for a view, `verify` is not
+//! requested for that view (until a restart) because the payload is already notarized.
+//!
 //! Customizing `certify` is useful for systems that employ erasure coding, where participants may want
 //! to wait until they have received enough shards to reconstruct and validate the full block before
 //! voting to finalize.
@@ -409,14 +414,17 @@
 //!                            +------------+          +++++++++++++++
 //! ```
 //!
+//! The [marshal] submodule disseminates proposed blocks, orders finalized blocks, delivers them
+//! at-least-once, and backfills missing blocks.
+//!
 //! ### Batched Verification
 //!
 //! Unlike other consensus constructions that verify all incoming messages received from peers, for schemes
-//! where [`Verifier::is_batchable()`](commonware_cryptography::certificate::Verifier::is_batchable) returns `true`
+//! where [`Scheme::is_batchable()`](commonware_cryptography::certificate::Scheme::is_batchable) returns `true`
 //! (such as [scheme::ed25519], [scheme::bls12381_multisig] and [scheme::bls12381_threshold]), `simplex` lazily
 //! verifies messages (only when a quorum is met), enabling efficient batch verification. For schemes where
-//! `is_batchable()` returns `false` (such as [scheme::secp256r1]), signatures are verified eagerly as they
-//! arrive since there is no batching benefit.
+//! `is_batchable()` returns `false` (such as [scheme::secp256r1], [scheme::ml_dsa] and [scheme::fn_dsa]), signatures are verified
+//! eagerly as they arrive since there is no batching benefit.
 //!
 //! When buffered votes of one kind reach quorum, the `Batcher` asks the scheme to construct an
 //! authenticated certificate using
@@ -541,6 +549,21 @@
 //! supported by commercial HSMs and hardware security modules. Unlike [commonware_cryptography::ed25519], Secp256r1 does not
 //! benefit from batch verification, so signatures are verified individually. Certificates grow linearly with quorum size
 //! (similar to ed25519).
+//!
+//! ### [scheme::ml_dsa]
+//!
+//! [commonware_cryptography_ml_dsa] signatures are ML-DSA ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)),
+//! a post-quantum scheme with three parameter sets. ML-DSA-65 has 1952 byte public keys and 3309 byte signatures.
+//! Like Secp256r1, it does not benefit from batch verification, and certificates grow linearly with quorum size.
+//! For 34 ML-DSA-65 signers, a certificate is about 112 KB.
+//!
+//! ### [scheme::fn_dsa]
+//!
+//! [commonware_cryptography_fn_dsa] signatures are FN-DSA (Falcon), a post-quantum scheme that NIST has selected and not
+//! yet standardized (expected FIPS 206). FN-DSA-512 has 897 byte public keys and 666 byte signatures, and FN-DSA-1024
+//! has 1793 and 1280. Like Secp256r1, it does not benefit from batch verification, and certificates grow linearly with
+//! quorum size. For 34 FN-DSA-512 signers, a certificate is about 23 KB. Signing is deterministic and computes with
+//! integers only, so every target produces the same signatures (see `commonware_cryptography_fn_dsa`).
 //!
 //! ### [scheme::bls12381_threshold]
 //!
@@ -809,7 +832,7 @@ impl Lookahead {
 cfg_if::cfg_if! {
     if #[cfg(not(target_arch = "wasm32"))] {
         use crate::types::Round;
-        use commonware_cryptography::PublicKey;
+        use commonware_utils::Array;
         use commonware_p2p::Recipients;
 
         mod actors;
@@ -819,6 +842,7 @@ cfg_if::cfg_if! {
         pub use engine::Engine;
         mod limits;
         pub use limits::max_payload_size;
+        pub mod marshal;
         mod metrics;
 
         /// The window of views an actor tracks, bounded below by retention
@@ -866,7 +890,7 @@ cfg_if::cfg_if! {
         }
 
         /// Describes how a payload should be broadcast to the network.
-        pub enum Plan<P: PublicKey> {
+        pub enum Plan<N: Array> {
             /// Early broadcast of a held term-start candidate to all participants.
             ///
             /// Requested when a [`crate::Handoff::Stage`] candidate is held for its
@@ -902,7 +926,7 @@ cfg_if::cfg_if! {
                 /// The round in which the forwarded block was proposed.
                 round: Round,
                 /// The recipients to forward the block to.
-                recipients: Recipients<P>,
+                recipients: Recipients<N>,
             },
         }
     }
@@ -940,7 +964,7 @@ mod tests {
                     standard as bls12381_threshold_std,
                     vrf::{self as bls12381_threshold_vrf, Seedable},
                 },
-                ed25519, secp256r1,
+                ed25519, fn_dsa, ml_dsa, secp256r1,
             },
             types::{
                 Certificate, Finalization as TFinalization, Finalize as TFinalize,
@@ -958,6 +982,8 @@ mod tests {
         ed25519::{PrivateKey, PublicKey},
         sha256::{Digest as Sha256Digest, Digest as D},
     };
+    use commonware_cryptography_fn_dsa::FnDsa512;
+    use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_macros::{select, test_group, test_traced};
     use commonware_p2p::{
         Manager as _, Recipients, Sender as _, TrackedPeers, max_message_size,
@@ -970,7 +996,7 @@ mod tests {
         buffer::paged::CacheRef, deterministic, telemetry::metrics::count_running_tasks,
     };
     use commonware_utils::{
-        Faults, N3f1, NZDuration, NZU16, NZU32, NZUsize, TestRng, Widen,
+        Faults, N3f1, NZDuration, NZU16, NZU32, NZUsize, NonZeroDuration, TestRng, Widen,
         channel::{fallible::OneshotExt as _, oneshot},
         non_empty,
         ordered::Set,
@@ -1206,7 +1232,7 @@ mod tests {
         let (network, oracle) = Network::new_with_peers(
             context.child("network"),
             Config {
-                max_size: max_message_size(&[max_payload_size::<S, Sha256Digest>(
+                max_size: max_message_size([max_payload_size::<S, Sha256Digest>(
                     u32::try_from(peers.len()).unwrap(),
                 )]),
                 // Some tests replace the initial set with the committee plus one injector.
@@ -1239,7 +1265,7 @@ mod tests {
         let (network, oracle) = Network::new_with_split_peers(
             context.child("network"),
             Config {
-                max_size: max_message_size(&[max_payload_size::<S, Sha256Digest>(
+                max_size: max_message_size([max_payload_size::<S, Sha256Digest>(
                     u32::try_from(primary.len()).unwrap(),
                 )]),
                 max_peers_per_set: NZUsize!(primary.len() + secondary.len()),
@@ -1327,7 +1353,7 @@ mod tests {
         elector: L,
         strategy: impl FnOnce(&mut deterministic::Context) -> T + Send + 'static,
     ) where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
         T: Strategy,
@@ -1406,8 +1432,8 @@ mod tests {
                     elector: elector.clone(),
                     blocker,
                     automaton: application.clone(),
-                    relay: application.clone(),
-                    reporter: reporter.clone(),
+                    relay: application,
+                    reporter,
                     strategy: strategy.clone(),
                     partition: validator.to_string(),
                     mailbox_size: NZUsize!(1024),
@@ -1415,9 +1441,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(2),
+                    leader_timeout: NZDuration!(Duration::from_secs(2)),
                     certification_timeout: Duration::from_secs(3),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -1570,6 +1596,28 @@ mod tests {
 
     test_for_all_fixtures!(all_online, |_| Sequential);
 
+    /// Runs consensus with every validator online on ML-DSA-65. The fixture macro above omits it.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_ml_dsa() {
+        all_online::<_, _, RoundRobin, _>(
+            ml_dsa::fixture::<MlDsa65, _>,
+            RoundRobin::default(),
+            |_| Sequential,
+        );
+    }
+
+    /// Runs consensus with every validator online on FN-DSA-512. The fixture macro above omits it.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_fn_dsa() {
+        all_online::<_, _, RoundRobin, _>(
+            fn_dsa::fixture::<FnDsa512, _>,
+            RoundRobin::default(),
+            |_| Sequential,
+        );
+    }
+
     #[test_group("slow")]
     #[test_traced]
     fn test_all_online_rayon_bls12381_threshold_vrf_min_pk() {
@@ -1582,7 +1630,7 @@ mod tests {
 
     fn non_genesis_floor_joiner_catches_tip<S, F, L>(fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -1591,7 +1639,7 @@ mod tests {
 
     fn non_genesis_floor_joiner_catches_tip_with_term<S, F, L>(elector: L, mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -1602,7 +1650,7 @@ mod tests {
         let initial_tip_target = View::new(15);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(5);
-        let timeout_retry = Duration::from_secs(1);
+        let timeout_retry = NZDuration!(Duration::from_secs(1));
         let namespace = b"consensus".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(300));
         executor.start(|mut context| async move {
@@ -1682,7 +1730,7 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
                     timeout_retry,
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
@@ -1802,7 +1850,7 @@ mod tests {
                 mailbox_size: NZUsize!(1024),
                 epoch: Epoch::new(333),
                 floor: config::Floor::Finalized(floor_finalization),
-                leader_timeout: Duration::from_secs(1),
+                leader_timeout: NZDuration!(Duration::from_secs(1)),
                 certification_timeout: Duration::from_secs(2),
                 timeout_retry,
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
@@ -1850,7 +1898,7 @@ mod tests {
         non_genesis_floor_joiner_catches_tip_with_term::<_, _, RoundRobin>(
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(3)),
-                Duration::from_secs(12),
+                NZDuration!(Duration::from_secs(12)),
                 ViewDelta::new(0),
             ),
             scheme_mocks::fixture,
@@ -1873,7 +1921,7 @@ mod tests {
     /// leader views and nullifies dishonest leader views.
     fn dishonest_leader_certification_rejected<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         RoundRobin: elector::Config<S>,
         <RoundRobin as elector::Config<S>>::Elector: Elector<S, Mode = Scheduled>,
@@ -1906,7 +1954,7 @@ mod tests {
             link_validators(&mut oracle, &participants, Action::Link(link), None).await;
 
             let elector = RoundRobin::default();
-            let participants_set: Set<S::PublicKey> = participants.clone().try_into().unwrap();
+            let participants_set: Set<S::Name> = participants.clone().try_into().unwrap();
             let built_elector = elector.clone().build(&participants_set);
             let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, _>::new());
             let mut reporters = Vec::new();
@@ -1948,8 +1996,8 @@ mod tests {
                     elector: elector.clone(),
                     blocker,
                     automaton: application.clone(),
-                    relay: application.clone(),
-                    reporter: reporter.clone(),
+                    relay: application,
+                    reporter,
                     strategy: Sequential,
                     partition: validator.to_string(),
                     mailbox_size: NZUsize!(1024),
@@ -1957,9 +2005,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -2022,13 +2070,13 @@ mod tests {
     /// Reporter used by the round-robin end-to-end tests.
     type RoundRobinReporter = mocks::reporter::Reporter<
         deterministic::Context,
-        ed25519::Scheme,
+        ed25519::Scheme<PublicKey>,
         RoundRobin<Sha256>,
         Sha256Digest,
     >;
 
     /// Leader timeout of every [`setup_round_robin_cluster`] validator.
-    const CLUSTER_LEADER_TIMEOUT: Duration = Duration::from_millis(1_500);
+    const CLUSTER_LEADER_TIMEOUT: NonZeroDuration = NZDuration!(Duration::from_millis(1_500));
 
     /// Certification timeout of every [`setup_round_robin_cluster`] validator.
     const CLUSTER_CERTIFICATION_TIMEOUT: Duration = Duration::from_millis(3_500);
@@ -2060,7 +2108,7 @@ mod tests {
             schemes,
             ..
         } = ed25519::fixture(context, namespace, 5);
-        let mut oracle = start_test_network_with_peers::<ed25519::Scheme, _>(
+        let mut oracle = start_test_network_with_peers::<ed25519::Scheme<PublicKey>, _>(
             context.child("network"),
             participants.clone(),
             true,
@@ -2104,8 +2152,8 @@ mod tests {
                 elector: elector.clone(),
                 blocker,
                 automaton: application.clone(),
-                relay: application.clone(),
-                reporter: reporter.clone(),
+                relay: application,
+                reporter,
                 strategy: Sequential,
                 partition: validator.to_string(),
                 mailbox_size: NZUsize!(1024),
@@ -2113,7 +2161,7 @@ mod tests {
                 floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
                 leader_timeout: CLUSTER_LEADER_TIMEOUT,
                 certification_timeout: CLUSTER_CERTIFICATION_TIMEOUT,
-                timeout_retry: Duration::from_secs(10),
+                timeout_retry: NZDuration!(Duration::from_secs(10)),
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 fetch_retry_delay: Duration::from_millis(100),
                 view_retention: ViewDelta::new(10),
@@ -2135,7 +2183,8 @@ mod tests {
         }
 
         let participants_set = participants.clone().try_into().unwrap();
-        let built_elector: RoundRobinElector<ed25519::Scheme> = elector.build(&participants_set);
+        let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
+            elector.build(&participants_set);
         let leader_idx = usize::from(built_elector.elect(Round::new(epoch, View::new(1)), ()));
 
         (reporters, leader_idx, oracle)
@@ -2157,7 +2206,7 @@ mod tests {
                 },
                 RoundRobin::<Sha256>::default().with_term(
                     TermLength::new(NZU32!(128)),
-                    /* stall_timeout */ Duration::from_secs(20),
+                    /* stall_timeout */ NZDuration!(Duration::from_secs(20)),
                     ViewDelta::new(128),
                 ),
                 /* propose_latency */ (10.0, 0.0),
@@ -2216,7 +2265,7 @@ mod tests {
                 },
                 RoundRobin::<Sha256>::default().with_term(
                     term_length,
-                    /* stall_timeout */ Duration::from_secs(20),
+                    /* stall_timeout */ NZDuration!(Duration::from_secs(20)),
                     ViewDelta::new(4),
                 ),
                 /* propose_latency */ (10.0, 0.0),
@@ -2330,7 +2379,7 @@ mod tests {
                 schemes,
                 ..
             } = ed25519::fixture(&mut context, b"pipelined_handoff_blocked_certification", n);
-            let mut oracle = start_test_network_with_peers::<ed25519::Scheme, _>(
+            let mut oracle = start_test_network_with_peers::<ed25519::Scheme<PublicKey>, _>(
                 context.child("network"),
                 participants.clone(),
                 true,
@@ -2348,11 +2397,11 @@ mod tests {
             // view 3, and the offline validator leads the following term.
             let elector = RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(2)),
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(1),
             );
             let participant_set: Set<PublicKey> = participants.clone().try_into().unwrap();
-            let schedule: RoundRobinElector<ed25519::Scheme> =
+            let schedule: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(&participant_set);
             let leader_of =
                 |view: u64| usize::from(schedule.elect(Round::new(epoch, View::new(view)), ()));
@@ -2425,16 +2474,16 @@ mod tests {
                     elector: elector.clone(),
                     blocker: oracle.control(validator.clone()),
                     automaton: application.clone(),
-                    relay: application.clone(),
-                    reporter: reporter.clone(),
+                    relay: application,
+                    reporter,
                     strategy: Sequential,
                     partition: validator.to_string(),
                     mailbox_size: NZUsize!(1024),
                     epoch,
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention: ViewDelta::new(10),
@@ -2497,7 +2546,7 @@ mod tests {
                 },
                 RoundRobin::<Sha256>::default().with_term(
                     TermLength::new(NZU32!(1000)),
-                    /* stall_timeout */ Duration::from_secs(6),
+                    /* stall_timeout */ NZDuration!(Duration::from_secs(6)),
                     ViewDelta::new(100),
                 ),
                 /* propose_latency */ (1.0, 0.0),
@@ -2591,7 +2640,7 @@ mod tests {
 
     fn observer<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -2678,12 +2727,12 @@ mod tests {
                 actor.start();
                 let blocker = oracle.control(validator.clone());
                 let cfg = config::Config {
-                    scheme: signing.clone(),
+                    scheme: signing,
                     elector: elector.clone(),
                     blocker,
                     automaton: application.clone(),
-                    relay: application.clone(),
-                    reporter: reporter.clone(),
+                    relay: application,
+                    reporter,
                     strategy: Sequential,
                     partition: validator.to_string(),
                     mailbox_size: NZUsize!(1024),
@@ -2691,9 +2740,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -2746,7 +2795,7 @@ mod tests {
 
     fn unclean_shutdown<S, F, L>(fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -2755,7 +2804,7 @@ mod tests {
 
     fn unclean_shutdown_with_term<S, F, L>(elector: L, mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut TestRng, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -2781,7 +2830,7 @@ mod tests {
         let reporter_seed: [u8; 32] = rng.random();
 
         // Create block relay, shared across restarts.
-        let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, S::PublicKey>::new());
+        let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, S::Name>::new());
 
         loop {
             let participants = participants.clone();
@@ -2849,8 +2898,8 @@ mod tests {
                         elector: elector.clone(),
                         blocker,
                         automaton: application.clone(),
-                        relay: application.clone(),
-                        reporter: reporter.clone(),
+                        relay: application,
+                        reporter,
                         strategy: Sequential,
                         partition: validator.to_string(),
                         mailbox_size: NZUsize!(1024),
@@ -2860,9 +2909,9 @@ mod tests {
                         )),
                         // Keep the progress timeouts and the timeout retry short to allow for quick
                         // timeouts upon restart.
-                        leader_timeout: Duration::from_millis(500),
+                        leader_timeout: NZDuration!(Duration::from_millis(500)),
                         certification_timeout: Duration::from_secs(1),
-                        timeout_retry: Duration::from_millis(500),
+                        timeout_retry: NZDuration!(Duration::from_millis(500)),
                         fetch_timeout: NZDuration!(Duration::from_secs(1)),
                         fetch_retry_delay: Duration::from_millis(100),
                         view_retention,
@@ -2960,7 +3009,7 @@ mod tests {
         unclean_shutdown_with_term::<_, _, RoundRobin>(
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(5)),
-                Duration::from_secs(13),
+                NZDuration!(Duration::from_secs(13)),
                 ViewDelta::new(2),
             ),
             ed25519::fixture,
@@ -2969,7 +3018,7 @@ mod tests {
 
     fn backfill<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -3053,8 +3102,8 @@ mod tests {
                     elector: elector.clone(),
                     blocker,
                     automaton: application.clone(),
-                    relay: application.clone(),
-                    reporter: reporter.clone(),
+                    relay: application,
+                    reporter,
                     strategy: Sequential,
                     partition: validator.to_string(),
                     mailbox_size: NZUsize!(1024),
@@ -3062,9 +3111,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -3187,9 +3236,9 @@ mod tests {
                 floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(Epoch::new(
                     333,
                 ))),
-                leader_timeout: Duration::from_secs(1),
+                leader_timeout: NZDuration!(Duration::from_secs(1)),
                 certification_timeout: Duration::from_secs(2),
-                timeout_retry: Duration::from_secs(10),
+                timeout_retry: NZDuration!(Duration::from_secs(10)),
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 fetch_retry_delay: Duration::from_millis(100),
                 view_retention,
@@ -3234,7 +3283,7 @@ mod tests {
             // (finalizing with one validator offline) never stall-nullifies.
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(5)),
-                Duration::from_secs(51),
+                NZDuration!(Duration::from_secs(51)),
                 ViewDelta::new(2),
             ),
         );
@@ -3242,7 +3291,7 @@ mod tests {
 
     fn one_offline<S, F, L>(fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -3251,7 +3300,7 @@ mod tests {
 
     fn one_offline_with_term<S, F, L>(elector: L, mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -3336,8 +3385,8 @@ mod tests {
                     elector: elector.clone(),
                     blocker,
                     automaton: application.clone(),
-                    relay: application.clone(),
-                    reporter: reporter.clone(),
+                    relay: application,
+                    reporter,
                     strategy: Sequential,
                     partition: validator.to_string(),
                     mailbox_size: NZUsize!(1024),
@@ -3345,9 +3394,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -3488,7 +3537,7 @@ mod tests {
         one_offline_with_term::<_, _, RoundRobin>(
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(3)),
-                Duration::from_secs(12),
+                NZDuration!(Duration::from_secs(12)),
                 ViewDelta::new(0),
             ),
             scheme_mocks::fixture,
@@ -3497,7 +3546,7 @@ mod tests {
 
     fn slow_validator<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -3580,8 +3629,8 @@ mod tests {
                     elector: elector.clone(),
                     blocker,
                     automaton: application.clone(),
-                    relay: application.clone(),
-                    reporter: reporter.clone(),
+                    relay: application,
+                    reporter,
                     strategy: Sequential,
                     partition: validator.to_string(),
                     mailbox_size: NZUsize!(1024),
@@ -3589,9 +3638,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -3675,7 +3724,7 @@ mod tests {
 
     fn all_recovery<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -3747,8 +3796,8 @@ mod tests {
                     elector: elector.clone(),
                     blocker,
                     automaton: application.clone(),
-                    relay: application.clone(),
-                    reporter: reporter.clone(),
+                    relay: application,
+                    reporter,
                     strategy: Sequential,
                     partition: validator.to_string(),
                     mailbox_size: NZUsize!(1024),
@@ -3756,9 +3805,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -3876,7 +3925,7 @@ mod tests {
 
     fn all_crash_after_nullify<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -3946,8 +3995,8 @@ mod tests {
                     elector: elector.clone(),
                     blocker,
                     automaton: application.clone(),
-                    relay: application.clone(),
-                    reporter: reporter.clone(),
+                    relay: application,
+                    reporter,
                     strategy: Sequential,
                     partition: validator.to_string(),
                     mailbox_size: NZUsize!(1024),
@@ -3955,9 +4004,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -4076,9 +4125,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -4120,7 +4169,7 @@ mod tests {
 
     fn partition<S, F, L>(fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -4129,7 +4178,7 @@ mod tests {
 
     fn partition_with_term<S, F, L>(elector: L, mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -4202,8 +4251,8 @@ mod tests {
                     elector: elector.clone(),
                     blocker,
                     automaton: application.clone(),
-                    relay: application.clone(),
-                    reporter: reporter.clone(),
+                    relay: application,
+                    reporter,
                     strategy: Sequential,
                     partition: validator.to_string(),
                     mailbox_size: NZUsize!(1024),
@@ -4211,9 +4260,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -4318,7 +4367,7 @@ mod tests {
         partition_with_term::<_, _, RoundRobin>(
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(5)),
-                Duration::from_secs(13),
+                NZDuration!(Duration::from_secs(13)),
                 ViewDelta::new(2),
             ),
             ed25519::fixture,
@@ -4327,7 +4376,7 @@ mod tests {
 
     fn slow_and_lossy_links_seeded<S, F, L>(seed: u64, fixture: F, elector: L) -> String
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -4340,7 +4389,7 @@ mod tests {
         mut fixture: F,
     ) -> String
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -4421,8 +4470,8 @@ mod tests {
                     elector: elector.clone(),
                     blocker,
                     automaton: application.clone(),
-                    relay: application.clone(),
-                    reporter: reporter.clone(),
+                    relay: application,
+                    reporter,
                     strategy: Sequential,
                     partition: validator.to_string(),
                     mailbox_size: NZUsize!(1024),
@@ -4430,9 +4479,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -4486,7 +4535,7 @@ mod tests {
 
     fn slow_and_lossy_links<S, F, L>(fixture: F, elector: L) -> String
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -4501,7 +4550,7 @@ mod tests {
         slow_and_lossy_links_seeded_with_term::<_, _, RoundRobin>(
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(5)),
-                Duration::from_secs(13),
+                NZDuration!(Duration::from_secs(13)),
                 ViewDelta::new(2),
             ),
             6,
@@ -4511,7 +4560,7 @@ mod tests {
 
     fn determinism<S, F, L>(seed: u64, fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S> + Copy,
         L: elector::Config<S>,
     {
@@ -4550,7 +4599,7 @@ mod tests {
 
     fn conflicter<S, F, L>(seed: u64, mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -4636,8 +4685,8 @@ mod tests {
                         elector: elector.clone(),
                         blocker,
                         automaton: application.clone(),
-                        relay: application.clone(),
-                        reporter: reporter.clone(),
+                        relay: application,
+                        reporter,
                         strategy: Sequential,
                         partition: validator.to_string(),
                         mailbox_size: NZUsize!(1024),
@@ -4645,9 +4694,9 @@ mod tests {
                         floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                             Epoch::new(333),
                         )),
-                        leader_timeout: Duration::from_secs(1),
+                        leader_timeout: NZDuration!(Duration::from_secs(1)),
                         certification_timeout: Duration::from_secs(2),
-                        timeout_retry: Duration::from_secs(10),
+                        timeout_retry: NZDuration!(Duration::from_secs(10)),
                         fetch_timeout: NZDuration!(Duration::from_secs(1)),
                         fetch_retry_delay: Duration::from_millis(100),
                         view_retention,
@@ -4721,7 +4770,7 @@ mod tests {
 
     fn invalid<S, F, L>(seed: u64, mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -4811,8 +4860,8 @@ mod tests {
                     elector: elector.clone(),
                     blocker,
                     automaton: application.clone(),
-                    relay: application.clone(),
-                    reporter: reporter.clone(),
+                    relay: application,
+                    reporter,
                     strategy: Sequential,
                     partition: validator.clone().to_string(),
                     mailbox_size: NZUsize!(1024),
@@ -4820,9 +4869,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -4893,7 +4942,7 @@ mod tests {
     // Test that when a node receives finalizations, it reports them.
     fn received_certificates_are_reported<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -4978,8 +5027,8 @@ mod tests {
                     elector: elector.clone(),
                     blocker,
                     automaton: application.clone(),
-                    relay: application.clone(),
-                    reporter: reporter.clone(),
+                    relay: application,
+                    reporter,
                     strategy: Sequential,
                     partition: validator.clone().to_string(),
                     mailbox_size: NZUsize!(1024),
@@ -4987,9 +5036,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -5062,7 +5111,7 @@ mod tests {
 
     fn survives_burst<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -5179,9 +5228,9 @@ mod tests {
                 mailbox_size: NZUsize!(1),
                 epoch,
                 floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
-                leader_timeout: Duration::from_secs(1),
+                leader_timeout: NZDuration!(Duration::from_secs(1)),
                 certification_timeout: Duration::from_secs(2),
-                timeout_retry: Duration::from_secs(10),
+                timeout_retry: NZDuration!(Duration::from_secs(10)),
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 fetch_retry_delay: Duration::from_millis(100),
                 view_retention: ViewDelta::new(10),
@@ -5208,7 +5257,7 @@ mod tests {
 
     fn impersonator<S, F, L>(seed: u64, mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -5297,8 +5346,8 @@ mod tests {
                         elector: elector.clone(),
                         blocker,
                         automaton: application.clone(),
-                        relay: application.clone(),
-                        reporter: reporter.clone(),
+                        relay: application,
+                        reporter,
                         strategy: Sequential,
                         partition: validator.clone().to_string(),
                         mailbox_size: NZUsize!(1024),
@@ -5306,9 +5355,9 @@ mod tests {
                         floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                             Epoch::new(333),
                         )),
-                        leader_timeout: Duration::from_secs(1),
+                        leader_timeout: NZDuration!(Duration::from_secs(1)),
                         certification_timeout: Duration::from_secs(2),
-                        timeout_retry: Duration::from_secs(10),
+                        timeout_retry: NZDuration!(Duration::from_secs(10)),
                         fetch_timeout: NZDuration!(Duration::from_secs(1)),
                         fetch_retry_delay: Duration::from_millis(100),
                         view_retention,
@@ -5363,7 +5412,7 @@ mod tests {
 
     fn equivocator_seeded<S, F, L>(seed: u64, fixture: F, elector: L) -> bool
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -5372,7 +5421,7 @@ mod tests {
 
     fn equivocator_seeded_with_term<S, F, L>(seed: u64, elector: L, mut fixture: F) -> bool
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -5465,8 +5514,8 @@ mod tests {
                         elector: elector.clone(),
                         blocker,
                         automaton: application.clone(),
-                        relay: application.clone(),
-                        reporter: reporter.clone(),
+                        relay: application,
+                        reporter,
                         strategy: Sequential,
                         partition: validator.to_string(),
                         mailbox_size: NZUsize!(1024),
@@ -5474,9 +5523,9 @@ mod tests {
                         floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                             Epoch::new(333),
                         )),
-                        leader_timeout: Duration::from_secs(1),
+                        leader_timeout: NZDuration!(Duration::from_secs(1)),
                         certification_timeout: Duration::from_secs(2),
-                        timeout_retry: Duration::from_secs(10),
+                        timeout_retry: NZDuration!(Duration::from_secs(10)),
                         fetch_timeout: NZDuration!(Duration::from_secs(1)),
                         fetch_retry_delay: Duration::from_millis(100),
                         view_retention,
@@ -5571,9 +5620,9 @@ mod tests {
                 floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(Epoch::new(
                     333,
                 ))),
-                leader_timeout: Duration::from_secs(1),
+                leader_timeout: NZDuration!(Duration::from_secs(1)),
                 certification_timeout: Duration::from_secs(2),
-                timeout_retry: Duration::from_secs(10),
+                timeout_retry: NZDuration!(Duration::from_secs(10)),
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 fetch_retry_delay: Duration::from_millis(100),
                 view_retention,
@@ -5617,7 +5666,7 @@ mod tests {
 
     fn equivocator<S, F, L>(fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S> + Copy,
         L: elector::Config<S>,
     {
@@ -5639,7 +5688,7 @@ mod tests {
                 seed,
                 RoundRobin::default().with_term(
                     TermLength::new(NZU32!(5)),
-                    Duration::from_secs(13),
+                    NZDuration!(Duration::from_secs(13)),
                     ViewDelta::new(2),
                 ),
                 ed25519::fixture,
@@ -5653,7 +5702,7 @@ mod tests {
 
     fn reconfigurer<S, F, L>(seed: u64, mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -5741,8 +5790,8 @@ mod tests {
                         elector: elector.clone(),
                         blocker,
                         automaton: application.clone(),
-                        relay: application.clone(),
-                        reporter: reporter.clone(),
+                        relay: application,
+                        reporter,
                         strategy: Sequential,
                         partition: validator.to_string(),
                         mailbox_size: NZUsize!(1024),
@@ -5750,9 +5799,9 @@ mod tests {
                         floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                             Epoch::new(333),
                         )),
-                        leader_timeout: Duration::from_secs(1),
+                        leader_timeout: NZDuration!(Duration::from_secs(1)),
                         certification_timeout: Duration::from_secs(2),
-                        timeout_retry: Duration::from_secs(10),
+                        timeout_retry: NZDuration!(Duration::from_secs(10)),
                         fetch_timeout: NZDuration!(Duration::from_secs(1)),
                         fetch_retry_delay: Duration::from_millis(100),
                         view_retention,
@@ -5807,7 +5856,7 @@ mod tests {
 
     fn nuller<S, F, L>(seed: u64, mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -5892,8 +5941,8 @@ mod tests {
                         elector: elector.clone(),
                         blocker,
                         automaton: application.clone(),
-                        relay: application.clone(),
-                        reporter: reporter.clone(),
+                        relay: application,
+                        reporter,
                         strategy: Sequential,
                         partition: validator.clone().to_string(),
                         mailbox_size: NZUsize!(1024),
@@ -5901,9 +5950,9 @@ mod tests {
                         floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                             Epoch::new(333),
                         )),
-                        leader_timeout: Duration::from_secs(1),
+                        leader_timeout: NZDuration!(Duration::from_secs(1)),
                         certification_timeout: Duration::from_secs(2),
-                        timeout_retry: Duration::from_secs(10),
+                        timeout_retry: NZDuration!(Duration::from_secs(10)),
                         fetch_timeout: NZDuration!(Duration::from_secs(1)),
                         fetch_retry_delay: Duration::from_millis(100),
                         view_retention,
@@ -5974,7 +6023,7 @@ mod tests {
 
     fn outdated<S, F, L>(seed: u64, mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -6060,8 +6109,8 @@ mod tests {
                         elector: elector.clone(),
                         blocker,
                         automaton: application.clone(),
-                        relay: application.clone(),
-                        reporter: reporter.clone(),
+                        relay: application,
+                        reporter,
                         strategy: Sequential,
                         partition: validator.clone().to_string(),
                         mailbox_size: NZUsize!(1024),
@@ -6069,9 +6118,9 @@ mod tests {
                         floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                             Epoch::new(333),
                         )),
-                        leader_timeout: Duration::from_secs(1),
+                        leader_timeout: NZDuration!(Duration::from_secs(1)),
                         certification_timeout: Duration::from_secs(2),
-                        timeout_retry: Duration::from_secs(10),
+                        timeout_retry: NZDuration!(Duration::from_secs(10)),
                         fetch_timeout: NZDuration!(Duration::from_secs(1)),
                         fetch_retry_delay: Duration::from_millis(100),
                         view_retention,
@@ -6121,7 +6170,7 @@ mod tests {
 
     fn run_1k<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -6194,8 +6243,8 @@ mod tests {
                     elector: elector.clone(),
                     blocker,
                     automaton: application.clone(),
-                    relay: application.clone(),
-                    reporter: reporter.clone(),
+                    relay: application,
+                    reporter,
                     strategy: Sequential,
                     partition: validator.to_string(),
                     mailbox_size: NZUsize!(1024),
@@ -6203,9 +6252,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -6263,7 +6312,7 @@ mod tests {
 
     fn engine_shutdown<S, F, L>(seed: u64, mut fixture: F, elector: L, graceful: bool)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -6331,9 +6380,9 @@ mod tests {
                 floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(Epoch::new(
                     333,
                 ))),
-                leader_timeout: Duration::from_millis(50),
+                leader_timeout: NZDuration!(Duration::from_millis(50)),
                 certification_timeout: Duration::from_millis(100),
-                timeout_retry: Duration::from_millis(250),
+                timeout_retry: NZDuration!(Duration::from_millis(250)),
                 fetch_timeout: NZDuration!(Duration::from_millis(50)),
                 fetch_retry_delay: Duration::from_millis(50),
                 view_retention: ViewDelta::new(4),
@@ -6400,7 +6449,7 @@ mod tests {
 
     fn children_shutdown_on_engine_abort<S, F, L>(seed: u64, fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -6411,7 +6460,7 @@ mod tests {
 
     fn graceful_shutdown<S, F, L>(seed: u64, fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -6422,7 +6471,7 @@ mod tests {
 
     fn attributable_reporter_filtering<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -6479,7 +6528,7 @@ mod tests {
                     Sequential,
                     true, // Enable verification
                 );
-                reporters.push(mock_reporter.clone());
+                reporters.push(mock_reporter);
 
                 let application_cfg = mocks::application::Config::<Sha256, _> {
                     relay: relay.clone(),
@@ -6500,7 +6549,7 @@ mod tests {
                     elector: elector.clone(),
                     blocker,
                     automaton: application.clone(),
-                    relay: application.clone(),
+                    relay: application,
                     reporter: attributable_reporter,
                     strategy: Sequential,
                     partition: validator.to_string(),
@@ -6509,9 +6558,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -6608,7 +6657,7 @@ mod tests {
 
     fn split_views_no_lockup<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -6813,8 +6862,8 @@ mod tests {
                         elector: elector.clone(),
                         blocker,
                         automaton: application.clone(),
-                        relay: application.clone(),
-                        reporter: reporter.clone(),
+                        relay: application,
+                        reporter,
                         strategy: Sequential,
                         partition: validator.to_string(),
                         mailbox_size: NZUsize!(1024),
@@ -6822,9 +6871,9 @@ mod tests {
                         floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                             Epoch::new(333),
                         )),
-                        leader_timeout: Duration::from_secs(10),
+                        leader_timeout: NZDuration!(Duration::from_secs(10)),
                         certification_timeout: Duration::from_secs(11),
-                        timeout_retry: Duration::from_secs(10),
+                        timeout_retry: NZDuration!(Duration::from_secs(10)),
                         fetch_timeout: NZDuration!(Duration::from_secs(1)),
                         fetch_retry_delay: Duration::from_millis(100),
                         view_retention,
@@ -6995,7 +7044,7 @@ mod tests {
         cfg: CertifiedSplitEngineConfig<'_, S, L>,
     ) -> HashMap<usize, CertifiedSplitReporter<S, L>>
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         L: elector::Config<S>,
     {
         let CertifiedSplitEngineConfig {
@@ -7055,16 +7104,16 @@ mod tests {
                 elector: elector.clone(),
                 blocker: oracle.control(validator.clone()),
                 automaton: application.clone(),
-                relay: application.clone(),
-                reporter: reporter.clone(),
+                relay: application,
+                reporter,
                 strategy: Sequential,
                 partition: validator.to_string(),
                 mailbox_size: NZUsize!(1024),
                 epoch,
                 floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
-                leader_timeout: Duration::from_secs(10),
+                leader_timeout: NZDuration!(Duration::from_secs(10)),
                 certification_timeout: Duration::from_secs(11),
-                timeout_retry: Duration::from_secs(10),
+                timeout_retry: NZDuration!(Duration::from_secs(10)),
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 fetch_retry_delay: Duration::from_millis(100),
                 view_retention,
@@ -7099,7 +7148,7 @@ mod tests {
     /// becomes the first new finalization.
     fn certified_split_heals_in_group_led_view<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
         L::Elector: Elector<S, Mode = Scheduled>,
@@ -7310,7 +7359,7 @@ mod tests {
     /// recovered parent becomes the first new finalization.
     fn certified_split_heals_when_lone_holder_leads_first<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
         L::Elector: Elector<S, Mode = Scheduled>,
@@ -7526,7 +7575,7 @@ mod tests {
     /// the first group-led proposal finalize.
     fn certified_split_heals_with_displaced_certified_view<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
         L::Elector: Elector<S, Mode = Scheduled>,
@@ -7766,7 +7815,7 @@ mod tests {
         elector: L,
         suppress_backfill: bool,
     ) where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
         L::Elector: Elector<S, Mode = Scheduled>,
@@ -8072,7 +8121,7 @@ mod tests {
             ed25519::fixture,
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(5)),
-                Duration::from_secs(12),
+                NZDuration!(Duration::from_secs(12)),
                 ViewDelta::new(0),
             ),
             true,
@@ -8086,7 +8135,7 @@ mod tests {
             ed25519::fixture,
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(5)),
-                Duration::from_secs(12),
+                NZDuration!(Duration::from_secs(12)),
                 ViewDelta::new(0),
             ),
             false,
@@ -8170,8 +8219,8 @@ mod tests {
                     elector: elector.clone(),
                     blocker,
                     automaton: application.clone(),
-                    relay: application.clone(),
-                    reporter: reporter.clone(),
+                    relay: application,
+                    reporter,
                     strategy: Sequential,
                     partition: validator.to_string(),
                     mailbox_size: NZUsize!(1024),
@@ -8179,9 +8228,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_millis(100),
+                    leader_timeout: NZDuration!(Duration::from_millis(100)),
                     certification_timeout: Duration::from_millis(200),
-                    timeout_retry: Duration::from_millis(500),
+                    timeout_retry: NZDuration!(Duration::from_millis(500)),
                     fetch_timeout: NZDuration!(Duration::from_millis(100)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -8252,7 +8301,7 @@ mod tests {
         mut fixture: F,
     ) -> String
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -8324,8 +8373,8 @@ mod tests {
                     elector: elector.clone(),
                     blocker,
                     automaton: application.clone(),
-                    relay: application.clone(),
-                    reporter: reporter.clone(),
+                    relay: application,
+                    reporter,
                     strategy: Sequential,
                     partition: validator.to_string(),
                     mailbox_size: NZUsize!(1024),
@@ -8333,9 +8382,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -8438,9 +8487,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -8570,7 +8619,7 @@ mod tests {
     // must produce identical audit state.
     fn hailstorm<S, F, L>(fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S> + Copy,
         L: elector::Config<S>,
     {
@@ -8592,7 +8641,7 @@ mod tests {
                 ViewDelta::new(15),
                 RoundRobin::default().with_term(
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(12),
+                    NZDuration!(Duration::from_secs(12)),
                     ViewDelta::new(0)
                 ),
                 ed25519::fixture
@@ -8603,7 +8652,7 @@ mod tests {
                 ViewDelta::new(15),
                 RoundRobin::default().with_term(
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(12),
+                    NZDuration!(Duration::from_secs(12)),
                     ViewDelta::new(0)
                 ),
                 ed25519::fixture
@@ -8692,7 +8741,7 @@ mod tests {
         link: Link,
         mut fixture: F,
     ) where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -8717,7 +8766,7 @@ mod tests {
         );
         for case in cases {
             let scenario = case.scenario.clone();
-            let twin_indices = case.compromised.clone();
+            let twin_indices = case.compromised;
             assert_eq!(
                 twin_indices.len(),
                 faults,
@@ -8903,8 +8952,8 @@ mod tests {
                             elector: elector.clone(),
                             blocker,
                             automaton: application.clone(),
-                            relay: application.clone(),
-                            reporter: reporter.clone(),
+                            relay: application,
+                            reporter,
                             strategy: Sequential,
                             partition,
                             mailbox_size: NZUsize!(1024),
@@ -8912,9 +8961,9 @@ mod tests {
                             floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                                 Epoch::new(333),
                             )),
-                            leader_timeout: Duration::from_secs(1),
+                            leader_timeout: NZDuration!(Duration::from_secs(1)),
                             certification_timeout: Duration::from_millis(1_500),
-                            timeout_retry: Duration::from_secs(10),
+                            timeout_retry: NZDuration!(Duration::from_secs(10)),
                             fetch_timeout: NZDuration!(Duration::from_secs(1)),
                             fetch_retry_delay: Duration::from_millis(100),
                             view_retention,
@@ -8979,8 +9028,8 @@ mod tests {
                         elector: elector.clone(),
                         blocker,
                         automaton: application.clone(),
-                        relay: application.clone(),
-                        reporter: reporter.clone(),
+                        relay: application,
+                        reporter,
                         strategy: Sequential,
                         partition,
                         mailbox_size: NZUsize!(1024),
@@ -8988,9 +9037,9 @@ mod tests {
                         floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                             Epoch::new(333),
                         )),
-                        leader_timeout: Duration::from_secs(1),
+                        leader_timeout: NZDuration!(Duration::from_secs(1)),
                         certification_timeout: Duration::from_millis(1_500),
-                        timeout_retry: Duration::from_secs(10),
+                        timeout_retry: NZDuration!(Duration::from_secs(10)),
                         fetch_timeout: NZDuration!(Duration::from_secs(1)),
                         fetch_retry_delay: Duration::from_millis(100),
                         view_retention,
@@ -9233,7 +9282,7 @@ mod tests {
             TWINS_CAMPAIGN,
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(3)),
-                Duration::from_secs(12),
+                NZDuration!(Duration::from_secs(12)),
                 ViewDelta::new(0),
             ),
         );
@@ -9246,7 +9295,7 @@ mod tests {
             TWINS_CAMPAIGN,
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(3)),
-                Duration::from_secs(12),
+                NZDuration!(Duration::from_secs(12)),
                 ViewDelta::new(2),
             ),
         );
@@ -9289,7 +9338,7 @@ mod tests {
 
     fn twins<S, F, L>(fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -9426,7 +9475,7 @@ mod tests {
             b"consensus_stable_leader_slow_certifiers",
             RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(50)),
-                /* stall_timeout */ Duration::from_secs(30),
+                /* stall_timeout */ NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             ),
             Handoff::Wait,
@@ -9441,7 +9490,7 @@ mod tests {
             b"consensus_stable_leader_handoff_slow_certifiers",
             RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(7)),
-                /* stall_timeout */ Duration::from_secs(30),
+                /* stall_timeout */ NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             ),
             Handoff::Vote(()),
@@ -9466,7 +9515,7 @@ mod tests {
             b"consensus_short_term_handoff_slow_certifiers",
             RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(3)),
-                /* stall_timeout */ Duration::from_secs(30),
+                /* stall_timeout */ NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             ),
             Handoff::Vote(()),

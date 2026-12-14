@@ -23,20 +23,22 @@
 //!
 //! Sockets, blobs, and pending I/O and sleep futures can move between workers.
 //! Registrations stay on their original worker without keeping it alive. If it
-//! closes, pending I/O futures return errors and pending sleeps panic when polled.
-//! [`crate::Blob::start_sync`] handles can be awaited on another thread, even after
-//! the original runner shuts down.
+//! closes, pending I/O futures return errors, and pending sleeps whose deadline
+//! has not passed panic when polled. [`crate::Blob::start_sync`] handles can be
+//! awaited on another thread, even after the original runner shuts down.
 //!
 //! # Ownership
 //!
-//! Workers own request, timer, and result progress. Each ordinary task has at
-//! most one runnable, which a queue or poller owns, and at most one poll of
-//! that task runs at a time. A queued task can move through overflow or
-//! stealing, and each run queue synchronizes its owner with the workers that
-//! steal from it. Each open serializes its syncs and durable writes across
-//! workers until their results are recorded. Forwarded results, mailboxes, the
-//! global queue, the task set, task handles, supervision, and metrics are also
-//! synchronized across threads.
+//! Workers own request and result progress. Each worker's sleep registrations
+//! live in its timers, which any thread can reach to poll or drop a sleep,
+//! and which a busy peer may expire while the owner is stalled. Each
+//! ordinary task has at most one runnable, which a queue or poller owns, and
+//! at most one poll of that task runs at a time. A queued task can move
+//! through overflow or stealing, and each run queue synchronizes its owner
+//! with the workers that steal from it. Each open serializes its syncs and
+//! durable writes across workers until their results are recorded. Forwarded
+//! results, mailboxes, timers, the global queue, the task set, task
+//! handles, supervision, and metrics are also synchronized across threads.
 //!
 //! # Storage
 //!
@@ -49,23 +51,39 @@
 //!
 //! # Requirements and Progress
 //!
-//! Linux 6.1 or newer is required for single-issuer rings with deferred task
-//! work. Task polls must return so their worker can service I/O and deadlines.
-//! I/O and sleeps stay registered on the worker that first polled them, so a
-//! poll that blocks one worker also delays their results for tasks that have
-//! moved elsewhere.
+//! The runtime requires Linux 7.0 or newer. Each worker's ring uses
+//! single-issuer mode with deferred task work and rewinds its submission queue
+//! on every enter. Task polls must return so their worker can service I/O and
+//! deadlines. I/O stays registered on the worker that first polled it, so a
+//! poll that blocks one worker also delays its results for tasks that have
+//! moved elsewhere. Sleeps stay registered there too, but a busy pool peer
+//! expires a blocked pool worker's sleeps once they are about a millisecond
+//! overdue. No peer expires a dedicated worker's sleeps, and while every other
+//! pool worker is parked, none expires a pool worker's either.
 //!
-//! Each worker limits in-flight I/O according to [`RingConfig::size`]. A receive
-//! can occupy the last slot while a send needed to satisfy it waits to be
-//! submitted. Use deadlines or cancellation to break such dependencies.
+//! # I/O in Flight
+//!
+//! Open workers never refuse I/O or limit how much network I/O is in flight. A
+//! network request is submitted to the kernel as soon as its worker's
+//! submission queue has room and waits there for its socket, so a receive
+//! waiting on its peer cannot hold back the send that answers it. A network
+//! request whose deadline passes, and a network request or read whose future is
+//! dropped or whose worker closes before staging, end without reaching the
+//! kernel. Each worker keeps at most [`Config::with_storage_queue_depth`]
+//! storage requests in flight, and further ones wait on the worker in order.
+//! [`Config::with_ring_size`] only bounds how many requests one submission
+//! passes to the kernel. Completions that do not fit in the completion queue
+//! wait in the kernel. A completion the kernel drops fails its worker, and the
+//! process aborts, since cleanup cannot retire the requests still in flight.
 //!
 //! # Shutdown
 //!
 //! On shutdown, the runner rejects new tasks and I/O, aborts supervised tasks,
 //! and drains registered I/O before returning. The first poll registers an I/O
-//! request with its worker. Registered storage writes and syncs run to completion
-//! even if their futures are dropped while still queued. For pending reads and
-//! network operations, dropping the future or closing the worker requests cancellation.
+//! request with its worker. Registered storage writes, syncs, and resizes run to
+//! completion even if their futures are dropped while still queued. For pending
+//! reads and network operations, dropping the future or closing the worker
+//! requests cancellation.
 //!
 //! Shutdown waits for all workers to finish runtime cleanup and failure publication,
 //! with no timeout. No pool worker closes its mailbox or io_uring ring until
@@ -84,24 +102,14 @@
 //! });
 //! ```
 
-mod driver;
-mod idle;
-mod mailbox;
+pub(crate) mod engine;
 pub(crate) mod operation;
-mod pool;
-mod queue;
-mod registration;
-pub(crate) mod request;
+mod panics;
 mod runtime;
+mod sched;
 mod slab;
-mod sleep;
-pub(crate) mod sockaddr;
 mod spinner;
-mod task;
-mod tasks;
-mod timeout;
-mod waiter;
-mod waker;
+mod wheel;
 
-pub use runtime::{Config, Context, RingConfig, Runner};
+pub use runtime::{Config, Context, Runner};
 pub use spinner::Config as SpinnerConfig;

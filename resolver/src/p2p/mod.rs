@@ -266,12 +266,14 @@ mod tests {
         Address, AddressableManager as _, Blocker, Manager as _, Provider, TrackedPeers,
         authenticated::lookup,
         simulated::{Link, Network, Oracle, Receiver, Sender},
+        utils::mocks::NoopBlocker,
     };
     use commonware_runtime::{
         Clock, Handle, Metrics as _, Quota, Runner, Spawner as _, Supervisor as _, deterministic,
         telemetry::metrics::count_running_tasks,
     };
     use commonware_stream::{
+        Entry as _, SakeCupsSuite,
         cups::{self, Cups},
         sake::{self, Sake},
     };
@@ -462,8 +464,8 @@ mod tests {
 
     fn setup_and_spawn_actor<C, R>(
         context: &deterministic::Context,
-        provider: impl Provider<PublicKey = PublicKey>,
-        blocker: impl Blocker<PublicKey = PublicKey>,
+        provider: impl Provider<Name = PublicKey>,
+        blocker: impl Blocker<Name = PublicKey>,
         signer: impl Signer<PublicKey = PublicKey>,
         connection: (
             Sender<PublicKey, deterministic::Context>,
@@ -483,8 +485,8 @@ mod tests {
 
     fn setup_and_spawn_actor_with_producer<C, R, Pro>(
         context: &deterministic::Context,
-        provider: impl Provider<PublicKey = PublicKey>,
-        blocker: impl Blocker<PublicKey = PublicKey>,
+        provider: impl Provider<Name = PublicKey>,
+        blocker: impl Blocker<Name = PublicKey>,
         signer: impl Signer<PublicKey = PublicKey>,
         connection: (
             Sender<PublicKey, deterministic::Context>,
@@ -953,16 +955,11 @@ mod tests {
                     dummy_consumer(),
                     producer,
                 );
-                mailbox.fetch_all(
-                    [1, 2]
-                        .into_iter()
-                        .map(|subscriber| Fetch {
-                            key: key.clone(),
-                            subscriber: SubscriberTag(subscriber),
-                            span: tracing::Span::none(),
-                        })
-                        .collect(),
-                );
+                mailbox.fetch_all([1, 2].into_iter().map(|subscriber| Fetch {
+                    key: key.clone(),
+                    subscriber: SubscriberTag(subscriber),
+                    span: tracing::Span::none(),
+                }));
                 let (delivered, _, mut verdict) = deliveries.recv().await.unwrap();
                 assert_eq!(delivered.key, key);
                 assert_eq!(delivered.subscribers.len().get(), 2);
@@ -971,16 +968,11 @@ mod tests {
                 // An accepted response can be judged again by a late subscriber,
                 // but that local verdict must never earn another source observation.
                 if previously_accepted {
-                    mailbox.fetch_all(
-                        [3, 4]
-                            .into_iter()
-                            .map(|subscriber| Fetch {
-                                key: key.clone(),
-                                subscriber: SubscriberTag(subscriber),
-                                span: tracing::Span::none(),
-                            })
-                            .collect(),
-                    );
+                    mailbox.fetch_all([3, 4].into_iter().map(|subscriber| Fetch {
+                        key: key.clone(),
+                        subscriber: SubscriberTag(subscriber),
+                        span: tracing::Span::none(),
+                    }));
                     context.sleep(Duration::from_millis(10)).await;
                     verdict
                         .send(Outcome::Resolved(Resolution::Complete))
@@ -1439,8 +1431,7 @@ mod tests {
                         key: key.clone(),
                         subscriber,
                         span: tracing::Span::none(),
-                    })
-                    .collect(),
+                    }),
             );
             let expected = Delivery {
                 key: key.clone(),
@@ -2588,24 +2579,6 @@ mod tests {
         });
     }
 
-    /// A blocker whose blocked-set subscription closes immediately, as test
-    /// mocks elsewhere in the workspace do.
-    #[derive(Clone)]
-    struct ClosedBlocker;
-
-    impl Blocker for ClosedBlocker {
-        type PublicKey = PublicKey;
-
-        fn block(&mut self, _peer: Self::PublicKey) -> commonware_actor::Feedback {
-            commonware_actor::Feedback::Ok
-        }
-
-        fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::PublicKey> {
-            let (_, receiver) = commonware_utils::channel::ring::channel(NZUsize!(1));
-            receiver
-        }
-    }
-
     #[test_traced]
     fn test_closed_blocked_subscription_keeps_fetching() {
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
@@ -2622,12 +2595,13 @@ mod tests {
 
             let (cons1, mut cons_out1) = consumer();
 
-            // The engine keeps serving fetches when the blocked-set stream ends.
+            // The engine keeps serving fetches when the blocked-set stream ends
+            // (NoopBlocker's subscription closes immediately).
             let scheme = schemes.remove(0);
             let mut mailbox1 = setup_and_spawn_actor(
                 &context,
                 oracle.manager(),
-                ClosedBlocker,
+                NoopBlocker::default(),
                 scheme,
                 connections.remove(0),
                 cons1,
@@ -2892,7 +2866,7 @@ mod tests {
             // - key1 targeted to peer 2 (has data) -> should succeed from target
             // - key2 targeted to peer 4 (has data) -> should succeed from target
             // - key3 no targeting -> fetched from any peer (peer 3 has it)
-            mailbox1.fetch_all_targeted(vec![
+            mailbox1.fetch_all_targeted([
                 (key1.clone(), non_empty_vec![peers[1].clone()]), // peer 2 has key1
                 (key2.clone(), non_empty_vec![peers[3].clone()]), // peer 4 has key2
             ]);
@@ -3382,16 +3356,13 @@ mod tests {
                     }
                 );
                 assert_eq!(value, first_response);
-                mailbox.fetch_all(
-                    [SubscriberTag(50), SubscriberTag(51)]
-                        .into_iter()
-                        .map(|subscriber| Fetch {
-                            key: key.clone(),
-                            subscriber,
-                            span: tracing::Span::none(),
-                        })
-                        .collect(),
-                );
+                mailbox.fetch_all([SubscriberTag(50), SubscriberTag(51)].into_iter().map(
+                    |subscriber| Fetch {
+                        key: key.clone(),
+                        subscriber,
+                        span: tracing::Span::none(),
+                    },
+                ));
                 context.sleep(Duration::from_millis(100)).await;
                 assert_eq!(observer.remaining(&key), vec![second_response.clone()]);
                 verdict
@@ -4116,7 +4087,7 @@ mod tests {
             let mut results = HashMap::new();
             for _ in 0..2 {
                 let (key, value) = cons_out1.recv().await.unwrap();
-                results.insert(key.clone(), value);
+                results.insert(key, value);
             }
 
             // Verify both keys were fetched successfully
@@ -4202,7 +4173,7 @@ mod tests {
             let mut results = HashMap::new();
             for _ in 0..3 {
                 let (key, value) = cons_out1.recv().await.unwrap();
-                results.insert(key.clone(), value);
+                results.insert(key, value);
             }
 
             assert_eq!(results.len(), 3);
@@ -5079,11 +5050,16 @@ mod tests {
         }
     }
 
-    /// Mailbox, oracle, and task handles (engine, network) of a peer started by
+    /// Entry every peer started by [`start_lookup_peer`] registers its peer sets under: peers
+    /// named by their Ed25519 keys at SAKE V1 and CUPS V1.
+    type Legacy = cups::Entry<sake::Keyed<PublicKey, sake::X25519>>;
+
+    /// Mailbox, oracle, entry, and task handles (engine, network) of a peer started by
     /// [`start_lookup_peer`].
     type LookupPeer = (
         Mailbox<Key, PublicKey, ()>,
-        lookup::Oracle<PublicKey>,
+        lookup::Oracle<PublicKey, SakeCupsSuite>,
+        Legacy,
         [Handle<()>; 2],
     );
 
@@ -5103,18 +5079,19 @@ mod tests {
     {
         let context = context.child(label);
         let public_key = signer.public_key();
+        let upgrader = Cups::<_, ChaCha20Poly1305>::new(
+            Sake::new(
+                signer.public_key(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(signer, sake::X25519),
+        );
+        let legacy: Legacy = upgrader.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
         let (mut network, mut oracle) = lookup::Network::new(
             context.child("network"),
             lookup::Config::local(
-                Cups::<_, ChaCha20Poly1305>::new(
-                    Sake {
-                        signer,
-                        synchrony_bound: Duration::from_secs(5),
-                        max_handshake_age: Duration::from_secs(10),
-                        version: sake::Version::V1,
-                    },
-                    cups::Version::V1,
-                ),
+                upgrader,
                 b"_COMMONWARE_RESOLVER_TEST",
                 listen,
                 NZUsize!(2),
@@ -5124,7 +5101,7 @@ mod tests {
         );
 
         // Make peer membership and the resolver channel available when connections start.
-        oracle.track(0, peers);
+        oracle.track(0, legacy.peers(peers));
         let connection = network.register(0, Quota::per_second(RATE_LIMIT));
         let network = network.start();
 
@@ -5145,7 +5122,7 @@ mod tests {
             },
         );
         let engine = engine.start(connection);
-        (mailbox, oracle, [engine, network])
+        (mailbox, oracle, legacy, [engine, network])
     }
 
     /// A delayed response must not answer a different request after the requester restarts.
@@ -5174,19 +5151,20 @@ mod tests {
 
             // Start a server that holds each response until the test releases it.
             let (producer, mut requests) = GatedProducer::new();
-            let (_server_mailbox, mut server_oracle, _server_handles) = start_lookup_peer(
-                &context,
-                "server",
-                server.clone(),
-                server_addr,
-                peers(requester_addr),
-                dummy_consumer(),
-                producer,
-            );
+            let (_server_mailbox, mut server_oracle, server_entry, _server_handles) =
+                start_lookup_peer(
+                    &context,
+                    "server",
+                    server.clone(),
+                    server_addr,
+                    peers(requester_addr),
+                    dummy_consumer(),
+                    producer,
+                );
 
             // Allow the peers to connect before fetching so the held response belongs to
             // the requester's first request ID.
-            let (mut mailbox, _oracle, handles) = start_lookup_peer(
+            let (mut mailbox, _oracle, _entry, handles) = start_lookup_peer(
                 &context,
                 "requester",
                 requester.clone(),
@@ -5207,10 +5185,10 @@ mod tests {
 
             // Reconnect before fetching a different key with the new requester's first ID.
             // Its consumer rejects the old value if it is attributed to the new key.
-            server_oracle.track(1, peers(restarted_addr));
+            server_oracle.track(1, server_entry.peers(peers(restarted_addr)));
             let (mut consumer, mut delivered) = consumer();
             consumer.add_expected(new_key.clone(), new_value.clone());
-            let (mut mailbox, mut oracle, _handles) = start_lookup_peer(
+            let (mut mailbox, mut oracle, _entry, _handles) = start_lookup_peer(
                 &context,
                 "requester_restarted",
                 requester.clone(),

@@ -5,60 +5,25 @@
 //! instead for better performance._
 
 use crate::{
-    Context,
     index::unordered::Index,
-    journal::contiguous::variable::Journal,
-    merkle::{Family, Location},
+    journal::contiguous::variable::{Config as JournalConfig, Journal},
+    merkle::Location,
     qmdb::{
-        Error,
-        any::{VariableConfig, VariableValue, unordered, value::VariableEncoding},
-        operation::Key,
+        any::{self, unordered},
+        value::VariableEncoding,
     },
-    translator::Translator,
 };
-use commonware_codec::Read;
-use commonware_cryptography::Hasher;
-use commonware_parallel::Strategy;
-use commonware_runtime::Spawner;
 
 pub type Update<K, V> = unordered::Update<K, VariableEncoding<V>>;
 pub type Operation<F, K, V> = unordered::Operation<F, K, VariableEncoding<V>>;
 
 /// A key-value QMDB based on an authenticated log of operations, supporting authentication of any
 /// value ever associated with a key.
-pub type Db<F, E, K, V, H, T, S> = super::Db<
-    F,
-    E,
-    Journal<E, Operation<F, K, V>>,
-    Index<T, Location<F>>,
-    H,
-    Update<K, V>,
-    { crate::qmdb::any::BITMAP_CHUNK_BYTES },
-    S,
->;
+pub type Db<F, E, K, V, H, T, S> =
+    super::Db<F, E, Journal<E, Operation<F, K, V>>, Index<T, Location<F>>, H, Update<K, V>, S>;
 
-impl<
-    F: Family,
-    E: Context + Spawner,
-    K: Key,
-    V: VariableValue,
-    H: Hasher,
-    T: Translator,
-    S: Strategy,
-> Db<F, E, K, V, H, T, S>
-{
-    /// Returns a [Db] QMDB initialized from `cfg`. Uncommitted log operations will be
-    /// discarded and the state of the db will be as of the last committed operation.
-    /// `Some(max_size)` selects the latest retained commit with at most `max_size` operations.
-    /// `None` selects the latest retained state.
-    pub async fn init(
-        context: E,
-        cfg: VariableConfig<T, <Operation<F, K, V> as Read>::Cfg, S>,
-        max_size: Option<Location<F>>,
-    ) -> Result<Self, Error<F>> {
-        crate::qmdb::any::init(context, cfg, max_size).await
-    }
-}
+/// Configuration for a [Db].
+pub type Config<T, C, S> = any::Config<T, JournalConfig<C>, S>;
 
 /// Partitioned index variants that divide the key space into `2^(P*8)` partitions.
 ///
@@ -66,30 +31,19 @@ impl<
 /// - [partitioned::p256::Db] for 256 partitions (P=1)
 /// - [partitioned::p64k::Db] for 65,536 partitions (P=2)
 pub mod partitioned {
-    pub use super::{Operation, Update};
+    pub use super::{Config, Operation, Update};
     use crate::{
-        Context,
-        index::partitioned::unordered::Index,
-        journal::contiguous::variable::Journal,
-        merkle::{Family, Location},
-        qmdb::{
-            Error,
-            any::{VariableConfig, VariableValue},
-            operation::Key,
-        },
-        translator::Translator,
+        index::partitioned::unordered::Index, journal::contiguous::variable::Journal,
+        merkle::Location,
     };
-    use commonware_codec::Read;
-    use commonware_cryptography::Hasher;
-    use commonware_parallel::Strategy;
-    use commonware_runtime::Spawner;
 
-    /// A key-value QMDB with a partitioned snapshot index and variable-size values.
+    /// A key-value QMDB with a partitioned key index and variable-size values.
     ///
     /// This is the partitioned variant of [super::Db]. The const generic `P` specifies
     /// the number of prefix bytes used for partitioning:
     /// - `P = 1`: 256 partitions
     /// - `P = 2`: 65,536 partitions
+    /// - `P = 3`: ~16 million partitions
     ///
     /// Use partitioned indices when you have a large number of keys (>> 2^(P*8)) and memory
     /// efficiency is important. Keys should be uniformly distributed across the prefix space.
@@ -100,44 +54,21 @@ pub mod partitioned {
         Index<T, Location<F>, P>,
         H,
         Update<K, V>,
-        { crate::qmdb::any::BITMAP_CHUNK_BYTES },
         S,
     >;
-
-    impl<
-        F: Family,
-        E: Context + Spawner,
-        K: Key,
-        V: VariableValue,
-        H: Hasher,
-        T: Translator,
-        const P: usize,
-        S: Strategy,
-    > Db<F, E, K, V, H, T, P, S>
-    {
-        /// Returns a [Db] QMDB initialized from `cfg`. Uncommitted log operations will be
-        /// discarded and the state of the db will be as of the last committed operation.
-        /// `Some(max_size)` selects the latest retained commit with at most `max_size` operations.
-        /// `None` selects the latest retained state.
-        pub async fn init(
-            context: E,
-            cfg: VariableConfig<T, <Operation<F, K, V> as Read>::Cfg, S, core::num::NonZeroUsize>,
-            max_size: Option<Location<F>>,
-        ) -> Result<Self, Error<F>> {
-            crate::qmdb::any::init(context, cfg, max_size).await
-        }
-    }
 
     /// Convenience type aliases for 256 partitions (P=1).
     pub mod p256 {
         /// Variable-value DB with 256 partitions.
         pub type Db<F, E, K, V, H, T, S> = super::Db<F, E, K, V, H, T, 1, S>;
+        pub use super::Config;
     }
 
     /// Convenience type aliases for 65,536 partitions (P=2).
     pub mod p64k {
         /// Variable-value DB with 65,536 partitions.
         pub type Db<F, E, K, V, H, T, S> = super::Db<F, E, K, V, H, T, 2, S>;
+        pub use super::Config;
     }
 }
 
@@ -148,13 +79,14 @@ pub(crate) mod test {
         index::Unordered as _,
         mmr,
         qmdb::{
+            Error,
             any::batch::Slot,
             bitmap::{Candidates, FnCandidates},
             floor::{Bounded, Proportional},
         },
         translator::TwoCap,
     };
-    use commonware_cryptography::{Sha256, sha256::Digest};
+    use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest};
     use commonware_macros::test_traced;
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
@@ -175,17 +107,14 @@ pub(crate) mod test {
 
     pub(crate) fn create_test_config(seed: u64) -> VarConfig {
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
-        VariableConfig {
-            merkle_config: crate::mmr::full::Config {
-                journal_partition: format!("journal-{seed}"),
-                metadata_partition: format!("metadata-{seed}"),
-                items_per_blob: NZU64!(13),
-                write_buffer: NZUsize!(1024),
+        Config {
+            merkle: crate::journal::authenticated::Config {
+                partition: format!("metadata-{seed}"),
                 replay_buffer: NZUsize!(1024),
                 strategy: Sequential,
-                page_cache: page_cache.clone(),
+                resident_height: Default::default(),
             },
-            journal_config: crate::journal::contiguous::variable::Config {
+            log: crate::journal::contiguous::variable::Config {
                 partition: format!("log-journal-{seed}"),
                 items_per_section: NZU64!(7),
                 write_buffer: NZUsize!(1024),
@@ -197,12 +126,12 @@ pub(crate) mod test {
             translator: TwoCap,
             init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
-            init_concurrency: (),
+            init_concurrency: NZUsize!(2),
         }
     }
 
     pub(crate) type VarConfig =
-        VariableConfig<TwoCap, ((), (commonware_codec::RangeCfg<usize>, ())), Sequential>;
+        Config<TwoCap, ((), (commonware_codec::RangeCfg<usize>, ())), Sequential>;
 
     /// A type alias for the concrete [Db] type used in these unit tests.
     pub(crate) type AnyTest =
@@ -266,12 +195,12 @@ pub(crate) mod test {
                 unordered::Operation::Delete(key) => {
                     batch = batch.write(key, None);
                 }
-                unordered::Operation::CommitFloor(_, _) => {
-                    panic!("CommitFloor not supported in apply_ops");
+                unordered::Operation::Commit(_, _) => {
+                    panic!("Commit not supported in apply_ops");
                 }
             }
         }
-        let merkleized = batch.merkleize(&db, None, &mut Proportional).await.unwrap();
+        let merkleized = batch.merkleize(&db).await.unwrap();
         db.apply_batch(merkleized).await.unwrap()
     }
 
@@ -290,13 +219,12 @@ pub(crate) mod test {
             for i in 0..200u64 {
                 seed = seed.write(key(i), Some(to_bytes(i)));
             }
-            let seed = seed.merkleize(&db, None, &mut Proportional).await.unwrap();
+            let seed = seed.merkleize(&db).await.unwrap();
             let db = db.apply_batch(seed).await.unwrap().commit().await.unwrap();
 
             // Read set: key(5) duplicated at slots 0 and 3, read-only key(6), missing key(9000),
             // and key(20) deleted at slot 4.
-            let read_keys = [key(5), key(6), key(9000), key(5), key(20)];
-            let keys: Vec<&Digest> = read_keys.iter().collect();
+            let keys = [key(5), key(6), key(9000), key(5), key(20)];
             let slots = vec![
                 Slot::Put(to_bytes(5_000)),
                 Slot::Keep,
@@ -312,7 +240,7 @@ pub(crate) mod test {
 
             let mut explicit = db.new_batch();
             let explicit_values = explicit.get_many(&keys, &db).await.unwrap();
-            for (key, slot) in read_keys.iter().zip(&slots) {
+            for (key, slot) in keys.iter().zip(&slots) {
                 match slot {
                     Slot::Keep => {}
                     Slot::Put(value) => explicit = explicit.write(*key, Some(value.clone())),
@@ -322,21 +250,11 @@ pub(crate) mod test {
             for (k, v) in &unstaged {
                 explicit = explicit.write(*k, v.clone());
             }
-            let explicit_root = explicit
-                .merkleize(&db, None, &mut Proportional)
-                .await
-                .unwrap()
-                .root();
+            let explicit_root = explicit.merkleize(&db).await.unwrap().root();
 
-            let (staged_values, staged) = db.new_batch().stage(&keys, &db).await.unwrap();
+            let (staged, staged_values) = db.new_batch().stage(&keys, &db).await.unwrap();
             let staged_root = staged
-                .merkleize(
-                    slots.clone(),
-                    unstaged.clone(),
-                    None,
-                    &db,
-                    &mut Proportional,
-                )
+                .merkleize(slots.clone(), unstaged.clone(), &db)
                 .await
                 .unwrap()
                 .root();
@@ -354,7 +272,7 @@ pub(crate) mod test {
     /// superseded), and the grandparent's apply performs that transition, making the resolved
     /// location the key's database location. Merkleize must therefore supersede the resolved
     /// location itself (see `StagedLoc`). Trusting the recorded base instead fails at apply: a
-    /// rewritten key's snapshot location no longer matches the stale base (a panic), and a created
+    /// rewritten key's index location no longer matches the stale base (a panic), and a created
     /// key's `None` base emits a second create that leaks the migrated location's active bit.
     #[test_traced("WARN")]
     fn unordered_variable_staged_ancestor_applied_before_merkleize() {
@@ -369,7 +287,7 @@ pub(crate) mod test {
             for i in 0..8u64 {
                 seed = seed.write(key(i), Some(to_bytes(i)));
             }
-            let seed = seed.merkleize(&db, None, &mut Proportional).await.unwrap();
+            let seed = seed.merkleize(&db).await.unwrap();
             let db = db.apply_batch(seed).await.unwrap().commit().await.unwrap();
 
             // Grandparent -> parent chain. The parent touches neither staged key, so the
@@ -378,19 +296,18 @@ pub(crate) mod test {
                 .new_batch()
                 .write(key(0), Some(to_bytes(1_000)))
                 .write(key(100), Some(to_bytes(1_001)))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             let parent = grandparent
                 .new_batch::<Sha256>()
                 .write(key(1), Some(to_bytes(1_002)))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
-            let read_keys = [key(0), key(100)];
-            let keys: Vec<&Digest> = read_keys.iter().collect();
-            let (values, staged) = parent
+            let keys = [key(0), key(100)];
+            let (staged, values) = parent
                 .new_batch::<Sha256>()
                 .stage(&keys, &db)
                 .await
@@ -402,17 +319,14 @@ pub(crate) mod test {
             let db = db.apply_batch(grandparent).await.unwrap();
 
             let slots = vec![Slot::Put(to_bytes(2_000)), Slot::Put(to_bytes(2_001))];
-            let staged = staged
-                .merkleize(slots, Vec::new(), None, &db, &mut Proportional)
-                .await
-                .unwrap();
+            let staged = staged.merkleize(slots, Vec::new(), &db).await.unwrap();
 
             // The explicit path over the same applied state must agree.
             let explicit_root = parent
                 .new_batch::<Sha256>()
                 .write(key(0), Some(to_bytes(2_000)))
                 .write(key(100), Some(to_bytes(2_001)))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap()
                 .root();
@@ -459,28 +373,27 @@ pub(crate) mod test {
                 for i in 0..8u64 {
                     seed = seed.write(key(i), Some(to_bytes(i)));
                 }
-                let seed = seed.merkleize(&db, None, &mut Proportional).await.unwrap();
+                let seed = seed.merkleize(&db).await.unwrap();
                 let db = db.apply_batch(seed).await.unwrap().commit().await.unwrap();
 
                 let grandparent = db
                     .new_batch()
                     .write(key(0), Some(to_bytes(1_000)))
                     .write(key(100), Some(to_bytes(1_001)))
-                    .merkleize(&db, None, &mut Proportional)
+                    .merkleize(&db)
                     .await
                     .unwrap();
                 let parent = grandparent
                     .new_batch::<Sha256>()
                     .write(key(1), Some(to_bytes(1_002)))
-                    .merkleize(&db, None, &mut Proportional)
+                    .merkleize(&db)
                     .await
                     .unwrap();
 
                 // key(3) is untouched by the ancestors (their floor raises move other
                 // keys), so its staged read stays committed-resolved.
-                let read_keys = [key(0), key(100), key(1), key(3)];
-                let keys: Vec<&Digest> = read_keys.iter().collect();
-                let (values, staged) = parent
+                let keys = [key(0), key(100), key(1), key(3)];
+                let (staged, values) = parent
                     .new_batch::<Sha256>()
                     .stage(&keys, &db)
                     .await
@@ -503,10 +416,7 @@ pub(crate) mod test {
                     Slot::Delete,
                     Slot::Put(to_bytes(2_002)),
                 ];
-                let staged = staged
-                    .merkleize(slots, Vec::new(), None, &db, &mut Proportional)
-                    .await
-                    .unwrap();
+                let staged = staged.merkleize(slots, Vec::new(), &db).await.unwrap();
 
                 // The explicit path over the same chain must agree.
                 let explicit_root = parent
@@ -515,7 +425,7 @@ pub(crate) mod test {
                     .write(key(100), Some(to_bytes(2_001)))
                     .write(key(1), None)
                     .write(key(3), Some(to_bytes(2_002)))
-                    .merkleize(&db, None, &mut Proportional)
+                    .merkleize(&db)
                     .await
                     .unwrap()
                     .root();
@@ -579,7 +489,7 @@ pub(crate) mod test {
                         Some(vec![(i % 255) as u8; ((i % 13) + 7) as usize]),
                     );
                 }
-                let _ = batch.merkleize(&db, None, &mut Proportional).await.unwrap();
+                let _ = batch.merkleize(&db).await.unwrap();
             }
 
             // Simulate a failure and test that we rollback to the previous root.
@@ -594,7 +504,7 @@ pub(crate) mod test {
                 let v = vec![(i % 255) as u8; ((i % 13) + 7) as usize];
                 batch = batch.write(k, Some(v));
             }
-            let merkleized = batch.merkleize(&db, None, &mut Proportional).await.unwrap();
+            let merkleized = batch.merkleize(&db).await.unwrap();
             let db = db.apply_batch(merkleized).await.unwrap();
             let db = db.commit().await.unwrap();
             let root = db.root();
@@ -610,7 +520,7 @@ pub(crate) mod test {
                     let v = vec![((i + 1) % 255) as u8; ((i % 13) + 8) as usize];
                     batch = batch.write(k, Some(v));
                 }
-                let _ = batch.merkleize(&db, None, &mut Proportional).await.unwrap();
+                let _ = batch.merkleize(&db).await.unwrap();
             }
 
             // Simulate a failure and test that we rollback to the previous root.
@@ -628,7 +538,7 @@ pub(crate) mod test {
                 let v = vec![((i + 1) % 255) as u8; ((i % 13) + 8) as usize];
                 batch = batch.write(k, Some(v));
             }
-            let merkleized = batch.merkleize(&db, None, &mut Proportional).await.unwrap();
+            let merkleized = batch.merkleize(&db).await.unwrap();
             let db = db.apply_batch(merkleized).await.unwrap();
             let db = db.commit().await.unwrap();
             let root = db.root();
@@ -643,7 +553,7 @@ pub(crate) mod test {
                     let k = Sha256::hash(&[&i.to_be_bytes()]);
                     batch = batch.write(k, None);
                 }
-                let _ = batch.merkleize(&db, None, &mut Proportional).await.unwrap();
+                let _ = batch.merkleize(&db).await.unwrap();
             }
 
             // Simulate a failure and test that we rollback to the previous root.
@@ -660,16 +570,16 @@ pub(crate) mod test {
                 let k = Sha256::hash(&[&i.to_be_bytes()]);
                 batch = batch.write(k, None);
             }
-            let merkleized = batch.merkleize(&db, None, &mut Proportional).await.unwrap();
+            let merkleized = batch.merkleize(&db).await.unwrap();
             let db = db.apply_batch(merkleized).await.unwrap();
             let db = db.commit().await.unwrap();
 
             let root = db.root();
-            let inactivity_floor = db.inactivity_floor_loc();
+            let inactivity_floor = db.inactivity_floor();
             let db = db.sync().await.unwrap(); // test pruning boundary after sync w/ prune
             let db = db.prune(inactivity_floor).await.unwrap();
             let bounds = db.bounds();
-            let snapshot_items = db.snapshot.items();
+            let index_items = db.index.items();
 
             db.sync().await.unwrap();
 
@@ -677,8 +587,8 @@ pub(crate) mod test {
             let db = open_db(context.child("open").with_attribute("index", 5)).await;
             assert_eq!(root, db.root());
             assert_eq!(db.bounds(), bounds);
-            assert_eq!(db.inactivity_floor_loc(), inactivity_floor);
-            assert_eq!(db.snapshot.items(), snapshot_items);
+            assert_eq!(db.inactivity_floor(), inactivity_floor);
+            assert_eq!(db.index.items(), index_items);
 
             db.destroy().await.unwrap();
         });
@@ -700,13 +610,13 @@ pub(crate) mod test {
                 .write(key1, Some(vec![10]))
                 .write(key2, Some(vec![20]))
                 .write(key3, Some(vec![30]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             let db = db.apply_batch(merkleized).await.unwrap();
 
             // inactivity_floor should be at some location < op_count
-            let inactivity_floor = db.inactivity_floor_loc();
+            let inactivity_floor = db.inactivity_floor();
             let beyond_floor = inactivity_floor + 1;
 
             // Try to prune beyond the inactivity floor
@@ -731,13 +641,13 @@ pub(crate) mod test {
             let batch_a = db
                 .new_batch()
                 .write(key1, Some(vec![10]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             let batch_b = db
                 .new_batch()
                 .write(key2, Some(vec![20]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -775,30 +685,24 @@ pub(crate) mod test {
             let seed = db
                 .new_batch()
                 .write(key, Some(vec![0]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             let db = db.apply_batch(seed).await.unwrap();
 
             let keys = [&key];
-            let (_, staged) = db.new_batch().stage(&keys, &db).await.unwrap();
+            let (staged, _) = db.new_batch().stage(&keys, &db).await.unwrap();
             let sibling = db
                 .new_batch()
                 .write(key, Some(vec![1]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             let db = db.apply_batch(sibling).await.unwrap();
 
             assert!(matches!(
                 staged
-                    .merkleize(
-                        vec![Slot::Put(vec![2])],
-                        Vec::new(),
-                        None,
-                        &db,
-                        &mut Proportional
-                    )
+                    .merkleize(vec![Slot::Put(vec![2])], Vec::new(), &db)
                     .await,
                 Err(Error::StaleBatch)
             ));
@@ -808,45 +712,52 @@ pub(crate) mod test {
     #[test_traced("WARN")]
     fn test_prepared_staged_merkleize_retains_ancestors() {
         deterministic::Runner::default().start(|context| async move {
+            // Create an applied base for a speculative chain.
             let db = create_test_db(context.child("prepared")).await;
             let key = |i: u64| Sha256::hash(&[&i.to_be_bytes()]);
             let mut seed = db.new_batch();
             for i in 0..64 {
                 seed = seed.write(key(i), Some(to_bytes(i)));
             }
-            let seed = seed.merkleize(&db, None, &mut Proportional).await.unwrap();
+            let seed = seed.merkleize(&db).await.unwrap();
             let db = db.apply_batch(seed).await.unwrap();
 
+            // Keep one value only in the grandparent's diff so descendants must read that ancestor.
             let grandparent = db
                 .new_batch()
                 .write(key(0), Some(to_bytes(1_000)))
                 .write(key(100), Some(to_bytes(1_001)))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             let parent = grandparent
                 .new_batch::<Sha256>()
                 .write(key(1), Some(to_bytes(2_000)))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             assert!(!parent.diff.iter().any(|(k, _)| *k == key(100)));
+
+            // Compute the reference root while the caller holds every ancestor handle.
             let expected_root = parent
                 .new_batch::<Sha256>()
                 .write(key(0), Some(to_bytes(3_000)))
                 .write(key(101), Some(to_bytes(3_001)))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap()
                 .root();
 
+            // Stage an overwrite that reads its current value from the grandparent.
             let target = key(0);
-            let (values, staged) = parent
+            let (staged, values) = parent
                 .new_batch::<Sha256>()
                 .stage(&[&target], &db)
                 .await
                 .unwrap();
             assert_eq!(values, vec![Some(to_bytes(1_000))]);
+
+            // Check ancestor ownership after prefetch releases the caller's handles.
             let weak_grandparent = Arc::downgrade(&grandparent);
             let mut caller_ancestors = Some((grandparent, parent));
             let (prepared, updates) = staged
@@ -856,9 +767,9 @@ pub(crate) mod test {
                     &db,
                     &Proportional,
                     FnCandidates(|floor, tip, limit, out: &mut Vec<_>| {
-                        // Preparation must retain the chain before prefetch starts.
+                        // Release the caller's handles at the start of prefetch.
                         drop(caller_ancestors.take());
-                        db.bitmap.as_ref().fill(floor, tip, limit, out)
+                        (&db.bitmap).fill(floor, tip, limit, out)
                     }),
                 )
                 .await
@@ -866,19 +777,19 @@ pub(crate) mod test {
             assert!(caller_ancestors.is_none());
             assert!(weak_grandparent.upgrade().is_some());
 
-            let (batch, retained_ancestors) = prepared
-                .merkleize_with_floor_walk(None, updates, db.bitmap.as_ref(), &mut Proportional)
+            // The finished batch must retain inherited values without retaining ancestor handles.
+            let batch = prepared
+                .walk_floor_and_merkleize(updates, &db.bitmap, &mut Proportional)
                 .await
                 .unwrap();
             assert_eq!(batch.root(), expected_root);
-            // Current's additional root computation needs this post-merkleization lifetime.
-            assert!(weak_grandparent.upgrade().is_some());
+            assert!(weak_grandparent.upgrade().is_none());
             assert_eq!(
                 batch.get(&key(100), &db).await.unwrap(),
                 Some(to_bytes(1_001))
             );
-            drop(retained_ancestors);
 
+            // Apply the completed chain and verify values from each generation.
             let db = db.apply_batch(batch).await.unwrap();
             for (k, value) in [(0, 3_000), (1, 2_000), (100, 1_001), (101, 3_001)] {
                 assert_eq!(db.get(&key(k)).await.unwrap(), Some(to_bytes(value)));
@@ -900,14 +811,14 @@ pub(crate) mod test {
             let seed_a = db_a
                 .new_batch()
                 .write(key_a, Some(vec![1]))
-                .merkleize(&db_a, None, &mut Proportional)
+                .merkleize(&db_a)
                 .await
                 .unwrap();
             let db_a = db_a.apply_batch(seed_a).await.unwrap();
             let seed_b = db_b
                 .new_batch()
                 .write(key_b, Some(vec![2]))
-                .merkleize(&db_b, None, &mut Proportional)
+                .merkleize(&db_b)
                 .await
                 .unwrap();
             let db_b = db_b.apply_batch(seed_b).await.unwrap();
@@ -921,7 +832,7 @@ pub(crate) mod test {
                 Err(Error::StaleRead)
             ));
 
-            let (_, staged) = db_a.new_batch().stage(&keys, &db_a).await.unwrap();
+            let (staged, _) = db_a.new_batch().stage(&keys, &db_a).await.unwrap();
             assert!(matches!(
                 staged.expand(&keys, &db_b).await,
                 Err(Error::StaleRead)
@@ -941,7 +852,7 @@ pub(crate) mod test {
             let batch_a = db
                 .new_batch()
                 .write(Sha256::hash(&[&[1]]), Some(vec![10]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             let batch_b = db
@@ -951,7 +862,7 @@ pub(crate) mod test {
                 .write(Sha256::hash(&[&[4]]), Some(vec![40]))
                 .write(Sha256::hash(&[&[5]]), Some(vec![50]))
                 .write(Sha256::hash(&[&[6]]), Some(vec![60]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -984,19 +895,19 @@ pub(crate) mod test {
             let a = db
                 .new_batch()
                 .write(key1, Some(vec![10]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             let b = a
                 .new_batch::<Sha256>()
                 .write(key2, Some(vec![20]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             let c = b
                 .new_batch::<Sha256>()
                 .write(key3, Some(vec![30]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1025,19 +936,19 @@ pub(crate) mod test {
             let common_parent = db
                 .new_batch()
                 .write(Sha256::hash(&[&[10]]), Some(vec![10]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             let sibling_a = common_parent
                 .new_batch::<Sha256>()
                 .write(Sha256::hash(&[&[11]]), Some(vec![11]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             let sibling_b = common_parent
                 .new_batch::<Sha256>()
                 .write(Sha256::hash(&[&[12]]), Some(vec![12]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             let db = db.apply_batch(sibling_a).await.unwrap();
@@ -1050,19 +961,19 @@ pub(crate) mod test {
             let parent_a = db
                 .new_batch()
                 .write(Sha256::hash(&[&[1]]), Some(vec![10]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             let parent_b = db
                 .new_batch()
                 .write(Sha256::hash(&[&[2]]), Some(vec![20]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             let child_b = parent_b
                 .new_batch::<Sha256>()
                 .write(Sha256::hash(&[&[3]]), Some(vec![30]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1093,13 +1004,13 @@ pub(crate) mod test {
             let parent = db
                 .new_batch()
                 .write(key1, Some(vec![10]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             let child = parent
                 .new_batch::<Sha256>()
                 .write(key2, Some(vec![20]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1127,13 +1038,13 @@ pub(crate) mod test {
             let parent = db
                 .new_batch()
                 .write(key1, Some(vec![10]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             let child = parent
                 .new_batch::<Sha256>()
                 .write(key2, Some(vec![20]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1150,26 +1061,22 @@ pub(crate) mod test {
     mod from_sync_testable {
         use super::*;
         use crate::{
-            merkle::{Family, Location, full::Merkle},
+            merkle::{Family, Location},
             qmdb::any::sync::tests::FromSyncTestable,
         };
-        use futures::future::join_all;
 
         impl<F: Family> FromSyncTestable
             for Db<F, deterministic::Context, Digest, Vec<u8>, Sha256, TwoCap, Sequential>
         {
-            type Merkle = Merkle<F, deterministic::Context, Digest, Sequential>;
+            type Frontier =
+                crate::journal::authenticated::Frontier<F, deterministic::Context, Digest>;
 
-            fn into_log_components(self) -> (Self::Merkle, Self::Journal) {
-                (self.log.merkle, self.log.journal)
+            fn into_log_components(self) -> (Self::Frontier, Self::Journal) {
+                (self.log.frontier, self.log.journal)
             }
 
             async fn pinned_nodes_at(&self, loc: Location<F>) -> Vec<Digest> {
-                join_all(F::nodes_to_pin(loc).map(|p| self.log.merkle.get_node(p)))
-                    .await
-                    .into_iter()
-                    .map(|n| n.unwrap().unwrap())
-                    .collect()
+                self.log.pinned_nodes_at(loc).await.unwrap()
             }
         }
     }
@@ -1198,16 +1105,20 @@ pub(crate) mod test {
     #[allow(dead_code)]
     fn assert_non_trait_futures_are_send(db: &AnyTest, key: Digest, value: Vec<u8>) {
         let batch = db.new_batch().write(key, Some(value));
-        is_send(batch.merkleize(db, None, &mut Proportional));
+        is_send(batch.merkleize(db));
         let mut policy = Bounded {
             entries: 1,
             skips: 1,
         };
-        is_send(db.new_batch().merkleize(db, None, &mut policy));
+        is_send(db.new_batch().merkleize_with(db, &mut policy));
         is_send(async move {
-            let (_, staged) = db.new_batch().stage(&[&key], db).await?;
+            let (staged, _) = db.new_batch().stage(&[&key], db).await?;
+            staged.merkleize(Vec::new(), Vec::new(), db).await
+        });
+        is_send(async move {
+            let (staged, _) = db.new_batch().stage(&[&key], db).await?;
             staged
-                .merkleize(Vec::new(), Vec::new(), None, db, &mut policy)
+                .merkleize_with(Vec::new(), Vec::new(), db, &mut policy)
                 .await
         });
         is_send(db.get_with_loc(&key));
@@ -1243,11 +1154,7 @@ pub(crate) mod test {
                     _ => unreachable!(),
                 }
             }
-            let borrow_root = batch
-                .merkleize(&db, None, &mut Proportional)
-                .await
-                .unwrap()
-                .root();
+            let borrow_root = batch.merkleize(&db).await.unwrap().root();
 
             // Owned batch path.
             let mut batch = base.new_batch::<Sha256>();
@@ -1262,11 +1169,7 @@ pub(crate) mod test {
                     _ => unreachable!(),
                 }
             }
-            let batch_root = batch
-                .merkleize(&db, None, &mut Proportional)
-                .await
-                .unwrap()
-                .root();
+            let batch_root = batch.merkleize(&db).await.unwrap().root();
 
             assert_eq!(borrow_root, batch_root);
 
@@ -1293,7 +1196,7 @@ pub(crate) mod test {
             let child_batch = base
                 .new_batch::<Sha256>()
                 .write(key, Some(value.clone()))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1328,7 +1231,7 @@ pub(crate) mod test {
             let parent_batch = base
                 .new_batch::<Sha256>()
                 .write(key_a, Some(val_a.clone()))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1338,7 +1241,7 @@ pub(crate) mod test {
             let child_batch = parent_batch
                 .new_batch::<Sha256>()
                 .write(key_b, Some(val_b.clone()))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1374,7 +1277,7 @@ pub(crate) mod test {
             let fork_a = base
                 .new_batch::<Sha256>()
                 .write(key_a, Some(vec![10u8; 8]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1383,7 +1286,7 @@ pub(crate) mod test {
             let fork_b = base
                 .new_batch::<Sha256>()
                 .write(key_b, Some(vec![20u8; 8]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1432,7 +1335,7 @@ pub(crate) mod test {
             let batch1 = base
                 .new_batch::<Sha256>()
                 .write(key, Some(vec![1u8; 8]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             collection.insert(batch1.root(), batch1);
@@ -1444,7 +1347,7 @@ pub(crate) mod test {
             let batch2 = batch1_ref
                 .new_batch::<Sha256>()
                 .write(key, Some(vec![2u8; 8]))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
             collection.insert(batch2.root(), batch2);
@@ -1474,7 +1377,7 @@ pub(crate) mod test {
             let parent_batch = base
                 .new_batch::<Sha256>()
                 .write(key_x, Some(val_a.clone()))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1482,7 +1385,7 @@ pub(crate) mod test {
             let child_batch = parent_batch
                 .new_batch::<Sha256>()
                 .write(key_x, None)
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1520,7 +1423,7 @@ pub(crate) mod test {
             let parent_batch = base
                 .new_batch::<Sha256>()
                 .write(key_x, Some(val_a.clone()))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1529,7 +1432,7 @@ pub(crate) mod test {
             let child_batch = parent_batch
                 .new_batch::<Sha256>()
                 .write(key_x, Some(val_b.clone()))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1569,7 +1472,7 @@ pub(crate) mod test {
             let grandparent_batch = base
                 .new_batch::<Sha256>()
                 .write(key_a, Some(val_a.clone()))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1579,7 +1482,7 @@ pub(crate) mod test {
             let parent_batch = grandparent_batch
                 .new_batch::<Sha256>()
                 .write(key_b, Some(val_b.clone()))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1589,7 +1492,7 @@ pub(crate) mod test {
             let child_batch = parent_batch
                 .new_batch::<Sha256>()
                 .write(key_c, Some(val_c.clone()))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1634,7 +1537,7 @@ pub(crate) mod test {
             let grandparent_batch = base
                 .new_batch::<Sha256>()
                 .write(key_x, Some(val_a.clone()))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1643,7 +1546,7 @@ pub(crate) mod test {
             let parent_batch = grandparent_batch
                 .new_batch::<Sha256>()
                 .write(key_x, Some(val_b.clone()))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1651,7 +1554,7 @@ pub(crate) mod test {
             let child_batch = parent_batch
                 .new_batch::<Sha256>()
                 .write(key_x, None)
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1690,7 +1593,7 @@ pub(crate) mod test {
             let a = db
                 .new_batch()
                 .write(key_a, Some(val_a.clone()))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1699,7 +1602,7 @@ pub(crate) mod test {
             let b = a
                 .new_batch::<Sha256>()
                 .write(key_b, Some(val_b.clone()))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1712,7 +1615,7 @@ pub(crate) mod test {
             let c = b
                 .new_batch::<Sha256>()
                 .write(key_c, Some(val_c.clone()))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1755,7 +1658,7 @@ pub(crate) mod test {
             let a = base
                 .new_batch::<Sha256>()
                 .write(key_a, Some(val_a.clone()))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1764,7 +1667,7 @@ pub(crate) mod test {
             let b = a
                 .new_batch::<Sha256>()
                 .write(key_b, Some(val_b.clone()))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1773,7 +1676,7 @@ pub(crate) mod test {
             let c = b
                 .new_batch::<Sha256>()
                 .write(key_c, Some(val_c.clone()))
-                .merkleize(&db, None, &mut Proportional)
+                .merkleize(&db)
                 .await
                 .unwrap();
 
@@ -1782,10 +1685,10 @@ pub(crate) mod test {
             drop(b);
 
             // Apply only the tip. This is !skip_ancestors (db hasn't changed).
-            // Before the fix, a's and b's snapshot diffs would be silently lost.
+            // Before the fix, a's and b's index diffs would be silently lost.
             let db = db.apply_batch(c).await.unwrap().commit().await.unwrap();
 
-            // All three keys must be in the snapshot.
+            // All three keys must be in the index.
             assert_eq!(db.get(&key_a).await.unwrap().unwrap(), val_a);
             assert_eq!(db.get(&key_b).await.unwrap().unwrap(), val_b);
             assert_eq!(db.get(&key_c).await.unwrap().unwrap(), val_c);

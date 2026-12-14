@@ -1,12 +1,12 @@
 //! Mock implementations for testing.
 
-use crate::{CheckedSender, LimitedSender, Receiver, Recipients};
+use crate::{BlockedSubscription, Blocker, CheckedSender, LimitedSender, Receiver, Recipients};
 use commonware_actor::{Feedback, Unreliable};
-use commonware_cryptography::PublicKey;
 use commonware_runtime::{
     IoBuf, IoBufs, Metrics as RuntimeMetrics, Name, Supervisor,
     telemetry::metrics::{Metric, Registered},
 };
+use commonware_utils::{Array, NZUsize, channel::ring};
 use core::future;
 use std::{
     convert::Infallible, marker::PhantomData, num::NonZeroUsize, sync::Arc, time::SystemTime,
@@ -50,32 +50,32 @@ impl RuntimeMetrics for Metrics {
 /// The sender retains a static peer set so that [`Recipients::All`] can be
 /// expanded consistently with the [`crate::Sender`] contract.
 #[derive(Clone, Debug, Default)]
-pub struct InertSender<P> {
-    peers: Arc<[P]>,
+pub struct InertSender<N> {
+    peers: Arc<[N]>,
 }
 
 /// Checked sender returned by [`InertSender`].
 #[derive(Debug)]
-pub struct InertCheckedSender<P> {
-    recipients: Vec<P>,
+pub struct InertCheckedSender<N> {
+    recipients: Vec<N>,
 }
 
 /// Receiver that never yields a message.
 #[derive(Debug, Default)]
-pub struct InertReceiver<P> {
-    _phantom: PhantomData<P>,
+pub struct InertReceiver<N> {
+    _phantom: PhantomData<N>,
 }
 
-impl<P: PublicKey> LimitedSender for InertSender<P> {
-    type PublicKey = P;
+impl<N: Array> LimitedSender for InertSender<N> {
+    type Name = N;
     type Checked<'a>
-        = InertCheckedSender<P>
+        = InertCheckedSender<N>
     where
         Self: 'a;
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         Ok(InertCheckedSender {
             recipients: match recipients {
@@ -87,10 +87,10 @@ impl<P: PublicKey> LimitedSender for InertSender<P> {
     }
 }
 
-impl<P: PublicKey> CheckedSender for InertCheckedSender<P> {
-    type PublicKey = P;
+impl<N: Array> CheckedSender for InertCheckedSender<N> {
+    type Name = N;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         self.recipients.clone()
     }
 
@@ -99,11 +99,11 @@ impl<P: PublicKey> CheckedSender for InertCheckedSender<P> {
     }
 }
 
-impl<P: PublicKey> Receiver for InertReceiver<P> {
+impl<N: Array> Receiver for InertReceiver<N> {
     type Error = Infallible;
-    type PublicKey = P;
+    type Name = N;
 
-    async fn recv(&mut self) -> Result<(P, IoBuf), Self::Error> {
+    async fn recv(&mut self) -> Result<(N, IoBuf), Self::Error> {
         future::pending().await
     }
 
@@ -113,7 +113,7 @@ impl<P: PublicKey> Receiver for InertReceiver<P> {
 }
 
 /// Construct an inert point-to-point channel over a static peer set.
-pub fn inert_channel<P: PublicKey>(peers: impl AsRef<[P]>) -> (InertSender<P>, InertReceiver<P>) {
+pub fn inert_channel<N: Array>(peers: impl AsRef<[N]>) -> (InertSender<N>, InertReceiver<N>) {
     (
         InertSender {
             peers: Arc::from(peers.as_ref()),
@@ -122,6 +122,33 @@ pub fn inert_channel<P: PublicKey>(peers: impl AsRef<[P]>) -> (InertSender<P>, I
             _phantom: PhantomData,
         },
     )
+}
+
+/// Blocker that accepts every request without blocking anyone.
+#[derive(Clone, Debug)]
+pub struct NoopBlocker<N> {
+    _phantom: PhantomData<N>,
+}
+
+impl<N> Default for NoopBlocker<N> {
+    fn default() -> Self {
+        Self {
+            _phantom: PhantomData,
+        }
+    }
+}
+
+impl<N: Array> Blocker for NoopBlocker<N> {
+    type Name = N;
+
+    fn block(&mut self, _peer: N) -> Feedback {
+        Feedback::Ok
+    }
+
+    fn blocked(&mut self) -> BlockedSubscription<N> {
+        let (_, receiver) = ring::channel(NZUsize!(1));
+        receiver
+    }
 }
 
 #[cfg(test)]
@@ -133,12 +160,12 @@ mod tests {
     use commonware_utils::test_rng;
 
     #[derive(Clone)]
-    struct RejectingSender<P: PublicKey> {
-        peer: P,
+    struct RejectingSender<N: Array> {
+        peer: N,
     }
 
-    impl<P: PublicKey> LimitedSender for RejectingSender<P> {
-        type PublicKey = P;
+    impl<N: Array> LimitedSender for RejectingSender<N> {
+        type Name = N;
         type Checked<'a>
             = Self
         where
@@ -146,16 +173,16 @@ mod tests {
 
         fn check(
             &mut self,
-            _recipients: Recipients<Self::PublicKey>,
+            _recipients: Recipients<Self::Name>,
         ) -> Result<Self::Checked<'_>, SystemTime> {
             Ok(self.clone())
         }
     }
 
-    impl<P: PublicKey> CheckedSender for RejectingSender<P> {
-        type PublicKey = P;
+    impl<N: Array> CheckedSender for RejectingSender<N> {
+        type Name = N;
 
-        fn recipients(&self) -> Vec<Self::PublicKey> {
+        fn recipients(&self) -> Vec<Self::Name> {
             vec![self.peer.clone()]
         }
 

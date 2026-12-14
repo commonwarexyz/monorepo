@@ -1,8 +1,11 @@
 //! Database batch lifecycle and state sync for [`Stateful`](super::Stateful).
 //!
 //! `db` defines the traits a storage backend implements to be driven by
-//! [`Stateful`](super::Stateful) and implements them for QMDB databases ([`any`], [`current`],
-//! [`immutable`], [`keyless`]). [`p2p`] fetches and serves state sync data over the network.
+//! [`Stateful`](super::Stateful) and implements them for QMDB databases through [`qmdb::Qmdb`]
+//! ([`any`], [`current`], [`immutable`](commonware_storage::qmdb::immutable),
+//! [`keyless`](commonware_storage::qmdb::keyless), and
+//! [`compact`](commonware_storage::qmdb::compact)). [`p2p`] fetches and serves state sync data
+//! over the network.
 //!
 //! # Batch Lifecycle
 //!
@@ -80,9 +83,10 @@
 //! # Failures
 //!
 //! Database failures are fatal. [`DatabaseSet`] implementations panic when a database fails to
-//! open, apply, finalize, or prune, and [`Barrier::durable`] panics when a deferred sync fails. A
-//! mutation that is cancelled also loses its database until restart (see [`Shared`]). A database
-//! that fails state sync is reported through the error returned by [`StateSyncSet::sync`].
+//! open, apply, finalize, or prune, and [`Barrier::durable`] panics when a deferred sync fails.
+//! Cancelling a mutation can leave some databases usable, but the set and all its handles must
+//! still be discarded and recovered on restart (see [`DatabaseSet`]). A database that fails state
+//! sync is reported through the error returned by [`StateSyncSet::sync`].
 
 use commonware_actor::mailbox::{self, Policy};
 use commonware_consensus::{
@@ -92,7 +96,7 @@ use commonware_consensus::{
 use commonware_cryptography::{Digest, Digested, Digestible};
 use commonware_macros::select;
 use commonware_runtime::{Error as RuntimeError, Handle, Metrics, Spawner};
-use commonware_storage::qmdb::sync::{self, Request, Source, source};
+use commonware_storage::qmdb::sync::{Request, Source, source};
 use commonware_utils::{
     NZUsize,
     channel::{fallible::AsyncFallibleExt, mpsc, oneshot, ring},
@@ -114,10 +118,12 @@ use std::{
 use tracing::debug;
 
 pub mod any;
+mod compact;
 pub mod current;
-pub mod immutable;
-pub mod keyless;
+mod immutable;
+mod keyless;
 pub mod p2p;
+pub mod qmdb;
 
 /// A database shared across tasks.
 ///
@@ -494,6 +500,10 @@ impl Barrier {
 /// # Mutation Safety
 ///
 /// Calls to [`Self::apply`], [`Self::finalize`], and [`Self::prune`] must not overlap.
+/// Cancelling a pending call may leave some members completed, others untouched, and others
+/// [lost](Shared). Discard the entire set and all handles to its members, including clones and
+/// readers, and recover on restart, even if every member remains accessible.
+///
 /// Implementations panic if a database mutation fails (see
 /// [Failures](crate::stateful::db#failures)).
 pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
@@ -561,6 +571,8 @@ pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
     ///
     /// Returns once every database exposes its batch as an independently recoverable checkpoint.
     /// Durability starts separately with [`Self::finalize`].
+    ///
+    /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
     fn apply(&self, batches: Self::Merkleized) -> impl Future<Output = ()> + Send;
 
     /// Starts persisting every checkpoint applied before this call.
@@ -568,12 +580,16 @@ pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
     /// The returned [`Barrier`] resolves once that state is durable in every database. Batches
     /// applied while it is pending are not covered and need a later finalization. The barrier
     /// must be awaited before finalizing again.
+    ///
+    /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
     fn finalize(&self) -> impl Future<Output = Barrier> + Send;
 
     /// Prunes each database to its target in `targets`.
     ///
     /// The state represented by `targets` must already be durable, and no barrier may be pending.
     /// Pruning effects must be durable before this returns.
+    ///
+    /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
     fn prune(&self, targets: &Self::SyncTargets) -> impl Future<Output = ()> + Send;
 
     /// Returns the targets of the latest applied checkpoints (which need not be durable yet).
@@ -614,6 +630,11 @@ pub trait StateSyncDb<E, R>: ManagedDb<E> {
     /// - When `reached_target` is `Some`, report each reached target on it at most once, in the
     ///   order reached. Reports never wait, so an observer that falls behind skips intermediate
     ///   reports.
+    ///
+    /// A target the database cannot reach, such as a compact target covering more than its last
+    /// commit, fails the sync whether it is `target` or arrives on `tip_updates`. Targets come
+    /// from [`Application::sync_targets`](super::Application::sync_targets), so a malformed one is
+    /// a caller bug.
     #[allow(clippy::too_many_arguments)]
     fn sync_db(
         context: E,
@@ -1710,122 +1731,6 @@ impl<D: Digest, T: Clone> CoordinatorState<D, T> {
     }
 }
 
-/// Syncs a database that durably persists its operation log.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn sync_standard_db<E, DB, S>(
-    context: E,
-    config: DB::Config,
-    source: S,
-    target: sync::Target<DB::Family, DB::Digest>,
-    tip_updates: ring::Receiver<sync::Target<DB::Family, DB::Digest>>,
-    finish: Option<mpsc::Receiver<()>>,
-    reached_target: Option<ring::Sender<sync::Target<DB::Family, DB::Digest>>>,
-    sync_config: SyncEngineConfig,
-) -> Result<DB, sync::Error<DB::Family, S::Error, DB::Digest>>
-where
-    DB: sync::Database<Context = E>,
-    S: sync::SourceFor<DB>,
-{
-    sync::sync(sync::engine::Config {
-        context,
-        source,
-        target,
-        max_outstanding_requests: sync_config.max_outstanding_requests,
-        fetch_batch_size: sync_config.fetch_batch_size,
-        apply_batch_size: sync_config.apply_batch_size,
-        db_config: config,
-        update_rx: Some(tip_updates),
-        finish_rx: finish,
-        reached_target_tx: reached_target,
-    })
-    .await
-}
-
-/// Aborts an adapter task when its owning sync future completes or is cancelled.
-struct Forwarder(Handle<()>);
-
-impl Drop for Forwarder {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-/// Syncs a compact database, which does not persist its operation log.
-///
-/// A compact target that does not convert to an engine target fails the sync when passed as
-/// `target` and is ignored when it arrives on `tip_updates`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn sync_compact_db<E, DB, S>(
-    context: E,
-    config: DB::Config,
-    source: S,
-    target: sync::CompactTarget<DB::Family, DB::Digest>,
-    mut tip_updates: ring::Receiver<sync::CompactTarget<DB::Family, DB::Digest>>,
-    finish: Option<mpsc::Receiver<()>>,
-    reached_target: Option<ring::Sender<sync::CompactTarget<DB::Family, DB::Digest>>>,
-    sync_config: SyncEngineConfig,
-) -> Result<DB, sync::Error<DB::Family, S::Error, DB::Digest>>
-where
-    E: Metrics + Spawner,
-    DB: sync::Database<Context = E>,
-    S: sync::SourceFor<DB>,
-{
-    let mut initial = sync::Target::try_from(&target).map_err(sync::Error::Engine)?;
-    // Start at the newest target already queued.
-    while let Ok(update) = tip_updates.try_recv() {
-        let Ok(update) = sync::Target::try_from(&update) else {
-            continue;
-        };
-        if update.advances(&initial) {
-            initial = update;
-        }
-    }
-
-    let (update_tx, update_rx) = ring::channel(NZUsize!(1));
-    let update_forwarder = Forwarder(context.child("compact_updates").spawn(move |_| async move {
-        while let Some(update) = tip_updates.recv().await {
-            let Ok(update) = sync::Target::try_from(&update) else {
-                continue;
-            };
-            if !update_tx.send_lossy(update) {
-                break;
-            }
-        }
-    }));
-
-    let reached_target_tx = reached_target.map(|reached| {
-        let (tx, mut rx) = ring::channel::<sync::Target<DB::Family, DB::Digest>>(NZUsize!(1));
-        context.child("compact_reached").spawn(move |_| async move {
-            while let Some(reached_engine_target) = rx.recv().await {
-                let target = sync::CompactTarget {
-                    root: reached_engine_target.root,
-                    size: reached_engine_target.range.end(),
-                };
-                if !reached.send_lossy(target) {
-                    break;
-                }
-            }
-        });
-        tx
-    });
-
-    let result = sync::sync(sync::engine::Config {
-        context,
-        source,
-        target: initial,
-        db_config: config,
-        fetch_batch_size: sync_config.fetch_batch_size,
-        apply_batch_size: sync_config.apply_batch_size,
-        max_outstanding_requests: sync_config.max_outstanding_requests,
-        update_rx: Some(update_rx),
-        finish_rx: finish,
-        reached_target_tx,
-    })
-    .await;
-    drop(update_forwarder);
-    result
-}
-
 #[tracing::instrument(name = "stateful.db.apply", level = "info", skip_all, fields(index = index))]
 async fn apply<E, T: ManagedDb<E>>(database: T, batch: T::Merkleized, index: Option<usize>) -> T {
     // Mutable apply failures are fatal because the batch may already have been
@@ -1982,7 +1887,9 @@ mod tests {
         Shared, StateSyncDb, StateSyncSet, SyncEngineConfig, TipUpdate, dispatch_queued_tips,
         drain_generation_updates, mailbox,
     };
-    use crate::stateful::tests::mocks::{TestMerkleized, TestUnmerkleized, anchor as mock_anchor};
+    use crate::stateful::tests::mocks::{
+        FlushControl, TestDb as ObservedDb, TestMerkleized, TestUnmerkleized, anchor as mock_anchor,
+    };
     use commonware_cryptography::sha256;
     use commonware_macros::select;
     use commonware_runtime::{
@@ -2015,10 +1922,13 @@ mod tests {
             Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
         };
         use commonware_storage::{
-            journal::contiguous::{
-                fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
+            journal::{
+                authenticated::Config as MerkleConfig,
+                contiguous::{
+                    fixed::Config as FixedJournalConfig, variable::Config as VariableJournalConfig,
+                },
             },
-            merkle::{full::Config as MerkleConfig, mmr},
+            merkle::mmr,
             qmdb::{
                 any as storage_any, current as storage_current, immutable as storage_immutable,
                 keyless as storage_keyless,
@@ -2141,13 +2051,10 @@ mod tests {
 
         fn merkle_config(suffix: &str) -> MerkleConfig<Sequential> {
             MerkleConfig {
-                journal_partition: format!("initial-target-{suffix}-merkle-journal"),
-                metadata_partition: format!("initial-target-{suffix}-merkle-metadata"),
-                items_per_blob: NZU64!(11),
-                write_buffer: NZUsize!(1024),
+                partition: format!("initial-target-{suffix}-merkle-metadata"),
                 replay_buffer: NZUsize!(1024),
                 strategy: Sequential,
-                page_cache: page_cache(),
+                resident_height: Default::default(),
             }
         }
 
@@ -2173,53 +2080,57 @@ mod tests {
             }
         }
 
-        fn any_fixed_config(suffix: &str) -> storage_any::FixedConfig<TwoCap, Sequential> {
+        fn any_fixed_config(
+            suffix: &str,
+        ) -> storage_any::Config<TwoCap, FixedJournalConfig, Sequential> {
             storage_any::Config {
-                merkle_config: merkle_config(suffix),
-                journal_config: fixed_journal_config(suffix),
+                merkle: merkle_config(suffix),
+                log: fixed_journal_config(suffix),
                 translator: TwoCap,
                 init_cache: Some(NZUsize!(1024)),
                 init_buffer: NZUsize!(1 << 21),
-                init_concurrency: (),
+                init_concurrency: NZUsize!(2),
             }
         }
 
         fn any_variable_config(
             suffix: &str,
-        ) -> storage_any::VariableConfig<TwoCap, ((), ()), Sequential> {
+        ) -> storage_any::Config<TwoCap, VariableJournalConfig<((), ())>, Sequential> {
             storage_any::Config {
-                merkle_config: merkle_config(suffix),
-                journal_config: variable_journal_config(suffix, ((), ())),
+                merkle: merkle_config(suffix),
+                log: variable_journal_config(suffix, ((), ())),
                 translator: TwoCap,
                 init_cache: Some(NZUsize!(1024)),
                 init_buffer: NZUsize!(1 << 21),
-                init_concurrency: (),
+                init_concurrency: NZUsize!(2),
             }
         }
 
-        fn current_fixed_config(suffix: &str) -> storage_current::FixedConfig<TwoCap, Sequential> {
+        fn current_fixed_config(
+            suffix: &str,
+        ) -> storage_current::Config<TwoCap, FixedJournalConfig, Sequential> {
             storage_current::Config {
-                merkle_config: merkle_config(suffix),
-                journal_config: fixed_journal_config(suffix),
+                merkle: merkle_config(suffix),
+                log: fixed_journal_config(suffix),
                 grafted_metadata_partition: format!("initial-target-{suffix}-grafted-metadata"),
                 translator: TwoCap,
                 init_cache: Some(NZUsize!(1024)),
                 init_buffer: NZUsize!(1 << 21),
-                init_concurrency: (),
+                init_concurrency: NZUsize!(2),
             }
         }
 
         fn current_variable_config(
             suffix: &str,
-        ) -> storage_current::VariableConfig<TwoCap, ((), ()), Sequential> {
+        ) -> storage_current::Config<TwoCap, VariableJournalConfig<((), ())>, Sequential> {
             storage_current::Config {
-                merkle_config: merkle_config(suffix),
-                journal_config: variable_journal_config(suffix, ((), ())),
+                merkle: merkle_config(suffix),
+                log: variable_journal_config(suffix, ((), ())),
                 grafted_metadata_partition: format!("initial-target-{suffix}-grafted-metadata"),
                 translator: TwoCap,
                 init_cache: Some(NZUsize!(1024)),
                 init_buffer: NZUsize!(1 << 21),
-                init_concurrency: (),
+                init_concurrency: NZUsize!(2),
             }
         }
 
@@ -2227,10 +2138,11 @@ mod tests {
             suffix: &str,
         ) -> storage_immutable::fixed::Config<TwoCap, Sequential> {
             storage_immutable::Config {
-                merkle_config: merkle_config(suffix),
+                merkle: merkle_config(suffix),
                 log: fixed_journal_config(suffix),
                 translator: TwoCap,
                 init_buffer: NZUsize!(1 << 21),
+                init_concurrency: NZUsize!(2),
             }
         }
 
@@ -2238,10 +2150,11 @@ mod tests {
             suffix: &str,
         ) -> storage_immutable::variable::Config<TwoCap, ((), ()), Sequential> {
             storage_immutable::Config {
-                merkle_config: merkle_config(suffix),
+                merkle: merkle_config(suffix),
                 log: variable_journal_config(suffix, ((), ())),
                 translator: TwoCap,
                 init_buffer: NZUsize!(1 << 21),
+                init_concurrency: NZUsize!(2),
             }
         }
 
@@ -2249,6 +2162,7 @@ mod tests {
             storage_keyless::Config {
                 merkle: merkle_config(suffix),
                 log: fixed_journal_config(suffix),
+                init_concurrency: NZUsize!(2),
             }
         }
 
@@ -2258,6 +2172,7 @@ mod tests {
             storage_keyless::Config {
                 merkle: merkle_config(suffix),
                 log: variable_journal_config(suffix, ()),
+                init_concurrency: NZUsize!(2),
             }
         }
 
@@ -2267,7 +2182,6 @@ mod tests {
             storage_immutable::CompactConfig {
                 strategy: Sequential,
                 witness: variable_journal_config(suffix, ()),
-                commit_codec_config: (),
             }
         }
 
@@ -2276,8 +2190,7 @@ mod tests {
         ) -> storage_immutable::variable::CompactConfig<((), ()), Sequential> {
             storage_immutable::CompactConfig {
                 strategy: Sequential,
-                witness: variable_journal_config(suffix, ()),
-                commit_codec_config: ((), ()),
+                witness: variable_journal_config(suffix, ((), ())),
             }
         }
 
@@ -2287,7 +2200,6 @@ mod tests {
             storage_keyless::CompactConfig {
                 strategy: Sequential,
                 witness: variable_journal_config(suffix, ()),
-                commit_codec_config: (),
             }
         }
 
@@ -2297,7 +2209,6 @@ mod tests {
             storage_keyless::CompactConfig {
                 strategy: Sequential,
                 witness: variable_journal_config(suffix, ()),
-                commit_codec_config: (),
             }
         }
 
@@ -3804,6 +3715,39 @@ mod tests {
 
             drop(reader1);
             apply.await;
+        });
+    }
+
+    #[test]
+    fn tuple_apply_cancellation_leaves_completed_and_untouched_members() {
+        deterministic::Runner::default().start(|_context| async move {
+            type DbSet = (Shared<ObservedDb>, Shared<ObservedDb>);
+
+            let first = FlushControl::default();
+            let second = FlushControl::default();
+            let databases = (
+                Shared::new("test", ObservedDb::gated(first.clone())),
+                Shared::new("test", ObservedDb::gated(second.clone())),
+            );
+            let readers = <DbSet as DatabaseSet<deterministic::Context>>::readers(&databases);
+            let reader2 = readers.1.read().await;
+
+            // The first member finishes while the second waits for `reader2` to be released.
+            let mut apply = Box::pin(<DbSet as DatabaseSet<deterministic::Context>>::apply(
+                &databases,
+                (TestMerkleized, TestMerkleized),
+            ));
+            assert!(apply.as_mut().now_or_never().is_none());
+
+            // Cancel the apply, then release the reader it was waiting behind.
+            drop(apply);
+            drop(reader2);
+
+            // Neither member was lost, yet only the first applied its batch.
+            assert!(readers.0.read().now_or_never().is_some());
+            assert!(readers.1.read().now_or_never().is_some());
+            assert_eq!(first.applied.load(Ordering::Relaxed), 1);
+            assert_eq!(second.applied.load(Ordering::Relaxed), 0);
         });
     }
 

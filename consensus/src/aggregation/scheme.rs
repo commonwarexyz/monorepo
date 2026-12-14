@@ -46,13 +46,13 @@ pub mod bls12381_multisig {
 
     impl_certificate_bls12381_multisig!(&'a Item<D>, Namespace, N3f1);
 
-    impl<D: commonware_cryptography::Digest, P: commonware_cryptography::PublicKey, V>
-        super::Scheme<D> for Scheme<P, V>
+    impl<D: commonware_cryptography::Digest, P: commonware_utils::Array, V> super::Scheme<D>
+        for Scheme<P, V>
     where
         V: commonware_cryptography::bls12381::primitives::variant::Variant,
     {
         fn recovery_namespace(&self) -> crate::aggregation::types::RecoveryNamespace {
-            self.generic.namespace().recovery_namespace()
+            self.generic.namespace.recovery_namespace()
         }
     }
 }
@@ -70,8 +70,8 @@ pub mod bls12381_threshold {
 
     impl_certificate_bls12381_threshold!(&'a Item<D>, Namespace, N3f1);
 
-    impl<D: commonware_cryptography::Digest, P: commonware_cryptography::PublicKey, V>
-        super::Scheme<D> for Scheme<P, V>
+    impl<D: commonware_cryptography::Digest, P: commonware_utils::Array, V> super::Scheme<D>
+        for Scheme<P, V>
     where
         V: commonware_cryptography::bls12381::primitives::variant::Variant,
     {
@@ -94,9 +94,11 @@ pub mod ed25519 {
 
     impl_certificate_ed25519!(&'a Item<D>, Namespace, N3f1);
 
-    impl<D: commonware_cryptography::Digest> super::Scheme<D> for Scheme {
+    impl<D: commonware_cryptography::Digest, P: commonware_utils::Array> super::Scheme<D>
+        for Scheme<P>
+    {
         fn recovery_namespace(&self) -> crate::aggregation::types::RecoveryNamespace {
-            self.generic.namespace().recovery_namespace()
+            self.generic.namespace.recovery_namespace()
         }
     }
 }
@@ -114,11 +116,11 @@ pub mod secp256r1 {
 
     impl_certificate_secp256r1!(&'a Item<D>, Namespace, N3f1);
 
-    impl<D: commonware_cryptography::Digest, P: commonware_cryptography::PublicKey> super::Scheme<D>
+    impl<D: commonware_cryptography::Digest, P: commonware_utils::Array> super::Scheme<D>
         for Scheme<P>
     {
         fn recovery_namespace(&self) -> crate::aggregation::types::RecoveryNamespace {
-            self.generic.namespace().recovery_namespace()
+            self.generic.namespace.recovery_namespace()
         }
     }
 }

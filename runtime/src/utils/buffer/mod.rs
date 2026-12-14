@@ -9,6 +9,8 @@ mod tip;
 mod write;
 
 pub use read::Read;
+#[commonware_macros::stability(ALPHA)]
+pub use write::Snapshot;
 pub use write::Write;
 
 /// A shared sync result.
@@ -146,7 +148,9 @@ mod tests {
     use crate::{
         Blob as _, Error, Handle, IoBufMut, IoBufs, IoBufsMut, ReadOptions, Runner, Storage,
         WriteOptions, deterministic,
-        mocks::{DelayedSyncBlob, WriteFaultContext, WriteFaults, next_pending_sync},
+        mocks::{
+            DelayedSyncBlob, MigratingReadBlob, WriteFaultContext, WriteFaults, next_pending_sync,
+        },
     };
     use commonware_macros::test_traced;
     use commonware_utils::{NZUsize, sync::Mutex};
@@ -219,6 +223,7 @@ mod tests {
         fn write(data: &mut Vec<u8>, offset: u64, buf: &[u8]) -> Result<(), Error> {
             let start = usize::try_from(offset).map_err(|_| Error::OffsetOverflow)?;
             let end = start.checked_add(buf.len()).ok_or(Error::OffsetOverflow)?;
+            std::alloc::Layout::array::<u8>(end).map_err(|_| Error::OffsetOverflow)?;
             if end > data.len() {
                 data.resize(end, 0);
             }
@@ -234,6 +239,7 @@ mod tests {
             len: usize,
             options: ReadOptions,
         ) -> Result<IoBufsMut, Error> {
+            crate::storage::read_offset(0, offset, len).ok_or(Error::OffsetOverflow)?;
             self.read_at_buf(offset, len, IoBufMut::with_capacity(len), options)
                 .await
         }
@@ -245,17 +251,22 @@ mod tests {
             buf: impl Into<IoBufsMut> + Send,
             _options: ReadOptions,
         ) -> Result<IoBufsMut, Error> {
-            let start = usize::try_from(offset).map_err(|_| Error::OffsetOverflow)?;
-            let end = start.checked_add(len).ok_or(Error::OffsetOverflow)?;
+            let mut out = buf.into();
+            assert!(out.capacity() >= len);
+            let start = crate::storage::read_offset(0, offset, len).ok_or(Error::OffsetOverflow)?;
+            // SAFETY: `len` bytes are filled by copy_from_slice below (zero bytes when empty).
+            unsafe { out.set_len(len) };
+            if len == 0 {
+                return Ok(out);
+            }
+            let start = usize::try_from(start).map_err(|_| Error::BlobInsufficientLength)?;
+            let end = start
+                .checked_add(len)
+                .ok_or(Error::BlobInsufficientLength)?;
             let state = self.state.lock();
             if end > state.data.len() {
                 return Err(Error::BlobInsufficientLength);
             }
-
-            let mut out = buf.into();
-            assert!(out.capacity() >= len);
-            // SAFETY: `len` bytes are filled by copy_from_slice below.
-            unsafe { out.set_len(len) };
             out.copy_from_slice(&state.data[start..end]);
             Ok(out)
         }
@@ -266,7 +277,20 @@ mod tests {
             buf: impl Into<IoBufs> + Send,
             options: WriteOptions,
         ) -> Result<(), Error> {
-            let buf = buf.into().coalesce();
+            let buf = buf.into();
+            if offset > i64::MAX as u64 {
+                return Err(Error::OffsetOverflow);
+            }
+            if buf.is_empty() {
+                return Ok(());
+            }
+            let end = offset
+                .checked_add(buf.len() as u64)
+                .filter(|end| *end <= i64::MAX as u64)
+                .ok_or(Error::OffsetOverflow)?;
+            let end = usize::try_from(end).map_err(|_| Error::OffsetOverflow)?;
+            std::alloc::Layout::array::<u8>(end).map_err(|_| Error::OffsetOverflow)?;
+            let buf = buf.coalesce();
             let mut state = self.state.lock();
             Self::write(&mut state.data, offset, buf.as_ref())?;
             state.writes += 1;
@@ -287,7 +311,11 @@ mod tests {
         }
 
         async fn resize(&self, len: u64) -> Result<(), Error> {
+            if len > i64::MAX as u64 {
+                return Err(Error::OffsetOverflow);
+            }
             let len = usize::try_from(len).map_err(|_| Error::OffsetOverflow)?;
+            std::alloc::Layout::array::<u8>(len).map_err(|_| Error::OffsetOverflow)?;
             self.state.lock().data.resize(len, 0);
             Ok(())
         }
@@ -476,6 +504,92 @@ mod tests {
             let tail = reader.read(4).await.unwrap().coalesce();
             assert_eq!(tail.as_ref(), b"ghij");
             assert_eq!(reader.position(), 10);
+        });
+    }
+
+    #[test_traced]
+    fn test_read_cancelled_refill_rewinds() {
+        for start in [0, 2] {
+            for seek_after_cancel in [false, true] {
+                deterministic::Runner::default().start(|context| async move {
+                    let data = b"abcdefghijkl";
+                    let (blob, _) = context.open("partition", b"cancelled-read").await.unwrap();
+                    blob.write_at(0, data, WriteOptions::default())
+                        .await
+                        .unwrap();
+                    let blob = Arc::new(MigratingReadBlob::new(blob, false));
+                    let mut reader = Read::new(blob.clone(), data.len() as u64, NZUsize!(4));
+                    assert_eq!(
+                        reader.read(start).await.unwrap().coalesce().as_ref(),
+                        &data[..start]
+                    );
+                    let reads = blob.reads();
+
+                    // Neither an empty read nor an unpolled read changes the cursor or issues I/O.
+                    assert!(reader.read(0).await.unwrap().is_empty());
+                    drop(reader.read(10));
+                    assert_eq!(reader.position(), start as u64);
+                    assert_eq!(blob.reads(), reads);
+
+                    // With start = 2, this consumes buffered bytes before the refill yields.
+                    let mut read = Box::pin(reader.read(10));
+                    assert!(read.as_mut().now_or_never().is_none());
+                    assert_eq!(blob.reads(), reads + 1);
+                    drop(read);
+
+                    // Rewind immediately, before any subsequent read or seek.
+                    assert_eq!(reader.position(), start as u64);
+                    assert_eq!(reader.blob_remaining(), (data.len() - start) as u64);
+                    let resumed = if seek_after_cancel {
+                        reader.seek_to(6).unwrap();
+                        6
+                    } else {
+                        start
+                    };
+                    assert_eq!(
+                        reader
+                            .read(data.len() - resumed)
+                            .await
+                            .unwrap()
+                            .coalesce()
+                            .as_ref(),
+                        &data[resumed..]
+                    );
+                    assert_eq!(reader.position(), data.len() as u64);
+                    assert_eq!(reader.blob_remaining(), 0);
+                });
+            }
+        }
+    }
+
+    #[test_traced]
+    fn test_read_refill_error_rewinds() {
+        deterministic::Runner::default().start(|context| async move {
+            let data = b"abcdefghijkl";
+            let (blob, _) = context.open("partition", b"failed-read").await.unwrap();
+            let blob = Arc::new(blob);
+            // A short backing blob fails the second refill, after a prefix has been gathered.
+            blob.write_at(0, &data[..8], WriteOptions::default())
+                .await
+                .unwrap();
+            let mut reader = Read::new(blob.clone(), data.len() as u64, NZUsize!(4));
+            assert_eq!(reader.read(2).await.unwrap().coalesce().as_ref(), b"ab");
+
+            let err = reader.read(10).await.unwrap_err();
+            assert!(matches!(err, Error::BlobInsufficientLength));
+            assert_eq!(reader.position(), 2);
+            assert_eq!(reader.blob_remaining(), 10);
+
+            // Once the backing bytes are available, retry from the original position.
+            blob.write_at(8, &data[8..], WriteOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                reader.read(10).await.unwrap().coalesce().as_ref(),
+                &data[2..]
+            );
+            assert_eq!(reader.position(), data.len() as u64);
+            assert_eq!(reader.blob_remaining(), 0);
         });
     }
 
@@ -856,6 +970,44 @@ mod tests {
     }
 
     #[test_traced]
+    fn test_write_snapshot_waits_for_flush_and_stays_bounded() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let (blob, size) = context.open("partition", b"write_snapshot").await.unwrap();
+            let mut writer = Write::new(std::sync::Arc::new(blob), size, NZUsize!(8));
+            writer = writer.write_at(0, b"hello").await.unwrap();
+            assert!(
+                writer.try_snapshot().is_none(),
+                "buffered bytes block a snapshot"
+            );
+            writer = writer.sync().await.unwrap();
+            let snapshot = writer
+                .try_snapshot()
+                .expect("flushed bytes allow a snapshot");
+            assert_eq!(snapshot.size(), 5);
+
+            writer = writer.write_at(5, b"xy").await.unwrap();
+            assert!(writer.try_snapshot().is_none());
+            writer = writer.sync().await.unwrap();
+            let read = snapshot
+                .read_at(0, 5, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce();
+            assert_eq!(read.as_ref(), b"hello");
+            assert!(matches!(
+                snapshot.read_at(4, 2, ReadOptions::default()).await,
+                Err(Error::BlobInsufficientLength)
+            ));
+            assert!(matches!(
+                snapshot.read_at(u64::MAX, 1, ReadOptions::default()).await,
+                Err(Error::OffsetOverflow)
+            ));
+            assert_eq!(writer.try_snapshot().unwrap().size(), 7);
+        });
+    }
+
+    #[test_traced]
     fn test_write_multiple_flushes() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
@@ -1191,17 +1343,42 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_write_zero_length_read_past_eof_errors() {
+    fn test_write_zero_length_read_past_eof_succeeds() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let (blob, size) = context.open("partition", b"zero_len_probe").await.unwrap();
-            let mut writer = Write::new(blob, size, NZUsize!(8));
+            let mut writer = Write::new(Arc::new(blob), size, NZUsize!(8));
             writer = writer.write_at(0, b"abc").await.unwrap();
 
-            let empty = writer.read_at(3, 0).await.unwrap();
-            assert!(empty.is_empty());
+            // A zero-length read succeeds at every offset, including past the end.
+            for offset in [0, 3, 4, i64::MAX as u64 + 1, u64::MAX] {
+                let empty = writer.read_at(offset, 0).await.unwrap();
+                assert!(empty.is_empty(), "offset={offset}");
+            }
 
-            let err = writer.read_at(4, 0).await.unwrap_err();
+            // A nonempty read past the end still fails.
+            let err = writer.read_at(3, 1).await.unwrap_err();
+            assert!(matches!(err, Error::BlobInsufficientLength));
+
+            // A snapshot over the synced prefix follows the same rule.
+            writer = writer.sync().await.unwrap();
+            let snapshot = writer.try_snapshot().unwrap();
+            for offset in [0, 3, 4, i64::MAX as u64 + 1] {
+                let empty = snapshot
+                    .read_at(offset, 0, ReadOptions::default())
+                    .await
+                    .unwrap();
+                assert!(empty.is_empty(), "snapshot offset={offset}");
+            }
+            let err = snapshot
+                .read_at(u64::MAX, 0, ReadOptions::default())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::OffsetOverflow));
+            let err = snapshot
+                .read_at(3, 1, ReadOptions::default())
+                .await
+                .unwrap_err();
             assert!(matches!(err, Error::BlobInsufficientLength));
         });
     }

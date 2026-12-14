@@ -19,7 +19,7 @@ use commonware_actor::{
     },
 };
 use commonware_codec::{Decode as _, Read};
-use commonware_cryptography::{Digest, certificate::Verifier};
+use commonware_cryptography::{Digest, certificate::Roster};
 use commonware_macros::select;
 use commonware_p2p::{
     Blocker, Receiver, Recipients, Sender,
@@ -208,7 +208,7 @@ where
     D: Digest,
     A: Automaton<Context = Height, Digest = D>,
     Z: Reporter<Activity = Certificate<S, D>>,
-    B: Blocker<PublicKey = <S as Verifier>::PublicKey>,
+    B: Blocker<Name = <S as Roster>::Name>,
     T: Strategy,
     R: Recoverer,
 {
@@ -248,7 +248,7 @@ where
     D: Digest,
     A: Automaton<Context = Height, Digest = D>,
     Z: Reporter<Activity = Certificate<S, D>>,
-    B: Blocker<PublicKey = <S as Verifier>::PublicKey>,
+    B: Blocker<Name = <S as Roster>::Name>,
     T: Strategy,
     R: Recoverer,
 {
@@ -340,8 +340,8 @@ where
     pub fn start(
         self,
         network: (
-            impl Sender<PublicKey = <S as Verifier>::PublicKey>,
-            impl Receiver<PublicKey = <S as Verifier>::PublicKey>,
+            impl Sender<Name = <S as Roster>::Name>,
+            impl Receiver<Name = <S as Roster>::Name>,
         ),
     ) -> Handle<EngineOutcome> {
         self.start_inner(network, future::pending())
@@ -351,8 +351,8 @@ where
     pub fn start_stoppable(
         self,
         network: (
-            impl Sender<PublicKey = <S as Verifier>::PublicKey>,
-            impl Receiver<PublicKey = <S as Verifier>::PublicKey>,
+            impl Sender<Name = <S as Roster>::Name>,
+            impl Receiver<Name = <S as Roster>::Name>,
         ),
     ) -> (Handle<EngineOutcome>, Stopper) {
         let (stopper, stopped) = oneshot::channel();
@@ -365,8 +365,8 @@ where
     fn start_inner<F>(
         self,
         network: (
-            impl Sender<PublicKey = <S as Verifier>::PublicKey>,
-            impl Receiver<PublicKey = <S as Verifier>::PublicKey>,
+            impl Sender<Name = <S as Roster>::Name>,
+            impl Receiver<Name = <S as Roster>::Name>,
         ),
         stopping: F,
     ) -> Handle<EngineOutcome>
@@ -380,8 +380,8 @@ where
     async fn run<F>(
         mut self,
         network: (
-            impl Sender<PublicKey = <S as Verifier>::PublicKey>,
-            impl Receiver<PublicKey = <S as Verifier>::PublicKey>,
+            impl Sender<Name = <S as Roster>::Name>,
+            impl Receiver<Name = <S as Roster>::Name>,
         ),
         stopping: F,
     ) -> EngineOutcome
@@ -567,7 +567,7 @@ where
         &mut self,
         position: Height,
         digest: D,
-        sender: &mut WrappedSender<impl Sender<PublicKey = <S as Verifier>::PublicKey>, Ack<S, D>>,
+        sender: &mut WrappedSender<impl Sender<Name = <S as Roster>::Name>, Ack<S, D>>,
     ) {
         let Some(pending) = self.pending.get_mut(&position) else {
             return;
@@ -590,11 +590,7 @@ where
         self.insert_ack(ack).await;
     }
 
-    fn validate_ack(
-        &mut self,
-        ack: &Ack<S, D>,
-        peer: &<S as Verifier>::PublicKey,
-    ) -> Result<(), Error> {
+    fn validate_ack(&mut self, ack: &Ack<S, D>, peer: &<S as Roster>::Name) -> Result<(), Error> {
         let position = ack.item.position;
         // Shares signed for another epoch can verify, so reject them before the pending check.
         // Honest peers never send them on this epoch's channel, but they are not blocked.
@@ -710,7 +706,7 @@ where
     fn rebroadcast(
         &mut self,
         position: Height,
-        sender: &mut WrappedSender<impl Sender<PublicKey = <S as Verifier>::PublicKey>, Ack<S, D>>,
+        sender: &mut WrappedSender<impl Sender<Name = <S as Roster>::Name>, Ack<S, D>>,
     ) {
         let Some(pending) = self.pending.get_mut(&position) else {
             return;
@@ -927,13 +923,13 @@ mod tests {
     struct NoopBlocker;
 
     impl Blocker for NoopBlocker {
-        type PublicKey = commonware_cryptography::ed25519::PublicKey;
+        type Name = commonware_cryptography::ed25519::PublicKey;
 
-        fn block(&mut self, _peer: Self::PublicKey) -> Feedback {
+        fn block(&mut self, _peer: Self::Name) -> Feedback {
             Feedback::Ok
         }
 
-        fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::PublicKey> {
+        fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::Name> {
             let (_, receiver) =
                 commonware_utils::channel::ring::channel(commonware_utils::NZUsize!(1));
             receiver

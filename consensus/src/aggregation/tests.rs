@@ -14,7 +14,7 @@ use commonware_codec::{Decode as _, Encode};
 use commonware_cryptography::{
     Hasher, Sha256, Signer as _,
     bls12381::primitives::variant::{MinPk, MinSig},
-    certificate::{Scheme as _, Verifier as _, mocks::Fixture},
+    certificate::{Roster as _, Verifier as _, mocks::Fixture},
     ed25519::{PrivateKey, PublicKey},
     sha256::Digest as Sha256Digest,
 };
@@ -123,12 +123,12 @@ struct ClosedApplication {
 #[derive(Debug)]
 struct ProcessingReceiver<R: P2pReceiver> {
     inner: R,
-    processed: Arc<Mutex<BTreeSet<R::PublicKey>>>,
-    last_returned: Option<R::PublicKey>,
+    processed: Arc<Mutex<BTreeSet<R::Name>>>,
+    last_returned: Option<R::Name>,
 }
 
 impl<R: P2pReceiver> ProcessingReceiver<R> {
-    fn new(inner: R, processed: Arc<Mutex<BTreeSet<R::PublicKey>>>) -> Self {
+    fn new(inner: R, processed: Arc<Mutex<BTreeSet<R::Name>>>) -> Self {
         Self {
             inner,
             processed,
@@ -142,9 +142,9 @@ where
     R: P2pReceiver,
 {
     type Error = R::Error;
-    type PublicKey = R::PublicKey;
+    type Name = R::Name;
 
-    async fn recv(&mut self) -> Result<Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<Message<Self::Name>, Self::Error> {
         if let Some(peer) = self.last_returned.take() {
             self.processed.lock().insert(peer);
         }
@@ -179,9 +179,9 @@ impl<R: P2pReceiver> CountingReceiver<R> {
 
 impl<R: P2pReceiver> P2pReceiver for CountingReceiver<R> {
     type Error = R::Error;
-    type PublicKey = R::PublicKey;
+    type Name = R::Name;
 
-    async fn recv(&mut self) -> Result<Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<Message<Self::Name>, Self::Error> {
         if self.last_returned {
             *self.processed.lock() += 1;
         }
@@ -239,7 +239,7 @@ impl<S: commonware_cryptography::certificate::Scheme> Reporter for RecordingRepo
     }
 }
 
-async fn simulation<S: Scheme<Sha256Digest, PublicKey = PublicKey>>(
+async fn simulation<S: Scheme<Sha256Digest, Name = PublicKey>>(
     context: Context,
     fixture: &Fixture<S>,
     connect: bool,
@@ -387,7 +387,7 @@ fn config<S, A, Z>(
     scope: EngineScope,
 ) -> Config<S, Sha256Digest, A, Z, Control<PublicKey, Context>, Sequential, RecordingRecoverer>
 where
-    S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+    S: Scheme<Sha256Digest, Name = PublicKey>,
     A: Automaton<Context = Height, Digest = Sha256Digest>,
     Z: Reporter<Activity = Certificate<S, Sha256Digest>>,
 {
@@ -440,7 +440,7 @@ fn certificate<S>(
     position: Height,
 ) -> Certificate<S, Sha256Digest>
 where
-    S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+    S: Scheme<Sha256Digest, Name = PublicKey>,
 {
     let item = Item {
         epoch,
@@ -460,7 +460,7 @@ where
 
 fn online<S, F>(fixture: F, participants: u32, online: usize)
 where
-    S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+    S: Scheme<Sha256Digest, Name = PublicKey>,
     F: FnOnce(&mut Context, &[u8], u32) -> Fixture<S>,
 {
     deterministic::Runner::timed(Duration::from_secs(20)).start(|mut context| async move {
@@ -558,14 +558,14 @@ mod bls12381_nullification {
         }
 
         fn quorum(n: impl num_traits::ToPrimitive) -> u32 {
-            N5f1::m_quorum(n)
+            2 * N5f1::max_faults(n) + 1
         }
     }
 
     impl_certificate_bls12381_threshold!(&'a Item<D>, Namespace, N5f1Nullification);
 
-    impl<D: commonware_cryptography::Digest, P: commonware_cryptography::PublicKey, V>
-        super::Scheme<D> for Scheme<P, V>
+    impl<D: commonware_cryptography::Digest, P: commonware_utils::Array, V> super::Scheme<D>
+        for Scheme<P, V>
     where
         V: commonware_cryptography::bls12381::primitives::variant::Variant,
     {
@@ -592,7 +592,7 @@ struct AckSender<S> {
 }
 
 impl<S: LimitedSender> LimitedSender for AckSender<S> {
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
     type Checked<'a>
         = S::Checked<'a>
     where
@@ -600,7 +600,7 @@ impl<S: LimitedSender> LimitedSender for AckSender<S> {
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         assert!(self.signer, "verifier-only engine attempted to send an ack");
         self.inner.check(recipients)
@@ -1029,7 +1029,7 @@ fn test_ack_validation_blocks_hostile_peers() {
 
 fn certificate_ingress<S, F>(fixture: F)
 where
-    S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+    S: Scheme<Sha256Digest, Name = PublicKey>,
     F: FnOnce(&mut Context, &[u8], u32) -> Fixture<S>,
 {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
@@ -1310,7 +1310,7 @@ fn test_mailbox_uses_its_own_committee_codec_bound() {
         let value = certificate.encode();
         // A consumer configured for the earlier, smaller committee would reject these bytes.
         assert!(
-            Certificate::<scheme::ed25519::Scheme, Sha256Digest>::decode_cfg(
+            Certificate::<scheme::ed25519::Scheme<PublicKey>, Sha256Digest>::decode_cfg(
                 value.clone(),
                 &small.schemes[0].certificate_codec_config(),
             )
@@ -1829,7 +1829,7 @@ fn test_certificate_ingress_is_bounded() {
         let quorum = usize::try_from(
             fixture.schemes[0]
                 .participants()
-                .quorum::<<scheme::ed25519::Scheme as commonware_cryptography::certificate::Verifier>::Faults>(),
+                .quorum::<<scheme::ed25519::Scheme<PublicKey> as commonware_cryptography::certificate::Verifier>::Faults>(),
         )
         .expect("quorum count must fit in usize");
         let acks: Vec<_> = fixture
@@ -2279,13 +2279,13 @@ fn test_journal_replay_full_window_missing_first() {
 /// Interrupts acceptance after journal sync, on either side of the report callback.
 #[derive(Clone)]
 struct CrashingReporter {
-    inner: RecordingReporter<scheme::ed25519::Scheme>,
+    inner: RecordingReporter<scheme::ed25519::Scheme<PublicKey>>,
     position: Height,
     before_report: bool,
 }
 
 impl Reporter for CrashingReporter {
-    type Activity = Certificate<scheme::ed25519::Scheme, Sha256Digest>;
+    type Activity = Certificate<scheme::ed25519::Scheme<PublicKey>, Sha256Digest>;
 
     fn report(&mut self, certificate: Self::Activity) -> Feedback {
         let crash = certificate.item.position == self.position;
@@ -2465,7 +2465,7 @@ fn test_crash_replay_completes_only_with_every_certificate() {
     crash_replays_synced_certificates(&[125, 123, 120, 124, 121, 122]);
 }
 
-type Ed25519 = scheme::ed25519::Scheme;
+type Ed25519 = scheme::ed25519::Scheme<PublicKey>;
 
 /// Certificates held by an application archive.
 type Archive = Arc<Mutex<BTreeMap<RecoveryKey, Certificate<Ed25519, Sha256Digest>>>>;
@@ -2739,7 +2739,7 @@ fn with_recoverer<S, A, Z, R>(
     recoverer: R,
 ) -> Config<S, Sha256Digest, A, Z, Control<PublicKey, Context>, Sequential, R>
 where
-    S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+    S: Scheme<Sha256Digest, Name = PublicKey>,
     A: Automaton<Context = Height, Digest = Sha256Digest>,
     Z: Reporter<Activity = Certificate<S, Sha256Digest>>,
     R: Recoverer,

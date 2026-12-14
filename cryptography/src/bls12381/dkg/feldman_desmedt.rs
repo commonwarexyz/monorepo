@@ -86,7 +86,7 @@
 //! - The final public polynomial (sum of dealer polynomials for DKG, interpolation for reshare),
 //! - The list of dealers who distributed dealings,
 //! - The list of players who received shares,
-//! - The set of players whose shares may have been revealed,
+//! - The set of players whose shares the selected dealers may have revealed,
 //! - A digest of the round's [`Info`] (including the counter, and the list of dealers and players).
 //!
 //! ## Trusted Dealing Functions
@@ -171,6 +171,17 @@
 //! shares and the revealed `f` shares. If the Byzantine adversary reveals all of their (still private) shares at this time, each of the
 //! `f + 1` honest players that were in the second partition will be able to derive the shared secret without collusion (using their private share
 //! and the `2f` revealed shares). **It will not be possible for any external observer (or a Byzantine adversary), however, to recover the shared secret.**
+//!
+//! A revealed share alone does not expose the holder's new share in the next reshare. But with
+//! `3f + 1` players, the holder deals from a degree `2f` polynomial whose constant term is the
+//! revealed share. The adversary already has the revealed share and the `f` dealings sent to
+//! Byzantine players. Once the holder reveals `f` more dealings, these `2f + 1` values fix the
+//! polynomial, so every dealing can be worked out. The adversary may now derive an honest player's
+//! new share from fewer than `f + 1` reveals. Because [`Output::revealed`] lists a player only when
+//! `f + 1` selected dealers reveal its dealing, that player may be missing from the list. Even so,
+//! the shared secret stays safe if the adversary knew at most `f` honest players' previous shares.
+//! The adversary then holds at most `2f` new shares, one short of the `2f + 1` needed to recover
+//! the shared secret.
 //!
 //! While not entirely revealed, a secret with more than `f` revealed shares may no longer be safe for some applications (like when used to
 //! form threshold certificates for consensus). Consider an equivocating leader (one of the `f` Byzantine players) that sends one block `B_1` to `f`
@@ -342,8 +353,6 @@
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! For a complete example with resharing, see [commonware-dkg](https://docs.rs/commonware-dkg).
 
 use crate::{
     BatchEntry, BatchVerifier, PublicKey, Secret, Signer,
@@ -363,6 +372,7 @@ use commonware_math::{
     poly::{Interpolator, Poly},
 };
 use commonware_parallel::{Sequential, Strategy};
+#[commonware_macros::stability(ALPHA)]
 #[cfg(feature = "arbitrary")]
 use commonware_utils::N3f1;
 use commonware_utils::{
@@ -602,9 +612,14 @@ impl<V: Variant, P: Ord> Output<V, P> {
         &self.players
     }
 
-    /// Return the set of players whose shares may have been revealed.
+    /// Return the players whose shares the selected dealers may have revealed in this round.
     ///
-    /// These are players whose shares can be reconstructed from the selected dealer reveals.
+    /// A Byzantine player can reveal its own share outside the protocol. An adversary that knew an
+    /// honest player's share before a reshare (from a reveal or some other path) may use it with
+    /// this round's reveals to rebuild new shares of honest players who are not listed.
+    ///
+    /// See [Share Reveals](self#share-reveals) for a detailed discussion about shared secret safety
+    /// under faults.
     pub const fn revealed(&self) -> &Set<P> {
         &self.revealed
     }
@@ -657,6 +672,7 @@ impl<V: Variant, P: PublicKey> Read for Output<V, P> {
     }
 }
 
+#[commonware_macros::stability(ALPHA)]
 #[cfg(feature = "arbitrary")]
 impl<P: PublicKey, V: Variant> arbitrary::Arbitrary<'_> for Output<V, P>
 where
@@ -1608,19 +1624,19 @@ impl<V: Variant, P: PublicKey, M: Faults> Logs<V, P, M> {
         }
     }
 
-    fn check_dealers(
+    fn check_dealers<'a>(
         rng: &mut impl CryptoRng,
         info: &Info<V, P>,
         strategy: &impl Strategy,
         transcript: &Transcript,
-        dealers: &[(&P, &DealerLog<V, P>)],
+        dealers: impl IntoIterator<Item = (&'a P, &'a DealerLog<V, P>)>,
     ) -> Vec<(P, Result<DealerLogOutcome, DealerLogError>)>
     where
         P: BatchVerifier,
     {
         let checks: Vec<_> = dealers
-            .iter()
-            .map(|&(dealer, log)| {
+            .into_iter()
+            .map(|(dealer, log)| {
                 let seed = Summary::random(&mut *rng);
                 ((*dealer).clone(), log, seed)
             })
@@ -1689,7 +1705,7 @@ impl<V: Variant, P: PublicKey, M: Faults> Logs<V, P, M> {
         }
 
         // Verify the batch and update the known usable dealers.
-        let pending_results = Self::check_dealers(rng, &self.info, strategy, &transcript, &pending);
+        let pending_results = Self::check_dealers(rng, &self.info, strategy, &transcript, pending);
         let mut all_pending_usable = true;
         for (dealer, result) in pending_results {
             let is_usable = matches!(result, Ok(DealerLogOutcome::Available));
@@ -1707,10 +1723,8 @@ impl<V: Variant, P: PublicKey, M: Faults> Logs<V, P, M> {
         // undue optimism. We instead adopt a pessimistic approach, assuming the
         // worst: that we might need to check all of the remaining dealers
         // to find the honest ones we need.
-        let remaining: Vec<_> = iter
-            .filter(|(dealer, _)| !self.known.contains_key(*dealer))
-            .collect();
-        let results = Self::check_dealers(rng, &self.info, strategy, &transcript, &remaining);
+        let remaining = iter.filter(|(dealer, _)| !self.known.contains_key(*dealer));
+        let results = Self::check_dealers(rng, &self.info, strategy, &transcript, remaining);
         for (dealer, result) in results {
             self.known.insert(dealer, result);
         }
@@ -2273,6 +2287,7 @@ pub fn deal_anonymous<V: Variant, M: Faults>(
     (output.public().clone(), shares.values().to_vec())
 }
 
+#[commonware_macros::stability(ALPHA)]
 #[cfg(any(feature = "arbitrary", test))]
 mod test_plan {
     use super::*;
@@ -2630,6 +2645,34 @@ mod test_plan {
 
         /// Run the test plan with a given seed.
         pub fn run<V: Variant>(self, seed: u64) -> anyhow::Result<()> {
+            let modes = vec![Mode::NonZeroCounter; self.rounds.len()];
+            self.run_with_modes::<V>(seed, &modes, |_, _, _, _| Ok(()))
+        }
+
+        /// Run the test plan with an explicit sharing mode per round.
+        ///
+        /// Invokes `on_round` after each round with the participant keys, the round's new output
+        /// (`None` on an expected failure), the authoritative output after the round, and the
+        /// participant share map.
+        #[allow(clippy::type_complexity)]
+        pub(super) fn run_with_modes<V: Variant>(
+            self,
+            seed: u64,
+            modes: &[Mode],
+            mut on_round: impl FnMut(
+                &[ed25519::PrivateKey],
+                Option<&Output<V, ed25519::PublicKey>>,
+                Option<&Output<V, ed25519::PublicKey>>,
+                &BTreeMap<ed25519::PublicKey, Share>,
+            ) -> anyhow::Result<()>,
+        ) -> anyhow::Result<()> {
+            if modes.len() != self.rounds.len() {
+                return Err(anyhow!(
+                    "expected {} round modes, got {}",
+                    self.rounds.len(),
+                    modes.len()
+                ));
+            }
             self.validate()?;
 
             let mut rng = TestRng::new(seed);
@@ -2686,7 +2729,7 @@ mod test_plan {
                     b"_COMMONWARE_CRYPTOGRAPHY_BLS12381_DKG_TEST",
                     i_round as u64,
                     previous_output.clone(),
-                    Mode::NonZeroCounter,
+                    modes[i_round],
                     Reveal::V1,
                     dealer_set.clone(),
                     player_set.clone(),
@@ -2782,7 +2825,7 @@ mod test_plan {
                                 transcript_for_ack(&t, &pk, &pub_msg)
                             };
                             let dealer = Dealer {
-                                me: sk.clone(),
+                                me: sk,
                                 info: info.clone(),
                                 pub_msg: pub_msg.clone(),
                                 results,
@@ -2790,7 +2833,7 @@ mod test_plan {
                             };
                             (dealer, pub_msg, priv_msgs)
                         } else {
-                            Dealer::start::<N3f1>(&mut rng, info.clone(), sk.clone(), share)?
+                            Dealer::start::<N3f1>(&mut rng, info.clone(), sk, share)?
                         };
 
                     // Apply BadShare perturbations
@@ -2979,6 +3022,16 @@ mod test_plan {
                         observe_result.is_err(),
                         "Round {i_round} should have failed but succeeded",
                     );
+                    for (_, player) in players {
+                        assert!(
+                            matches!(
+                                player.finalize::<N3f1>(&mut rng, logs.clone(), &Sequential),
+                                Err(FinalizeError::Failure(_))
+                            ),
+                            "Round {i_round} player finalize should have failed",
+                        );
+                    }
+                    on_round(&keys, None, previous_output.as_ref(), &shares)?;
                     continue;
                 }
                 let observer_output = observe_result?;
@@ -3134,7 +3187,7 @@ mod test_plan {
                         "Share should match public polynomial"
                     );
 
-                    shares.insert(player_pk.clone(), share);
+                    shares.insert(player_pk, share);
                 }
 
                 // Initialize or verify threshold public key
@@ -3188,6 +3241,12 @@ mod test_plan {
 
                 // Update state for next round
                 previous_output = Some(observer_output);
+                on_round(
+                    &keys,
+                    previous_output.as_ref(),
+                    previous_output.as_ref(),
+                    &shares,
+                )?;
             }
             Ok(())
         }
@@ -3333,19 +3392,27 @@ mod test_plan {
     }
 }
 
+#[commonware_macros::stability(ALPHA)]
 #[cfg(feature = "arbitrary")]
 pub use test_plan::Plan as FuzzPlan;
 
 #[cfg(test)]
 mod test {
     use super::{test_plan::*, *};
-    use crate::{bls12381::primitives::variant::MinPk, ed25519};
+    use crate::{
+        bls12381::primitives::{
+            ops::{self, threshold},
+            variant::{MinPk, MinSig},
+        },
+        ed25519,
+    };
     use anyhow::anyhow;
     use arbitrary::{Arbitrary, Unstructured};
-    use commonware_codec::{DecodeExt, FixedSize};
+    use commonware_codec::{Decode, DecodeExt, FixedSize, varint::MAX_U32_VARINT_SIZE};
     use commonware_invariants::minifuzz;
     use commonware_utils::{N3f1, TestRng, test_rng};
     use core::num::NonZeroI32;
+    use rstest::rstest;
 
     const PRE_VERIFY_DEALERS: usize = 8;
     type PreVerifyLog = DealerLog<MinPk, ed25519::PublicKey>;
@@ -3362,7 +3429,7 @@ mod test {
             info,
             &Sequential,
             &transcript,
-            &[(dealer, log)],
+            [(dealer, log)],
         )
         .pop()
         .expect("one dealer should produce one check")
@@ -4755,6 +4822,205 @@ mod test {
             .run::<MinPk>(0)
     }
 
+    /// Builds a round where every dealer lacks two player acks, forcing failure for 4 or 5 players.
+    fn failed_round(dealers: &[u32], players: &[u32]) -> Round {
+        let mut round = Round::new(dealers.to_vec(), players.to_vec());
+        for &dealer in dealers {
+            for &player in &players[..2] {
+                round = round.no_ack(dealer, player);
+            }
+        }
+        round
+    }
+
+    /// Collects the public key set for the given participant key indices.
+    fn committee_set(keys: &[ed25519::PrivateKey], indices: &[u32]) -> Set<ed25519::PublicKey> {
+        indices
+            .iter()
+            .map(|&idx| keys[idx as usize].public_key())
+            .try_collect()
+            .expect("committee indices are unique")
+    }
+
+    /// Verifies every member share against `output` and recovers a signature under `expected_public`.
+    fn assert_committee_signs<V: Variant>(
+        output: &Output<V, ed25519::PublicKey>,
+        shares: &BTreeMap<ed25519::PublicKey, Share>,
+        expected_public: &V::Public,
+        message: &[u8],
+    ) {
+        let namespace = b"test";
+        let mut partials = Vec::with_capacity(output.players().len());
+        for pk in output.players().iter() {
+            let share = shares.get(pk).expect("committee member must hold a share");
+            assert_eq!(
+                share.public::<V>(),
+                output
+                    .public()
+                    .partial_public(share.index)
+                    .expect("share index must be valid")
+            );
+            let partial = threshold::sign_message::<V>(share, namespace, message);
+            threshold::verify_message::<V>(output.public(), namespace, message, &partial)
+                .expect("partial signature must verify");
+            partials.push(partial);
+        }
+
+        let quorum = output.quorum::<N3f1>() as usize;
+        let recovered = threshold::recover(output.public(), &partials[..quorum], &Sequential)
+            .expect("threshold signature must recover");
+        ops::verify_message::<V>(expected_public, namespace, message, &recovered)
+            .expect("recovered signature must verify under expected public key");
+    }
+
+    /// Runs a six-round reshare plan with isolated and consecutive failures and verifies recovery.
+    // Fails if a failed round replaces the authoritative output or shares, or breaks key continuity.
+    #[test]
+    fn reshare_recovers_after_failures() -> anyhow::Result<()> {
+        // Committees A, B, C, and D use participant key indices across eight total participants.
+        let a = [0, 1, 2, 3];
+        let b = [1, 2, 3, 4, 5];
+        let c = [2, 3, 4, 5];
+        let d = [4, 5, 6, 7];
+
+        // Sequence: clean A->A, fail A->B, clean A->C, fail C->B, fail C->A, clean C->D.
+        let plan = Plan::new(NZU32!(8))
+            .with(Round::new(a.to_vec(), a.to_vec()))
+            .with(failed_round(&a, &b))
+            .with(Round::new(a.to_vec(), c.to_vec()))
+            .with(failed_round(&c, &b))
+            .with(failed_round(&c, &a))
+            .with(Round::new(c.to_vec(), d.to_vec()));
+        let modes = [Mode::NonZeroCounter; 6];
+
+        let mut round_idx = 0usize;
+        let mut original_public = None;
+        let mut last_output: Option<Output<MinPk, ed25519::PublicKey>> = None;
+        let mut last_shares = BTreeMap::new();
+
+        // Check authoritative state after every round and verify signing under the initial key.
+        plan.run_with_modes::<MinPk>(
+            0,
+            &modes,
+            |keys, round_output, authoritative_output, shares| {
+                match round_idx {
+                    0 => {
+                        let output = round_output.expect("round 0 must succeed");
+                        assert_eq!(output.players(), &committee_set(keys, &a));
+                        assert!(output.revealed().is_empty());
+                        original_public = Some(*output.public().public());
+                        last_output = Some(output.clone());
+                        last_shares = shares.clone();
+                    }
+                    1 | 3 | 4 => {
+                        assert!(round_output.is_none(), "round {round_idx} must fail");
+                        let expected = last_output
+                            .as_ref()
+                            .expect("prior successful output must exist");
+                        assert_eq!(authoritative_output, Some(expected));
+                        assert_eq!(shares, &last_shares);
+                        assert_committee_signs(
+                            expected,
+                            shares,
+                            original_public
+                                .as_ref()
+                                .expect("initial public key must exist"),
+                            format!("carried-after-round-{round_idx}").as_bytes(),
+                        );
+                    }
+                    2 => {
+                        let output = round_output.expect("round 2 must recover from A to C");
+                        assert_eq!(output.players(), &committee_set(keys, &c));
+                        assert!(output.revealed().is_empty());
+                        let initial = original_public
+                            .as_ref()
+                            .expect("initial public key must exist");
+                        assert_eq!(output.public().public(), initial);
+                        last_output = Some(output.clone());
+                        last_shares = shares.clone();
+                    }
+                    5 => {
+                        let output = round_output.expect("round 5 must recover from C to D");
+                        assert_eq!(output.players(), &committee_set(keys, &d));
+                        assert!(output.revealed().is_empty());
+                        let initial = original_public
+                            .as_ref()
+                            .expect("initial public key must exist");
+                        assert_eq!(output.public().public(), initial);
+                        assert_committee_signs(output, shares, initial, b"final-committee-d");
+                    }
+                    _ => unreachable!("plan has exactly six rounds"),
+                }
+                round_idx += 1;
+                Ok(())
+            },
+        )?;
+
+        assert_eq!(round_idx, 6);
+        Ok(())
+    }
+
+    /// Runs a NonZeroCounter DKG followed by a RootsOfUnity reshare over the same committee.
+    // Fails if the mode byte, v1 round-trip decode, output agreement, reveal set, or key continuity breaks.
+    #[test]
+    fn reshare_switches_mode() -> anyhow::Result<()> {
+        // Two A->A rounds switch from NonZeroCounter to RootsOfUnity.
+        let committee = [0, 1, 2, 3];
+        let plan = Plan::new(NZU32!(4))
+            .with(Round::new(committee.to_vec(), committee.to_vec()))
+            .with(Round::new(committee.to_vec(), committee.to_vec()));
+        let modes = [Mode::NonZeroCounter, Mode::RootsOfUnity];
+
+        let mut round_idx = 0usize;
+        let mut initial_public = None;
+
+        // Verify encoded mode bytes, versioned decoding, zero reveals, and threshold signing.
+        plan.run_with_modes::<MinPk>(0, &modes, |keys, round_output, _, shares| {
+            let output = round_output.expect("mode-switch round must succeed");
+            assert_eq!(output.players(), &committee_set(keys, &committee));
+            assert!(output.revealed().is_empty());
+
+            let encoded = output.encode();
+            match round_idx {
+                0 => {
+                    assert_eq!(encoded[Summary::SIZE], Mode::NonZeroCounter as u8);
+                    let decoded = Output::<MinPk, ed25519::PublicKey>::decode_cfg(
+                        encoded,
+                        &(NZU32!(4), ModeVersion::v0()),
+                    )?;
+                    assert_eq!(decoded, *output);
+                    initial_public = Some(*output.public().public());
+                }
+                1 => {
+                    assert_eq!(encoded[Summary::SIZE], Mode::RootsOfUnity as u8);
+                    assert!(
+                        Output::<MinPk, ed25519::PublicKey>::decode_cfg(
+                            encoded.clone(),
+                            &(NZU32!(4), ModeVersion::v0()),
+                        )
+                        .is_err()
+                    );
+                    let decoded = Output::<MinPk, ed25519::PublicKey>::decode_cfg(
+                        encoded,
+                        &(NZU32!(4), ModeVersion::v1()),
+                    )?;
+                    assert_eq!(decoded, *output);
+                    let expected_public = initial_public
+                        .as_ref()
+                        .expect("round 0 must record initial public key");
+                    assert_eq!(output.public().public(), expected_public);
+                    assert_committee_signs(output, shares, expected_public, b"roots-of-unity");
+                }
+                _ => unreachable!("plan has exactly two rounds"),
+            }
+            round_idx += 1;
+            Ok(())
+        })?;
+
+        assert_eq!(round_idx, 2);
+        Ok(())
+    }
+
     #[test]
     fn signed_dealer_log_commitment() -> anyhow::Result<()> {
         let sk = ed25519::PrivateKey::from_seed(0);
@@ -5023,6 +5289,190 @@ mod test {
         let mut encoded = DealerPubMsg::<MinPk> { commitment }.encode();
         let decoded = DealerPubMsg::<MinPk>::read_cfg(&mut encoded, &NZU32!(1));
         assert!(decoded.is_err());
+    }
+
+    /// Returns `count` sorted Ed25519 public keys.
+    fn widest_participants(count: u32) -> Set<ed25519::PublicKey> {
+        Set::from_iter_dedup(
+            (0..u64::from(count)).map(|seed| ed25519::PrivateKey::from_seed(seed).public_key()),
+        )
+    }
+
+    /// Returns a commitment polynomial with `count` non-zero coefficients.
+    fn widest_commitment<V: Variant>(count: u32) -> Poly<V::Public> {
+        let scalars = Poly::<Scalar>::new(test_rng(), count - 1);
+        Poly::<V::Public>::commit(scalars)
+    }
+
+    /// Returns an all-ack signed dealer log using `commitment` and `players`.
+    fn widest_signed_log<V: Variant>(
+        commitment: Poly<V::Public>,
+        players: Set<ed25519::PublicKey>,
+    ) -> SignedDealerLog<V, ed25519::PublicKey> {
+        // Every player is acknowledged because an Ed25519 signature is wider than a revealed scalar.
+        const { assert!(ed25519::Signature::SIZE > Scalar::SIZE) };
+
+        let dealer_sk = ed25519::PrivateKey::from_seed(0);
+        let sig = dealer_sk.sign(NAMESPACE, b"widest");
+        let results: Map<_, _> = players
+            .into_iter()
+            .map(|player| (player, AckOrReveal::Ack(PlayerAck { sig: sig.clone() })))
+            .try_collect()
+            .expect("participants are unique");
+        SignedDealerLog {
+            dealer: dealer_sk.public_key(),
+            log: DealerLog {
+                pub_msg: DealerPubMsg { commitment },
+                results: DealerResult::Ok(results),
+            },
+            sig,
+        }
+    }
+
+    /// Returns an output populated with `commitment`, `total`, and the given participant sets.
+    fn widest_output<V: Variant>(
+        commitment: Poly<V::Public>,
+        total: u32,
+        dealers: Set<ed25519::PublicKey>,
+        players: Set<ed25519::PublicKey>,
+        revealed: Set<ed25519::PublicKey>,
+    ) -> Output<V, ed25519::PublicKey> {
+        Output {
+            summary: Transcript::new(NAMESPACE, Version::V1).summarize(),
+            public: Sharing::new(
+                Mode::NonZeroCounter,
+                NonZeroU32::new(total).expect("total must be non-zero"),
+                commitment,
+            ),
+            dealers,
+            players,
+            revealed,
+        }
+    }
+
+    /// Checks widest Feldman wire sizes against `max_encode_size` and rejects excess counts.
+    fn check_widest_feldman_encodings<V: Variant>(count: u32) {
+        let max_participants = NonZeroU32::new(count).expect("count must be non-zero");
+        let size: usize = Widen::widen(count);
+        let prefix_slack = MAX_U32_VARINT_SIZE - size.encode_size();
+
+        let commitment = widest_commitment::<V>(count);
+        let excess_commitment = widest_commitment::<V>(count + 1);
+        let set = widest_participants(count);
+        let excess_set = widest_participants(count + 1);
+
+        // Public message bound accounts for one commitment length prefix.
+        let pub_msg = DealerPubMsg {
+            commitment: commitment.clone(),
+        };
+        let decoded_pub_msg = DealerPubMsg::<V>::decode_cfg(pub_msg.encode(), &max_participants)
+            .expect("widest public message must decode");
+        assert_eq!(decoded_pub_msg, pub_msg);
+        assert_eq!(
+            decoded_pub_msg.encode().len() + prefix_slack,
+            DealerPubMsg::<V>::max_encode_size(max_participants)
+        );
+
+        // All-ack signed log bound accounts for commitment, key-set, and value-list prefixes.
+        let signed_log = widest_signed_log::<V>(commitment.clone(), set.clone());
+        let decoded_log = SignedDealerLog::<V, ed25519::PublicKey>::decode_cfg(
+            signed_log.encode(),
+            &max_participants,
+        )
+        .expect("widest signed log must decode");
+        assert_eq!(decoded_log, signed_log);
+        assert_eq!(
+            decoded_log.encode().len() + 3 * prefix_slack,
+            SignedDealerLog::<V, ed25519::PublicKey>::max_encode_size(max_participants)
+        );
+
+        // Maximal output bound accounts for commitment, dealers, players, and revealed prefixes.
+        let cfg = (max_participants, ModeVersion::v0());
+        let output = widest_output::<V>(
+            commitment.clone(),
+            count,
+            set.clone(),
+            set.clone(),
+            set.clone(),
+        );
+        let decoded_output = Output::<V, ed25519::PublicKey>::decode_cfg(output.encode(), &cfg)
+            .expect("widest output must decode");
+        assert_eq!(decoded_output, output);
+        assert_eq!(
+            decoded_output.encode().len() + 4 * prefix_slack,
+            Output::<V, ed25519::PublicKey>::max_encode_size(max_participants)
+        );
+
+        // One more commitment coefficient or participant than configured fails to decode.
+        let excess_pub_msg = DealerPubMsg::<V> {
+            commitment: excess_commitment.clone(),
+        };
+        assert!(DealerPubMsg::<V>::decode_cfg(excess_pub_msg.encode(), &max_participants).is_err());
+
+        for encoded in [
+            widest_signed_log::<V>(excess_commitment.clone(), set.clone()).encode(),
+            widest_signed_log::<V>(commitment.clone(), excess_set.clone()).encode(),
+        ] {
+            assert!(
+                SignedDealerLog::<V, ed25519::PublicKey>::decode_cfg(encoded, &max_participants)
+                    .is_err()
+            );
+        }
+
+        for encoded in [
+            widest_output::<V>(
+                excess_commitment,
+                count,
+                set.clone(),
+                set.clone(),
+                set.clone(),
+            )
+            .encode(),
+            widest_output::<V>(
+                commitment.clone(),
+                count + 1,
+                set.clone(),
+                set.clone(),
+                set.clone(),
+            )
+            .encode(),
+            widest_output::<V>(
+                commitment.clone(),
+                count,
+                excess_set.clone(),
+                set.clone(),
+                set.clone(),
+            )
+            .encode(),
+            widest_output::<V>(
+                commitment.clone(),
+                count,
+                set.clone(),
+                excess_set.clone(),
+                set.clone(),
+            )
+            .encode(),
+            widest_output::<V>(commitment, count, set.clone(), set, excess_set).encode(),
+        ] {
+            assert!(Output::<V, ed25519::PublicKey>::decode_cfg(encoded, &cfg).is_err());
+        }
+    }
+
+    /// Decodes and re-encodes the widest Feldman public messages, all-ack signed logs, and outputs
+    /// for MinPk and MinSig at varint length-prefix boundaries, and rejects excess counts.
+    // Fails if max_encode_size drifts from the widest wire form or read_cfg accepts an extra item.
+    #[rstest]
+    // Minimum non-zero participant count (1-byte varint length prefix).
+    #[case::one(1)]
+    // Typical small committee (1-byte varint length prefix).
+    #[case::four(4)]
+    // Largest count encoded in a 1-byte varint length prefix.
+    #[case::max_one_byte_varint(127)]
+    // Smallest count requiring a 2-byte varint length prefix.
+    #[case::min_two_byte_varint(128)]
+    fn widest_feldman_encodings(#[case] count: u32) {
+        check_widest_feldman_encodings::<MinPk>(count);
+        check_widest_feldman_encodings::<MinSig>(count);
     }
 
     #[cfg(feature = "arbitrary")]

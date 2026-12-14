@@ -11,6 +11,10 @@
 
 use commonware_macros::stability_scope;
 
+stability_scope!(ALPHA, cfg(all(not(target_arch = "wasm32"), any(test, feature = "fuzz"))) {
+    pub mod fuzz;
+});
+
 stability_scope!(BETA {
     use commonware_codec::{Encode, Read};
     use commonware_cryptography::{Digestible, Digested};
@@ -60,14 +64,19 @@ stability_scope!(BETA {
 
     impl<T: Epochable + Viewable> Roundable for T {}
 
-    /// Block is the interface for a block in the blockchain.
+    /// Block is the interface for an application-defined block.
     ///
     /// A block type that is also decoded, such as an application block received over the wire or
     /// read from storage, must use a canonical encoding. Every byte sequence `bytes` accepted by
     /// the decoder must satisfy `encode(decode(bytes)) == bytes`, and decoders must reject
     /// alternate encodings of the same block.
+    ///
+    /// [`Digestible::digest`] identifies the application block. It must commit to the block's
+    /// contents, including its height and parent, so that a block fetched by digest cannot carry
+    /// a different height or ancestry. Consensus certifies this digest directly or inside a
+    /// commitment that adds other data.
     pub trait Block: Heightable + Digestible + Encode {
-        /// Get the parent block's digest.
+        /// Returns the digest of the parent block.
         fn parent(&self) -> Self::Digest;
     }
 
@@ -121,13 +130,18 @@ stability_scope!(BETA {
         fn max_encode_size(cfg: &Self::Cfg) -> usize;
     }
 });
+stability_scope!(ALPHA, cfg(any(test, feature = "mocks")) {
+    pub mod twins;
+});
 stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
+    use crate::simplex::marshal::ancestry::Ancestry;
     use commonware_actor::Feedback;
-    use commonware_cryptography::{Digest, PublicKey};
-    use commonware_utils::channel::{fallible::OneshotExt, oneshot, ring};
+    use commonware_cryptography::{Digest, certificate::Verifier};
+    use commonware_utils::{
+        Array,
+        channel::{fallible::OneshotExt, oneshot, ring},
+    };
     use std::future::Future;
-
-    pub mod marshal;
 
     mod reporter;
     pub use reporter::*;
@@ -139,27 +153,26 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         0.5, 0.6, 0.7, 0.8, 0.9, 1.0,
     ];
 
-    /// Automaton is the interface responsible for driving the consensus forward by proposing new payloads
-    /// and verifying payloads proposed by other participants.
+    /// Automaton proposes payload commitments and verifies the payloads they identify.
     pub trait Automaton: Clone + Send + 'static {
         /// Context is metadata provided by the consensus engine associated with a given payload.
         ///
         /// This often includes things like the proposer, view number, the height, or the epoch.
         type Context;
 
-        /// Hash of an arbitrary payload.
+        /// Commitment that identifies a payload.
         type Digest: Digest;
 
-        /// Generate a new payload for the given context.
+        /// Select or construct a payload for the given context and return its commitment.
         ///
-        /// If it is possible to generate a payload, the Digest should be returned over the provided
-        /// channel. If it is not possible to generate a payload, the channel can be dropped. If construction
-        /// takes too long, the consensus engine may drop the provided proposal.
+        /// If it is possible to generate a payload, return its commitment over the provided
+        /// channel. If it is not possible to generate a payload, the channel can be dropped. If
+        /// construction takes too long, the consensus engine may drop the provided proposal.
         ///
-        /// Returning a payload from `propose` commits the local proposer to verifying
+        /// Returning a commitment from `propose` commits the local proposer to verifying
         /// the same `(context, payload)`.
         ///
-        /// For [`CertifiableAutomaton`] implementations, returning a payload from
+        /// For [`CertifiableAutomaton`] implementations, returning a commitment from
         /// `propose` also commits the local proposer to certifying that same
         /// `(round, payload)` if it later becomes notarized.
         ///
@@ -194,6 +207,8 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         /// Closing the channel is also terminal for this request and should be reserved for cases
         /// where verification cannot ever produce a verdict anymore (for example, shutdown), not
         /// for temporary inability to decide.
+        ///
+        /// Consensus may drop the receiver before a verdict arrives, once it has no use for one.
         ///
         /// The future-context requirement on [`Self::propose`] applies here
         /// too: the context's dependencies may not be resolvable locally yet.
@@ -260,7 +275,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         /// Prepare a payload for a term-start proposal whose parent is not yet certified.
         ///
         /// Returning [`Handoff::Vote`] or [`Handoff::Stage`] commits the application to
-        /// the same verification and certification obligations as returning a payload from
+        /// the same verification and certification obligations as returning a commitment from
         /// [`Automaton::propose`].
         ///
         /// With [`Handoff::Wait`], consensus issues an ordinary [`Automaton::propose`] for the same
@@ -310,12 +325,18 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
             }
         }
 
-        /// Determine whether a verified payload is safe to commit.
+        /// Determine whether a notarized payload is safe to commit.
         ///
         /// The round parameter identifies which consensus round is being certified, allowing
         /// applications to associate certification with the correct verification context. The
-        /// same payload may appear in multiple rounds, so implementations must key any state
-        /// on `(round, payload)` rather than `payload` alone.
+        /// same payload may appear in multiple rounds, and a round may carry conflicting
+        /// payloads, so implementations must key any state on `(round, payload)` rather than on
+        /// either alone.
+        ///
+        /// Certification can be requested while [`Automaton::verify`] for the same payload is
+        /// still outstanding, after consensus has dropped that request's receiver, or for a
+        /// payload this participant was never asked to verify. Once certification is requested
+        /// for a round, [`Automaton::verify`] is not requested for that round until a restart.
         ///
         /// Like [`Automaton::verify`], payloads produced by [`Automaton::propose`] are certifiable-by-construction.
         /// Also like [`Automaton::verify`], certification is single-shot for the given
@@ -360,26 +381,26 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         }
     }
 
-    /// Relay is the interface responsible for broadcasting payloads to the network.
+    /// Relay broadcasts items to the network.
     ///
-    /// The consensus engine is only aware of a payload's digest, not its contents. It is up
-    /// to the relay to efficiently broadcast the full payload to other participants.
+    /// The consensus engine supplies only an item's digest, never its contents. The relay decides
+    /// what data to send to other participants.
     pub trait Relay: Clone + Send + 'static {
-        /// Hash of an arbitrary payload.
+        /// Digest that identifies the item to broadcast.
         type Digest: Digest;
 
-        /// Identity key of a network participant.
-        type PublicKey: PublicKey;
+        /// Name of a network participant.
+        type Name: Array;
 
-        /// Directive for how a payload should be broadcast.
+        /// Directive for how to broadcast an item.
         ///
         /// Consensus mechanisms that need broadcast control (e.g. distinguishing
         /// initial broadcast from rebroadcasts) define a custom enum here. Mechanisms that
         /// treat every broadcast identically can set this to `()`.
         type Plan: Send;
 
-        /// Broadcast a payload according to the given plan.
-        fn broadcast(&mut self, payload: Self::Digest, plan: Self::Plan) -> Feedback;
+        /// Request a broadcast of the item that `digest` identifies, according to `plan`.
+        fn broadcast(&mut self, digest: Self::Digest, plan: Self::Plan) -> Feedback;
     }
 
     /// Reporter is the interface responsible for reporting activity to some external actor.
@@ -418,19 +439,12 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
             &mut self,
         ) -> impl Future<Output = (Self::Index, IndexSubscription<Self::Index>)> + Send;
     }
-});
-stability_scope!(ALPHA {
-    pub mod aggregation;
-});
-stability_scope!(ALPHA, cfg(not(target_arch = "wasm32")) {
-    use crate::marshal::ancestry::Ancestry;
-    use commonware_cryptography::certificate::Scheme;
 
     /// Application is a minimal interface for standard implementations that operate over a stream
     /// of epoched blocks.
     pub trait Application<E>: Clone + Send + 'static {
-        /// The signing scheme used by the application.
-        type SigningScheme: Scheme;
+        /// The verifier of the certificates that finalize the application's blocks.
+        type Verifier: Verifier;
 
         /// Context is metadata provided by the consensus engine associated with a given payload.
         ///
@@ -523,6 +537,10 @@ stability_scope!(ALPHA, cfg(not(target_arch = "wasm32")) {
         /// or the consensus engine cancels the request. Abstaining is not represented by a
         /// special return value.
         ///
+        /// The consensus engine may have several calls outstanding, including calls for
+        /// conflicting blocks that an equivocating proposer built for the same context. Each call
+        /// gets its own verdict and must not cancel or replace an earlier one.
+        ///
         /// This future may be cancelled before it completes. Implementations must be
         /// cancellation-safe.
         fn verify(
@@ -531,4 +549,7 @@ stability_scope!(ALPHA, cfg(not(target_arch = "wasm32")) {
             ancestry: impl Ancestry<Self::Block>,
         ) -> impl Future<Output = bool> + Send;
     }
+});
+stability_scope!(ALPHA {
+    pub mod aggregation;
 });

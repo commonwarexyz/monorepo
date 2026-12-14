@@ -9,11 +9,14 @@ use commonware_runtime::{
     tokio::Context,
 };
 use commonware_storage::{
-    journal::contiguous::{fixed::Config as FConfig, variable::Config as VConfig},
-    merkle::{self, Family, full::Config as MerkleConfig},
+    journal::{
+        authenticated::Config as MerkleConfig,
+        contiguous::{fixed::Config as FConfig, variable::Config as VConfig},
+    },
+    merkle::{self, Family},
     qmdb::{
         any::{
-            FixedConfig as AnyFixedConfig, VariableConfig as AnyVariableConfig,
+            Config as AnyConfig,
             ordered::{
                 fixed::{
                     Db as OFixed,
@@ -28,14 +31,13 @@ use commonware_storage::{
             },
         },
         current::{
-            FixedConfig as CurrentFixedConfig, VariableConfig as CurrentVariableConfig,
+            Config as CurrentConfig,
             ordered::{fixed::Db as OCFixed, variable::Db as OCVariable},
             unordered::{fixed::Db as UCFixed, variable::Db as UCVariable},
         },
-        floor::Proportional,
         immutable::fixed::{Config as ImmutableFixedConfig, Db as IFixed},
         keyless::variable::{Config as KeylessConfig, Db as Keyless},
-        store::db::{Config as StoreConfig, Db as Store},
+        store::{Config as StoreConfig, partitioned::Db as StorePart, unpartitioned::Db as Store},
     },
     translator::EightCap,
 };
@@ -62,15 +64,15 @@ pub const INIT_CACHE_SIZE: Option<NonZeroUsize> = Some(NZUsize!(1 << 18));
 
 pub type AnyUFixDb<F> = UFixed<F, Context, Digest, Digest, Sha256, EightCap, Rayon>;
 pub type AnyOFixDb<F> = OFixed<F, Context, Digest, Digest, Sha256, EightCap, Rayon>;
-/// Ordered "any" DB with a partitioned snapshot index (256 partitions, P=1). Exercises the
+/// Ordered "any" DB with a partitioned key index (256 partitions, P=1). Exercises the
 /// partitioned ordered index's cursor (get_mut/find/update) on apply.
 pub type AnyOFixP256Db<F> = OFixP256<F, Context, Digest, Digest, Sha256, EightCap, Rayon>;
-/// Ordered "any" DB with a partitioned snapshot index (~16.8M partitions, P=3). The inline-SoA config
+/// Ordered "any" DB with a partitioned key index (~16.8M partitions, P=3). The inline-SoA config
 /// for very large key sets (P=2 spills past ~33M entries), used by the `init_scale` bench.
 #[allow(dead_code)]
 pub type AnyOFixP3Db<F> = OFixPart<F, Context, Digest, Digest, Sha256, EightCap, 3, Rayon>;
-/// Unordered "any" DB with a partitioned snapshot index (65,536 partitions, P=2), used by the
-/// `init_scale` bench to exercise the unordered index's parallel snapshot build.
+/// Unordered "any" DB with a partitioned key index (65,536 partitions, P=2), used by the
+/// `init_scale` bench to exercise the unordered index's parallel index build.
 #[allow(dead_code)]
 pub type AnyUFixP64kDb<F> = UFixPart<F, Context, Digest, Digest, Sha256, EightCap, 2, Rayon>;
 pub type CurUFixDb<F> = UCFixed<F, Context, Digest, Digest, Sha256, EightCap, CHUNK_SIZE, Rayon>;
@@ -102,11 +104,16 @@ pub async fn open_keyless_db<F: Family>(ctx: Context) -> KeylessDb<F> {
 }
 
 /// Unauthenticated store with variable-size values.
-pub type StoreDb = Store<Context, Digest, Vec<u8>, EightCap>;
+pub type StoreDb = Store<Context, Digest, Vec<u8>, EightCap, Rayon>;
+
+/// [StoreDb] with a partitioned index (256 partitions, P=1), which can build its index on several
+/// tasks. It opens the same database as [StoreDb].
+#[allow(dead_code)]
+pub type StorePartDb = StorePart<Context, Digest, Vec<u8>, EightCap, 1, Rayon>;
 
 /// Open an unauthenticated store benchmark database using the shared benchmark configuration.
 pub async fn open_store_db(ctx: Context) -> StoreDb {
-    let cfg = store_cfg();
+    let cfg = store_cfg(&ctx);
     StoreDb::init(ctx, cfg, None).await.unwrap()
 }
 
@@ -116,20 +123,12 @@ const PARTITION_KEYLESS: &str = "bench-keyless";
 const PARTITION_STORE: &str = "bench-store";
 const PARTITION_IMM: &str = "bench-immutable";
 
-fn merkle_cfg(
-    suffix: &str,
-    ctx: &impl Strategizer,
-    page_cache: CacheRef,
-    items_per_blob: NonZeroU64,
-) -> MerkleConfig<Rayon> {
+fn merkle_cfg(suffix: &str, ctx: &impl Strategizer) -> MerkleConfig<Rayon> {
     MerkleConfig {
-        journal_partition: format!("journal-{suffix}"),
-        metadata_partition: format!("metadata-{suffix}"),
-        items_per_blob,
-        write_buffer: WRITE_BUFFER_SIZE,
+        partition: format!("metadata-{suffix}"),
         replay_buffer: REPLAY_BUFFER_SIZE,
         strategy: ctx.strategy(THREADS),
-        page_cache,
+        resident_height: Default::default(),
     }
 }
 
@@ -160,7 +159,7 @@ fn var_log_cfg<C>(
     }
 }
 
-pub fn any_fix_cfg(ctx: &impl Strategizer) -> AnyFixedConfig<EightCap, Rayon> {
+pub fn any_fix_cfg(ctx: &impl Strategizer) -> AnyConfig<EightCap, FConfig, Rayon> {
     any_fix_cfg_with(ctx, ITEMS_PER_BLOB, PAGE_CACHE_SIZE)
 }
 
@@ -168,21 +167,21 @@ pub fn any_fix_cfg_with(
     ctx: &impl Strategizer,
     items_per_blob: NonZeroU64,
     page_cache_size: NonZeroUsize,
-) -> AnyFixedConfig<EightCap, Rayon> {
-    any_fix_cfg_full(ctx, items_per_blob, page_cache_size, ())
+) -> AnyConfig<EightCap, FConfig, Rayon> {
+    any_fix_cfg_full(ctx, items_per_blob, page_cache_size, THREADS)
 }
 
-/// Shared fixed-value config construction, generic over the index's snapshot-build concurrency.
-pub fn any_fix_cfg_full<B>(
+/// Shared fixed-value config construction.
+pub fn any_fix_cfg_full(
     ctx: &impl Strategizer,
     items_per_blob: NonZeroU64,
     page_cache_size: NonZeroUsize,
-    init_concurrency: B,
-) -> AnyFixedConfig<EightCap, Rayon, B> {
+    init_concurrency: NonZeroUsize,
+) -> AnyConfig<EightCap, FConfig, Rayon> {
     let page_cache = CacheRef::new(PAGE_SIZE, page_cache_size);
-    AnyFixedConfig {
-        merkle_config: merkle_cfg(PARTITION_FIX, ctx, page_cache.clone(), items_per_blob),
-        journal_config: fix_log_cfg(PARTITION_FIX, page_cache, items_per_blob),
+    AnyConfig {
+        merkle: merkle_cfg(PARTITION_FIX, ctx),
+        log: fix_log_cfg(PARTITION_FIX, page_cache, items_per_blob),
         translator: EightCap,
         init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
@@ -196,89 +195,90 @@ pub fn imm_fix_cfg_with(
 ) -> ImmutableFixedConfig<EightCap, Rayon> {
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
     ImmutableFixedConfig {
-        merkle_config: merkle_cfg(PARTITION_IMM, ctx, page_cache.clone(), items_per_blob),
+        merkle: merkle_cfg(PARTITION_IMM, ctx),
         log: fix_log_cfg(PARTITION_IMM, page_cache, items_per_blob),
         translator: EightCap,
         init_buffer: NZUsize!(1 << 21),
+        init_concurrency: THREADS,
     }
 }
 
-pub fn cur_fix_cfg(ctx: &impl Strategizer) -> CurrentFixedConfig<EightCap, Rayon> {
+pub fn cur_fix_cfg(ctx: &impl Strategizer) -> CurrentConfig<EightCap, FConfig, Rayon> {
     cur_fix_cfg_with(ctx, ITEMS_PER_BLOB)
 }
 
 pub fn cur_fix_cfg_with(
     ctx: &impl Strategizer,
     items_per_blob: NonZeroU64,
-) -> CurrentFixedConfig<EightCap, Rayon> {
+) -> CurrentConfig<EightCap, FConfig, Rayon> {
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
-    CurrentFixedConfig {
-        merkle_config: merkle_cfg(PARTITION_FIX, ctx, page_cache.clone(), items_per_blob),
-        journal_config: fix_log_cfg(PARTITION_FIX, page_cache, items_per_blob),
+    CurrentConfig {
+        merkle: merkle_cfg(PARTITION_FIX, ctx),
+        log: fix_log_cfg(PARTITION_FIX, page_cache, items_per_blob),
         grafted_metadata_partition: format!("grafted-metadata-{PARTITION_FIX}"),
         translator: EightCap,
         init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: THREADS,
     }
 }
 
-pub fn any_var_digest_cfg(ctx: &impl Strategizer) -> AnyVariableConfig<EightCap, ((), ()), Rayon> {
+pub fn any_var_digest_cfg(ctx: &impl Strategizer) -> AnyConfig<EightCap, VConfig<((), ())>, Rayon> {
     any_var_digest_cfg_with(ctx, ITEMS_PER_BLOB)
 }
 
 pub fn any_var_digest_cfg_with(
     ctx: &impl Strategizer,
     items_per_blob: NonZeroU64,
-) -> AnyVariableConfig<EightCap, ((), ()), Rayon> {
+) -> AnyConfig<EightCap, VConfig<((), ())>, Rayon> {
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
-    AnyVariableConfig {
-        merkle_config: merkle_cfg(PARTITION_VAR, ctx, page_cache.clone(), items_per_blob),
-        journal_config: var_log_cfg(PARTITION_VAR, page_cache, ((), ()), items_per_blob),
+    AnyConfig {
+        merkle: merkle_cfg(PARTITION_VAR, ctx),
+        log: var_log_cfg(PARTITION_VAR, page_cache, ((), ()), items_per_blob),
         translator: EightCap,
         init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: THREADS,
     }
 }
 
 pub fn cur_var_digest_cfg(
     ctx: &impl Strategizer,
-) -> CurrentVariableConfig<EightCap, ((), ()), Rayon> {
+) -> CurrentConfig<EightCap, VConfig<((), ())>, Rayon> {
     cur_var_digest_cfg_with(ctx, ITEMS_PER_BLOB)
 }
 
 pub fn cur_var_digest_cfg_with(
     ctx: &impl Strategizer,
     items_per_blob: NonZeroU64,
-) -> CurrentVariableConfig<EightCap, ((), ()), Rayon> {
+) -> CurrentConfig<EightCap, VConfig<((), ())>, Rayon> {
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
-    CurrentVariableConfig {
-        merkle_config: merkle_cfg(PARTITION_VAR, ctx, page_cache.clone(), items_per_blob),
-        journal_config: var_log_cfg(PARTITION_VAR, page_cache, ((), ()), items_per_blob),
+    CurrentConfig {
+        merkle: merkle_cfg(PARTITION_VAR, ctx),
+        log: var_log_cfg(PARTITION_VAR, page_cache, ((), ()), items_per_blob),
         grafted_metadata_partition: format!("grafted-metadata-{PARTITION_VAR}"),
         translator: EightCap,
         init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: THREADS,
     }
 }
 
 /// Codec config for variable-length `Vec<u8>` values.
 type VarVecCfg = ((), (commonware_codec::RangeCfg<usize>, ()));
 
-pub fn any_var_vec_cfg(ctx: &impl Strategizer) -> AnyVariableConfig<EightCap, VarVecCfg, Rayon> {
+pub fn any_var_vec_cfg(ctx: &impl Strategizer) -> AnyConfig<EightCap, VConfig<VarVecCfg>, Rayon> {
     any_var_vec_cfg_with(ctx, ITEMS_PER_BLOB)
 }
 
 pub fn any_var_vec_cfg_with(
     ctx: &impl Strategizer,
     items_per_blob: NonZeroU64,
-) -> AnyVariableConfig<EightCap, VarVecCfg, Rayon> {
+) -> AnyConfig<EightCap, VConfig<VarVecCfg>, Rayon> {
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
-    AnyVariableConfig {
-        merkle_config: merkle_cfg(PARTITION_VAR, ctx, page_cache.clone(), items_per_blob),
-        journal_config: var_log_cfg(
+    AnyConfig {
+        merkle: merkle_cfg(PARTITION_VAR, ctx),
+        log: var_log_cfg(
             PARTITION_VAR,
             page_cache,
             ((), ((0..=10000).into(), ())),
@@ -287,24 +287,24 @@ pub fn any_var_vec_cfg_with(
         translator: EightCap,
         init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: THREADS,
     }
 }
 
 pub fn cur_var_vec_cfg(
     ctx: &impl Strategizer,
-) -> CurrentVariableConfig<EightCap, VarVecCfg, Rayon> {
+) -> CurrentConfig<EightCap, VConfig<VarVecCfg>, Rayon> {
     cur_var_vec_cfg_with(ctx, ITEMS_PER_BLOB)
 }
 
 pub fn cur_var_vec_cfg_with(
     ctx: &impl Strategizer,
     items_per_blob: NonZeroU64,
-) -> CurrentVariableConfig<EightCap, VarVecCfg, Rayon> {
+) -> CurrentConfig<EightCap, VConfig<VarVecCfg>, Rayon> {
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
-    CurrentVariableConfig {
-        merkle_config: merkle_cfg(PARTITION_VAR, ctx, page_cache.clone(), items_per_blob),
-        journal_config: var_log_cfg(
+    CurrentConfig {
+        merkle: merkle_cfg(PARTITION_VAR, ctx),
+        log: var_log_cfg(
             PARTITION_VAR,
             page_cache,
             ((), ((0..=10000).into(), ())),
@@ -314,7 +314,7 @@ pub fn cur_var_vec_cfg_with(
         translator: EightCap,
         init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: THREADS,
     }
 }
 
@@ -330,19 +330,20 @@ pub fn keyless_cfg_with(
 ) -> KeylessConfig<(commonware_codec::RangeCfg<usize>, ()), Rayon> {
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
     KeylessConfig {
-        merkle: merkle_cfg(PARTITION_KEYLESS, ctx, page_cache.clone(), items_per_blob),
+        merkle: merkle_cfg(PARTITION_KEYLESS, ctx),
         log: var_log_cfg(
             PARTITION_KEYLESS,
             page_cache,
             ((0..=10000).into(), ()),
             items_per_blob,
         ),
+        init_concurrency: THREADS,
     }
 }
 
 /// Unauthenticated store config for variable-size values, using the shared page cache, journal
 /// layout, and init cache.
-pub fn store_cfg() -> StoreConfig<EightCap, VarVecCfg> {
+pub fn store_cfg(ctx: &impl Strategizer) -> StoreConfig<EightCap, VarVecCfg, Rayon> {
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
     StoreConfig {
         log: var_log_cfg(
@@ -354,6 +355,8 @@ pub fn store_cfg() -> StoreConfig<EightCap, VarVecCfg> {
         translator: EightCap,
         init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
+        strategy: ctx.strategy(THREADS),
+        init_concurrency: NZUsize!(1),
     }
 }
 
@@ -407,7 +410,7 @@ macro_rules! define_db_variants {
 
         #[allow(unused_macros)]
         macro_rules! $timed_dispatch_name {
-            ($ctx_expr:expr, $variant_expr:expr, $iters:expr, $cache_size:expr, |$db_name:ident| $body:expr) => {
+            ($ctx_expr:expr, $variant_expr:expr, $iters:expr, $cache_size:expr) => {
                 match $variant_expr {
                     $(
                         $enum_name::$entry => {
@@ -416,10 +419,7 @@ macro_rules! define_db_variants {
                             cfg.init_cache = $cache_size;
                             let start = std::time::Instant::now();
                             for _ in 0..$iters {
-                                #[allow(unused_mut)]
-                                let mut $db_name =
-                                    <$db>::init(ctx.child("storage"), cfg.clone(), None).await.unwrap();
-                                $body
+                                <$db>::init(ctx.child("storage"), cfg.clone(), None).await.unwrap();
                             }
                             start.elapsed()
                         }
@@ -645,19 +645,17 @@ pub async fn gen_random_kv<F, M>(
 ) -> M
 where
     F: Family,
-    M: DbAny<F, Key = Digest>,
+    M: DbAny<Family = F, Key = Digest>,
 {
     let mut rng = TestRng::new(42);
 
     // Count commits across both phases so `prune_frequency` can prune to the inactivity floor every
-    // N commits, bounding on-disk growth instead of accumulating the whole (re-appended) log until
-    // the end. Pruning below the floor never affects an `init` replay, which starts at the floor.
+    // N commits, bounding on-disk growth and the operations an `init` replays.
     let mut commits = 0u32;
 
-    // Seed the db with `num_elements` entries. `seed_batch` caps how many seeds accumulate before a
-    // merkleize+apply (bounding the batch). `None` seeds in a single batch. Each apply is followed
-    // by a `commit`, and its `merkle.flush()` writes the in-memory merkle nodes to the journal and
-    // prunes them from memory. Without that, a large build accumulates the whole merkle in RAM.
+    // Seed the db with `num_elements` entries. `seed_batch` caps how many seeds accumulate before
+    // a merkleize+apply (bounding the batch); `None` seeds in a single batch. Each apply is
+    // followed by a `commit`.
     {
         let mut batch = db.new_batch();
         let mut pending = 0u64;
@@ -666,7 +664,7 @@ where
             batch = batch.write(key, Some(make_value(&mut rng)));
             pending += 1;
             if seed_batch.is_some_and(|n| pending >= n) {
-                let merkleized = batch.merkleize(&db, None, &mut Proportional).await.unwrap();
+                let merkleized = batch.merkleize(&db).await.unwrap();
                 db = db.apply_batch(merkleized).await.unwrap();
                 db = db.commit().await.unwrap();
                 commits += 1;
@@ -679,14 +677,13 @@ where
             }
         }
         if pending > 0 {
-            let merkleized = batch.merkleize(&db, None, &mut Proportional).await.unwrap();
+            let merkleized = batch.merkleize(&db).await.unwrap();
             db = db.apply_batch(merkleized).await.unwrap();
             db = db.commit().await.unwrap();
         }
     }
 
-    // Perform `num_operations` random updates/deletes, committing periodically. Each apply is
-    // followed by a `commit` so the merkle structure is flushed out of memory (see the seed phase).
+    // Perform `num_operations` random updates/deletes, committing periodically.
     {
         // Sample over the full keyspace (which may exceed the seeded set, so some samples hit unseeded
         // keys and insert them). `Zipf::new` samples a rank in `[1, space]`; map it to a 0-based index.
@@ -708,7 +705,7 @@ where
             if let Some(freq) = commit_frequency
                 && rng.next_u32().is_multiple_of(freq)
             {
-                let merkleized = batch.merkleize(&db, None, &mut Proportional).await.unwrap();
+                let merkleized = batch.merkleize(&db).await.unwrap();
                 db = db.apply_batch(merkleized).await.unwrap();
                 db = db.commit().await.unwrap();
                 commits += 1;
@@ -719,7 +716,7 @@ where
                 batch = db.new_batch();
             }
         }
-        let merkleized = batch.merkleize(&db, None, &mut Proportional).await.unwrap();
+        let merkleized = batch.merkleize(&db).await.unwrap();
         db = db.apply_batch(merkleized).await.unwrap();
         db = db.commit().await.unwrap();
     }
@@ -745,10 +742,7 @@ pub async fn gen_store_random_kv(
         let key = Sha256::hash(&[&i.to_be_bytes()]);
         changes.push((key, Some(make_value(&mut rng))));
     }
-    db = db
-        .apply_batch(changes.into_iter().collect(), &mut Proportional)
-        .await
-        .unwrap();
+    db = db.apply_batch(changes.into_iter().collect()).await.unwrap();
     db = db.commit().await.unwrap();
 
     // Perform `num_operations` random updates/deletes, committing periodically.
@@ -762,19 +756,13 @@ pub async fn gen_store_random_kv(
         changes.push((rand_key, Some(make_value(&mut rng))));
         if rng.next_u32().is_multiple_of(commit_frequency) {
             db = db
-                .apply_batch(
-                    std::mem::take(&mut changes).into_iter().collect(),
-                    &mut Proportional,
-                )
+                .apply_batch(std::mem::take(&mut changes).into_iter().collect())
                 .await
                 .unwrap();
             db = db.commit().await.unwrap();
         }
     }
-    let db = db
-        .apply_batch(changes.into_iter().collect(), &mut Proportional)
-        .await
-        .unwrap();
+    let db = db.apply_batch(changes.into_iter().collect()).await.unwrap();
     db.commit().await.unwrap()
 }
 
@@ -784,7 +772,7 @@ pub fn make_fixed_value(rng: &mut TestRng) -> Digest {
 }
 
 /// Pre-populate the database with `num_keys` unique keys, then commit.
-pub async fn seed_db<F: merkle::Family, C: DbAny<F, Key = Digest, Value = Digest>>(
+pub async fn seed_db<F: merkle::Family, C: DbAny<Family = F, Key = Digest, Value = Digest>>(
     db: C,
     num_keys: u64,
 ) -> C {
@@ -794,7 +782,7 @@ pub async fn seed_db<F: merkle::Family, C: DbAny<F, Key = Digest, Value = Digest
         let k = Sha256::hash(&[&i.to_be_bytes()]);
         batch = batch.write(k, Some(make_fixed_value(&mut rng)));
     }
-    let merkleized = batch.merkleize(&db, None, &mut Proportional).await.unwrap();
+    let merkleized = batch.merkleize(&db).await.unwrap();
     let db = db.apply_batch(merkleized).await.unwrap();
     db.commit().await.unwrap()
 }
@@ -807,7 +795,7 @@ pub fn write_random_updates<B, Db>(
     rng: &mut TestRng,
 ) -> B
 where
-    B: UnmerkleizedBatch<Db, K = Digest, V = Digest>,
+    B: UnmerkleizedBatch<Db, Key = Digest, Value = Digest>,
     Db: ?Sized,
 {
     for _ in 0..num_updates {

@@ -1,5 +1,5 @@
 use crate::{
-    BlobVersion, Buf, Error, Handle, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
+    BlobVersion, Buf, Error, Handle, IoBufs, IoBufsMut, ReadOptions, Removal, WriteOptions,
     telemetry::{
         metrics::{Counter, Gauge, Register, raw},
         traces::TracedExt as _,
@@ -7,7 +7,7 @@ use crate::{
 };
 use commonware_utils::Widen;
 use std::{ops::RangeInclusive, sync::Arc};
-use tracing::{Instrument as _, Span, field::Empty};
+use tracing::Instrument as _;
 
 pub struct Metrics {
     pub open_blobs: Gauge,
@@ -17,6 +17,10 @@ pub struct Metrics {
     pub storage_write_bytes: Counter,
     pub storage_syncs: Counter,
     pub storage_resizes: Counter,
+    /// Removal batches submitted through this storage's [crate::Storage::start_remove_many]. A
+    /// context that runs a batch through its own [crate::Storage::remove], as the deterministic
+    /// runtime does, counts no batches here.
+    pub storage_removals_submitted: Counter,
 }
 
 impl Metrics {
@@ -58,6 +62,11 @@ impl Metrics {
                 "Total number of storage resizes",
                 raw::Counter::default(),
             ),
+            storage_removals_submitted: registry.register(
+                "storage_removals_submitted",
+                "Total number of removal batches submitted",
+                raw::Counter::default(),
+            ),
         }
     }
 }
@@ -81,19 +90,14 @@ impl<S> Storage<S> {
     pub const fn inner(&self) -> &S {
         &self.inner
     }
-}
 
-impl<S: crate::Storage> crate::Storage for Storage<S> {
-    type Blob = Blob<S::Blob>;
-
-    async fn open_versioned(
+    /// Forward an open transaction while metering the resulting blob.
+    pub(crate) async fn open_versioned_with<B>(
         &self,
         partition: &str,
-        name: &[u8],
-        versions: RangeInclusive<BlobVersion>,
-    ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
-        let (inner, len, blob_version) =
-            self.inner.open_versioned(partition, name, versions).await?;
+        open: impl std::future::Future<Output = Result<(B, u64, BlobVersion), Error>> + Send,
+    ) -> Result<(Blob<B>, u64, BlobVersion), Error> {
+        let (inner, len, blob_version) = open.await?;
         self.metrics.open_blobs.inc();
         Ok((
             Blob {
@@ -105,9 +109,36 @@ impl<S: crate::Storage> crate::Storage for Storage<S> {
             blob_version,
         ))
     }
+}
+
+impl<S: crate::Storage> crate::Storage for Storage<S> {
+    type Blob = Blob<S::Blob>;
+
+    async fn open_versioned(
+        &self,
+        partition: &str,
+        name: &[u8],
+        versions: RangeInclusive<BlobVersion>,
+    ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
+        self.open_versioned_with(
+            partition,
+            self.inner.open_versioned(partition, name, versions),
+        )
+        .await
+    }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
         self.inner.remove(partition, name).await
+    }
+
+    async fn start_remove_many(
+        &self,
+        removals: Vec<(String, Vec<u8>)>,
+        after: Option<Removal>,
+    ) -> Removal {
+        let removal = self.inner.start_remove_many(removals, after).await;
+        self.metrics.storage_removals_submitted.inc();
+        removal
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
@@ -184,16 +215,6 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         self.inner.start_read_many(ranges, options)
     }
 
-    #[tracing::instrument(
-        name = "runtime.storage.blob.write_at",
-        level = "info",
-        skip_all,
-        fields(
-            partition = %self.partition,
-            bytes = Empty,
-            options = options.0.traced(),
-        )
-    )]
     async fn write_at(
         &self,
         offset: u64,
@@ -203,19 +224,32 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         let bufs = bufs.into();
         let bufs_len = bufs.remaining();
         self.metrics.storage_writes.inc();
-        self.metrics.storage_write_bytes.inc_by(bufs_len as u64);
+        self.metrics
+            .storage_write_bytes
+            .inc_by(Widen::widen(bufs_len));
         if options.contains(WriteOptions::SYNC) {
             self.metrics.storage_syncs.inc();
         }
-        Span::current().record("bytes", bufs_len as u64);
-        self.inner.write_at(offset, bufs, options).await
+
+        // The span is built here, not with `#[tracing::instrument]`, because `bytes` is known only
+        // after converting `bufs`, and `Span::current().record` would write into the caller's span
+        // when this span is disabled.
+        self.inner
+            .write_at(offset, bufs, options)
+            .instrument(tracing::debug_span!(
+                "runtime.storage.blob.write_at",
+                partition = %self.partition,
+                bytes = bufs_len.traced(),
+                options = options.0.traced(),
+            ))
+            .await
     }
 
     #[tracing::instrument(
         name = "runtime.storage.blob.resize",
-        level = "info",
+        level = "debug",
         skip_all,
-        fields(partition = %self.partition, len = len)
+        fields(partition = %self.partition, len = len.traced())
     )]
     async fn resize(&self, len: u64) -> Result<(), Error> {
         self.metrics.storage_resizes.inc();
@@ -224,7 +258,7 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
 
     #[tracing::instrument(
         name = "runtime.storage.blob.sync",
-        level = "info",
+        level = "debug",
         skip_all,
         fields(partition = %self.partition)
     )]
@@ -235,7 +269,7 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
 
     #[tracing::instrument(
         name = "runtime.storage.blob.start_sync",
-        level = "info",
+        level = "debug",
         skip_all,
         fields(partition = %self.partition)
     )]
@@ -243,7 +277,7 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
     async fn start_sync(&self) -> Handle<()> {
         self.metrics.storage_syncs.inc();
         let handle = self.inner.start_sync().await;
-        Handle::from_future(handle.instrument(tracing::info_span!(
+        Handle::from_future(handle.instrument(tracing::debug_span!(
             "runtime.storage.blob.sync",
             partition = %self.partition,
         )))

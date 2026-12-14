@@ -146,9 +146,9 @@ pub struct Actor<
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
     S: Scheme<D>,
     L: Elector<S>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
-    A: CertifiableAutomaton<Digest = D, Context = Context<D, S::PublicKey>>,
+    A: CertifiableAutomaton<Digest = D, Context = Context<D, S::Name>>,
     R: Relay,
     F: Reporter<Activity = Activity<S, D>>,
 > {
@@ -183,10 +183,10 @@ impl<
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
     S: Scheme<D>,
     L: Elector<S>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
-    A: CertifiableAutomaton<Digest = D, Context = Context<D, S::PublicKey>>,
-    R: Relay<Digest = D, PublicKey = S::PublicKey, Plan = Plan<S::PublicKey>>,
+    A: CertifiableAutomaton<Digest = D, Context = Context<D, S::Name>>,
+    R: Relay<Digest = D, Name = S::Name, Plan = Plan<S::Name>>,
     F: Reporter<Activity = Activity<S, D>>,
 > Actor<E, S, L, B, D, A, R, F>
 {
@@ -410,7 +410,7 @@ impl<
     }
 
     /// Blocks an equivocator.
-    fn block_equivocator(&mut self, equivocator: Option<S::PublicKey>) {
+    fn block_equivocator(&mut self, equivocator: Option<S::Name>) {
         let Some(equivocator) = equivocator else {
             return;
         };
@@ -432,7 +432,7 @@ impl<
     }
 
     /// Attempt to propose a new block.
-    async fn try_propose(&mut self) -> PendingProposal<D, S::PublicKey> {
+    async fn try_propose(&mut self) -> PendingProposal<D, S::Name> {
         // Check if we are ready to propose
         let request = self.state.try_propose()?;
         let context = request.context().clone();
@@ -504,13 +504,14 @@ impl<
     async fn reconcile_application_requests(
         &mut self,
         resolver: &mut resolver::Mailbox<S, D>,
-        pending_propose: &mut PendingProposal<D, S::PublicKey>,
+        pending_propose: &mut PendingProposal<D, S::Name>,
         pending_verify: &mut PendingVerification,
     ) {
         // Retain requests for the current and optimistic future views. Drop requests for exited
-        // views, and a proposal request whose captured parent is no longer valid once a
-        // replacement parent is selectable. Certification of an exited view continues after its
-        // verification receiver is dropped.
+        // views, a verification request whose proposal a certificate replaced, and a proposal
+        // request whose captured parent is no longer valid once a replacement parent is
+        // selectable. Certification of a view continues after its verification receiver is
+        // dropped.
         let current_view = self.state.current_view();
         if let Some(request) = pending_propose.as_ref() {
             let reason = if request.view() < current_view {
@@ -527,10 +528,9 @@ impl<
                 *pending_propose = None;
             }
         }
-        if pending_verify
-            .as_ref()
-            .is_some_and(|request| request.view() < current_view)
-        {
+        if pending_verify.as_ref().is_some_and(|request| {
+            request.view() < current_view || self.state.verification_superseded(request.view())
+        }) {
             *pending_verify = None;
         }
 
@@ -745,7 +745,7 @@ impl<
     /// Returns the view to notify if the proposal was recorded.
     fn process_proposed(
         &mut self,
-        request: ProposalRequest<D, S::PublicKey>,
+        request: ProposalRequest<D, S::Name>,
         proposed: Result<D, oneshot::error::RecvError>,
         released: bool,
     ) -> Option<View> {
@@ -1045,8 +1045,8 @@ impl<
         mut self,
         batcher: batcher::Mailbox<S, D>,
         resolver: resolver::Mailbox<S, D>,
-        vote_sender: impl Sender<PublicKey = S::PublicKey>,
-        certificate_sender: impl Sender<PublicKey = S::PublicKey>,
+        vote_sender: impl Sender<Name = S::Name>,
+        certificate_sender: impl Sender<Name = S::Name>,
     ) -> Handle<()> {
         spawn_cell!(
             self.context,
@@ -1059,15 +1059,16 @@ impl<
         mut self,
         mut batcher: batcher::Mailbox<S, D>,
         mut resolver: resolver::Mailbox<S, D>,
-        vote_sender: impl Sender<PublicKey = S::PublicKey>,
-        certificate_sender: impl Sender<PublicKey = S::PublicKey>,
+        vote_sender: impl Sender<Name = S::Name>,
+        certificate_sender: impl Sender<Name = S::Name>,
     ) {
         // Wrap channels
         let mut vote_sender = WrappedSender::new(vote_sender);
         let mut certificate_sender = WrappedSender::new(certificate_sender);
 
-        // Initialize journal
-        let journal = Journal::<_, Artifact<S, D>>::init(
+        // Open the journal. Replayed artifacts become in-memory state, so journal pages don't
+        // need to stay in the OS page cache.
+        let mut replay = Journal::<_, Artifact<S, D>>::init(
             self.context.child("journal"),
             JConfig {
                 partition: self.partition.clone(),
@@ -1075,7 +1076,9 @@ impl<
                 codec_config: self.certificate_config.clone(),
                 page_cache: self.page_cache.clone(),
                 write_buffer: self.write_buffer,
+                replay_buffer: self.replay_buffer,
             },
+            ReadOptions::DONT_CACHE,
         )
         .await
         .expect("unable to open journal");
@@ -1105,14 +1108,8 @@ impl<
         });
 
         // Rebuild from journal, nested under the startup span.
-        // Replayed artifacts become in-memory state, so journal pages need not
-        // remain in the OS page cache.
         let replayed;
         (self, replayed) = async {
-            let mut replay = journal
-                .replay(0, 0, self.replay_buffer, ReadOptions::DONT_CACHE)
-                .await
-                .expect("unable to replay journal");
             while let Some(artifact) = replay.next().await {
                 let (_, _, _, artifact) = artifact.expect("unable to replay journal");
 
@@ -1225,7 +1222,7 @@ impl<
         );
 
         // Process messages
-        let mut pending_propose: PendingProposal<D, S::PublicKey> = None;
+        let mut pending_propose: PendingProposal<D, S::Name> = None;
         let mut pending_verify: PendingVerification = None;
         let mut certify_pool = AbortablePool::default();
         select_loop! {

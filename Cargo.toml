@@ -2,8 +2,13 @@
 members = [
     "actor",
     "allocator",
+    "allocator/bcmalloc/bench",
+    "allocator/bcmalloc/bench-apps",
+    "allocator/bcmalloc/bench-data",
+    "allocator/bcmalloc/cabi",
     "bench",
     "broadcast",
+    "clearing",
     "codec",
     "codec/macros",
     "coding",
@@ -12,7 +17,11 @@ members = [
     "conformance/macros",
     "consensus",
     "cryptography",
+    "cryptography/crc",
     "cryptography/curve25519",
+    "cryptography/fn-dsa",
+    "cryptography/ml-dsa",
+    "cryptography/ml-kem",
     "deployer",
     "formatting",
     "glue",
@@ -31,21 +40,25 @@ members = [
     "utils",
     "examples/bridge",
     "examples/chat",
-    "examples/dkg",
     "examples/estimator",
-    "examples/flood",
     "examples/log",
+    "examples/upgrade",
 
     # Fuzz builds
+    "allocator/fuzz",
     "broadcast/fuzz",
+    "clearing/fuzz",
     "codec/fuzz",
     "coding/fuzz",
     "collector/fuzz",
     "consensus/fuzz",
     "cryptography/fuzz",
     "cryptography/curve25519/fuzz",
+    "cryptography/ml-dsa/fuzz",
+    "cryptography/ml-kem/fuzz",
     "math/fuzz",
     "p2p/fuzz",
+    "parallel/fuzz",
     "runtime/fuzz",
     "simd/fuzz",
     "sol/fuzz",
@@ -68,14 +81,14 @@ resolver = "2"
 libraries = [{ path = ".github/dylints/*" }]
 
 [workspace.package]
-version = "2026.10.0"
+version = "2026.11.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 homepage = "https://commonware.xyz"
 rust-version = "1.95.0"
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(full_bench)', 'cfg(huge_bench)', 'cfg(benchmark_tracking)', 'cfg(generate_conformance_tests)', 'cfg(commonware_stability_BETA)', 'cfg(commonware_stability_GAMMA)', 'cfg(commonware_stability_DELTA)', 'cfg(commonware_stability_EPSILON)', 'cfg(commonware_stability_RESERVED)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(benchmark_tracking)', 'cfg(generate_conformance_tests)', 'cfg(commonware_stability_WIP)', 'cfg(commonware_stability_ALPHA)', 'cfg(commonware_stability_BETA)', 'cfg(commonware_stability_GAMMA)', 'cfg(commonware_stability_DELTA)', 'cfg(commonware_stability_EPSILON)', 'cfg(commonware_stability_RESERVED)'] }
 unused_must_use = "deny"
 rust_2018_idioms = { level = "deny", priority = -1 }
 warnings = "deny"
@@ -96,12 +109,18 @@ large_futures = "warn"
 # to avoid triggering this method make the code worse.
 suspicious_op_assign_impl = "allow"
 
+# cargo-udeps checks unused dependencies, so disable Cargo's built-in checks.
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+unused_workspace_dependencies = "allow"
+
 [workspace.dependencies]
 ahash = { version = "0.8.12", default-features = false }
 anyhow = { version = "1.0.103", default-features = false }
 arbitrary = "1.4.2"
 aws-config = "1.9.0"
-aws-lc-rs = "1.18.2"
+aws-lc-rs = "1.19.0" # Bump together with aws-lc-sys: this release requires aws-lc-sys 0.47.
+aws-lc-sys = { version = "0.47.0", default-features = false } # Bump together with aws-lc-rs and the exact pin in cryptography/ml-dsa.
 aws-sdk-ec2 = { version = "1.240.0", default-features = false, features = [
 	"default-https-client",
 	"rt-tokio",
@@ -123,40 +142,43 @@ chacha20poly1305 = { version = "0.11.0", default-features = false }
 chrono = "0.4.45"
 clap = "4.6.1"
 colored = "3.1.1"
-commonware-actor = { version = "2026.10.0", path = "actor" }
-commonware-allocator = { version = "2026.10.0", path = "allocator", default-features = false }
-commonware-bench = { version = "2026.10.0", path = "bench" }
-commonware-broadcast = { version = "2026.10.0", path = "broadcast" }
-commonware-codec = { version = "2026.10.0", path = "codec", default-features = false }
-commonware-codec-macros = { version = "2026.10.0", path = "codec/macros" }
-commonware-coding = { version = "2026.10.0", path = "coding" }
-commonware-collector = { version = "2026.10.0", path = "collector" }
-commonware-conformance = { version = "2026.10.0", path = "conformance" }
-commonware-conformance-macros = { version = "2026.10.0", path = "conformance/macros" }
-commonware-consensus = { version = "2026.10.0", path = "consensus" }
-commonware-cryptography = { version = "2026.10.0", path = "cryptography", default-features = false }
-commonware-cryptography-curve25519 = { version = "2026.10.0", path = "cryptography/curve25519", default-features = false }
-commonware-deployer = { version = "2026.10.0", path = "deployer", default-features = false }
-commonware-formatting = { version = "2026.10.0", path = "formatting", default-features = false }
-commonware-glue = { version = "2026.10.0", path = "glue" }
-commonware-invariants = { version = "2026.10.0", path = "invariants" }
-commonware-macros = { version = "2026.10.0", path = "macros", default-features = false }
-commonware-macros-impl = { version = "2026.10.0", path = "macros/impl" }
-commonware-math = { version = "2026.10.0", path = "math", default-features = false }
-commonware-p2p = { version = "2026.10.0", path = "p2p" }
-commonware-parallel = { version = "2026.10.0", path = "parallel", default-features = false }
-commonware-resolver = { version = "2026.10.0", path = "resolver" }
-commonware-runtime = { version = "2026.10.0", path = "runtime" }
-commonware-runtime-macros = { version = "2026.10.0", path = "runtime/macros" }
-commonware-simd = { version = "2026.10.0", path = "simd", default-features = false }
-commonware-storage = { version = "2026.10.0", path = "storage", default-features = false }
-commonware-stream = { version = "2026.10.0", path = "stream" }
-commonware-utils = { version = "2026.10.0", path = "utils", default-features = false }
+commonware-actor = { version = "2026.11.0", path = "actor" }
+commonware-allocator = { version = "2026.11.0", path = "allocator", default-features = false }
+commonware-allocator-bcmalloc-bench-data = { version = "2026.11.0", path = "allocator/bcmalloc/bench-data" }
+commonware-bench = { version = "2026.11.0", path = "bench" }
+commonware-broadcast = { version = "2026.11.0", path = "broadcast" }
+commonware-clearing = { version = "2026.11.0", path = "clearing" }
+commonware-codec = { version = "2026.11.0", path = "codec", default-features = false }
+commonware-codec-macros = { version = "2026.11.0", path = "codec/macros" }
+commonware-coding = { version = "2026.11.0", path = "coding" }
+commonware-collector = { version = "2026.11.0", path = "collector" }
+commonware-conformance = { version = "2026.11.0", path = "conformance" }
+commonware-conformance-macros = { version = "2026.11.0", path = "conformance/macros" }
+commonware-consensus = { version = "2026.11.0", path = "consensus" }
+commonware-cryptography = { version = "2026.11.0", path = "cryptography", default-features = false }
+commonware-cryptography-crc = { version = "2026.11.0", path = "cryptography/crc", default-features = false }
+commonware-cryptography-curve25519 = { version = "2026.11.0", path = "cryptography/curve25519", default-features = false }
+commonware-cryptography-fn-dsa = { version = "2026.11.0", path = "cryptography/fn-dsa", default-features = false }
+commonware-cryptography-ml-dsa = { version = "2026.11.0", path = "cryptography/ml-dsa", default-features = false }
+commonware-cryptography-ml-kem = { version = "2026.11.0", path = "cryptography/ml-kem", default-features = false }
+commonware-deployer = { version = "2026.11.0", path = "deployer", default-features = false }
+commonware-formatting = { version = "2026.11.0", path = "formatting", default-features = false }
+commonware-invariants = { version = "2026.11.0", path = "invariants" }
+commonware-macros = { version = "2026.11.0", path = "macros", default-features = false }
+commonware-macros-impl = { version = "2026.11.0", path = "macros/impl" }
+commonware-math = { version = "2026.11.0", path = "math", default-features = false }
+commonware-p2p = { version = "2026.11.0", path = "p2p" }
+commonware-parallel = { version = "2026.11.0", path = "parallel", default-features = false }
+commonware-resolver = { version = "2026.11.0", path = "resolver" }
+commonware-runtime = { version = "2026.11.0", path = "runtime" }
+commonware-runtime-macros = { version = "2026.11.0", path = "runtime/macros" }
+commonware-simd = { version = "2026.11.0", path = "simd", default-features = false }
+commonware-storage = { version = "2026.11.0", path = "storage", default-features = false }
+commonware-stream = { version = "2026.11.0", path = "stream" }
+commonware-utils = { version = "2026.11.0", path = "utils", default-features = false }
 console-subscriber = "0.5.0"
 const-hex = { version = "1.19.1", default-features = false }
 cpufeatures = "0.3.1"
-crc = "3.4.0"
-crc-fast = { version = "1.10.0", default-features = false }
 criterion = "0.8.2"
 crossbeam-deque = "0.8.7"
 crossbeam-queue = "0.3.13"
@@ -169,17 +191,21 @@ ecdsa = { version = "0.17.0", default-features = false }
 ed25519-consensus = "2.1.0"
 either = "1.16.0"
 fixedbitset = { version = "0.5.7", default-features = false }
-futures = "0.3.32"
+fjall = "3.1.13"
+futures = "0.3.34"
 futures-timer = "3.0.4"
-futures-util = { version = "0.3.32", default-features = false, features = ["std"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 glob = "0.3.3"
 governor = "0.10.4"
 gungraun = "0.19.4"
 hashbrown = { version = "0.17.1", default-features = false, features = ["default-hasher"] }
-io-uring = "0.7.13"
+http-body-util = "0.1.4"
+hyper = "1.10.1"
+hyper-util = "0.1.20"
 libc = "0.2.186"
 libfuzzer-sys = "0.4.13"
 loom = "0.7.2"
+ml-dsa = { version = "0.1.2", default-features = false }
 num-bigint = { version = "0.4.8", default-features = false }
 num-integer = "0.1.46"
 num-rational = { version = "0.4.2", features = ["num-bigint"] }
@@ -189,13 +215,12 @@ opentelemetry = "0.32.0"
 opentelemetry-otlp = "0.32.0"
 opentelemetry_sdk = "0.32.1"
 p256 = { version = "0.14.0", default-features = false }
-parking_lot = "0.12.5"
+parking_lot = "0.13.0"
 paste = "1.0.15"
 pin-project = "1.1.13"
 proc-macro-crate = "3.5.0"
 proc-macro2 = "1.0"
 prometheus-client = "0.25.0"
-proptest = "1.11.0"
 prost = "0.14.4"
 prost-build = "0.14.4"
 quote = "1.0"
@@ -204,19 +229,27 @@ rand_chacha = { version = "0.10.0", default-features = false }
 rand_core = { version = "0.10.1", default-features = false }
 rand_distr = "0.6.0"
 ratatui = "0.30.2"
+rayon = "1.12.0"
+regex = "1.13.0"
 reqwest = "0.13.4"
 rstest = "0.26.1"
+ruint = { version = "1.20.0", default-features = false }
 serde = "1.0.228"
 serde_json = "1.0.150"
 serde_yaml = "0.9.34"
 sha2 = { version = "0.11.0", default-features = false }
 sha3 = { version = "0.11.0", default-features = false }
 shlex = "2.0.1"
+snmalloc-rs = "0.7.6"
+stateright = "0.31.0"
 subtle = { version = "2.6.1", default-features = false }
 syn = "2.0.119"
+syn3 = { package = "syn", version = "3.0.5" }
 sysinfo = "0.39.6"
+tempfile = "3.27.0"
 thiserror = { version = "2.0.18", default-features = false }
-tokio = "1.52.3"
+tikv-jemallocator = "0.7.0"
+tokio = "1.54.2"
 toml = "1.1.3"
 tracing = "0.1.44"
 tracing-opentelemetry = "0.33.0"
@@ -244,6 +277,21 @@ debug = "line-tables-only"
 # To guard against unexpected behavior in production, we enable overflow checks in
 # "release" although they incur some performance penalty.
 overflow-checks = true
+
+# The build behind bcmalloc's benchmarks.json, which its benchmark recipes and C
+# library use: one codegen unit, fat LTO and no overflow checks, as the
+# allocators it is compared with are built.
+[profile.bcmalloc]
+inherits = "release"
+codegen-units = 1
+lto = "fat"
+debug = "line-tables-only"
+overflow-checks = false
+
+# snmalloc-sys 0.7 builds snmalloc as a CMake Debug build at -O0 whenever its
+# build script sees debug info enabled.
+[profile.bcmalloc.package.snmalloc-sys]
+debug = false
 
 [profile.release-with-debug]
 inherits = "release"
@@ -280,10 +328,16 @@ opt-level = 3
 [profile.test.package.commonware-cryptography]
 opt-level = 3
 
-[profile.test.package.crc]
+[profile.test.package.commonware-cryptography-crc]
 opt-level = 3
 
-[profile.test.package.crc-fast]
+[profile.test.package.commonware-cryptography-fn-dsa]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-ml-dsa]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-ml-kem]
 opt-level = 3
 
 [profile.test.package.ctutils]
@@ -296,6 +350,12 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.elliptic-curve]
+opt-level = 3
+
+[profile.test.package.ml-dsa]
+opt-level = 3
+
+[profile.test.package.module-lattice]
 opt-level = 3
 
 [profile.test.package.num-bigint]

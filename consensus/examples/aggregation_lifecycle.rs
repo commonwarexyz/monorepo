@@ -57,7 +57,7 @@ use std::{
     time::Duration,
 };
 
-type Scheme = scheme::ed25519::Scheme;
+type Scheme = scheme::ed25519::Scheme<PublicKey>;
 type Cert = Certificate<Scheme, Sha256Digest>;
 type Archive = Metadata<Context, RecoveryKey, Cert>;
 

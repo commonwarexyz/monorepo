@@ -1,11 +1,11 @@
 use super::{Config, Mailbox, Message, metrics};
 use commonware_actor::mailbox;
 use commonware_codec::Codec;
-use commonware_cryptography::{Digested, Digestible, PublicKey};
+use commonware_cryptography::{Digested, Digestible};
 use commonware_macros::select_loop;
 use commonware_p2p::{
-    Provider, Receiver, Recipients, Sender,
-    utils::codec::{WrappedSender, wrap},
+    Blocker, Provider, Receiver, Recipients, Sender,
+    utils::codec::{WrappedBackgroundReceiver, WrappedSender},
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::{
@@ -13,11 +13,12 @@ use commonware_runtime::{
     telemetry::metrics::{GaugeExt, status::Status},
 };
 use commonware_utils::{
+    Array,
     channel::{fallible::OneshotExt, oneshot},
     ordered::Set,
 };
 use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, error, trace};
 
 /// A responder waiting for a message.
 struct Waiter<M: Digestible> {
@@ -47,12 +48,13 @@ enum InsertMessageResult {
 /// - Receiving messages from the network
 /// - Storing messages in the cache
 /// - Responding to requests from the application
-pub struct Engine<E, P, M, D, T>
+pub struct Engine<E, N, M, D, B, T>
 where
     E: Clock + Spawner + Metrics,
-    P: PublicKey,
+    N: Array,
     M: Digestible + Codec,
-    D: Provider<PublicKey = P>,
+    D: Provider<Name = N>,
+    B: Blocker<Name = N>,
     T: Strategy,
 {
     ////////////////////////////////////////
@@ -63,11 +65,8 @@ where
     ////////////////////////////////////////
     // Configuration
     ////////////////////////////////////////
-    /// My public key
-    public_key: P,
-
-    /// Strategy on which received messages are digested
-    strategy: T,
+    /// My peer name
+    name: N,
 
     /// Whether messages are sent as priority
     priority: bool,
@@ -78,11 +77,17 @@ where
     /// Configuration for decoding messages
     codec_config: M::Cfg,
 
+    /// Blocks peers whose messages fail to decode.
+    blocker: B,
+
+    /// Strategy for decoding inbound messages and computing their digests.
+    strategy: T,
+
     ////////////////////////////////////////
     // Messaging
     ////////////////////////////////////////
     /// The mailbox for receiving messages.
-    mailbox_receiver: mailbox::Receiver<Message<P, M>>,
+    mailbox_receiver: mailbox::Receiver<Message<N, M>>,
 
     /// Pending requests from the application.
     waiters: BTreeMap<M::Digest, Vec<Waiter<M>>>,
@@ -101,48 +106,50 @@ where
     /// This is used to limit the number of digests stored per peer.
     /// At most `deque_size` digests are stored per peer. This value is expected to be small, so
     /// membership checks are done in linear time.
-    deques: BTreeMap<P, VecDeque<M::Digest>>,
+    deques: BTreeMap<N, VecDeque<M::Digest>>,
 
     /// Primary peers of every tracked peer set, allowed to keep buffered messages resident.
-    primary_peers: Set<P>,
+    primary_peers: Set<N>,
 
     ////////////////////////////////////////
     // Metrics
     ////////////////////////////////////////
     /// Metrics
-    metrics: metrics::Metrics<P>,
+    metrics: metrics::Metrics<N>,
 }
 
-impl<E, P, M, D, T> Engine<E, P, M, D, T>
+impl<E, N, M, D, B, T> Engine<E, N, M, D, B, T>
 where
     E: Clock + Spawner + Metrics,
-    P: PublicKey,
+    N: Array,
     M: Digestible + Codec,
-    D: Provider<PublicKey = P>,
+    D: Provider<Name = N>,
+    B: Blocker<Name = N>,
     T: Strategy,
 {
     /// Creates a new engine with the given context and configuration.
     /// Returns the engine and a mailbox for sending messages to the engine.
-    pub fn new(context: E, cfg: Config<P, M::Cfg, D, T>) -> (Self, Mailbox<P, M>) {
+    pub fn new(context: E, cfg: Config<N, M::Cfg, D, B, T>) -> (Self, Mailbox<N, M>) {
         let (mailbox_sender, mailbox_receiver) =
             mailbox::new(context.child("mailbox"), cfg.mailbox_size);
-        let mailbox = Mailbox::<P, M>::new(mailbox_sender);
+        let mailbox = Mailbox::<N, M>::new(mailbox_sender);
 
         let metrics = metrics::Metrics::init(&context);
 
         let result = Self {
             context: ContextCell::new(context),
-            public_key: cfg.public_key,
+            name: cfg.name,
             priority: cfg.priority,
             deque_size: cfg.deque_size,
             codec_config: cfg.codec_config,
+            blocker: cfg.blocker,
+            strategy: cfg.strategy,
             mailbox_receiver,
             waiters: BTreeMap::new(),
             deques: BTreeMap::new(),
             items: BTreeMap::new(),
             primary_peers: Set::default(),
             peer_provider: cfg.peer_provider,
-            strategy: cfg.strategy,
             metrics,
         };
 
@@ -152,14 +159,22 @@ where
     /// Starts the engine with the given network.
     pub fn start(
         mut self,
-        network: (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
+        network: (impl Sender<Name = N>, impl Receiver<Name = N>),
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(network))
     }
 
     /// Inner run loop called by `start`.
-    async fn run(mut self, network: (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>)) {
-        let (mut sender, mut receiver) = wrap(self.codec_config.clone(), network.0, network.1);
+    async fn run(mut self, network: (impl Sender<Name = N>, impl Receiver<Name = N>)) {
+        let mut sender = WrappedSender::<_, M>::new(network.0);
+        let (ingress, mut receiver) = WrappedBackgroundReceiver::<_, N, B, _, M, T>::new(
+            self.context.child("ingress"),
+            network.1,
+            self.codec_config.clone(),
+            self.blocker.clone(),
+            self.strategy.clone(),
+        );
+        ingress.start();
         let mut peer_set_subscription = self.peer_provider.subscribe().await;
 
         select_loop! {
@@ -201,27 +216,11 @@ where
                     self.handle_get(digest, responder);
                 }
             },
-            // Handle incoming messages
-            msg = receiver.recv() => {
-                // Error handling
-                let (peer, msg) = match msg {
-                    Ok(r) => r,
-                    Err(err) => {
-                        error!(?err, "receiver failed");
-                        break;
-                    }
-                };
-
-                // Decode the message
-                let msg = match msg {
-                    Ok(msg) => msg,
-                    Err(err) => {
-                        warn!(?err, ?peer, "failed to decode message");
-                        self.metrics.receive.inc(Status::Invalid);
-                        continue;
-                    }
-                };
-
+            // Handle messages decoded by the background receiver
+            Some((peer, msg)) = receiver.recv() else {
+                error!("ingress receiver closed");
+                break;
+            } => {
                 trace!(?peer, "network");
                 self.metrics.peer.get_or_create_by(&peer).inc();
                 self.handle_network(peer, msg).await;
@@ -234,14 +233,14 @@ where
     ////////////////////////////////////////
 
     /// Handles a `broadcast` request from the application.
-    fn handle_broadcast<Sr: Sender<PublicKey = P>>(
+    fn handle_broadcast<Sr: Sender<Name = N>>(
         &mut self,
         sender: &mut WrappedSender<Sr, M>,
-        recipients: Recipients<P>,
+        recipients: Recipients<N>,
         msg: Digested<M>,
     ) {
         // Store the message, continue even if it was already stored
-        let _ = self.insert_message(self.public_key.clone(), &msg);
+        let _ = self.insert_message(self.name.clone(), &msg);
 
         // Broadcast the message to the network
         sender.send_ref(recipients, msg.inner(), self.priority);
@@ -272,7 +271,7 @@ where
     }
 
     /// Handles a message that was received from a peer, digesting it as a job on the strategy.
-    async fn handle_network(&mut self, peer: P, msg: M) {
+    async fn handle_network(&mut self, peer: N, msg: M) {
         let msg = Digested::compute(msg, &self.strategy).await;
         match self.insert_message(peer.clone(), &msg) {
             InsertMessageResult::Inserted => {
@@ -300,7 +299,7 @@ where
     ///
     /// Waiters are notified even when a sender is not eligible to keep a
     /// buffered cache entry resident.
-    fn insert_message(&mut self, peer: P, msg: &Digested<M>) -> InsertMessageResult {
+    fn insert_message(&mut self, peer: N, msg: &Digested<M>) -> InsertMessageResult {
         let digest = msg.digest();
         if let Some(waiters) = self.waiters.remove(&digest) {
             self.respond_waiters(waiters, msg);
@@ -349,7 +348,7 @@ where
         InsertMessageResult::Inserted
     }
 
-    fn update_primary_peers(&mut self, peers: Set<P>) {
+    fn update_primary_peers(&mut self, peers: Set<N>) {
         for (peer, deque) in self
             .deques
             .extract_if(.., |peer, _| peers.position(peer).is_none())

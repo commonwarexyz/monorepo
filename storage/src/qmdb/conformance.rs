@@ -8,16 +8,17 @@
 //! forward and reverse order to two separate databases and asserts root equality.
 
 use crate::{
-    journal::contiguous::{fixed::Config as FConfig, variable::Config as VConfig},
-    merkle::{Family, full::Config as MerkleConfig, mmb, mmr},
+    journal::{
+        authenticated::Config as MerkleConfig,
+        contiguous::{fixed::Config as FConfig, variable::Config as VConfig},
+    },
+    merkle::{Family, mmb, mmr},
     qmdb::{
         any::{
             self,
             traits::{DbAny, UnmerkleizedBatch as _},
         },
-        current,
-        floor::Proportional,
-        immutable,
+        current, immutable,
     },
     translator::{OneCap, TwoCap},
 };
@@ -123,15 +124,12 @@ type ImmutableMmbCompactVariable =
 const PAGE_SIZE: NonZeroU16 = NZU16!(101);
 const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(11);
 
-fn merkle_config(suffix: &str, page_cache: &CacheRef) -> MerkleConfig<Sequential> {
+fn merkle_config(suffix: &str) -> MerkleConfig<Sequential> {
     MerkleConfig {
-        journal_partition: format!("{suffix}-mj"),
-        metadata_partition: format!("{suffix}-mm"),
-        items_per_blob: NZU64!(11),
-        write_buffer: NZUsize!(1024),
+        partition: format!("{suffix}-mm"),
         replay_buffer: NZUsize!(1024),
         strategy: Sequential,
-        page_cache: page_cache.clone(),
+        resident_height: Default::default(),
     }
 }
 
@@ -157,63 +155,64 @@ fn variable_log_config<C>(suffix: &str, page_cache: CacheRef, codec_config: C) -
     }
 }
 
-fn any_fixed_config(suffix: &str) -> any::FixedConfig<OneCap, Sequential> {
+fn any_fixed_config(suffix: &str) -> any::Config<OneCap, FConfig, Sequential> {
     let pc = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
     any::Config {
-        merkle_config: merkle_config(suffix, &pc),
-        journal_config: fixed_log_config(suffix, pc),
+        merkle: merkle_config(suffix),
+        log: fixed_log_config(suffix, pc),
         translator: OneCap,
         init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(2),
     }
 }
 
-fn any_variable_config(suffix: &str) -> any::VariableConfig<OneCap, ((), ()), Sequential> {
+fn any_variable_config(suffix: &str) -> any::Config<OneCap, VConfig<((), ())>, Sequential> {
     let pc = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
     any::Config {
-        merkle_config: merkle_config(suffix, &pc),
-        journal_config: variable_log_config(suffix, pc, ((), ())),
+        merkle: merkle_config(suffix),
+        log: variable_log_config(suffix, pc, ((), ())),
         translator: OneCap,
         init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(2),
     }
 }
 
-fn current_fixed_config(suffix: &str) -> current::FixedConfig<OneCap, Sequential> {
+fn current_fixed_config(suffix: &str) -> current::Config<OneCap, FConfig, Sequential> {
     let pc = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
     current::Config {
-        merkle_config: merkle_config(suffix, &pc),
-        journal_config: fixed_log_config(suffix, pc),
+        merkle: merkle_config(suffix),
+        log: fixed_log_config(suffix, pc),
         grafted_metadata_partition: format!("{suffix}-graft"),
         translator: OneCap,
         init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(2),
     }
 }
 
-fn current_variable_config(suffix: &str) -> current::VariableConfig<OneCap, ((), ()), Sequential> {
+fn current_variable_config(suffix: &str) -> current::Config<OneCap, VConfig<((), ())>, Sequential> {
     let pc = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
     current::Config {
-        merkle_config: merkle_config(suffix, &pc),
-        journal_config: variable_log_config(suffix, pc, ((), ())),
+        merkle: merkle_config(suffix),
+        log: variable_log_config(suffix, pc, ((), ())),
         grafted_metadata_partition: format!("{suffix}-graft"),
         translator: OneCap,
         init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(2),
     }
 }
 
 fn immutable_fixed_config(suffix: &str) -> immutable::fixed::Config<TwoCap, Sequential> {
     let pc = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
     immutable::Config {
-        merkle_config: merkle_config(suffix, &pc),
+        merkle: merkle_config(suffix),
         log: fixed_log_config(suffix, pc),
         translator: TwoCap,
         init_buffer: NZUsize!(1 << 21),
+        init_concurrency: NZUsize!(2),
     }
 }
 
@@ -222,19 +221,23 @@ fn immutable_variable_config(
 ) -> immutable::variable::Config<TwoCap, ((), ()), Sequential> {
     let pc = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
     immutable::Config {
-        merkle_config: merkle_config(suffix, &pc),
+        merkle: merkle_config(suffix),
         log: variable_log_config(suffix, pc, ((), ())),
         translator: TwoCap,
         init_buffer: NZUsize!(1 << 21),
+        init_concurrency: NZUsize!(2),
     }
 }
 
-fn compact_witness_config(suffix: &str) -> crate::journal::contiguous::variable::Config<()> {
+fn compact_witness_config<C>(
+    suffix: &str,
+    codec_config: C,
+) -> crate::journal::contiguous::variable::Config<C> {
     crate::journal::contiguous::variable::Config {
         partition: format!("{suffix}-compact-witness"),
         items_per_section: NZU64!(64),
         compression: None,
-        codec_config: (),
+        codec_config,
         page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
         write_buffer: NZUsize!(1024),
         replay_buffer: NZUsize!(1024),
@@ -244,8 +247,7 @@ fn compact_witness_config(suffix: &str) -> crate::journal::contiguous::variable:
 fn immutable_fixed_compact_config(suffix: &str) -> immutable::fixed::CompactConfig<Sequential> {
     immutable::CompactConfig {
         strategy: Sequential,
-        witness: compact_witness_config(suffix),
-        commit_codec_config: (),
+        witness: compact_witness_config(suffix, ()),
     }
 }
 
@@ -254,8 +256,7 @@ fn immutable_variable_compact_config(
 ) -> immutable::variable::CompactConfig<((), ()), Sequential> {
     immutable::CompactConfig {
         strategy: Sequential,
-        witness: compact_witness_config(suffix),
-        commit_codec_config: ((), ()),
+        witness: compact_witness_config(suffix, ((), ())),
     }
 }
 
@@ -275,7 +276,7 @@ fn colliding_digest(prefix: u8, suffix: u64) -> Digest {
 }
 
 /// Apply a batch of keyed writes (creates, updates, or deletes) to the database.
-async fn apply_writes<F: Family, D: DbAny<F, Key = Digest, Value = Digest>>(
+async fn apply_writes<F: Family, D: DbAny<Family = F, Key = Digest, Value = Digest>>(
     db: D,
     writes: Vec<(Digest, Option<Digest>)>,
 ) -> D {
@@ -283,7 +284,7 @@ async fn apply_writes<F: Family, D: DbAny<F, Key = Digest, Value = Digest>>(
     for (k, v) in writes {
         batch = batch.write(k, v);
     }
-    let merkleized = batch.merkleize(&db, None, &mut Proportional).await.unwrap();
+    let merkleized = batch.merkleize(&db).await.unwrap();
     db.apply_batch(merkleized).await.unwrap()
 }
 
@@ -291,7 +292,7 @@ async fn apply_writes<F: Family, D: DbAny<F, Key = Digest, Value = Digest>>(
 mod tests {
     use super::*;
     use crate::qmdb::{
-        floor::{Bounded, Decision, Entry, Hold, Limits, Policy},
+        floor::{Bounded, Decision, Entry, Hold, Limits, Policy, Proportional},
         keyless, store,
     };
     use commonware_conformance::{Conformance, conformance_tests};
@@ -320,8 +321,9 @@ mod tests {
     fn keyless_fixed_config(suffix: &str) -> keyless::fixed::Config<Sequential> {
         let pc = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         keyless::Config {
-            merkle: merkle_config(suffix, &pc),
+            merkle: merkle_config(suffix),
             log: fixed_log_config(suffix, pc),
+            init_concurrency: NZUsize!(2),
         }
     }
 
@@ -330,16 +332,16 @@ mod tests {
     ) -> keyless::variable::Config<(commonware_codec::RangeCfg<usize>, ()), Sequential> {
         let pc = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         keyless::Config {
-            merkle: merkle_config(suffix, &pc),
+            merkle: merkle_config(suffix),
             log: variable_log_config(suffix, pc, ((0..=10000).into(), ())),
+            init_concurrency: NZUsize!(2),
         }
     }
 
     fn keyless_fixed_compact_config(suffix: &str) -> keyless::fixed::CompactConfig<Sequential> {
         keyless::CompactConfig {
             strategy: Sequential,
-            witness: compact_witness_config(suffix),
-            commit_codec_config: (),
+            witness: compact_witness_config(suffix, ()),
         }
     }
 
@@ -348,20 +350,21 @@ mod tests {
     ) -> keyless::variable::CompactConfig<(commonware_codec::RangeCfg<usize>, ()), Sequential> {
         keyless::CompactConfig {
             strategy: Sequential,
-            witness: compact_witness_config(suffix),
-            commit_codec_config: ((0..=10000usize).into(), ()),
+            witness: compact_witness_config(suffix, ((0..=10000usize).into(), ())),
         }
     }
 
-    type Store = store::db::Db<Ctx, Digest, Digest, OneCap>;
+    type Store = store::unpartitioned::Db<Ctx, Digest, Digest, OneCap, Sequential>;
 
-    fn store_config(suffix: &str) -> store::db::Config<OneCap, ((), ())> {
+    fn store_config(suffix: &str) -> store::Config<OneCap, ((), ()), Sequential> {
         let pc = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
-        store::db::Config {
+        store::Config {
             log: variable_log_config(suffix, pc, ((), ())),
             translator: OneCap,
             init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
+            strategy: Sequential,
+            init_concurrency: NZUsize!(1),
         }
     }
 
@@ -374,12 +377,16 @@ mod tests {
     /// Apply a batch of immutable sets to the database.
     macro_rules! apply_sets {
         ($db:ident, $ops:expr) => {{
-            let floor = $db.inactivity_floor_loc();
+            let floor = $db.inactivity_floor();
             let mut batch = $db.new_batch();
             for (k, v) in $ops {
                 batch = batch.set(k, v);
             }
-            let merkleized = batch.merkleize(&$db, None, floor).await.unwrap();
+            let merkleized = batch
+                .with_inactivity_floor(floor)
+                .merkleize(&$db)
+                .await
+                .unwrap();
             $db = $db.apply_batch(merkleized).await.unwrap();
         }};
     }
@@ -387,12 +394,16 @@ mod tests {
     /// Apply a batch of keyless appends to the database.
     macro_rules! apply_appends {
         ($db:ident, $vals:expr) => {{
-            let floor = $db.inactivity_floor_loc();
+            let floor = $db.inactivity_floor();
             let mut batch = $db.new_batch();
             for v in $vals {
                 batch = batch.append(v);
             }
-            let merkleized = batch.merkleize(&$db, None, floor).await.unwrap();
+            let merkleized = batch
+                .with_inactivity_floor(floor)
+                .merkleize(&$db)
+                .await
+                .unwrap();
             $db = $db.apply_batch(merkleized).await.unwrap();
         }};
     }
@@ -454,7 +465,7 @@ mod tests {
     }
 
     /// Apply [`keyed_batches`] for `seed` to `db` and return its root.
-    async fn keyed_root<F: Family, D: DbAny<F, Key = Digest, Value = Digest>>(
+    async fn keyed_root<F: Family, D: DbAny<Family = F, Key = Digest, Value = Digest>>(
         mut db: D,
         seed: u64,
     ) -> (D, Vec<u8>) {
@@ -476,7 +487,7 @@ mod tests {
             let mut db = Store::init(context.child("db"), cfg, None).await?;
             for writes in keyed_batches(seed) {
                 let batch = writes.into_iter().collect();
-                db = db.apply_batch(batch, &mut Proportional).await?;
+                db = db.apply_batch(batch).await?;
             }
             db.sync().await?;
             Ok(())
@@ -776,7 +787,7 @@ mod tests {
     ) -> (D, Vec<u8>)
     where
         F: Family,
-        D: DbAny<F, Key = Digest, Value = Digest>,
+        D: DbAny<Family = F, Key = Digest, Value = Digest>,
         P: Policy<F, Digest, Digest> + Send,
     {
         for (writes, rule) in floor_batches(seed) {
@@ -785,7 +796,7 @@ mod tests {
                 .fold(db.new_batch(), |batch, (key, value)| {
                     batch.write(key, value)
                 });
-            let merkleized = batch.merkleize(&db, None, &mut policy(rule)).await.unwrap();
+            let merkleized = batch.merkleize_with(&db, &mut policy(rule)).await.unwrap();
             db = db.apply_batch(merkleized).await.unwrap();
         }
         let root = db.root().to_vec();
@@ -871,7 +882,7 @@ mod tests {
             let mut db = Store::init(context.child("db"), cfg, None).await?;
             for (writes, mut rule) in floor_batches(seed) {
                 let batch = writes.into_iter().collect();
-                db = db.apply_batch(batch, &mut rule).await?;
+                db = db.apply_batch_with(batch, &mut rule).await?;
             }
             db.sync().await?;
             Ok(())
@@ -1573,7 +1584,7 @@ mod tests {
 // Each test creates two databases (`fwd` and `rev`) and applies the same set of
 // operations in forward and reverse order, then asserts the roots are equal.
 
-async fn apply_both_orders<F: Family, D: DbAny<F, Key = Digest, Value = Digest>>(
+async fn apply_both_orders<F: Family, D: DbAny<Family = F, Key = Digest, Value = Digest>>(
     fwd: D,
     rev: D,
     ops: Vec<(Digest, Option<Digest>)>,
@@ -1588,7 +1599,10 @@ async fn apply_both_orders<F: Family, D: DbAny<F, Key = Digest, Value = Digest>>
 }
 
 #[boxed]
-async fn assert_keyed_order_independent<F: Family, D: DbAny<F, Key = Digest, Value = Digest>>(
+async fn assert_keyed_order_independent<
+    F: Family,
+    D: DbAny<Family = F, Key = Digest, Value = Digest>,
+>(
     fwd: D,
     rev: D,
 ) -> (D, D) {
@@ -1641,20 +1655,18 @@ macro_rules! assert_immutable_order_independent {
             ops.push((colliding_digest(0xCD, i), to_val(i, 100)));
         }
 
-        let fwd_floor = $fwd.inactivity_floor_loc();
         let mut batch = $fwd.new_batch();
         for &(k, v) in &ops {
             batch = batch.set(k, v);
         }
-        let merkleized = batch.merkleize(&$fwd, None, fwd_floor).await.unwrap();
+        let merkleized = batch.merkleize(&$fwd).await.unwrap();
         $fwd = $fwd.apply_batch(merkleized).await.unwrap();
 
-        let rev_floor = $rev.inactivity_floor_loc();
         let mut batch = $rev.new_batch();
         for &(k, v) in ops.iter().rev() {
             batch = batch.set(k, v);
         }
-        let merkleized = batch.merkleize(&$rev, None, rev_floor).await.unwrap();
+        let merkleized = batch.merkleize(&$rev).await.unwrap();
         $rev = $rev.apply_batch(merkleized).await.unwrap();
 
         assert_eq!(
