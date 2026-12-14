@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 /// Executor probes extend the shared request and response tags with a bounded floor request.
 const REQUEST_AT: u8 = 2;
+/// An ordinary cached reply must not consume a pending floor request.
+pub(super) const RESPONSE_AT: u8 = 3;
 
 /// A checkpoint as it travels between peers. Its block is unbound until the receiver computes
 /// the block's digest and checks it against the certificate.
@@ -53,6 +55,8 @@ where
     RequestAt(OutputIndex),
     /// The sender's newest checkpoint.
     Response(Response<S, B, F>),
+    /// A checkpoint with the result of a bounded floor lookup.
+    ResponseAt(Response<S, B, F>),
 }
 
 impl<S, B, F> Write for Message<S, B, F>
@@ -68,8 +72,12 @@ where
                 REQUEST_AT.write(writer);
                 index.write(writer);
             }
-            Self::Response(checkpoint) => {
-                Tag::Response.write(writer);
+            Self::Response(checkpoint) | Self::ResponseAt(checkpoint) => {
+                if matches!(self, Self::ResponseAt(_)) {
+                    RESPONSE_AT.write(writer);
+                } else {
+                    Tag::Response.write(writer);
+                }
                 checkpoint.certificate.write(writer);
                 checkpoint.block.write(writer);
                 checkpoint.floor.write(writer);
@@ -89,7 +97,7 @@ where
             + match self {
                 Self::Request => 0,
                 Self::RequestAt(_) => OutputIndex::SIZE,
-                Self::Response(checkpoint) => {
+                Self::Response(checkpoint) | Self::ResponseAt(checkpoint) => {
                     checkpoint.certificate.encode_size()
                         + checkpoint.block.encode_size()
                         + checkpoint.floor.encode_size()
@@ -111,18 +119,30 @@ where
         reader: &mut impl Buf,
         (certificate, block, floor): &Self::Cfg,
     ) -> Result<Self, Error> {
-        if reader.chunk().first() == Some(&REQUEST_AT) {
-            u8::read(reader)?;
-            return Ok(Self::RequestAt(OutputIndex::read(reader)?));
-        }
-        match Tag::read(reader)? {
-            Tag::Request => Ok(Self::Request),
-            Tag::Response => Ok(Self::Response(Response {
-                certificate: Certificate::read_cfg(reader, certificate)?,
-                block: Arc::new(B::read_cfg(reader, block)?),
-                floor: Option::<F>::read_cfg(reader, floor)?,
-            })),
-        }
+        let bounded = match reader.chunk().first() {
+            Some(&REQUEST_AT) => {
+                u8::read(reader)?;
+                return Ok(Self::RequestAt(OutputIndex::read(reader)?));
+            }
+            Some(&RESPONSE_AT) => {
+                u8::read(reader)?;
+                true
+            }
+            _ => match Tag::read(reader)? {
+                Tag::Request => return Ok(Self::Request),
+                Tag::Response => false,
+            },
+        };
+        let response = Response {
+            certificate: Certificate::read_cfg(reader, certificate)?,
+            block: Arc::new(B::read_cfg(reader, block)?),
+            floor: Option::<F>::read_cfg(reader, floor)?,
+        };
+        Ok(if bounded {
+            Self::ResponseAt(response)
+        } else {
+            Self::Response(response)
+        })
     }
 }
 

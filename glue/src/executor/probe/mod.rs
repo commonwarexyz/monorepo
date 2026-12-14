@@ -9,8 +9,9 @@
 //! # Protocol
 //!
 //! A sample sends a request to every validator. Each validator answers with its newest
-//! checkpoint: a certificate, the executed block it certifies, and a floor at or below that block.
-//! A reply counts only if its sender is a validator and its certificate verifies for the
+//! checkpoint. The reply includes the certificate, the executed block and an optional floor.
+//! Only verified checkpoints count toward the sample. Marshal checks floors separately.
+//! The probe checks committee membership and verifies the certificate for the
 //! expected epoch, block digest and checkpoint height. A peer whose reply is malformed or
 //! names another block is blocked; a reply whose certificate does not verify is ignored, since it
 //! may come from a validator set this node does not know. At most one reply counts per peer. Once
@@ -30,9 +31,11 @@
 //! # Floors
 //!
 //! A joiner can request a floor at or below its resume bound while still sampling the
-//! newest checkpoints. A sample returns the floors ranked by round, newest first. The probe does not
-//! verify floors: [`Floors::install`](commonware_consensus::marshal::Floors::install) verifies one
-//! against marshal's own view of the committee. [`join`](fn@join) limits the resume index
+//! newest checkpoints. A validator outside the first `f + 1` replies may be the only one
+//! with a usable floor. The probe keeps one floor per validator for the next bounded
+//! sample, including replies that arrive between samples. It returns floors by round,
+//! newest first. [`Floors::install`](commonware_consensus::marshal::Floors::install)
+//! authenticates each floor independently. [`join`](fn@join) limits the resume index
 //! to the height the application is certain to reach. Marshal rejects higher floors.
 //! If peers pruned intervening inputs during state sync, the joiner keeps looking for
 //! a compatible floor until marshal catches up to the base.

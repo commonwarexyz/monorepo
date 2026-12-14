@@ -31,7 +31,7 @@ use futures::future::{self, Either};
 use rand_core::CryptoRng;
 use std::{
     cmp::Reverse,
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     num::{NonZeroU64, NonZeroUsize},
 };
 use tracing::{debug, warn};
@@ -99,6 +99,9 @@ where
     /// The floor bound to send on every retry of this sample.
     at_most: Option<OutputIndex>,
     sample: Sample<S::PublicKey, Checkpoint<S, B, F>>,
+    /// One outstanding floor request or unverified floor per validator. A slow validator
+    /// may be the only one that still has a usable floor when the sample completes.
+    repair: BTreeMap<S::PublicKey, Option<F>>,
     /// Certificate checks owned by the sample in progress. Cancellation drops their task guards.
     verifications: Verifications<S::PublicKey, Checkpoint<S, B, F>>,
     /// The response this node serves, once it has a certified checkpoint.
@@ -169,6 +172,7 @@ where
                 subscribers: Vec::new(),
                 at_most: None,
                 sample: Sample::new(),
+                repair: BTreeMap::new(),
                 verifications: Pool::default(),
                 served: None,
                 refresh: None,
@@ -294,13 +298,18 @@ where
     /// Asks validators whose replies are neither recorded nor under verification for their
     /// newest checkpoint.
     fn request(&mut self, sender: &mut impl Sender<PublicKey = S::PublicKey>) {
-        let validators = self
+        let validators: Vec<_> = self
             .scheme
             .participants()
             .iter()
             .filter(|validator| self.sample.awaits(validator))
             .cloned()
             .collect();
+        if self.at_most.is_some() {
+            for peer in &validators {
+                self.repair.entry(peer.clone()).or_default();
+            }
+        }
         let request = self
             .at_most
             .map_or(wire::Message::<S, B, F>::Request, wire::Message::RequestAt);
@@ -318,11 +327,17 @@ where
     ) where
         R: Source<Scheme = S, Block = B, Floor = F>,
     {
-        // A reply nobody awaits, or from a non-validator, is skipped before it is decoded or
-        // verified.
+        // A late reply may still carry a requested floor. Only an active sample
+        // needs the block digest and certificate checks.
+        let bounded = message.chunk().first() == Some(&wire::RESPONSE_AT);
         let tag = wire::Tag::read(&mut Copying(message.chunk()));
-        if tag.is_ok_and(|tag| tag == wire::Tag::Response) {
-            if self.subscribers.is_empty() || !self.sample.awaits(&peer) {
+        let sampling = !self.subscribers.is_empty() && self.sample.awaits(&peer);
+        let requested_floor = bounded && matches!(self.repair.get(&peer), Some(None));
+        if bounded || tag.is_ok_and(|tag| tag == wire::Tag::Response) {
+            if requested_floor {
+                self.repair.remove(&peer);
+            }
+            if !sampling && !requested_floor {
                 self.replies_ignored.inc();
                 return;
             }
@@ -352,9 +367,16 @@ where
                     self.lookups.push_back((peer, index));
                 }
             }
-            wire::Message::Response(response) => {
+            wire::Message::Response(response) | wire::Message::ResponseAt(response) => {
                 if response.certificate.item.epoch != source.epoch() {
                     self.replies_ignored.inc();
+                    return;
+                }
+                // Marshal authenticates the floor independently of the checkpoint.
+                if requested_floor && response.floor.is_some() {
+                    self.repair.insert(peer.clone(), response.floor.clone());
+                }
+                if !sampling {
                     return;
                 }
                 match Self::validate(response, interval, &self.strategy).await {
@@ -428,7 +450,13 @@ where
         self.context.child("refresh").spawn(move |_| async move {
             let checkpoint = source.newest(at_most).await?;
             let height = checkpoint.certificate.item.height;
-            let response = wire::Message::Response(wire::Response::new(checkpoint)).encode();
+            let response = wire::Response::new(checkpoint);
+            let response = if at_most.is_some() {
+                wire::Message::ResponseAt(response)
+            } else {
+                wire::Message::Response(response)
+            }
+            .encode();
             let response = if response.len() <= max_response_size {
                 Some(response)
             } else {
@@ -485,11 +513,17 @@ where
         ) else {
             return;
         };
-        let mut floors: Vec<_> = self
-            .sample
-            .replies()
-            .filter_map(|checkpoint| checkpoint.floor.clone())
-            .collect();
+        let mut floors: Vec<_> = if self.at_most.is_some() {
+            self.repair
+                .extract_if(.., |_, floor| floor.is_some())
+                .filter_map(|(_, floor)| floor)
+                .collect()
+        } else {
+            self.sample
+                .replies()
+                .filter_map(|checkpoint| checkpoint.floor.clone())
+                .collect()
+        };
         floors.sort_by_key(|floor| Reverse(floor.round()));
         let sampled = Sampled {
             certificate: newest.certificate,

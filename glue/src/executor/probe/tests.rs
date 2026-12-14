@@ -1,12 +1,15 @@
 //! Probe tests.
 
 use super::{
-    Checkpoint, Config, Mailbox, Probe, Sampled, Source,
+    Checkpoint, Config, Local, Mailbox, Probe, Sampled, Source,
     join::{Chain, drive},
     mailbox::Message,
     wire,
 };
-use crate::executor::mailbox::JoinProgress;
+use crate::executor::{
+    Checkpoints, Mailbox as ChainMailbox,
+    mailbox::{JoinProgress, Message as ChainMessage},
+};
 use bytes::{BufMut, Bytes};
 use commonware_actor::mailbox as actor_mailbox;
 use commonware_codec::{
@@ -16,7 +19,7 @@ use commonware_consensus::{
     Block, Epochable, Heightable, Viewable,
     aggregation::{
         scheme::ed25519,
-        types::{Ack, Certificate, Item},
+        types::{Ack, Activity, Certificate, Item},
     },
     marshal::{Floors, Ledger},
     types::{Epoch, Height, OutputIndex, View},
@@ -207,13 +210,14 @@ impl Source for Fixed {
     }
 }
 
-/// Validators, each running a probe that serves its own [`Fixed`] checkpoint.
+/// Validators, each running a probe with its own checkpoint source.
 pub(super) struct Validators {
     pub(super) schemes: Vec<ed25519::Scheme>,
     pub(super) participants: Vec<PublicKey>,
     /// A peer of the network that is not a validator.
     outsider: PublicKey,
     pub(super) oracle: Oracle<PublicKey, deterministic::Context>,
+    /// The default sources, unless the first validator uses `Local`.
     pub(super) sources: Vec<Fixed>,
     pub(super) senders: Vec<simulated::Sender<PublicKey, deterministic::Context>>,
     /// The first validator's probe. The others' mailboxes are dropped, as a node that only
@@ -224,13 +228,14 @@ pub(super) struct Validators {
 
 impl Validators {
     pub(super) async fn start(context: &mut deterministic::Context, n: u32) -> Self {
-        Self::start_with(context, n, NZUsize!(1024 * 1024)).await
+        Self::start_with(context, n, NZUsize!(1024 * 1024), None).await
     }
 
     async fn start_with(
         context: &mut deterministic::Context,
         n: u32,
         max_response_size: NonZeroUsize,
+        first_source: Option<Local<ed25519::Scheme, Executed, Marshal>>,
     ) -> Self {
         let Fixture {
             participants,
@@ -284,7 +289,10 @@ impl Validators {
                 mailbox_size: NZUsize!(16),
             });
             let source = Fixed::default();
-            probes.push(probe.start(network, source.clone()));
+            probes.push(match &first_source {
+                Some(local) if index == 0 => probe.start(network, local.clone()),
+                _ => probe.start(network, source.clone()),
+            });
             sources.push(source);
             sampler.get_or_insert(mailbox);
         }
@@ -525,6 +533,42 @@ fn a_new_sample_discards_an_abandoned_samples_replies() {
 }
 
 #[test]
+fn the_next_bounded_sample_includes_a_late_floor() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+        let validators = Validators::start(&mut context, 4).await;
+        for source in &validators.sources[1..3] {
+            source.set(validators.checkpoint(5, 50, None));
+        }
+        let bound = OutputIndex::new(5);
+        let first = validators.sampler.sample_at(Some(bound)).await.unwrap();
+        assert!(first.floors.is_empty());
+
+        // The only peer with a floor replies after the two fast peers complete the sample.
+        type Message = wire::Message<ed25519::Scheme, Executed, Floor>;
+        let late = Message::ResponseAt(wire::Response::new(validators.checkpoint(3, 30, Some(5))));
+        let mut slow = validators.senders[3].clone();
+        let sampler = Recipients::One(validators.participants[0].clone());
+        // A delayed ordinary response must not consume the pending bounded request.
+        let cached = Message::Response(wire::Response::new(validators.checkpoint(5, 50, Some(9))));
+        slow.send(sampler.clone(), cached.encode(), false);
+        slow.send(sampler.clone(), late.encode(), false);
+
+        // The slow peer's request follows its reply on the same link. A served request
+        // confirms that the sampler has already handled the reply.
+        validators.sources[0].set(validators.checkpoint(5, 50, None));
+        slow.send(sampler, Message::RequestAt(bound).encode(), false);
+        while validators.metric(&context, "requests_served") == 0 {
+            context.sleep(Duration::from_millis(1)).await;
+        }
+
+        // Only the fast peers reply again. Their replies still carry no floor.
+        let second = validators.sampler.sample_at(Some(bound)).await.unwrap();
+        assert_eq!(second.certificate.item.height, Height::new(5));
+        assert_eq!(second.floors, vec![Floor(5)]);
+    });
+}
+
+#[test]
 fn invalid_checkpoints_block_their_senders_and_unverifiable_ones_are_ignored() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
         let validators = Validators::start(&mut context, 10).await;
@@ -613,7 +657,7 @@ fn replies_from_non_validators_are_ignored() {
 }
 
 /// Asks the first validator for its checkpoint as a peer outside the validator set, and returns
-/// the height of the checkpoint it answers with, if any.
+/// its checkpoint height and floor, if it answers.
 async fn request_as_outsider(
     context: &deterministic::Context,
     validators: &Validators,
@@ -621,25 +665,23 @@ async fn request_as_outsider(
         simulated::Sender<PublicKey, deterministic::Context>,
         simulated::Receiver<PublicKey>,
     ),
-) -> Option<Height> {
+    at_most: Option<OutputIndex>,
+) -> Option<(Height, Option<Floor>)> {
+    type Message = wire::Message<ed25519::Scheme, Executed, Floor>;
+    let request = at_most.map_or(Message::Request, Message::RequestAt);
     outsider.send(
         Recipients::One(validators.participants[0].clone()),
-        wire::Message::<ed25519::Scheme, Executed, Floor>::Request.encode(),
+        request.encode(),
         false,
     );
     select! {
         message = receiver.recv() => {
             let (_, message) = message.unwrap();
-            let codec = wire::Message::<ed25519::Scheme, Executed, Floor>::codec(
-                &validators.schemes[0],
-                (),
-                (),
-            );
-            match wire::Message::<ed25519::Scheme, Executed, Floor>::decode_cfg(message, &codec)
-                .unwrap()
-            {
-                wire::Message::Response(checkpoint) => Some(checkpoint.certificate.item.height),
-                wire::Message::Request | wire::Message::RequestAt(_) => panic!("a validator answers with a response"),
+            let codec = Message::codec(&validators.schemes[0], (), ());
+            match Message::decode_cfg(message, &codec).unwrap() {
+                Message::Response(checkpoint) if at_most.is_none() => Some((checkpoint.certificate.item.height, checkpoint.floor)),
+                Message::ResponseAt(checkpoint) if at_most.is_some() => Some((checkpoint.certificate.item.height, checkpoint.floor)),
+                _ => panic!("a validator answers with a response"),
             }
         },
         _ = context.sleep(Duration::from_millis(100)) => None,
@@ -659,7 +701,7 @@ fn requests_are_answered_from_a_response_built_in_the_background() {
 
         // Without a certified checkpoint, a node stays silent.
         assert_eq!(
-            request_as_outsider(&context, &validators, &mut outsider).await,
+            request_as_outsider(&context, &validators, &mut outsider, None).await,
             None
         );
 
@@ -667,21 +709,21 @@ fn requests_are_answered_from_a_response_built_in_the_background() {
         // later requests receive, until a newer checkpoint replaces it.
         validators.sources[0].set(validators.checkpoint(1, 10, None));
         assert_eq!(
-            request_as_outsider(&context, &validators, &mut outsider).await,
+            request_as_outsider(&context, &validators, &mut outsider, None).await,
             None
         );
         assert_eq!(
-            request_as_outsider(&context, &validators, &mut outsider).await,
-            Some(Height::new(1))
+            request_as_outsider(&context, &validators, &mut outsider, None).await,
+            Some((Height::new(1), None))
         );
         validators.sources[0].set(validators.checkpoint(2, 20, None));
         assert_eq!(
-            request_as_outsider(&context, &validators, &mut outsider).await,
-            Some(Height::new(1))
+            request_as_outsider(&context, &validators, &mut outsider, None).await,
+            Some((Height::new(1), None))
         );
         assert_eq!(
-            request_as_outsider(&context, &validators, &mut outsider).await,
-            Some(Height::new(2))
+            request_as_outsider(&context, &validators, &mut outsider, None).await,
+            Some((Height::new(2), None))
         );
         assert!(validators.blocked_by_first().await.is_empty());
         assert_eq!(validators.metric(&context, "requests_served"), 3);
@@ -689,9 +731,63 @@ fn requests_are_answered_from_a_response_built_in_the_background() {
 }
 
 #[test]
+fn bounded_requests_bypass_the_ordinary_response_cache() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+        let (sender, mut requests) = actor_mailbox::new(context.child("chain"), NZUsize!(1));
+        let checkpoints = Checkpoints::new(
+            ChainMailbox::new(sender, NZUsize!(1), Epoch::zero()),
+            NZU64!(INTERVAL),
+        );
+        let source = Local {
+            checkpoints: checkpoints.clone(),
+            marshal: Marshal {
+                retained: BTreeMap::from([
+                    (OutputIndex::new(5), Floor(6)),
+                    (OutputIndex::new(7), Floor(8)),
+                    (OutputIndex::new(9), Floor(10)),
+                ]),
+                ..Marshal::default()
+            },
+        };
+        let validators =
+            Validators::start_with(&mut context, 4, NZUsize!(1024 * 1024), Some(source)).await;
+        let mut outsider = validators
+            .oracle
+            .control(validators.outsider.clone())
+            .register(CHANNEL, QUOTA)
+            .await
+            .unwrap();
+        let mut publish = async |index| {
+            let checkpoint = validators.checkpoint(index, index, None);
+            checkpoints.report(Activity::Certified(checkpoint.certificate));
+            let Some(ChainMessage::Certified { certificate, .. }) = requests.recv().await else {
+                panic!("executor receives a certified checkpoint");
+            };
+            (certificate.publish)(&checkpoint.block);
+        };
+
+        let mut request =
+            async |bound| request_as_outsider(&context, &validators, &mut outsider, bound).await;
+
+        // Cache an ordinary response whose floor is too high for the repair bound.
+        publish(3).await;
+        assert_eq!(request(None).await, None);
+        let cached = Some((Height::new(3), Some(Floor(8))));
+        assert_eq!(request(None).await, cached);
+
+        publish(5).await;
+        assert_eq!(
+            request(Some(OutputIndex::new(5))).await,
+            Some((Height::new(5), Some(Floor(6))))
+        );
+        assert_eq!(request(None).await, cached);
+    });
+}
+
+#[test]
 fn a_response_above_the_size_limit_is_not_served() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
-        let validators = Validators::start_with(&mut context, 4, NZUsize!(8)).await;
+        let validators = Validators::start_with(&mut context, 4, NZUsize!(8), None).await;
         let mut outsider = validators
             .oracle
             .control(validators.outsider.clone())
@@ -701,7 +797,7 @@ fn a_response_above_the_size_limit_is_not_served() {
         validators.sources[0].set(validators.checkpoint(1, 10, None));
         for _ in 0..2 {
             assert_eq!(
-                request_as_outsider(&context, &validators, &mut outsider).await,
+                request_as_outsider(&context, &validators, &mut outsider, None).await,
                 None
             );
         }
@@ -768,6 +864,8 @@ struct Busy;
 /// An engine marshal that installs the floors a test accepts, recording each attempt.
 #[derive(Clone, Default)]
 struct Marshal {
+    /// Retained floors keyed by the output index they cover.
+    retained: BTreeMap<OutputIndex, Floor>,
     /// The index each accepted floor, by view, resumes after.
     accepts: Arc<Mutex<BTreeMap<u64, u64>>>,
     /// The durable index after a successful installation.
@@ -798,8 +896,12 @@ impl Ledger for Marshal {
 impl Floors for Marshal {
     type Floor = Floor;
 
-    async fn floor_at(&self, _: OutputIndex) -> Result<Option<(OutputIndex, Floor)>, Busy> {
-        Ok(None)
+    async fn floor_at(&self, at: OutputIndex) -> Result<Option<(OutputIndex, Floor)>, Busy> {
+        Ok(self
+            .retained
+            .range(..=at)
+            .next_back()
+            .map(|(index, floor)| (*index, *floor)))
     }
 
     async fn resume_index(&self) -> Result<Option<OutputIndex>, Busy> {

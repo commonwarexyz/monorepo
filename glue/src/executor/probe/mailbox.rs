@@ -69,8 +69,8 @@ where
         Self { sender }
     }
 
-    /// Samples the validators' newest checkpoints and returns the newest one, with every floor
-    /// the replies carried, or `None` if the probe stopped first.
+    /// Returns the newest checkpoint in the sample and candidate floors, or `None`
+    /// if the probe stopped first.
     ///
     /// A call joins the sample in progress, or starts one that asks every validator, and counts
     /// the replies that arrive while it waits. Replies carry no request identifier, so a late reply
