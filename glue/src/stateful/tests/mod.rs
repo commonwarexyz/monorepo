@@ -80,6 +80,7 @@ use std::{
     convert::Infallible,
     future::Future,
     marker::PhantomData,
+    ops::Range,
     pin::Pin,
     sync::Arc,
     task::{self, Poll},
@@ -95,6 +96,7 @@ mod properties;
 mod single_db_app;
 
 const NUM_VALIDATORS: u32 = 5;
+const STATE_SYNC_SEEDS: Range<u64> = 0..5;
 
 fn delay_first<N: Array>(participants: &[N], view: u64) -> Crash<N> {
     Crash::DelayRound {
@@ -608,7 +610,7 @@ where
 {
     let delay = delay_first(&engine.participants(), 80);
     PlanBuilder::new(engine)
-        .seeds(0..5)
+        .seeds(STATE_SYNC_SEEDS)
         .crash(delay)
         .exit_condition(ProcessedHeightAtLeast::new(150))
         .property(LateJoinerStateSyncHandoff)
@@ -752,25 +754,12 @@ where
     LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
-    let seeds = 0..5;
-    let delay = delay_first(&engine.participants(), 80);
-    let r1 = PlanBuilder::new(engine.clone())
-        .seeds(seeds.clone())
-        .crash(delay.clone())
-        .exit_condition(ProcessedHeightAtLeast::new(100))
-        .property(LateJoinerStateSyncHandoff)
-        .property(BlockAgreementAtHeight::new(100))
-        .run()
-        .unwrap();
-    let r2 = PlanBuilder::new(engine)
-        .seeds(seeds.clone())
-        .crash(delay)
-        .exit_condition(ProcessedHeightAtLeast::new(100))
-        .property(LateJoinerStateSyncHandoff)
-        .property(BlockAgreementAtHeight::new(100))
-        .run()
-        .unwrap();
-    for (seed, (left, right)) in seeds.zip(r1.iter().zip(r2.iter())) {
+    // Run the same state sync plan twice.
+    let first = state_sync_plan(engine.clone()).run().unwrap();
+    let second = state_sync_plan(engine).run().unwrap();
+
+    // The runner returns results in seed order.
+    for (seed, (left, right)) in STATE_SYNC_SEEDS.zip(first.iter().zip(&second)) {
         assert_eq!(
             left.state, right.state,
             "seed {seed} produced different state"
