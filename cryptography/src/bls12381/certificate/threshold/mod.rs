@@ -61,8 +61,8 @@ use std::collections::BTreeSet;
 /// Generic BLS12-381 threshold signature implementation.
 ///
 /// This enum contains the core cryptographic operations without protocol-specific
-/// context types. It can be reused across different protocols (simplex, aggregation, etc.)
-/// by wrapping it with protocol-specific trait implementations via the macro.
+/// context types. It can be reused across different protocols by wrapping it with
+/// protocol-specific trait implementations via the macro.
 ///
 /// An instance plays one of the following roles: a signer (with its share) or
 /// a verifier (with evaluated public polynomial). [`GenericCertificateVerifier`]

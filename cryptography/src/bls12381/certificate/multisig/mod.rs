@@ -42,8 +42,8 @@ use std::collections::BTreeSet;
 /// Generic BLS12-381 multi-signature implementation.
 ///
 /// This struct contains the core cryptographic operations without protocol-specific
-/// context types. It can be reused across different protocols (simplex, aggregation, etc.)
-/// by wrapping it with protocol-specific trait implementations via the macro.
+/// context types. It can be reused across different protocols by wrapping it with
+/// protocol-specific trait implementations via the macro.
 #[derive(Clone, Debug)]
 pub struct Generic<P: Array, V: Variant, N: Namespace> {
     /// Participants' names and BLS signing keys.
