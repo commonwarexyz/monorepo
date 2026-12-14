@@ -291,7 +291,7 @@ pub enum Unheld {
     Restarted,
     /// Consensus finalized the block's round.
     Finalized,
-    /// The wrapper staged a later proposal.
+    /// Consensus locked in a later proposal.
     Replaced,
 }
 

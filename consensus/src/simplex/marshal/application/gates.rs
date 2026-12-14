@@ -46,10 +46,7 @@ struct Inner<D: Digest, B> {
     /// for its round afterwards, for example by a build that completes late. A block staged at
     /// or below this cutoff is marked sent, so such a block cannot go out twice.
     decided: Option<Round>,
-    /// The block staged at the highest round, with that round and the block's digest.
-    ///
-    /// It stays here after the lock-in broadcast or certification takes its staged entry, so
-    /// the proposal that builds on it finds it without asking marshal.
+    /// The local proposal locked in at the highest round above the decided cutoff.
     latest: Option<(Round, D, B)>,
 }
 
@@ -72,9 +69,8 @@ struct Inner<D: Digest, B> {
 /// durability first), keeping marshal's mailbox free of any propose-time
 /// handshake.
 ///
-/// The block staged at the highest round is also kept after its entry is taken. A proposer
-/// that builds on its own previous proposal reads the parent from [`latest`](Self::latest)
-/// while marshal is still storing it.
+/// The lock-in broadcast keeps the selected block in [`latest`](Self::latest) so the next
+/// proposal can build on it while marshal is still storing it.
 ///
 /// [`claim`](Self::claim) drops a gate when certification claims its round for another
 /// block, and [`retain_after`](Self::retain_after) drops it once consensus finalizes its
@@ -129,6 +125,17 @@ impl<D: Digest, B: Clone> Gates<D, B> {
         let mut inner = self.inner.lock();
         let staged = inner.proposals.remove(&(round, digest))?;
 
+        // Consensus locks in the parent before requesting its child. An abandoned prepare
+        // can finish staging later in the same round.
+        if inner.decided.is_none_or(|decided| round > decided)
+            && inner
+                .latest
+                .as_ref()
+                .is_none_or(|(latest, _, _)| round >= *latest)
+        {
+            inner.latest = Some((round, digest, staged.block.clone()));
+        }
+
         // The mark outlives the entry: a build that completes late or an epoch boundary
         // re-proposal can stage the same block for this round again after the lock-in or
         // certification consumed the entry, and it must not go out a second time.
@@ -150,7 +157,7 @@ impl<D: Digest, B: Clone> Gates<D, B> {
         inner.sent.insert((round, digest)).then_some(block)
     }
 
-    /// Returns the block staged at the highest round if `digest` identifies it.
+    /// Returns the latest locked-in proposal if `digest` identifies it.
     ///
     /// The digest binds the block's contents, so this is the block marshal would deliver for
     /// the same digest.
@@ -206,7 +213,7 @@ impl<D: Digest, B: Clone> Gates<D, B> {
         gate
     }
 
-    /// Discards all entries, sent marks, and the latest staged block whose round is at or
+    /// Discards all entries, sent marks, and the cached parent whose round is at or
     /// before `finalized_round` and raises the decided cutoff to it.
     ///
     /// A discarded staged proposal drops its ack, which abandons the propose
@@ -233,9 +240,7 @@ impl<D: Digest, B: Clone> Gates<D, B> {
     /// consensus through `publish`, then awaits the durable-sync handle so
     /// [`certify`](crate::CertifiableAutomaton::certify) can require durability
     /// before the finalize vote. Both registrations happen before `digest` is
-    /// published so the relay broadcast and `certify` always find them. The block
-    /// also becomes the [`latest`](Self::latest) one unless a block of a higher round
-    /// is already staged or its round is at or below the decided cutoff.
+    /// published so the relay broadcast and `certify` always find them.
     ///
     /// The handle arrives once marshal persists the staged block, which happens
     /// when consensus locks it in with a propose broadcast, or at certification
@@ -262,21 +267,8 @@ impl<D: Digest, B: Clone> Gates<D, B> {
 
             // Pruning discarded the sent marks at or below the decided cutoff, so a block
             // staged there is marked sent and cannot go out a second time.
-            let retired = inner.decided.is_some_and(|decided| round <= decided);
-            if retired {
+            if inner.decided.is_some_and(|decided| round <= decided) {
                 inner.sent.insert((round, digest));
-            }
-
-            // A build that completes late stages a lower round and must not displace the
-            // block the next proposal builds on. A block at or below the decided cutoff is
-            // retired and is not kept either.
-            if !retired
-                && inner
-                    .latest
-                    .as_ref()
-                    .is_none_or(|(latest, _, _)| *latest <= round)
-            {
-                inner.latest = Some((round, digest, block.clone()));
             }
 
             inner
@@ -988,18 +980,18 @@ mod tests {
         });
     }
 
-    /// The latest staged block is read by its digest after the lock-in broadcast takes its
-    /// staged entry, and finalizing its round releases it.
+    /// A prepared block becomes a cached parent at lock-in and leaves the cache at finalization.
     #[test]
-    fn test_latest_outlives_staged_entry_until_finalized() {
-        // Stage a block at round 2. Nothing persists it, so its handshake stays pending.
+    fn test_latest_from_lock_in_until_finalization() {
+        // A prepare broadcast sends the candidate while consensus can still abandon it.
         let gates = TestGates::new();
         let digest = Sha256::hash(&[b"block"]);
         let mut stage = Box::pin(gates.stage(round(2), digest, 7, |_| {}, "test"));
         assert!((&mut stage).now_or_never().is_none());
+        assert_eq!(gates.send_staged(round(2), digest), Some(7));
+        assert_eq!(gates.latest(digest), None);
 
-        // The lock-in broadcast takes the staged entry. The block is still read by its digest,
-        // and no other digest returns it.
+        // Lock-in keeps the block even when the prepare broadcast already sent it.
         assert!(gates.take_staged(round(2), digest).is_some());
         assert_eq!(gates.latest(digest), Some(7));
         assert_eq!(gates.latest(Sha256::hash(&[b"other"])), None);
@@ -1011,48 +1003,74 @@ mod tests {
         assert_eq!(gates.latest(digest), None);
     }
 
-    /// A staged block becomes the latest unless a block of a higher round is already staged.
+    /// An abandoned prepare can finish encoding after consensus locks in its replacement.
+    #[test]
+    fn test_latest_ignores_late_prepare() {
+        // Consensus drops the prepare receiver and locks in another block for the same round.
+        let gates = TestGates::new();
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        let selected = Sha256::hash(&[b"selected"]);
+        let mut proposal = Box::pin(gates.stage(round(3), selected, 7, |_| {}, "proposal"));
+        assert!((&mut proposal).now_or_never().is_none());
+        assert!(gates.take_staged(round(3), selected).is_some());
+
+        // The late prepare stages its block before discovering the closed receiver.
+        let abandoned = Sha256::hash(&[b"abandoned"]);
+        let mut prepare = Box::pin(gates.stage(
+            round(3),
+            abandoned,
+            8,
+            |digest| assert!(!tx.send_lossy(digest)),
+            "prepare",
+        ));
+        assert!((&mut prepare).now_or_never().is_none());
+
+        // The child still finds the selected parent without asking marshal.
+        assert_eq!(gates.latest(selected), Some(7));
+        assert_eq!(gates.latest(abandoned), None);
+    }
+
+    /// Lock-in keeps the proposal with the highest round.
     #[rstest]
-    // A build that completes late stages a lower round.
     #[case::lower_round(2, false)]
-    // A replacement candidate is staged for the same round.
     #[case::same_round(3, true)]
-    // The next proposal is staged for a higher round.
     #[case::higher_round(4, true)]
-    fn test_latest_is_block_of_highest_round(#[case] view: u64, #[case] replaces: bool) {
-        // Stage a block at round 3.
+    fn test_latest_tracks_highest_locked_round(#[case] view: u64, #[case] replaces: bool) {
+        // Lock in a block at round 3.
         let gates = TestGates::new();
         let current = Sha256::hash(&[b"current"]);
         let mut stage = Box::pin(gates.stage(round(3), current, 7, |_| {}, "test"));
         assert!((&mut stage).now_or_never().is_none());
+        assert!(gates.take_staged(round(3), current).is_some());
 
-        // Stage a second block at the case's round.
+        // Only lock-in can replace the parent, even when a higher round is staged.
         let other = Sha256::hash(&[b"other"]);
         let mut restage = Box::pin(gates.stage(round(view), other, 8, |_| {}, "test"));
         assert!((&mut restage).now_or_never().is_none());
+        assert_eq!(gates.latest(current), Some(7));
+        assert!(gates.take_staged(round(view), other).is_some());
 
         // Exactly one of the two blocks is the latest.
         assert_eq!(gates.latest(other), replaces.then_some(8));
         assert_eq!(gates.latest(current), (!replaces).then_some(7));
     }
 
-    /// A staged block becomes the latest only above the decided cutoff. A block at or below it,
-    /// such as a build that completes after its round was finalized, does not.
+    /// A late lock-in cannot restore a retired parent.
     #[rstest]
-    // A build that completes late stages a retired round.
     #[case::below_cutoff(2, false)]
     #[case::at_cutoff(3, false)]
-    // The next proposal is staged above the cutoff that earlier activity set.
     #[case::above_cutoff(4, true)]
-    fn test_latest_keeps_only_stage_above_cutoff(#[case] view: u64, #[case] kept: bool) {
+    fn test_latest_respects_decided_cutoff(#[case] view: u64, #[case] kept: bool) {
         // Finalize round 3 while the slot is empty.
         let gates = TestGates::new();
         gates.retain_after(round(3));
 
-        // Stage a block at the case's round.
+        // Lock in a block after the cutoff has been set.
         let digest = Sha256::hash(&[b"block"]);
         let mut stage = Box::pin(gates.stage(round(view), digest, 7, |_| {}, "test"));
         assert!((&mut stage).now_or_never().is_none());
+        assert!(gates.take_staged(round(view), digest).is_some());
 
         // A retired block is neither kept nor served. A block above the cutoff is both.
         assert_eq!(gates.inner.lock().latest.is_some(), kept);

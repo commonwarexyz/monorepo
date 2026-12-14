@@ -43,10 +43,9 @@ pub(crate) enum Resolved<D, S, A, M = ()> {
 
 /// Returns the block `commitment` identifies, for a proposal to build on.
 ///
-/// The block staged in `gates` at the highest round is returned without a request to marshal,
-/// so a proposal that extends this node's previous one does not wait for the marshal actor.
-/// Any other block is requested from marshal under `fallback`. Returns `None` when marshal
-/// can no longer deliver the block.
+/// If `gates` still holds the matching block from this node's last lock-in, the proposal
+/// can build on it without waiting for marshal. Otherwise, request it from marshal under
+/// `fallback`. Returns `None` when marshal can no longer deliver the block.
 pub(crate) async fn parent<S, V, N>(
     gates: &Gates<V::Commitment, V::Block>,
     marshal: &Mailbox<S, V, N>,
