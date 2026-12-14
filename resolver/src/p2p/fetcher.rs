@@ -342,7 +342,8 @@ where
         let _ = self.performance.get_or_create_by(participant).try_set(next);
     }
 
-    /// Returns the key's eligible pool and retry count, or `None` when the key has no eligible peer.
+    /// Returns the key's eligible pool and retry count, or `None` when the key has no eligible
+    /// peer.
     fn candidates(&self, key: &Key) -> Option<(Candidates, u32)> {
         let candidates = if let Some(targets) = self.targets.get(key) {
             let peers = self.participants.eligible_subset(targets);
