@@ -1,5 +1,6 @@
 //! Scalar identifiers used by Multimmit.
 
+use super::bounds::{MAX_U64_VARINT_SIZE, checked_sum};
 use crate::{Heightable, multimmit::scheme::Scheme, types::Height};
 use bytes::BufMut;
 use commonware_codec::{
@@ -190,6 +191,11 @@ impl<D: Digest> BlockRef<D> {
     /// Returns the canonical producer-header digest.
     pub const fn digest(&self) -> D {
         self.digest
+    }
+
+    /// Returns the largest encoding of a block reference.
+    pub(super) fn max_encode_size() -> Option<usize> {
+        checked_sum(&[5, MAX_U64_VARINT_SIZE, D::SIZE])
     }
 }
 

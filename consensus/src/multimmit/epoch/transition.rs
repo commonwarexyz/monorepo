@@ -117,17 +117,38 @@ impl<D: Digest> Candidate<D> {
         let mut paths = BTreeMap::new();
         let mut coverage = BTreeMap::new();
         for (_, body) in votes.designated {
-            if !body.valid_phase(codec) {
-                return Err(Error::Proof);
-            }
-            let tops = scheme
-                .report_paths::<H>(rng, &body, strategy, &mut verified, |header| {
-                    paths.insert(header.block_ref::<H>(), header.parent_ref());
+            scheme
+                .visit_reports::<H>(rng, &body, strategy, &mut verified, |report, top| {
+                    let floor = frozen[top.chain().index()];
+                    if top.height() <= floor.height() {
+                        return;
+                    }
+                    // An inherited reference is terminal. Its signed suffix must
+                    // reach the frozen block without a single external lookup.
+                    if report.base().is_inherited()
+                        && !report
+                            .suffix()
+                            .iter()
+                            .any(|header| header.parent_ref() == floor)
+                    {
+                        return;
+                    }
+                    *coverage.entry(top).or_insert(0usize) += 1;
+                    let mut block = top;
+                    for header in report.suffix().iter().rev() {
+                        if block.height() <= floor.height() {
+                            break;
+                        }
+                        paths.insert(block, header.parent_ref());
+                        block = header.parent_ref();
+                    }
+                    if block.height() > floor.height()
+                        && let Some(cert) = report.base().certificate()
+                    {
+                        paths.insert(block, cert.header().parent_ref());
+                    }
                 })
                 .ok_or(Error::Proof)?;
-            for top in tops {
-                *coverage.entry(top).or_insert(0usize) += 1;
-            }
         }
         let threshold = codec.participants() - 3 * codec.max_faults();
         let (tips, tail) = payment_cut(&frozen, threshold, paths, coverage, |block| {
@@ -251,13 +272,16 @@ impl<D: Digest> Selected<D> {
         scheme
             .verify_standalone_lqc::<H>(rng, proof, strategy)
             .ok_or(Error::Proof)?;
-        let genesis = successor.opening.as_ref().ok_or(Error::Missing)?.prepared[&id]
-            .1
+        let genesis = successor
+            .opening
+            .as_ref()
+            .and_then(|opening| opening.genesis(id))
+            .ok_or(Error::Missing)?
             .clone();
         Ok(Self {
             candidate: candidate.clone(),
             witness: proof.encode(),
-            parameters: successor.parameters_for(&genesis),
+            parameters: Arc::clone(successor.parameters()),
             genesis,
             #[cfg(not(target_arch = "wasm32"))]
             witness_limit: successor
@@ -305,6 +329,11 @@ impl<D: Digest> Opening<D> {
         self.prepared.get(&id).map(|(candidate, _)| candidate)
     }
 
+    pub fn genesis(&self, id: CertificateId<D>) -> Option<&EpochGenesis<D>> {
+        self.prepared.get(&id).map(|(_, genesis)| genesis)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn bases(&self) -> impl Iterator<Item = &EpochGenesis<D>> {
         self.prepared.values().map(|(_, genesis)| genesis)
     }
@@ -467,7 +496,7 @@ impl<D: Digest> Protocol<D> {
     pub(crate) fn adopt(self, selected: &Selected<D>) -> Result<Self, Error> {
         let mut opening = self.opening.as_deref().ok_or(Error::Configuration)?.clone();
         let id = selected.candidate.id;
-        if self.parameters_for(&selected.genesis) != selected.parameters
+        if self.parameters() != &selected.parameters
             || opening.candidate(id) != Some(&selected.candidate)
             || opening.prepared[&id].1 != selected.genesis
             || opening.selected.is_some_and(|old| old != id)

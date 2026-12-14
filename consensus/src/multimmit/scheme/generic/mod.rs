@@ -46,7 +46,7 @@ use crate::{
 #[cfg(any(test, feature = "mocks", not(target_arch = "wasm32")))]
 pub use assemble::SignatureVerification;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use batch::{BatchError, CertificateVotes};
+pub(crate) use batch::CertificateVotes;
 use commonware_cryptography::{
     Digest,
     certificate::{self, Membership, Roster as _},
@@ -246,8 +246,8 @@ impl<S: Scheme> Generic<S> {
         Ok(())
     }
 
-    /// Rebind after selecting the initial tips, or changing a test leader schedule.
-    #[cfg(any(test, feature = "mocks", not(target_arch = "wasm32")))]
+    /// Rebind after changing a test leader schedule.
+    #[cfg(any(test, feature = "mocks"))]
     pub(crate) fn with_parameters(mut self, parameters: Arc<Parameters>) -> Self {
         debug_assert!(
             self.parameters.epoch() == parameters.epoch()

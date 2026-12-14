@@ -9,13 +9,14 @@ use crate::{
         fuzz::ByteSchedule,
         mocks::{Committee, Ed25519, Fixture},
         types::{
-            ChainId, Context, DigestedLeader, Extension, LeaderBlock, Lqc, PathLimits, Position,
-            TipRecord, Vote, VoteBody, genesis_history,
+            ChainId, ClosingReport, Context, DigestedLeader, Extension, LeaderBlock, Lqc,
+            PathLimits, PaymentReport, Position, ReportBase, TipRecord, Vote, VoteBody,
+            genesis_history,
         },
     },
     types::{Height, Participant, Round, View},
 };
-use commonware_codec::{Decode, Encode, Write};
+use commonware_codec::{Decode, Encode};
 use commonware_cryptography::{Hasher, Sha256, sha256::Digest};
 use commonware_parallel::Sequential;
 use commonware_utils::{NZU64, test_rng};
@@ -43,7 +44,7 @@ fn committee() -> Committee<Ed25519> {
         .parameters()
         .as_ref()
         .clone()
-        .with_closing_view::<Ed25519, Digest>(NZU64!(3), &genesis)
+        .with_closing_view::<Ed25519, Digest>(NZU64!(3))
         .unwrap();
     c.config = Protocol::from_parameters(Arc::new(parameters), genesis).unwrap();
     (c.signers, c.verifier) =
@@ -95,13 +96,15 @@ fn signed(c: &Committee<Ed25519>, schedule: &mut ByteSchedule<'_>) {
         for support in &mut counts[..count] {
             *support += 1;
         }
-        let mut reports = crate::multimmit::types::report_buffer::<Digest>(None);
         let base = schedule.index() % (count + 1);
-        let certificate = base
-            .checked_sub(1)
-            .map(|i| c.da_certificate(headers[i].clone()));
-        certificate.write(&mut reports);
-        (&headers[base..count]).write(&mut reports);
+        let report_base = base.checked_sub(1).map_or_else(
+            || ReportBase::Inherited(initial),
+            |i| ReportBase::Certified(c.da_certificate(headers[i].clone())),
+        );
+        let reports = ClosingReport::new(vec![
+            PaymentReport::new(report_base, headers[base..count].to_vec(), WINDOW).unwrap(),
+        ])
+        .encode();
         let body = VoteBody::for_leader(
             DigestedLeader::new::<Sha256>(&leader),
             vec![Position::new(0)],
@@ -109,7 +112,7 @@ fn signed(c: &Committee<Ed25519>, schedule: &mut ByteSchedule<'_>) {
             codec,
         )
         .unwrap()
-        .with_reports(reports.freeze());
+        .with_reports(reports);
         votes.push(signer.sign_vote(body).unwrap());
     }
 

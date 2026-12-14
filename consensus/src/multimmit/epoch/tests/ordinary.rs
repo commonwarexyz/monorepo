@@ -10,7 +10,7 @@ fn carried_header_preserves_identity_and_rejects_foreign_availability() {
         .parameters()
         .as_ref()
         .clone()
-        .with_closing_view::<Old, D>(NonZeroU64::new(5).unwrap(), old.genesis())
+        .with_closing_view::<Old, D>(NonZeroU64::new(5).unwrap())
         .unwrap();
     configure(
         &mut prior,
@@ -77,7 +77,7 @@ fn close_ordinary(c: &Committee<Old>) -> Arc<Candidate<D>> {
     let q = quorum(
         c,
         leader(c, 5),
-        &vec![Bytes::from_static(&[1]); c.codec().view_quorum()],
+        &vec![empty_report(c); c.codec().view_quorum()],
     );
     Candidate::verify::<Sha256, _>(
         &c.config,
@@ -103,7 +103,7 @@ async fn seal_isolated_epoch(
         .parameters()
         .as_ref()
         .clone()
-        .with_closing_view::<Old, D>(NonZeroU64::new(6).unwrap(), &genesis)
+        .with_closing_view::<Old, D>(NonZeroU64::new(6).unwrap())
         .unwrap();
     configure(
         &mut c,
@@ -323,7 +323,7 @@ fn ordinary(epoch: u64, participants: u32) -> Committee<Old> {
         .parameters()
         .as_ref()
         .clone()
-        .with_closing_view::<Old, D>(NonZeroU64::new(5).unwrap(), &genesis)
+        .with_closing_view::<Old, D>(NonZeroU64::new(5).unwrap())
         .unwrap();
     configure(
         &mut c,

@@ -184,10 +184,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             return Ok(None);
         }
         let protocol = self.profile.protocol();
-        if protocol.opening() && verdict.authenticated_reference() {
+        if protocol.opening() && verdict.valid() {
             let artifact = &self.store.artifacts[&ticket.artifact()].artifact;
-            // A quorum names its predecessor even when its reports cannot
-            // be interpreted yet. Never promote it before re-verification.
+            // Never promote an authenticated proposal or quorum naming an unknown predecessor.
             let reference = match artifact.as_ref() {
                 Artifact::LeaderBlock(signed) => Some((signed.block(), false)),
                 Artifact::Vqc(proof) => Some((proof.leader(), true)),
@@ -204,7 +203,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     certified,
                 });
                 self.remove_terminal_artifact(ticket.artifact())?;
-                return Ok(verdict.valid().then_some(true));
+                return Ok(Some(true));
             }
         }
         if verdict.valid() {
