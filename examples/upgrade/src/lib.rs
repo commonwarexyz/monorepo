@@ -38,7 +38,7 @@
 //!              of committee     | blocks, certificates     |
 //!   +---------------------------v------------v-------------v-----+
 //!   | standard & coding marshals on impl_certificate_indexed!    |
-//!   | (standard hands off to coding at A via set_anchor)         |
+//!   | (coding starts at A with Start::Anchor)                    |
 //!   +----+--------------------------------------------------+----+
 //!        | finalized blocks, in contiguous height order     |
 //!   +----v----------+                             +---------v----+
