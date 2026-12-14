@@ -346,14 +346,14 @@ where
     H: Hasher,
     S: Scheme,
 {
-    let restored = open_stores::<_, H, _, _>(
+    let restored = Box::pin(open_stores::<_, H, _, _>(
         context,
         profile,
         partition_prefix,
         scheme,
         &Sequential,
         page_cache,
-    )
+    ))
     .await?;
     if restored.replayed.is_none() {
         return Ok(None);

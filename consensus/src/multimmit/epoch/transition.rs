@@ -573,6 +573,7 @@ impl<D: Digest> Opening<D> {
         self.prepared.get(&id).map(|(candidate, _)| candidate)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn genesis(&self, id: CertificateId<D>) -> Option<&EpochGenesis<D>> {
         self.prepared.get(&id).map(|(_, genesis)| genesis)
     }

@@ -10,7 +10,7 @@ use commonware_codec::{Buf, EncodeSize, Error as CodecError, RangeCfg, Read, Rea
 use commonware_cryptography::{Digest, Hasher};
 
 /// Version byte prefixing every canonical [`ClosingReport`] encoding.
-pub(crate) const CLOSING_REPORT_VERSION: u8 = 2;
+const CLOSING_REPORT_VERSION: u8 = 2;
 
 /// The starting block of one payment chain's closing report.
 ///
@@ -196,6 +196,26 @@ impl<S: Scheme, D: Digest> ClosingReport<S, D> {
     pub fn chains(&self) -> &[PaymentReport<S, D>] {
         &self.chains
     }
+
+    /// Stream one report per configured payment chain. The byte offset lets a
+    /// verifier identify repeated certificates without re-encoding them.
+    pub(crate) fn read_chains<C>(
+        buf: &mut impl Buf,
+        codec: CodecConfig,
+        windows: impl IntoIterator<Item = (C, usize)>,
+        mut visit: impl FnMut(C, usize, PaymentReport<S, D>) -> Result<(), CodecError>,
+    ) -> Result<(), CodecError> {
+        let start = buf.remaining();
+        if u8::read(buf)? != CLOSING_REPORT_VERSION {
+            return Err(CodecError::Invalid("ClosingReport", "unknown version"));
+        }
+        for (chain, window) in windows {
+            let offset = start - buf.remaining();
+            let report = PaymentReport::read_cfg(buf, &(codec, window))?;
+            visit(chain, offset, report)?;
+        }
+        Ok(())
+    }
 }
 
 impl<S: Scheme, D: Digest> Write for ClosingReport<S, D> {
@@ -211,13 +231,16 @@ impl<S: Scheme, D: Digest> Read for ClosingReport<S, D> {
     type Cfg = ClosingReportConfig;
 
     fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
-        if u8::read(buf)? != CLOSING_REPORT_VERSION {
-            return Err(CodecError::Invalid("ClosingReport", "unknown version"));
-        }
         let mut chains = Vec::with_capacity(cfg.windows.len().min(buf.remaining()));
-        for &window in &cfg.windows {
-            chains.push(PaymentReport::read_cfg(buf, &(cfg.codec, window))?);
-        }
+        Self::read_chains(
+            buf,
+            cfg.codec,
+            cfg.windows.iter().copied().enumerate(),
+            |_, _, report| {
+                chains.push(report);
+                Ok(())
+            },
+        )?;
         Ok(Self { chains })
     }
 }
