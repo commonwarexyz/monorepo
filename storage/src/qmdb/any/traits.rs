@@ -169,9 +169,7 @@ pub trait DbAny: BatchableDb<Key: Key, Value: CodecShared + Clone> + Send + Sync
     fn sync(self) -> impl Future<Output = Result<Self, Error<Self::Family>>> + Send;
 
     /// Destroy the database, removing all data from disk.
-    fn destroy(self) -> impl Future<Output = Result<(), Error<Self::Family>>> + Send
-    where
-        Self: Sized;
+    fn destroy(self) -> impl Future<Output = Result<(), Error<Self::Family>>> + Send;
 
     /// The location before which all operations are known to be inactive.
     fn inactivity_floor(&self) -> Location<Self::Family>;

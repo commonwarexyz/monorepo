@@ -22,9 +22,7 @@ pub type Unordered<F, K, V> = Operation<F, update::Unordered<K, V>>;
 /// variable does not. A single blanket `impl Write for Operation<F, S>` dispatches here, while the
 /// two impls of this trait (on FixedEncoding and VariableEncoding) live on different Self types
 /// and therefore do not overlap.
-pub trait OperationCodec<F: Family, S: Update<ValueEncoding = Self>>:
-    ValueEncoding + Sized
-{
+pub trait OperationCodec<F: Family, S: Update<ValueEncoding = Self>>: ValueEncoding {
     type ReadCfg: Clone + Send + Sync + 'static;
 
     fn write_operation(op: &Operation<F, S>, buf: &mut impl BufMut);

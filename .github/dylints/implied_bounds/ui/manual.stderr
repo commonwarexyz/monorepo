@@ -35,5 +35,18 @@ LL |     S::Value: IntoIterator<IntoIter: Iterator>,
    = note: declared on associated type `std::iter::IntoIterator::IntoIter`
    = help: remove this bound
 
-error: aborting due to 4 previous errors
+error: bound `T: std::cmp::Eq` is implied by other bounds
+  --> $DIR/manual.rs:34:35
+   |
+LL |         pub fn generated<T: Ord + Eq>(t: T) -> T {
+   |                                   ^^
+...
+LL | generated!();
+   | ------------ in this macro invocation
+   |
+   = note: implied by `T: std::cmp::Ord`
+   = help: remove this bound
+   = note: this error originates in the macro `generated` (in Nightly b$DIRlds, run with -Z macro-backtrace for more info)
+
+error: aborting due to 5 previous errors
 
