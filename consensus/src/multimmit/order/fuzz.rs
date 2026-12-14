@@ -4,7 +4,7 @@
 use super::{Cut, Expansion, FinalSweep, Lanes, Slot, SlotStream, SweepFact};
 use crate::{
     multimmit::{
-        epoch::transition::payment_cut,
+        epoch::cut::{PaymentCut, payment_cut},
         fuzz::ByteSchedule,
         types::{BlockRef, ChainId, TipRecord},
     },
@@ -231,7 +231,8 @@ pub(crate) fn exercise(input: &[u8]) {
 }
 
 /// Differential check for the payment tail. Explicitly enumerate each
-/// signer's path on two forks. The reducer gets only tops and parent links.
+/// signer's path across honest and rival forks. The bounded reducer gets
+/// only tops and incremental parent links and must match the explicit oracle.
 fn closing_suffix(input: &[u8]) {
     let mut bytes = ByteSchedule::cycling(input);
     let faults = bytes.index() % 4;
@@ -239,19 +240,27 @@ fn closing_suffix(input: &[u8]) {
     let voters = participants - faults;
     let threshold = participants - 3 * faults;
     let chains = 1 + bytes.index() % 4;
-    let mut expected = Vec::new();
+    let mut expected_tips = Vec::with_capacity(chains);
+    let mut expected_blocks = Vec::with_capacity(chains);
+    let mut expected_tail_len = 0u64;
     let mut tops = BTreeMap::new();
     let mut parents = BTreeMap::new();
     let mut frozen = Vec::new();
     for chain in 0..chains {
         let floor = bytes.index() % 8;
         let split = bytes.index() % 8;
+        let rival_heavy = floor != 0 && bytes.byte() & 3 == 0;
         let tip = reference(chain, floor as u64);
         frozen.push(tip);
         let mut support = BTreeMap::new();
         for _ in 0..voters {
             let branch = bytes.byte() % 2;
-            let off_branch = floor != 0 && bytes.byte() & 3 == 0;
+            let off_branch = floor != 0
+                && if rival_heavy {
+                    bytes.byte() & 3 != 0
+                } else {
+                    bytes.byte() & 3 == 0
+                };
             let mut top = if off_branch {
                 BlockRef::new(tip.chain(), tip.height(), Sha256::hash(&[b"rival"]))
             } else {
@@ -280,17 +289,41 @@ fn closing_suffix(input: &[u8]) {
             }
             *tops.entry(top).or_insert(0usize) += 1;
         }
-        expected.extend(
-            support
-                .into_iter()
-                .filter_map(|(block, count)| (count >= threshold).then_some(block)),
-        );
+        let chain_blocks: Vec<_> = support
+            .into_iter()
+            .filter_map(|(block, count)| (count >= threshold).then_some(block))
+            .collect();
+        expected_tips.push(chain_blocks.last().copied().unwrap_or(tip));
+        expected_tail_len += chain_blocks.len() as u64;
+        expected_blocks.push(chain_blocks);
     }
+    let all_parents = parents.clone();
     let (provided, fetched): (BTreeMap<_, _>, BTreeMap<_, _>) =
         parents.into_iter().partition(|_| bytes.byte() & 1 != 0);
-    let (_, actual) =
-        payment_cut(&frozen, threshold, provided, tops, |key| Ok(fetched[&key])).unwrap();
-    assert_eq!(actual, expected);
+    let max_tops = tops.len();
+    let mut incremental = PaymentCut::new(frozen.clone(), threshold, tops.clone()).unwrap();
+    incremental.advance(&provided).unwrap();
+    while let Some(block) = incremental.wants() {
+        assert!(incremental.frontier_len() <= max_tops);
+        incremental
+            .supply_parent(fetched[&block], &provided)
+            .unwrap();
+    }
+    let inc_result = incremental.finish().unwrap();
+    let actual = payment_cut(&frozen, threshold, &provided, tops, |key| Ok(fetched[&key])).unwrap();
+    assert_eq!(actual, inc_result);
+    assert_eq!(actual.tips, expected_tips);
+    assert_eq!(actual.tail_len, expected_tail_len);
+    for (chain, &floor) in frozen.iter().enumerate() {
+        let mut walk = Vec::new();
+        let mut cursor = actual.tips[chain];
+        while cursor != floor {
+            walk.push(cursor);
+            cursor = all_parents[&cursor];
+        }
+        walk.reverse();
+        assert_eq!(walk, expected_blocks[chain]);
+    }
 }
 
 #[cfg(test)]

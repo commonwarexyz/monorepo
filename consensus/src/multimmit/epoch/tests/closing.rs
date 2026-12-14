@@ -12,38 +12,64 @@ fn implicit_ancestors_count_and_a_forged_link_is_rejected() {
     reports[1] = certified_report(&cert, &[]);
     reports[2] = inherited_report::<Old>(initial, std::slice::from_ref(&one));
     let q = quorum(&c, leader(&c, 5), &reports);
-    let verify = |headers: &BTreeMap<_, _>| {
-        Candidate::verify::<Sha256, _>(
-            &c.config,
-            &c.verifier,
-            &q,
-            headers,
-            &mut test_rng(),
-            &Sequential,
-        )
-    };
-    let cut = verify(&BTreeMap::new()).unwrap();
-    assert_eq!(cut.tail(), &[one.block_ref::<Sha256>()]);
+    let cut =
+        Candidate::verify::<Sha256, _>(&c.config, &c.verifier, &q, &mut test_rng(), &Sequential)
+            .unwrap()
+            .finish()
+            .unwrap();
+    assert_eq!(cut.tips(), &[one.block_ref::<Sha256>()]);
+    assert_eq!(cut.tail_len(), 1);
     reports[2] = certified_report(&cert, &[]);
     let q = quorum(&c, leader(&c, 5), &reports);
-    let verify = |headers: &BTreeMap<_, _>| {
-        Candidate::verify::<Sha256, _>(
-            &c.config,
-            &c.verifier,
-            &q,
-            headers,
-            &mut test_rng(),
-            &Sequential,
-        )
-    };
     let id = one.block_ref::<Sha256>();
+    let mut verifier =
+        Candidate::verify::<Sha256, _>(&c.config, &c.verifier, &q, &mut test_rng(), &Sequential)
+            .unwrap();
+    assert_eq!(verifier.wants(), Some(id));
     assert_eq!(
-        verify(&BTreeMap::new()),
+        Candidate::verify::<Sha256, _>(&c.config, &c.verifier, &q, &mut test_rng(), &Sequential)
+            .unwrap()
+            .finish(),
         Err(Error::MissingAncestor(id.encode()))
     );
-    let fork = child(&c, initial, 4);
-    assert_eq!(verify(&BTreeMap::from([(id, fork)])), Err(Error::Proof));
-    assert_eq!(verify(&BTreeMap::from([(id, one)])).unwrap().through(), 2);
+    // Rejecting a forged ancestor leaves the verifier resumable without restarting.
+    let fork = child(&c, c.config.genesis().tips()[0], 4);
+    assert_eq!(verifier.supply(&fork), Err(Error::Proof));
+    assert_eq!(verifier.wants(), Some(id));
+    // Wrong epoch and non-payment headers are also rejected without resetting state.
+    let wrong_epoch = crate::multimmit::types::Context::new(
+        Epoch::new(99),
+        one.chain(),
+        one.height(),
+        one.parent(),
+    )
+    .unwrap()
+    .payment(c.config.genesis().lqc())
+    .header(one.body_digest());
+    assert_eq!(verifier.supply(&wrong_epoch), Err(Error::Proof));
+    assert_eq!(verifier.wants(), Some(id));
+    let non_payment =
+        crate::multimmit::types::Context::new(one.epoch(), one.chain(), one.height(), one.parent())
+            .unwrap()
+            .header(one.body_digest());
+    assert_eq!(verifier.supply(&non_payment), Err(Error::Proof));
+    assert_eq!(verifier.wants(), Some(id));
+    let carried = crate::multimmit::types::Context::new(
+        Epoch::new(7),
+        one.chain(),
+        one.height(),
+        one.parent(),
+    )
+    .unwrap()
+    .header(one.body_digest())
+    .carry(one.epoch(), one.chain())
+    .unwrap();
+    assert_eq!(verifier.supply(&carried), Err(Error::Proof));
+    assert_eq!(verifier.wants(), Some(id));
+    // Supplying the authentic ancestor completes verification cleanly.
+    verifier.supply(&one).unwrap();
+    assert_eq!(verifier.wants(), None);
+    assert_eq!(verifier.finish().unwrap().through(), 2);
 }
 
 #[test]
@@ -133,10 +159,11 @@ fn closing_votes_freeze_and_keep_every_report_after_restart() {
                     &c.config,
                     &c.verifier,
                     proof.lqc(),
-                    &BTreeMap::new(),
                     &mut test_rng(),
                     &Sequential,
                 )
+                .unwrap()
+                .finish()
                 .unwrap();
                 if i < before {
                     highest = highest.max(proof.lqc().view());
@@ -394,13 +421,14 @@ fn coverage_on_a_rival_branch_cannot_extend_or_poison_the_frozen_prefix() {
         &c.config,
         &c.verifier,
         &proof,
-        &BTreeMap::new(),
         &mut test_rng(),
         &Sequential,
     )
+    .unwrap()
+    .finish()
     .unwrap();
     assert_eq!(candidate.tips(), &[emitted]);
-    assert!(candidate.tail().is_empty());
+    assert_eq!(candidate.tail_len(), 0);
 
     // An inherited base below floor whose suffix passes through the exact floor extends it.
     let real_next = child(&c, emitted, 4);
@@ -412,13 +440,14 @@ fn coverage_on_a_rival_branch_cannot_extend_or_poison_the_frozen_prefix() {
         &c.config,
         &c.verifier,
         &proof,
-        &BTreeMap::new(),
         &mut test_rng(),
         &Sequential,
     )
+    .unwrap()
+    .finish()
     .unwrap();
     assert_eq!(candidate.tips(), &[real_next.block_ref::<Sha256>()]);
-    assert_eq!(candidate.tail(), &[real_next.block_ref::<Sha256>()]);
+    assert_eq!(candidate.tail_len(), 1);
 }
 
 #[test]
@@ -451,13 +480,14 @@ fn inherited_base_above_floor_or_at_rival_floor_causes_no_fetch_and_no_poisoning
         &c.config,
         &c.verifier,
         &proof,
-        &BTreeMap::new(),
         &mut test_rng(),
         &Sequential,
     )
+    .unwrap()
+    .finish()
     .unwrap();
     assert_eq!(candidate.tips(), &[emitted]);
-    assert!(candidate.tail().is_empty());
+    assert_eq!(candidate.tail_len(), 0);
 
     // A Byzantine garbage inherited base above floor cannot block or poison honest support.
     let mut mixed = vec![inherited_report::<Old>(emitted, std::slice::from_ref(&real_next)); 3];
@@ -474,13 +504,14 @@ fn inherited_base_above_floor_or_at_rival_floor_causes_no_fetch_and_no_poisoning
         &c.config,
         &c.verifier,
         &proof,
-        &BTreeMap::new(),
         &mut test_rng(),
         &Sequential,
     )
+    .unwrap()
+    .finish()
     .unwrap();
     assert_eq!(candidate.tips(), &[real_next.block_ref::<Sha256>()]);
-    assert_eq!(candidate.tail(), &[real_next.block_ref::<Sha256>()]);
+    assert_eq!(candidate.tail_len(), 1);
 
     // Sibling inherited base at rival floor is ignored with no fetch and no poisoning.
     let mut rival_inherited =
@@ -491,17 +522,19 @@ fn inherited_base_above_floor_or_at_rival_floor_causes_no_fetch_and_no_poisoning
         &c.config,
         &c.verifier,
         &proof,
-        &BTreeMap::new(),
         &mut test_rng(),
         &Sequential,
     )
+    .unwrap()
+    .finish()
     .unwrap();
     assert_eq!(candidate.tips(), &[emitted]);
-    assert!(candidate.tail().is_empty());
+    assert_eq!(candidate.tail_len(), 0);
 
     // Valid cert-based rival handling is preserved: certified base still fetches its ancestor
     // and is cleanly discarded once the ancestor reveals the rival floor.
-    let rival_cert = c.da_certificate(rival_next);
+    let missing = rival_next.block_ref::<Sha256>();
+    let rival_cert = c.da_certificate(child(&c, missing, 7));
     let mut rival_certified = vec![certified_report(&rival_cert, &[]); 3];
     rival_certified.resize(5, inherited_report::<Old>(emitted, &[]));
     let proof = quorum(&c, block, &rival_certified);
@@ -510,23 +543,28 @@ fn inherited_base_above_floor_or_at_rival_floor_causes_no_fetch_and_no_poisoning
             &c.config,
             &c.verifier,
             &proof,
-            &BTreeMap::new(),
             &mut test_rng(),
             &Sequential,
-        ),
-        Err(Error::MissingAncestor(rival_ref.encode()))
+        )
+        .unwrap()
+        .finish(),
+        Err(Error::MissingAncestor(missing.encode()))
     );
     let candidate = Candidate::verify::<Sha256, _>(
         &c.config,
         &c.verifier,
         &proof,
-        &BTreeMap::from([(rival_ref, rival)]),
         &mut test_rng(),
         &Sequential,
     )
+    .unwrap()
+    .resolve(|block| {
+        assert_eq!(block, missing);
+        Ok(rival_next.clone())
+    })
     .unwrap();
     assert_eq!(candidate.tips(), &[emitted]);
-    assert!(candidate.tail().is_empty());
+    assert_eq!(candidate.tail_len(), 0);
 }
 
 #[test]
@@ -547,14 +585,11 @@ fn the_minimum_honest_overlap_preserves_a_withheld_receipt() {
     reports.resize(5, empty_report(&c));
     let proof = quorum(&c, leader(&c, 5), &reports);
     // Neither the receipt nor a DA certificate is available to the successor.
-    let ending = Candidate::verify::<Sha256, _>(
-        &c.config,
-        &c.verifier,
-        &proof,
-        &BTreeMap::new(),
-        &mut rng,
-        &Sequential,
-    )
-    .unwrap();
-    assert_eq!(ending.tail(), &[receipt.block_ref::<Sha256>()]);
+    let ending =
+        Candidate::verify::<Sha256, _>(&c.config, &c.verifier, &proof, &mut rng, &Sequential)
+            .unwrap()
+            .finish()
+            .unwrap();
+    assert_eq!(ending.tips(), &[receipt.block_ref::<Sha256>()]);
+    assert_eq!(ending.tail_len(), 1);
 }
