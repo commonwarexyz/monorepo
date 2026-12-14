@@ -1,5 +1,6 @@
 use super::{
-    super::LEADER_TIMEOUT, Block, Committee, Ed, EpochProvider, NAMESPACE, Node, SingleDbEngine,
+    super::LEADER_TIMEOUT, Block, Committee, EPOCH_SIZE, Ed, EpochProvider, NAMESPACE, Node,
+    SingleDbEngine,
 };
 use crate::simulate::{
     engine::EngineDefinition,
@@ -217,15 +218,10 @@ impl Simulation {
         count
     }
 
-    async fn proof(&self, i: usize, height: u64) -> Proof {
-        let proof = self
-            .marshal(i)
-            .get_finalization(Height::new(height))
-            .await
-            .unwrap_or_else(|| panic!("node {i} missing finalization at {height}"));
-        let block = self.block(i, height).await;
-        assert_eq!(proof.proposal.payload, block.digest());
-        let epoch = height / 32;
+    fn verify_proof(&self, height: u64, digest: Digest, proof: &Proof) {
+        // Bind the certificate to the expected block and epoch.
+        assert_eq!(proof.proposal.payload, digest);
+        let epoch = height / EPOCH_SIZE.get();
         assert_eq!(proof.round().epoch(), Epoch::new(epoch));
 
         // Verify independently of the provider installed in this node.
@@ -235,43 +231,50 @@ impl Simulation {
         let signers = proof.certificate.signers();
         assert_eq!(signers.len(), roster.len());
         assert!(signers.count() >= roster.quorum::<N3f1>() as usize);
+    }
+
+    async fn proof(&self, i: usize, height: u64) -> Proof {
+        let proof = self
+            .marshal(i)
+            .get_finalization(Height::new(height))
+            .await
+            .unwrap_or_else(|| panic!("node {i} missing finalization at {height}"));
+        self.verify_proof(height, self.block(i, height).await.digest(), &proof);
         proof
     }
 
     async fn handoff(&self, i: usize, epoch: usize) {
-        let child = epoch as u64 * 32;
-        let boundary = self.proof(i, child - 1).await;
+        // The outgoing committee finalizes the boundary.
+        let first = epoch as u64 * EPOCH_SIZE.get();
+        let mut parent = self.proof(i, first - 1).await.proposal.payload;
 
-        // Marshal can store the epoch's first blocks through the parent link of a later finalized
-        // block, without a finalization of their own. Follow the parent links from the boundary
-        // through the first block of the epoch with a finalization, and verify that one.
-        let mut parent = boundary.proposal.payload;
-        for height in child..child + 32 {
+        // Gap repair can deliver the first child without its own certificate. Wait for
+        // each block until we reach the first proof this node has from the new committee.
+        for height in first..first + EPOCH_SIZE.get() {
+            self.wait(&[i], height).await;
             let block = self.block(i, height).await;
-            assert_eq!(block.parent, parent);
-            if self
-                .marshal(i)
-                .get_finalization(Height::new(height))
-                .await
-                .is_some()
-            {
-                self.proof(i, height).await;
+            assert_eq!(block.parent, parent, "node {i} broke the chain at {height}");
+            parent = block.digest();
+            if let Some(proof) = self.marshal(i).get_finalization(Height::new(height)).await {
+                self.verify_proof(height, parent, &proof);
                 return;
             }
-            parent = block.digest();
         }
-        panic!("node {i} has no finalization in epoch {epoch}");
+        panic!("node {i} missing finalization in epoch {epoch}");
     }
 
     async fn vote(&self, i: usize, epoch: usize, through: u64) {
+        // The signer's index can change when the committee rotates.
         self.roles(i, epoch);
         let roster = &self.committees[epoch];
         let index = roster.index(&self.names[i]).unwrap();
-        for h in (32 * epoch as u64..=through).rev() {
+
+        // Find a certificate that includes this signer.
+        for h in (epoch as u64 * EPOCH_SIZE.get()..=through).rev() {
             if let Some(proof) = self.marshal(i).get_finalization(Height::new(h)).await
                 && proof.certificate.signers().iter().any(|s| s == index)
             {
-                self.proof(i, h).await;
+                self.verify_proof(h, self.block(i, h).await.digest(), &proof);
                 return;
             }
         }
@@ -300,6 +303,8 @@ fn rotation(total: usize, sizes: &[usize]) -> Vec<Vec<usize>> {
         .collect()
 }
 
+/// Each new committee finalizes a chain extending the previous committee's boundary.
+/// A returning signer votes after catching up.
 #[rstest]
 #[case::replacement(5, &[4, 4], false)]
 #[case::rotating(5, &[4; 6], false)]
@@ -314,7 +319,7 @@ fn epoch_committee_changes(
     #[values(0, 5)] seed: u64,
     #[case] lossy: bool,
 ) {
-    // Each roster certifies the first child and the returning signer votes after catching up.
+    // Rotate the roster at each epoch boundary.
     let simulate = || {
         run(
             seed,
@@ -323,6 +328,7 @@ fn epoch_committee_changes(
             None,
             lossy,
             async |sim| {
+                // Keep node 0 offline across an epoch boundary in the sparse rotation.
                 let all: Vec<_> = (0..total).collect();
                 if total == 7 {
                     sim.wait(&all, 35).await;
@@ -331,8 +337,10 @@ fn epoch_committee_changes(
                     sim.start(0, false).await;
                     sim.wait(&[0], 100).await;
                 }
+
+                // Check agreement, each node's role and the chain across every handoff.
                 let last = sizes.len() - 1;
-                sim.agree(&all, last as u64 * 32 + 12).await;
+                sim.agree(&all, last as u64 * EPOCH_SIZE.get() + 12).await;
                 for epoch in 0..=last {
                     for &i in &all {
                         sim.roles(i, epoch);
@@ -341,12 +349,16 @@ fn epoch_committee_changes(
                         sim.handoff(1, epoch).await;
                     }
                 }
+
+                // The returning signer contributes a vote after catching up.
                 if total == 7 {
                     sim.vote(0, 4, 155).await;
                 }
             },
         )
     };
+
+    // Repeat the two-epoch scenario to check determinism.
     let audit = simulate();
     if sizes.len() == 2 {
         assert_eq!(audit, simulate());
@@ -406,6 +418,11 @@ fn epoch_crash_recovery(#[case] count: usize, #[values(0, 1)] seed: u64) {
             }
         }
 
+        // Check the handoff as soon as node 0 processes the boundary. The first
+        // block of the new epoch may still be in flight.
+        sim.wait(&[0], 159).await;
+        sim.handoff(0, 5).await;
+
         // Reopen counts include the original boot.
         sim.agree(&[0, 1, 2, 3, 4], 165).await;
         for (i, expected) in boots.into_iter().enumerate() {
@@ -413,7 +430,6 @@ fn epoch_crash_recovery(#[case] count: usize, #[values(0, 1)] seed: u64) {
             sim.roles(i, 5);
             sim.proof(i, 159).await;
         }
-        sim.handoff(0, 5).await;
     });
 }
 
