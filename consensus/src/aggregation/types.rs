@@ -11,7 +11,9 @@ use commonware_codec::{
 };
 use commonware_cryptography::{
     Digest,
-    certificate::{AssemblyError, Attestation, Namespace as CertificateNamespace, Scheme, Subject},
+    certificate::{
+        AssemblyError, Attestation, Namespace as CertificateNamespace, Scheme, Subject, Verifier,
+    },
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{iter::NonEmpty, union};
@@ -190,14 +192,14 @@ where
 
 /// A recovered certificate for some [Item].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Certificate<S: Scheme, D: Digest> {
+pub struct Certificate<S: Verifier, D: Digest> {
     /// The item that was recovered.
     pub item: Item<D>,
     /// The recovered certificate.
     pub certificate: S::Certificate,
 }
 
-impl<S: Scheme, D: Digest> Certificate<S, D> {
+impl<S: Verifier, D: Digest> Certificate<S, D> {
     /// Recovers a certificate for the first item represented by `acks`.
     ///
     /// The caller must verify each acknowledgment and supply distinct signers.
@@ -225,23 +227,30 @@ impl<S: Scheme, D: Digest> Certificate<S, D> {
 
     /// Verifies the signature on the enclosed item.
     ///
-    /// The caller must check the expected epoch and height and supply the scheme for that epoch.
-    pub fn verify<R: CryptoRng>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
-    where
-        S: scheme::Scheme<D>,
-    {
-        scheme.verify_certificate::<_, D>(rng, &self.item, &self.certificate, strategy)
+    /// The caller must check the expected epoch and height and supply the verifier for that
+    /// epoch. A threshold certificate only needs the group key and signing namespace.
+    pub fn verify<R: CryptoRng>(
+        &self,
+        rng: &mut R,
+        verifier: &impl for<'a> Verifier<
+            Subject<'a, D> = &'a Item<D>,
+            Certificate = S::Certificate,
+            Faults = S::Faults,
+        >,
+        strategy: &impl Strategy,
+    ) -> bool {
+        verifier.verify_certificate::<_, D>(rng, &self.item, &self.certificate, strategy)
     }
 }
 
-impl<S: Scheme, D: Digest> Write for Certificate<S, D> {
+impl<S: Verifier, D: Digest> Write for Certificate<S, D> {
     fn write(&self, writer: &mut impl BufMut) {
         self.item.write(writer);
         self.certificate.write(writer);
     }
 }
 
-impl<S: Scheme, D: Digest> Read for Certificate<S, D> {
+impl<S: Verifier, D: Digest> Read for Certificate<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
@@ -251,14 +260,14 @@ impl<S: Scheme, D: Digest> Read for Certificate<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> EncodeSize for Certificate<S, D> {
+impl<S: Verifier, D: Digest> EncodeSize for Certificate<S, D> {
     fn encode_size(&self) -> usize {
         self.item.encode_size() + self.certificate.encode_size()
     }
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Scheme, D: Digest> arbitrary::Arbitrary<'_> for Certificate<S, D>
+impl<S: Verifier, D: Digest> arbitrary::Arbitrary<'_> for Certificate<S, D>
 where
     D: for<'a> arbitrary::Arbitrary<'a>,
     S::Certificate: for<'a> arbitrary::Arbitrary<'a>,
@@ -298,10 +307,16 @@ mod tests {
 
     type Sha256Digest = <Sha256 as Hasher>::Digest;
 
-    fn codec<S, F>(fixture: F)
-    where
+    fn codec<S, V>(
+        fixture: impl FnOnce(&mut TestRng, &[u8], u32) -> Fixture<S>,
+        verifier: impl FnOnce(&S) -> V,
+    ) where
         S: Scheme<Sha256Digest>,
-        F: FnOnce(&mut TestRng, &[u8], u32) -> Fixture<S>,
+        V: for<'a> Verifier<
+                Subject<'a, Sha256Digest> = &'a Item<Sha256Digest>,
+                Certificate = S::Certificate,
+                Faults = S::Faults,
+            >,
     {
         let mut rng = test_rng();
         let fixture = fixture(&mut rng, NAMESPACE, 4);
@@ -347,21 +362,26 @@ mod tests {
         .unwrap();
         assert_eq!(decoded.item, item);
         assert_eq!(decoded.encode(), certificate.encode());
-        assert!(decoded.verify(&mut rng, &schemes[0], &Sequential));
+        let verifier = verifier(&schemes[0]);
+        assert!(decoded.verify(&mut rng, &verifier, &Sequential));
 
         let mut relabeled = decoded;
         relabeled.item.epoch = Epoch::new(2);
-        assert!(!relabeled.verify(&mut rng, &schemes[0], &Sequential));
+        assert!(!relabeled.verify(&mut rng, &verifier, &Sequential));
     }
 
     #[test]
     fn test_codec() {
-        codec(ed25519::fixture);
-        codec(secp256r1::fixture);
-        codec(bls12381_multisig::fixture::<MinPk, _>);
-        codec(bls12381_multisig::fixture::<MinSig, _>);
-        codec(bls12381_threshold::fixture::<MinPk, _>);
-        codec(bls12381_threshold::fixture::<MinSig, _>);
+        codec(ed25519::fixture, Clone::clone);
+        codec(secp256r1::fixture, Clone::clone);
+        codec(bls12381_multisig::fixture::<MinPk, _>, Clone::clone);
+        codec(bls12381_multisig::fixture::<MinSig, _>, Clone::clone);
+        codec(bls12381_threshold::fixture::<MinPk, _>, |scheme| {
+            bls12381_threshold::CertificateVerifier::new(NAMESPACE, *scheme.identity())
+        });
+        codec(bls12381_threshold::fixture::<MinSig, _>, |scheme| {
+            bls12381_threshold::CertificateVerifier::new(NAMESPACE, *scheme.identity())
+        });
     }
 
     #[cfg(feature = "arbitrary")]
