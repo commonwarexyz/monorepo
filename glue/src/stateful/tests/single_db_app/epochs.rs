@@ -46,6 +46,8 @@ type Committee = Set<PublicKey>;
 type NetworkSender = simulated::Sender<PublicKey, Context>;
 type Channel = (SubSender<NetworkSender>, SubReceiver<PublicKey>);
 type Backup = mpsc::Receiver<(u64, Message<PublicKey>)>;
+type Sources<S> = Vec<Mailbox<S, Standard<Block>, PublicKey>>;
+type Entry = (Epoch, Committee, Option<Membership>);
 
 #[derive(Clone)]
 struct EpochProvider(Arc<Vec<Arc<Ed>>>);
@@ -134,10 +136,10 @@ impl SingleDbEngine<EpochProvider> {
 pub(super) struct Node<S: Scheme> {
     all: Set<PublicKey>,
     pub(super) observations: Arc<Mutex<Observations>>,
-    wait_for: Arc<Mutex<Vec<Mailbox<S, Standard<Block>, PublicKey>>>>,
+    wait_for: Arc<Mutex<Sources<S>>>,
     // The external bootstrap input survives a task abort, independently of block retention.
     anchors: Arc<Mutex<BTreeMap<Epoch, Floor<S, Digest>>>>,
-    entries: Arc<Mutex<Vec<(Epoch, Set<PublicKey>, Option<Membership>)>>>,
+    entries: Arc<Mutex<Vec<Entry>>>,
 }
 
 impl<S: Scheme<Name = PublicKey>> Node<S> {
