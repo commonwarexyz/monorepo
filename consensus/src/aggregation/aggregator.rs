@@ -134,7 +134,8 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
 
     /// Supplies the local digest and signs it if the scheme can sign.
     ///
-    /// A change of local digest signals divergence. The aggregator never signs twice.
+    /// A change of local digest signals divergence. Each instance signs at most once.
+    /// After a restart the caller must supply the same digest for this epoch and height.
     pub fn local(&mut self, digest: D, strategy: &impl Strategy) -> Option<Activity<S, D>> {
         let item = Item {
             epoch: self.epoch,
@@ -267,7 +268,9 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
         })
     }
 
-    /// Verifies a certificate and waits for local execution before reporting a match.
+    /// Verifies new evidence and waits for local execution before reporting a match.
+    /// The aggregator skips verification for unrelated or redundant certificates.
+    /// Use [Certificate::verify] to check a specific signature.
     pub fn certificate(
         &mut self,
         rng: &mut impl CryptoRng,
@@ -404,6 +407,28 @@ mod tests {
     }
 
     #[test]
+    fn forged_dissent_after_execution_is_rejected() {
+        let mut rng = test_rng();
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let mut c = aggregator(&f.schemes[0]);
+        assert!(c.local(item(0).digest, &Sequential).is_none());
+        assert!(vote(&mut c, &f, 1, 1).is_none());
+
+        // A second dissenter would exceed the fault bound.
+        let mut forged = Ack::sign(&f.schemes[2], item(0)).unwrap();
+        forged.item = item(1);
+        assert!(matches!(
+            c.ack(&mut rng, &f.participants[2], forged, &Sequential),
+            Err(Error::InvalidAck)
+        ));
+        // A genuine vote for the same item must still count.
+        assert!(matches!(
+            vote(&mut c, &f, 2, 1),
+            Some(Activity::Diverged(local)) if local == item(0)
+        ));
+    }
+
+    #[test]
     fn observer_requires_local_execution_even_after_a_quorum() {
         let f = ed25519::fixture(&mut test_rng(), NAMESPACE, 4);
         let mut c = aggregator(&f.verifier);
@@ -489,7 +514,7 @@ mod tests {
         for (first, second) in [(0, None), (1, None), (1, Some(0)), (0, Some(1))] {
             let mut c = aggregator(&f.schemes[0]);
             let guard = c.guard();
-            for value in [Some(first), second].into_iter().flatten() {
+            for value in [Some(first), Some(first), second].into_iter().flatten() {
                 assert!(
                     c.certificate(&mut rng, proof(value), &Sequential)
                         .unwrap()

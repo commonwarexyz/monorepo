@@ -122,10 +122,7 @@ pub struct Ack<S: Scheme, D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> Ack<S, D> {
-    /// Verifies the attestation on this acknowledgment.
-    ///
-    /// Returns `true` if the attestation is valid for the given namespace and public key.
-    /// Domain separation is automatically applied to prevent signature reuse.
+    /// Verifies the signer's signature on this item.
     pub fn verify<R>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
     where
         R: CryptoRng,
@@ -134,13 +131,7 @@ impl<S: Scheme, D: Digest> Ack<S, D> {
         scheme.verify_attestation::<_, D>(rng, &self.item, &self.attestation, strategy)
     }
 
-    /// Creates a new acknowledgment by signing an item with a validator's key.
-    ///
-    /// The signature uses domain separation to prevent cross-protocol attacks.
-    ///
-    /// # Determinism
-    ///
-    /// Signatures produced by this function are deterministic and safe for consensus.
+    /// Signs the item or returns `None` if the scheme cannot sign.
     pub fn sign(scheme: &S, item: Item<D>) -> Option<Self>
     where
         S: scheme::Scheme<D>,
@@ -202,8 +193,8 @@ pub struct Certificate<S: Verifier, D: Digest> {
 impl<S: Verifier, D: Digest> Certificate<S, D> {
     /// Recovers a certificate for the first item represented by `acks`.
     ///
-    /// The caller must verify each acknowledgment and supply distinct signers.
-    /// Votes for other items are ignored.
+    /// Verify each vote and group votes by item before calling this method.
+    /// Supply one vote per signer. Votes for other items are ignored.
     pub fn from_acks<'a, I>(
         scheme: &S,
         acks: NonEmpty<I>,
