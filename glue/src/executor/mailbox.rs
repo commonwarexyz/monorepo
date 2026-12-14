@@ -7,11 +7,11 @@ use commonware_actor::{
 use commonware_consensus::{
     Block, Reporter,
     ancestry::BlockProvider,
-    marshal::{Delivery, Finalized, Ledger, Linear},
+    marshal::{Delivery, Finalized, Ledger, Linear, Reported},
     types::{Epoch, Height, OutputIndex},
 };
 use commonware_cryptography::{Digested, Digestible};
-use commonware_utils::channel::oneshot;
+use commonware_utils::{Acknowledgement as _, channel::oneshot};
 use std::{collections::VecDeque, future::Future, num::NonZeroUsize};
 
 /// Called with an executed block.
@@ -108,9 +108,14 @@ impl<U: Delivery> Reporter for Inbox<U> {
     type Activity = U;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
-        match activity.finalized() {
-            Some(input) => self.sender.enqueue(Input(input)),
-            None => Feedback::Ok,
+        match activity.reported() {
+            Reported::Finalized(input) => self.sender.enqueue(Input(input)),
+            // The executor executes every input on its own, so boundaries carry nothing for it.
+            Reported::Boundary(boundary) => {
+                boundary.acknowledgement.acknowledge();
+                Feedback::Ok
+            }
+            Reported::Final(_) | Reported::Advisory => Feedback::Ok,
         }
     }
 }
