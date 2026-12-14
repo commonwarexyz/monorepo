@@ -13,17 +13,17 @@ use super::{
 };
 use crate::{
     multimmit::{
-        config::ProposalPolicy,
+        config::{EpochState, ProposalPolicy},
         scheme::Scheme,
         types::{
-            Anchor, BlockRef, ChainProposal, DigestedLeader, Extension, LeaderBlock, Position,
-            VoteBody, report_buffer,
+            Anchor, BlockRef, ChainProposal, ClosingReport, DigestedLeader, Extension, LeaderBlock,
+            PaymentReport, Position, ReportBase, VoteBody,
         },
     },
     types::{Height, Round},
 };
 use bytes::Bytes;
-use commonware_codec::Write;
+use commonware_codec::Encode;
 use commonware_cryptography::{Digest, Hasher};
 use std::{collections::BTreeMap, mem::take};
 
@@ -196,7 +196,38 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
     // while its private signature is in flight. An older fork contributes
     // nothing once a higher certified base has displaced it.
     fn closing_reports(&self, leader: &LeaderBlock<S, D>) -> Result<Bytes, ChainError> {
-        let mut out = report_buffer(leader.predecessor());
+        let mut reports = Vec::new();
+        let expected_predecessor = match &self.epoch_state {
+            EpochState::Adopted(active) => active.checkpoint.predecessor(),
+            EpochState::Root => None,
+            EpochState::Opening(opening) => {
+                // During opening, before adoption, no DA work is authorized and the voter inherits
+                // tips from the leader's named candidate rather than its local preference.
+                let id = leader.predecessor().ok_or(ChainError::Context)?;
+                let genesis = opening.genesis(id).ok_or(ChainError::Context)?;
+                for chain in self.config.chain_ids() {
+                    if !self.payment_chain(chain) {
+                        continue;
+                    }
+                    let state = &self.da.chains[chain.index()];
+                    if state.certified.values().any(|c| c.certificate.is_some())
+                        || !state.local_da_votes.is_empty()
+                    {
+                        return Err(ChainError::Context);
+                    }
+                    let tip = *genesis.tip(chain).ok_or(ChainError::Context)?;
+                    let window = self.chain_limits(chain)?.pipeline_window() as usize;
+                    reports.push(
+                        PaymentReport::new(ReportBase::Inherited(tip), Vec::new(), window)
+                            .map_err(|_| ChainError::Context)?,
+                    );
+                }
+                return Ok(ClosingReport::<S, D>::new(reports).encode());
+            }
+        };
+        if leader.predecessor() != expected_predecessor {
+            return Err(ChainError::Context);
+        }
         for chain in self.config.chain_ids() {
             if !self.payment_chain(chain) {
                 continue;
@@ -206,10 +237,15 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
                 .certified
                 .last_key_value()
                 .ok_or(ChainError::Context)?;
-            if base.certificate.is_none() && base.block != self.da.genesis[chain.index()] {
-                return Err(ChainError::Context);
-            }
-            base.certificate.write(&mut out);
+            let report_base = match &base.certificate {
+                Some(certificate) => ReportBase::Certified(certificate.clone()),
+                None => {
+                    if base.block != self.da.genesis[chain.index()] {
+                        return Err(ChainError::Context);
+                    }
+                    ReportBase::Inherited(base.block)
+                }
+            };
             let mut tip = base.block;
             let mut suffix = Vec::new();
             for choice in state
@@ -223,15 +259,15 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
                 if choice.header().parent_ref() != tip {
                     break;
                 }
-                suffix.push(choice.header());
+                suffix.push(choice.header().clone());
                 tip = choice.block_ref();
             }
-            suffix.len().write(&mut out);
-            for header in suffix {
-                header.write(&mut out);
-            }
+            let window = self.chain_limits(chain)?.pipeline_window() as usize;
+            reports.push(
+                PaymentReport::new(report_base, suffix, window).map_err(|_| ChainError::Context)?,
+            );
         }
-        Ok(out.freeze())
+        Ok(ClosingReport::<S, D>::new(reports).encode())
     }
 
     /// Starts a resumable vote-body pass for `leader` against the current DA frontiers.

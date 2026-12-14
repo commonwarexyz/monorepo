@@ -149,9 +149,12 @@ async fn selected_after_departure(
         .build();
     let opening: Protocol<D> = template
         .config
-        .open_successor(&[None, None], std::slice::from_ref(&candidate), |q| {
-            q.tail().len() == 2
-        })
+        .open_successor(
+            &[None, None],
+            crate::multimmit::epoch::PriorParticipation::fresh(PARTICIPANTS as usize),
+            std::slice::from_ref(&candidate),
+            |q| q.tail_len() == 2,
+        )
         .unwrap();
     configure(&mut committee, opening.clone());
     let opening_context = context.child("opening");
@@ -193,22 +196,40 @@ async fn selected_after_departure(
     for i in 0..PARTICIPANTS as usize {
         cluster.crash(i).await;
     }
-    let mut boundary = Handoff::open(
+    let mut boundary = Handoff::open::<Sha256, _, _>(
         context.child("link"),
         "disjoint",
-        selected,
+        selected.clone(),
         OutputIndex::zero(),
+        |_| async { panic!("all selected headers are embedded") },
     )
     .await
     .unwrap();
-    for (i, &block) in candidate.tail().iter().enumerate() {
-        let item = Delivery::Payment {
-            index: OutputIndex::new(i as u64 + 1),
-            block,
-        };
-        assert_eq!(boundary.pending(), Some(item));
-        boundary = boundary.acknowledge(item).await.unwrap();
-    }
+    // Acknowledge block 1, restart with delayed acknowledgement on block 2, then finish.
+    let first = boundary.pending().unwrap();
+    assert!(
+        matches!(first, Delivery::Payment { index, block } if index.get() == 1 && block.height().get() == 1)
+    );
+    boundary = boundary.acknowledge(first).await.unwrap();
+    drop(boundary);
+    let mut boundary = Handoff::open::<Sha256, _, _>(
+        context.child("link_reopen"),
+        "disjoint",
+        selected,
+        OutputIndex::zero(),
+        |_| async { panic!("committed handoff must not rewalk headers") },
+    )
+    .await
+    .unwrap();
+    let second = boundary.pending().unwrap();
+    assert_eq!(
+        second,
+        Delivery::Payment {
+            index: OutputIndex::new(2),
+            block: candidate.tips()[0],
+        }
+    );
+    boundary = boundary.acknowledge(second).await.unwrap();
     let end = boundary.pending().unwrap();
     assert!(matches!(end, Delivery::End { through, .. } if through.get() == 2));
     let active = boundary
@@ -224,7 +245,7 @@ async fn selected_after_departure(
 #[test]
 fn successor_delivery_keeps_the_departed_chains_indices_after_restart() {
     runner(797).start(|context| async move {
-        let committee = selected_after_departure(&context).await;
+        let committee = Box::pin(selected_after_departure(&context)).await;
         let active_context = context.child("active");
         let mut cluster = Cluster::from_committee(
             &active_context,
@@ -292,7 +313,7 @@ fn a_late_closing_proof_opens_the_same_boundary_without_its_parent() {
             .parameters()
             .as_ref()
             .clone()
-            .with_closing_view::<S, D>(NonZeroU64::MIN, &genesis)
+            .with_closing_view::<S, D>(NonZeroU64::MIN)
             .unwrap();
         configure(
             &mut committee,

@@ -100,7 +100,7 @@ pub use generic::SignatureVerification;
 #[cfg(not(any(test, feature = "mocks", target_arch = "wasm32")))]
 pub(crate) use generic::SignatureVerification;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use generic::{BatchError, CertificateVotes, DaRecoveryError};
+pub(crate) use generic::{CertificateVotes, DaRecoveryError};
 pub use generic::{Error, Generic};
 
 const TRANSACTION_BLOCK_SUFFIX: &[u8] = b"_TRANSACTION_BLOCK";
@@ -428,6 +428,12 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     ///
     /// The count is read without verifying the certificate. Only a full role supplies `da`.
     fn da_signers(da: Option<&Self::Da>, certificate: &DaCertificateOf<Self>) -> Option<usize>;
+
+    /// Writes a stable, domain-unique identifier for this signature suite into `hasher`.
+    ///
+    /// Implementations must feed fixed protocol constants rather than Rust type names so suite
+    /// commitments are portable across compilers and builds.
+    fn write_suite_id(hasher: &mut sha256::Sha256);
 }
 
 /// A locally verified message that can stand in for part of a batch-verified artifact.

@@ -34,7 +34,7 @@ mod closing;
 mod sign;
 mod transcript;
 
-use super::{Available, DaCertificateOf, Scheme};
+use super::{Available, DaCertificateOf, RoleDigest, Scheme};
 use crate::{
     Epochable,
     multimmit::{
@@ -46,9 +46,9 @@ use crate::{
 #[cfg(any(test, feature = "mocks", not(target_arch = "wasm32")))]
 pub use assemble::SignatureVerification;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use batch::{BatchError, CertificateVotes};
+pub(crate) use batch::CertificateVotes;
 use commonware_cryptography::{
-    Digest,
+    Digest, Hasher as _, Sha256,
     certificate::{self, Membership, Roster as _},
 };
 use commonware_utils::{Faults as _, Participant, ordered::Set};
@@ -153,6 +153,61 @@ impl<R, V> Role<R, V> {
     }
 }
 
+/// Commits to a suite's stable identifier, ordered participant identities and signing keys,
+/// and any role group identities.
+pub(super) fn commit_suite_keys<S, I, K, G>(
+    identities: I,
+    signing_keys: K,
+    group_keys: G,
+) -> RoleDigest
+where
+    S: Scheme,
+    I: IntoIterator,
+    I::IntoIter: ExactSizeIterator,
+    I::Item: AsRef<[u8]>,
+    K: IntoIterator,
+    K::IntoIter: ExactSizeIterator,
+    K::Item: AsRef<[u8]>,
+    G: IntoIterator,
+    G::IntoIter: ExactSizeIterator,
+    G::Item: AsRef<[u8]>,
+{
+    const DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_SUITE_KEYS";
+    const VERSION: u8 = 1;
+    let mut suite_hasher = Sha256::default();
+    S::write_suite_id(&mut suite_hasher);
+    let suite_digest = suite_hasher.finalize().1;
+
+    let identities = identities.into_iter();
+    let signing_keys = signing_keys.into_iter();
+    let group_keys = group_keys.into_iter();
+    debug_assert_eq!(identities.len(), signing_keys.len());
+
+    let mut hasher = Sha256::default();
+    hasher
+        .update(DOMAIN)
+        .update(&[VERSION])
+        .update(suite_digest.as_ref())
+        .update(&(identities.len() as u64).to_be_bytes());
+    for (identity, key) in identities.zip(signing_keys) {
+        let identity = identity.as_ref();
+        let key = key.as_ref();
+        hasher
+            .update(&(identity.len() as u64).to_be_bytes())
+            .update(identity)
+            .update(&(key.len() as u64).to_be_bytes())
+            .update(key);
+    }
+    hasher.update(&(group_keys.len() as u64).to_be_bytes());
+    for group in group_keys {
+        let group = group.as_ref();
+        hasher
+            .update(&(group.len() as u64).to_be_bytes())
+            .update(group);
+    }
+    hasher.finalize().1
+}
+
 /// Multimmit's signing and verification for one epoch over the suite `S`.
 ///
 /// A [`Generic`] holds one scheme per role (see [`Scheme`]) and the epoch [`Parameters`] it
@@ -169,6 +224,7 @@ pub struct Generic<S: Scheme> {
     ordinary: S::Ordinary,
     da: Role<S::Da, S::DaVerifier>,
     nullify: Role<S::Nullify, S::NullifyVerifier>,
+    suite_keys: RoleDigest,
 }
 
 impl<S: Scheme> fmt::Debug for Generic<S> {
@@ -184,6 +240,21 @@ impl<S: Scheme> fmt::Debug for Generic<S> {
 }
 
 impl<S: Scheme> Generic<S> {
+    /// For roles that all use the participant identity as their public key.
+    pub(crate) fn from_identities(
+        parameters: &Arc<Parameters>,
+        ordinary: S::Ordinary,
+        da: S::Da,
+        nullify: S::Nullify,
+    ) -> Result<Self, Error> {
+        let suite_keys = commit_suite_keys::<S, _, _, _>(
+            ordinary.participants().iter(),
+            ordinary.participants().iter(),
+            core::iter::empty::<&[u8]>(),
+        );
+        Self::new(parameters, ordinary, da, nullify, suite_keys)
+    }
+
     /// Combines one scheme per role into a Multimmit scheme for the epoch `parameters`.
     ///
     /// All roles must be constructed under `parameters`'s namespace over the same ordered
@@ -191,11 +262,16 @@ impl<S: Scheme> Generic<S> {
     /// set does not match the committee size, when the epoch runs payment chains
     /// ([`Parameters::payments`]) over DA certificates that do not reveal their signers, or when
     /// the roles disagree on whether and where the local participant signs.
+    ///
+    /// Custom suites must bind their protocol identifier, ordered participant
+    /// identities, signing keys and any threshold group keys in `suite_keys`.
+    /// Signers and verifiers must compute the same commitment.
     pub fn new(
         parameters: &Arc<Parameters>,
         ordinary: S::Ordinary,
         da: S::Da,
         nullify: S::Nullify,
+        suite_keys: RoleDigest,
     ) -> Result<Self, Error> {
         Self::validate(parameters, &ordinary)?;
         let signer = |membership: Option<Membership>| membership.and_then(|m| m.signer());
@@ -208,15 +284,17 @@ impl<S: Scheme> Generic<S> {
             ordinary,
             da: Role::Full(da),
             nullify: Role::Full(nullify),
+            suite_keys,
         })
     }
 
     /// Combines a public roster with verifiers for complete certificates only.
-    pub(super) fn certificates_only(
+    pub(super) fn certificates_only_committed(
         parameters: &Arc<Parameters>,
         ordinary: S::Ordinary,
         da: S::DaVerifier,
         nullify: S::NullifyVerifier,
+        suite_keys: RoleDigest,
     ) -> Result<Self, Error> {
         Self::validate(parameters, &ordinary)?;
         if ordinary.me().and_then(|m| m.signer()).is_some() {
@@ -227,7 +305,13 @@ impl<S: Scheme> Generic<S> {
             ordinary,
             da: Role::Certificates(da),
             nullify: Role::Certificates(nullify),
+            suite_keys,
         })
+    }
+
+    /// Returns the canonical commitment to this suite identifier and its committee public keys.
+    pub const fn suite_keys_commitment(&self) -> RoleDigest {
+        self.suite_keys
     }
 
     fn validate(parameters: &Parameters, ordinary: &S::Ordinary) -> Result<(), Error> {
@@ -246,8 +330,8 @@ impl<S: Scheme> Generic<S> {
         Ok(())
     }
 
-    /// Rebind after selecting the initial tips, or changing a test leader schedule.
-    #[cfg(any(test, feature = "mocks", not(target_arch = "wasm32")))]
+    /// Rebind after changing a test leader schedule.
+    #[cfg(any(test, feature = "mocks"))]
     pub(crate) fn with_parameters(mut self, parameters: Arc<Parameters>) -> Self {
         debug_assert!(
             self.parameters.epoch() == parameters.epoch()
@@ -372,15 +456,14 @@ impl<S: Scheme> Generic<S> {
         if header.context().reference().is_some() != payment {
             return Err(Error::Transcript);
         }
-        if let Some(origin) = header.context().origin()
-            && (self.parameters.payment_chain(header.chain())
-                || self
-                    .parameters
-                    .origins(header.chain())
-                    .binary_search(&origin)
-                    .is_err())
-        {
-            return Err(Error::Transcript);
+        if let Some((origin_epoch, _)) = header.context().origin() {
+            let since = self.parameters.chain_since(header.chain());
+            if self.parameters.payment_chain(header.chain())
+                || origin_epoch < since
+                || origin_epoch >= self.parameters.epoch()
+            {
+                return Err(Error::Transcript);
+            }
         }
         Ok(())
     }

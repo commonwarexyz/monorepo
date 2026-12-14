@@ -1,23 +1,25 @@
 //! Authenticated candidate logs and their selection.
 
+use super::{Checkpoint, cut::PaymentCut};
 use crate::{
     Epochable, Viewable,
     multimmit::{
-        config::{Parameters, Protocol},
+        config::{EpochState, Parameters, Protocol},
         scheme::{Generic, Scheme},
         types::{
             Anchor, BlockRef, CertificateId, ChainId, EpochGenesis, Lqc, TransactionBlockHeader,
         },
     },
-    types::Epoch,
+    types::{Epoch, Participant},
 };
 use bytes::Bytes;
 use commonware_codec::Encode;
 use commonware_cryptography::{Digest, Hasher};
 use commonware_parallel::Strategy;
+use core::{fmt, future::Future};
 use rand_core::CryptoRng;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
 
@@ -45,50 +47,165 @@ pub enum Error {
     Conflict,
 }
 
+/// Compact range of selected payment blocks above the frozen prefix on one chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TailRange<D: Digest> {
+    floor: BlockRef<D>,
+    tip: BlockRef<D>,
+}
+
+impl<D: Digest> TailRange<D> {
+    /// Creates a non-empty tail range above `floor` ending at `tip`.
+    pub(crate) fn new(floor: BlockRef<D>, tip: BlockRef<D>) -> Option<Self> {
+        if floor.chain() != tip.chain() || tip.height() <= floor.height() {
+            return None;
+        }
+        Some(Self { floor, tip })
+    }
+
+    /// Producer chain carrying this tail segment.
+    pub const fn chain(&self) -> ChainId {
+        self.floor.chain()
+    }
+
+    /// Last block already included in the frozen prefix on this chain.
+    pub const fn floor(&self) -> BlockRef<D> {
+        self.floor
+    }
+
+    /// Highest selected payment block on this chain.
+    pub const fn tip(&self) -> BlockRef<D> {
+        self.tip
+    }
+
+    /// Exact number of selected payment blocks on this chain.
+    pub const fn blocks(&self) -> u64 {
+        self.tip.height().get() - self.floor.height().get()
+    }
+}
+
+/// Authenticated previous participation for every member of a successor committee.
+///
+/// The orchestrator must explicitly account for every member of the successor roster:
+/// - Any member present in the immediate predecessor epoch (`epoch - 1`) has mandatory prior
+///   participation `Some(epoch - 1)`.
+/// - Any member absent from `epoch - 1` must be explicitly declared as either fresh (`None`) or
+///   returning from an earlier epoch (`Some(earlier)` with `earlier < epoch - 1`).
+///
+/// Verification fails closed if an absent member is omitted or if any immediate predecessor
+/// member is misdeclared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PriorParticipation {
+    /// Every member of the successor committee participated in the immediate predecessor epoch
+    /// (`epoch - 1`). Fails closed if any successor member was absent from `epoch - 1`.
+    ImmediatePredecessor,
+    /// Explicit previous participation epoch for every successor committee member, in roster
+    /// order (length must equal the successor committee size).
+    Explicit(Vec<Option<Epoch>>),
+}
+
+impl PriorParticipation {
+    /// Explicitly declares every member of a `participants`-sized committee as fresh (never
+    /// participated in any prior epoch). Fails closed if any member was in `epoch - 1`.
+    pub fn fresh(participants: usize) -> Self {
+        Self::Explicit(vec![None; participants])
+    }
+
+    /// Starts from `Some(predecessor)` for every slot and applies explicit declarations for the
+    /// members absent from `predecessor`.
+    ///
+    /// Fails if any participant index is out of range, repeated, or declares an epoch `>= predecessor`.
+    /// Verification still fails closed if any non-overridden member was absent from `predecessor`
+    /// or any overridden member was present in `predecessor`.
+    pub fn with_returning(
+        participants: usize,
+        predecessor: Epoch,
+        non_predecessors: impl IntoIterator<Item = (Participant, Option<Epoch>)>,
+    ) -> Result<Self, Error> {
+        let mut epochs = vec![Some(predecessor); participants];
+        let mut seen = BTreeSet::new();
+        for (participant, prior) in non_predecessors {
+            let index = usize::from(participant);
+            if index >= participants
+                || !seen.insert(participant)
+                || prior.is_some_and(|epoch| epoch >= predecessor)
+            {
+                return Err(Error::Configuration);
+            }
+            epochs[index] = prior;
+        }
+        Ok(Self::Explicit(epochs))
+    }
+
+    fn resolve(
+        self,
+        participants: usize,
+        predecessor: Epoch,
+    ) -> Result<Arc<[Option<Epoch>]>, Error> {
+        match self {
+            Self::ImmediatePredecessor => Ok(vec![Some(predecessor); participants].into()),
+            Self::Explicit(epochs) => {
+                if epochs.len() != participants
+                    || epochs.iter().flatten().any(|&epoch| epoch > predecessor)
+                {
+                    return Err(Error::Configuration);
+                }
+                Ok(epochs.into())
+            }
+        }
+    }
+}
+
 /// A closing proof with its exact frozen prefix and deterministic payment tail.
 /// The tail follows the old committee's slot order even if producers later move.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate<D: Digest> {
     epoch: Epoch,
+    pub(crate) checkpoint: D,
     id: CertificateId<D>,
     proof: Bytes,
     pub(crate) proof_limit: usize,
     history: D,
     frozen: Vec<BlockRef<D>>,
-    tail: Vec<BlockRef<D>>,
     tips: Vec<BlockRef<D>>,
+    tail_len: u64,
+    embedded: BTreeMap<BlockRef<D>, BlockRef<D>>,
     payments: Vec<bool>,
     pub(crate) predecessor: Option<CertificateId<D>>,
-    pub(crate) last_seen: BTreeMap<Bytes, Epoch>,
+    /// Ordered roster identities of `epoch` (`O(roster)`).
+    pub(crate) participants: Vec<Bytes>,
+    /// Stable producer identity per chain in `epoch` (`O(chains)`).
     producers: Vec<Bytes>,
-    lineage: Vec<Vec<(Epoch, ChainId)>>,
+    /// Earliest epoch of uninterrupted production per chain in `epoch` (`O(chains)`).
+    since: Vec<Epoch>,
     through: u64,
 }
 
 impl<D: Digest> Candidate<D> {
-    /// Verify an exact closing quorum. Supply only the missing ancestors of certified
-    /// bases, keyed by their full identity. Voters supply the entire uncertified
-    /// suffix themselves. Work is bounded by the input and the epoch's report limits.
+    /// Begin verifying an exact closing quorum.
+    ///
+    /// Authenticates the L-QC, frozen prefix, and every embedded closing report
+    /// once, then advances the bounded payment cut through embedded report headers.
+    /// Supply any missing certified ancestors incrementally via the returned
+    /// [`CandidateVerifier`] without restarting verification or retaining the full
+    /// ancestry in memory.
     pub fn verify<H: Hasher<Digest = D>, S: Scheme>(
         protocol: &Protocol<D>,
         scheme: &Generic<S>,
         proof: &Lqc<S, D>,
-        ancestors: &BTreeMap<BlockRef<D>, TransactionBlockHeader<D>>,
         rng: &mut impl CryptoRng,
         strategy: &impl Strategy,
-    ) -> Result<Arc<Self>, Error> {
+    ) -> Result<CandidateVerifier<H>, Error> {
         let codec = protocol.codec_config();
-        if !protocol.matches_committee(scheme)
-            || !codec.closing(proof.view())
-            || proof.leader().predecessor() != protocol.predecessor()
-        {
+        if !codec.closing(proof.view()) || proof.leader().predecessor() != protocol.predecessor() {
             return Err(Error::Configuration);
         }
+        let checkpoint = Checkpoint::from_active(protocol, scheme)?.digest::<H>();
         let votes = scheme
             .authenticated_lqc_votes::<H>(rng, proof, strategy)
             .ok_or(Error::Proof)?;
         let id = proof.id::<H>();
-        let mut through = protocol.start_index();
+        let mut frozen_through = protocol.start_index();
         let mut frozen = Vec::with_capacity(codec.chains());
         let mut payments = Vec::with_capacity(codec.chains());
         for (entry, initial) in proof
@@ -108,81 +225,91 @@ impl<D: Digest> Candidate<D> {
             if delta == 0 && tip != initial {
                 return Err(Error::Proof);
             }
-            through = through.checked_add(delta).ok_or(Error::Overflow)?;
+            frozen_through = frozen_through.checked_add(delta).ok_or(Error::Overflow)?;
             frozen.push(*tip);
             payments.push(protocol.payment_chain(tip.chain()));
         }
 
         let mut verified = BTreeSet::new();
-        let mut paths = BTreeMap::new();
+        let mut embedded = BTreeMap::new();
         let mut coverage = BTreeMap::new();
         for (_, body) in votes.designated {
-            if !body.valid_phase(codec) {
-                return Err(Error::Proof);
-            }
-            let tops = scheme
-                .report_paths::<H>(rng, &body, strategy, &mut verified, |header| {
-                    paths.insert(header.block_ref::<H>(), header.parent_ref());
+            scheme
+                .visit_reports::<H>(rng, &body, strategy, &mut verified, |report, top| {
+                    let floor = frozen[top.chain().index()];
+                    if top.height() <= floor.height() {
+                        return;
+                    }
+                    // An inherited reference is terminal. Its signed suffix must
+                    // reach the frozen block without a single external lookup.
+                    if report.base().is_inherited()
+                        && !report
+                            .suffix()
+                            .iter()
+                            .any(|header| header.parent_ref() == floor)
+                    {
+                        return;
+                    }
+                    *coverage.entry(top).or_insert(0usize) += 1;
+                    let mut block = top;
+                    for header in report.suffix().iter().rev() {
+                        if block.height() <= floor.height() {
+                            break;
+                        }
+                        embedded.insert(block, header.parent_ref());
+                        block = header.parent_ref();
+                    }
+                    if block.height() > floor.height()
+                        && let Some(cert) = report.base().certificate()
+                    {
+                        embedded.insert(block, cert.header().parent_ref());
+                    }
                 })
                 .ok_or(Error::Proof)?;
-            for top in tops {
-                *coverage.entry(top).or_insert(0usize) += 1;
-            }
         }
         let threshold = codec.participants() - 3 * codec.max_faults();
-        let (tips, tail) = payment_cut(&frozen, threshold, paths, coverage, |block| {
-            let header = ancestors
-                .get(&block)
-                .ok_or_else(|| Error::MissingAncestor(block.encode()))?;
-            if header.block_ref::<H>() != block
-                || header.epoch() != proof.epoch()
-                || header.context().origin().is_some()
-            {
-                return Err(Error::Proof);
-            }
-            Ok(header.parent_ref())
-        })?;
-        through = through
-            .checked_add(tail.len() as u64)
-            .ok_or(Error::Overflow)?;
-        Ok(Arc::new(Self {
-            epoch: proof.epoch(),
-            id,
-            proof: proof.encode(),
-            proof_limit: codec
-                .max_artifact_bytes::<S, D>()
-                .ok_or(Error::Overflow)?
-                .get(),
-            history: proof.leader().history(),
-            frozen,
-            tail,
-            tips,
-            payments,
-            through,
-            producers: protocol
-                .producers()
-                .iter()
-                .map(|&i| {
-                    Bytes::copy_from_slice(
-                        scheme
-                            .participants()
-                            .get(usize::from(i))
-                            .expect("validated producer")
-                            .as_ref(),
-                    )
-                })
-                .collect(),
-            lineage: codec
-                .chain_ids()
-                .map(|chain| {
-                    let mut history = protocol.parameters().origins(chain).to_vec();
-                    history.push((protocol.epoch(), chain));
-                    history
-                })
-                .collect(),
-            predecessor: protocol.predecessor(),
-            last_seen: protocol.signer_epochs(scheme),
-        }))
+        let mut cut = PaymentCut::new(frozen.clone(), threshold, coverage)?;
+        cut.advance(&embedded)?;
+
+        let proof_limit = codec
+            .max_artifact_bytes::<S, D>()
+            .ok_or(Error::Overflow)?
+            .get();
+        let participants = scheme
+            .participants()
+            .iter()
+            .map(|key| Bytes::copy_from_slice(key.as_ref()))
+            .collect::<Vec<_>>();
+        let producers = protocol
+            .producers()
+            .iter()
+            .map(|&i| participants[usize::from(i)].clone())
+            .collect();
+        let since = codec
+            .chain_ids()
+            .map(|chain| protocol.parameters().chain_since(chain))
+            .collect();
+        Ok(CandidateVerifier {
+            candidate: Self {
+                epoch: proof.epoch(),
+                checkpoint,
+                id,
+                proof: proof.encode(),
+                proof_limit,
+                history: proof.leader().history(),
+                frozen,
+                payments,
+                predecessor: protocol.predecessor(),
+                participants,
+                producers,
+                since,
+                through: frozen_through,
+                embedded,
+                tips: Vec::new(),
+                tail_len: 0,
+            },
+            cut,
+        })
     }
 
     /// Epoch completed by this candidate.
@@ -205,9 +332,21 @@ impl<D: Digest> Candidate<D> {
     pub fn frozen(&self) -> &[BlockRef<D>] {
         &self.frozen
     }
-    /// Additional payment blocks in delivery order.
-    pub fn tail(&self) -> &[BlockRef<D>] {
-        &self.tail
+    /// Total number of additional payment blocks selected above [`Self::frozen`].
+    pub const fn tail_len(&self) -> u64 {
+        self.tail_len
+    }
+    /// Non-empty payment tail ranges in old committee slot order.
+    pub fn tail_ranges(&self) -> impl DoubleEndedIterator<Item = TailRange<D>> + '_ {
+        self.frozen
+            .iter()
+            .zip(&self.tips)
+            .filter_map(|(&floor, &tip)| TailRange::new(floor, tip))
+    }
+    /// Verified parent link for a block whose header was embedded in the closing L-QC reports.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn embedded_parent(&self, block: &BlockRef<D>) -> Option<BlockRef<D>> {
+        self.embedded.get(block).copied()
     }
     /// Last cumulative index, including the payment tail.
     pub const fn through(&self) -> u64 {
@@ -219,6 +358,114 @@ impl<D: Digest> Candidate<D> {
     }
 }
 
+/// Resumable, bounded-memory verifier for a closing L-QC's payment cut.
+///
+/// The verifier retains only a sparse descending frontier of size
+/// `O(committee * payment_chains)` plus the headers already embedded inside the
+/// closing proof. Supply each requested ancestor via [`Self::supply`] (or use
+/// [`Self::resolve`] / [`Self::resolve_async`]) until [`Self::wants`] returns
+/// `None`, then call [`Self::finish`].
+pub struct CandidateVerifier<H: Hasher> {
+    // Private until finish installs the verified tips and cumulative index.
+    candidate: Candidate<H::Digest>,
+    cut: PaymentCut<H::Digest>,
+}
+
+impl<H: Hasher> fmt::Debug for CandidateVerifier<H> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CandidateVerifier")
+            .field("epoch", &self.candidate.epoch)
+            .field("id", &self.candidate.id)
+            .field("wants", &self.wants())
+            .finish()
+    }
+}
+
+impl<H: Hasher> CandidateVerifier<H> {
+    /// Returns the next certified ancestor block whose header must be supplied,
+    /// or `None` when the payment cut is ready for [`Self::finish`] (or has failed).
+    pub const fn wants(&self) -> Option<BlockRef<H::Digest>> {
+        self.cut.wants()
+    }
+
+    /// Supply the header for the exact block currently requested by [`Self::wants`].
+    ///
+    /// Validates the header's canonical digest, chain, height, epoch, and native
+    /// payment evidence before advancing. An invalid header returns
+    /// `Err(Error::Proof)` without modifying verifier state, so the caller can
+    /// retry with another source.
+    pub fn supply(&mut self, header: &TransactionBlockHeader<H::Digest>) -> Result<(), Error> {
+        if let Some(error) = self.cut.failed() {
+            return Err(error);
+        }
+        let wanted = self.cut.wants().ok_or(Error::Configuration)?;
+        if !self.valid_payment_header(wanted, header) {
+            return Err(Error::Proof);
+        }
+        self.cut
+            .supply_parent(header.parent_ref(), &self.candidate.embedded)
+    }
+
+    /// Complete verification and return the compact [`Candidate`].
+    ///
+    /// Returns `Err(Error::MissingAncestor(_))` if [`Self::wants`] is still `Some`.
+    pub fn finish(self) -> Result<Arc<Candidate<H::Digest>>, Error> {
+        let cut = self.cut.finish()?;
+        let mut candidate = self.candidate;
+        candidate.through = candidate
+            .through
+            .checked_add(cut.tail_len)
+            .ok_or(Error::Overflow)?;
+        candidate.tips = cut.tips;
+        candidate.tail_len = cut.tail_len;
+        candidate
+            .embedded
+            .retain(|block, _| block.height() <= candidate.tips[block.chain().index()].height());
+        Ok(Arc::new(candidate))
+    }
+
+    /// Drive verification to completion using a synchronous ancestor lookup.
+    pub fn resolve<F>(mut self, mut fetch: F) -> Result<Arc<Candidate<H::Digest>>, Error>
+    where
+        F: FnMut(BlockRef<H::Digest>) -> Result<TransactionBlockHeader<H::Digest>, Error>,
+    {
+        while let Some(block) = self.wants() {
+            let header = fetch(block)?;
+            self.supply(&header)?;
+        }
+        self.finish()
+    }
+
+    /// Drive verification to completion using a bounded asynchronous ancestor fetch.
+    pub async fn resolve_async<F, Fut, E>(
+        mut self,
+        mut fetch: F,
+    ) -> Result<Arc<Candidate<H::Digest>>, E>
+    where
+        F: FnMut(BlockRef<H::Digest>) -> Fut,
+        Fut: Future<Output = Result<TransactionBlockHeader<H::Digest>, E>>,
+        E: From<Error>,
+    {
+        while let Some(block) = self.wants() {
+            let header = fetch(block).await?;
+            self.supply(&header)?;
+        }
+        Ok(self.finish()?)
+    }
+
+    fn valid_payment_header(
+        &self,
+        expected: BlockRef<H::Digest>,
+        header: &TransactionBlockHeader<H::Digest>,
+    ) -> bool {
+        self.candidate.payments.get(expected.chain().index()) == Some(&true)
+            && header.block_ref::<H>() == expected
+            && header.epoch() == self.candidate.epoch
+            && header.context().origin().is_none()
+            && header.context().reference().is_some()
+    }
+}
+
 /// The exact predecessor log selected by a successor L-QC.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selected<D: Digest> {
@@ -226,6 +473,7 @@ pub struct Selected<D: Digest> {
     witness: Bytes,
     parameters: Arc<Parameters>,
     genesis: EpochGenesis<D>,
+    checkpoint: Checkpoint<D>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) witness_limit: usize,
 }
@@ -247,18 +495,35 @@ impl<D: Digest> Selected<D> {
         if successor.predecessor().is_some_and(|chosen| chosen != id) {
             return Err(Error::Conflict);
         }
-        let candidate = successor.candidate(id).ok_or(Error::Missing)?;
+        let EpochState::Opening(opening) = &successor.state else {
+            return Err(Error::Missing);
+        };
+        let (candidate, genesis) = opening.prepared.get(&id).ok_or(Error::Missing)?;
         scheme
             .verify_standalone_lqc::<H>(rng, proof, strategy)
             .ok_or(Error::Proof)?;
-        let genesis = successor.opening.as_ref().ok_or(Error::Missing)?.prepared[&id]
-            .1
-            .clone();
+        let identities = scheme
+            .participants()
+            .iter()
+            .map(|identity| Bytes::copy_from_slice(identity.as_ref()))
+            .collect();
+        let checkpoint = Checkpoint::new_checked(
+            Bytes::copy_from_slice(successor.namespace()),
+            successor.parameters().profile_commitment(),
+            scheme.suite_keys_commitment(),
+            identities,
+            Some(id),
+            genesis.clone(),
+            candidate.through(),
+            opening.since.to_vec(),
+            opening.last_participation.to_vec(),
+        )?;
         Ok(Self {
             candidate: candidate.clone(),
             witness: proof.encode(),
-            parameters: successor.parameters_for(&genesis),
-            genesis,
+            parameters: Arc::clone(successor.parameters()),
+            genesis: genesis.clone(),
+            checkpoint,
             #[cfg(not(target_arch = "wasm32"))]
             witness_limit: successor
                 .codec_config()
@@ -272,9 +537,15 @@ impl<D: Digest> Selected<D> {
     pub const fn candidate(&self) -> &Arc<Candidate<D>> {
         &self.candidate
     }
+
     /// The original successor proof of selection.
     pub const fn witness(&self) -> &Bytes {
         &self.witness
+    }
+
+    /// The bounded trusted checkpoint representing the adopted successor epoch.
+    pub const fn checkpoint(&self) -> &Checkpoint<D> {
+        &self.checkpoint
     }
 }
 
@@ -284,12 +555,13 @@ type Prepared<D> = (Arc<Candidate<D>>, EpochGenesis<D>);
 /// The application has attested local possession for every entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Opening<D: Digest> {
-    prepared: BTreeMap<CertificateId<D>, Prepared<D>>,
-    preferred: CertificateId<D>,
-    selected: Option<CertificateId<D>>,
+    pub(crate) prepared: BTreeMap<CertificateId<D>, Prepared<D>>,
+    pub(crate) preferred: CertificateId<D>,
     pub(crate) sources: Vec<Option<ChainId>>,
+    pub(crate) since: Arc<[Epoch]>,
+    pub(crate) last_participation: Arc<[Option<Epoch>]>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) imported: Option<Arc<super::Sealed<D>>>,
+    pub(crate) imported: Option<Arc<super::seal::Transfer<D>>>,
 }
 
 impl<D: Digest> Opening<D> {
@@ -297,84 +569,122 @@ impl<D: Digest> Opening<D> {
         &self.prepared[&self.preferred].1
     }
 
-    pub const fn selected(&self) -> Option<CertificateId<D>> {
-        self.selected
-    }
-
     pub fn candidate(&self, id: CertificateId<D>) -> Option<&Arc<Candidate<D>>> {
         self.prepared.get(&id).map(|(candidate, _)| candidate)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn genesis(&self, id: CertificateId<D>) -> Option<&EpochGenesis<D>> {
+        self.prepared.get(&id).map(|(_, genesis)| genesis)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn bases(&self) -> impl Iterator<Item = &EpochGenesis<D>> {
         self.prepared.values().map(|(_, genesis)| genesis)
     }
 }
 
-impl<D: Digest> Protocol<D> {
-    fn signer_epochs<S: Scheme>(&self, scheme: &Generic<S>) -> BTreeMap<Bytes, Epoch> {
-        let mut epochs = self
-            .predecessor()
-            .and_then(|id| self.candidate(id))
-            .map(|c| c.last_seen.clone())
-            .unwrap_or_default();
-        for signer in scheme.participants().iter() {
-            epochs.insert(Bytes::copy_from_slice(signer.as_ref()), self.epoch());
-        }
-        epochs
-    }
+/// Active epoch state bound to an immutable checkpoint, with no orphan opening candidates
+/// or selection witness retained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Adopted<D: Digest> {
+    pub(crate) checkpoint: Arc<Checkpoint<D>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) imported: Option<Arc<super::seal::Transfer<D>>>,
+}
 
-    /// Producer identity, unlike a committee slot, survives reordering.
-    pub(crate) fn matches_committee<S: Scheme>(&self, scheme: &Generic<S>) -> bool {
+impl<D: Digest> Protocol<D> {
+    /// Checks whether `scheme` matches this protocol parameters, suite, ordered identities,
+    /// producer continuity, and authenticated prior participation.
+    pub fn matches_committee<S: Scheme>(&self, scheme: &Generic<S>) -> bool {
         if self.parameters() != scheme.parameters() || !self.parameters().fits_suite::<S, D>() {
             return false;
         }
-        let Some(opening) = &self.opening else {
-            return true;
-        };
-        let prior = &opening.prepared[&opening.preferred].0;
-        self.producers()
-            .iter()
-            .zip(&opening.sources)
-            .all(|(&participant, source)| {
-                let Some(name) = scheme.participants().get(usize::from(participant)) else {
-                    return false;
-                };
-                prior
+        match &self.state {
+            EpochState::Root => true,
+            EpochState::Opening(opening) => {
+                let prior = &opening.prepared[&opening.preferred].0;
+                let previous_slots = prior
                     .producers
                     .iter()
-                    .position(|p| p.as_ref() == name.as_ref())
-                    == source.map(ChainId::index)
-            })
+                    .enumerate()
+                    .map(|(i, key)| (key.as_ref(), i))
+                    .collect::<BTreeMap<_, _>>();
+                let producers_match =
+                    self.producers()
+                        .iter()
+                        .zip(&opening.sources)
+                        .all(|(&participant, source)| {
+                            let Some(name) = scheme.participants().get(usize::from(participant))
+                            else {
+                                return false;
+                            };
+                            previous_slots.get(name.as_ref()).copied() == source.map(ChainId::index)
+                        });
+                if !producers_match {
+                    return false;
+                }
+                let prev_roster: HashSet<&[u8]> =
+                    prior.participants.iter().map(Bytes::as_ref).collect();
+                let prev_epoch = prior.epoch;
+                scheme
+                    .participants()
+                    .iter()
+                    .zip(opening.last_participation.iter())
+                    .all(|(identity, &declared)| {
+                        let in_prev = prev_roster.contains(identity.as_ref());
+                        match (in_prev, declared) {
+                            (true, Some(epoch)) => epoch == prev_epoch,
+                            (false, None) => true,
+                            (false, Some(epoch)) => epoch < prev_epoch,
+                            (true, None) => false,
+                        }
+                    })
+            }
+            EpochState::Adopted(adopted) => adopted.checkpoint.matches_scheme(scheme),
+        }
     }
 
-    /// Return the old coordinates allowed to authenticate this producer.
-    pub(crate) fn lineage(&self, chain: ChainId) -> &[(Epoch, ChainId)] {
-        let Some(opening) = &self.opening else {
-            return &[];
-        };
-        let Some(old) = opening.sources[chain.index()] else {
-            return &[];
-        };
-        &opening.prepared[&opening.preferred].0.lineage[old.index()]
+    /// Returns the stable producer identity of `chain` if known from opening continuity
+    /// or the adopted checkpoint.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn continuous_producer_identity(&self, chain: ChainId) -> Option<&[u8]> {
+        match &self.state {
+            EpochState::Root => None,
+            EpochState::Opening(opening) => {
+                let old = (*opening.sources.get(chain.index())?)?;
+                let prior = &opening.prepared[&opening.preferred].0;
+                prior.producers.get(old.index()).map(Bytes::as_ref)
+            }
+            EpochState::Adopted(adopted) => {
+                let producer = self.producer(chain)?;
+                adopted
+                    .checkpoint
+                    .identities()
+                    .get(usize::from(producer))
+                    .map(Bytes::as_ref)
+            }
+        }
     }
 
     /// Prepare one successor execution. The first candidate is the local proposal
     /// preference. All candidates share one set of signing slots.
     ///
-    /// Supply the authenticated producer mapping in successor slot order. A new
-    /// producer has no source. As with application block validation, `holds` is a
-    /// custody promise: return true only after verifying and durably acquiring
-    /// the entire log and all boundary data named by that exact proof. Before
-    /// serving another candidate, acquire it and reopen with the expanded set
-    /// under the same epoch partition. Never reset voting state.
+    /// Supply the authenticated producer mapping in successor slot order (a new producer has no
+    /// source) and the authenticated [`PriorParticipation`] of every successor committee member.
+    /// As with application block validation, `holds` is a custody promise: return true only after
+    /// verifying and durably acquiring the entire log and all boundary data named by that exact
+    /// proof. Before serving another candidate, acquire it and reopen with the expanded set under
+    /// the same epoch partition. Never reset voting state.
     pub fn open_successor(
         self,
         sources: &[Option<ChainId>],
+        prior: PriorParticipation,
         candidates: &[Arc<Candidate<D>>],
         holds: impl FnMut(&Candidate<D>) -> bool,
     ) -> Result<Self, Error> {
         let first = candidates.first().ok_or(Error::Missing)?;
-        if self.opening.is_some()
+        if !matches!(self.state, EpochState::Root)
             || candidates.len() > self.codec_config().participants()
             || sources.len() != self.codec_config().chains()
             || first.epoch.get().checked_add(1) != Some(self.epoch().get())
@@ -382,16 +692,29 @@ impl<D: Digest> Protocol<D> {
             return Err(Error::Configuration);
         }
         let mut used = BTreeSet::new();
-        for source in sources.iter().flatten() {
-            if !used.insert(*source) {
-                return Err(Error::Configuration);
+        let mut since = Vec::with_capacity(sources.len());
+        for source in sources {
+            match source {
+                Some(old) => {
+                    if !used.insert(*old) {
+                        return Err(Error::Configuration);
+                    }
+                    let origin = *first.since.get(old.index()).ok_or(Error::Configuration)?;
+                    if origin > first.epoch {
+                        return Err(Error::Configuration);
+                    }
+                    since.push(origin);
+                }
+                None => since.push(self.epoch()),
             }
         }
+        let last_participation = prior.resolve(self.codec_config().participants(), first.epoch)?;
         let opening = Opening {
             prepared: BTreeMap::new(),
             preferred: first.id,
-            selected: None,
             sources: sources.to_vec(),
+            since: since.into(),
+            last_participation,
             #[cfg(not(target_arch = "wasm32"))]
             imported: None,
         };
@@ -405,8 +728,11 @@ impl<D: Digest> Protocol<D> {
         candidates: &[Arc<Candidate<D>>],
         holds: impl FnMut(&Candidate<D>) -> bool,
     ) -> Result<Self, Error> {
-        let prior = self.opening.take().ok_or(Error::Configuration)?;
-        if prior.selected.is_some() || candidates.len() > self.codec_config().participants() {
+        let prior = match std::mem::replace(&mut self.state, EpochState::Root) {
+            EpochState::Opening(opening) => opening,
+            EpochState::Root | EpochState::Adopted(_) => return Err(Error::Configuration),
+        };
+        if candidates.len() > self.codec_config().participants() {
             return Err(Error::Configuration);
         }
         let first = prior.prepared[&prior.preferred].0.clone();
@@ -429,12 +755,13 @@ impl<D: Digest> Protocol<D> {
             }
             if opening.prepared.len() >= self.codec_config().participants()
                 || candidate.epoch != first.epoch
+                || candidate.checkpoint != first.checkpoint
                 || candidate.predecessor != first.predecessor
                 || candidate.frozen != first.frozen
                 || candidate.payments != first.payments
-                || candidate.last_seen != first.last_seen
+                || candidate.participants != first.participants
                 || candidate.producers != first.producers
-                || candidate.lineage != first.lineage
+                || candidate.since != first.since
             {
                 return Err(Error::Configuration);
             }
@@ -458,71 +785,41 @@ impl<D: Digest> Protocol<D> {
                 .prepared
                 .insert(candidate.id, (candidate.clone(), genesis));
         }
-        Ok(self.begin(opening))
+        Ok(self.begin_opening(opening))
     }
 
-    /// Activate the chosen log after durably recording its selection. Reopen
+    /// Activate the chosen log after durably recording its selection, discarding all orphan
+    /// opening candidates and binding the active protocol to the adopted checkpoint. Reopen
     /// the same epoch journal with this descriptor before enabling data work.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn adopt(self, selected: &Selected<D>) -> Result<Self, Error> {
-        let mut opening = self.opening.as_deref().ok_or(Error::Configuration)?.clone();
-        let id = selected.candidate.id;
-        if self.parameters_for(&selected.genesis) != selected.parameters
-            || opening.candidate(id) != Some(&selected.candidate)
-            || opening.prepared[&id].1 != selected.genesis
-            || opening.selected.is_some_and(|old| old != id)
-        {
-            return Err(Error::Conflict);
-        }
-        opening.preferred = id;
-        opening.selected = Some(id);
-        Ok(self.begin(opening))
-    }
-}
-
-type Paths<D> = BTreeMap<BlockRef<D>, BlockRef<D>>;
-type Cut<D> = (Vec<BlockRef<D>>, Vec<BlockRef<D>>);
-
-/// Count one vote for every ancestor of a report top, regardless of the
-/// distance between its certified base and the emitted prefix.
-pub(crate) fn payment_cut<D: Digest>(
-    frozen: &[BlockRef<D>],
-    threshold: usize,
-    mut paths: Paths<D>,
-    mut coverage: BTreeMap<BlockRef<D>, usize>,
-    mut fetch: impl FnMut(BlockRef<D>) -> Result<BlockRef<D>, Error>,
-) -> Result<Cut<D>, Error> {
-    // Descendants sort after parents on each chain. Pass the accumulated
-    // signer count down each edge once, including the shared suffix of
-    // paths whose bases were at different heights.
-
-    let mut supported = BTreeMap::new();
-    while let Some((block, count)) = coverage.pop_last() {
-        let i = block.chain().index();
-        let floor = frozen[i];
-        if block.height() <= floor.height() {
-            continue;
-        }
-        let parent = match paths.remove(&block) {
-            Some(parent) => parent,
-            None => fetch(block)?,
-        };
-        // Two qualifying siblings would require more than n - f reports.
-        if count >= threshold && supported.insert(parent, block).is_some() {
-            return Err(Error::Conflict);
-        }
-        *coverage.entry(parent).or_default() += count;
-    }
-    // A report can cover a fork below the emitted tip. Only descendants
-    // of the exact emitted block can become part of the completed log.
-    let mut tips = frozen.to_vec();
-    let mut tail = Vec::new();
-    for tip in &mut tips {
-        while let Some(child) = supported.remove(tip) {
-            tail.push(child);
-            *tip = child;
+        match &self.state {
+            EpochState::Root => Err(Error::Configuration),
+            EpochState::Adopted(existing) => {
+                if existing.checkpoint.as_ref() == &selected.checkpoint {
+                    Ok(self)
+                } else {
+                    Err(Error::Conflict)
+                }
+            }
+            EpochState::Opening(opening) => {
+                let id = selected.candidate.id;
+                if self.parameters() != &selected.parameters
+                    || opening.candidate(id) != Some(&selected.candidate)
+                    || opening.prepared[&id].1 != selected.genesis
+                    || selected.checkpoint.predecessor() != Some(id)
+                    || selected.checkpoint.genesis() != &selected.genesis
+                    || selected.checkpoint.start_index() != selected.candidate.through()
+                    || selected.checkpoint.profile() != self.parameters().profile_commitment()
+                    || selected.checkpoint.since() != opening.since.as_ref()
+                    || selected.checkpoint.last_participation()
+                        != opening.last_participation.as_ref()
+                {
+                    return Err(Error::Conflict);
+                }
+                let imported = opening.imported.clone();
+                Ok(self.begin_adopted(selected.checkpoint.clone(), imported))
+            }
         }
     }
-
-    Ok((tips, tail))
 }

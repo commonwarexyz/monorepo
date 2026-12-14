@@ -3,18 +3,22 @@
 #[cfg(test)]
 use super::SignEffect;
 use super::{
-    Cursor, DurableState, EffectId, OutboxEntry, ReplayError, SignRequest, TransitionReason,
+    Cursor, DurableState, EffectId, OrdinaryCarry, OutboxEntry, ProducedCarry, ReplayError,
+    SignRequest, TransitionReason,
 };
+#[cfg(test)]
+use crate::multimmit::types::ArtifactId;
 use crate::{
     Epochable, Viewable,
     multimmit::{
         config::{Profile, Role},
         machine::view::{ViewSlotSnapshot, ViewStance, ViewTransition},
         scheme::Scheme,
-        types::{Artifact, ArtifactId, ArtifactKind, BlockRef},
+        types::{Artifact, ArtifactKind, BlockRef},
     },
     types::{Epoch, Height, View},
 };
+use commonware_codec::EncodeSize as _;
 use commonware_cryptography::{Digest, Hasher};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -47,7 +51,76 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         self.epoch
     }
 
+    /// Returns whether this snapshot represents opening-only successor consensus with no data
+    /// activity.
+    #[cfg(test)]
+    pub(crate) const fn is_opening_only(&self) -> bool {
+        self.state.opening_only
+    }
+
+    /// Returns the durable carry ledger of current-epoch ordinary choices above the safe ordered
+    /// floor.
+    ///
+    /// `epoch/seal.rs` seeds its current-epoch export from this accessor after replaying any
+    /// remaining journal suffix through `storage/recovery.rs::replay_journal`.
+    pub(crate) const fn ordinary_carry(&self) -> &OrdinaryCarry<S, D> {
+        &self.state.carry
+    }
+
+    /// Rebases an opening-only snapshot onto `profile`'s genesis tips without discarding its
+    /// consensus state or requiring a full journal replay from zero.
+    ///
+    /// Returns `self` unchanged for non-opening snapshots (including real post-adoption state).
+    /// Fails closed if `opening_only` is set on a non-successor epoch or alongside any data-plane
+    /// activity, shifted DA frontier, or shifted producer height.
+    pub(crate) fn rebase_opening<H: Hasher<Digest = D>>(
+        mut self,
+        profile: &Profile<H::Digest>,
+    ) -> Result<Self, ReplayError> {
+        if !self.state.opening_only {
+            return Ok(self);
+        }
+        if self.epoch != profile.protocol().epoch() || self.role != profile.role() {
+            return Err(ReplayError::Context);
+        }
+        if !profile.protocol().codec_config().successor || self.state.has_data_activity() {
+            return Err(invalid(SnapshotReason::OpeningState));
+        }
+        let chains = profile.codec().chains();
+        if self.state.certified_tips.len() != chains
+            || self.state.da_safety_heights.len() != chains
+            || self
+                .state
+                .certified_tips
+                .iter()
+                .zip(&self.state.da_safety_heights)
+                .enumerate()
+                .any(|(chain, (tip, safe))| tip.chain().index() != chain || *safe != tip.height())
+        {
+            return Err(invalid(SnapshotReason::OpeningState));
+        }
+        let expected_produced = match self.role {
+            Role::Validator(participant) => profile
+                .protocol()
+                .producer_chain(participant)
+                .map_or_else(Height::zero, |chain| {
+                    self.state.certified_tips[chain.index()].height()
+                }),
+            Role::Observer => Height::zero(),
+        };
+        if self.state.produced_height != expected_produced {
+            return Err(invalid(SnapshotReason::OpeningState));
+        }
+        let genesis = profile.protocol().genesis().tips();
+        self.state.certified_tips = genesis.to_vec();
+        self.state.da_safety_heights = genesis.iter().map(BlockRef::height).collect();
+        self.state.produced_height = initial_produced_height(self.role, profile);
+        self.state.opening_only = profile.protocol().opening();
+        Ok(self)
+    }
+
     /// Returns the greatest genesis or witnessed DA certificate on every producer chain.
+    #[cfg(test)]
     pub(crate) fn certified_tips(&self) -> &[BlockRef<D>] {
         &self.state.certified_tips
     }
@@ -74,6 +147,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
     }
 
     /// Returns locally created artifacts retained independently of publication lifetime.
+    #[cfg(test)]
     pub(crate) const fn local_artifacts(&self) -> &BTreeMap<ArtifactId<D>, Arc<Artifact<S, D>>> {
         &self.state.local
     }
@@ -82,12 +156,17 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
     ///
     /// Locally created artifacts are only part of the set: certificates this node forwarded, the
     /// proofs it exited views with, the artifacts its outbox publishes (including a proposal's
-    /// block and parent), and the blocks and parents its signing reservations reference are
-    /// equally relevant to recovery validation.
+    /// block and parent), the blocks and parents its signing reservations reference, and native
+    /// signed producer envelopes in the carry ledger are equally relevant to recovery validation.
     pub(crate) fn retained_artifacts(&self) -> impl Iterator<Item = Arc<Artifact<S, D>>> {
         let mut artifacts = Vec::new();
         self.state
             .visit_retained(|_, retained| artifacts.push(retained.to_artifact()));
+        for entry in self.state.carry.produced.values() {
+            if let Some(block) = entry.signed() {
+                artifacts.push(Arc::new(Artifact::TransactionBlock(block.clone())));
+            }
+        }
         artifacts.into_iter()
     }
 
@@ -102,6 +181,16 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         self
     }
 
+    /// Replaces one produced carry entry for testing signature verification on recovery.
+    #[cfg(test)]
+    pub(crate) fn replace_carry_produced_for_test(
+        &mut self,
+        height: Height,
+        entry: ProducedCarry<S, D>,
+    ) {
+        self.state.carry.produced.insert(height, entry);
+    }
+
     /// Validates the snapshot against `profile` and derives its view projection.
     pub(crate) fn validate<H: Hasher<Digest = D>>(
         &self,
@@ -113,6 +202,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         let projection = ViewSnapshot::from_durable::<H>(self.epoch, self.role, &self.state)
             .map_err(|_| invalid(SnapshotReason::View))?;
         self.check_bounds::<H>(profile)?;
+        self.check_opening_state(profile)?;
         self.check_local_artifacts::<H>(profile)?;
         self.check_certified_tips::<H>(profile)?;
         self.check_effects::<H>(profile)?;
@@ -120,6 +210,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         self.check_forwarded(profile)?;
         self.check_exits()?;
         self.check_proposal_anchor(profile)?;
+        self.check_carry_ledger::<H>(profile)?;
         Ok(projection)
     }
 
@@ -130,15 +221,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
     ) -> Result<(), ReplayError> {
         let resources = profile.resources();
         let chains = profile.codec().chains();
-        let initial_produced_height = match self.role {
-            Role::Validator(participant) => profile
-                .protocol()
-                .producer_chain(participant)
-                .map_or_else(Height::zero, |chain| {
-                    profile.protocol().genesis().tips()[chain.index()].height()
-                }),
-            Role::Observer => Height::zero(),
-        };
+        let initial_produced_height = initial_produced_height(self.role, profile);
         let state = &self.state;
         if state.local.len() > resources.max_cached_artifacts()
             || state.effect_count() > resources.max_outbox_effects()
@@ -153,6 +236,32 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
             || state.da_safety_heights.len() != chains
         {
             return Err(invalid(SnapshotReason::Bounds));
+        }
+        Ok(())
+    }
+
+    /// Checks that `opening_only` matches the profile phase and carries zero data-plane activity.
+    fn check_opening_state(&self, profile: &Profile<D>) -> Result<(), ReplayError> {
+        let state = &self.state;
+        let opening = profile.protocol().opening();
+        if state.opening_only != opening {
+            return Err(invalid(SnapshotReason::OpeningState));
+        }
+        if !state.opening_only {
+            return Ok(());
+        }
+        let genesis = profile.protocol().genesis().tips();
+        if !profile.protocol().codec_config().successor
+            || state.has_data_activity()
+            || state.certified_tips != genesis
+            || state
+                .da_safety_heights
+                .iter()
+                .zip(genesis)
+                .any(|(safe, tip)| *safe != tip.height())
+            || state.produced_height != initial_produced_height(self.role, profile)
+        {
+            return Err(invalid(SnapshotReason::OpeningState));
         }
         Ok(())
     }
@@ -411,6 +520,168 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         }
         Ok(())
     }
+
+    /// Checks the durable ordinary carry ledger against the safe ordered floor, configured
+    /// horizon, role, payment lanes, and every live DA/producer artifact or reservation.
+    fn check_carry_ledger<H: Hasher<Digest = D>>(
+        &self,
+        profile: &Profile<H::Digest>,
+    ) -> Result<(), ReplayError> {
+        let state = &self.state;
+        let Some(horizon) = profile.carry_horizon().filter(|_| !state.opening_only) else {
+            if !state.carry.is_empty() {
+                return Err(invalid(SnapshotReason::CarryLedger));
+            }
+            return Ok(());
+        };
+        let Role::Validator(me) = self.role else {
+            return Err(invalid(SnapshotReason::CarryLedger));
+        };
+        let safe_ordered = state
+            .safe_ordered_heights::<H>(profile)
+            .ok_or(invalid(SnapshotReason::CarryLedger))?;
+        let horizon_u64 = horizon as u64;
+
+        for (&chain, heights) in &state.carry.choices {
+            if !profile.ordinary_carry_chain(chain) || heights.is_empty() || heights.len() > horizon
+            {
+                return Err(invalid(SnapshotReason::CarryLedger));
+            }
+            let floor = safe_ordered[chain.index()];
+            let safe = state.da_safety_heights[chain.index()];
+            for &height in heights.keys() {
+                if height <= floor
+                    || height.get().saturating_sub(floor.get()) > horizon_u64
+                    || height > safe
+                {
+                    return Err(invalid(SnapshotReason::CarryLedger));
+                }
+            }
+        }
+
+        let own_chain = profile.ordinary_producer_chain();
+        match own_chain {
+            None => {
+                if !state.carry.produced.is_empty() {
+                    return Err(invalid(SnapshotReason::CarryLedger));
+                }
+            }
+            Some(chain) => {
+                if state.carry.produced.len() > horizon {
+                    return Err(invalid(SnapshotReason::CarryLedger));
+                }
+                let floor = safe_ordered[chain.index()];
+                let max_bytes = profile.resources().max_artifact_bytes();
+                for (&height, entry) in &state.carry.produced {
+                    let header = entry.header();
+                    if header.chain() != chain
+                        || header.height() != height
+                        || header.epoch() != self.epoch
+                        || height <= floor
+                        || height.get().saturating_sub(floor.get()) > horizon_u64
+                        || height > state.produced_height
+                    {
+                        return Err(invalid(SnapshotReason::CarryLedger));
+                    }
+                    if let ProducedCarry::Signed(block) = entry
+                        && (block.header().context().origin().is_some()
+                            || block.attestation().signer != me
+                            || block.encode_size() > max_bytes)
+                    {
+                        return Err(invalid(SnapshotReason::CarryLedger));
+                    }
+                }
+            }
+        }
+
+        let check_live_artifact = |artifact: &Artifact<S, D>| -> Result<(), ReplayError> {
+            match artifact {
+                Artifact::DaVote(vote) => {
+                    let header = vote.header();
+                    let chain = header.chain();
+                    if profile.ordinary_carry_chain(chain)
+                        && header.height() > safe_ordered[chain.index()]
+                        && state.carry.choice(chain, header.height()) != Some(header.digest::<H>())
+                    {
+                        return Err(invalid(SnapshotReason::CarryLedger));
+                    }
+                }
+                Artifact::TransactionBlock(block) => {
+                    let header = block.header();
+                    if own_chain == Some(header.chain())
+                        && header.height() > safe_ordered[header.chain().index()]
+                    {
+                        let matches = match state.carry.produced_at(header.height()) {
+                            Some(ProducedCarry::Signed(stored))
+                                if header.context().origin().is_none() =>
+                            {
+                                stored == block
+                            }
+                            Some(ProducedCarry::Reserved(stored))
+                                if header.context().origin().is_some() =>
+                            {
+                                stored == header
+                            }
+                            _ => false,
+                        };
+                        if !matches {
+                            return Err(invalid(SnapshotReason::CarryLedger));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+
+        for artifact in state.local.values() {
+            check_live_artifact(artifact)?;
+        }
+        for entry in state.outbox.values() {
+            for artifact in entry.publication().artifacts() {
+                check_live_artifact(artifact)?;
+            }
+        }
+        for request in state.sign_requests() {
+            match request {
+                SignRequest::DaVote(block) => {
+                    let header = block.header();
+                    let chain = header.chain();
+                    if profile.ordinary_carry_chain(chain)
+                        && header.height() > safe_ordered[chain.index()]
+                        && state.carry.choice(chain, header.height()) != Some(header.digest::<H>())
+                    {
+                        return Err(invalid(SnapshotReason::CarryLedger));
+                    }
+                }
+                SignRequest::TransactionBlock(header)
+                    if own_chain == Some(header.chain())
+                        && header.height() > safe_ordered[header.chain().index()]
+                        && !matches!(
+                            state.carry.produced_at(header.height()),
+                            Some(ProducedCarry::Reserved(stored)) if stored == header
+                        ) =>
+                {
+                    return Err(invalid(SnapshotReason::CarryLedger));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Returns the initial produced height for `role` under `profile`'s genesis tips.
+fn initial_produced_height<D: Digest>(role: Role, profile: &Profile<D>) -> Height {
+    match role {
+        Role::Validator(participant) => profile
+            .protocol()
+            .producer_chain(participant)
+            .map_or_else(Height::zero, |chain| {
+                profile.protocol().genesis().tips()[chain.index()].height()
+            }),
+        Role::Observer => Height::zero(),
+    }
 }
 
 /// The snapshot check a restored state failed.
@@ -443,6 +714,12 @@ pub enum SnapshotReason {
     /// The signing floor, proposal anchor, or nullified suffix is inconsistent.
     #[error("proposal anchor is invalid")]
     ProposalAnchor,
+    /// The durable ordinary carry ledger is out of bounds or inconsistent with live state.
+    #[error("ordinary carry ledger is invalid")]
+    CarryLedger,
+    /// The opening-only phase flag conflicts with the profile or carries data-plane activity.
+    #[error("opening-only snapshot invariant is violated")]
+    OpeningState,
 }
 
 /// Returns a snapshot failure naming `reason`.

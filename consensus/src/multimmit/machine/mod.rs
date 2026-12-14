@@ -98,11 +98,13 @@ pub(crate) use core_state::{
     max_lane_artifacts,
 };
 pub(crate) use da::DaChoice;
+#[cfg(test)]
+pub(crate) use durability::Change;
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) use durability::DischargeKind;
 pub(crate) use durability::{
-    BarrierAck, Change, DomainEvent, DomainEventCodecConfig, DurableEffect, DurableJob,
-    PersistDirective, PersistJob, ProposalParent, ProposalPublication, Publication, SendRequest,
+    BarrierAck, DomainEvent, DomainEventCodecConfig, DurableEffect, DurableJob, PersistDirective,
+    PersistJob, ProducedCarry, ProposalParent, ProposalPublication, Publication, SendRequest,
     SignRequest, SigningCompletion, Snapshot, SnapshotCodecConfig,
 };
 pub use durability::{BatchId, Cursor, EffectId, ReplayError, SnapshotReason, TransitionReason};

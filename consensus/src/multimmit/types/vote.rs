@@ -1,7 +1,7 @@
 //! Raw vote and view-message protocol objects.
 
 use super::{
-    Attestation, CertificateId, DigestedLeader, Error, LeaderBlock, NullifyAttestation, Position,
+    Attestation, DigestedLeader, Error, LeaderBlock, NullifyAttestation, Position,
     bounds::{
         MAX_U64_VARINT_SIZE, checked_product, checked_sum, encoded_len, encoded_vec,
         max_index_width,
@@ -15,11 +15,9 @@ use crate::{
     },
     types::{Attributable, Epoch, Participant, Round, View},
 };
-#[cfg(any(not(target_arch = "wasm32"), test, feature = "mocks"))]
-use bytes::BytesMut;
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, EncodeSize, Error as CodecError, FixedSize as _, RangeCfg, Read, ReadExt, Viewing, Write,
+    Buf, EncodeSize, Error as CodecError, FixedSize as _, RangeCfg, Read, ReadExt, Write,
 };
 use commonware_cryptography::Digest;
 use core::fmt;
@@ -27,39 +25,6 @@ use std::sync::{Arc, LazyLock};
 
 // Ordinary rounds in a finite epoch share one empty transcript.
 static EMPTY_REPORT: LazyLock<Arc<Bytes>> = LazyLock::new(Arc::default);
-
-/// Canonical prefix of the signed closing reports. A successor names the
-/// same predecessor as its leader even when its local preference differs.
-#[cfg(any(not(target_arch = "wasm32"), test, feature = "mocks"))]
-pub(crate) fn report_buffer<D: Digest>(predecessor: Option<CertificateId<D>>) -> BytesMut {
-    let mut bytes = BytesMut::new();
-    REPORT_VERSION.write(&mut bytes);
-    if let Some(id) = predecessor {
-        id.write(&mut bytes);
-    }
-    bytes
-}
-
-const REPORT_VERSION: u8 = 1;
-
-/// Read the signed prefix before interpreting any payment path.
-pub(crate) fn report_predecessor<D: Digest>(
-    buf: &mut impl Buf,
-    successor: bool,
-) -> Result<Option<CertificateId<D>>, CodecError> {
-    if u8::read(buf)? != REPORT_VERSION {
-        return Err(CodecError::Invalid("ClosingReport", "unknown version"));
-    }
-    successor.then(|| CertificateId::read(buf)).transpose()
-}
-
-pub(super) fn report_matches<D: Digest>(
-    bytes: &Bytes,
-    predecessor: Option<CertificateId<D>>,
-) -> bool {
-    report_predecessor(&mut Viewing::new(bytes), predecessor.is_some())
-        .is_ok_and(|id| id == predecessor)
-}
 
 /// A bounded sequence of application commitments extending one voted position.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -356,9 +321,6 @@ impl<D: Digest> VoteBody<D> {
         self.round == leader.block().round()
             && self.ballot.leader == leader.digest()
             && self.ballot.fits(leader.block())
-            && self
-                .reports()
-                .is_none_or(|bytes| report_matches(bytes, leader.block().predecessor()))
     }
 
     /// Returns the vote's round.

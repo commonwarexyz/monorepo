@@ -17,7 +17,7 @@ use super::{
 use crate::{
     Epochable as _,
     multimmit::{
-        config::{Profile, ProposalPolicy, Role},
+        config::{EpochState, Profile, ProposalPolicy, Role},
         scheme::Scheme,
         types::{
             Artifact, ArtifactId, BlockRef, ChainId, ChainLimits, CodecConfig, Context,
@@ -81,7 +81,8 @@ pub(crate) fn forwards_at(view: View, participant: Participant, participants: us
 pub(crate) struct ChainState<S: Scheme, D: Digest> {
     pub(super) config: CodecConfig,
     pub(super) payments: bool,
-    pub(super) imported: Option<Arc<crate::multimmit::epoch::Sealed<D>>>,
+    pub(super) epoch_state: EpochState<D>,
+    pub(super) imported: Option<Arc<crate::multimmit::epoch::seal::Transfer<D>>>,
     pub(super) proposal_policy: ProposalPolicy,
     pub(super) epoch: Epoch,
     /// This node's participant when it validates, or `None` when it observes.
@@ -128,11 +129,8 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         let config = profile.codec();
         Self {
             config,
-            imported: profile
-                .protocol()
-                .opening
-                .as_ref()
-                .and_then(|opening| opening.imported.clone()),
+            epoch_state: profile.protocol().state.clone(),
+            imported: profile.protocol().imported(),
             payments: profile.protocol().parameters().payments(),
             proposal_policy: profile.tuning().proposal_policy,
             epoch: profile.protocol().epoch(),

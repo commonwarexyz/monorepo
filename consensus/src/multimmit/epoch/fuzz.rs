@@ -9,13 +9,14 @@ use crate::{
         fuzz::ByteSchedule,
         mocks::{Committee, Ed25519, Fixture},
         types::{
-            ChainId, Context, DigestedLeader, Extension, LeaderBlock, Lqc, PathLimits, Position,
-            TipRecord, Vote, VoteBody, genesis_history,
+            ChainId, ClosingReport, Context, DigestedLeader, Extension, LeaderBlock, Lqc,
+            PathLimits, PaymentReport, Position, ReportBase, TipRecord, Vote, VoteBody,
+            genesis_history,
         },
     },
     types::{Height, Participant, Round, View},
 };
-use commonware_codec::{Decode, Encode, Write};
+use commonware_codec::{Decode, Encode};
 use commonware_cryptography::{Hasher, Sha256, sha256::Digest};
 use commonware_parallel::Sequential;
 use commonware_utils::{NZU64, test_rng};
@@ -43,7 +44,7 @@ fn committee() -> Committee<Ed25519> {
         .parameters()
         .as_ref()
         .clone()
-        .with_closing_view::<Ed25519, Digest>(NZU64!(3), &genesis)
+        .with_closing_view::<Ed25519, Digest>(NZU64!(3))
         .unwrap();
     c.config = Protocol::from_parameters(Arc::new(parameters), genesis).unwrap();
     (c.signers, c.verifier) =
@@ -95,13 +96,15 @@ fn signed(c: &Committee<Ed25519>, schedule: &mut ByteSchedule<'_>) {
         for support in &mut counts[..count] {
             *support += 1;
         }
-        let mut reports = crate::multimmit::types::report_buffer::<Digest>(None);
         let base = schedule.index() % (count + 1);
-        let certificate = base
-            .checked_sub(1)
-            .map(|i| c.da_certificate(headers[i].clone()));
-        certificate.write(&mut reports);
-        (&headers[base..count]).write(&mut reports);
+        let report_base = base.checked_sub(1).map_or_else(
+            || ReportBase::Inherited(initial),
+            |i| ReportBase::Certified(c.da_certificate(headers[i].clone())),
+        );
+        let reports = ClosingReport::new(vec![
+            PaymentReport::new(report_base, headers[base..count].to_vec(), WINDOW).unwrap(),
+        ])
+        .encode();
         let body = VoteBody::for_leader(
             DigestedLeader::new::<Sha256>(&leader),
             vec![Position::new(0)],
@@ -109,7 +112,7 @@ fn signed(c: &Committee<Ed25519>, schedule: &mut ByteSchedule<'_>) {
             codec,
         )
         .unwrap()
-        .with_reports(reports.freeze());
+        .with_reports(reports);
         votes.push(signer.sign_vote(body).unwrap());
     }
 
@@ -119,25 +122,32 @@ fn signed(c: &Committee<Ed25519>, schedule: &mut ByteSchedule<'_>) {
         .assemble_lqc::<_, Sha256, _>(&mut rng, leader.clone(), &votes, &Sequential)
         .unwrap();
     let decoded = Lqc::decode_cfg(proof.encode(), &codec).unwrap();
-    let checked = Candidate::verify::<Sha256, _>(
-        &c.config,
-        &c.verifier,
-        &decoded,
-        &headers
-            .iter()
-            .map(|h| (h.block_ref::<Sha256>(), h.clone()))
-            .collect::<BTreeMap<_, _>>(),
-        &mut rng,
-        &Sequential,
-    )
-    .unwrap();
+    let by_ref = headers
+        .iter()
+        .map(|h| (h.block_ref::<Sha256>(), h.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let checked =
+        Candidate::verify::<Sha256, _>(&c.config, &c.verifier, &decoded, &mut rng, &Sequential)
+            .unwrap()
+            .resolve(|block| {
+                by_ref
+                    .get(&block)
+                    .cloned()
+                    .ok_or_else(|| super::Error::MissingAncestor(block.encode()))
+            })
+            .unwrap();
     let expected = headers
         .iter()
         .zip(counts)
         .filter(|(_, n)| *n >= 3)
         .map(|(header, _)| header.block_ref::<Sha256>())
         .collect::<Vec<_>>();
-    assert_eq!(checked.tail(), expected);
+    assert_eq!(
+        checked.tips(),
+        &[expected.last().copied().unwrap_or(initial)]
+    );
+    assert_eq!(checked.tail_len(), expected.len() as u64);
+    assert_eq!(checked.through(), expected.len() as u64);
 
     // Keep the original signature and splice in a different signed subject.
     let i = schedule.index() % votes.len();

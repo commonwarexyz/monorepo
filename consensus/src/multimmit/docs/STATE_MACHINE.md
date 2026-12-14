@@ -124,10 +124,12 @@ also fences new DA signing. A previously reserved signature can still complete. 
 includes the contiguous reserved suffix above the highest certificate. Each closing
 vote signs the ordered reports themselves. The tally retains them in signer order.
 
-1. A closing L-QC fixes the emitted tips. `Candidate::verify` expands exactly its own
-   signer set, authenticates the certified bases and walks their parents. Missing ancestors
-   delay completion. The cut includes the highest descendant covered by at least `n - 3f`
-   reports on each payment chain, appended in old slot order.
+1. A closing L-QC fixes the emitted tips. Each signer names either an inherited
+   block or a DA certificate as the base of each payment report. Verification
+   checks the signed suffix against that base. An inherited reference ends the
+   path. Only a certificate authorizes a search for missing ancestors.
+   The cut follows the highest descendant of the exact frozen tip covered by
+   at least `n - 3f` signers on each payment chain.
 2. The application transfers each candidate log and its dependencies. It supplies the
    exact held set to `Protocol::open_successor`. All admitted candidates share one set of
    view slots. The local preference determines a proposal only in the absence of an
@@ -136,25 +138,23 @@ vote signs the ordered reports themselves. The tally retains them in signer orde
    outside the engine on an authenticated `Activity::CandidateRequired` and reopen the
    same partition. Prioritize quorum references. Keep at most one committee's worth
    of candidates in memory. Use `Epochs::acquire` to extend the registered verifier
-   and obtain the matching opening protocol without changing its keys. A valid quorum
-   signature can identify missing data even when its reports require that data to
-   verify. Recheck the full proof after acquisition before acting on it.
-   Closing reports sign the leader's predecessor ID, so a nonempty suffix is checked
-   against that candidate even at a validator that preferred a different log.
+   and obtain the matching opening protocol without changing its keys. The set
+   of acquired logs determines when a validator can act on a verified proof.
+   Validators with different sets verify the same signed reports identically.
 3. A successor L-QC selects the log. Marshal finishes the frozen prefix, then
    `marshal::handoff::Handoff` stores the two native proofs before delivering the tail.
    The application acknowledges each exact item after durable application, including an end
    marker for an empty epoch. A crash before acknowledgment can repeat the same item.
    Deduplicate application writes by global position and boundary proof.
-4. Join the old engine before sealing its partition. The signing journal of a finite epoch
-   retains covered sections through the handoff. Before signing, the engine binds
-   its partition to the epoch, namespace, ordered identities and local signer. Adoption
-   records the selected proof irreversibly. The seal adds the final journal cursor.
-   Import the outstanding ordinary choices under the successor's authenticated
-   slot assignment. Keep sealed partitions and source bodies until recovery no longer
-   needs them. On re-entry, use the last epoch in which this identity participated.
-   Reapply its remaining locks only on chains with an unbroken producer lineage.
-   Bound the imported suffix and fail closed when it cannot fit.
+4. Join the old engine before sealing its partition. The same checkpoint and
+   journal replay used at startup recovers ordinary voting choices and producer
+   reservations, including any whose signatures were still pending. Sealing
+   permanently fences the old partition before completing missing producer
+   signatures. Keep the seal even after retiring the old key and journal.
+   On re-entry, use the last epoch in which this signer participated. Remap
+   outstanding choices by producer identity across uninterrupted chains. The
+   successor persists the import with its chosen predecessor before signing
+   data. Further restarts read that local record.
 5. Activate the successor and resume its existing signing journal. Marshal opens a new
    native segment using the selected bases. Its public index adds the historical
    contribution of departed chains to the local height sum. An epoch index routes reads of
@@ -166,6 +166,76 @@ vote signs the ordered reports themselves. The tally retains them in signer orde
    proposal vector on the wire, so a follower can open that final commitment
    even after the original parent retires. Different sets of closing proofs
    therefore produce the same application boundaries.
+
+### Restarting at an epoch boundary
+
+The application authenticates the public epoch checkpoint alongside the
+committee configuration. It describes the adopted predecessor, initial tips,
+cumulative output index and producer continuity. A node starting from that
+checkpoint can verify the next transition directly. The application also
+supplies the last participation of returning signers. This history must
+include absences longer than the node's local retention window.
+
+A validator additionally needs its private signing state. The public
+checkpoint cannot recover an unbroadcast reservation. Keep the signing
+partition and the application's corresponding bodies through the transfer.
+An old public verifier can be loaded on demand to check a carried block
+even after the corresponding private key has been erased.
+
+Use `Checkpoint::from_active` to export the public state and
+`Protocol::resume` to reopen it. Both the signing authority and Marshal bind
+the checkpoint commitment. Changing the inherited index, suite, keys or
+membership history changes what the node is authorized to use. The epoch
+index can retire public verifier entries. If an original envelope still
+needs one, `Epochs::verify_carried` returns `Missing` until it is registered
+again.
+
+### Bounded signing history
+
+An ordinary vote fixes one digest per height. The producer must also keep
+the original signed header, or the reservation if signing is incomplete.
+A DA certificate can retire a broadcast while its block is still waiting
+for a place in the log. Finite-epoch validators therefore include these
+choices in every local checkpoint. Once it syncs, the journal can discard
+the covered sections.
+
+The final tips of the journaled L-QC set a lower bound on the heights in
+every subsequent closing prefix. A proposal with final support retains at
+least safe support in any overlapping V-QC. A unanimous extension retains
+at least designation support. Thus moving the signing floor lets the
+validator forget choices at or below those heights. A V-QC alone cannot
+release them.
+
+`Tuning::carry_horizon` limits new ordinary choices per chain above this
+floor. A full chain pauses builds and DA signing until the floor advances.
+View votes, payment chains and other producers can still progress. Use a
+horizon large enough for the incoming transfer and the stored choices on
+restart. Reducing the storage limits below those requirements fails recovery.
+
+An opening engine can checkpoint and prune too. Its snapshot records the
+opening phase. Recovery can replace its initial tips after selection only
+when the snapshot has no data-plane work and its producer and DA heights
+still match the original tips. The validator keeps its view decisions.
+
+### Payment history at close
+
+Each step of the backward walk removes the highest outstanding block and
+adds its count to its exact parent. By the time a block is visited, every
+descendant has already contributed. A qualifying block carries the highest
+qualifying descendant along with its count. Two qualifying siblings would
+require more than the `n - f` signers available. At the frozen height, only
+the entry with the frozen digest contributes a payment suffix.
+
+`Candidate::verify` returns a walk. Supply the header named by `wants()`
+and call `finish()` once every path has ended. The walk keeps at most one
+outstanding position per report and chain. A long
+suffix costs reads proportional to the missing ancestry. The selected log
+needs a second pass because applications consume blocks in increasing height
+order. Marshal writes the digests to disk while following the chain backwards
+and commits the result before exposing the first payment. Delivery follows
+old slot order even when a producer leaves or changes slots.
+
+### Ordinary chains and payment references
 
 A continuing producer re-offers retained ordinary headers before building new payloads.
 The signed availability envelope names the voting epoch, active slot and original header.
@@ -277,8 +347,9 @@ the proposal and extension passes of the ordinary chains; a payment chain is set
 view, so only an ordinary chain halts a sweep. Marshal derives genesis, codec limits and payment lanes from the engine's validated
 `Protocol`. Its versioned metadata commits to genesis, committee size, producer order,
 per-chain limits, payment lanes and the traversal version. Reopening with different inputs
-fails before dispatch. Metadata version 3 requires a fresh namespace for older test deployments. The target is a
-durable L-QC whose leader history is the connected record with the highest ordinal, the strongest
+fails before dispatch. Metadata version 3 stores ordering commitment version 4,
+which also binds the adopted epoch checkpoint. Older test deployments require
+a fresh namespace. The target is a durable L-QC whose leader history is the connected record with the highest ordinal, the strongest
 sweep above that record winning and the newest view breaking ties. A later or stronger L-QC
 abandons the sweep in progress; the openings that follow skip the heights it already emitted. The
 order is fed lazily: at most four openings wait ahead of the one being expanded, and records are
@@ -335,7 +406,7 @@ A storage failure stops marshal; no store is used after a failed mutation.
 ### Startup and recovery
 
 1. Open the checkpoint and journal without starting child actors or registering ingress.
-2. Decode the newest complete version-0 checkpoint and replay its contiguous journal suffix.
+2. Decode the newest complete version-1 checkpoint and replay its contiguous journal suffix.
 3. Reject wrong epoch/profile data, noncanonical data, gaps, conflicting duplicates, invalid retained
    artifacts, or any snapshot/event sequence that violates the invariants below. Each journaled view
    advance carries the retention floor it applied, and replay applies that floor, so a restart under
@@ -762,8 +833,9 @@ authority. This is the only permitted persist/work overlap.
 6. Checkpoint and journal readers enforce the configured encoded-byte ceiling before allocating or
    decoding. A checksum-valid but malformed, noncanonical, or oversized payload is a recoverable open
    error, never an unbounded allocation or panic.
-7. The version-0 schema is the initial format. Any deliberate future wire or storage change follows
-   the crate's stability and migration policy.
+7. Snapshot and journal schema version 1 records the opening phase and the ordinary
+   carry ledger in the snapshot. Readers reject version 0. A validator with an active
+   key must preserve its private history across upgrades.
 
 Core copies the profile-bounded durable state when it mints the immutable cut. Snapshot encoding and
 physical checkpoint storage then run on a shared runtime worker. Core itself never moves across the

@@ -234,7 +234,15 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             return Ok((WorkStatus::Complete, Capabilities::new()));
         }
         let closing = self.profile.codec().closing(self.durable.state.view);
-        if !closing && let Some(request) = self.chain.pending_build_sign_request() {
+        if !closing
+            && let Some(request) = self.chain.pending_build_sign_request()
+            && match &request {
+                SignRequest::TransactionBlock(header) => {
+                    self.carry_permits(header.chain(), header.height())
+                }
+                _ => true,
+            }
+        {
             let effect = DurableEffect::sign(request);
             if self.effect_fits(&effect, 1, &[])? {
                 // Consume the volatile build slot before staging: application observes the
@@ -252,11 +260,20 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
         capabilities.extend(self.chain.take_capabilities());
         let production_credit = !closing && self.can_reserve_build_credit();
+        let carry_limit = self.profile.ordinary_producer_chain().and_then(|chain| {
+            let horizon = self.profile.carry_horizon()? as u64;
+            Some(Height::new(
+                self.safe_ordered_height(chain)
+                    .get()
+                    .saturating_add(horizon),
+            ))
+        });
         self.chain.set_production_credit(production_credit);
         self.chain.drive::<H>(
             self.durable.state.generation,
             self.finality.finalized(),
             self.durable.state.signing_floor.as_deref(),
+            carry_limit,
         )?;
         capabilities.extend(self.chain.take_capabilities());
         capabilities.extend(self.drive_certificate_resolution()?);
