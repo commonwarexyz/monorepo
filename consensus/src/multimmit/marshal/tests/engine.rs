@@ -292,7 +292,7 @@ fn a_late_closing_proof_opens_the_same_boundary_without_its_parent() {
             .parameters()
             .as_ref()
             .clone()
-            .with_closing_view::<S, D>(NonZeroU64::MIN, &genesis)
+            .with_closing_view::<S, D>(NonZeroU64::MIN)
             .unwrap();
         configure(
             &mut committee,

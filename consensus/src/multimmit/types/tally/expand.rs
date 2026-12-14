@@ -7,7 +7,7 @@ use crate::{
         scheme::Scheme,
         types::{
             CodecConfig, DigestedLeader, Error, Extension, LeaderBlock, Position, VoteBody,
-            vote::{paths_valid_for, report_matches},
+            vote::paths_valid_for,
         },
     },
 };
@@ -98,9 +98,7 @@ impl<D: Digest> Tally<D> {
         if config.closing(leader.view()) {
             let limit = config.report_limit().ok_or(Error::Transcript)?;
             if self.reports.len() != self.signers.count()
-                || self.reports.iter().any(|r| {
-                    r.is_empty() || r.len() > limit || !report_matches(r, leader.predecessor())
-                })
+                || self.reports.iter().any(|r| r.is_empty() || r.len() > limit)
                 || self
                     .reference_extensions
                     .iter()

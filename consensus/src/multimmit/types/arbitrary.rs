@@ -773,3 +773,55 @@ where
         .expect("generated L-QC has a canonical transcript"))
     }
 }
+
+impl<'a, S, D> Arbitrary<'a> for ReportBase<S, D>
+where
+    S: ArbitraryScheme,
+    D: Digest + for<'b> Arbitrary<'b>,
+{
+    fn arbitrary(u: &mut Unstructured<'a>) -> ArbitraryResult<Self> {
+        let chain = ChainId::new(u.int_in_range(0..=codec_config().chains() as u32 - 1)?);
+        if u.arbitrary()? {
+            return Ok(Self::Inherited(BlockRef::new(
+                chain,
+                u.arbitrary()?,
+                u.arbitrary()?,
+            )));
+        }
+        let epoch = u.arbitrary()?;
+        let header = arbitrary_live_header(u, epoch, chain)?;
+        Ok(Self::Certified(arbitrary_da_certificate_for(u, header)?))
+    }
+}
+
+impl<'a, S, D> Arbitrary<'a> for PaymentReport<S, D>
+where
+    S: ArbitraryScheme,
+    D: Digest + for<'b> Arbitrary<'b>,
+{
+    fn arbitrary(u: &mut Unstructured<'a>) -> ArbitraryResult<Self> {
+        let config = codec_config();
+        let base = ReportBase::<S, D>::arbitrary(u)?;
+        let len = u.int_in_range(0..=config.pipeline_window())?;
+        let epoch = u.arbitrary()?;
+        let suffix = (0..len)
+            .map(|_| arbitrary_live_header(u, epoch, base.chain()))
+            .collect::<ArbitraryResult<Vec<_>>>()?;
+        Ok(Self::new(base, suffix, config.pipeline_window())
+            .expect("generated payment report respects window"))
+    }
+}
+
+impl<'a, S, D> Arbitrary<'a> for ClosingReport<S, D>
+where
+    S: ArbitraryScheme,
+    D: Digest + for<'b> Arbitrary<'b>,
+{
+    fn arbitrary(u: &mut Unstructured<'a>) -> ArbitraryResult<Self> {
+        let config = codec_config();
+        let chains = (0..config.chains())
+            .map(|_| PaymentReport::<S, D>::arbitrary(u))
+            .collect::<ArbitraryResult<Vec<_>>>()?;
+        Ok(Self::new(chains))
+    }
+}

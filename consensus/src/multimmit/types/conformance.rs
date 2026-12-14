@@ -79,6 +79,15 @@ codec_cases!(config => {
     Nullification<Bls<MinSig>> => (config, 128),
     Vqc<Bls<MinSig>, Sha256Digest> => (config, 128),
     Lqc<Bls<MinSig>, Sha256Digest> => (config, 128),
+    ReportBase<Bls<MinSig>, Sha256Digest> => (config, 128),
+    PaymentReport<Bls<MinSig>, Sha256Digest> => ((config, config.pipeline_window()), 128),
+    ClosingReport<Bls<MinSig>, Sha256Digest> => (
+        ClosingReportConfig {
+            codec: config,
+            windows: vec![config.pipeline_window(); config.chains()],
+        },
+        128
+    ),
     Attestation<Bls<MinPk>> => ((), 128),
     DaAttestation<Bls<MinPk>> => ((), 128),
     NullifyAttestation<Bls<MinPk>> => ((), 128),
@@ -96,6 +105,15 @@ codec_cases!(config => {
     Nullification<Bls<MinPk>> => (config, 128),
     Vqc<Bls<MinPk>, Sha256Digest> => (config, 128),
     Lqc<Bls<MinPk>, Sha256Digest> => (config, 128),
+    ReportBase<Bls<MinPk>, Sha256Digest> => (config, 128),
+    PaymentReport<Bls<MinPk>, Sha256Digest> => ((config, config.pipeline_window()), 128),
+    ClosingReport<Bls<MinPk>, Sha256Digest> => (
+        ClosingReportConfig {
+            codec: config,
+            windows: vec![config.pipeline_window(); config.chains()],
+        },
+        128
+    ),
     Attestation<Ed25519> => ((), 128),
     DaAttestation<Ed25519> => ((), 128),
     NullifyAttestation<Ed25519> => ((), 128),
@@ -111,4 +129,13 @@ codec_cases!(config => {
     Nullification<Ed25519> => (config, 128),
     Vqc<Ed25519, Sha256Digest> => (config, 128),
     Lqc<Ed25519, Sha256Digest> => (config, 128),
+    ReportBase<Ed25519, Sha256Digest> => (config, 128),
+    PaymentReport<Ed25519, Sha256Digest> => ((config, config.pipeline_window()), 128),
+    ClosingReport<Ed25519, Sha256Digest> => (
+        ClosingReportConfig {
+            codec: config,
+            windows: vec![config.pipeline_window(); config.chains()],
+        },
+        128
+    ),
 });

@@ -234,22 +234,13 @@ impl CodecConfig {
         first: std::num::NonZeroU64,
         windows: impl Iterator<Item = usize>,
     ) -> Option<Self> {
-        use super::{
-            DaCertificate, TransactionBlockHeader,
-            bounds::{checked_sum, encoded_vec},
-        };
+        use super::{PaymentReport, bounds::checked_sum};
         // Include the reference extension in each payment header.
         self.closing = Some((first, 0));
-        // One version byte, space for the selected predecessor, then one
-        // certificate and each chain's own suffix bound on payment lanes.
-        let mut max = 1usize.checked_add(D::SIZE)?;
+        // One version byte, then one typed base and each chain's own suffix bound on payment lanes.
+        let mut max = 1usize;
         for window in windows {
-            max = checked_sum(&[
-                max,
-                1,
-                DaCertificate::<S, D>::max_encode_size(self)?,
-                encoded_vec(window, TransactionBlockHeader::<D>::max_encode_size(self)?)?,
-            ])?;
+            max = checked_sum(&[max, PaymentReport::<S, D>::max_encode_size(self, window)?])?;
         }
         self.closing = Some((first, max.try_into().ok()?));
         Some(self)
