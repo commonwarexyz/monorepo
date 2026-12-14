@@ -147,6 +147,60 @@ pub trait Simd: Copy + Send + Sync + 'static {
     /// - **Immediate:** `0 <= MASK < 16`; invalid values may be rejected at compile time or panic.
     fn u32x4_blend<const MASK: i32>(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
 
+    /// Loads four little-endian words: `r[i] = sum_{j=0..3} input[4*i+j] * 2^(8*j)`.
+    ///
+    /// - **Alignment:** `align_of::<u8>()`.
+    /// - **Reads:** `input[0..16]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `input.len() < 16`.
+    fn u32x4_load_le(self, input: &[u8]) -> Self::U32x4;
+
+    /// Stores four little-endian words: `output[4*i+j] = (value[i] >> (8*j)) mod 256`.
+    ///
+    /// - **Alignment:** `align_of::<u8>()`.
+    /// - **Writes:** `output[0..16]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics before writing if `output.len() < 16`.
+    fn u32x4_store_le(self, value: Self::U32x4, output: &mut [u8]);
+
+    /// `r[i] = a[i] ^ b[i]`.
+    fn u32x4_xor(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
+
+    /// `r[i] = rotr_32(value[i], N)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `N >= 32`.
+    fn u32x4_rotate_right<const N: u32>(self, value: Self::U32x4) -> Self::U32x4;
+
+    /// Interleaves the low two 32-bit words of `a` and `b`: `[a[0], b[0], a[1], b[1]]`.
+    fn u32x4_zip_lo(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
+
+    /// Interleaves the high two 32-bit words of `a` and `b`: `[a[2], b[2], a[3], b[3]]`.
+    fn u32x4_zip_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
+
+    /// Interleaves the low 64-bit halves of `a` and `b`: `[a[0], a[1], b[0], b[1]]`.
+    fn u32x4_zip64_lo(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
+
+    /// Interleaves the high 64-bit halves of `a` and `b`: `[a[2], a[3], b[2], b[3]]`.
+    fn u32x4_zip64_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
+
+    /// Extracts the even 32-bit words of `a` followed by the even 32-bit words of `b`:
+    /// `[a[0], a[2], b[0], b[2]]`.
+    fn u32x4_unzip_lo(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
+
+    /// Extracts the odd 32-bit words of `a` followed by the odd 32-bit words of `b`:
+    /// `[a[1], a[3], b[1], b[3]]`.
+    fn u32x4_unzip_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
+
+    /// Hints to the processor that `data` will be read soon.
+    #[inline]
+    fn prefetch_read(self, _data: &[u8]) {}
+
     /// Vector of [`Self::U8_LANES`] unsigned 8-bit lanes.
     type U8: Copy + Send + Sync;
 
@@ -387,6 +441,28 @@ pub trait Simd: Copy + Send + Sync + 'static {
     ///
     /// Panics before writing if `output.len() < Self::U32_LANES`.
     fn u32_store(self, value: Self::U32, output: &mut [u32]);
+
+    /// Loads `Self::U32_LANES` little-endian words:
+    /// `r[i] = sum_{j=0..3} input[4*i+j] * 2^(8*j)`.
+    ///
+    /// - **Alignment:** `align_of::<u8>()`.
+    /// - **Reads:** `input[0..Self::U8_LANES]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `input.len() < Self::U8_LANES`.
+    fn u32_load_le(self, input: &[u8]) -> Self::U32;
+
+    /// Stores `Self::U32_LANES` little-endian words:
+    /// `output[4*i+j] = (value[i] >> (8*j)) mod 256`.
+    ///
+    /// - **Alignment:** `align_of::<u8>()`.
+    /// - **Writes:** `output[0..Self::U8_LANES]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics before writing if `output.len() < Self::U8_LANES`.
+    fn u32_store_le(self, value: Self::U32, output: &mut [u8]);
 
     /// `r[i] = value`.
     fn u32_splat(self, value: u32) -> Self::U32;
@@ -655,8 +731,8 @@ pub trait ClMul: Simd {
 /// The x86v4c profile uses 512-bit vectors with 64 byte lanes, 32 `u16` lanes, 16 `u32` lanes,
 /// or eight `u64` lanes.
 ///
-/// Native execution requires SSE4.2, AVX-512F, AVX-512CD, AVX-512BW, GFNI, AVX-512IFMA,
-/// SHA-NI, PCLMULQDQ, VAES, and VPCLMULQDQ.
+/// Native execution requires SSE4.2, AVX-512F, AVX-512CD, AVX-512BW, AVX-512VL, GFNI,
+/// AVX-512IFMA, SHA-NI, PCLMULQDQ, VAES, and VPCLMULQDQ.
 ///
 /// Instruction contracts use the [notation defined by `Simd`](Simd#instruction-notation).
 pub trait X86V4C: ClMul {
@@ -793,6 +869,13 @@ pub trait ArmV9: Neon {
     ///
     /// Panics if `N >= 32`.
     fn u32_xor_rotate_right<const N: u32>(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
+    /// `r[i] = rotr_32(a[i] ^ b[i], N)` on fixed four-word vectors (SVE2 XAR).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `N >= 32`.
+    fn u32x4_xor_rotate_right<const N: u32>(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
 
     /// `r[i] = rotr_64(a[i] ^ b[i], N)` (SVE2 XAR).
     ///

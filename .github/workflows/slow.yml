@@ -31,6 +31,8 @@ jobs:
         include:
           - package: commonware-cryptography
             test_flags: ""
+          - package: commonware-cryptography-blake3
+            test_flags: ""
           - package: commonware-cryptography-crc
             test_flags: ""
           - package: commonware-cryptography-curve25519

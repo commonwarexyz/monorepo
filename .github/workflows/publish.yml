@@ -96,6 +96,11 @@ jobs:
       continue-on-error: true
       env:
         CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    - name: Publish cryptography-blake3
+      run: cargo publish --manifest-path cryptography/blake3/Cargo.toml
+      continue-on-error: true
+      env:
+        CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     - name: Publish cryptography-crc
       run: cargo publish --manifest-path cryptography/crc/Cargo.toml
       continue-on-error: true

@@ -144,6 +144,63 @@ macro_rules! impl_common {
                 core::array::from_fn(|i| if MASK & (1 << i) != 0 { b[i] } else { a[i] })
             }
 
+            #[inline]
+            fn u32x4_load_le(self, input: &[u8]) -> Self::U32x4 {
+                let input = &input[..16];
+                core::array::from_fn(|i| {
+                    u32::from_le_bytes(input[4 * i..4 * i + 4].try_into().unwrap())
+                })
+            }
+
+            #[inline]
+            fn u32x4_store_le(self, value: Self::U32x4, output: &mut [u8]) {
+                let output = &mut output[..16];
+                for (word, bytes) in value.into_iter().zip(output.as_chunks_mut::<4>().0) {
+                    bytes.copy_from_slice(&word.to_le_bytes());
+                }
+            }
+
+            #[inline]
+            fn u32x4_xor(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+                core::array::from_fn(|i| a[i] ^ b[i])
+            }
+
+            #[inline]
+            fn u32x4_rotate_right<const N: u32>(self, value: Self::U32x4) -> Self::U32x4 {
+                assert!(N < 32);
+                value.map(|v| v.rotate_right(N))
+            }
+
+            #[inline]
+            fn u32x4_zip_lo(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+                [a[0], b[0], a[1], b[1]]
+            }
+
+            #[inline]
+            fn u32x4_zip_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+                [a[2], b[2], a[3], b[3]]
+            }
+
+            #[inline]
+            fn u32x4_zip64_lo(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+                [a[0], a[1], b[0], b[1]]
+            }
+
+            #[inline]
+            fn u32x4_zip64_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+                [a[2], a[3], b[2], b[3]]
+            }
+
+            #[inline]
+            fn u32x4_unzip_lo(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+                [a[0], a[2], b[0], b[2]]
+            }
+
+            #[inline]
+            fn u32x4_unzip_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+                [a[1], a[3], b[1], b[3]]
+            }
+
             type U8 = [u8; $u8_lanes];
             const U8_LANES: usize = $u8_lanes;
 
@@ -403,6 +460,22 @@ macro_rules! impl_common {
             #[inline]
             fn u32_store(self, value: Self::U32, output: &mut [u32]) {
                 output[..Self::U32_LANES].copy_from_slice(&value);
+            }
+
+            #[inline]
+            fn u32_load_le(self, input: &[u8]) -> Self::U32 {
+                let input = &input[..Self::U8_LANES];
+                core::array::from_fn(|i| {
+                    u32::from_le_bytes(input[4 * i..4 * i + 4].try_into().unwrap())
+                })
+            }
+
+            #[inline]
+            fn u32_store_le(self, value: Self::U32, output: &mut [u8]) {
+                let output = &mut output[..Self::U8_LANES];
+                for (word, bytes) in value.into_iter().zip(output.as_chunks_mut::<4>().0) {
+                    bytes.copy_from_slice(&word.to_le_bytes());
+                }
             }
 
             #[inline]
@@ -720,9 +793,11 @@ macro_rules! impl_common {
 
 pub(super) use impl_common;
 
+/// Source byte of each AES state byte after ShiftRows, in column order.
 pub(super) const AES_SHIFT_ROWS: [usize; 16] =
     [0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11];
 
+/// FIPS 197 substitution table for the instruction model. Its lookups depend on the input bytes.
 pub(super) const AES_SBOX: [u8; 256] = [
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
     0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,

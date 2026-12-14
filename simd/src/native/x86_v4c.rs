@@ -13,8 +13,8 @@ use core::arch::x86_64::*;
 pub struct NativeX86V4C(());
 
 impl NativeX86V4C {
-    /// Returns a token when the CPU supports SSE4.2, AVX-512F, AVX-512CD, AVX-512BW, GFNI,
-    /// AVX-512IFMA, SHA-NI, PCLMULQDQ, VAES, and VPCLMULQDQ.
+    /// Returns a token when the CPU supports SSE4.2, AVX-512F, AVX-512CD, AVX-512BW, AVX-512VL,
+    /// GFNI, AVX-512IFMA, SHA-NI, PCLMULQDQ, VAES, and VPCLMULQDQ.
     ///
     /// With `std`, checks the current CPU and operating system's vector support.
     /// Without `std`, requires all features to be enabled at compile time.
@@ -24,6 +24,7 @@ impl NativeX86V4C {
             && std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512cd")
             && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
             && std::arch::is_x86_feature_detected!("gfni")
             && std::arch::is_x86_feature_detected!("avx512ifma")
             && std::arch::is_x86_feature_detected!("sha")
@@ -34,6 +35,7 @@ impl NativeX86V4C {
         let supported = cfg!(target_feature = "avx512f")
             && cfg!(target_feature = "avx512cd")
             && cfg!(target_feature = "avx512bw")
+            && cfg!(target_feature = "avx512vl")
             && cfg!(target_feature = "gfni")
             && cfg!(target_feature = "avx512ifma")
             && cfg!(target_feature = "sha")
@@ -45,7 +47,7 @@ impl NativeX86V4C {
 
     #[inline]
     #[target_feature(
-        enable = "avx512f,avx512cd,avx512bw,gfni,avx512ifma,sha,pclmulqdq,vaes,vpclmulqdq"
+        enable = "avx512f,avx512cd,avx512bw,avx512vl,gfni,avx512ifma,sha,pclmulqdq,vaes,vpclmulqdq"
     )]
     unsafe fn execute_x86_v4c<O: Operation<Self>>(self, operation: O) -> O::Output {
         operation.x86_v4c(self)
@@ -111,6 +113,87 @@ impl Simd for NativeX86V4C {
     fn u32x4_blend<const MASK: i32>(self, a: __m128i, b: __m128i) -> __m128i {
         // SAFETY: Token construction established the entry's required features.
         unsafe { x86_u32x4::blend::<MASK>(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_load_le(self, input: &[u8]) -> __m128i {
+        // SAFETY: Token construction established the entry's required features.
+        unsafe { x86_u32x4::load_le(input) }
+    }
+
+    #[inline]
+    fn u32x4_store_le(self, value: __m128i, output: &mut [u8]) {
+        // SAFETY: Token construction established the entry's required features.
+        unsafe { x86_u32x4::store_le(value, output) }
+    }
+
+    #[inline]
+    fn u32x4_xor(self, a: __m128i, b: __m128i) -> __m128i {
+        // SAFETY: Token construction established the entry's required features.
+        unsafe { x86_u32x4::xor(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_rotate_right<const N: u32>(self, value: __m128i) -> __m128i {
+        assert!(N < 32);
+        macro_rules! ror_imm {
+            ($($k:literal),* $(,)?) => {
+                // SAFETY: Token construction established AVX-512F and AVX-512VL.
+                unsafe {
+                    match N {
+                        0 => value,
+                        $($k => _mm_ror_epi32::<$k>(value),)*
+                        _ => unreachable!(),
+                    }
+                }
+            };
+        }
+        ror_imm!(
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+            25, 26, 27, 28, 29, 30, 31,
+        )
+    }
+
+    #[inline]
+    fn u32x4_zip_lo(self, a: __m128i, b: __m128i) -> __m128i {
+        // SAFETY: Token construction established the entry's required features.
+        unsafe { x86_u32x4::zip_lo(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_zip_hi(self, a: __m128i, b: __m128i) -> __m128i {
+        // SAFETY: Token construction established the entry's required features.
+        unsafe { x86_u32x4::zip_hi(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_zip64_lo(self, a: __m128i, b: __m128i) -> __m128i {
+        // SAFETY: Token construction established the entry's required features.
+        unsafe { x86_u32x4::zip64_lo(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_zip64_hi(self, a: __m128i, b: __m128i) -> __m128i {
+        // SAFETY: Token construction established the entry's required features.
+        unsafe { x86_u32x4::zip64_hi(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_unzip_lo(self, a: __m128i, b: __m128i) -> __m128i {
+        // SAFETY: Token construction established the entry's required features.
+        unsafe { x86_u32x4::unzip_lo(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_unzip_hi(self, a: __m128i, b: __m128i) -> __m128i {
+        // SAFETY: Token construction established the entry's required features.
+        unsafe { x86_u32x4::unzip_hi(a, b) }
+    }
+
+    #[inline]
+    fn prefetch_read(self, data: &[u8]) {
+        // SAFETY: Token construction established SSE2.
+        unsafe { x86_u32x4::prefetch_read(data) }
     }
 
     type U8 = __m512i;
@@ -406,6 +489,20 @@ impl Simd for NativeX86V4C {
     }
 
     #[inline]
+    fn u32_load_le(self, input: &[u8]) -> __m512i {
+        assert!(input.len() >= 64);
+        // SAFETY: x86-64 is little-endian, AVX-512F is established, and input has 64 bytes.
+        unsafe { _mm512_loadu_si512(input.as_ptr().cast()) }
+    }
+
+    #[inline]
+    fn u32_store_le(self, value: __m512i, output: &mut [u8]) {
+        assert!(output.len() >= 64);
+        // SAFETY: x86-64 is little-endian, AVX-512F is established, and output has 64 bytes.
+        unsafe { _mm512_storeu_si512(output.as_mut_ptr().cast(), value) }
+    }
+
+    #[inline]
     fn u32_splat(self, value: u32) -> __m512i {
         // SAFETY: Token construction established all required instruction features.
         unsafe { _mm512_set1_epi32(value as i32) }
@@ -661,8 +758,22 @@ impl Simd for NativeX86V4C {
     #[inline]
     fn u32_rotate_right<const N: u32>(self, value: __m512i) -> __m512i {
         assert!(N < 32);
-        // SAFETY: Token construction established all required instruction features.
-        unsafe { _mm512_rorv_epi32(value, _mm512_set1_epi32(N as i32)) }
+        macro_rules! ror_imm {
+            ($($k:literal),* $(,)?) => {
+                // SAFETY: Token construction established AVX-512F.
+                unsafe {
+                    match N {
+                        0 => value,
+                        $($k => _mm512_ror_epi32::<$k>(value),)*
+                        _ => unreachable!(),
+                    }
+                }
+            };
+        }
+        ror_imm!(
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+            25, 26, 27, 28, 29, 30, 31,
+        )
     }
 
     #[inline]
