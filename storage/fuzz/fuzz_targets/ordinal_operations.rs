@@ -8,7 +8,7 @@ use commonware_storage::{
 };
 use commonware_utils::{NZU64, NZUsize, sequence::FixedBytes};
 use libfuzzer_sys::fuzz_target;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
 enum OrdinalOperation {
@@ -22,7 +22,7 @@ enum OrdinalOperation {
     // Edge case operations
     PutSparse { indices: Vec<u64> },
     PutLargeBatch { start: u32, count: u8 },
-    ReopenAfterOperations,
+    ReopenAfterOperations { hidden_mask: u8 },
 }
 
 const MAX_SPARSE_INDICES: usize = 10;
@@ -60,7 +60,9 @@ impl<'a> Arbitrary<'a> for OrdinalOperation {
                 start: u.arbitrary()?,
                 count: u.arbitrary()?,
             }),
-            9 => Ok(OrdinalOperation::ReopenAfterOperations),
+            9 => Ok(OrdinalOperation::ReopenAfterOperations {
+                hidden_mask: u.arbitrary()?,
+            }),
             _ => unreachable!(),
         }
     }
@@ -84,12 +86,18 @@ fn fuzz(input: FuzzInput) {
             write_buffer: NZUsize!(4096),
             replay_buffer: NZUsize!(64 * 1024),
         };
-        let mut store = Some(Ordinal::<_, FixedBytes<32>>::init(context.child("storage"), cfg.clone(), None).await.expect("failed to init ordinal"));
+        let mut store = Some(
+            Ordinal::<_, FixedBytes<32>>::init(context.child("storage"), cfg.clone(), None)
+                .await
+                .expect("failed to init ordinal"),
+        );
         let mut restarts = 0usize;
+        let mut boundary = 0u64;
+
+        // Every reopen syncs first, including pending writes hidden by a partial prune.
+        let mut retained = BTreeMap::new();
 
         // Run operations
-        let mut expected_data: HashMap<u64, FixedBytes<32>> = HashMap::new();
-        let mut synced_data: HashMap<u64, FixedBytes<32>> = HashMap::new();
         for op in input.operations.iter() {
             match op {
                 OrdinalOperation::Put { index, value } => {
@@ -105,42 +113,28 @@ fn fuzz(input: FuzzInput) {
                                 .await
                                 .expect("failed to put value into store"),
                         );
-                        expected_data.entry(*index).or_insert(value);
+                        if *index >= boundary {
+                            retained.entry(*index).or_insert(value);
+                        }
                     }
                 }
 
                 OrdinalOperation::Get { index } => {
                     if let Some(ordinal) = store.as_ref() {
-                        match ordinal.get(*index).await {
-                            Ok(Some(value)) => {
-                                if let Some(expected) = expected_data.get(index) {
-                                    assert_eq!(
-                                        &value, expected,
-                                        "Get returned unexpected value at index {index}",
-                                    );
-                                } else {
-                                    panic!(
-                                        "Get returned value for index {index} that wasn't put",
-                                    );
-                                }
-                            }
-                            Ok(None) => {
-                                assert!(
-                                    !expected_data.contains_key(index),
-                                    "Get returned None for index {index} that should exist",
-                                );
-                            }
-                            Err(e) => {
-                                panic!("Failed to get ordinal at index {index}: {e:?}");
-                            }
-                        }
+                        let value = ordinal.get(*index).await.expect("failed to read ordinal");
+                        let expected = retained.get(index).filter(|_| *index >= boundary);
+                        assert_eq!(
+                            value.as_ref(),
+                            expected,
+                            "unexpected value at index {index}"
+                        );
                     }
                 }
 
                 OrdinalOperation::Has { index } => {
                     if let Some(ordinal) = store.as_ref() {
                         let has = ordinal.has(*index);
-                        let expected = expected_data.contains_key(index);
+                        let expected = *index >= boundary && retained.contains_key(index);
                         assert_eq!(
                             has, expected,
                             "Has returned {has} for index {index}, expected {expected}",
@@ -177,21 +171,19 @@ fn fuzz(input: FuzzInput) {
                 OrdinalOperation::Sync => {
                     if let Some(ordinal) = store.take() {
                         store = Some(ordinal.sync().await.expect("failed to sync store"));
-                        // After sync, all expected data should be persisted
-                        synced_data = expected_data.clone();
                     }
                 }
 
                 OrdinalOperation::Prune { min } => {
                     if let Some(ordinal) = store.take() {
-                        let min_blob = *min / items_per_blob;
+                        boundary = boundary.max(*min);
                         store = Some(ordinal.prune(*min).await.expect("failed to prune store"));
-                        // Remove all data in pruned blobs from expected state
-                        expected_data.retain(|&index, _| index / items_per_blob >= min_blob);
-                        synced_data.retain(|&index, _| index / items_per_blob >= min_blob);
+
+                        // Only whole blobs disappear. A hidden record can still be committed.
+                        let start = boundary - boundary % items_per_blob;
+                        retained.retain(|&index, _| index >= start);
                     }
                 }
-
 
                 OrdinalOperation::Destroy => {
                     if let Some(o) = store.take() {
@@ -212,13 +204,14 @@ fn fuzz(input: FuzzInput) {
                                 .put(index, value.clone())
                                 .await
                                 .expect("failed to put value into store");
-                            expected_data.entry(index).or_insert(value);
+                            if index >= boundary {
+                                retained.entry(index).or_insert(value);
+                            }
                         }
 
                         // Sync after batch operation to test persistence
                         if !indices.is_empty() {
                             ordinal = ordinal.sync().await.expect("failed to sync store");
-                            synced_data = expected_data.clone();
                         }
                         store = Some(ordinal);
                     }
@@ -240,64 +233,65 @@ fn fuzz(input: FuzzInput) {
                                 .put(index, value.clone())
                                 .await
                                 .expect("failed to put value into store");
-                            expected_data.entry(index).or_insert(value);
+                            if index >= boundary {
+                                retained.entry(index).or_insert(value);
+                            }
                         }
 
                         // Sync after large batch to test buffer flushing
                         if count > 0 {
                             ordinal = ordinal.sync().await.expect("failed to sync store");
-                            synced_data = expected_data.clone();
                         }
                         store = Some(ordinal);
                     }
                 }
 
-                OrdinalOperation::ReopenAfterOperations => {
+                OrdinalOperation::ReopenAfterOperations { hidden_mask } => {
                     if let Some(o) = store.take() {
-                        // Sync and drop the current ordinal
-                        o.sync().await.expect("failed to sync store before reopen failed");
+                        // Sync and drop the current ordinal.
+                        o.sync().await.expect("failed to sync store before reopen");
 
-                        // Update synced_data
-                        synced_data = expected_data.clone();
-
-                        // Reopen and verify synced data persisted
-                        let owned_bits = bits_for_indices(items_per_blob, synced_data.keys().copied());
+                        // Commit every live record and a fuzz-selected subset of hidden records.
+                        let committed = |&index: &u64| {
+                            index >= boundary || hidden_mask & (1 << (index % 8)) != 0
+                        };
+                        let owned_bits = bits_for_indices(
+                            items_per_blob,
+                            retained.keys().copied().filter(committed),
+                        );
                         let bits = owned_bits
                             .iter()
                             .map(|(section, bitmap)| (*section, bitmap))
                             .collect();
-                        match Ordinal::<_, FixedBytes<32>>::init(context.child("ordinal").with_attribute("instance", restarts), cfg.clone(), Some(bits)).await
-                        {
-                            Ok(new_ordinal) => {
-                                restarts += 1;
-                                // Verify all synced data is still accessible
-                                for (&index, expected_value) in synced_data.iter() {
-                                    match new_ordinal.get(index).await {
-                                        Ok(Some(value)) => {
-                                            assert_eq!(
-                                                &value, expected_value,
-                                                "Value at index {index} doesn't match after reopen",
-                                            );
-                                        }
-                                        Ok(None) => {
-                                            panic!(
-                                                "Synced value at index {index} missing after reopen",
-                                            );
-                                        }
-                                        Err(e) => {
-                                            panic!("Synced value at index {index} doesn't match after reopen: {e:?}");
-                                        }
-                                    }
-                                }
+                        let new_ordinal = Ordinal::<_, FixedBytes<32>>::init(
+                            context
+                                .child("ordinal")
+                                .with_attribute("instance", restarts),
+                            cfg.clone(),
+                            Some(bits),
+                        )
+                        .await
+                        .expect("failed to reopen ordinal");
 
-                                // Continue with the new ordinal
-                                store = Some(new_ordinal);
-                                // Expected data remains the same after reopen
-                            }
-                            Err(e) => {
-                                panic!("Failed to reopen ordinal: {e:?}");
-                            }
+                        // A late put below the boundary must leave the original value intact.
+                        for (&index, value) in &retained {
+                            let actual = new_ordinal
+                                .get(index)
+                                .await
+                                .expect("failed to read ordinal");
+                            let expected = committed(&index).then_some(value);
+                            assert_eq!(
+                                actual.as_ref(),
+                                expected,
+                                "unexpected value after reopening index {index}",
+                            );
                         }
+
+                        // Recovery discards every record omitted from the bitmap.
+                        retained.retain(|index, _| committed(index));
+                        boundary = 0;
+                        restarts += 1;
+                        store = Some(new_ordinal);
                     }
                 }
             }

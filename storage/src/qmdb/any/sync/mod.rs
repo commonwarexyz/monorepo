@@ -173,6 +173,9 @@ where
 
     async fn persist_sync_result(mut self) -> Result<Self, qmdb::Error<F>> {
         self.log = self.log.persist_boundary().await?;
+
+        // Recording the boundary releases blobs, which the retained gauge counts.
+        self.update_metrics();
         Ok(self)
     }
 

@@ -104,7 +104,7 @@ pub(super) fn qmdb_config(
         },
         log: FixedLogConfig {
             partition: format!("{prefix}-qmdb-a-log-journal"),
-            items_per_blob: NZU64!(7),
+            items_per_blob: LOG_ITEMS_PER_BLOB,
             page_cache: page_cache.clone(),
             write_buffer: IO_BUFFER_SIZE,
             replay_buffer: IO_BUFFER_SIZE,
@@ -725,9 +725,9 @@ impl EngineDefinition for MultiDbEngine {
             },
         );
 
-        // Observe the oldest operation the full QMDB still retains, to assert pruning ran.
+        // Observe the first readable operation in the full QMDB.
         // The compact db keeps no operation history to observe.
-        let oldest_retained: OldestRetained = Arc::new(move || {
+        let pruning_boundary: PruningBoundary = Arc::new(move || {
             snapshot_subscriber_a
                 .latest()
                 .map(|snapshot| snapshot.bounds().start)
@@ -802,7 +802,7 @@ impl EngineDefinition for MultiDbEngine {
                 marshal: marshal_mailbox,
                 state_sync_resumed,
                 state_sync_height,
-                oldest_retained,
+                pruning_boundary,
             },
         )
     }

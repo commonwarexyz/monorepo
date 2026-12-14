@@ -1497,11 +1497,7 @@ pub fn certify_at_later_view_survives_earlier_view_pruning<H: TestHarness>() {
              assertion would pass vacuously"
         );
 
-        // Drive the finalized chain forward to advance `last_processed_round`
-        // past V=2's retention boundary but not past V=25's. With
-        // view_retention=10 and prunable_items_per_section=10, the
-        // prune floor snaps down to the section boundary and evicts V=1 and
-        // V=2 while leaving V=25 intact.
+        // Move the ten-view retention window past views 1 and 2 while keeping view 25.
         const CHAIN_LEN: u64 = 21;
         let mut parent = Sha256::hash(&[b""]);
         let mut parent_commitment = H::genesis_parent_commitment(NUM_VALIDATORS as u16);
@@ -3957,7 +3953,9 @@ pub fn floor_retains_processed_predecessor<H: TestHarness>() {
             context.sleep(Duration::from_millis(10)).await;
         }
 
-        // The section holding block 19 survives. Older sections are pruned.
+        // The predecessor at height 19 stays readable. Height 18 shares its section.
+        assert!(mailbox.get_block(Height::new(18)).await.is_none());
+        assert!(mailbox.get_finalization(Height::new(18)).await.is_none());
         assert!(mailbox.get_block(Height::new(19)).await.is_some());
         assert!(mailbox.get_finalization(Height::new(19)).await.is_some());
         assert!(mailbox.get_block(Height::new(9)).await.is_none());

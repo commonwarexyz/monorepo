@@ -66,7 +66,7 @@ jobs:
         # GitHub caps concurrent macOS jobs, so pull requests run on Linux only, and the merge queue
         # adds macOS before merging. The expression picks the list from the event. `&os` names the
         # list so that Docs-Check, Tests-Build, Tests and Tests-Subset reuse it as `*os`.
-        os: &os ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
+        os: &os ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest-5"]') }}
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -223,7 +223,7 @@ jobs:
   # operating system's test binaries, on a larger runner, serves all of its partitions.
   Tests-Build:
     name: "Tests (os: ${{ matrix.os }}) (build)"
-    runs-on: ${{ matrix.os == 'macos-latest' && 'macos-latest-5' || 'ubuntu-latest-16' }}
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-latest-16' || matrix.os }}
     timeout-minutes: 180
     strategy:
       matrix:
@@ -327,7 +327,7 @@ jobs:
         # own job when it matches none. So the two rows without an os add their package on every OS
         # in the list, and every other row, whose flags differ, is one standalone job that runs on
         # every event. New standalone rows must set flags to a value outside the list above (omitting
-        # flags merges into and overwrites the base jobs), and naming macos-latest bypasses the PR
+        # flags merges into and overwrites the base jobs), and naming a macOS runner bypasses the PR
         # filter.
         os: *os
         flags:

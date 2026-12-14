@@ -897,7 +897,7 @@ macro_rules! serving_engine {
                         marshal: marshal_mailbox,
                         state_sync_resumed,
                         state_sync_height,
-                        oldest_retained: Arc::new(|| None),
+                        pruning_boundary: Arc::new(|| None),
                     },
                 )
             }
