@@ -13,7 +13,7 @@ use crate::{
 use commonware_cryptography::Sha256;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Metrics as _, Runner as _, Spawner as _, Supervisor as _};
-use commonware_utils::{NZU64, test_rng};
+use commonware_utils::{NZU64, channel::oneshot, test_rng};
 use std::{
     sync::{
         Arc,
@@ -1689,12 +1689,232 @@ fn engine_neutral_floors_install_at_the_floor_index() {
         // it once installed, as stale.
         harness.start(1).await;
         let follower = harness.mailbox(1);
+        assert_eq!(Floors::resume_index(&follower).await.unwrap(), None);
+        let (commit, committed) = oneshot::channel();
         assert_eq!(
-            Floors::install(&follower, floor.clone()).await.unwrap(),
+            Floors::install(&follower, floor.clone(), index, commit)
+                .await
+                .unwrap(),
             Some(index)
         );
-        assert_eq!(Floors::install(&follower, floor).await.unwrap(), None);
+        assert!(committed.await.is_ok());
+        assert_eq!(Floors::resume_index(&follower).await.unwrap(), Some(index));
+        let (commit, committed) = oneshot::channel();
+        assert_eq!(
+            Floors::install(&follower, floor, index, commit)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(committed.await.is_err());
         assert_eq!(Ledger::ack_window(&follower), follower.max_pending_acks());
+    });
+}
+
+#[test]
+fn a_cancelled_install_yields_to_an_older_floor_and_never_advances() {
+    use crate::marshal::Floors;
+
+    runner(31).start(|context| async move {
+        let mut harness = Harness::new(context, 31, 2).await;
+        harness.start(0).await;
+        harness.script.certify([2, 1]);
+        harness.script.certify([1, 2]);
+        // The holder has the first view's blocks only, and no proof to serve.
+        let holder = harness.mailbox(0);
+        harness.script.stage(&holder, 0).await;
+        let first = OutputIndex::new(harness.script.views[0].ordered().len() as u64);
+        let total = OutputIndex::new(harness.script.ordered().len() as u64);
+
+        harness.start(1).await;
+        let follower = harness.mailbox(1);
+        assert_eq!(Floors::resume_index(&follower).await.unwrap(), None);
+
+        // No peer holds the second view's blocks, so the newer floor's boundary never resolves.
+        let high = harness.script.views[1].floor(harness.script.tips[2].clone());
+        let (commit, mut committed) = oneshot::channel();
+        let mut stalled = Box::pin(Floors::install(&follower, high, total, commit));
+        assert!(futures::poll!(&mut stalled).is_pending());
+        harness.settle(Duration::from_secs(1)).await;
+        assert!(futures::poll!(&mut stalled).is_pending());
+        // The caller gives up before the install commits.
+        committed.close();
+        assert!(committed.try_recv().is_err());
+        drop(stalled);
+
+        // The older floor replaces the cancelled install at once.
+        let low = harness.script.views[0].floor(harness.script.tips[1].clone());
+        let id = low.anchor().id::<Sha256>();
+        let (commit, committed) = oneshot::channel();
+        assert_eq!(
+            Floors::install(&follower, low, first, commit)
+                .await
+                .unwrap(),
+            Some(first)
+        );
+        assert!(committed.await.is_ok());
+        let installed = follower.progress().await.unwrap();
+        assert_eq!(installed.floor, Some(id));
+        assert_eq!(installed.acknowledged, first);
+        assert_eq!(Floors::resume_index(&follower).await.unwrap(), Some(first));
+
+        // The blocks the cancelled install waited for become available. It does not resume.
+        harness.script.stage(&holder, 1).await;
+        harness.settle(Duration::from_secs(1)).await;
+        assert_eq!(follower.progress().await.unwrap(), installed);
+
+        // The installed floor survives a restart.
+        harness.crash(1).await;
+        harness.start(1).await;
+        let follower = harness.mailbox(1);
+        assert_eq!(Floors::resume_index(&follower).await.unwrap(), Some(first));
+        assert_eq!(follower.progress().await.unwrap().floor, Some(id));
+    });
+}
+
+#[test]
+fn a_cancelled_verification_cannot_install_its_floor() {
+    runner(32).start(|context| async move {
+        let mut harness = Harness::new(context, 32, 2).await;
+        harness.start(0).await;
+        harness.script.certify([2, 1]);
+        harness.script.certify([1, 2]);
+        let holder = harness.mailbox(0);
+        for view in 0..2 {
+            harness.script.stage(&holder, view).await;
+        }
+        let first = harness.script.views[0].ordered().len() as u64;
+
+        harness.start(1).await;
+        let follower = harness.mailbox(1);
+        let gate = harness.nodes[1].as_ref().unwrap().verifier.clone();
+        let release = gate.pause();
+        let high = harness.script.views[1].floor(harness.script.tips[2].clone());
+        let mut cancelled = Box::pin(follower.install_floor(high));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        while gate.started() == 0 {
+            harness.settle(Duration::from_millis(5)).await;
+        }
+        drop(cancelled);
+
+        // The next install is accepted while the cancelled verification is still in flight,
+        // and waits for it instead of starting a second one.
+        let low = harness.script.views[0].floor(harness.script.tips[1].clone());
+        let id = low.anchor().id::<Sha256>();
+        let mut install = Box::pin(follower.install_floor(low));
+        assert!(futures::poll!(&mut install).is_pending());
+        harness.settle(Duration::from_millis(500)).await;
+        assert!(futures::poll!(&mut install).is_pending());
+        assert_eq!(gate.started(), 1);
+
+        // The cancelled certificate verifies. Only the second floor installs.
+        release.send(Ok(())).unwrap();
+        install.await.unwrap();
+        assert_eq!(gate.started(), 2);
+        let progress = follower.progress().await.unwrap();
+        assert_eq!(progress.floor, Some(id));
+        assert_eq!(progress.acknowledged.get(), first);
+    });
+}
+
+#[test]
+fn a_fenced_install_rejects_without_committing_and_a_valid_floor_follows() {
+    use crate::marshal::Floors;
+
+    runner(33).start(|context| async move {
+        let mut harness = Harness::new(context, 33, 2).await;
+        harness.start(0).await;
+        harness.script.certify([2, 1]);
+        harness.script.certify([1, 2]);
+        let holder = harness.mailbox(0);
+        for view in 0..2 {
+            harness.script.stage(&holder, view).await;
+        }
+        let first = OutputIndex::new(harness.script.views[0].ordered().len() as u64);
+        let below = OutputIndex::new(first.get() - 1);
+        let low = harness.script.views[0].floor(harness.script.tips[1].clone());
+
+        harness.start(1).await;
+        let follower = harness.mailbox(1);
+        let gate = harness.nodes[1].as_ref().unwrap().verifier.clone();
+
+        // A floor above the caller's bound is rejected before its certificate is verified, by
+        // the engine-neutral entry point and by marshal itself.
+        let (commit, committed) = oneshot::channel();
+        assert_eq!(
+            Floors::install(&follower, low.clone(), below, commit)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(committed.await.is_err());
+        let (commit, committed) = oneshot::channel();
+        assert!(matches!(
+            follower
+                .install_floor_within(low.clone(), below, commit)
+                .await,
+            Err(Error::Rejected("the floor is above the caller's bound"))
+        ));
+        assert!(committed.await.is_err());
+        assert_eq!(gate.started(), 0);
+
+        // A caller that closed its fence installs nothing.
+        let (commit, committed) = oneshot::channel();
+        drop(committed);
+        assert_eq!(
+            Floors::install(&follower, low.clone(), first, commit)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(follower.progress().await.unwrap().floor, None);
+        assert_eq!(Floors::resume_index(&follower).await.unwrap(), None);
+
+        // The same floor then installs within its bound.
+        let (commit, committed) = oneshot::channel();
+        assert_eq!(
+            Floors::install(&follower, low.clone(), first, commit)
+                .await
+                .unwrap(),
+            Some(first)
+        );
+        assert!(committed.await.is_ok());
+        assert_eq!(Floors::resume_index(&follower).await.unwrap(), Some(first));
+
+        // Replaying the installed anchor is rejected without a commit.
+        let (commit, committed) = oneshot::channel();
+        assert_eq!(
+            Floors::install(&follower, low.clone(), first, commit)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(committed.await.is_err());
+        assert_eq!(Floors::resume_index(&follower).await.unwrap(), Some(first));
+
+        // A node that already acknowledged output past the floor rejects it, and its durable
+        // progress is unchanged across a restart.
+        for view in 0..2 {
+            harness.script.prove(&holder, view);
+        }
+        let total = OutputIndex::new(harness.script.ordered().len() as u64);
+        harness
+            .wait_progress(0, |progress| progress.acknowledged == total)
+            .await;
+        let (commit, committed) = oneshot::channel();
+        assert_eq!(
+            Floors::install(&holder, low, first, commit).await.unwrap(),
+            None
+        );
+        assert!(committed.await.is_err());
+        // Acknowledged output is a durable resume point without any floor.
+        assert_eq!(holder.progress().await.unwrap().floor, None);
+        assert_eq!(Floors::resume_index(&holder).await.unwrap(), Some(total));
+        harness.crash(0).await;
+        harness.start(0).await;
+        let holder = harness.mailbox(0);
+        assert_eq!(holder.progress().await.unwrap().floor, None);
+        assert_eq!(Floors::resume_index(&holder).await.unwrap(), Some(total));
     });
 }
 

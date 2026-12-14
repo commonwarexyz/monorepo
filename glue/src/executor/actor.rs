@@ -2,7 +2,10 @@
 
 use super::{
     Context, Execute, Executed as _, Update,
-    mailbox::{Certified, Final, Inbox, Input, Mailbox, Message, Recover, Restore, Subscriber},
+    mailbox::{
+        Certified, Final, Inbox, Input, JoinProgress, Mailbox, Message, Recover, Restore,
+        Subscriber,
+    },
     store::{Opened, Store, StoreConfig},
 };
 use bytes::Bytes;
@@ -50,8 +53,8 @@ use tracing::{debug, error, warn};
 pub enum Start {
     /// From the application's genesis block.
     Genesis,
-    /// From a block a checkpoint certifies, once one is offered through [`Mailbox::sync_to`] and
-    /// the application syncs its state to it.
+    /// From a certified block after [`probe::join`](fn@super::probe::join) or [`Mailbox::sync_to`]
+    /// starts the application sync and the application reaches its base.
     Checkpoint,
 }
 
@@ -459,11 +462,13 @@ where
                 error!(%height, "executed block diverges from the one honest validators signed");
                 return Err(Halt::Diverged(height));
             }
-            Message::Target { response, .. } | Message::AwaitsFloor { response } => {
+            Message::Target { response, .. } => {
                 response.send_lossy(false);
             }
-            Message::ResumedAfter { response, .. } | Message::HasBase { response } => {
-                response.send_lossy(true);
+            Message::JoinProgress { response } => {
+                response.send_lossy(JoinProgress::Based(OutputIndex::new(
+                    self.store.applied().get(),
+                )));
             }
         }
         Ok(())
@@ -489,7 +494,7 @@ where
                     let Some(message) = message else {
                         return Ok(false);
                     };
-                    self.handle_syncing(message, next).await?;
+                    self.handle_syncing(message).await?;
                 },
                 progress = next_progress(&mut self.syncing) => match progress {
                     Progress::Recorded(height) => self.recorded(height),
@@ -508,13 +513,8 @@ where
         Ok(true)
     }
 
-    /// Handles a request while the chain has no base. `next` is the index of the input after the
-    /// newest one marshal delivered, once it delivered one.
-    async fn handle_syncing(
-        &mut self,
-        message: Message<X::Block>,
-        next: Option<Height>,
-    ) -> Result<(), Halt> {
+    /// Handles a request while the chain has no base.
+    async fn handle_syncing(&mut self, message: Message<X::Block>) -> Result<(), Halt> {
         match message {
             Message::Block { response, .. } => {
                 response.send_lossy(None);
@@ -537,16 +537,15 @@ where
                 self.offer(block, proof).await;
                 response.send_lossy(true);
             }
-            Message::AwaitsFloor { response } => {
-                response.send_lossy(self.syncing.is_none());
-            }
-            Message::ResumedAfter { index, response } => {
-                response.send_lossy(
-                    next.is_some_and(|next| next.get() > index.get().saturating_add(1)),
-                );
-            }
-            Message::HasBase { response } => {
-                response.send_lossy(false);
+            Message::JoinProgress { response } => {
+                // The application can return below an update it has yet to record.
+                let progress = self
+                    .syncing
+                    .as_ref()
+                    .map_or(JoinProgress::Waiting, |syncing| {
+                        JoinProgress::Syncing(OutputIndex::new(syncing.recorded.get()))
+                    });
+                response.send_lossy(progress);
             }
         }
         Ok(())
@@ -1152,6 +1151,10 @@ where
     B: super::Executed<I::Digest>,
     I: Block,
 {
+    // Marshal's genesis input belongs to the engine. The executed genesis consumes no input.
+    if target.height().is_zero() {
+        return;
+    }
     assert_eq!(
         target.input(),
         Some(input.block.digest()),

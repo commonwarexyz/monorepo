@@ -8,16 +8,21 @@
 //! An install is verified before any state changes: the certificate, its record, and the
 //! boundary blocks, each of which must be the ancestor at its height of the tip the L-QC (or its
 //! record) authenticates. It is then fenced: dispatch stops, the progress write in flight
-//! completes, and freshness is checked again against the durable acknowledgement before the
-//! floor's parts and the new progress record are written. Nothing older is deleted until that
-//! record is durable.
+//! completes, and freshness is checked again against the durable acknowledgement. The install
+//! then commits: the floor's parts and the new progress record are written. Nothing older is
+//! deleted until that record is durable.
+//!
+//! Until it commits, an install changes nothing and its caller can cancel it, by dropping the
+//! request or closing its [`Fence`]. A cancelled install is dropped with the block requests it
+//! made, and the next install replaces it at once. Only a committed install makes the next one
+//! wait.
 
-use super::{Error, Ledger, PartKey, failed, order::Order};
+use super::{Error, Ledger, PartKey, Want, failed, order::Order};
 use crate::{
     Reporter, Viewable as _,
     multimmit::{
         marshal::{
-            input::Reply,
+            input::{Fence, Reply},
             store::{
                 meta::{Ack, State},
                 proofs::CutEntry,
@@ -80,6 +85,9 @@ pub(super) enum Writer {
 
 /// The stage of a floor install.
 pub(super) enum Stage<D: Digest> {
+    /// Verification starts on the next turn, or once the verification of a cancelled install
+    /// returns.
+    Queued,
     /// The certificate is being verified.
     Verifying,
     /// The boundary blocks are being resolved from their authenticated tips.
@@ -100,6 +108,10 @@ pub(super) struct Install<S: Scheme, D: Digest> {
     stage: Stage<D>,
     /// The verified anchor and its finality, stored only once the install is fenced and fresh.
     proof: Option<super::Proven<S, D>>,
+    /// The caller's bound and commit signal, until the install commits.
+    fence: Option<Fence>,
+    /// The boundary blocks last asked for.
+    wanted: Vec<BlockRef<D>>,
     reply: Reply<()>,
 }
 
@@ -115,6 +127,26 @@ impl<S: Scheme, D: Digest> Install<S, D> {
             self.stage,
             Stage::Fencing | Stage::Storing | Stage::Publishing(_)
         )
+    }
+
+    /// Returns whether the install asked for the boundary block `block`.
+    pub(super) fn wants(&self, block: BlockRef<D>) -> bool {
+        self.wanted.contains(&block)
+    }
+
+    /// Returns whether the install started storing its floor. It then runs to completion.
+    const fn committed(&self) -> bool {
+        matches!(self.stage, Stage::Storing | Stage::Publishing(_))
+    }
+
+    /// Returns whether the caller cancelled the install before it committed.
+    fn cancelled(&self) -> bool {
+        !self.committed()
+            && (self.reply.is_closed()
+                || self
+                    .fence
+                    .as_ref()
+                    .is_some_and(|fence| fence.commit.is_closed()))
     }
 }
 
@@ -170,8 +202,19 @@ where
         });
     }
 
-    /// Starts installing `floor`.
-    pub(super) fn install_floor(&mut self, floor: Floor<S, H::Digest>, reply: Reply<()>) {
+    /// Starts installing `floor`, replacing an install its caller cancelled.
+    ///
+    /// The floor's index is checked against the fence here. The index is the sum of the boundary
+    /// heights, which the certificate authenticates before the install changes any state.
+    pub(super) fn install_floor(
+        &mut self,
+        floor: Floor<S, H::Digest>,
+        fence: Option<Fence>,
+        reply: Reply<()>,
+    ) {
+        if self.install.as_ref().is_some_and(Install::cancelled) {
+            self.cancel();
+        }
         if self.install.is_some() {
             self.metrics.waiters_busy.inc();
             let _ = reply.send(Err(Error::Busy));
@@ -188,17 +231,27 @@ where
             let _ = reply.send(Err(Error::Rejected(reason)));
             return;
         }
+        if let Some(fence) = &fence
+            && floor
+                .checked_index(self.codec.chains())
+                .is_ok_and(|index| index > fence.at_most.get())
+        {
+            let _ = reply.send(Err(Error::Rejected(
+                "the floor is above the caller's bound",
+            )));
+            return;
+        }
         let id = floor.anchor().id::<H>();
-        let lqc = floor.anchor().clone();
         self.install = Some(Install {
             floor,
             id,
             commitment,
-            stage: Stage::Verifying,
+            stage: Stage::Queued,
             proof: None,
+            fence,
+            wanted: Vec::new(),
             reply,
         });
-        self.verify(super::Verify::Floor, id, lqc);
     }
 
     /// Checks that `floor` is newer than the durable floor and not behind the durable
@@ -252,14 +305,6 @@ where
         let Some(install) = &mut self.install else {
             return;
         };
-        // Keep the slot charged until the worker returns, even if the caller leaves.
-        if install.reply.is_closed() {
-            self.install = None;
-            return;
-        }
-        if proof.id() != install.id {
-            return;
-        }
         // The boundary must be exactly where the certificate's own sweep ends above its record.
         let record = install.floor.history();
         let placed = FinalSweep::placed(
@@ -283,11 +328,30 @@ where
         install.proof = Some((proof, fact));
     }
 
-    /// Fails the install in progress, leaving state unchanged.
+    /// Fails the install in progress, leaving state unchanged, and stops fetching its boundary.
     pub(super) fn reject(&mut self, reason: &'static str) {
-        if let Some(install) = self.install.take() {
-            let _ = install.reply.send(Err(Error::Rejected(reason)));
+        let Some(install) = self.install.take() else {
+            return;
+        };
+        // The order asks again, on its next turn, for any of these blocks it also needs.
+        for block in install.wanted {
+            for key in self.asked.ranges(block) {
+                self.cancel_request(key);
+            }
         }
+        let _ = install.reply.send(Err(Error::Rejected(reason)));
+    }
+
+    /// Drops the install its caller cancelled, leaving state unchanged.
+    fn cancel(&mut self) {
+        if self
+            .install
+            .as_ref()
+            .is_some_and(|install| matches!(install.stage, Stage::Verifying))
+        {
+            self.floor_stale = true;
+        }
+        self.reject("the caller cancelled the install");
     }
 
     /// Advances the install and the waiting floor and prune requests.
@@ -306,11 +370,22 @@ where
         let Some(install) = &self.install else {
             return Ok(());
         };
-        if install.reply.is_closed() && matches!(install.stage, Stage::Boundary(_)) {
-            self.install = None;
+        if install.cancelled() {
+            self.cancel();
             return Ok(());
         }
         match &install.stage {
+            Stage::Queued => {
+                if self.floor_stale {
+                    return Ok(());
+                }
+                let id = install.id;
+                let lqc = install.floor.anchor().clone();
+                if let Some(install) = &mut self.install {
+                    install.stage = Stage::Verifying;
+                }
+                self.verify(super::Verify::Floor, id, lqc);
+            }
             Stage::Verifying | Stage::Publishing(_) => {}
             Stage::Boundary(fact) => {
                 // Every boundary block must be the ancestor at its height of the tip that
@@ -350,11 +425,14 @@ where
                         done = false;
                     }
                 }
-                for (block, low) in wants {
-                    self.want(block, low);
+                if let Some(install) = &mut self.install {
+                    install.wanted = wants.iter().map(|(block, _)| *block).collect();
+                    if done {
+                        install.stage = Stage::Fencing;
+                    }
                 }
-                if done && let Some(install) = &mut self.install {
-                    install.stage = Stage::Fencing;
+                for (block, low) in wants {
+                    self.probe(block, low, Want::Floor);
                 }
             }
             Stage::Fencing => {
@@ -368,6 +446,17 @@ where
                     return Ok(());
                 }
                 let id = install.id;
+                // Every check passed and every block is held: from here the install completes.
+                // A caller that already closed its fence gave up, so nothing is stored.
+                if let Some(fence) = self
+                    .install
+                    .as_mut()
+                    .and_then(|install| install.fence.take())
+                    && fence.commit.send(()).is_err()
+                {
+                    self.cancel();
+                    return Ok(());
+                }
                 let cut = CutEntry {
                     lqc: id,
                     boundary: floor.emitted().to_vec(),

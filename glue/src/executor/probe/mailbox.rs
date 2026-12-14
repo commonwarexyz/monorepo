@@ -2,7 +2,7 @@
 
 use super::Sampled;
 use commonware_actor::mailbox::{Policy, Sender};
-use commonware_consensus::{Block, aggregation::scheme::Scheme};
+use commonware_consensus::{Block, aggregation::scheme::Scheme, types::OutputIndex};
 use commonware_utils::channel::oneshot;
 use std::collections::VecDeque;
 
@@ -14,6 +14,7 @@ where
 {
     /// Samples the validators' newest checkpoints.
     Sample {
+        at_most: Option<OutputIndex>,
         response: oneshot::Sender<Sampled<S, B, F>>,
     },
 }
@@ -28,7 +29,7 @@ where
     type Overflow = VecDeque<Self>;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) {
-        let Self::Sample { response } = &message;
+        let Self::Sample { response, .. } = &message;
         if !response.is_closed() {
             overflow.push_back(message);
         }
@@ -75,8 +76,14 @@ where
     /// the replies that arrive while it waits. Replies carry no request identifier, so a late reply
     /// to an earlier request may count too.
     pub async fn sample(&self) -> Option<Sampled<S, B, F>> {
+        self.sample_at(None).await
+    }
+
+    /// Ask for the newest checkpoint with a floor through at most the given input index.
+    /// Marshal checks the actual index before installing any returned floor.
+    pub(super) async fn sample_at(&self, at_most: Option<OutputIndex>) -> Option<Sampled<S, B, F>> {
         let (response, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::Sample { response });
+        let _ = self.sender.enqueue(Message::Sample { at_most, response });
         receiver.await.ok()
     }
 }

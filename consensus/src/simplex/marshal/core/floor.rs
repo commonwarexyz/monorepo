@@ -171,8 +171,45 @@ pub(super) fn retained_from<E: Epocher>(
     Round::new(epoch, view)
 }
 
-/// Receives a floor's anchor height once the floor is applied.
-pub(super) type Installed = oneshot::Sender<Height>;
+/// A reply for an installation, with an optional checkpoint bound and commit permission.
+pub(crate) struct Installed {
+    pub(super) response: oneshot::Sender<Height>,
+    pub(super) guard: Option<(Height, oneshot::Sender<()>)>,
+}
+
+impl Installed {
+    pub(super) fn canceled(&self) -> bool {
+        self.guard
+            .as_ref()
+            .is_some_and(|(_, commit)| commit.is_closed())
+    }
+
+    /// Ask for the block without authorizing archival as a finalized block. A response
+    /// above the bound still reaches the installer so it can reject the floor.
+    pub(super) fn fetch<C: Digest>(&self, commitment: C, round: Round) -> Option<Request<C>> {
+        let (bound, _) = self.guard.as_ref()?;
+        let height = Height::new(bound.get().saturating_add(1));
+        Some(Request::untrusted(commitment, height, Some(round)))
+    }
+
+    /// A checkpoint attempt cannot displace a floor that already owns dispatch.
+    pub(super) fn replace(
+        current: Option<&Self>,
+        current_round: Round,
+        next: Option<&Self>,
+        next_round: Round,
+    ) -> bool {
+        if current.is_some_and(Self::canceled) {
+            return true;
+        }
+        let current_bounded = current.is_some_and(|request| request.guard.is_some());
+        let next_bounded = next.is_some_and(|request| request.guard.is_some());
+        if current_bounded != next_bounded {
+            return current_bounded;
+        }
+        next_round > current_round
+    }
+}
 
 /// A floor finalization awaiting its anchor block.
 ///
@@ -289,8 +326,28 @@ impl<S: Scheme, C: Digest> State<S, C> {
     }
 
     /// Returns true while repair and application dispatch must wait for the floor anchor.
-    pub(super) const fn blocks_progress(&self) -> bool {
+    pub(super) fn blocks_progress(&self) -> bool {
         self.pending.is_some()
+            && self
+                .installer()
+                .is_none_or(|request| request.guard.is_none())
+    }
+
+    pub(super) fn installer(&self) -> Option<&Installed> {
+        self.pending.as_ref()?.installed.as_ref()
+    }
+
+    /// Wake the actor when a caller abandons a fetch, even if its block never arrives.
+    pub(super) async fn canceled(&mut self) {
+        let Some((_, commit)) = self
+            .pending
+            .as_mut()
+            .and_then(|pending| pending.installed.as_mut())
+            .and_then(|request| request.guard.as_mut())
+        else {
+            return std::future::pending().await;
+        };
+        commit.closed().await;
     }
 
     /// Returns the pending floor, if one awaits its anchor block.

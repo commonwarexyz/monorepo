@@ -31,9 +31,11 @@ pub trait Source: Clone + Send + Sync + 'static {
     /// Returns the checkpoint height of the newest certified checkpoint, if any, without waiting.
     fn latest(&self) -> Option<Height>;
 
-    /// Returns the newest checkpoint to serve, if any.
+    /// Returns the newest checkpoint, with a floor at or below both its block and
+    /// `at_most` when supplied. The bound applies only to the floor.
     fn newest(
         &self,
+        at_most: Option<OutputIndex>,
     ) -> impl Future<Output = Option<Checkpoint<Self::Scheme, Self::Block, Self::Floor>>> + Send;
 }
 
@@ -89,11 +91,12 @@ where
             .map(|certificate| certificate.item.height)
     }
 
-    async fn newest(&self) -> Option<Checkpoint<S, B, M::Floor>> {
+    async fn newest(&self, at_most: Option<OutputIndex>) -> Option<Checkpoint<S, B, M::Floor>> {
         let (certificate, block) = self.checkpoints.latest_retained()?;
+        let index = OutputIndex::new(block.height().get());
         let floor = self
             .marshal
-            .floor_at(OutputIndex::new(block.height().get()))
+            .floor_at(at_most.map_or(index, |bound| bound.min(index)))
             .await
             .ok()
             .flatten()

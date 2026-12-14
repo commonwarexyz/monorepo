@@ -4,7 +4,7 @@
 //! its body are durable, and the acknowledgement window has room. Acknowledgements drain in
 //! order; each drained group is written to the progress record, one write at a time.
 
-use super::{Error, Event, Ledger, Probe, failed, order::Slot};
+use super::{Error, Event, Ledger, Probe, Want, failed, order::Slot};
 use crate::{
     Reporter,
     multimmit::{
@@ -279,10 +279,13 @@ where
 
     /// Wants the exact block `block` and its ancestors down to `low`.
     pub(super) fn want(&mut self, block: BlockRef<H::Digest>, low: Height) {
-        self.probe(block, low, false);
+        self.probe(block, low, Want::Order);
     }
 
-    fn probe(&mut self, block: BlockRef<H::Digest>, low: Height, speculative: bool) {
+    /// Looks for `block` in the broadcast buffer, then fetches it and its ancestors down to
+    /// `low` from peers.
+    pub(super) fn probe(&mut self, block: BlockRef<H::Digest>, low: Height, want: Want) {
+        let speculative = want == Want::Hint;
         if self.blocks.known(block) || self.buffering.contains(&block) {
             return;
         }
@@ -322,7 +325,7 @@ where
             move |found| {
                 Event::Buffered(
                     block,
-                    Some(Probe { low, speculative }),
+                    Some(Probe { low, want }),
                     found.map(|digested| digested.inner_shared()),
                 )
             },
@@ -331,7 +334,8 @@ where
 
     /// Fetches `head` and its ancestors down to `low` from peers.
     pub(super) fn fetch_range(&mut self, head: BlockRef<H::Digest>, probe: Probe) {
-        let Probe { low, speculative } = probe;
+        let Probe { low, want } = probe;
+        let speculative = want == Want::Hint;
         // The buffer probe already reserved one block. Extend the request only into free
         // space. Each missing ancestor is requested again until the path is complete.
         let available =
@@ -429,7 +433,7 @@ where
                 }
             }
             match missing {
-                Some(block) => self.probe(block, low, true),
+                Some(block) => self.probe(block, low, Want::Hint),
                 None => self.hints[chain] = None,
             }
         }

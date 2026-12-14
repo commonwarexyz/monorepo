@@ -7,8 +7,12 @@ use commonware_codec::{Buf, Codec, EncodeSize, Error, FixedSize, Read, ReadExt a
 use commonware_consensus::{
     Block,
     aggregation::{scheme::Scheme, types::Certificate},
+    types::OutputIndex,
 };
 use std::sync::Arc;
+
+/// Executor probes extend the shared request and response tags with a bounded floor request.
+const REQUEST_AT: u8 = 2;
 
 /// A checkpoint as it travels between peers. Its block is unbound until the receiver computes
 /// the block's digest and checks it against the certificate.
@@ -45,6 +49,8 @@ where
 {
     /// Asks for the receiver's newest checkpoint.
     Request,
+    /// Asks for the newest checkpoint with a floor at or below this input index.
+    RequestAt(OutputIndex),
     /// The sender's newest checkpoint.
     Response(Response<S, B, F>),
 }
@@ -58,6 +64,10 @@ where
     fn write(&self, writer: &mut impl BufMut) {
         match self {
             Self::Request => Tag::Request.write(writer),
+            Self::RequestAt(index) => {
+                REQUEST_AT.write(writer);
+                index.write(writer);
+            }
             Self::Response(checkpoint) => {
                 Tag::Response.write(writer);
                 checkpoint.certificate.write(writer);
@@ -78,6 +88,7 @@ where
         Tag::SIZE
             + match self {
                 Self::Request => 0,
+                Self::RequestAt(_) => OutputIndex::SIZE,
                 Self::Response(checkpoint) => {
                     checkpoint.certificate.encode_size()
                         + checkpoint.block.encode_size()
@@ -100,6 +111,10 @@ where
         reader: &mut impl Buf,
         (certificate, block, floor): &Self::Cfg,
     ) -> Result<Self, Error> {
+        if reader.chunk().first() == Some(&REQUEST_AT) {
+            u8::read(reader)?;
+            return Ok(Self::RequestAt(OutputIndex::read(reader)?));
+        }
         match Tag::read(reader)? {
             Tag::Request => Ok(Self::Request),
             Tag::Response => Ok(Self::Response(Response {

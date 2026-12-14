@@ -6,6 +6,7 @@ use super::{
     mailbox::Message,
     wire,
 };
+use crate::executor::mailbox::JoinProgress;
 use bytes::{BufMut, Bytes};
 use commonware_actor::mailbox as actor_mailbox;
 use commonware_codec::{
@@ -37,7 +38,9 @@ use commonware_runtime::{
     deterministic,
 };
 use commonware_utils::{
-    NZDuration, NZU64, NZUsize, channel::fallible::OneshotExt as _, non_empty, probability,
+    NZDuration, NZU64, NZUsize,
+    channel::{fallible::OneshotExt as _, oneshot},
+    non_empty, probability,
     sync::Mutex,
 };
 use std::{
@@ -161,11 +164,14 @@ type TestMailbox = Mailbox<ed25519::Scheme, Executed, Floor>;
 
 /// Serves whatever checkpoint the test sets, if any.
 #[derive(Clone, Default)]
-pub(super) struct Fixed(Arc<Mutex<Option<TestCheckpoint>>>);
+pub(super) struct Fixed {
+    checkpoint: Arc<Mutex<Option<TestCheckpoint>>>,
+    retained: Arc<Mutex<Option<Floor>>>,
+}
 
 impl Fixed {
     fn set(&self, checkpoint: TestCheckpoint) {
-        *self.0.lock() = Some(checkpoint);
+        *self.checkpoint.lock() = Some(checkpoint);
     }
 }
 
@@ -183,14 +189,21 @@ impl Source for Fixed {
     }
 
     fn latest(&self) -> Option<Height> {
-        self.0
+        self.checkpoint
             .lock()
             .as_ref()
             .map(|checkpoint| checkpoint.certificate.item.height)
     }
 
-    async fn newest(&self) -> Option<TestCheckpoint> {
-        self.0.lock().clone()
+    async fn newest(&self, at_most: Option<OutputIndex>) -> Option<TestCheckpoint> {
+        let mut checkpoint = self.checkpoint.lock().clone()?;
+        if let Some(bound) = at_most {
+            checkpoint.floor = checkpoint
+                .floor
+                .filter(|floor| floor.0 <= bound.get())
+                .or_else(|| (*self.retained.lock()).filter(|floor| floor.0 <= bound.get()));
+        }
+        Some(checkpoint)
     }
 }
 
@@ -351,6 +364,21 @@ impl Validators {
             .find(|line| line.starts_with(&prefix) && line.contains("index=\"0\""))
             .unwrap_or_else(|| panic!("missing {name}: {metrics}"));
         line.split_whitespace().last().unwrap().parse().unwrap()
+    }
+}
+
+#[test]
+fn bounded_requests_have_a_distinct_tag_and_require_the_full_index() {
+    type Message = wire::Message<ed25519::Scheme, Executed, Floor>;
+    let cfg = (4, (), ());
+    let bound = OutputIndex::new(u64::MAX);
+    let encoded = Message::RequestAt(bound).encode();
+    assert_eq!(encoded[0], 2);
+    assert!(
+        matches!(Message::decode_cfg(encoded.clone(), &cfg), Ok(Message::RequestAt(index)) if index == bound)
+    );
+    for end in 1..encoded.len() {
+        assert!(Message::decode_cfg(encoded.slice(..end), &cfg).is_err());
     }
 }
 
@@ -611,7 +639,7 @@ async fn request_as_outsider(
                 .unwrap()
             {
                 wire::Message::Response(checkpoint) => Some(checkpoint.certificate.item.height),
-                wire::Message::Request => panic!("a validator answers with a response"),
+                wire::Message::Request | wire::Message::RequestAt(_) => panic!("a validator answers with a response"),
             }
         },
         _ = context.sleep(Duration::from_millis(100)) => None,
@@ -742,6 +770,12 @@ struct Busy;
 struct Marshal {
     /// The index each accepted floor, by view, resumes after.
     accepts: Arc<Mutex<BTreeMap<u64, u64>>>,
+    /// The durable index after a successful installation.
+    installed: Arc<Mutex<Option<OutputIndex>>>,
+    /// Floors whose anchor data is unavailable.
+    unavailable: BTreeSet<u64>,
+    /// Delay the durable write after taking permission to commit.
+    slow_commit: Option<Arc<deterministic::Context>>,
     /// Whether marshal is too busy to install anything.
     busy: Arc<Mutex<bool>>,
     /// The view of every floor offered, in order.
@@ -768,47 +802,66 @@ impl Floors for Marshal {
         Ok(None)
     }
 
-    async fn install(&self, floor: Floor) -> Result<Option<OutputIndex>, Busy> {
+    async fn resume_index(&self) -> Result<Option<OutputIndex>, Busy> {
+        Ok(*self.installed.lock())
+    }
+
+    async fn install(
+        &self,
+        floor: Floor,
+        at_most: OutputIndex,
+        commit: oneshot::Sender<()>,
+    ) -> Result<Option<OutputIndex>, Busy> {
         self.installs.lock().push(floor.0);
         if *self.busy.lock() {
             return Err(Busy);
         }
-        Ok(self
+        if self.unavailable.contains(&floor.0) {
+            return std::future::pending().await;
+        }
+        let Some(index) = self
             .accepts
             .lock()
             .get(&floor.0)
             .copied()
-            .map(OutputIndex::new))
+            .map(OutputIndex::new)
+        else {
+            return Ok(None);
+        };
+        if index > at_most || commit.send(()).is_err() {
+            return Ok(None);
+        }
+        if let Some(context) = &self.slow_commit {
+            context.sleep(Duration::from_millis(20)).await;
+        }
+        *self.installed.lock() = Some(index);
+        Ok(Some(index))
     }
 }
 
 /// An executed chain that records the targets it is offered.
 #[derive(Clone, Default)]
 struct TestChain {
-    /// Whether the chain has a state sync target or a base already.
-    resumed: bool,
+    /// A running application may record only some of the targets offered to it.
+    recorded: Option<OutputIndex>,
+    /// A chain that already has a base needs only marshal repair.
+    base: Option<OutputIndex>,
     /// The height of every block offered, in order.
     offered: Arc<Mutex<Vec<u64>>>,
-    /// Whether the chain has a base.
-    based: Arc<Mutex<bool>>,
-    /// Every index marshal never delivers an input after.
-    stalled: BTreeSet<u64>,
 }
 
 impl Chain<Executed> for TestChain {
-    async fn awaits_floor(&self) -> bool {
-        !self.resumed && !*self.based.lock()
+    async fn join_progress(&self) -> Option<JoinProgress> {
+        if let Some(base) = self.base {
+            return Some(JoinProgress::Based(base));
+        }
+        let height = self
+            .recorded
+            .or_else(|| self.offered.lock().last().copied().map(OutputIndex::new));
+        Some(height.map_or(JoinProgress::Waiting, JoinProgress::Syncing))
     }
 
-    async fn has_base(&self) -> bool {
-        *self.based.lock()
-    }
-
-    async fn resumed_after(&self, index: OutputIndex) -> bool {
-        *self.based.lock() || !self.stalled.contains(&index.get())
-    }
-
-    async fn sync_to(&self, block: Digested<Executed>, proof: Bytes) -> bool {
+    async fn sync_to(&self, block: Digested<Executed>, proof: Bytes) {
         let certificate = Certificate::<ed25519::Scheme, Digest>::decode_cfg(proof, &4).unwrap();
         assert_eq!(certificate.item.digest, block.digest());
         assert_eq!(
@@ -816,7 +869,6 @@ impl Chain<Executed> for TestChain {
             block.height().get()
         );
         self.offered.lock().push(block.inner().height.get());
-        !*self.based.lock()
     }
 }
 
@@ -861,7 +913,7 @@ async fn join_with(
     let responder = context.child("responder").spawn({
         let answered = Arc::clone(&answered);
         move |_| async move {
-            while let Some(Message::Sample { response }) = requests.recv().await {
+            while let Some(Message::Sample { response, .. }) = requests.recv().await {
                 let Some(sampled) = samples.pop_front() else {
                     return;
                 };
@@ -886,7 +938,7 @@ async fn join_with(
 fn join_installs_the_newest_floor_marshal_accepts() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
         let marshal = Marshal::default();
-        marshal.accepts.lock().insert(5, 4);
+        marshal.accepts.lock().insert(5, 7);
         let chain = TestChain::default();
         join_with(&mut context, &marshal, &chain, vec![(3, vec![9, 5, 2])]).await;
         assert_eq!(*marshal.installs.lock(), vec![9, 5]);
@@ -900,11 +952,8 @@ fn join_replaces_a_floor_marshal_does_not_resume_from() {
         // Peers pruned what marshal needs after the first floor, so it never resumes from it.
         let marshal = Marshal::default();
         marshal.accepts.lock().insert(5, 4);
-        marshal.accepts.lock().insert(9, 16);
-        let chain = TestChain {
-            stalled: BTreeSet::from([4]),
-            ..TestChain::default()
-        };
+        marshal.accepts.lock().insert(9, 17);
+        let chain = TestChain::default();
         join_with(
             &mut context,
             &marshal,
@@ -913,25 +962,53 @@ fn join_replaces_a_floor_marshal_does_not_resume_from() {
         )
         .await;
         assert_eq!(*marshal.installs.lock(), vec![5, 9]);
-        assert_eq!(*chain.offered.lock(), vec![17]);
+        assert_eq!(*chain.offered.lock(), vec![7, 11, 17]);
     });
 }
 
 #[test]
-fn join_offers_only_checkpoints_at_or_above_the_floor() {
+fn join_rejects_a_genuine_floor_above_the_last_checkpoint() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+        // Both floors verify. Resuming after 12 would skip inputs 8 through 12.
+        // The last certified block is 7 and the log stops before the next checkpoint.
         let marshal = Marshal::default();
-        marshal.accepts.lock().insert(5, 10);
+        marshal.accepts.lock().extend([(13, 12), (8, 7)]);
         let chain = TestChain::default();
-        join_with(
-            &mut context,
-            &marshal,
-            &chain,
-            vec![(3, vec![5]), (5, vec![5])],
-        )
-        .await;
-        assert_eq!(*marshal.installs.lock(), vec![5]);
-        assert_eq!(*chain.offered.lock(), vec![11]);
+        join_with(&mut context, &marshal, &chain, vec![(3, vec![13, 8])]).await;
+        assert_eq!(*marshal.installs.lock(), vec![13, 8]);
+        assert_eq!(*marshal.installed.lock(), Some(OutputIndex::new(7)));
+        assert_eq!(*chain.offered.lock(), vec![7]);
+    });
+}
+
+#[test]
+fn join_skips_a_floor_with_an_unavailable_anchor() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+        let marshal = Marshal {
+            unavailable: BTreeSet::from([9]),
+            ..Marshal::default()
+        };
+        marshal.accepts.lock().insert(5, 7);
+        let chain = TestChain::default();
+        join_with(&mut context, &marshal, &chain, vec![(3, vec![9, 5])]).await;
+        assert_eq!(*marshal.installs.lock(), vec![9, 5]);
+        assert_eq!(*chain.offered.lock(), vec![7]);
+    });
+}
+
+#[test]
+fn join_waits_for_a_commit_that_started_before_the_deadline() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+        let marshal = Marshal {
+            slow_commit: Some(Arc::new(context.child("commit"))),
+            ..Marshal::default()
+        };
+        marshal.accepts.lock().extend([(9, 7), (5, 4)]);
+        let chain = TestChain::default();
+        join_with(&mut context, &marshal, &chain, vec![(3, vec![9, 5])]).await;
+        assert_eq!(*marshal.installs.lock(), vec![9]);
+        assert_eq!(*marshal.installed.lock(), Some(OutputIndex::new(7)));
+        assert_eq!(*chain.offered.lock(), vec![7]);
     });
 }
 
@@ -940,7 +1017,7 @@ fn join_samples_again_until_marshal_installs_a_floor() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
         // No sampled validator serves a floor, then marshal is busy, then it installs one.
         let marshal = Marshal::default();
-        marshal.accepts.lock().insert(3, 2);
+        marshal.accepts.lock().insert(3, 7);
         let chain = TestChain::default();
         let busy = context.child("busy").spawn({
             let marshal = marshal.clone();
@@ -961,40 +1038,56 @@ fn join_samples_again_until_marshal_installs_a_floor() {
         .await;
         busy.await.unwrap();
         assert_eq!(*marshal.installs.lock(), vec![3, 3]);
-        assert_eq!(*chain.offered.lock(), vec![7]);
+        assert_eq!(*chain.offered.lock(), vec![3, 5, 7]);
     });
 }
 
 #[test]
-fn join_after_a_restart_keeps_marshal_where_it_is() {
+fn join_never_skips_to_an_update_the_application_may_decline() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
         let marshal = Marshal::default();
+        marshal.accepts.lock().extend([(16, 15), (8, 7)]);
         let chain = TestChain {
-            resumed: true,
+            recorded: Some(OutputIndex::new(7)),
             ..TestChain::default()
         };
-        join_with(
-            &mut context,
-            &marshal,
-            &chain,
-            vec![(3, vec![5]), (4, vec![5])],
-        )
-        .await;
-        assert!(marshal.installs.lock().is_empty());
-        assert_eq!(*chain.offered.lock(), vec![7, 9]);
+        join_with(&mut context, &marshal, &chain, vec![(7, vec![16, 8])]).await;
+        assert_eq!(*chain.offered.lock(), vec![15]);
+        assert_eq!(*marshal.installed.lock(), Some(OutputIndex::new(7)));
     });
 }
 
 #[test]
-fn join_returns_once_the_chain_has_a_base() {
+fn join_requests_an_older_floor_when_all_peers_advertise_newer_checkpoints() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+        let validators = Validators::start(&mut context, 4).await;
+        for source in validators.sources.iter().skip(1) {
+            source.set(validators.checkpoint(51, 103, Some(103)));
+            *source.retained.lock() = Some(Floor(95));
+        }
+        // Marshal replayed input 8 but peers pruned 9 while the application moved to 95.
         let marshal = Marshal::default();
-        let chain = TestChain::default();
-        *chain.based.lock() = true;
-        let answered = join_with(&mut context, &marshal, &chain, vec![(3, vec![5])]).await;
-        assert_eq!(answered, 0);
-        assert!(marshal.installs.lock().is_empty());
+        *marshal.installed.lock() = Some(OutputIndex::new(8));
+        marshal.accepts.lock().extend([(103, 103), (95, 95)]);
+        let chain = TestChain {
+            base: Some(OutputIndex::new(95)),
+            ..TestChain::default()
+        };
+        drive(
+            context.child("join"),
+            validators.sampler,
+            marshal.clone(),
+            chain.clone(),
+            NZDuration!(Duration::from_millis(10)),
+        )
+        .await;
+        assert_eq!(*marshal.installed.lock(), chain.base);
         assert!(chain.offered.lock().is_empty());
+        // Restart at the end of the stream. No later input or peer reply is needed.
+        assert_eq!(
+            join_with(&mut context, &marshal, &chain, vec![(51, vec![])]).await,
+            0
+        );
     });
 }
 

@@ -1,37 +1,38 @@
 //! Joining a network by state-syncing from a sampled checkpoint.
 
 use super::Mailbox;
-use crate::executor;
+use crate::executor::{self, mailbox::JoinProgress};
 use bytes::Bytes;
 use commonware_codec::Encode as _;
 use commonware_consensus::{
-    Block, Heightable as _, Roundable as _,
+    Block, Roundable as _,
     aggregation::scheme::Scheme,
     marshal::Floors,
     types::{OutputIndex, Round},
 };
 use commonware_cryptography::Digested;
+use commonware_macros::select;
 use commonware_runtime::Clock;
-use commonware_utils::NonZeroDuration;
-use std::future::Future;
+use commonware_utils::{NonZeroDuration, channel::oneshot};
+use std::{future::Future, pin::pin, time::Duration};
 use tracing::{debug, warn};
 
-/// Resumes `marshal` from the newest floor the validators serve that it accepts, then offers
-/// `chain` the block of a newly sampled checkpoint every `resample`, until the chain has a base.
+/// Saves a certified checkpoint and brings marshal and the application up to it.
 ///
-/// Peers may prune what marshal needs to resume from a floor before it does, so until marshal
-/// delivers an input after its floor, each sample installs a newer floor in its place and no
-/// checkpoint is offered. A checkpoint is offered only once it is at or above the index marshal
-/// resumes after, so that no input after the base is missing. A chain that already has a state
-/// sync target or a base, as after a restart, keeps marshal where it is and is only offered newer
-/// checkpoints. Returns once the chain has a base, or the probe stopped.
+/// A peer can supply a valid floor that skips inputs above the checkpoint. Marshal
+/// checks the resume index against the saved checkpoint before committing a floor.
+/// The joiner can cancel a stalled fetch until marshal starts its local commit.
 ///
-/// Each sample asks every validator for a full checkpoint, so `resample` bounds that cost for as
-/// long as the sync runs. A state sync only progresses toward a checkpoint whose state peers still
-/// retain, so `resample` should not exceed how long validators retain it. The peer that serves the
-/// newest round supplies the floor. One faulty validator can supply a genuine floor above every
-/// sampled checkpoint, which delays the first offer until a checkpoint passes it. Installing a
-/// floor has no timeout because an abandoned install may still complete.
+/// Before installing a floor, the joiner saves the checkpoint as a sync target.
+/// It can skip inputs only through the height the application is certain to reach.
+/// Once the chain has a base, the joiner repairs delivery through that fixed height.
+///
+/// Peers must retain a compatible floor and the inputs after it until marshal catches
+/// up to the base the application reaches. A checkpoint at the floor needs no later input.
+/// Run one joiner per chain and let it own floor installation.
+///
+/// Each sample asks every validator for a full checkpoint. Sample often enough that
+/// peers still serve the state of a sampled checkpoint when the chain starts syncing.
 pub async fn join<E, S, B, M>(
     context: E,
     probe: Mailbox<S, B, M::Floor>,
@@ -49,35 +50,20 @@ pub async fn join<E, S, B, M>(
 
 /// The executed chain a joining node state-syncs.
 pub(super) trait Chain<B: Block>: Send + Sync {
-    /// Returns whether the chain has neither a base nor a state sync target.
-    fn awaits_floor(&self) -> impl Future<Output = bool> + Send;
+    /// Returns the safe resume bound, or None if the executor stopped.
+    fn join_progress(&self) -> impl Future<Output = Option<JoinProgress>> + Send;
 
-    /// Returns whether the chain has a base.
-    fn has_base(&self) -> impl Future<Output = bool> + Send;
-
-    /// Returns whether marshal delivered the chain an input after `index`, or the chain has a
-    /// base.
-    fn resumed_after(&self, index: OutputIndex) -> impl Future<Output = bool> + Send;
-
-    /// Offers a verified block and its certificate. Returns `false` once the chain has a base.
-    fn sync_to(&self, block: Digested<B>, proof: Bytes) -> impl Future<Output = bool> + Send;
+    /// Offers a verified checkpoint and waits for the executor to handle it.
+    fn sync_to(&self, block: Digested<B>, proof: Bytes) -> impl Future<Output = ()> + Send;
 }
 
 impl<B: Block> Chain<B> for executor::Mailbox<B> {
-    fn awaits_floor(&self) -> impl Future<Output = bool> + Send {
-        Self::awaits_floor(self)
+    fn join_progress(&self) -> impl Future<Output = Option<JoinProgress>> + Send {
+        Self::join_progress(self)
     }
 
-    fn has_base(&self) -> impl Future<Output = bool> + Send {
-        Self::has_base(self)
-    }
-
-    fn resumed_after(&self, index: OutputIndex) -> impl Future<Output = bool> + Send {
-        Self::resumed_after(self, index)
-    }
-
-    fn sync_to(&self, block: Digested<B>, proof: Bytes) -> impl Future<Output = bool> + Send {
-        self.sync_to_with_proof(block, proof)
+    async fn sync_to(&self, block: Digested<B>, proof: Bytes) {
+        self.sync_to_with_proof(block, proof).await;
     }
 }
 
@@ -95,71 +81,125 @@ pub(super) async fn drive<E, S, B, M, C>(
     M: Floors,
     C: Chain<B>,
 {
-    let mut installing = chain.awaits_floor().await;
-    let mut floor = None;
+    let mut base = None;
+    let mut round = None;
+    let mut wait = resample.get();
     loop {
-        if chain.has_base().await {
-            return;
-        }
-        let Some(sampled) = probe.sample().await else {
-            warn!("probe stopped before the chain has a base");
-            return;
-        };
-        if installing && !resumed(&chain, floor).await {
-            let above = floor.map(|(round, _)| round);
-            if let Some(installed) = install(&marshal, sampled.floors, above).await {
-                floor = Some(installed);
-            }
-        }
-        installing = installing && !resumed(&chain, floor).await;
-        let height = sampled.block.height();
-        match floor {
-            _ if installing => {}
-            Some((_, index)) if height.get() < index.get() => {
-                debug!(%height, %index, "sampled checkpoint is below marshal's floor");
-            }
-            _ => {
-                if !chain
-                    .sync_to(sampled.block, sampled.certificate.encode())
-                    .await
-                {
+        let at_most = match chain.join_progress().await {
+            Some(JoinProgress::Waiting) => None,
+            Some(JoinProgress::Syncing(recorded)) => Some(recorded),
+            Some(JoinProgress::Based(applied)) => {
+                // Freeze the first applied height. A busy consumer can stay ahead of marshal.
+                let through = *base.get_or_insert(applied);
+                if covered(&marshal, through).await {
                     return;
                 }
+                Some(through)
+            }
+            None => return,
+        };
+        // Acknowledgements can close the last gap without another peer replying.
+        let mut sample = pin!(probe.sample_at(at_most));
+        let sampled = loop {
+            select! {
+                result = &mut sample => break result,
+                _ = context.sleep(resample.get()) => {
+                    let Some(progress) = chain.join_progress().await else {
+                        return;
+                    };
+                    if let JoinProgress::Based(applied) = progress
+                        && covered(&marshal, *base.get_or_insert(applied)).await
+                    {
+                        return;
+                    }
+                },
+            }
+        };
+        let Some(sampled) = sampled else {
+            warn!("probe stopped before marshal caught up");
+            return;
+        };
+
+        if base.is_none() {
+            // Persist even a privately assembled proof before marshal can skip any inputs.
+            // The application may finish at an earlier offer while we send this one.
+            chain
+                .sync_to(sampled.block, sampled.certificate.encode())
+                .await;
+        }
+        let bound = match chain.join_progress().await {
+            Some(JoinProgress::Syncing(recorded)) => Some(recorded),
+            Some(JoinProgress::Based(applied)) => Some(*base.get_or_insert(applied)),
+            Some(JoinProgress::Waiting) => None,
+            None => return,
+        };
+        if let Some(bound) = bound
+            && !covered(&marshal, bound).await
+        {
+            let mut timed_out = false;
+            if let Some(new_round) = install(
+                &context,
+                &marshal,
+                sampled.floors,
+                round,
+                bound,
+                wait,
+                &mut timed_out,
+            )
+            .await
+            {
+                round = Some(new_round);
+                wait = resample.get();
+            } else if timed_out {
+                // Allow a slow honest anchor to finish on a later attempt.
+                wait = wait.saturating_add(resample.get());
             }
         }
         context.sleep(resample.get()).await;
     }
 }
 
-/// Returns whether marshal delivered `chain` an input after the installed `floor`.
-async fn resumed<B: Block, C: Chain<B>>(chain: &C, floor: Option<(Round, OutputIndex)>) -> bool {
-    match floor {
-        Some((_, index)) => chain.resumed_after(index).await,
-        None => false,
-    }
+/// The executed genesis consumes no ordered input.
+async fn covered(marshal: &impl Floors, through: OutputIndex) -> bool {
+    through == OutputIndex::zero()
+        || matches!(marshal.resume_index().await, Ok(Some(index)) if index >= through)
 }
 
-/// Installs the newest of `floors`, ordered newest first, that is of a round after `above` and
-/// that marshal accepts. Returns its round and the index it resumes after.
-///
-/// Returns `None` if marshal rejects every such floor, or cannot serve the request.
+/// Try the newest eligible floor first. A peer may pair a genuine checkpoint with a
+/// genuine floor above it. Marshal checks the index before committing the floor.
 async fn install<M: Floors>(
+    context: &impl Clock,
     marshal: &M,
     floors: Vec<M::Floor>,
     above: Option<Round>,
-) -> Option<(Round, OutputIndex)> {
-    if floors.is_empty() {
-        debug!("no sampled validator served a floor");
-    }
+    at_most: OutputIndex,
+    wait: Duration,
+    timed_out: &mut bool,
+) -> Option<Round> {
     for floor in floors {
         let round = floor.round();
         if above.is_some_and(|above| round <= above) {
             break;
         }
-        match marshal.install(floor).await {
+        let (commit, mut started) = oneshot::channel();
+        let mut attempt = pin!(marshal.install(floor, at_most, commit));
+        let result = select! {
+            result = &mut attempt => result,
+            _ = context.sleep(wait) => {
+                // Closing and draining distinguishes a cancelled fetch from a commit
+                // that already started. Only the latter can still advance the floor.
+                started.close();
+                if started.try_recv().is_err() {
+                    *timed_out = true;
+                    continue;
+                }
+                attempt.await
+            },
+        };
+        match result {
             Ok(Some(index)) => {
                 debug!(?round, %index, "installed marshal's floor");
-                return Some((round, index));
+                return Some(round);
             }
             Ok(None) => debug!(?round, "marshal rejected a floor"),
             Err(error) => {

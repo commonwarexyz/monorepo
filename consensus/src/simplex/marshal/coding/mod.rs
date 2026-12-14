@@ -1771,6 +1771,11 @@ mod tests {
     }
 
     #[test_traced("WARN")]
+    fn test_coding_bounded_floor_recovery() {
+        harness::bounded_floor_recovery::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
     fn test_coding_finalization_floors_survive_pruning() {
         harness::finalization_floors_survive_pruning::<CodingHarness>();
     }

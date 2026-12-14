@@ -13,7 +13,7 @@
 
 use crate::{Block, Roundable, types::OutputIndex};
 use commonware_cryptography::{Digested, Digestible};
-use commonware_utils::{Acknowledgement, acknowledgement::Exact};
+use commonware_utils::{Acknowledgement, acknowledgement::Exact, channel::oneshot};
 use std::{future::Future, num::NonZeroUsize};
 
 /// A finalized block at its index in a marshal's stream.
@@ -130,19 +130,28 @@ pub trait Floors: Ledger {
         at: OutputIndex,
     ) -> impl Future<Output = Result<Option<(OutputIndex, Self::Floor)>, Self::Error>> + Send;
 
-    /// Makes the marshal resume the stream from `floor`, and returns the index it resumes after,
-    /// or `None` if the marshal rejected the floor.
+    /// Returns the durable index after which the marshal resumes delivery, if any.
+    /// Both installing a floor and acknowledging inputs can advance this index.
+    fn resume_index(&self)
+    -> impl Future<Output = Result<Option<OutputIndex>, Self::Error>> + Send;
+
+    /// Verifies a peer's floor and resumes delivery after its authenticated index.
     ///
-    /// `floor` may come from an untrusted peer: the marshal verifies it and rejects one that does
-    /// not verify, or of a round it already passed. It returns once the floor is durably installed,
-    /// which may wait for the marshal to fetch the floor's data from peers. After a rejection, the
-    /// caller may install another floor.
+    /// Reject the floor if its index exceeds `at_most`, the highest input covered by the
+    /// checkpoint. Return `None` for a rejected, superseded or cancelled floor.
+    ///
+    /// Once all required data is available, send on `commit` before changing the resume
+    /// point. If the send fails, abandon the attempt. After a successful send, finish the
+    /// local write and return the durable index. The caller can close the receiver to
+    /// cancel a stalled fetch and must wait for the result if the send already succeeded.
     ///
     /// A node installs a floor before relying on anything the marshal delivers. Once one is
     /// installed, acknowledging a block the marshal delivered before it has no effect.
     fn install(
         &self,
         floor: Self::Floor,
+        at_most: OutputIndex,
+        commit: oneshot::Sender<()>,
     ) -> impl Future<Output = Result<Option<OutputIndex>, Self::Error>> + Send;
 }
 

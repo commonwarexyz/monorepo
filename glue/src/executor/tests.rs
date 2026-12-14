@@ -1,6 +1,6 @@
 //! Executor tests.
 
-use super::*;
+use super::{mailbox::JoinProgress, *};
 use bytes::BufMut;
 use commonware_actor::{Feedback, mailbox::new as channel};
 use commonware_codec::{
@@ -248,6 +248,8 @@ enum Reach {
     /// The target it started from, at once.
     #[default]
     Target,
+    /// Receive updates without recording or reaching them.
+    Ignore,
     /// The first newer target.
     Update,
     /// The target it started from, once a newer one arrives.
@@ -295,6 +297,7 @@ impl Execute<deterministic::Context> for Adder {
                 return future::pending().await;
             };
             match self.reach {
+                Reach::Ignore => {}
                 Reach::Update => return block,
                 Reach::Target | Reach::Stale => return target,
                 Reach::Record(height) => {
@@ -1303,10 +1306,9 @@ fn checkpoint_start_executes_after_the_synced_block() {
         assert!(mailbox.block_at(Height::zero()).await.is_none());
 
         // Inputs at or below the synced block are acknowledged without executing them.
-        assert!(mailbox.awaits_floor().await);
+        assert_eq!(mailbox.join_progress().await, Some(JoinProgress::Waiting));
         let base = certified(3, 2, 100);
         mailbox.sync_to(base.clone()).await;
-        assert!(!mailbox.awaits_floor().await);
         until_acknowledged(&context, &mut waiters[1]).await;
         assert!(acknowledged(&mut waiters[0]));
 
@@ -1331,25 +1333,72 @@ fn checkpoint_start_executes_after_the_synced_block() {
 }
 
 #[test]
-fn checkpoint_start_reports_whether_marshal_resumed_after_its_floor() {
-    deterministic::Runner::default().start(|context| async move {
-        let parts = Parts {
+fn join_progress_tracks_the_recorded_target_until_restart() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+        let mut parts = Parts {
+            adder: Adder {
+                reach: Reach::Ignore,
+                ..Adder::default()
+            },
             checkpoint: true,
             ..Parts::default()
         };
-        let (_executor, mut inbox, mailbox) = parts.start(&context).await;
-        assert!(!mailbox.resumed_after(OutputIndex::new(1)).await);
+        let (executor, mut inbox, mailbox) = parts.start(&context).await;
+        let genesis = Digested::<Total>::compute(parts.adder.genesis().await, &Sequential).await;
+        let first = certificate(&schemes, 0, genesis.digest());
+        assert!(
+            mailbox
+                .sync_to_with_proof(genesis.clone(), first.encode())
+                .await
+        );
+        let mut inputs = report(&mut inbox, &[(0, 9), (1, 1)]);
+        until_acknowledged(&context, &mut inputs[0]).await;
 
-        let _first = report(&mut inbox, &[(2, 1)]);
-        context.sleep(Duration::from_millis(10)).await;
-        assert!(mailbox.resumed_after(OutputIndex::new(1)).await);
-        assert!(!mailbox.resumed_after(OutputIndex::new(2)).await);
+        // The application can still return genesis after the executor persists block 15.
+        let mut target = genesis;
+        for _ in 1..=15 {
+            target = child(&target, 1);
+        }
+        let private = certificate(&schemes, 15, target.digest());
+        assert!(
+            mailbox
+                .sync_to_with_proof(target.clone(), private.encode())
+                .await
+        );
+        assert_eq!(
+            mailbox.join_progress().await,
+            Some(JoinProgress::Syncing(OutputIndex::zero()))
+        );
+        assert!(!acknowledged(&mut inputs[1]));
+        executor.abort();
+        let _ = executor.await;
+        assert_eq!(mailbox.join_progress().await, None);
 
-        // A newer floor supersedes the inputs delivered after the old one.
-        let _second = report(&mut inbox, &[(5, 4)]);
-        context.sleep(Duration::from_millis(10)).await;
-        assert!(!mailbox.resumed_after(OutputIndex::new(5)).await);
-        assert!(mailbox.resumed_after(OutputIndex::new(4)).await);
+        // A restart begins at the newest persisted target without another peer reply.
+        parts.adder.reach = Reach::Target;
+        let (_executor, mut inbox, mailbox) = parts.start(&context.child("restarted")).await;
+        let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(1));
+        checkpoints
+            .restore(&mut context, &schemes[0], &Sequential)
+            .await
+            .unwrap();
+        let (proof, block) = checkpoints.latest_retained().unwrap();
+        assert_eq!(proof.encode(), private.encode());
+        assert_eq!(block.digest(), target.digest());
+
+        let mut next = report(&mut inbox, &[(16, 3)]);
+        until(&context, || parts.consumer.heights() == vec![16]).await;
+        assert_eq!(
+            mailbox.join_progress().await,
+            Some(JoinProgress::Based(OutputIndex::new(15)))
+        );
+        parts.consumer.apply(16);
+        until_acknowledged(&context, &mut next[0]).await;
+        assert_eq!(
+            mailbox.join_progress().await,
+            Some(JoinProgress::Based(OutputIndex::new(16)))
+        );
     });
 }
 
@@ -1370,11 +1419,13 @@ fn sync_follows_newer_targets_and_resumes_after_a_crash() {
         executor.abort();
         let _ = executor.await;
 
-        // The persisted target restarts the sync, which keeps marshal's floor, and only newer
-        // targets reach it.
+        // The persisted target restarts the sync, and only newer targets reach it.
         let restarted_context = context.child("restarted");
         let (_executor, mut inbox, mailbox) = parts.start(&restarted_context).await;
-        assert!(!mailbox.awaits_floor().await);
+        assert_eq!(
+            mailbox.join_progress().await,
+            Some(JoinProgress::Syncing(OutputIndex::new(3)))
+        );
         until(&context, || *parts.adder.synced.lock() == vec![3, 3]).await;
         assert!(mailbox.sync_to(certified(2, 1, 50)).await);
         assert!(mailbox.sync_to(certified(3, 2, 100)).await);
@@ -1443,6 +1494,10 @@ fn sync_acknowledges_the_inputs_it_is_certain_to_reach() {
         let recorded = child(&child(&base, 1), 1);
         mailbox.sync_to(recorded.clone()).await;
         until_acknowledged(&context, &mut waiters[3]).await;
+        assert_eq!(
+            mailbox.join_progress().await,
+            Some(JoinProgress::Syncing(OutputIndex::new(5)))
+        );
         assert!(acknowledged(&mut waiters[2]));
         let mut later = report(&mut inbox, &[(6, 1), (7, 1)]);
         context.sleep(Duration::from_millis(10)).await;

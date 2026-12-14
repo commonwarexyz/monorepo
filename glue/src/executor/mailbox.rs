@@ -67,6 +67,17 @@ pub(super) struct Restore<B: Digestible> {
     pub recover: Recover<B>,
 }
 
+/// The input index through which the executor can safely accept a marshal floor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum JoinProgress {
+    /// No checkpoint has been persisted.
+    Waiting,
+    /// The application must reach at least this index.
+    Syncing(OutputIndex),
+    /// The consumer has applied through this index.
+    Based(OutputIndex),
+}
+
 /// A request to the executor.
 pub(super) enum Message<B: Digestible> {
     /// Returns the executed block at `height`, if retained.
@@ -98,16 +109,10 @@ pub(super) enum Message<B: Digestible> {
         proof: Option<Bytes>,
         response: oneshot::Sender<bool>,
     },
-    /// Answers whether the chain has neither a base nor a state sync target.
-    AwaitsFloor { response: oneshot::Sender<bool> },
-    /// Answers whether marshal delivered an input after `index` while the chain had no base, or
-    /// whether the chain has a base.
-    ResumedAfter {
-        index: OutputIndex,
-        response: oneshot::Sender<bool>,
+    /// Returns the highest index a floor can cover without skipping a required input.
+    JoinProgress {
+        response: oneshot::Sender<JoinProgress>,
     },
-    /// Answers whether the chain has a base.
-    HasBase { response: oneshot::Sender<bool> },
 }
 
 /// Keeps every request in order, and drops reads whose caller left.
@@ -276,30 +281,11 @@ impl<B: Block> Mailbox<B> {
         receiver.await.unwrap_or(false)
     }
 
-    /// Returns whether the chain has neither a base nor a state sync target, the only time
-    /// marshal's floor may be installed.
-    pub async fn awaits_floor(&self) -> bool {
+    /// Returns the safe floor bound, or `None` if the executor stopped.
+    pub(super) async fn join_progress(&self) -> Option<JoinProgress> {
         let (response, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::AwaitsFloor { response });
-        receiver.await.unwrap_or(false)
-    }
-
-    /// Returns whether marshal delivered an input after `index` while the chain had no base,
-    /// which shows it resumed the stream from a floor that resumes after `index`. Returns `true`
-    /// once the chain has a base, and `false` once the executor stopped.
-    pub async fn resumed_after(&self, index: OutputIndex) -> bool {
-        let (response, receiver) = oneshot::channel();
-        let _ = self
-            .sender
-            .enqueue(Message::ResumedAfter { index, response });
-        receiver.await.unwrap_or(false)
-    }
-
-    /// Returns whether the chain has a base, or `false` once the executor stopped.
-    pub async fn has_base(&self) -> bool {
-        let (response, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::HasBase { response });
-        receiver.await.unwrap_or(false)
+        let _ = self.sender.enqueue(Message::JoinProgress { response });
+        receiver.await.ok()
     }
 }
 

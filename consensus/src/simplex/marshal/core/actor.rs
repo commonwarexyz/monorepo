@@ -497,6 +497,10 @@ where
                     self = self.try_dispatch_blocks(&mut application).await;
                 }
             },
+            _ = self.floor.canceled() => {
+                self.retire_floor_fetch(&mut resolver);
+                self.floor.clear_pending();
+            },
             // Handle waiter completions first
             Ok(completion) = waiters.next_completed() else continue => match completion {
                 Ok(block) => {
@@ -1274,6 +1278,33 @@ where
             .insert(span, key, response, waiters, buffer);
     }
 
+    /// Retire a checkpoint fetch unless a local subscriber may still need it.
+    fn retire_floor_fetch(
+        &self,
+        resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
+    ) {
+        let Some(pending) = self.floor.pending() else {
+            return;
+        };
+        let commitment = pending.proposal.payload;
+        let Some(fetch) = self
+            .floor
+            .installer()
+            .and_then(|reply| reply.fetch(commitment, pending.round()))
+        else {
+            return;
+        };
+        if !self
+            .block_subscriptions
+            .contains(&SubscriptionKey::Commitment(commitment))
+        {
+            let fetch = fetch.into_inner();
+            resolver.retain(move |key, subscriber| {
+                key != &fetch.key || subscriber != &fetch.subscriber
+            });
+        }
+    }
+
     /// Verifies and installs a floor, awaiting the anchor block from the buffer or peers if needed.
     ///
     /// `installed` receives the anchor's height once the floor is applied, and is dropped if the
@@ -1313,33 +1344,45 @@ where
             return self;
         }
 
+        // A checkpoint certificate cannot enter the cache before commit. A later delivery or
+        // restart could otherwise promote its block to the finalized archive.
         let commitment = finalization.proposal.payload;
-        let digest = V::commitment_to_inner(commitment);
-        self.cache = self
-            .cache
-            .put_finalization(round, digest, &finalization)
-            .await;
+        let checkpoint = installed
+            .as_ref()
+            .and_then(|reply| reply.fetch(commitment, round));
+        if let Some(request) = &checkpoint {
+            if !request.above_height_floor(self.floor.processed_height()) {
+                return self;
+            }
+        } else {
+            let digest = V::commitment_to_inner(commitment);
+            self.cache = self
+                .cache
+                .put_finalization(round, digest, &finalization)
+                .await;
+        }
 
-        // A pending floor at the same or a newer round already blocks
-        // progress. Keep waiting for it instead of replacing it.
         if let Some(pending) = self.floor.pending()
-            && pending.round() >= round
+            && !Installed::replace(
+                self.floor.installer(),
+                pending.round(),
+                installed.as_ref(),
+                round,
+            )
         {
             return self;
         }
+        self.retire_floor_fetch(resolver);
 
-        // A local anchor replaces any older pending floor and installs through ingest.
         if let Some(block) = self.find_block_by_commitment(buffer, commitment).await {
             self.floor.set_pending(finalization, installed, None);
-            let anchored;
-            (self, anchored) = self.ingest(block, buffer, application, resolver).await;
-            assert!(anchored, "failed to ingest pending floor anchor");
-            return self;
+            return self.ingest(block, buffer, application, resolver).await.0;
         }
 
-        // The pending floor owns the next application sync point. Drop any
-        // in-flight acks before they can advance the processed height past it.
-        self.pending_acks.clear();
+        // Only an unconditional floor owns dispatch before its block arrives.
+        if checkpoint.is_none() {
+            self.pending_acks.clear();
+        }
 
         // The pending floor holds the waiter, which is released when the floor is
         // replaced, applied, or superseded. Reporting a closed subscription as an
@@ -1351,9 +1394,8 @@ where
         self.floor.set_pending(finalization, installed, aborter);
 
         debug!(?round, ?commitment, "starting fetch for floor block");
-        self.floor
-            .fetch_if_permitted(resolver, Request::finalized_by_round(commitment, round))
-            .ignore();
+        let request = checkpoint.unwrap_or_else(|| Request::finalized_by_round(commitment, round));
+        self.floor.fetch_if_permitted(resolver, request).ignore();
         self
     }
 
@@ -1406,10 +1448,30 @@ where
     ) -> (Box<Self>, bool) {
         self.block_subscriptions.notify(&block);
 
-        let Some((finalization, installed)) = self.floor.take_matching(V::commitment(&block))
-        else {
+        let commitment = V::commitment(&block);
+        if self
+            .floor
+            .pending()
+            .is_some_and(|floor| floor.proposal.payload == commitment)
+        {
+            self.retire_floor_fetch(resolver);
+        }
+        let Some((finalization, mut installed)) = self.floor.take_matching(commitment) else {
             return (self, false);
         };
+
+        // All local, buffer and resolver arrivals meet here. A rejected checkpoint leaves
+        // independent finalization and subscription work for the same block intact.
+        if let Some((bound, commit)) = installed.as_mut().and_then(|reply| reply.guard.take()) {
+            let height = block.height();
+            if height <= self.floor.processed_height()
+                || height.previous().is_none_or(|previous| previous > bound)
+                || block.parent() != V::commitment_to_inner(V::parent_commitment(&block))
+                || commit.send(()).is_err()
+            {
+                return (self, false);
+            }
+        }
 
         self = self
             .apply_floor(
@@ -1514,7 +1576,7 @@ where
             .await
             .expect("failed to sync floor metadata");
         if let Some(installed) = installed {
-            installed.send_lossy(height);
+            installed.response.send_lossy(height);
         }
 
         // Drop all pending acknowledgement waiters so any in-flight application
@@ -1562,13 +1624,18 @@ where
                     .map_into(|(annotation, _)| annotation)
                     .into_vec();
 
-                // Any `Certified` or `Finalized` subscriber authenticates the shared commitment
-                let expected = if annotations.iter().any(|annotation| {
-                    matches!(
-                        annotation,
-                        Annotation::Certified { .. } | Annotation::Finalized(_)
-                    )
-                }) {
+                // A verified floor authenticates the commitment without authorizing archival.
+                let floor_anchor = self
+                    .floor
+                    .pending()
+                    .is_some_and(|floor| floor.proposal.payload == commitment);
+                let expected = if floor_anchor
+                    || annotations.iter().any(|annotation| {
+                        matches!(
+                            annotation,
+                            Annotation::Certified { .. } | Annotation::Finalized(_)
+                        )
+                    }) {
                     ExpectedCommitment::Trusted(commitment)
                 } else {
                     ExpectedCommitment::Untrusted(commitment)
@@ -1582,9 +1649,7 @@ where
                 };
                 response.send_lossy(Outcome::Resolved(Resolution::Complete));
 
-                // This block may match the pending floor request. Whether it
-                // installs or is rejected as the floor anchor, do not also
-                // process it as an ordinary block delivery.
+                // A consumed floor anchor needs no ordinary block delivery.
                 let anchored;
                 (self, anchored) = self
                     .ingest(block.clone(), buffer, application, resolver)

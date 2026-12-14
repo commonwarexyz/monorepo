@@ -13,7 +13,7 @@ use crate::{
     types::OutputIndex,
 };
 use commonware_cryptography::Hasher;
-use commonware_utils::acknowledgement::Exact;
+use commonware_utils::{acknowledgement::Exact, channel::oneshot};
 use std::num::NonZeroUsize;
 use tracing::debug;
 
@@ -76,10 +76,24 @@ where
         Self::floor_at(self, at).await
     }
 
+    /// Delivery resumes after the durably acknowledged output, which an installed floor or an
+    /// acknowledgement advances. A marshal with no floor that acknowledged nothing has no
+    /// resume point. A floor at index zero is one: it is durable and excludes older floors.
+    async fn resume_index(&self) -> Result<Option<OutputIndex>, Error> {
+        let progress = self.progress().await?;
+        let resumes = progress.floor.is_some() || progress.acknowledged.get() > 0;
+        Ok(resumes.then_some(progress.acknowledged))
+    }
+
     /// The floor's index is the sum of its emitted frontier's heights (decoding bounds the sum),
     /// which installing the floor authenticates. Only a floor marshal refuses is rejected: a
     /// busy, closed or failed marshal is an error.
-    async fn install(&self, floor: Self::Floor) -> Result<Option<OutputIndex>, Error> {
+    async fn install(
+        &self,
+        floor: Self::Floor,
+        at_most: OutputIndex,
+        commit: oneshot::Sender<()>,
+    ) -> Result<Option<OutputIndex>, Error> {
         let Some(index) = floor
             .emitted()
             .iter()
@@ -87,7 +101,10 @@ where
         else {
             return Ok(None);
         };
-        match self.install_floor(floor).await {
+        if index > at_most.get() {
+            return Ok(None);
+        }
+        match self.install_floor_within(floor, at_most, commit).await {
             Ok(()) => Ok(Some(OutputIndex::new(index))),
             Err(Error::Rejected(reason)) => {
                 debug!(reason, "marshal rejected the floor");

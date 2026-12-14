@@ -29,11 +29,13 @@
 //!
 //! # Floors
 //!
-//! A sample returns every reply's floor, ranked by its round, newest first. The probe does not
+//! A joiner can request a floor at or below its resume bound while still sampling the
+//! newest checkpoints. A sample returns the floors ranked by round, newest first. The probe does not
 //! verify floors: [`Floors::install`](commonware_consensus::marshal::Floors::install) verifies one
-//! against marshal's own view of the committee and rejects it otherwise, so [`join`](fn@join) installs the
-//! first floor marshal accepts, then waits for a checkpoint at or above the index it resumes
-//! after.
+//! against marshal's own view of the committee. [`join`](fn@join) limits the resume index
+//! to the height the application is certain to reach. Marshal rejects higher floors.
+//! If peers pruned intervening inputs during state sync, the joiner keeps looking for
+//! a compatible floor until marshal catches up to the base.
 //!
 //! # Serving
 //!

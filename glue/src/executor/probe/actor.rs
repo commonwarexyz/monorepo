@@ -10,7 +10,9 @@ use bytes::{Buf as _, Bytes};
 use commonware_actor::mailbox::{self as actor_mailbox, Policy, Receiver as MailboxReceiver};
 use commonware_codec::{Codec, Copying, Decode as _, Encode as _, Read, ReadExt as _};
 use commonware_consensus::{
-    Block, Heightable as _, Roundable, aggregation::scheme::Scheme, types::Height,
+    Block, Heightable as _, Roundable,
+    aggregation::scheme::Scheme,
+    types::{Height, OutputIndex},
 };
 use commonware_cryptography::{Digested, Digestible as _};
 use commonware_macros::select_loop;
@@ -29,6 +31,7 @@ use futures::future::{self, Either};
 use rand_core::CryptoRng;
 use std::{
     cmp::Reverse,
+    collections::{BTreeSet, VecDeque},
     num::{NonZeroU64, NonZeroUsize},
 };
 use tracing::{debug, warn};
@@ -93,6 +96,8 @@ where
     max_response_size: NonZeroUsize,
     /// Callers awaiting the sample in progress.
     subscribers: Vec<oneshot::Sender<Sampled<S, B, F>>>,
+    /// The floor bound to send on every retry of this sample.
+    at_most: Option<OutputIndex>,
     sample: Sample<S::PublicKey, Checkpoint<S, B, F>>,
     /// Certificate checks owned by the sample in progress. Cancellation drops their task guards.
     verifications: Verifications<S::PublicKey, Checkpoint<S, B, F>>,
@@ -100,6 +105,9 @@ where
     served: Option<Served>,
     /// Builds the response for a newer checkpoint, if one is being built.
     refresh: Option<Handle<Option<Served>>>,
+    /// Bounded requests use one source lookup at a time. The active peer stays at the front.
+    lookups: VecDeque<(S::PublicKey, OutputIndex)>,
+    pending: BTreeSet<S::PublicKey>,
 
     samples_started: Counter,
     samples_completed: Counter,
@@ -159,10 +167,13 @@ where
                 retry_timeout: config.retry_timeout,
                 max_response_size: config.max_response_size,
                 subscribers: Vec::new(),
+                at_most: None,
                 sample: Sample::new(),
                 verifications: Pool::default(),
                 served: None,
                 refresh: None,
+                lookups: VecDeque::new(),
+                pending: BTreeSet::new(),
                 samples_started,
                 samples_completed,
                 replies_recorded,
@@ -203,9 +214,15 @@ where
     {
         let interval = source.interval();
         let mut deadline = self.context.current();
+        let mut lookup = None;
         select_loop! {
             self.context,
             on_start => {
+                if lookup.is_none()
+                    && let Some((_, bound)) = self.lookups.front()
+                {
+                    lookup = Some(self.build(&source, Some(*bound)));
+                }
                 self.subscribers.retain(|subscriber| !subscriber.is_closed());
                 let retry = if self.subscribers.is_empty() {
                     Either::Left(future::pending())
@@ -230,12 +247,34 @@ where
                     }
                 }
             },
+            served = next_refresh(&mut lookup) => {
+                lookup = None;
+                let (peer, _) = self.lookups.pop_front().expect("lookup has a requester");
+                self.pending.remove(&peer);
+                if let Ok(Some(Served { response: Some(response), .. })) = served {
+                    sender.send(Recipients::One(peer), response, false);
+                    self.requests_served.inc();
+                }
+            },
+            served = next_refresh(&mut self.refresh) => {
+                self.refresh = None;
+                if let Ok(Some(served)) = served {
+                    self.served = Some(served);
+                }
+            },
+            _ = retry => {
+                debug!("too few validators replied, asking the rest again");
+                self.request(&mut sender);
+                deadline = self.context.current() + self.retry_timeout.get();
+            },
             message = next_message(&mut self.mailbox) => match message {
-                Some(Message::Sample { response }) => {
+                Some(Message::Sample { at_most, response }) => {
                     let sampling = self.subscribers.iter().any(|subscriber| !subscriber.is_closed());
                     self.subscribers.push(response);
-                    if !sampling {
-                        // Each sample owns its replies and pending certificate checks.
+                    // A joiner needs a bounded request even when a public sample is in progress.
+                    // Later public callers can share that request without lifting the bound.
+                    if !sampling || (at_most.is_some() && self.at_most.is_none()) {
+                        self.at_most = at_most;
                         self.verifications.cancel_all();
                         self.sample.reset();
                         self.samples_started.inc();
@@ -248,17 +287,6 @@ where
             },
             Ok((peer, message)) = receiver.recv() else break => {
                 self.receive(peer, message, &mut sender, &source, interval).await;
-            },
-            served = next_refresh(&mut self.refresh) => {
-                self.refresh = None;
-                if let Ok(Some(served)) = served {
-                    self.served = Some(served);
-                }
-            },
-            _ = retry => {
-                debug!("too few validators replied, asking the rest again");
-                self.request(&mut sender);
-                deadline = self.context.current() + self.retry_timeout.get();
             },
         }
     }
@@ -273,11 +301,10 @@ where
             .filter(|validator| self.sample.awaits(validator))
             .cloned()
             .collect();
-        sender.send(
-            Recipients::Some(validators),
-            wire::Message::<S, B, F>::Request.encode(),
-            false,
-        );
+        let request = self
+            .at_most
+            .map_or(wire::Message::<S, B, F>::Request, wire::Message::RequestAt);
+        sender.send(Recipients::Some(validators), request.encode(), false);
     }
 
     /// Serves a request, or records a reply to the sample in progress.
@@ -315,6 +342,16 @@ where
         };
         match message {
             wire::Message::Request => self.serve(peer, sender, source),
+            wire::Message::RequestAt(index) => {
+                // Reserve room for every validator even if outsiders fill the queue.
+                let validators = self.scheme.participants();
+                if self.pending.len() >= validators.len() && validators.position(&peer).is_none() {
+                    return;
+                }
+                if self.pending.insert(peer.clone()) {
+                    self.lookups.push_back((peer, index));
+                }
+            }
             wire::Message::Response(response) => {
                 if response.certificate.item.epoch != source.epoch() {
                     self.replies_ignored.inc();
@@ -377,11 +414,19 @@ where
         {
             return;
         }
+        self.refresh = Some(self.build(source, None));
+    }
+
+    /// Build the same response for both paths. Only unbounded responses enter the cache.
+    fn build<R>(&self, source: &R, at_most: Option<OutputIndex>) -> Handle<Option<Served>>
+    where
+        R: Source<Scheme = S, Block = B, Floor = F>,
+    {
         let source = source.clone();
         let max_response_size = self.max_response_size.get();
         let responses_too_large = self.responses_too_large.clone();
-        self.refresh = Some(self.context.child("refresh").spawn(move |_| async move {
-            let checkpoint = source.newest().await?;
+        self.context.child("refresh").spawn(move |_| async move {
+            let checkpoint = source.newest(at_most).await?;
             let height = checkpoint.certificate.item.height;
             let response = wire::Message::Response(wire::Response::new(checkpoint)).encode();
             let response = if response.len() <= max_response_size {
@@ -398,7 +443,7 @@ where
                 checkpoint: height,
                 response,
             })
-        }));
+        })
     }
 
     /// Checks the checkpoint's height and block, computing the block's digest, before scheduling

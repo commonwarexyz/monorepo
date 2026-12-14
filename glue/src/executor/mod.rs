@@ -28,8 +28,8 @@
 //! process. A mismatch means execution is not deterministic and halts the executor.
 //!
 //! Execution runs ahead of acknowledgement, bounded by marshal's acknowledgement window. Inputs
-//! are handed to the application as they arrive and are never stored; the executor stores only
-//! the executed chain and its applied cursor.
+//! go to the application as they arrive. The executor stores the executed chain, its applied
+//! cursor, and checkpoint data for pruning and state sync.
 //!
 //! # Preparation
 //!
@@ -68,27 +68,21 @@
 //!
 //! # State Sync
 //!
-//! An executor configured with [`Start::Checkpoint`] and an empty chain executes nothing until it
-//! has a base. [`probe::join`](fn@probe::join) offers a certified block and its proof. The executor persists
-//! both as its target and asks the application to sync its state to the block through
-//! [`Execute::sync`]. Newer offers move the target forward while the sync runs. The block the sync
-//! reaches becomes the base: the executor archives it as applied, acknowledges every input at or
-//! below it without executing them, and executes the inputs after it.
+//! An empty chain configured with [`Start::Checkpoint`] waits for a certified base.
+//! [`probe::join`](fn@probe::join) offers a verified block and its proof before installing
+//! any marshal floor. The executor persists both before starting [`Execute::sync`] or
+//! acknowledging inputs through the target. A crash during sync resumes the application
+//! at the newest persisted target, even if peers no longer serve its certificate.
 //!
-//! [`probe`] finds the newest certified block, and floors to resume marshal from, among the
-//! validators, and [`probe::join`](fn@probe::join) installs a floor and keeps offering newer blocks while the sync
-//! runs. Marshal must resume the stream at or below the first target so that no input after the
-//! base is missing: install marshal's floor before offering the first target, and not again, even
-//! after a restart that resumes the sync. Marshal's jump to the installed floor may reach the
-//! executor after the first target; the inputs held from the earlier floor are then acknowledged
-//! and dropped.
+//! The application can return the first target or an update. It must reach every update
+//! it [records](Update::recorded). During sync the joiner can repair marshal's floor up to
+//! the first target or the latest recorded update. A newer offer alone cannot raise this
+//! bound. The executor holds inputs above the bound until the application records another
+//! update or returns its base. It installs the base as applied and executes inputs after it.
 //!
-//! Inputs keep arriving while the sync runs. Those at or below the first target, or at or below an
-//! update the application [recorded](Update::recorded), are acknowledged at once, because the base
-//! is at or above them. The rest are held unacknowledged until the base is known, which stops
-//! marshal once its acknowledgement window fills. An application that records updates as they
-//! arrive therefore lets marshal follow the newest checkpoint for as long as the sync runs. A
-//! crash during the sync resumes it toward the newest persisted target.
+//! Once the chain has a base, the joiner takes one snapshot of the applied index and uses
+//! it as a fixed bound for floor repair. Until marshal catches up, peers must retain a
+//! compatible floor and the inputs after it for every base the application can return.
 //!
 //! [`Finalized`]: commonware_consensus::marshal::Finalized
 //! [`Ledger`]: commonware_consensus::marshal::Ledger

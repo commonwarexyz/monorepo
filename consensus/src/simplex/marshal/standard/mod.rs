@@ -2539,6 +2539,12 @@ mod tests {
     }
 
     #[test_traced("WARN")]
+    fn test_standard_bounded_floor_recovery() {
+        harness::bounded_floor_recovery::<InlineHarness>();
+        harness::bounded_floor_recovery::<DeferredHarness>();
+    }
+
+    #[test_traced("WARN")]
     fn test_standard_finalization_floors_survive_pruning() {
         harness::finalization_floors_survive_pruning::<InlineHarness>();
         harness::finalization_floors_survive_pruning::<DeferredHarness>();
