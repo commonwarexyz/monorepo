@@ -22,7 +22,8 @@
 //! In production the scheduler depends on the engine. Both use the
 //! [slab](super::slab) and [wheel](super::wheel) containers and the panic
 //! boundary in [panics](super::panics). [spinner](super::spinner) sets the spin
-//! policy of an idle worker.
+//! policy of an idle worker. The runner calibrates one spinner at startup, and
+//! each worker drives with a clone.
 //!
 //! ## State and ownership
 //!
@@ -30,6 +31,7 @@
 //! Context
 //!   +-- Shared (Arc) <-------------------------- Worker.shared
 //!   |     +-- Config, metrics, stop/panic signals
+//!   |     +-- Spinner (calibrated at startup, cloned by each worker)
 //!   |     +-- Network, Storage
 //!   |     +-- Pool <--------------------------- task headers (Weak)
 //!   |     |     +-- each pool worker's mailbox and timers
@@ -241,8 +243,8 @@ use super::{
 #[cfg(feature = "external")]
 use crate::Pacer;
 use crate::{
-    BlobLayout, BlobVersion, Clock, Error, Execution, Handle, METRICS_PREFIX, Name, SinkOf,
-    Spawner as _, StreamOf, Supervisor as _, child_label,
+    BlobLayout, BlobVersion, Clock, Error, Execution, Handle, METRICS_PREFIX, Name, Removal,
+    SinkOf, Spawner as _, StreamOf, Supervisor as _, child_label,
     network::{
         iouring::{Config as NetworkConfig, Network},
         metered::Network as MeteredNetwork,
@@ -263,10 +265,10 @@ use crate::{
 use commonware_macros::select;
 use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
 use commonware_utils::{
+    NZDuration, NZU32, NZUsize, NonZeroDuration,
     sync::{Condvar, Mutex},
     sys_rng,
 };
-use governor::clock::{Clock as GClock, ReasonablyRealtime};
 use rand_core::{Rng, TryCryptoRng, TryRng};
 use std::{
     cell::RefCell,
@@ -275,7 +277,7 @@ use std::{
     future::{Future, poll_fn},
     mem,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     ops::RangeInclusive,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::PathBuf,
@@ -335,14 +337,14 @@ type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 #[derive(Clone)]
 pub struct Config {
     /// Pool workers, including the calling thread.
-    worker_threads: usize,
+    worker_threads: NonZeroUsize,
     /// Every Nth poll of a busy pool worker looks at the global queue first,
     /// defaulting to 31.
-    global_queue_interval: u32,
+    global_queue_interval: NonZeroU32,
     /// SQ entries of each worker's ring, defaulting to 1024, or 128 in tests.
-    ring_size: u32,
+    ring_size: NonZeroU32,
     /// Storage operations each worker keeps in flight, defaulting to 1024.
-    storage_queue_depth: u32,
+    storage_queue_depth: NonZeroU32,
     /// Idle spinning policy, shared by all workers.
     idle_spinner: SpinnerConfig,
     /// Stack size for pool, dedicated worker, and Rayon threads.
@@ -359,9 +361,9 @@ pub struct Config {
     /// Request immediate reset on socket close, defaulting to true.
     zero_linger: bool,
     /// Whole-call outbound connection deadline, defaulting to 10 seconds.
-    connect_timeout: Duration,
+    connect_timeout: NonZeroDuration,
     /// Whole-call send and receive deadline, defaulting to 60 seconds.
-    read_write_timeout: Duration,
+    read_write_timeout: NonZeroDuration,
     /// Network receive buffering capacity, defaulting to 64 KiB.
     read_buffer_size: usize,
 }
@@ -372,10 +374,14 @@ impl Config {
         let suffix = sys_rng().next_u64();
 
         Self {
-            worker_threads: 2,
-            global_queue_interval: 31,
-            ring_size: if cfg!(test) { 128 } else { 1024 },
-            storage_queue_depth: 1024,
+            worker_threads: NZUsize!(2),
+            global_queue_interval: NZU32!(31),
+            ring_size: if cfg!(test) {
+                NZU32!(128)
+            } else {
+                NZU32!(1024)
+            },
+            storage_queue_depth: NZU32!(1024),
             idle_spinner: SpinnerConfig::default(),
             thread_stack_size: utils::thread::system_thread_stack_size(),
             catch_panics: false,
@@ -383,8 +389,8 @@ impl Config {
             storage_blob_layouts: BlobLayout::ALL,
             tcp_nodelay: Some(true),
             zero_linger: true,
-            connect_timeout: Duration::from_secs(10),
-            read_write_timeout: Duration::from_secs(60),
+            connect_timeout: NZDuration!(Duration::from_secs(10)),
+            read_write_timeout: NZDuration!(Duration::from_secs(60)),
             read_buffer_size: 64 * 1024,
         }
     }
@@ -392,9 +398,9 @@ impl Config {
     /// Set the number of pool workers, including the calling thread. Defaults
     /// to 2.
     ///
-    /// Must be between 1 and 64. Each worker has its own io_uring ring.
+    /// Must be at most 64. Each worker has its own io_uring ring.
     /// Dedicated and blocking threads are additional to this count.
-    pub const fn with_worker_threads(mut self, workers: usize) -> Self {
+    pub const fn with_worker_threads(mut self, workers: NonZeroUsize) -> Self {
         self.worker_threads = workers;
         self
     }
@@ -402,11 +408,11 @@ impl Config {
     /// Set how often a busy pool worker looks at the global queue first: every
     /// `interval`th poll. Defaults to 31.
     ///
-    /// Must be nonzero. A smaller interval starts tasks in the global queue
-    /// sooner at the cost of more synchronization. At 1, a busy worker checks
-    /// the global queue before every poll and polls its own queued tasks only
-    /// while the global queue is empty.
-    pub const fn with_global_queue_interval(mut self, interval: u32) -> Self {
+    /// A smaller interval starts tasks in the global queue sooner at the cost
+    /// of more synchronization. At 1, a busy worker checks the global queue
+    /// before every poll and polls its own queued tasks only while the global
+    /// queue is empty.
+    pub const fn with_global_queue_interval(mut self, interval: NonZeroU32) -> Self {
         self.global_queue_interval = interval;
         self
     }
@@ -414,17 +420,17 @@ impl Config {
     /// Set the SQ size of each worker's io_uring ring, rounded up to a power of
     /// two. Defaults to 1024.
     ///
-    /// Must be nonzero and round to at most 32,768. This bounds the requests
-    /// one submission passes to the kernel, not the requests in flight.
-    /// Network requests in flight are unbounded, like the tasks that await
-    /// them, and storage requests follow [`Self::with_storage_queue_depth`].
+    /// Must round to at most 32,768. This bounds the requests one submission
+    /// passes to the kernel, not the requests in flight. Network requests in
+    /// flight are unbounded, like the tasks that await them, and storage
+    /// requests follow [`Self::with_storage_queue_depth`].
     /// The CQ has twice as many entries as the SQ. Completions beyond its
     /// capacity wait in a kernel overflow list, whose entries are small
     /// kernel allocations charged to the memory cgroup. If an allocation
     /// fails, the kernel drops the completion and the worker fails. Cleanup
     /// cannot then retire the requests still in flight, so the process
     /// aborts rather than free memory the kernel may still write.
-    pub const fn with_ring_size(mut self, size: u32) -> Self {
+    pub const fn with_ring_size(mut self, size: NonZeroU32) -> Self {
         self.ring_size = size;
         self
     }
@@ -432,14 +438,14 @@ impl Config {
     /// Set how many storage operations (reads, writes, syncs, and resizes)
     /// each worker keeps in flight. Defaults to 1024.
     ///
-    /// Must be nonzero. Further storage operations wait in their worker, in
-    /// order, until one in flight completes, while network operations keep
-    /// reaching the kernel. Set this near the storage device's queue depth.
+    /// Further storage operations wait in their worker, in order, until one in
+    /// flight completes, while network operations keep reaching the kernel.
+    /// Set this near the storage device's queue depth.
     /// Requests beyond the depth a device accepts make the kernel retry them on
     /// its own worker threads at extra CPU cost, and many devices reach full
     /// throughput at a lower depth. Each worker applies the limit on its own,
     /// so busy workers together can keep more operations in flight.
-    pub const fn with_storage_queue_depth(mut self, depth: u32) -> Self {
+    pub const fn with_storage_queue_depth(mut self, depth: NonZeroU32) -> Self {
         self.storage_queue_depth = depth;
         self
     }
@@ -482,18 +488,18 @@ impl Config {
 
     /// Set the outbound connection timeout, including queueing and retries.
     ///
-    /// Must be nonzero and no greater than 30 years. Expiry requires the
-    /// owning worker to serve the connection attempt.
-    pub const fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+    /// Must be no greater than 30 years. Expiry requires the owning worker to
+    /// serve the connection attempt.
+    pub const fn with_connect_timeout(mut self, timeout: NonZeroDuration) -> Self {
         self.connect_timeout = timeout;
         self
     }
 
     /// Set the send and receive timeout, including queueing and partial progress.
     ///
-    /// Must be nonzero and no greater than 30 years. Expiry requires the
-    /// owning worker to serve the operation.
-    pub const fn with_read_write_timeout(mut self, timeout: Duration) -> Self {
+    /// Must be no greater than 30 years. Expiry requires the owning worker to
+    /// serve the operation.
+    pub const fn with_read_write_timeout(mut self, timeout: NonZeroDuration) -> Self {
         self.read_write_timeout = timeout;
         self
     }
@@ -541,23 +547,23 @@ impl Config {
     }
 
     /// Return the number of pool workers, including the calling thread.
-    pub const fn worker_threads(&self) -> usize {
+    pub const fn worker_threads(&self) -> NonZeroUsize {
         self.worker_threads
     }
 
     /// Return how often a busy pool worker looks at the global queue first:
     /// every Nth poll.
-    pub const fn global_queue_interval(&self) -> u32 {
+    pub const fn global_queue_interval(&self) -> NonZeroU32 {
         self.global_queue_interval
     }
 
     /// Return the SQ size of each worker's io_uring ring.
-    pub const fn ring_size(&self) -> u32 {
+    pub const fn ring_size(&self) -> NonZeroU32 {
         self.ring_size
     }
 
     /// Return how many storage operations each worker keeps in flight.
-    pub const fn storage_queue_depth(&self) -> u32 {
+    pub const fn storage_queue_depth(&self) -> NonZeroU32 {
         self.storage_queue_depth
     }
 
@@ -577,12 +583,12 @@ impl Config {
     }
 
     /// Return the whole-call outbound connection timeout.
-    pub const fn connect_timeout(&self) -> Duration {
+    pub const fn connect_timeout(&self) -> NonZeroDuration {
         self.connect_timeout
     }
 
     /// Return the whole-call send and receive timeout.
-    pub const fn read_write_timeout(&self) -> Duration {
+    pub const fn read_write_timeout(&self) -> NonZeroDuration {
         self.read_write_timeout
     }
 
@@ -614,24 +620,15 @@ impl Config {
     /// Validate and normalize settings before acquiring any startup resources.
     fn validate(&mut self) {
         assert!(
-            (1..=MAX_WORKERS).contains(&self.worker_threads),
-            "worker threads ({}) must be between 1 and {MAX_WORKERS}",
+            self.worker_threads.get() <= MAX_WORKERS,
+            "worker threads ({}) must be at most {MAX_WORKERS}",
             self.worker_threads,
         );
-        assert!(
-            self.global_queue_interval != 0,
-            "global queue interval must be nonzero"
-        );
-        assert!(self.ring_size != 0, "ring size must be nonzero");
         self.ring_size = self
             .ring_size
             .checked_next_power_of_two()
             .expect("ring size overflow");
-        assert!(self.ring_size <= 32_768, "ring size exceeds 32768");
-        assert!(
-            self.storage_queue_depth != 0,
-            "storage queue depth must be nonzero"
-        );
+        assert!(self.ring_size.get() <= 32_768, "ring size exceeds 32768");
         assert!(
             self.idle_spinner.budget_us <= self.idle_spinner.max_budget_us,
             "spinner budget_us ({}) must not exceed max_budget_us ({})",
@@ -643,15 +640,7 @@ impl Config {
             "storage blob layouts must be non-empty"
         );
         assert!(
-            !self.connect_timeout.is_zero(),
-            "connect timeout must be nonzero"
-        );
-        assert!(
-            !self.read_write_timeout.is_zero(),
-            "read/write timeout must be nonzero"
-        );
-        assert!(
-            self.connect_timeout.max(self.read_write_timeout) <= MAX_TIMEOUT,
+            self.connect_timeout.max(self.read_write_timeout).get() <= MAX_TIMEOUT,
             "network timeouts must be at most 30 years"
         );
     }
@@ -783,6 +772,10 @@ pub struct Shared {
     storage: MeteredStorage<Storage>,
     /// Metered native socket adapter.
     network: MeteredNetwork<Network>,
+    /// Idle spin policy, calibrated once at startup. It never spins itself, so
+    /// each worker, dedicated ones included, drives with a clone that starts
+    /// from the initial budget.
+    spinner: Spinner,
 }
 
 /// Task and runtime ownership transferred to a dedicated worker's thread.
@@ -1026,16 +1019,6 @@ impl Pacer for Context {
     }
 }
 
-impl GClock for Context {
-    type Instant = SystemTime;
-
-    fn now(&self) -> Self::Instant {
-        self.current()
-    }
-}
-
-impl ReasonablyRealtime for Context {}
-
 impl crate::Network for Context {
     type Listener = <MeteredNetwork<Network> as crate::Network>::Listener;
 
@@ -1100,6 +1083,14 @@ impl crate::Storage for Context {
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
         self.shared.storage.remove(partition, name).await
+    }
+
+    async fn start_remove_many(
+        &self,
+        removals: Vec<(String, Vec<u8>)>,
+        after: Option<Removal>,
+    ) -> Removal {
+        self.shared.storage.start_remove_many(removals, after).await
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
@@ -1244,7 +1235,7 @@ impl Worker {
                 Local::new(
                     &parker,
                     shared.cfg.ring_size,
-                    shared.cfg.storage_queue_depth as usize,
+                    shared.cfg.storage_queue_depth,
                     seat,
                 )
             })
@@ -1277,7 +1268,7 @@ impl Worker {
             // A pool worker's pick cadence, for the whole drive loop.
             let mut shift = role
                 .is_pool()
-                .then(|| Shift::new(&shared.pool, shared.cfg.global_queue_interval));
+                .then(|| Shift::new(&shared.pool, shared.cfg.global_queue_interval.get()));
             worker.drive(root, &root_waker, shift.as_mut())
         }));
         let output = match result {
@@ -1681,9 +1672,9 @@ impl Worker {
         // and returns a held search count before the caller destroys the root.
         let mut searcher = index.map(|index| shared.pool.searcher(index));
 
-        // Calibrate with the spin's own condition: a spin ends once any
-        // notification moves the worker's word.
-        let mut spinner = Spinner::new(&spinner_cfg, || self.parker.moved(self.seen_seq));
+        // The runner calibrated its spinner at startup, so a clone spins at
+        // once.
+        let mut spinner = shared.spinner.clone();
         let max_spin =
             Duration::from_micros(spinner_cfg.max_budget_us.try_into().unwrap_or(u64::MAX));
 
@@ -2214,8 +2205,8 @@ impl crate::Runner for Runner {
             Network::new(NetworkConfig {
                 tcp_nodelay: self.cfg.tcp_nodelay,
                 zero_linger: self.cfg.zero_linger,
-                connect_timeout: self.cfg.connect_timeout,
-                read_write_timeout: self.cfg.read_write_timeout,
+                connect_timeout: self.cfg.connect_timeout.get(),
+                read_write_timeout: self.cfg.read_write_timeout.get(),
                 read_buffer_size: self.cfg.read_buffer_size,
             }),
             &mut runtime_registry,
@@ -2226,10 +2217,18 @@ impl crate::Runner for Runner {
         // unparker the idle state wakes it through before any worker starts, so
         // a push can wake any of them from the first spawn on. Each worker
         // starts with the parker the pool created for it.
-        let (pool, parkers) = Pool::new(self.cfg.worker_threads);
+        let (pool, parkers) = Pool::new(self.cfg.worker_threads.get());
         let workers = pool.workers();
         let mut parkers = parkers.into_iter();
         let parker = parkers.next().expect("the pool must have worker zero");
+
+        // With spinning enabled, calibrate once, with the spin's own
+        // condition: a spin ends once a notification moves the worker's word.
+        // Every worker drives with a clone.
+        let spinner = {
+            let seen = parker.observe();
+            Spinner::new(&self.cfg.idle_spinner, || parker.moved(seen))
+        };
 
         let shared = Arc::new(Shared {
             cfg: self.cfg,
@@ -2243,6 +2242,7 @@ impl crate::Runner for Runner {
             tasks: Tasks::new(workers),
             storage,
             network,
+            spinner,
         });
 
         let label = Label::root();

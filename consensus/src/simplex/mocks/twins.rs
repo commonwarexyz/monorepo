@@ -69,7 +69,7 @@ where
 {
     type Elector = ElectorState<C::Elector>;
 
-    fn build(self, participants: &Set<S::PublicKey>) -> Self::Elector {
+    fn build(self, participants: &Set<S::Name>) -> Self::Elector {
         ElectorState {
             fallback: self.fallback.build(participants),
             round_leaders: self.round_leaders,
@@ -114,8 +114,11 @@ mod tests {
         },
         types::{Epoch, TermLength, View, ViewDelta},
     };
-    use commonware_cryptography::{Sha256, Signer, ed25519::PrivateKey};
-    use commonware_utils::{NZU32, Widen, test_rng};
+    use commonware_cryptography::{
+        Sha256, Signer,
+        ed25519::{PrivateKey, PublicKey},
+    };
+    use commonware_utils::{NZDuration, NZU32, Widen, test_rng};
     use std::time::Duration;
 
     #[test]
@@ -135,15 +138,16 @@ mod tests {
             .map(|seed| PrivateKey::from_seed(seed).public_key())
             .collect();
         let participants = Set::try_from(participants).expect("participants should be unique");
-        let twins = <Elector<RoundRobin<Sha256>> as elector::Config<ed25519::Scheme>>::build(
-            Elector::new(
-                RoundRobin::<Sha256>::default(),
-                &case.scenario,
-                framework.participants,
-            ),
-            &participants,
-        );
-        let fallback = <RoundRobin<Sha256> as elector::Config<ed25519::Scheme>>::build(
+        let twins =
+            <Elector<RoundRobin<Sha256>> as elector::Config<ed25519::Scheme<PublicKey>>>::build(
+                Elector::new(
+                    RoundRobin::<Sha256>::default(),
+                    &case.scenario,
+                    framework.participants,
+                ),
+                &participants,
+            );
+        let fallback = <RoundRobin<Sha256> as elector::Config<ed25519::Scheme<PublicKey>>>::build(
             RoundRobin::<Sha256>::default(),
             &participants,
         );
@@ -174,22 +178,23 @@ mod tests {
             .collect();
         let participants = Set::try_from(participants).expect("participants should be unique");
         let term_length = TermLength::new(NZU32!(3));
-        let twins = <Elector<RoundRobin<Sha256>> as elector::Config<ed25519::Scheme>>::build(
-            Elector::new(
-                RoundRobin::<Sha256>::default().with_term(
-                    term_length,
-                    Duration::from_secs(10),
-                    ViewDelta::new(0),
+        let twins =
+            <Elector<RoundRobin<Sha256>> as elector::Config<ed25519::Scheme<PublicKey>>>::build(
+                Elector::new(
+                    RoundRobin::<Sha256>::default().with_term(
+                        term_length,
+                        NZDuration!(Duration::from_secs(10)),
+                        ViewDelta::new(0),
+                    ),
+                    &scenario,
+                    3,
                 ),
-                &scenario,
-                3,
-            ),
-            &participants,
-        );
-        let fallback = <RoundRobin<Sha256> as elector::Config<ed25519::Scheme>>::build(
+                &participants,
+            );
+        let fallback = <RoundRobin<Sha256> as elector::Config<ed25519::Scheme<PublicKey>>>::build(
             RoundRobin::<Sha256>::default().with_term(
                 term_length,
-                Duration::from_secs(10),
+                NZDuration!(Duration::from_secs(10)),
                 ViewDelta::new(0),
             ),
             &participants,

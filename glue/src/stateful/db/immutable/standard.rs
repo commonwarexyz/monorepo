@@ -83,7 +83,7 @@ where
 
 impl<F, E, K, V, C, H, T, S> Merkleized<Db<F, E, K, V, C, H, T, S>>
 where
-    Db<F, E, K, V, C, H, T, S>: Qmdb<MerkleizedBatch = MerkleizedBatch<F, H::Digest, K, V, S>>,
+    Db<F, E, K, V, C, H, T, S>: Qmdb<MerkleizedBatch = MerkleizedBatch<F, H, K, V, S>>,
     F: Family,
     E: Context,
     K: Key,
@@ -126,14 +126,14 @@ where
     Operation<F, K, V>: EncodeShared,
 {
     type Batch = UnmerkleizedBatch<F, H, K, V, S>;
-    type MerkleizedBatch = MerkleizedBatch<F, H::Digest, K, V, S>;
+    type MerkleizedBatch = MerkleizedBatch<F, H, K, V, S>;
 
     fn new_batch(&self) -> Self::Batch {
         self.new_batch()
     }
 
     fn new_child(parent: &Arc<Self::MerkleizedBatch>) -> Self::Batch {
-        parent.new_batch::<H>()
+        parent.new_batch()
     }
 
     async fn merkleize(&self, batch: Self::Batch) -> Result<Arc<Self::MerkleizedBatch>, Error<F>> {

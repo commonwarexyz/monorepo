@@ -1,8 +1,7 @@
 use arbitrary::Arbitrary;
-use commonware_cryptography::PublicKey;
 use commonware_p2p::simulated::{Link, Oracle, Receiver, Sender};
 use commonware_runtime::{Clock, Quota};
-use commonware_utils::NZU32;
+use commonware_utils::{Array, NZU32};
 use std::collections::HashMap;
 
 /// Per-peer rate. Its burst sizes the derived channel capacities, so engines must stay below it
@@ -63,9 +62,9 @@ const fn ring(n: usize, i: usize, j: usize) -> bool {
     i.abs_diff(j) == 1 || i.abs_diff(j) == n - 1
 }
 
-pub async fn link_peers<P: PublicKey, E: Clock>(
-    oracle: &mut Oracle<P, E>,
-    validators: &[P],
+pub async fn link_peers<N: Array, E: Clock>(
+    oracle: &mut Oracle<N, E>,
+    validators: &[N],
     action: Action,
     filter: Option<fn(usize, usize, usize) -> bool>,
 ) {
@@ -94,15 +93,15 @@ pub async fn link_peers<P: PublicKey, E: Clock>(
     }
 }
 
-pub async fn register<P: PublicKey, E: Clock>(
-    oracle: &mut Oracle<P, E>,
-    validators: &[P],
+pub async fn register<N: Array, E: Clock>(
+    oracle: &mut Oracle<N, E>,
+    validators: &[N],
 ) -> HashMap<
-    P,
+    N,
     (
-        (Sender<P, E>, Receiver<P>),
-        (Sender<P, E>, Receiver<P>),
-        (Sender<P, E>, Receiver<P>),
+        (Sender<N, E>, Receiver<N>),
+        (Sender<N, E>, Receiver<N>),
+        (Sender<N, E>, Receiver<N>),
     ),
 > {
     let mut registrations = HashMap::new();

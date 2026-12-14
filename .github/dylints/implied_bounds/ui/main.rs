@@ -188,16 +188,6 @@ pub struct Derived<T>(T);
 #[derive(Clone)]
 pub struct DerivedBound<T: Clone>(T);
 
-// Macro-generated items are skipped.
-macro_rules! generated {
-    () => {
-        pub fn generated<T: Ord + Eq>(t: T) -> T {
-            t
-        }
-    };
-}
-generated!();
-
 // A bound that carries a constraint is kept even when its trait is declared.
 pub trait Subject {
     type Namespace;
@@ -210,6 +200,40 @@ where
     V::Subject: Subject<Namespace = N>,
 {
     s
+}
+
+// Keep implicit sizedness and report only explicit bounds.
+pub trait Bytes: Read<Cfg = ()> + Clone {}
+pub trait Packet: Bytes + Sized + Read<Cfg = ()> {
+    fn send(self)
+    where
+        Self: Sized;
+}
+
+pub trait Keys {
+    type Key: Copy;
+}
+pub fn key<K: Keys>()
+where
+    K::Key: Clone,
+{
+}
+
+// These nested constraints add information.
+pub fn constrained<T: Decode + Read<Cfg = ()>>() {}
+pub fn nested<T: Decode + Read<Cfg: Default>>() {}
+
+pub fn unsized_write<T: Write + ?Sized>() {}
+
+// A bound that carries a nested bound is kept even when its trait is declared.
+pub trait Stored {
+    type Value: Read;
+}
+pub fn stored<S: Stored>(cfg: &<S::Value as Read>::Cfg) -> S::Value
+where
+    S::Value: Read<Cfg: Write>,
+{
+    S::Value::read(cfg)
 }
 
 fn main() {}

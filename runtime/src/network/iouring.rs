@@ -23,7 +23,7 @@
 //! It requires Linux kernel 7.0 or newer. See [crate::iouring] for details.
 
 use crate::{
-    Buf, Error, IoBufMut, IoBufs,
+    Buf, BufMut as _, Error, IoBufMut, IoBufs,
     iouring::{
         engine::{
             request::{
@@ -518,9 +518,9 @@ impl crate::Stream for Stream {
         self.poisoned = true;
 
         let result = async {
+            // The loop writes the first `bytes_received` bytes of the spare capacity, by copying
+            // and by receiving, and sets the length once all `len` are written.
             let mut owned_buf = IoBufMut::with_capacity(len);
-            // SAFETY: `len` bytes are written by the recv loop below.
-            unsafe { owned_buf.set_len(len) };
             let mut bytes_received = 0;
             let deadline = Instant::now() + self.timeout;
 
@@ -529,9 +529,10 @@ impl crate::Stream for Stream {
                 let buffered = self.buffer.len() - self.buffer_pos;
                 if buffered > 0 {
                     let to_copy = std::cmp::min(buffered, len - bytes_received);
-                    owned_buf.as_mut()[bytes_received..bytes_received + to_copy].copy_from_slice(
-                        &self.buffer.as_ref()[self.buffer_pos..self.buffer_pos + to_copy],
-                    );
+                    owned_buf.chunk_mut()[bytes_received..bytes_received + to_copy]
+                        .copy_from_slice(
+                            &self.buffer.as_ref()[self.buffer_pos..self.buffer_pos + to_copy],
+                        );
                     self.buffer_pos += to_copy;
                     bytes_received += to_copy;
                     continue;
@@ -554,6 +555,8 @@ impl crate::Stream for Stream {
                 }
             }
 
+            // SAFETY: the loop above wrote all `len` bytes.
+            unsafe { owned_buf.advance_mut(len) };
             Ok(IoBufs::from(owned_buf.freeze()))
         }
         .await;
@@ -581,6 +584,7 @@ mod tests {
         Sink as _, Spawner as _, Stream as _, Supervisor as _, iouring, network::tests,
     };
     use commonware_macros::{select, test_group};
+    use commonware_utils::NZU32;
     use futures::FutureExt as _;
     use std::{
         io::{self, Read, Write},
@@ -661,7 +665,8 @@ mod tests {
 
     #[test]
     fn test_cancel_accept_before_service_preserves_next_connection() {
-        iouring::Runner::new(iouring::Config::default().with_ring_size(1)).start(|_| async {
+        let config = iouring::Config::default().with_ring_size(NZU32!(1));
+        iouring::Runner::new(config).start(|_| async {
             let network = Network::new(Config::default());
             let mut listener = network.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -735,7 +740,7 @@ mod tests {
     #[test_group("slow")]
     #[test]
     fn test_stress_trait() {
-        iouring::Runner::new(iouring::Config::default().with_ring_size(256)).start(
+        iouring::Runner::new(iouring::Config::default().with_ring_size(NZU32!(256))).start(
             |context| async move {
                 tests::stress_test_network_trait(context, || Network::new(Config::default())).await;
             },

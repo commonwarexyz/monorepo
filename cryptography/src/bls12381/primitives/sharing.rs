@@ -583,6 +583,7 @@ mod tests {
     }
 }
 
+#[stability(ALPHA)]
 #[cfg(feature = "arbitrary")]
 mod fuzz {
     use super::*;

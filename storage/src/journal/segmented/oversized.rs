@@ -1080,7 +1080,7 @@ mod tests {
     use commonware_runtime::{
         Blob as _, BufMut, Clock as _, Error as RError, ReadOptions, Runner, Spawner as _,
         Storage as _, Supervisor as _, WriteOptions,
-        buffer::paged::{CacheRef, corrupt_page},
+        buffer::paged::{CHECKSUM_SIZE, CacheRef, corrupt_page},
         deterministic::{self, FaultConfig, PartialWriteMode, WriteConfig},
         mocks::{
             DeferredSync, DelayedSyncContext, MutationFaultContext, MutationFaults, PendingSyncs,
@@ -6233,8 +6233,11 @@ mod tests {
 
     /// A tracked prune interrupted at any step reopens to every entry at or above the prune floor,
     /// with each section below it retained whole or removed.
+    #[rstest::rstest]
+    #[case::in_call_order(false)]
+    #[case::reordered(true)]
     #[test_traced]
-    fn test_oversized_interrupted_prune_reopens_to_consistent_prefix() {
+    fn test_oversized_interrupted_prune_reopens_to_consistent_prefix(#[case] reorder: bool) {
         const MARKERS: &str = "prune-markers";
         const SECTIONS: u64 = 3;
         const ENTRIES: u64 = 2;
@@ -6248,6 +6251,11 @@ mod tests {
             let (pruned, checkpoint) = deterministic::Runner::default().start_and_recover({
                 let faults = faults.clone();
                 |context| async move {
+                    context.storage_fault_config().write().reorder_rate = if reorder {
+                        probability!(0.75)
+                    } else {
+                        probability!(0.0)
+                    };
                     let context = MutationFaultContext {
                         inner: context,
                         faults: faults.clone(),
@@ -6352,8 +6360,11 @@ mod tests {
     /// the oldest retained index section. The index is pruned before the values, so an
     /// interruption can leave value sections with no index section, which the restore removes,
     /// and never an index section whose values are gone.
+    #[rstest::rstest]
+    #[case::in_call_order(false)]
+    #[case::reordered(true)]
     #[test_traced]
-    fn test_init_with_checkpoint_after_interrupted_prune() {
+    fn test_init_with_checkpoint_after_interrupted_prune(#[case] reorder: bool) {
         const SECTIONS: u64 = 4;
         const FLOOR: u64 = 3;
 
@@ -6366,6 +6377,11 @@ mod tests {
             let (pruned, checkpoint) = deterministic::Runner::default().start_and_recover({
                 let faults = faults.clone();
                 |context| async move {
+                    context.storage_fault_config().write().reorder_rate = if reorder {
+                        probability!(0.75)
+                    } else {
+                        probability!(0.0)
+                    };
                     let context = MutationFaultContext {
                         inner: context,
                         faults: faults.clone(),
@@ -6503,6 +6519,57 @@ mod tests {
             .await;
             assert!(matches!(result, Err(Error::Corruption(_))));
             assert_eq!(context.scan(&cfg.value_partition).await.unwrap().len(), 3);
+        });
+    }
+
+    /// A short physical page in the checkpoint section is corruption and is left untouched.
+    #[test_traced]
+    fn test_init_with_checkpoint_rejects_short_index_page() {
+        check_short_index_page(deterministic::Runner::default());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test_traced]
+    fn test_init_with_checkpoint_rejects_short_index_page_tokio() {
+        let cfg = commonware_runtime::tokio::Config::default();
+        let directory = cfg.storage_directory().clone();
+        check_short_index_page(commonware_runtime::tokio::Runner::new(cfg));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn check_short_index_page<R: Runner>(runner: R)
+    where
+        R::Context: Context,
+    {
+        runner.start(|context| async move {
+            let cfg = entry_cfg();
+            let section = 1u64;
+            let checkpoint = (section, ENTRY_SIZE);
+            let journal: Oversized<_, TestEntry, TestValue> =
+                Oversized::init_with_checkpoint(context.child("seed"), cfg.clone(), (0, 0))
+                    .await
+                    .unwrap();
+            let (journal, _, _, _) = journal
+                .append(section, TestEntry::new(section, 0, 0), &[42; 16])
+                .await
+                .unwrap();
+            drop(journal.sync_all().await.unwrap());
+
+            tear_index_tail(&context, &cfg, section).await;
+
+            let err = Oversized::<_, TestEntry, TestValue>::init_with_checkpoint(
+                context.child("restore"),
+                cfg.clone(),
+                checkpoint,
+            )
+            .await
+            .expect_err("restore accepted a short index page");
+            let (_, len) = context
+                .open(&cfg.index_partition, &section.to_be_bytes())
+                .await
+                .unwrap();
+            assert_eq!(len, ENTRY_SIZE + CHECKSUM_SIZE - 1);
+            assert!(matches!(err, Error::Corruption(_)), "{err:?}");
         });
     }
 

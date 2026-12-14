@@ -185,7 +185,7 @@ where
         ops_root_witness,
         metrics,
         #[cfg(test)]
-        halt_before_prune_log: false,
+        halt_before_prune_log: None,
     };
     current_db.update_metrics();
 
@@ -202,7 +202,7 @@ where
             Config = <C as crate::qmdb::sync::Journal<F>>::Config,
         > + crate::qmdb::sync::Journal<F, Context = E, Op = Operation<F, U>>
         + 'static,
-    I: IndexFactory + crate::qmdb::IndexBuild<F> + UnorderedIndex<Value = Location<F>>,
+    I: IndexFactory + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     U: Update,
     S: Strategy,
@@ -251,7 +251,7 @@ where
             Config = <C as crate::qmdb::sync::Journal<F>>::Config,
         > + crate::qmdb::sync::Journal<F, Context = E, Op = Operation<F, U>>
         + 'static,
-    I: IndexFactory + crate::qmdb::IndexBuild<F> + UnorderedIndex<Value = Location<F>>,
+    I: IndexFactory + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     U: Update,
     S: Strategy,

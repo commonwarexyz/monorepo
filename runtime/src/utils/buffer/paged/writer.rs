@@ -60,7 +60,7 @@ use crate::{
 };
 use bytes::BufMut;
 use commonware_codec::{EncodeSize, Write};
-use commonware_cryptography::Crc32;
+use commonware_cryptography::{Crc32, Hasher};
 use commonware_utils::Widen;
 use std::{
     marker::PhantomData,
@@ -243,7 +243,7 @@ impl<B: Blob> Recovery<B> {
             current_page * page_size,
             partial_data.unwrap_or_default().as_ref(),
             capacity,
-            page_size as usize,
+            NonZeroUsize::from(cache_ref.page_size()),
         );
 
         Ok(Self {
@@ -282,8 +282,9 @@ impl<B: Blob> Recovery<B> {
         let old_slot = old_checksum.slot;
         let new_slot = old_slot.other();
 
-        // Stage the new slot with a 0 length and the shrunken page CRC. A crash here leaves the
-        // old slot as the only non-zero valid slot.
+        // Stage the new slot with a 0 length and the shrunken page CRC. A crash here can leave the
+        // new slot as it was, staged, or torn between the two. None of those raises its length. If
+        // it did not exceed the old slot's before, recovery keeps the old length.
         let new_slot_offset = crc_start
             .checked_add(new_slot.offset() as u64)
             .ok_or(Error::OffsetOverflow)?;
@@ -853,7 +854,7 @@ impl<B: Blob, Phase> Writer<B, Phase> {
         let bulk_len = (buf.len() - fill) / page_size * page_size;
         let bulk = buf.slice(fill..fill + bulk_len);
         let mut physical_pages = IoBufs::default();
-        self.append_full_pages(std::iter::once(&bulk), None, &mut physical_pages);
+        self.append_full_pages(std::iter::once(&bulk), None, None, &mut physical_pages);
 
         assert!(
             self.partial_page_state.is_none(),
@@ -899,32 +900,15 @@ impl<B: Blob, Phase> Writer<B, Phase> {
         Ok((self, offset))
     }
 
-    /// Whether a partial page of `partial_len` bytes needs a write when `full_pages` full
-    /// pages precede it in the same flush and `flushed` is the last flushed partial state: an
-    /// empty tip never writes, a moved tip always writes, and an unmoved tip writes only when
-    /// its length changed.
-    fn partial_page_dirty(
-        full_pages: usize,
-        partial_len: usize,
-        flushed: Option<&ActiveChecksum>,
-    ) -> bool {
-        partial_len != 0
-            && (full_pages > 0 || flushed.is_none_or(|state| state.len as usize != partial_len))
-    }
-
     /// Whether a flush would emit any physical page write.
     fn has_flush_work(&self, write_partial_page: bool) -> bool {
-        let page_size: usize = self.lease.cache_ref().page_size().widen();
-        let full_pages = self.buffer.len() / page_size;
-        if full_pages > 0 {
-            return true;
+        let len = self.buffer.len();
+        if write_partial_page {
+            // The flushed prefix is shorter than one page and stays at the start of the buffer.
+            len > self.partial_page_state.map_or(0, |s| usize::from(s.len))
+        } else {
+            len >= usize::from(self.lease.cache_ref().page_size().get())
         }
-        write_partial_page
-            && Self::partial_page_dirty(
-                full_pages,
-                self.buffer.len() % page_size,
-                self.partial_page_state.as_ref(),
-            )
     }
 
     /// Flush all full pages from the buffer to disk, resetting the buffer to contain only the bytes
@@ -1065,15 +1049,22 @@ impl<B: Blob, Phase> Writer<B, Phase> {
         self.view().try_read_sync_into(buf, offset)
     }
 
-    /// Read exactly `len` immutable bytes starting at `offset`.
+    /// Read exactly `len` immutable bytes starting at `offset`. A zero-length read succeeds at any
+    /// offset.
     pub async fn read_at(&self, offset: u64, len: usize) -> Result<IoBufs, Error> {
         self.view().read_at(offset, len).await
     }
 
     /// Reads up to `len` bytes starting at `offset`, but only as many as are available.
     ///
-    /// Returns the buffer (truncated to actual bytes read) and the number of bytes read. Returns
-    /// an error if no bytes are available at the given offset.
+    /// Returns the buffer (truncated to actual bytes read) and the number of bytes read. A
+    /// zero-length read returns `Ok((bufs, 0))` at any offset. Otherwise returns an error if no
+    /// bytes are available at the given offset.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bufs` has less capacity than the number of bytes read, the smaller of `len` and
+    /// the bytes available at `offset`.
     pub async fn read_up_to(
         &self,
         offset: u64,
@@ -1103,7 +1094,7 @@ impl<B: Blob, Phase> Writer<B, Phase> {
     /// holds the ranges back to back.
     ///
     /// Returns how many ranges were served entirely from the in-memory tail and page cache before
-    /// any blob read. Empty ranges count as served.
+    /// any blob read. Empty ranges count as served, at any offset.
     ///
     /// # Panics
     ///
@@ -1134,12 +1125,12 @@ impl<B: Blob, Phase> Writer<B, Phase> {
         self.view().try_read_ranges_sync_into(buf, ranges)
     }
 
-    /// Reads bytes starting at `offset` into `buf`.
+    /// Reads bytes starting at `offset` into `buf`. An empty `buf` succeeds at any offset.
     pub async fn read_into(&self, buf: &mut [u8], offset: u64) -> Result<(), Error> {
         self.view().read_into(buf, offset).await
     }
 
-    /// Prepare physical-page writes from buffered logical bytes.
+    /// Prepare physical-page writes for a batch selected by [`Self::has_flush_work`].
     ///
     /// Each physical page contains one logical page plus CRC record. If the last page is not yet
     /// full, it will be included only if `include_partial_page` is true.
@@ -1149,8 +1140,8 @@ impl<B: Blob, Phase> Writer<B, Phase> {
     /// * `full_pages` - Page-aligned chunks containing complete logical pages
     /// * `partial_page` - The trailing bytes that do not fill a page
     /// * `include_partial_page` - Whether to include a partial page if one exists
-    /// * `flushed` - The active checksum of the last flushed partial page, if any. Used only to
-    ///   detect a partial page with nothing new to write.
+    /// * `flushed` - The active checksum of the last flushed partial page, if any. Its length
+    ///   identifies the prefix already covered by its CRC.
     /// * `durable` - The durable checksum of the page being rewritten, if any. When present, the
     ///   first page's CRC record preserves it in its original slot and places the new checksum
     ///   in the other slot.
@@ -1162,33 +1153,29 @@ impl<B: Blob, Phase> Writer<B, Phase> {
         full_pages: &IoBufs,
         partial_page: &[u8],
         include_partial_page: bool,
-        flushed: Option<&ActiveChecksum>,
-        durable: Option<&ActiveChecksum>,
+        mut flushed: Option<&ActiveChecksum>,
+        mut durable: Option<&ActiveChecksum>,
     ) -> (IoBufs, Option<ActiveChecksum>) {
         let page_size: usize = self.lease.cache_ref().page_size().widen();
         let physical_page_size = page_size + CHECKSUM_SIZE as usize;
-        let pages_to_write = full_pages.len() / page_size;
         let mut write_buffer = IoBufs::default();
 
-        if pages_to_write > 0 {
-            self.append_full_pages(full_pages.iter(), durable, &mut write_buffer);
+        // Both checksums belong to the first page, even if an append filled it.
+        if !full_pages.is_empty() {
+            self.append_full_pages(
+                full_pages.iter(),
+                flushed.take(),
+                durable.take(),
+                &mut write_buffer,
+            );
         }
 
-        if !include_partial_page {
-            return (write_buffer, None);
-        }
-
-        if !Self::partial_page_dirty(pages_to_write, partial_page.len(), flushed) {
+        // An included tail either grew past the flushed prefix or starts on a new page.
+        if !include_partial_page || partial_page.is_empty() {
             return (write_buffer, None);
         }
         let partial_len = partial_page.len();
-        let crc = Crc32::checksum(partial_page);
-
-        // For partial pages: if this is the first page and there's a durable CRC, preserve it.
-        // Otherwise just use the new CRC in slot 0.
-        let durable = if pages_to_write == 0 { durable } else { None };
-        let (crc_record, active_checksum) =
-            Self::build_crc_record(partial_len as u16, crc, durable);
+        let (crc_record, active_checksum) = Self::build_crc_record(partial_page, flushed, durable);
 
         // A persisted partial page still occupies one full physical page:
         // [partial logical bytes, zero padding, crc record].
@@ -1205,11 +1192,12 @@ impl<B: Blob, Phase> Writer<B, Phase> {
     }
 
     /// Append page-aligned chunks in on-disk format, with one payload slice and CRC per page.
-    /// The first page preserves `old_checksum` in its original slot when present.
+    /// Only the first page can extend a flushed prefix or preserve a durable slot.
     fn append_full_pages<'a>(
         &self,
         data: impl Iterator<Item = &'a IoBuf> + Clone,
-        old_checksum: Option<&ActiveChecksum>,
+        mut flushed: Option<&ActiveChecksum>,
+        mut durable: Option<&ActiveChecksum>,
         write_buffer: &mut IoBufs,
     ) {
         let page_size: usize = self.lease.cache_ref().page_size().widen();
@@ -1221,19 +1209,15 @@ impl<B: Blob, Phase> Writer<B, Phase> {
             })
             .sum::<usize>();
         assert!(pages > 0);
-        let page_size_u16 =
-            u16::try_from(page_size).expect("page size must fit in u16 for CRC record");
 
         // Store the batch's CRC records in one allocation, in the same order as the payload pages.
         let mut crcs = IoBufMut::with_capacity(CHECKSUM_SIZE as usize * pages);
-        for (page, logical_page) in data
+        for logical_page in data
             .clone()
             .flat_map(|chunk| chunk.as_ref().chunks_exact(page_size))
-            .enumerate()
         {
-            let crc = Crc32::checksum(logical_page);
-            let old_checksum = if page == 0 { old_checksum } else { None };
-            let (crc_record, _) = Self::build_crc_record(page_size_u16, crc, old_checksum);
+            let (crc_record, _) =
+                Self::build_crc_record(logical_page, flushed.take(), durable.take());
             crcs.put_slice(&crc_record.to_bytes());
         }
         let crc_blob = crcs.freeze();
@@ -1250,14 +1234,25 @@ impl<B: Blob, Phase> Writer<B, Phase> {
         }
     }
 
-    /// Build a CRC record and identify its active checksum. An old checksum remains in its original
-    /// slot while the new checksum is placed in the other slot.
-    const fn build_crc_record(
-        new_len: u16,
-        new_crc: u32,
-        old_checksum: Option<&ActiveChecksum>,
+    /// Extend the last flushed prefix and preserve the last durable slot.
+    fn build_crc_record(
+        page: &[u8],
+        flushed: Option<&ActiveChecksum>,
+        durable: Option<&ActiveChecksum>,
     ) -> (Checksum, ActiveChecksum) {
-        let Some(old_checksum) = old_checksum else {
+        // Appends only add bytes. A shrink installs the CRC of the retained prefix.
+        let new_len = u16::try_from(page.len()).expect("page length must fit in the CRC record");
+        let new_crc = flushed.map_or_else(
+            || Crc32::checksum(page),
+            |prefix| {
+                let mut hasher = Crc32::resume(prefix.crc);
+                hasher.update(&page[usize::from(prefix.len)..]);
+                hasher.finalize().1.as_u32()
+            },
+        );
+
+        // An unsynced flush may have advanced past the durable prefix.
+        let Some(old_checksum) = durable else {
             return (
                 Checksum::new(new_len, new_crc),
                 ActiveChecksum::new(Slot::First, new_len, new_crc),
@@ -1476,7 +1471,7 @@ mod tests {
     };
     use commonware_codec::{Copying, FixedSize, ReadExt};
     use commonware_macros::test_traced;
-    use commonware_utils::{NZU16, NZUsize, channel::oneshot, sync::Mutex};
+    use commonware_utils::{NZU16, NZUsize, channel::oneshot, probability, sync::Mutex};
     use futures::FutureExt as _;
     use std::{
         cell::Cell,
@@ -1733,6 +1728,12 @@ mod tests {
                 .await
                 .unwrap()
                 .coalesce();
+
+            // The latest slot covers both appends even though neither was synced.
+            assert_eq!(
+                Checksum::validate_page(torn_image.as_ref()).unwrap().len,
+                40
+            );
 
             // Crash: of the unsynced rewrites, only the final one's footer bytes land, while
             // the logical region keeps its durable bytes.
@@ -2956,7 +2957,9 @@ mod tests {
             // would.
             let mut probe = vec![0u8; PAGE_SIZE.get() as usize];
             assert_eq!(
-                append.lease.read_cached(&mut probe, 0),
+                append
+                    .lease
+                    .read_cached(bytes::buf::UninitSlice::new(&mut probe), 0),
                 PAGE_SIZE.get() as usize
             );
             assert_eq!(probe, &data[..PAGE_SIZE.get() as usize]);
@@ -2985,8 +2988,12 @@ mod tests {
     #[test_traced("DEBUG")]
     fn test_append_owned_bypass_with_synced_partial_page() {
         // A large owned append on top of a synced partial page must rewrite the first page in
-        // full (preserving the old CRC slot) before writing the bulk directly.
-        let executor = deterministic::Runner::default();
+        // full (preserving the old CRC slot) before writing the bulk directly. Pin the reopen that
+        // discards unsynced writes, so it shows only what was synced.
+        let executor =
+            deterministic::Runner::new(deterministic::Config::default().with_storage_fault_config(
+                deterministic::FaultConfig::default().reopen_flush(probability!(0.0)),
+            ));
         executor.start(|context: deterministic::Context| async move {
             let (blob, blob_size) = context
                 .open("test_partition", b"owned_partial")
@@ -4274,6 +4281,51 @@ mod tests {
         });
     }
 
+    /// `read_up_to` and `read_at` return only written bytes, from pages read back from the blob
+    /// and from a tail buffered in several chunks.
+    #[test_traced]
+    fn test_reads_write_every_returned_byte() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context: deterministic::Context| async move {
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(2));
+            let (blob, size) = context.open("filled", b"writer").await.unwrap();
+            let page = PAGE_SIZE.get() as usize;
+            let mut writer = Writer::new(blob, size, page * 8, cache_ref.clone())
+                .await
+                .unwrap();
+
+            // Persist three pages and part of a fourth, then buffer the rest in small chunks.
+            let data: Vec<u8> = (0..page * 5 + 13).map(|i| (i % 199) as u8).collect();
+            let persisted = page * 3 + 17;
+            (writer, _) = writer.append(&data[..persisted]).await.unwrap();
+            writer = writer.sync().await.unwrap();
+            for chunk in data[persisted..].chunks(97) {
+                (writer, _) = writer.append(chunk).await.unwrap();
+            }
+
+            // Read each range with a cold cache, into a buffer whose stale bytes would show
+            // through anything the read skipped.
+            let ranges = [
+                (0, data.len()),
+                (persisted - 5, 300),
+                (page * 4, page),
+                (data.len() - 13, 64),
+            ];
+            for (offset, len) in ranges {
+                let expected = &data[offset..data.len().min(offset + len)];
+                let mut stale = IoBufMut::from(vec![0xEE; len]);
+                stale.clear();
+                cache_ref.clear();
+                let (buf, read) = writer.read_up_to(offset as u64, len, stale).await.unwrap();
+                assert_eq!(read, expected.len());
+                assert_eq!(buf.as_ref(), expected);
+                cache_ref.clear();
+                let got = writer.read_at(offset as u64, expected.len()).await.unwrap();
+                assert_eq!(got.coalesce().as_ref(), expected);
+            }
+        });
+    }
+
     /// Helper to read the CRC record from raw blob bytes at the end of a physical page.
     fn read_crc_record_from_page(page_bytes: &[u8]) -> Checksum {
         let crc_start = page_bytes.len() - CHECKSUM_SIZE as usize;
@@ -4684,7 +4736,7 @@ mod tests {
 
             // Span several allocations with 17 full pages and a partial tail without flushing.
             let data: Vec<_> = (0..page_size * 17 + 17).map(|i| (i % 251) as u8).collect();
-            let mut buffer = Buffer::from(0, &[], capacity, page_size);
+            let mut buffer = Buffer::from(0, &[], capacity, NZUsize!(page_size));
             for chunk in data.chunks(page_size) {
                 assert!(!buffer.append(chunk));
             }
@@ -4700,12 +4752,18 @@ mod tests {
                 .map(|page| page.as_ptr())
                 .collect();
 
-            // Encode two slices per full page and one padded partial page. Keep a durable checksum
-            // in the first page's second slot, and verify that full-page payload addresses survive.
+            // The flushed prefix and the new tail have the same length on different pages.
+            // Only the first page can reuse the prefix and must preserve the durable slot.
             let full_pages = buffer.drain_full_pages();
             let durable = ActiveChecksum::new(Slot::Second, 7, Crc32::checksum(&data[..7]));
-            let (physical, partial) =
-                writer.to_physical_pages(&full_pages, buffer.parts().1, true, None, Some(&durable));
+            let flushed = ActiveChecksum::new(Slot::First, 17, Crc32::checksum(&data[..17]));
+            let (physical, partial) = writer.to_physical_pages(
+                &full_pages,
+                buffer.parts().1,
+                true,
+                Some(&flushed),
+                Some(&durable),
+            );
             assert_eq!(physical.chunk_count(), 17 * 2 + 1);
             assert_eq!(partial.unwrap().len, 17);
             for (page, ptr) in pointers.into_iter().enumerate() {

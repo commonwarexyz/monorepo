@@ -6,7 +6,7 @@
 
 use crate::{
     Context,
-    index::{Factory as IndexFactory, Unordered},
+    index::Factory as IndexFactory,
     journal::{authenticated, contiguous::Mutable},
     merkle::{self, Location},
     qmdb::{
@@ -95,7 +95,7 @@ where
             Config = <C as sync::Journal<F>>::Config,
         > + sync::Journal<F, Context = E, Op = Operation<F, U>>
         + 'static,
-    I: IndexFactory + IndexBuild<F> + Unordered<Value = Location<F>>,
+    I: IndexFactory + IndexBuild<F>,
     H: Hasher,
     U: Update,
     S: Strategy,
@@ -142,7 +142,7 @@ where
             Config = <C as sync::Journal<F>>::Config,
         > + sync::Journal<F, Context = E, Op = Operation<F, U>>
         + 'static,
-    I: IndexFactory + IndexBuild<F> + Unordered<Value = Location<F>>,
+    I: IndexFactory + IndexBuild<F>,
     H: Hasher,
     U: Update,
     S: Strategy,

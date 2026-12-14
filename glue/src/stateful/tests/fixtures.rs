@@ -4,12 +4,14 @@ use super::mocks::{TestBlock, TestScheme, TestVariant, digested};
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Heightable as _, Reporter,
-    marshal::{
-        self, Update,
-        core::{Actor as MarshalActor, Floor, Mailbox as MarshalMailbox},
-        resolver::handler,
+    simplex::{
+        marshal::{
+            self, Update,
+            core::{Actor as MarshalActor, Floor, Mailbox as MarshalMailbox},
+            resolver::handler,
+        },
+        types::{Finalization, Finalize, Proposal},
     },
-    simplex::types::{Finalization, Finalize, Proposal},
     types::{Epoch, FixedEpocher, Height, Round, View, ViewDelta},
 };
 use commonware_cryptography::{
@@ -26,7 +28,7 @@ use commonware_storage::{
     translator::TwoCap,
 };
 use commonware_utils::{
-    NZU16, NZU64, NZUsize,
+    NZU8, NZU16, NZU32, NZU64, NZUsize,
     acknowledgement::{Acknowledgement as _, Exact},
     non_empty,
     sync::Mutex,
@@ -119,19 +121,19 @@ impl Resolver for IgnoreResolver {
 }
 
 impl TargetedResolver for IgnoreResolver {
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
 
     fn fetch_targeted(
         &mut self,
         _fetch: impl Into<Fetch<Self::Key, Self::Subscriber>> + Send,
-        _targets: NonEmptyVec<Self::PublicKey>,
+        _targets: NonEmptyVec<Self::Name>,
     ) -> Feedback {
         Feedback::Ok
     }
 
     fn fetch_all_targeted<F>(
         &mut self,
-        _keys: impl IntoIterator<Item = (F, NonEmptyVec<Self::PublicKey>)>,
+        _keys: impl IntoIterator<Item = (F, NonEmptyVec<Self::Name>)>,
     ) -> Feedback
     where
         F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,
@@ -169,8 +171,8 @@ fn archive_config(page_cache: CacheRef, partition: &str) -> immutable::Config<()
         metadata_partition: format!("{partition}-metadata"),
         freezer_table_partition: format!("{partition}-freezer-table"),
         freezer_table_initial_size: 4,
-        freezer_table_resize_frequency: 2,
-        freezer_table_resize_chunk_size: 2,
+        freezer_table_resize_frequency: NZU8!(2),
+        freezer_table_resize_chunk_size: NZU32!(2),
         freezer_key_partition: format!("{partition}-freezer-key"),
         freezer_key_page_cache: page_cache,
         freezer_value_partition: format!("{partition}-freezer-value"),
@@ -484,7 +486,7 @@ where
     FC: marshal::store::Certificates<
             BlockDigest = Sha256Digest,
             Commitment = Sha256Digest,
-            Scheme = TestScheme,
+            Verifier = TestScheme,
         >,
     FB: marshal::store::Blocks<Block = Arc<TestBlock>>,
     R: Reporter<Activity = Update<TestBlock>>,

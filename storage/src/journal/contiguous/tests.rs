@@ -2041,12 +2041,16 @@ async fn test_prune_waits_for_pending_sync<F, Fut, J>(
     }
     assert!(pending.starts() > 0);
 
+    let entered = pending.entered();
     let prune = journal.prune(3);
     futures::pin_mut!(prune);
-    assert!(
-        prune.as_mut().now_or_never().is_none(),
-        "prune proceeded while the rollover sync was pending"
-    );
+    while pending.entered() == entered {
+        assert!(
+            prune.as_mut().now_or_never().is_none(),
+            "prune proceeded while the rollover sync was pending"
+        );
+        reschedule().await;
+    }
     pending.unblock();
     let (journal, _) = prune.await.unwrap();
     assert_eq!(journal.bounds(), 3..4);

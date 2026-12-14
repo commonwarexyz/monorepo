@@ -10,11 +10,11 @@ use crate::aws::{
 use aws_sdk_ec2::types::Filter;
 use commonware_utils::futures::try_join_all;
 use futures::stream::{self, StreamExt, TryStreamExt};
-use std::{collections::HashMap, fs::File, path::PathBuf};
+use std::{collections::HashMap, fs::File, num::NonZeroUsize, path::PathBuf};
 use tracing::{error, info};
 
 /// Updates the binary and configuration on all binary nodes
-pub async fn update(config_path: &PathBuf, concurrency: usize) -> Result<(), Error> {
+pub async fn update(config_path: &PathBuf, concurrency: NonZeroUsize) -> Result<(), Error> {
     // Load config
     let config: Config = {
         let config_file = File::open(config_path)?;
@@ -135,7 +135,7 @@ pub async fn update(config_path: &PathBuf, concurrency: usize) -> Result<(), Err
             None
         }
     }))
-    .buffer_unordered(concurrency)
+    .buffer_unordered(concurrency.get())
     .try_collect::<Vec<_>>()
     .await?;
     info!("update complete");
