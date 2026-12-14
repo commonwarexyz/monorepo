@@ -818,21 +818,19 @@ fn collect_ancestor_batches<F: Family, D: Digest, S: Strategy>(
     }
     let unreachable = parent.ancestors.len().saturating_sub(reachable);
 
-    // A base at `parent`'s tip has applied every record `parent` retains. A base at no state of
-    // the chain is treated as having applied none.
-    let applied = if base.is_at(parent.size(), &parent.data.tip_peaks) {
-        parent.ancestors.len()
+    // Only unreachable records need a state check. At the parent's tip all have been applied.
+    let discard = if unreachable == 0 || base.is_at(parent.size(), &parent.data.tip_peaks) {
+        unreachable
     } else {
-        base.applied_ancestors(parent).unwrap_or(0)
+        unreachable.min(base.applied_ancestors(parent).unwrap_or(0))
     };
 
-    let retained = &parent.ancestors[unreachable.min(applied)..];
-    let mut ancestors = Vec::with_capacity(retained.len() + 1);
-    ancestors.extend(retained.iter().cloned());
-    if !parent.data.is_empty() {
-        ancestors.push(Arc::clone(&parent.data));
-    }
-    ancestors
+    let own = (!parent.data.is_empty()).then_some(&parent.data);
+    parent.ancestors[discard..]
+        .iter()
+        .chain(own)
+        .cloned()
+        .collect()
 }
 
 /// A speculative batch whose dirty Merkle nodes have been computed, in contrast to
