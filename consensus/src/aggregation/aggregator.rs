@@ -254,7 +254,9 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
         }
     }
 
-    /// Verifies a certificate and waits for local execution before reporting a match.
+    /// Verifies new evidence and waits for local execution before reporting a match.
+    /// The aggregator skips verification for unrelated or redundant certificates.
+    /// Use [Certificate::verify] to check a specific signature.
     pub fn certificate(
         &mut self,
         rng: &mut impl CryptoRng,
@@ -498,7 +500,7 @@ mod tests {
         for (first, second) in [(0, None), (1, None), (1, Some(0)), (0, Some(1))] {
             let mut c = aggregator(&f.schemes[0]);
             let guard = c.guard();
-            for value in [Some(first), second].into_iter().flatten() {
+            for value in [Some(first), Some(first), second].into_iter().flatten() {
                 assert!(
                     c.certificate(&mut rng, proof(value), &Sequential)
                         .unwrap()
