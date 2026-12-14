@@ -288,7 +288,7 @@ where
             }
         }
         for key in canceled {
-            self.cancel_public(key);
+            self.cancel_request(key);
         }
         let reserve = self.limits.max_block_bytes.get() as u64;
         let available = self.admits(reserve);

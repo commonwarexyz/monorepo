@@ -51,9 +51,9 @@ pub enum Key<D: Digest> {
         before: D,
     },
     /// An L-QC with its leader's history record: the server's strongest, or with `after`, the
-    /// first the server retains whose leader history is `after` or descends from it.
+    /// nearest later one. A server that pruned the starting point returns its newest proof.
     Proofs {
-        /// The history the proof must not precede.
+        /// The last history known to the requester.
         after: Option<D>,
     },
     /// The L-QC with exactly this identifier.

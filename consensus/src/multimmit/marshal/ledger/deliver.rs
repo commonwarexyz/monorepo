@@ -258,7 +258,7 @@ where
             else {
                 return;
             };
-            self.cancel_public(key);
+            self.cancel_request(key);
         }
         // The broadcast buffer is local: try it before asking peers.
         let buffer = self.buffer.clone();
@@ -301,7 +301,7 @@ where
         self.issue(Key::Blocks { head, len }, u64::from(len.get()) * block);
     }
 
-    pub(super) fn cancel_public(&mut self, key: Key<H::Digest>) {
+    pub(super) fn cancel_request(&mut self, key: Key<H::Digest>) {
         self.public_fetches.remove(&key);
         if self.asked.settle(&key) {
             let _ = self.resolver.retain(move |other, _| *other != key);
@@ -342,6 +342,9 @@ where
             return;
         };
         for key in self.asked.stale(before, now) {
+            if self.verifying_proof && matches!(key, Key::Proofs { .. }) {
+                continue;
+            }
             let _ = self.resolver.fetch(key);
         }
     }
@@ -418,11 +421,14 @@ where
                 });
             }
             Delivered::Pruned { before, verdict } => {
-                if self.asked.in_flight(&Key::Records { before }) {
-                    self.on_pruned();
-                }
-                // Another server may still hold the history.
-                let _ = verdict.send(Outcome::Unresolved);
+                // An anonymous response says nothing about the other servers. Keep trying
+                // while this exact record is missing, even after repeated pruning replies.
+                let outcome = if self.asked.in_flight(&Key::Records { before }) {
+                    Outcome::Unresolved
+                } else {
+                    Outcome::Ignored
+                };
+                let _ = verdict.send(outcome);
             }
             Delivered::Proof {
                 after,
@@ -431,13 +437,22 @@ where
                 record,
                 verdict,
             } => {
-                if !self.asked.settle(&Key::Proofs { after }) {
+                let Some(after) =
+                    after.filter(|after| self.proof_after == Some(*after) && !self.verifying_proof)
+                else {
                     let _ = verdict.send(Outcome::Ignored);
                     return Ok(());
-                }
-                let commitment = lqc.leader().history();
-                // The verdict waits for the certificate's verification.
-                self.verify(super::Verify::Proof(commitment, record, verdict), id, lqc);
+                };
+                self.verifying_proof = true;
+                self.verify(
+                    super::Verify::Proof {
+                        after,
+                        record,
+                        verdict,
+                    },
+                    id,
+                    lqc,
+                );
             }
             Delivered::Lqc { id, lqc, verdict } => {
                 let key = Key::Lqc { id };
