@@ -276,7 +276,7 @@ where
     E: Send + 'static,
     A: Application<E>,
 {
-    type SigningScheme = A::SigningScheme;
+    type Verifier = A::Verifier;
     type Context = A::Context;
     type Block = A::Block;
     type Input = A::Input;

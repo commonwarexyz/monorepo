@@ -30,13 +30,30 @@ impl<E: Clock> Throttle<E> {
     /// Records a received message and, if `limit` is set, waits until the rate limiter
     /// admits it.
     pub(crate) async fn receive(&mut self, limit: bool) {
-        self.received.inc();
-        if !limit || self.limiter.check().is_ok() {
-            return;
-        }
-        self.limited.inc();
-        self.limiter.until_ready().await;
+        admit(&mut self.limiter, &self.received, &self.limited, limit).await;
     }
+
+    /// Records a received message under `received` and, if `limit` is set, waits until the
+    /// rate limiter admits it, charging throttling to `limited`.
+    pub(crate) async fn receive_as(&mut self, received: &Counter, limited: &Counter, limit: bool) {
+        admit(&mut self.limiter, received, limited, limit).await;
+    }
+}
+
+/// Counts a message under `received`. If `limit` is set and `limiter` rejects the message, counts
+/// it under `limited` and waits until `limiter` admits it.
+async fn admit<E: Clock>(
+    limiter: &mut RateLimiter<E>,
+    received: &Counter,
+    limited: &Counter,
+    limit: bool,
+) {
+    received.inc();
+    if !limit || limiter.check().is_ok() {
+        return;
+    }
+    limited.inc();
+    limiter.until_ready().await;
 }
 
 #[cfg(test)]

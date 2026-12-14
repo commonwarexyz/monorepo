@@ -211,7 +211,7 @@ mod tests {
         } = ed25519::fixture(&mut rng, b"wrong-namespace", 4);
 
         assert!(
-            ed25519::Scheme::is_attributable(),
+            ed25519::Scheme::<Ed25519PublicKey>::is_attributable(),
             "Ed25519 must be attributable"
         );
 
@@ -250,7 +250,7 @@ mod tests {
         } = ed25519::fixture(&mut rng, b"wrong-namespace", 4);
 
         assert!(
-            ed25519::Scheme::is_attributable(),
+            ed25519::Scheme::<Ed25519PublicKey>::is_attributable(),
             "Ed25519 must be attributable"
         );
 
@@ -379,7 +379,7 @@ mod tests {
         } = ed25519::fixture(&mut rng, NAMESPACE, 4);
 
         assert!(
-            ed25519::Scheme::is_attributable(),
+            ed25519::Scheme::<Ed25519PublicKey>::is_attributable(),
             "Ed25519 must be attributable"
         );
 

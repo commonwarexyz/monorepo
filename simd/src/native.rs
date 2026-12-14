@@ -21,6 +21,46 @@ mod neon;
 pub use neon::NativeNeon;
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+macro_rules! impl_polynomial {
+    () => {
+        #[inline]
+        fn clmul_u64(self, a: u64, b: u64) -> u128 {
+            // SAFETY: Both x86 tokens guarantee SSE2 and PCLMULQDQ. The low word
+            // of the product occupies the low 64 bits of a little-endian u128.
+            unsafe {
+                let x = _mm_cvtsi64_si128(a as i64);
+                let y = _mm_cvtsi64_si128(b as i64);
+                core::mem::transmute::<__m128i, u128>(_mm_clmulepi64_si128::<0>(x, y))
+            }
+        }
+
+        #[inline]
+        fn crc32c_u8(self, crc: u32, word: u8) -> u32 {
+            // SAFETY: Construction established SSE4.2.
+            unsafe { core::arch::x86_64::_mm_crc32_u8(crc, word) }
+        }
+
+        #[inline]
+        fn crc32c_u16(self, crc: u32, word: u16) -> u32 {
+            // SAFETY: Construction established SSE4.2.
+            unsafe { core::arch::x86_64::_mm_crc32_u16(crc, word) }
+        }
+
+        #[inline]
+        fn crc32c_u32(self, crc: u32, word: u32) -> u32 {
+            // SAFETY: Construction established SSE4.2.
+            unsafe { core::arch::x86_64::_mm_crc32_u32(crc, word) }
+        }
+
+        #[inline]
+        fn crc32c_u64(self, crc: u32, word: u64) -> u32 {
+            // SAFETY: Construction established SSE4.2.
+            unsafe { core::arch::x86_64::_mm_crc32_u64(u64::from(crc), word) as u32 }
+        }
+    };
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod x86_u32x4;
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -39,4 +79,4 @@ mod arm_v9;
 pub use arm_v9::NativeArmV9;
 
 #[cfg(any(test, feature = "fuzz"))]
-pub(crate) mod fuzz;
+commonware_macros::stability_mod!(ALPHA, pub(crate) mod fuzz);

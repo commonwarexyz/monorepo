@@ -1,8 +1,15 @@
 //! Interfaces for stores of finalized certificates and blocks.
 
-use crate::{Block, simplex::types::Finalization, types::Height};
-use commonware_codec::Codec;
-use commonware_cryptography::{Digest, Digestible, certificate::Scheme};
+use crate::{
+    Block,
+    simplex::types::Finalization,
+    types::{Epoch, Height},
+};
+use commonware_codec::{Codec, Read};
+use commonware_cryptography::{
+    Digest, Digestible,
+    certificate::{ScopeCfg, Verifier},
+};
 use commonware_runtime::{Clock, Handle, Metrics, Storage};
 use commonware_storage::{
     archive::{self, Archive, Identifier, immutable, prunable},
@@ -21,8 +28,8 @@ pub trait Certificates: Send + Sync + Sized + 'static {
     /// The type of [Digest] included in consensus certificates.
     type Commitment: Digest;
 
-    /// The type of signing [Scheme] used by consensus.
-    type Scheme: Scheme;
+    /// The verifier of the certificates consensus produces.
+    type Verifier: Verifier;
 
     /// The type of error returned when storing, retrieving, or pruning finalizations.
     type Error: Error + Send + Sync + 'static;
@@ -47,7 +54,7 @@ pub trait Certificates: Send + Sync + Sized + 'static {
         self,
         height: Height,
         digest: Self::BlockDigest,
-        finalization: &Finalization<Self::Scheme, Self::Commitment>,
+        finalization: &Finalization<Self::Verifier, Self::Commitment>,
     ) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 
     /// Flush all buffered writes to durable storage.
@@ -85,7 +92,7 @@ pub trait Certificates: Send + Sync + Sized + 'static {
         &self,
         id: Identifier<'_, Self::BlockDigest>,
     ) -> impl Future<
-        Output = Result<Option<Finalization<Self::Scheme, Self::Commitment>>, Self::Error>,
+        Output = Result<Option<Finalization<Self::Verifier, Self::Commitment>>, Self::Error>,
     > + Send;
 
     /// Check whether a finalization is stored at `height` without fetching it.
@@ -241,11 +248,11 @@ where
     E: Storage + Metrics + Clock,
     B: Digest,
     C: Digest,
-    S: Scheme,
+    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
     type BlockDigest = B;
     type Commitment = C;
-    type Scheme = S;
+    type Verifier = S;
     type Error = archive::Error;
 
     async fn put(
@@ -268,7 +275,7 @@ where
     async fn get(
         &self,
         id: Identifier<'_, Self::BlockDigest>,
-    ) -> Result<Option<Finalization<Self::Scheme, Self::Commitment>>, Self::Error> {
+    ) -> Result<Option<Finalization<Self::Verifier, Self::Commitment>>, Self::Error> {
         <Self as Archive>::get(self, id).await
     }
 
@@ -346,11 +353,11 @@ where
     E: Storage + Metrics + Clock,
     B: Digest,
     C: Digest,
-    S: Scheme,
+    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
     type BlockDigest = B;
     type Commitment = C;
-    type Scheme = S;
+    type Verifier = S;
     type Error = archive::Error;
 
     async fn put(
@@ -373,7 +380,7 @@ where
     async fn get(
         &self,
         id: Identifier<'_, Self::BlockDigest>,
-    ) -> Result<Option<Finalization<Self::Scheme, Self::Commitment>>, Self::Error> {
+    ) -> Result<Option<Finalization<Self::Verifier, Self::Commitment>>, Self::Error> {
         <Self as Archive>::get(self, id).await
     }
 

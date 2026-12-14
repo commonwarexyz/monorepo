@@ -17,4 +17,15 @@ pub fn nested<I: Iterator<Item: Copy + Clone>>(mut i: I) -> Option<I::Item> {
     i.next()
 }
 
+// A declared nested bound is reported, and the bound that carries it is kept.
+pub trait Stored {
+    type Value: IntoIterator;
+}
+pub fn iter<S: Stored>(v: S::Value) -> <S::Value as IntoIterator>::IntoIter
+where
+    S::Value: IntoIterator<IntoIter: Iterator>,
+{
+    v.into_iter()
+}
+
 fn main() {}
