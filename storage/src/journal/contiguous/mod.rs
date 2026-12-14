@@ -212,8 +212,8 @@ pub trait Contiguous: Send + Sync {
     type Item: Send + Sync;
 
     /// Returns the readable positions [start, end). `start` is the pruning boundary.
-    /// [Mutable::prune] raises it to the requested position, at most `end`. A reopened journal
-    /// starts at its oldest retained item, which can be below the last prune position.
+    /// [Mutable::prune] raises it to the requested position, at most `end`.
+    /// After reopening, `start` may be lower than the last prune position.
     fn bounds(&self) -> Range<u64>;
 
     /// Read the item at the given position.

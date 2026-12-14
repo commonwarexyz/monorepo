@@ -130,7 +130,7 @@ where
     }
 
     pub(crate) async fn oldest_retained(&self) -> u64 {
-        // These logs start at genesis. Only whole blobs below the live boundary are gone.
+        // The pruning test starts at genesis. Infer the first retained blob from the live boundary.
         let boundary = (self.pruning_boundary)().await;
         boundary - boundary % LOG_ITEMS_PER_BLOB
     }

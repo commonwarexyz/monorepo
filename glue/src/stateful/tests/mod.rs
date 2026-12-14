@@ -529,17 +529,15 @@ where
         .for_each(|result| assert_eq!(result.crashes, 1));
 }
 
-/// Run long enough to cross the prune maintenance interval many times and
-/// assert pruning actually discarded durable history through the live actor.
+/// Run through several maintenance intervals and check that each live actor prunes.
 ///
 /// The engines enable pruning with `max_pending_acks = 1`,
 /// `retained_marshal_blocks = 10`, and `retained_qmdb_blocks = 0`, so marshal
 /// retains a 12 block window. Running to height 100:
 /// - marshal must prune the block at height 1 while still serving height 95, and
-/// - each QMDB must advance its oldest retained operation past location 0.
+/// - each QMDB must advance its live pruning boundary past the first blob.
 ///
-/// A QMDB log only ever starts at location 0, so a non-zero oldest retained
-/// location can only be produced by the deferred `Step::Prune` path running.
+/// These logs start at location 0. Only the deferred `Step::Prune` path advances the boundary.
 fn run_pruning<D>(engine: D)
 where
     D: EngineDefinition<Name = ed25519::PublicKey>,
