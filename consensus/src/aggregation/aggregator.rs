@@ -134,7 +134,8 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
 
     /// Supplies the local digest and signs it if the scheme can sign.
     ///
-    /// A change of local digest signals divergence. The aggregator never signs twice.
+    /// A change of local digest signals divergence. Each instance signs at most once.
+    /// After a restart the caller must supply the same digest for this epoch and height.
     pub fn local(&mut self, digest: D, strategy: &impl Strategy) -> Option<Activity<S, D>> {
         let item = Item {
             epoch: self.epoch,
@@ -387,6 +388,28 @@ mod tests {
         };
         assert_eq!(proof.item, item(0));
         assert!(proof.verify(&mut rng, scheme, &Sequential));
+    }
+
+    #[test]
+    fn forged_dissent_after_execution_is_rejected() {
+        let mut rng = test_rng();
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let mut c = aggregator(&f.schemes[0]);
+        assert!(c.local(item(0).digest, &Sequential).is_none());
+        assert!(vote(&mut c, &f, 1, 1).is_none());
+
+        // A second dissenter would exceed the fault bound.
+        let mut forged = Ack::sign(&f.schemes[2], item(0)).unwrap();
+        forged.item = item(1);
+        assert!(matches!(
+            c.ack(&mut rng, &f.participants[2], forged, &Sequential),
+            Err(Error::InvalidAck)
+        ));
+        // A genuine vote for the same item must still count.
+        assert!(matches!(
+            vote(&mut c, &f, 2, 1),
+            Some(Activity::Diverged(local)) if local == item(0)
+        ));
     }
 
     #[test]
