@@ -30,11 +30,14 @@ commonware-utils = { workspace = true, features = ["std"] }
 futures.workspace = true
 libc.workspace = true
 loom = { workspace = true, optional = true }
+num-rational.workspace = true
+num-traits.workspace = true
 opentelemetry.workspace = true
 pin-project = { workspace = true, optional = true }
 prometheus-client.workspace = true
 rand = { workspace = true, features = ["std_rng"] }
 rand_core.workspace = true
+rand_distr.workspace = true
 sysinfo.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

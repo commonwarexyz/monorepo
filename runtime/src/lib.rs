@@ -32,7 +32,6 @@ use commonware_macros::stability_scope;
 #[macro_use]
 mod macros;
 
-mod network;
 mod process;
 mod storage;
 
@@ -70,6 +69,8 @@ stability_scope!(BETA {
 
     mod limiter;
     pub use limiter::{KeyedRateLimiter, Quota, RateLimiter};
+
+    pub mod network;
 
     pub mod iobuf;
     pub use iobuf::{Builder as IoBufsBuilder, IoBuf, IoBufMut, IoBufs, IoBufsMut};
