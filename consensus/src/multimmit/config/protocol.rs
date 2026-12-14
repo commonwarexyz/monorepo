@@ -12,7 +12,10 @@ use bytes::Bytes;
 use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::Digest;
 use commonware_utils::{Faults as _, N5f1};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
 /// A deterministic view-to-leader schedule for one epoch.
 ///
@@ -176,6 +179,9 @@ pub struct Parameters {
     leaders: LeaderSchedule,
     payments: bool,
     initial: Option<Arc<[Bytes]>>,
+    // A closing vote can arrive before its leader. Resolve its signed
+    // predecessor independently of this validator's proposal preference.
+    bases: Arc<BTreeMap<Bytes, Vec<Bytes>>>,
     origins: Arc<[Vec<(Epoch, ChainId)>]>,
 }
 
@@ -213,6 +219,7 @@ impl Parameters {
             leaders: LeaderSchedule::round_robin(participants)?,
             payments: false,
             initial: None,
+            bases: Arc::default(),
             origins: Arc::default(),
         })
     }
@@ -249,10 +256,32 @@ impl Parameters {
         }
         self.codec_config = self
             .codec_config
-            .with_closing::<S, D>(first)
+            .with_closing::<S, D>(first, self.payment_windows())
             .ok_or(Error::EncodedSizeOverflow)?;
         self.initial = Some(genesis.tips().iter().map(Encode::encode).collect());
         Ok(self)
+    }
+
+    fn payment_windows(&self) -> impl Iterator<Item = usize> + '_ {
+        self.codec_config
+            .chain_ids()
+            .filter(|c| self.payment_chain(*c))
+            .map(|c| {
+                self.chain_limits
+                    .get(c)
+                    .expect("configured chain")
+                    .pipeline_window() as usize
+            })
+    }
+
+    pub(crate) fn fits_suite<S: crate::multimmit::scheme::Scheme, D: Digest>(&self) -> bool {
+        let Some(view) = self.codec_config.closing_view() else {
+            return true;
+        };
+        let first = std::num::NonZeroU64::new(view.get()).expect("positive closing view");
+        self.codec_config
+            .with_closing::<S, D>(first, self.payment_windows())
+            == Some(self.codec_config)
     }
 
     pub(crate) fn origins(&self, chain: ChainId) -> &[(Epoch, ChainId)] {
@@ -262,11 +291,13 @@ impl Parameters {
     pub(crate) fn initial<D: Digest>(
         &self,
         chain: ChainId,
+        predecessor: Option<&[u8]>,
     ) -> Option<crate::multimmit::types::BlockRef<D>> {
-        crate::multimmit::types::BlockRef::decode(
-            self.initial.as_ref()?.get(chain.index())?.clone(),
-        )
-        .ok()
+        let tips = match predecessor {
+            Some(id) => self.bases.get(id)?.as_slice(),
+            None => self.initial.as_deref()?,
+        };
+        crate::multimmit::types::BlockRef::decode(tips.get(chain.index())?.clone()).ok()
     }
 
     /// Enables or disables payment chains for the epoch (off by default).
@@ -424,7 +455,7 @@ impl<D: Digest> Protocol<D> {
             && genesis
                 .tips()
                 .iter()
-                .any(|tip| parameters.initial(tip.chain()) != Some(*tip))
+                .any(|tip| parameters.initial(tip.chain(), None) != Some(*tip))
         {
             return Err(Error::EpochConfiguration);
         }
@@ -463,6 +494,15 @@ impl<D: Digest> Protocol<D> {
 
     pub(crate) fn begin(mut self, opening: crate::multimmit::epoch::Opening<D>) -> Self {
         self.genesis = opening.preferred().clone();
+        let bases = opening
+            .bases()
+            .map(|base| {
+                (
+                    base.vqc().encode(),
+                    base.tips().iter().map(Encode::encode).collect(),
+                )
+            })
+            .collect();
         self.opening = Some(Arc::new(opening));
         self.codec_config.successor = true;
         let origins = self
@@ -472,6 +512,7 @@ impl<D: Digest> Protocol<D> {
             .collect();
         let parameters = Arc::make_mut(&mut self.parameters);
         parameters.origins = origins;
+        parameters.bases = Arc::new(bases);
         parameters.codec_config = self.codec_config;
         parameters.initial = Some(self.genesis.tips().iter().map(Encode::encode).collect());
         self

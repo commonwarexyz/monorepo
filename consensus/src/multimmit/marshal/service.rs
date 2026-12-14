@@ -22,7 +22,8 @@ use crate::{
         order::Lanes,
         scheme::Scheme,
         types::{
-            BlockRef, Body, CertificateId, ChainId, CodecConfig, TransactionBlock, genesis_history,
+            BlockRef, Body, CertificateId, ChainId, CodecConfig, TipRecord, TransactionBlock,
+            genesis_history,
         },
     },
     types::Height,
@@ -248,7 +249,7 @@ where
         state.retained.clone(),
     ))
     .await?;
-    let proofs = Box::pin(Proofs::open(
+    let mut proofs = Box::pin(Proofs::open(
         context.child("proofs"),
         proofs::Config {
             prefix: format!("{prefix}_proofs"),
@@ -261,6 +262,14 @@ where
         state.floor,
     ))
     .await?;
+
+    // Selection may complete before this segment exists. Its only
+    // opening is fully determined by the authenticated epoch genesis.
+    if base.predecessor.is_some() && state.floor.is_none() {
+        let opening =
+            TipRecord::at_tips(history, base.inherited.clone()).expect("validated chain order");
+        proofs.insert_record(opening.commitment::<H>(), Arc::new(opening));
+    }
 
     let (sender, mailbox) = mpsc::channel(limits.mailbox_size.get());
     let feed = Feed::new(&context, chains, limits.max_record_backlog_bytes.get());

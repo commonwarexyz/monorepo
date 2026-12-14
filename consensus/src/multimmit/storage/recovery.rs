@@ -292,14 +292,11 @@ where
     let checkpoint = checkpoint.filter(|snapshot| {
         let protocol = profile.protocol();
         !protocol.codec_config().successor
-            || !protocol
-                .opening
-                .iter()
-                .flat_map(|opening| opening.bases())
-                .any(|base| {
-                    base.tips() != protocol.genesis().tips()
-                        && snapshot.certified_tips() == base.tips()
-                })
+            || snapshot.certified_tips() == protocol.genesis().tips()
+            || snapshot
+                .local_artifacts()
+                .values()
+                .any(|artifact| matches!(artifact.as_ref(), Artifact::DaCertificate(_)))
     });
     let has_checkpoint = checkpoint.is_some();
     let covered = checkpoint.as_ref().map_or(Cursor::zero(), Snapshot::cursor);

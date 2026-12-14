@@ -99,7 +99,12 @@ impl<S: Scheme> Generic<S> {
                 if self.codec_config().closing_view().is_some() {
                     match (artifact, &votes) {
                         (Artifact::Vote(vote), _)
-                            if !self.check_reports::<H>(rng, vote.body(), strategy) =>
+                            if !self.check_reports::<H>(
+                                rng,
+                                vote.body(),
+                                strategy,
+                                &mut Default::default(),
+                            ) =>
                         {
                             return Err(());
                         }

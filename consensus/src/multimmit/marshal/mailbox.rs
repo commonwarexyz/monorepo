@@ -123,6 +123,8 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
     }
 
     /// Holds a complete block durably and waits until it is crash-recoverable.
+    /// Supply a carried body under its active epoch and chain slot. Its
+    /// commitment still identifies the original producer's block.
     pub async fn put_block(&self, block: impl Into<Block<H, B>>) -> Result<(), Error> {
         self.stage_block(block).await?.wait().await
     }

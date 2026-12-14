@@ -187,6 +187,10 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         self.limits.get(chain).ok_or(ChainError::Context)
     }
 
+    pub(super) fn payment_chain(&self, chain: ChainId) -> bool {
+        self.payments && self.placement_implies_certificate(chain)
+    }
+
     /// Returns how many blocks above `chain`'s certified anchor a producer builds and a validator
     /// DA-votes. A chain outside the epoch takes the largest window of any chain.
     pub(super) fn pipeline_window(&self, chain: ChainId) -> u64 {
@@ -379,6 +383,11 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
                 // height are all routed; accountability, not this check, handles the equivocation.
                 if !self.da.record_header::<H>(block.header())? {
                     return Err(ChainError::ProducerConflict);
+                }
+                // Keep equivocation evidence but never let an ineligible
+                // rival displace the transferable block in the plane's offer.
+                if !self.permits_vote::<H>(block.header()) {
+                    return Ok(());
                 }
                 let custodied = self.is_producer_header(block.header());
                 self.capabilities.push(Capability::Validator(

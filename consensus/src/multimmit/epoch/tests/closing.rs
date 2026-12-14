@@ -36,7 +36,10 @@ fn implicit_ancestors_count_and_a_forged_link_is_rejected() {
         )
     };
     let id = one.block_ref::<Sha256>();
-    assert_eq!(verify(&BTreeMap::new()), Err(Error::Missing));
+    assert_eq!(
+        verify(&BTreeMap::new()),
+        Err(Error::MissingAncestor(id.encode()))
+    );
     let fork = child(&c, c.config.genesis().tips()[0], 4);
     assert_eq!(verify(&BTreeMap::from([(id, fork)])), Err(Error::Proof));
     assert_eq!(verify(&BTreeMap::from([(id, one)])).unwrap().through(), 2);
@@ -85,8 +88,16 @@ fn closing_votes_freeze_and_keep_every_report_after_restart() {
     )
     .start(|context| async move {
         let c = committee::<Old>(8);
-        let mut cluster =
-            Cluster::from_committee(&context, ClusterOptions::new(8, 6), c.clone()).await;
+        let mut cluster = Cluster::from_committee(
+            &context,
+            ClusterOptions {
+                min_view_duration: Some(Duration::from_millis(120)),
+                ..ClusterOptions::new(8, 6)
+            },
+            c.clone(),
+        )
+        .await;
+        cluster.set_checkpoint_interval(NonZeroU64::new(3).unwrap());
         let reporter = RecordingReporter::default();
         cluster
             .launch(LaunchSpec::new(0).reporter(reporter.clone()))
@@ -96,6 +107,7 @@ fn closing_votes_freeze_and_keep_every_report_after_restart() {
         }
         cluster.await_ready(&cluster.all_nodes()).await;
         cluster.produce_once();
+        cluster.wait_produced(&[0], 1, Duration::from_secs(5)).await;
         cluster
             .wait_view(&cluster.all_nodes(), View::new(6), Duration::from_secs(10))
             .await;
@@ -133,9 +145,11 @@ fn closing_votes_freeze_and_keep_every_report_after_restart() {
                 closed.push(candidate);
             }
         }
+        assert!(closed.iter().all(|q| q.through() == 1));
         assert!(!highest.is_zero(), "no closing proof before crash");
         assert!(restarted, "no fresh closing proof after recovery");
         assert!(closed.iter().all(|q| q.frozen() == closed[0].frozen()));
+        assert!(closed.iter().all(|q| q.history() == closed[0].history()));
     });
 }
 
@@ -192,4 +206,66 @@ fn well_signed_malformed_reports_cannot_contribute_to_a_quorum() {
                 .is_err()
         );
     }
+}
+
+#[test]
+fn coverage_on_a_rival_branch_cannot_extend_or_poison_the_frozen_prefix() {
+    let c = committee::<Old>(8);
+    let initial = c.config.genesis().tips()[0];
+    let emitted = child(&c, initial, 1).block_ref::<Sha256>();
+    let rival = child(&c, initial, 2);
+    let next = child(&c, rival.block_ref::<Sha256>(), 3);
+    let template = leader(&c, 5);
+    let block = LeaderBlock::with_predecessor(
+        template.round(),
+        template.parent(),
+        None,
+        template.history(),
+        vec![ChainProposal::new(emitted.chain(), Anchor::Tip(emitted), vec![], 0).unwrap()],
+        c.codec(),
+    )
+    .unwrap();
+    let mut reports = vec![report(None, &[rival, next]); 3];
+    reports.resize(5, report(None, &[]));
+    let proof = quorum(&c, block, &reports);
+    let candidate = Candidate::verify::<Sha256, _>(
+        &c.config,
+        &c.verifier,
+        &proof,
+        &BTreeMap::new(),
+        &mut test_rng(),
+        &Sequential,
+    )
+    .unwrap();
+    assert_eq!(candidate.tips(), &[emitted]);
+    assert!(candidate.tail().is_empty());
+}
+
+#[test]
+fn the_minimum_honest_overlap_preserves_a_withheld_receipt() {
+    let c = committee::<Old>(8);
+    let payment = child(&c, c.config.genesis().tips()[0], 9);
+    // Receipt signers are 0..=3 and 5. The closing quorum is 0..=4.
+    // Signer 3 equivocates by omitting its payment acknowledgement.
+    let votes = [0, 1, 2, 3, 5].map(|i| c.da_vote(Participant::new(i), payment.clone()));
+    let mut rng = test_rng();
+    let receipt = c
+        .verifier
+        .assemble_receipt(&mut rng, &votes, &Sequential)
+        .unwrap();
+    assert!(c.verifier.verify_receipt(&mut rng, &receipt, &Sequential));
+    let mut reports = vec![report(None, std::slice::from_ref(&payment)); 3];
+    reports.resize(5, report(None, &[]));
+    let proof = quorum(&c, leader(&c, 5), &reports);
+    // Neither the receipt nor a DA certificate is available to the successor.
+    let ending = Candidate::verify::<Sha256, _>(
+        &c.config,
+        &c.verifier,
+        &proof,
+        &BTreeMap::new(),
+        &mut rng,
+        &Sequential,
+    )
+    .unwrap();
+    assert_eq!(ending.tail(), &[receipt.block_ref::<Sha256>()]);
 }
