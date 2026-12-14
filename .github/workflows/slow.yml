@@ -251,7 +251,7 @@ jobs:
 
   Unsafe-Tests-Gate:
     name: "Unsafe-Tests"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     needs: Unsafe
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     steps:
@@ -348,7 +348,7 @@ jobs:
 
   Conformance-Gate:
     name: "Breaking Changes"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     needs: conformance
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     steps:

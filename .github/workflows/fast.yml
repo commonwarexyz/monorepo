@@ -34,7 +34,7 @@ env:
 
 jobs:
   Fmt:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 15
     steps:
     - name: Checkout repository
@@ -187,7 +187,7 @@ jobs:
 
   Lint-Gate:
     name: "Lints"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     needs: [Fmt, Clippy, Dylint, Docs-Check, lint-toml, zepter]
     if: always()
     steps:
@@ -678,7 +678,7 @@ jobs:
 
   Tests-Gate:
     name: "Fast-Tests"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     needs: [Tests, Tests-Subset, Stability, Unstable-Public, Bcmalloc]
     if: always()
     steps:
@@ -711,7 +711,7 @@ jobs:
   # this check alongside Fast-Tests, so it still runs on pull requests.
   Slow-Tests-Gate:
     name: "Slow-Tests"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     needs: Tests
     if: always()
     steps:
@@ -748,16 +748,14 @@ jobs:
 
   Cooldown:
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-slim
+    timeout-minutes: 15
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         ref: ${{ github.event.pull_request.head.sha }}
         fetch-depth: 0
-    - name: Configure swap
-      uses: ./.github/actions/swap
     - name: Run setup
       uses: ./.github/actions/setup
       with:
@@ -775,7 +773,7 @@ jobs:
   # type-checks all targets). Merge queue and main also link all targets in the test profile on a
   # 16-core runner, sharing compile units with Tests-Build.
   Lock:
-    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || 'ubuntu-latest-16' }}
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-slim' || 'ubuntu-latest-16' }}
     timeout-minutes: 30
     steps:
     - name: Checkout repository
@@ -819,18 +817,16 @@ jobs:
         echo "✓ Cargo.lock remained unchanged after building everything"
 
   Docs:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 10
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-    - name: Configure swap
-      uses: ./.github/actions/swap
     - name: Install pandoc
       run: |
-        wget -q https://github.com/jgm/pandoc/releases/download/${{ env.PANDOC_VERSION }}/pandoc-${{ env.PANDOC_VERSION }}-1-amd64.deb
-        sudo dpkg -i pandoc-${{ env.PANDOC_VERSION }}-1-amd64.deb || sudo apt-get install -f -y
-        rm pandoc-${{ env.PANDOC_VERSION }}-1-amd64.deb
+        curl -fsSL "https://github.com/jgm/pandoc/releases/download/$PANDOC_VERSION/pandoc-$PANDOC_VERSION-1-amd64.deb" -o "$RUNNER_TEMP/pandoc.deb"
+        dpkg-deb -x "$RUNNER_TEMP/pandoc.deb" "$RUNNER_TEMP/pandoc"
+        echo "$RUNNER_TEMP/pandoc/usr/bin" >> "$GITHUB_PATH"
     - name: Build docs
       run: cd docs && make
     - name: Check docs unchanged
@@ -910,13 +906,11 @@ jobs:
 
   lint-toml:
     name: Lint Cargo.toml Files
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-slim
+    timeout-minutes: 15
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-    - name: Configure swap
-      uses: ./.github/actions/swap
     - name: Install just
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
@@ -930,13 +924,11 @@ jobs:
 
   publish-order:
     name: Check Publish Order
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 10
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-    - name: Configure swap
-      uses: ./.github/actions/swap
     - name: Run setup
       uses: ./.github/actions/setup
       with:
@@ -946,13 +938,15 @@ jobs:
 
   zepter:
     name: Feature Propagation
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
-      - name: Configure swap
-        uses: ./.github/actions/swap
+      - name: Run setup
+        uses: ./.github/actions/setup
+        with:
+          rust-cache-enabled: false
       - name: Install zepter
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
@@ -1038,7 +1032,7 @@ jobs:
 
   Build-Gate:
     name: "Builds"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     needs: build
     if: always()
     steps:
