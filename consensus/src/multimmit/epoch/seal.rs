@@ -1,16 +1,12 @@
-//! Durable signing authority and self-contained ordinary-choice transfer across epochs.
+//! Durable signing authority for one stopped or active validator.
 //!
-//! Each finite or successor epoch owns one versioned [`AuthorityRecord`] in a dedicated
-//! `Metadata` partition. [`bind`] loads and validates it before final profile construction,
-//! recovery, or actor startup; persists active checkpoint adoption and any remapped imported
-//! transfer atomically before data signing begins; and hydrates `Protocol` on restart without
-//! predecessor access.
+//! [`bind`] commits the selected checkpoint and imported choices together before
+//! data signing. Restart reads both from the same local record.
 //!
-//! [`seal`] loads the final durable snapshot (newest checkpoint + remaining journal suffix) via
-//! `storage::load_final_snapshot`, merges native ordinary carry with any inherited transfer above
-//! the closing candidate's frozen prefix, fences the old partition before completing
-//! any lost native producer signatures, and durably commits the cumulative [`Sealed`] export so
-//! [`Sealed::load`] can recover it later without the old signing key or journal.
+//! [`seal`] merges those choices with the final verified journal cut, retaining
+//! obligations above the frozen prefix. If a producer signature is missing, the
+//! validator durably fences the partition before signing. Once the export is
+//! complete, [`Sealed::load`] needs only the authority record.
 
 mod record;
 
@@ -50,8 +46,7 @@ const AUTHORITY_IMPORT_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_AUTHORI
 pub struct SealConfig<'a, H: Hasher, S: Scheme> {
     /// Storage partition prefix of the stopped epoch.
     pub prefix: &'a str,
-    /// Protocol descriptor of the epoch being sealed (imported transfer hydrates if already
-    /// durable).
+    /// Active protocol for this epoch. The local record supplies any previously bound import.
     pub protocol: &'a Protocol<H::Digest>,
     /// Signing scheme of the validator sealing its partition.
     pub scheme: &'a Generic<S>,
@@ -208,28 +203,6 @@ fn resolve_imported<S: Scheme, D: Digest>(
     Ok(None)
 }
 
-/// Hydrates `protocol` with a validated remapped imported transfer, preserving both `Opening` and
-/// `Adopted` (including `Protocol::resume`) states.
-fn hydrate_protocol<D: Digest>(
-    mut protocol: Protocol<D>,
-    imported: Option<Transfer<D>>,
-) -> Protocol<D> {
-    let Some(transfer) = imported else {
-        return protocol;
-    };
-    let arc = Arc::new(transfer);
-    match &mut protocol.state {
-        EpochState::Opening(opening) => {
-            Arc::make_mut(opening).imported = Some(arc);
-        }
-        EpochState::Adopted(adopted) => {
-            Arc::make_mut(adopted).imported = Some(arc);
-        }
-        EpochState::Root => {}
-    }
-    protocol
-}
-
 /// Binds a finite or successor epoch partition to its durable signing authority before any data
 /// signing, recovery, or actor startup.
 ///
@@ -287,7 +260,7 @@ pub(crate) async fn bind<E: Context, H: Hasher, S: Scheme>(
         let _store = store.put_sync(Unit, target).await?;
     }
 
-    Ok(hydrate_protocol(protocol, effective_imported))
+    Ok(protocol.with_transfer(effective_imported.map(Arc::new)))
 }
 
 /// Merge a verified replay cut into the remapped locks from the prior epoch.
@@ -454,103 +427,60 @@ pub async fn seal<E: Context + CryptoRng, H: Hasher, S: Scheme>(
     let base_profile = Profile::new::<S>(protocol.clone(), Role::Validator(me), tuning)?;
     let read_limits = SealLimits::from_profile(&base_profile, scheme)?.max(limits);
     let store = open_authority::<_, H::Digest>(context.child("seal"), prefix, read_limits).await?;
-    let existing = store.get(&Unit).cloned();
-    if let Some(record) = existing.as_ref() {
-        if record.owner != binding.owner {
-            return Err(OpenError::InvalidArtifact);
-        }
-        // The first L-QC may both select a predecessor and close this epoch before restart,
-        // so `None -> Some(checkpoint)` is permitted while open; once adopted or sealed,
-        // the checkpoint commitment cannot change.
-        if let Some(prior_cp) = record.checkpoint
-            && binding.checkpoint != Some(prior_cp)
-        {
-            return Err(OpenError::InvalidArtifact);
-        }
-        if record.seal.is_sealed() && record.checkpoint != binding.checkpoint {
-            return Err(OpenError::InvalidArtifact);
-        }
-    }
-
-    // Idempotent retry after durable completion: verify exact transition and return stored export
-    // without touching the old journal, re-signing, or rewriting metadata.
-    if let Some(AuthorityRecord {
-        seal:
-            SealState::Complete {
-                imported_digest,
-                frozen: stored_frozen,
-                export,
-                ..
-            },
-        ..
-    }) = existing.as_ref()
-    {
-        if *stored_frozen != frozen {
-            return Err(OpenError::InvalidArtifact);
-        }
-        if let Some(staged) = staged.as_deref() {
-            validate_imported_for_protocol(staged, protocol, scheme)?;
-            if *imported_digest != Some(transfer_digest::<H>(staged)) {
-                return Err(OpenError::InvalidArtifact);
-            }
-        }
-        export.validate(limits)?;
-        return Ok(export.clone());
-    }
-
-    if let Some(AuthorityRecord {
-        seal: SealState::Fenced {
-            frozen: fenced_frozen,
-            ..
-        },
-        ..
-    }) = existing.as_ref()
-        && *fenced_frozen != frozen
+    let existing = store.get(&Unit);
+    // A single L-QC may select the predecessor and close this epoch. An opening
+    // record therefore has no checkpoint yet. Once bound, it cannot change.
+    if let Some(record) = existing
+        && (record.owner != binding.owner
+            || (record.checkpoint.is_some() && record.checkpoint != binding.checkpoint))
     {
         return Err(OpenError::InvalidArtifact);
     }
+    let (prior, fenced_cursor) = match existing.map(|record| &record.seal) {
+        None => (None, None),
+        Some(SealState::Open { imported }) => (imported.as_ref(), None),
+        Some(SealState::Fenced {
+            imported,
+            frozen: stored,
+            cursor,
+        }) => {
+            if *stored != frozen {
+                return Err(OpenError::InvalidArtifact);
+            }
+            (imported.as_ref(), Some(*cursor))
+        }
+        Some(SealState::Complete {
+            imported_digest,
+            frozen: stored,
+            export,
+            ..
+        }) => {
+            if *stored != frozen {
+                return Err(OpenError::InvalidArtifact);
+            }
+            if let Some(staged) = staged.as_deref() {
+                validate_imported_for_protocol(staged, protocol, scheme)?;
+                if *imported_digest != Some(transfer_digest::<H>(staged)) {
+                    return Err(OpenError::InvalidArtifact);
+                }
+            }
+            export.validate(limits)?;
+            return Ok(export.clone());
+        }
+    };
 
-    let effective_imported = resolve_imported(
-        existing.as_ref().and_then(AuthorityRecord::imported),
-        staged.as_deref(),
-        protocol,
-        scheme,
-    )?;
-
-    let hydrated = hydrate_protocol(protocol.clone(), effective_imported.clone());
-    let profile = Profile::new::<S>(hydrated, Role::Validator(me), tuning)?;
+    let effective_imported = resolve_imported(prior, staged.as_deref(), protocol, scheme)?;
+    let profile = base_profile.with_transfer(effective_imported.clone().map(Arc::new));
     let mut replay_context = context.child("replay");
     let snapshot =
         load_final_snapshot::<_, H, S>(&mut replay_context, profile, prefix, scheme, page_cache)
             .await?;
     let cursor = snapshot.as_ref().map_or(Cursor::zero(), Snapshot::cursor);
-
-    let already_fenced = match existing.as_ref() {
-        Some(AuthorityRecord {
-            seal: SealState::Open { .. },
-            ..
-        }) => false,
-        Some(AuthorityRecord {
-            seal:
-                SealState::Fenced {
-                    cursor: fenced_cursor,
-                    frozen: fenced_frozen,
-                    ..
-                },
-            ..
-        }) => {
-            if *fenced_cursor != cursor || *fenced_frozen != frozen {
-                return Err(OpenError::InvalidArtifact);
-            }
-            true
-        }
-        Some(AuthorityRecord {
-            seal: SealState::Complete { .. },
-            ..
-        }) => unreachable!("handled above"),
-        None if cursor != Cursor::zero() => return Err(OpenError::InvalidArtifact),
-        None => false,
-    };
+    if (existing.is_none() && cursor != Cursor::zero())
+        || fenced_cursor.is_some_and(|expected| expected != cursor)
+    {
+        return Err(OpenError::InvalidArtifact);
+    }
 
     let (mut sealed, missing) = collect_carry(
         ending,
@@ -562,7 +492,7 @@ pub async fn seal<E: Context + CryptoRng, H: Hasher, S: Scheme>(
     check_export_size::<S, _>(&sealed, &missing, me, limits)?;
 
     // Phase 1: permanently fence the old partition before completing any lost producer signature.
-    let store = if !missing.is_empty() && !already_fenced {
+    let store = if !missing.is_empty() && fenced_cursor.is_none() {
         let fenced = AuthorityRecord {
             owner: binding.owner,
             checkpoint: binding.checkpoint,
@@ -637,7 +567,7 @@ impl<D: Digest> Protocol<D> {
     ///
     /// Once persisted by `Engine::open`, restarts hydrate the durable transfer automatically
     /// without re-importing or retaining predecessor proofs.
-    pub fn import(mut self, sealed: &Sealed<D>) -> Result<Self, Error> {
+    pub fn import(self, sealed: &Sealed<D>) -> Result<Self, Error> {
         sealed
             .validate_structure()
             .map_err(|_| Error::Configuration)?;
@@ -696,8 +626,7 @@ impl<D: Digest> Protocol<D> {
             .collect::<BTreeMap<_, _>>();
         for chain in parameters.codec_config().chain_ids() {
             let since = parameters.chain_since(chain);
-            if parameters.payment_chain(chain) || sealed.epoch() < since || sealed.epoch() >= epoch
-            {
+            if parameters.payment_chain(chain) || sealed.epoch() < since {
                 continue;
             }
             let identity = self
@@ -725,15 +654,18 @@ impl<D: Digest> Protocol<D> {
                     .insert((chain, height), (block, envelope.clone()));
             }
         }
-        match &mut self.state {
-            EpochState::Opening(opening) => {
-                Arc::make_mut(opening).imported = Some(Arc::new(imported));
+        Ok(self.with_transfer(Some(Arc::new(imported))))
+    }
+
+    /// Attach a checked local import without changing public epoch parameters.
+    pub(crate) fn with_transfer(mut self, transfer: Option<Arc<Transfer<D>>>) -> Self {
+        if transfer.is_some() {
+            match &mut self.state {
+                EpochState::Opening(opening) => Arc::make_mut(opening).imported = transfer,
+                EpochState::Adopted(active) => Arc::make_mut(active).imported = transfer,
+                EpochState::Root => unreachable!("an import requires a predecessor"),
             }
-            EpochState::Adopted(adopted) => {
-                Arc::make_mut(adopted).imported = Some(Arc::new(imported));
-            }
-            EpochState::Root => unreachable!("root state rejected above"),
         }
-        Ok(self)
+        self
     }
 }

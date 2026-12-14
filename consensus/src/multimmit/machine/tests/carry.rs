@@ -123,13 +123,15 @@ fn lqc_for_tips(
         .iter()
         .enumerate()
         .map(|(index, tip)| {
-            let anchor = match tips.get(index).and_then(Option::as_ref) {
-                Some(header) => Anchor::Certificate(symbolic_da_certificate(
-                    header.clone(),
-                    view.get() * 100 + index as u64,
-                )),
-                None => Anchor::Tip(*tip),
-            };
+            let anchor = tips.get(index).and_then(Option::as_ref).map_or_else(
+                || Anchor::Tip(*tip),
+                |header| {
+                    Anchor::Certificate(symbolic_da_certificate(
+                        header.clone(),
+                        view.get() * 100 + index as u64,
+                    ))
+                },
+            );
             ChainProposal::new(tip.chain(), anchor, Vec::new(), codec.pipeline_depth()).unwrap()
         })
         .collect();
@@ -445,7 +447,7 @@ fn finite_epoch_carry_retains_unsigned_reservations_and_retired_choices_across_c
     assert_eq!(machine.view(), View::new(2));
     assert_eq!(
         machine.ordinary_carry().produced_at(Height::new(1)),
-        Some(&ProducedCarry::Signed(signed1.clone())),
+        Some(&ProducedCarry::Signed(signed1)),
         "a V-QC proposal_anchor must never trim the carry ledger"
     );
 
@@ -819,7 +821,7 @@ fn snapshot_carry_validation_rejects_malformed_and_tightened_limits() {
     );
 
     // Conflicting live DA vote choice in carry fails closed.
-    let mut conflicting_choice = valid.clone().into_state();
+    let mut conflicting_choice = valid.into_state();
     conflicting_choice
         .carry
         .choices
@@ -905,7 +907,7 @@ fn opening_only_snapshot_rebases_cleanly_and_fails_closed_on_tampering() {
         .open_successor(
             &[Some(ChainId::new(0))],
             PriorParticipation::ImmediatePredecessor,
-            &[shorter.clone(), longer],
+            &[shorter, longer],
             |_| true,
         )
         .unwrap();

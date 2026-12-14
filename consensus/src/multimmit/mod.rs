@@ -75,9 +75,10 @@
 //!
 //! Durable signing history is part of a validator's identity. A validator must never restart with
 //! empty storage under the same epoch key, which could authorize a conflicting subject. Recovery
-//! needs the consensus checkpoint and journal suffix together with the application's matching
-//! durable state; a deployment that loses them must restore both externally from a trusted
-//! checkpoint or join a new epoch under a new key. The engine cannot detect key reuse.
+//! needs the local consensus checkpoint, journal suffix and signing authority record together
+//! with the application's matching durable state. A public [epoch checkpoint](epoch::Checkpoint)
+//! authenticates the boundary only. A returning validator that loses its private choices must
+//! restore them from a trusted backup, even if it rotates keys.
 //!
 //! # Deployment
 //!
@@ -91,8 +92,10 @@
 //! Each engine serves one committee. Use [`config::Parameters::with_closing_view`] for a finite
 //! epoch. The application authenticates the next committee, supplies its network planes and
 //! transfers the completed log. [`epoch`] derives the closing candidates and verifies the
-//! successor's choice. A returning signer must seal its old partition and preserve its
-//! outstanding ordinary choices before activating the next data plane.
+//! successor's choice. Stop and seal the previous signing partition before activating the
+//! successor's data plane. The successor stores the imported choices before signing. Once
+//! sealing completes, the old key and journal can be retired. Keep the durable seal and
+//! the application data needed to serve the original blocks.
 //!
 //! # Finality and Delivery
 //!

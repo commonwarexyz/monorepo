@@ -254,6 +254,9 @@ impl<D: Digest> Sealed<D> {
 
     /// Load a completed export using only the stopped partition's authority record.
     /// Returns `None` for an absent, live or incompletely sealed partition.
+    ///
+    /// Recovery reads both metadata copies. The limits must cover the original
+    /// import as well as the export, even if ordering has since retired choices.
     pub async fn load<E: Context>(
         context: E,
         prefix: &str,
