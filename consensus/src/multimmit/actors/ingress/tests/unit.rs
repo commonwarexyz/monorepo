@@ -457,8 +457,55 @@ fn leader_ingress_progresses_while_data_workers_are_occupied() {
     });
 }
 
-/// Each plane reads every frame while its decodes wait on occupied workers, and a cancelled receive
-/// keeps the decodes it submitted.
+#[test]
+fn frame_credit_limits_data_and_reserves_a_critical_worker() {
+    deterministic::Runner::default().start(|context| async move {
+        let committee = Committee::<Bls<MinPk>>::builder(40, 6).build();
+        let pool = mocks::pending(NonZeroUsize::new(2).unwrap());
+        let mut config = super::config(
+            &committee,
+            IngressLimits::TEST,
+            pool.clone(),
+            pool,
+            NonZeroUsize::MIN,
+            NonZeroUsize::MIN,
+        );
+        config.limits.cohort_items = NonZeroUsize::new(8).unwrap();
+        config.limits.lane_bytes =
+            NonZeroUsize::new(config.bounds.max_data_frame_bytes() * 3 - 1).unwrap();
+        let (actor, _mailbox) = super::TestActor::new(context, config);
+        let raw = || {
+            RawReceiver(
+                (0..8)
+                    .map(|_| {
+                        (
+                            committee.identities[1].clone(),
+                            IoBuf::from(Bytes::from_static(b"x")),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let mut ingress = actor.ingress(raw(), raw(), raw());
+        for plane in [Plane::Consensus, Plane::Certificate, Plane::Data] {
+            ingress.next = plane;
+            assert!(ingress.recv().now_or_never().is_none());
+            // Reserve full frames even when the previous ones were short.
+            assert_eq!(ingress.data.receiver.0.len(), 6);
+            assert_eq!(ingress.data.jobs.len(), 2);
+            assert_eq!(
+                ingress.consensus.jobs.len() + ingress.certificates.jobs.len(),
+                1
+            );
+            assert_eq!(
+                ingress.consensus.receiver.0.len() + ingress.certificates.receiver.0.len(),
+                15
+            );
+        }
+    });
+}
+
+/// Cancellation preserves the jobs and the reserved capacity while workers are occupied.
 #[test]
 fn pending_decodes_do_not_stall_ingress_receives() {
     deterministic::Runner::default().start(|context| async move {
@@ -479,7 +526,7 @@ fn pending_decodes_do_not_stall_ingress_receives() {
         let peer = committee.identities[1].clone();
         let mut receivers = Plane::ALL.map(|plane| {
             let raw = RawReceiver(
-                (0..3)
+                (0..16)
                     .map(|_| (peer.clone(), IoBuf::from(Bytes::from_static(b"invalid"))))
                     .collect(),
             );
@@ -488,14 +535,14 @@ fn pending_decodes_do_not_stall_ingress_receives() {
         for _ in 0..4 {
             for receiver in &mut receivers {
                 assert!(receiver.recv().now_or_never().is_none());
-                assert_eq!(receiver.jobs.len(), 3);
-                assert!(receiver.receiver.0.is_empty());
+                assert_eq!(receiver.jobs.len(), receiver.capacity);
+                assert_eq!(receiver.receiver.0.len(), 16 - receiver.capacity);
             }
         }
         barrier.wait();
         futures::executor::block_on(futures::future::join_all(blockers));
         for receiver in &mut receivers {
-            for _ in 0..3 {
+            for _ in 0..16 {
                 assert!(matches!(
                     futures::executor::block_on(receiver.recv()),
                     Some(IngressOutcome::Invalid {
