@@ -719,7 +719,7 @@ impl<D: Digest> Profile<D> {
         tuning: Tuning,
     ) -> Result<Self, Error> {
         let codec = protocol.codec_config();
-        if !codec.fits_suite::<S, D>() {
+        if !protocol.parameters().fits_suite::<S, D>() {
             return Err(Error::EpochConfiguration);
         }
         let tuning = tuning.resolve::<S, D>(codec)?;

@@ -88,7 +88,9 @@ pub struct Config<H: Hasher, S: Scheme, A, R, F, T, C, B> {
     /// its required ancestry after a crash and verify the same context again. Keep
     /// them until `Activity::CertificateRecorded` releases the corresponding heights.
     /// A continuing producer also retains every unplaced ordinary block through transfer.
-    /// For carried blocks check the original signature and producer lineage. For payments
+    /// Transfer the old envelopes from `Sealed::signed_blocks` with their bodies.
+    /// For carried blocks require `Epochs::verify_carried` before granting custody.
+    /// For payments
     /// verify the named current-epoch L-QC, acquire and execute its prefix, and validate
     /// the complete chain suffix against that reference before accepting custody.
     pub automaton: A,

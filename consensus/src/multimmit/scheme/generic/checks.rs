@@ -399,7 +399,7 @@ impl<S: Scheme> Generic<S> {
         strategy: &impl Strategy,
     ) -> bool {
         self.verify_one(rng, self.vote_checks(vote), strategy)
-            && self.check_reports::<H>(rng, vote.body(), strategy)
+            && self.check_reports::<H>(rng, vote.body(), strategy, &mut Default::default())
     }
 
     /// Verifies an attributed abstention.

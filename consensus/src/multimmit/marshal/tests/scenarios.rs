@@ -138,7 +138,7 @@ fn indexed_certificates_survive_peer_fetch_and_cold_reopen() {
         let epoch = committee.config.epoch();
         let proof = harness.script.views[0].lqc.clone();
         let id = proof.id::<Sha256>();
-        let mut archive = Epochs::<Sha256, _, Sequential>::default();
+        let mut archive = Epochs::<Sha256>::default();
         archive
             .register(committee.config.clone(), committee.verifier.clone())
             .unwrap();

@@ -9,13 +9,12 @@ use crate::{
         fuzz::ByteSchedule,
         mocks::{Committee, Ed25519, Fixture},
         types::{
-            Anchor, ChainId, ChainProposal, Context, DaCertificate, DigestedLeader, Extension,
-            LeaderBlock, Lqc, PathLimits, Position, Vote, VoteBody, genesis_tip_commitment,
+            Anchor, ChainId, ChainProposal, Context, DigestedLeader, Extension, LeaderBlock, Lqc,
+            PathLimits, Position, Vote, VoteBody, genesis_tip_commitment,
         },
     },
     types::{Height, Participant, Round, View},
 };
-use bytes::BytesMut;
 use commonware_codec::{Decode, Encode, Write};
 use commonware_cryptography::{Hasher, Sha256, sha256::Digest};
 use commonware_parallel::Sequential;
@@ -96,10 +95,13 @@ fn signed(c: &Committee<Ed25519>, schedule: &mut ByteSchedule<'_>) {
         for support in &mut counts[..count] {
             *support += 1;
         }
-        let mut reports = BytesMut::new();
-        1u8.write(&mut reports);
-        None::<DaCertificate<Ed25519, Digest>>.write(&mut reports);
-        (&headers[..count]).write(&mut reports);
+        let mut reports = crate::multimmit::types::report_buffer::<Digest>(None);
+        let base = schedule.index() % (count + 1);
+        let certificate = base
+            .checked_sub(1)
+            .map(|i| c.da_certificate(headers[i].clone()));
+        certificate.write(&mut reports);
+        (&headers[base..count]).write(&mut reports);
         let body = VoteBody::for_leader(
             DigestedLeader::new::<Sha256>(&leader),
             vec![Position::new(0)],
@@ -121,7 +123,10 @@ fn signed(c: &Committee<Ed25519>, schedule: &mut ByteSchedule<'_>) {
         &c.config,
         &c.verifier,
         &decoded,
-        &BTreeMap::new(),
+        &headers
+            .iter()
+            .map(|h| (h.block_ref::<Sha256>(), h.clone()))
+            .collect::<BTreeMap<_, _>>(),
         &mut rng,
         &Sequential,
     )

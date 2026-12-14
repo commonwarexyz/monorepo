@@ -55,6 +55,9 @@ impl commonware_p2p::Blocker for RecordingBlocker {
     }
 }
 
+#[cfg(test)]
+type VerifyPayload = dyn Fn(Context<Sha256Digest>, Sha256Digest) -> bool + Send + Sync;
+
 /// Observable state of one [`MockApplication`].
 #[derive(Default)]
 pub struct MockApplicationLog {
@@ -67,6 +70,9 @@ pub struct MockApplicationLog {
     pub(crate) body: Option<fn(Context<Sha256Digest>) -> Sha256Digest>,
     /// Context and commitment returned for each built body.
     pub builds: Vec<(Context<Sha256Digest>, Sha256Digest)>,
+    /// Optional application-specific custody check before acknowledging a payload.
+    #[cfg(test)]
+    pub(crate) validate: Option<Arc<VerifyPayload>>,
     /// Context and commitment supplied to payload verification.
     pub verifications: Vec<(Context<Sha256Digest>, Sha256Digest)>,
 }
@@ -441,6 +447,14 @@ impl Automaton for MockApplication {
         async move {
             let (sender, receiver) = oneshot::channel();
             log.lock().verifications.push((context, payload));
+            #[cfg(test)]
+            let result = result.map(|ok| {
+                ok && log
+                    .lock()
+                    .validate
+                    .as_ref()
+                    .is_none_or(|validate| validate(context, payload))
+            });
             if let Some(gate) = gate {
                 gate.pass().await;
             }

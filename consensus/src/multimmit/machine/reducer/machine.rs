@@ -510,6 +510,13 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .map_err(|_| ReplayError::Transition(TransitionReason::ViewState))?;
         }
         for artifact in machine.durable.state.local.values() {
+            if let Artifact::DaCertificate(certificate) = artifact.as_ref() {
+                machine
+                    .chain
+                    .da
+                    .install_certificate(certificate.block_ref::<H>(), certificate.clone())
+                    .map_err(|_| ReplayError::Transition(TransitionReason::ChainState))?;
+            }
             if matches!(artifact.as_ref(), Artifact::Vqc(_)) {
                 machine
                     .views

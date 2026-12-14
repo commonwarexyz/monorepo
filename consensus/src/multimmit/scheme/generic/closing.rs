@@ -4,12 +4,14 @@
 use super::{Generic, batch::CertificateVotes};
 use crate::multimmit::{
     scheme::Scheme,
-    types::{BlockRef, DaCertificate, TransactionBlockHeader, VoteBody},
+    types::{BlockRef, DaCertificate, REPORT_VERSION, TransactionBlockHeader, VoteBody},
 };
+use bytes::Bytes;
 use commonware_codec::{RangeCfg, Read, ReadExt};
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use rand_core::CryptoRng;
+use std::collections::BTreeSet;
 
 impl<S: Scheme> Generic<S> {
     /// Authenticate base certificates before treating the signed suffixes as
@@ -19,36 +21,55 @@ impl<S: Scheme> Generic<S> {
         rng: &mut impl CryptoRng,
         body: &VoteBody<H::Digest>,
         strategy: &impl Strategy,
+        verified: &mut BTreeSet<Bytes>,
         mut visit: impl FnMut(&TransactionBlockHeader<H::Digest>),
     ) -> Option<Vec<BlockRef<H::Digest>>> {
         let config = self.codec_config();
         let mut buf = body.reports()?.clone();
-        if u8::read(&mut buf).ok()? != 1 {
+        if u8::read(&mut buf).ok()? != REPORT_VERSION {
             return None;
         }
+        let predecessor = if config.successor {
+            Some(H::Digest::read(&mut buf).ok()?)
+        } else {
+            None
+        };
         let mut tops = Vec::new();
         for chain in config
             .chain_ids()
             .filter(|c| self.parameters.payment_chain(*c))
         {
-            let initial = self.parameters.initial::<H::Digest>(chain)?;
-            let mut tip =
-                match Option::<DaCertificate<S, H::Digest>>::read_cfg(&mut buf, &config).ok()? {
-                    Some(cert) => {
-                        let block = cert.header().block_ref::<H>();
-                        if block.chain() != chain
-                            || block.height() <= initial.height()
-                            || !self.verify_da_certificate(rng, &cert, strategy)
-                        {
-                            return None;
-                        }
-                        visit(cert.header());
-                        block
-                    }
-                    None => initial,
-                };
+            let start = buf.clone();
+            let certificate =
+                Option::<DaCertificate<S, H::Digest>>::read_cfg(&mut buf, &config).ok()?;
+            let encoded = start.slice(..start.len() - buf.len());
             let window = self.parameters.chain_limits().get(chain)?.pipeline_window() as usize;
             let count = usize::read_cfg(&mut buf, &RangeCfg::from(0..=window)).ok()?;
+            // No coverage above the initial tip. Empty reports remain
+            // verifiable after an unselected opening has been discarded.
+            if certificate.is_none() && count == 0 {
+                continue;
+            }
+            let initial = self
+                .parameters
+                .initial::<H::Digest>(chain, predecessor.as_ref().map(AsRef::as_ref))?;
+            let mut tip = initial;
+            if let Some(cert) = certificate {
+                tip = cert.header().block_ref::<H>();
+                if tip.chain() != chain || tip.height() <= initial.height() {
+                    return None;
+                }
+                // Reuse only byte-identical native evidence within this
+                // quorum. A different signature over the same tip must pass
+                // verification independently.
+                if !verified.contains(&encoded) {
+                    if !self.verify_da_certificate(rng, &cert, strategy) {
+                        return None;
+                    }
+                    verified.insert(encoded);
+                }
+                visit(cert.header());
+            }
             for _ in 0..count {
                 let header = TransactionBlockHeader::read(&mut buf).ok()?;
                 if self.ensure_header(&header).is_err() || header.parent_ref() != tip {
@@ -67,11 +88,12 @@ impl<S: Scheme> Generic<S> {
         rng: &mut impl CryptoRng,
         body: &VoteBody<H::Digest>,
         strategy: &impl Strategy,
+        verified: &mut BTreeSet<Bytes>,
     ) -> bool {
         body.valid_phase(self.codec_config())
             && (body.reports().is_none()
                 || self
-                    .report_paths::<H>(rng, body, strategy, |_| {})
+                    .report_paths::<H>(rng, body, strategy, verified, |_| {})
                     .is_some())
     }
 
@@ -81,11 +103,12 @@ impl<S: Scheme> Generic<S> {
         votes: &CertificateVotes<H::Digest>,
         strategy: &impl Strategy,
     ) -> bool {
+        let mut verified = BTreeSet::new();
         self.codec_config().closing_view().is_none()
             || votes
                 .designated
                 .iter()
                 .chain(&votes.conflicting)
-                .all(|(_, body)| self.check_reports::<H>(rng, body, strategy))
+                .all(|(_, body)| self.check_reports::<H>(rng, body, strategy, &mut verified))
     }
 }

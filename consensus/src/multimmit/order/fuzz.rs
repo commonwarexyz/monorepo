@@ -251,18 +251,31 @@ fn closing_suffix(input: &[u8]) {
         let mut support = BTreeMap::new();
         for _ in 0..voters {
             let branch = bytes.byte() % 2;
-            let mut top = tip;
+            let off_branch = floor != 0 && bytes.byte() & 3 == 0;
+            let mut top = if off_branch {
+                BlockRef::new(tip.chain(), tip.height(), Sha256::hash(&[b"rival"]))
+            } else {
+                tip
+            };
             let count = bytes.index() % 12;
             for step in 1..=count {
                 let height = floor + step;
-                let fork = if step > split { branch } else { 0 };
+                let fork = if off_branch {
+                    2
+                } else if step > split {
+                    branch
+                } else {
+                    0
+                };
                 let block = BlockRef::new(
                     tip.chain(),
                     Height::new(height as u64),
                     Sha256::hash(&[&[chain as u8, height as u8, fork]]),
                 );
                 parents.insert(block, top);
-                *support.entry(block).or_insert(0usize) += 1;
+                if !off_branch {
+                    *support.entry(block).or_insert(0usize) += 1;
+                }
                 top = block;
             }
             *tops.entry(top).or_insert(0usize) += 1;
