@@ -26,7 +26,7 @@ fn page_cache() -> CacheRef {
     CacheRef::new(paged::page_size(4_096), NZUsize!(8))
 }
 
-fn default_limits() -> SealLimits {
+const fn default_limits() -> SealLimits {
     SealLimits::new(NZUsize!(16), NZUsize!(64), NZUsize!(64 * 1024))
 }
 
@@ -160,12 +160,7 @@ async fn write_journal_changes<S: Fixture>(
     cursor
 }
 
-fn engine_config<S: Fixture>(
-    committee: &Committee<S>,
-    me: Option<usize>,
-    protocol: Protocol<D>,
-    prefix: &str,
-) -> EngineConfig<
+type TestConfig<S> = EngineConfig<
     Sha256,
     S,
     MockApplication,
@@ -174,7 +169,14 @@ fn engine_config<S: Fixture>(
     Sequential,
     Sequential,
     NoopBlocker<ed25519::PublicKey>,
-> {
+>;
+
+fn engine_config<S: Fixture>(
+    committee: &Committee<S>,
+    me: Option<usize>,
+    protocol: Protocol<D>,
+    prefix: &str,
+) -> TestConfig<S> {
     let app = MockApplication::new();
     EngineConfig {
         scheme: me.map_or_else(
@@ -1115,6 +1117,63 @@ fn authority_conflicts_losing_set_independence_and_zero_redundant_writes() {
             .await,
             Err(OpenError::InvalidArtifact)
         ));
+    });
+}
+
+#[test]
+fn a_small_successor_budget_rejects_the_transfer_without_losing_any_lock() {
+    deterministic::Runner::default().start(|context| async move {
+        let old = ordinary_committee::<Old>(8, 6, vec![Participant::new(0)]);
+        let mut next = ordinary_committee::<Next>(9, 6, vec![Participant::new(0)]);
+        next.network_keys.clone_from(&old.network_keys);
+        next.identities.clone_from(&old.identities);
+        let chain = ChainId::new(0);
+        let (_, active) = adopt_successor(&mut next, &[Some(chain)], close_empty_ordinary(&old));
+        let export = Sealed {
+            producers: vec![Bytes::copy_from_slice(old.identities[0].as_ref())],
+            transfer: seal::Transfer {
+                epoch: old.config.epoch(),
+                signer: Bytes::copy_from_slice(old.identities[1].as_ref()),
+                choices: (1..=3)
+                    .map(|i| ((chain, Height::new(i)), digest(b"lock", i)))
+                    .collect(),
+                produced: BTreeMap::new(),
+            },
+        };
+        let imported = active.clone().import(&export).unwrap();
+        let mut small = engine_config(&next, Some(1), imported.clone(), "rejoin");
+        small.tuning.carry_horizon = Some(NZUsize!(1));
+        assert!(matches!(
+            Engine::open(context.child("small"), small).await,
+            Err(OpenError::TransferLimit)
+        ));
+
+        // Failure leaves no partial transfer that could authorize a restart.
+        let bare = engine_config(&next, Some(1), active.clone(), "rejoin");
+        assert!(matches!(
+            Engine::open(context.child("bare"), bare).await,
+            Err(OpenError::InvalidArtifact)
+        ));
+        let mut adequate = engine_config(&next, Some(1), imported, "rejoin");
+        adequate.tuning.carry_horizon = Some(NZUsize!(3));
+        drop(
+            Engine::open(context.child("retry"), adequate)
+                .await
+                .unwrap(),
+        );
+        let restored = seal::bind::<_, Sha256, _>(
+            context.child("restart"),
+            "rejoin",
+            active.clone(),
+            &next.signers[1],
+            bind_limits(&active, &next.signers[1]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            restored.imported().unwrap().choices,
+            export.transfer.choices
+        );
     });
 }
 

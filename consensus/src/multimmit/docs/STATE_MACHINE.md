@@ -347,8 +347,9 @@ the proposal and extension passes of the ordinary chains; a payment chain is set
 view, so only an ordinary chain halts a sweep. Marshal derives genesis, codec limits and payment lanes from the engine's validated
 `Protocol`. Its versioned metadata commits to genesis, committee size, producer order,
 per-chain limits, payment lanes and the traversal version. Reopening with different inputs
-fails before dispatch. Metadata version 3 requires a fresh namespace for older test deployments. The target is a
-durable L-QC whose leader history is the connected record with the highest ordinal, the strongest
+fails before dispatch. Metadata version 3 stores ordering commitment version 4,
+which also binds the adopted epoch checkpoint. Older test deployments require
+a fresh namespace. The target is a durable L-QC whose leader history is the connected record with the highest ordinal, the strongest
 sweep above that record winning and the newest view breaking ties. A later or stronger L-QC
 abandons the sweep in progress; the openings that follow skip the heights it already emitted. The
 order is fed lazily: at most four openings wait ahead of the one being expanded, and records are
@@ -832,8 +833,9 @@ authority. This is the only permitted persist/work overlap.
 6. Checkpoint and journal readers enforce the configured encoded-byte ceiling before allocating or
    decoding. A checksum-valid but malformed, noncanonical, or oversized payload is a recoverable open
    error, never an unbounded allocation or panic.
-7. The version-0 schema is the initial format. Any deliberate future wire or storage change follows
-   the crate's stability and migration policy.
+7. Snapshot and journal schema version 1 records the opening phase and the ordinary
+   carry ledger in the snapshot. Readers reject version 0. A validator with an active
+   key must preserve its private history across upgrades.
 
 Core copies the profile-bounded durable state when it mints the immutable cut. Snapshot encoding and
 physical checkpoint storage then run on a shared runtime worker. Core itself never moves across the

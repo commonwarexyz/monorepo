@@ -121,10 +121,10 @@ fn build_selected(
         .enumerate()
         .map(|(i, chain)| {
             let split = chain.len().saturating_sub(cert_suffix);
-            let base = match split.checked_sub(1) {
-                Some(end) => ReportBase::Certified(old.da_certificate(chain[end].clone())),
-                None => ReportBase::Inherited(old.config.genesis().tips()[i]),
-            };
+            let base = split.checked_sub(1).map_or_else(
+                || ReportBase::Inherited(old.config.genesis().tips()[i]),
+                |end| ReportBase::Certified(old.da_certificate(chain[end].clone())),
+            );
             PaymentReport::new(base, chain[split..].to_vec(), 4).unwrap()
         })
         .collect();

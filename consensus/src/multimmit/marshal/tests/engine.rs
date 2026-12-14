@@ -245,7 +245,7 @@ async fn selected_after_departure(
 #[test]
 fn successor_delivery_keeps_the_departed_chains_indices_after_restart() {
     runner(797).start(|context| async move {
-        let committee = selected_after_departure(&context).await;
+        let committee = Box::pin(selected_after_departure(&context)).await;
         let active_context = context.child("active");
         let mut cluster = Cluster::from_committee(
             &active_context,
