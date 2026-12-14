@@ -8,13 +8,13 @@ use crate::{
     },
 };
 use commonware_codec::Read;
-use commonware_cryptography::certificate::Scheme;
+use commonware_cryptography::certificate::Verifier;
 use commonware_resolver::p2p::max_message_size;
 
 /// Returns an upper bound on the backfill messages marshal sends, including their resolver
 /// framing, for committees of at most `participants` members and application blocks of at most
 /// `application` encoded bytes.
-fn max_backfill_size<V: Variant, S: Scheme>(participants: u32, application: usize) -> usize {
+fn max_backfill_size<V: Variant, S: Verifier>(participants: u32, application: usize) -> usize {
     // A response carries the backfill block alone, a notarization with the backfill block, or a
     // finalization with the application block. `max_message_size` covers the widest of these and
     // a request for a key, each with its resolver framing.
@@ -27,7 +27,7 @@ fn max_backfill_size<V: Variant, S: Scheme>(participants: u32, application: usiz
 /// Returns an upper bound on the payloads marshal sends for committees of at most `participants`
 /// members and blocks decoded under `block_codec_config`: the larger of the backfill and buffer
 /// bounds.
-pub fn max_payload_size<V: Variant, S: Scheme>(
+pub fn max_payload_size<V: Variant, S: Verifier>(
     participants: u32,
     block_codec_config: &<V::ApplicationBlock as Read>::Cfg,
 ) -> usize
@@ -67,7 +67,7 @@ mod tests {
     use commonware_cryptography::{
         Committable, Sha256 as Sha256Hasher,
         bls12381::primitives::variant::{MinPk, MinSig},
-        certificate::{Scoped, Verifier as _, mocks::Fixture},
+        certificate::{Scoped, mocks::Fixture},
         ed25519::PublicKey,
         sha256::Digest as Sha256,
     };
@@ -244,24 +244,24 @@ mod tests {
     fn standard_limits() {
         // Under standard, backfill grows byte for byte with the block and the buffer sends the
         // block alone, so the backfill bound is the payload bound for the block bound.
-        let backfill = max_backfill_size::<StandardVariant, ed25519::Scheme>(4, 1000);
-        let empty = max_backfill_size::<StandardVariant, ed25519::Scheme>(4, 0);
+        let backfill = max_backfill_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, 1000);
+        let empty = max_backfill_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, 0);
         assert_eq!(backfill, empty + 1000);
         assert_eq!(StandardVariant::max_buffer_payload_size(4, 1000), 1000);
         let application = CodingB::max_encode_size(&());
         assert_eq!(
-            max_payload_size::<StandardVariant, ed25519::Scheme>(4, &()),
-            max_backfill_size::<StandardVariant, ed25519::Scheme>(4, application)
+            max_payload_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, &()),
+            max_backfill_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, application)
         );
     }
 
     #[test]
     fn largest_block() {
         // The response-value bound can reach the resolver's `u32::MAX` byte limit.
-        let empty = max_backfill_size::<StandardVariant, ed25519::Scheme>(4, 0);
+        let empty = max_backfill_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, 0);
         let widest: usize = Widen::widen(u32::MAX);
         let largest = widest - (empty - MAX_RESPONSE_OVERHEAD);
-        let backfill = max_backfill_size::<StandardVariant, ed25519::Scheme>(4, largest);
+        let backfill = max_backfill_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, largest);
         assert_eq!(backfill, widest + MAX_RESPONSE_OVERHEAD);
     }
 
@@ -269,10 +269,10 @@ mod tests {
     #[should_panic(expected = "value must fit the u32 length prefix")]
     fn response_overflow() {
         // One more block byte pushes the response-value bound past `u32::MAX`.
-        let empty = max_backfill_size::<StandardVariant, ed25519::Scheme>(4, 0);
+        let empty = max_backfill_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, 0);
         let widest: usize = Widen::widen(u32::MAX);
         let largest = widest - (empty - MAX_RESPONSE_OVERHEAD);
-        max_backfill_size::<StandardVariant, ed25519::Scheme>(4, largest + 1);
+        max_backfill_size::<StandardVariant, ed25519::Scheme<PublicKey>>(4, largest + 1);
     }
 
     #[test]

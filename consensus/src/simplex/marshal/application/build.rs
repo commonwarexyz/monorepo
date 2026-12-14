@@ -18,10 +18,13 @@ use crate::{
         types::Context,
     },
 };
-use commonware_cryptography::{Digest, Digested, PublicKey, certificate::Scheme};
+use commonware_cryptography::{Digest, Digested, certificate::Verifier};
 use commonware_macros::select;
 use commonware_runtime::{Clock, Spawner, telemetry::metrics::histogram::Timer};
-use commonware_utils::channel::{fallible::OneshotExt, oneshot};
+use commonware_utils::{
+    Array,
+    channel::{fallible::OneshotExt, oneshot},
+};
 use std::future::Future;
 use tracing::{Instrument as _, Span, debug};
 
@@ -44,15 +47,16 @@ pub(crate) enum Resolved<D, S, A, M = ()> {
 /// so a proposal that extends this node's previous one does not wait for the marshal actor.
 /// Any other block is requested from marshal under `fallback`. Returns `None` when marshal
 /// can no longer deliver the block.
-pub(crate) async fn parent<S, V>(
+pub(crate) async fn parent<S, V, N>(
     gates: &Gates<V::Commitment, V::Block>,
-    marshal: &Mailbox<S, V>,
+    marshal: &Mailbox<S, V, N>,
     commitment: V::Commitment,
     fallback: CommitmentFallback,
 ) -> Option<V::Block>
 where
-    S: Scheme,
+    S: Verifier,
     V: Variant,
+    N: Array,
 {
     if let Some(parent) = gates.latest(commitment) {
         return Some(parent);
@@ -74,11 +78,11 @@ where
 /// application's decision. The block is staged before its digest is sent. Dropping the receiver
 /// cancels the wait for the parent and the build.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prepare<E, A, D, P, S, N, Fut, M, Seal>(
+pub(crate) fn prepare<E, A, D, N, S, Anc, Fut, M, Seal>(
     context: &E,
     application: &A,
     gates: Gates<D, S>,
-    consensus_context: Context<D, P>,
+    consensus_context: Context<D, N>,
     checks: Fut,
     span: Span,
     build_span: impl FnOnce() -> Span + Send + 'static,
@@ -86,13 +90,13 @@ pub(crate) fn prepare<E, A, D, P, S, N, Fut, M, Seal>(
 ) -> oneshot::Receiver<Handoff<D>>
 where
     E: Spawner + Clock,
-    A: Application<E, Context = Context<D, P>, Input = ()>,
+    A: Application<E, Context = Context<D, N>, Input = ()>,
     D: Digest,
-    P: PublicKey,
+    N: Array,
     S: Clone + Send + Sync + 'static,
-    N: Ancestry<A::Block>,
+    Anc: Ancestry<A::Block>,
     M: Send + 'static,
-    Fut: Future<Output = Resolved<D, S, N, M>> + Send + 'static,
+    Fut: Future<Output = Resolved<D, S, Anc, M>> + Send + 'static,
     Seal: Future<Output = (D, S)> + Send + 'static,
 {
     let mut application = application.clone();
@@ -193,11 +197,11 @@ where
 /// form and digest. The block is staged before its digest is sent. Dropping the receiver cancels
 /// the wait for the parent and the build.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn propose<E, A, D, P, S, N, Fut, M, Seal>(
+pub(crate) fn propose<E, A, D, N, S, Anc, Fut, M, Seal>(
     context: &E,
     application: &A,
     gates: Gates<D, S>,
-    consensus_context: Context<D, P>,
+    consensus_context: Context<D, N>,
     checks: Fut,
     span: Span,
     build_span: impl FnOnce() -> Span + Send + 'static,
@@ -205,13 +209,13 @@ pub(crate) fn propose<E, A, D, P, S, N, Fut, M, Seal>(
 ) -> oneshot::Receiver<D>
 where
     E: Spawner + Clock,
-    A: Application<E, Context = Context<D, P>, Input = ()>,
+    A: Application<E, Context = Context<D, N>, Input = ()>,
     D: Digest,
-    P: PublicKey,
+    N: Array,
     S: Clone + Send + Sync + 'static,
-    N: Ancestry<A::Block>,
+    Anc: Ancestry<A::Block>,
     M: Send + 'static,
-    Fut: Future<Output = Resolved<D, S, N, M>> + Send + 'static,
+    Fut: Future<Output = Resolved<D, S, Anc, M>> + Send + 'static,
     Seal: Future<Output = (D, S)> + Send + 'static,
 {
     let mut application = application.clone();
