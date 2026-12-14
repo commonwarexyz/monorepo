@@ -153,13 +153,16 @@ fn fuzz(data: FuzzInput) {
         };
         let items_per_section = cfg.items_per_section.get();
 
-        let mut archive = Archive::<_, _, Key, Value>::init(context.child("storage"), cfg.clone()).await.expect("init failed");
+        let mut archive = Archive::<_, _, Key, Value>::init(context.child("storage"), cfg.clone())
+            .await
+            .expect("init failed");
 
-        // Keep a map of inserted items for verification
+        // Live queries see `items`. Replay also sees hidden records in retained sections.
         let mut items = Vec::new();
+        let mut retained = Vec::new();
 
         // Track the oldest allowed index for pruning
-        let mut oldest_allowed: Option<u64> = None;
+        let mut oldest_allowed = 0u64;
 
         // Track written indices
         let mut written_indices = std::collections::HashSet::new();
@@ -179,10 +182,10 @@ fn fuzz(data: FuzzInput) {
                     // satisfied without storing, so the model only records puts at or
                     // above the floor.
                     archive = archive.put(*index, key, &value).await.expect("put failed");
-                    let below_floor = oldest_allowed.is_some_and(|min| *index < min);
 
-                    // Only add if not already written (Archive doesn't allow overwrites)
-                    if !below_floor && !written_indices.contains(index) {
+                    // An ordinary put cannot overwrite an occupied index.
+                    if *index >= oldest_allowed && !written_indices.contains(index) {
+                        retained.push((*index, key_data, *value_data));
                         items.push((*index, key_data, *value_data));
                         written_indices.insert(*index);
                     }
@@ -207,8 +210,10 @@ fn fuzz(data: FuzzInput) {
                         .put_multi(index, key, &value)
                         .await
                         .expect("put_multi failed");
-                    let below_floor = oldest_allowed.is_some_and(|min| index < min);
-                    if !below_floor {
+
+                    // A multi-put adds another record at any live index.
+                    if index >= oldest_allowed {
+                        retained.push((index, key_data, value_data));
                         items.push((index, key_data, value_data));
                         written_indices.insert(index);
                     }
@@ -242,22 +247,16 @@ fn fuzz(data: FuzzInput) {
                 }
 
                 ArchiveOperation::Prune(min) => {
-                    let min = min - min % cfg.items_per_section.get();
-                    archive = archive.prune(min).await.expect("prune failed");
-                    match oldest_allowed {
-                        None => {
-                            oldest_allowed = Some(min);
-                            items.retain(|(i, _, _)| *i >= min);
-                            written_indices.retain(|i| *i >= min);
-                        }
-                        Some(already_pruned) => {
-                            if min > already_pruned {
-                                oldest_allowed = Some(min);
-                                items.retain(|(i, _, _)| *i >= min);
-                                written_indices.retain(|i| *i >= min);
-                            }
-                        }
-                    }
+                    archive = archive.prune(*min).await.expect("prune failed");
+
+                    // Hide every pruned index from live lookups and late puts.
+                    oldest_allowed = oldest_allowed.max(*min);
+                    items.retain(|(i, _, _)| i >= min);
+                    written_indices.retain(|i| i >= min);
+
+                    // Reopen loses only the records in deleted sections.
+                    let section = min - min % items_per_section;
+                    retained.retain(|(i, _, _)| *i >= section);
                 }
 
                 ArchiveOperation::Sync => {
@@ -269,19 +268,23 @@ fn fuzz(data: FuzzInput) {
 
                     if let Some(gap_index) = gap {
                         // Gap should be at or after start
-                        assert!(gap_index >= *start, "Gap {gap_index} before requested start {start}");
+                        assert!(
+                            gap_index >= *start,
+                            "Gap {gap_index} before requested start {start}"
+                        );
 
-                        // If pruned, gap should be above threshold
-                        if let Some(threshold) = oldest_allowed
-                            && gap_index < threshold {
-                                panic!("Warning: next_gap returned gap {gap_index} below pruning threshold {threshold}");
-                            }
+                        // The end of a live interval must be at or above the prune boundary.
+                        assert!(
+                            gap_index >= oldest_allowed,
+                            "gap {gap_index} below prune boundary {oldest_allowed}"
+                        );
                     }
 
                     if let Some(next_index) = next_written
-                        && next_index < *start {
-                            panic!("Warning: next_written {next_index} is before start {start}");
-                        }
+                        && next_index < *start
+                    {
+                        panic!("Warning: next_written {next_index} is before start {start}");
+                    }
                 }
             }
         }
@@ -290,8 +293,13 @@ fn fuzz(data: FuzzInput) {
 
         let modeled_indices: std::collections::HashSet<_> =
             items.iter().map(|(index, _, _)| *index).collect();
-        assert_eq!(modeled_indices, written_indices, "written-index model drifted");
+        assert_eq!(
+            modeled_indices, written_indices,
+            "written-index model drifted"
+        );
 
+        // Reopen restores the physical section, including its hidden prefix.
+        let items = retained;
         drop(archive);
         let archive = Archive::<_, _, Key, Value>::init(context.child("storage"), cfg)
             .await
