@@ -34,8 +34,8 @@ use std::{sync::Arc, time::SystemTime};
 pub(super) struct Walk<D: commonware_cryptography::Digest> {
     /// The history the walk connects.
     target: D,
-    /// The oldest commitment reached below the target through stored records: the next record
-    /// to fetch. It only moves down, so each stored record is stepped over once.
+    /// The missing commitment reached through stored records. Newer targets
+    /// can share this same request and its start time.
     before: D,
     /// When this walk first needed the current missing record. Retries keep that time.
     since: SystemTime,
@@ -477,57 +477,67 @@ where
         self.last_ask = None;
     }
 
-    /// Connects the newest unconnected L-QC's history by walking records backward from it, and
-    /// asks peers for a proof when consensus has been quiet.
-    pub(super) fn drive_walk(&mut self) {
-        let now = self.context.current();
-        let index = self.proofs.index();
-        // The newest unconnected L-QC is the target; a newer one, or a prune or floor that
-        // dropped the old target, replaces the walk in progress. A floor being installed is
-        // never walked: the install skips its history.
+    /// Follow the newest disconnected history down to the first missing record.
+    /// Floor installation skips its own history.
+    fn drive_records(&mut self, now: SystemTime) {
         let installing = self.install.as_ref().map(|install| install.commitment());
-        let target = index
+        let index = self.proofs.index();
+        let Some(target) = index
             .unconnected()
             .map(|(_, entry)| entry.history)
-            .find(|history| Some(*history) != installing);
-        if self.walk.as_ref().map(|walk| walk.target) != target {
+            .find(|history| Some(*history) != installing)
+        else {
             self.cancel_walk();
-            if let Some(target) = target {
-                self.metrics.walks.inc();
-                self.walk = Some(Walk {
-                    target,
-                    before: target,
-                    since: now,
-                });
+            return;
+        };
+
+        let mut before = target;
+        loop {
+            // A descendant reaching the previous target shares its entire
+            // known prefix. Resume at the gap instead of retracing that prefix.
+            if let Some(walk) = &self.walk
+                && before == walk.target
+            {
+                before = walk.before;
             }
+            let Some(entry) = index.record(&before) else {
+                break;
+            };
+            if entry.parent == before {
+                break;
+            }
+            before = entry.parent;
         }
-        if let Some(walk) = &mut self.walk {
-            let index = self.proofs.index();
-            let old = walk.before;
-            while let Some(entry) = index.record(&walk.before) {
-                if walk.before == entry.parent {
-                    break;
-                }
-                walk.before = entry.parent;
-            }
-            let before = walk.before;
-            let missing = index.ordinal(&before).is_none();
-            let moved = old != before || !missing;
-            if moved {
-                walk.since = now;
-            }
+        if index.ordinal(&before).is_some() {
+            self.cancel_walk();
+            return;
+        }
+
+        if let Some(walk) = &mut self.walk
+            && walk.before == before
+        {
+            walk.target = target;
             let seconds = now.duration_since(walk.since).unwrap_or_default().as_secs();
             let wait = i64::try_from(seconds).unwrap_or(i64::MAX);
             if self.metrics.history_wait_seconds.get() != wait {
                 self.metrics.history_wait_seconds.set(wait);
             }
-            if moved {
-                self.cancel_request(Key::Records { before: old });
-            }
-            if missing {
-                self.issue(Key::Records { before }, 0);
-            }
+            return;
         }
+        self.cancel_walk();
+        self.metrics.walks.inc();
+        self.walk = Some(Walk {
+            target,
+            before,
+            since: now,
+        });
+        self.issue(Key::Records { before }, 0);
+    }
+
+    /// Connects missing history and asks peers for a proof when consensus has been quiet.
+    pub(super) fn drive_walk(&mut self) {
+        let now = self.context.current();
+        self.drive_records(now);
         let history = self.order.cut().history();
         if let Some(after) = self.proof_after
             && after != history
