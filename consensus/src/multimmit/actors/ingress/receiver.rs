@@ -15,7 +15,7 @@ use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, IoBuf};
 use commonware_utils::futures::Pool;
 use futures::FutureExt as _;
-use std::time::SystemTime;
+use std::{ops::ControlFlow, time::SystemTime};
 use tracing::Span;
 
 /// Why one received frame was dropped before reaching a lane.
@@ -57,19 +57,20 @@ pub(super) struct IngressReceiver<E, R: Receiver, H: Hasher, S: Scheme, St> {
     strategy: St,
     pub(super) jobs: IngressResults<R::PublicKey, S, H::Digest>,
     pub(super) closed: bool,
+    pub(super) capacity: usize,
 }
 
 impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<E, R, H, S, St> {
     /// Creates a receiver that decodes `plane` frames on `strategy`.
     ///
-    /// Each frame is submitted as soon as it is read, so receiving never waits on earlier decodes.
-    /// The strategy's workers bound how many decodes run at once.
+    /// Each queued job reserves a maximum-sized frame until its result is consumed.
     pub(super) fn new(
         context: E,
         receiver: R,
         plane: Plane,
         config: EnvelopeConfig<CodecConfig>,
         strategy: St,
+        capacity: usize,
     ) -> Self {
         Self {
             context,
@@ -79,40 +80,54 @@ impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<
             strategy,
             jobs: Pool::default(),
             closed: false,
+            capacity,
         }
     }
 
-    /// Returns the next completed decode, receiving and submitting frames until one completes.
-    ///
-    /// Returns `None` once the network receiver is closed and every owned job has completed.
+    /// Submit at most one job so the actor can recheck the shared critical pool budget.
+    /// Even without submission credit we must poll any jobs already owned by this plane.
+    pub(super) async fn advance(
+        &mut self,
+        credit: bool,
+    ) -> ControlFlow<Option<IngressOutcome<R::PublicKey, S, H::Digest>>> {
+        if self.closed && self.jobs.is_empty() {
+            return ControlFlow::Break(None);
+        }
+        if self.closed || !credit || self.jobs.len() >= self.capacity {
+            return ControlFlow::Break(Some(self.jobs.next_completed().await));
+        }
+        select! {
+            prepared = self.jobs.next_completed() => ControlFlow::Break(Some(prepared)),
+            received = self.receiver.recv() => {
+                let Ok((peer, bytes)) = received else {
+                    self.closed = true;
+                    return ControlFlow::Continue(());
+                };
+                let weight = bytes.len();
+                if weight > self.config.max_frame_bytes {
+                    return ControlFlow::Break(Some(IngressOutcome::Invalid { reason: InvalidIngress::Decode }));
+                }
+                let received_at = self.context.current();
+                let config = self.config.clone();
+                let plane = self.plane;
+                let strategy = self.strategy.clone();
+                self.jobs.push(async move {
+                    let (_, outcome) = offload(strategy, weight, Span::none(), move |_| {
+                        prepare::<H, S, _>(plane, peer, bytes, &config, received_at)
+                    })
+                    .await;
+                    outcome.unwrap_or(IngressOutcome::Panicked)
+                });
+                ControlFlow::Continue(())
+            },
+        }
+    }
+
+    #[cfg(test)]
     pub(super) async fn recv(&mut self) -> Option<IngressOutcome<R::PublicKey, S, H::Digest>> {
         loop {
-            if self.closed {
-                if self.jobs.is_empty() {
-                    return None;
-                }
-                return Some(self.jobs.next_completed().await);
-            }
-            select! {
-                prepared = self.jobs.next_completed() => return Some(prepared),
-                received = self.receiver.recv() => {
-                    let Ok((peer, bytes)) = received else {
-                        self.closed = true;
-                        continue;
-                    };
-                    let received_at = self.context.current();
-                    let config = self.config.clone();
-                    let plane = self.plane;
-                    let strategy = self.strategy.clone();
-                    let weight = bytes.len();
-                    self.jobs.push(async move {
-                        let (_, outcome) = offload(strategy, weight, Span::none(), move |_| {
-                            prepare::<H, S, _>(plane, peer, bytes, &config, received_at)
-                        })
-                        .await;
-                        outcome.unwrap_or(IngressOutcome::Panicked)
-                    });
-                },
+            if let ControlFlow::Break(result) = self.advance(true).await {
+                return result;
             }
         }
     }
