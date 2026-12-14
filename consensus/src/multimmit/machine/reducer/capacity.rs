@@ -327,10 +327,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let Artifact::Lqc(certificate) = proof.as_ref() else {
             return Err(StepError::ViewInvariant);
         };
-        let anchor = self
+        let anchor = &self
             .finality
-            .finality_anchor(proof)
-            .ok_or(StepError::ViewInvariant)?;
+            .finality_proof(proof)
+            .ok_or(StepError::ViewInvariant)?
+            .anchor;
         let proposal_anchor = (certificate.view() >= self.durable.state.proposal_anchor_view())
             .then_some(anchor.artifact_id);
         let occupancy = self
