@@ -27,18 +27,18 @@ use commonware_cryptography::{Hasher, PublicKey};
 use commonware_resolver::{Outcome, Resolution, Resolver};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
-use std::sync::Arc;
+use std::{sync::Arc, time::SystemTime};
 
 /// A walk of records backward from an L-QC's history toward the stored chain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) struct Walk<D: commonware_cryptography::Digest> {
     /// The history the walk connects.
     target: D,
     /// The oldest commitment reached below the target through stored records: the next record
     /// to fetch. It only moves down, so each stored record is stepped over once.
     before: D,
-    /// Responses reporting the history pruned since the walk last progressed.
-    pruned: usize,
+    /// When this walk first needed the current missing record. Retries keep that time.
+    since: SystemTime,
 }
 
 /// Records read ahead of the openings that need them.
@@ -167,7 +167,7 @@ where
             && (self.proofs.index().ordinal(&walk.target).is_some()
                 || connected.contains(&walk.target))
         {
-            self.walk = None;
+            self.cancel_walk();
         }
     }
 
@@ -408,29 +408,27 @@ where
         verify: Verify<H::Digest>,
         verified: Option<super::Proven<S, H::Digest>>,
     ) {
-        if let Verify::Fetched(id, _) = &verify {
-            self.verifying_lqcs.remove(id);
-            if verified.is_none() {
-                // Invalid tells the resolver to retry. Return ownership to the normal
-                // cancellation path even if the last caller left during verification.
-                let key = Key::Lqc { id: *id };
-                self.public_fetches.insert(key);
-                self.asked.issue(key, 0, self.context.current());
-            }
-        }
-        let Some((proof, fact)) = verified else {
-            // The verdict blames the peer that served the certificate; a floor is the caller's.
-            match verify {
-                Verify::Proof(_, _, verdict) | Verify::Fetched(_, verdict) => {
+        match verify {
+            Verify::Proof {
+                after,
+                record,
+                verdict,
+            } => {
+                self.verifying_proof = false;
+                // A floor install or a new history can retire the query during verification.
+                if self.proof_after != Some(after) || self.order.cut().history() != after {
+                    let _ = verdict.send(Outcome::Ignored);
+                    return;
+                }
+                let Some((proof, fact)) = verified else {
+                    // Keep the query charged so the resolver's immediate retry can answer it.
                     self.metrics.invalid_responses.inc();
                     let _ = verdict.send(Outcome::Invalid);
-                }
-                Verify::Floor => self.reject("the floor's certificate does not verify"),
-            }
-            return;
-        };
-        match verify {
-            Verify::Proof(commitment, record, verdict) => {
+                    return;
+                };
+                self.proof_after = None;
+                self.asked.settle(&Key::Proofs { after: Some(after) });
+                let commitment = proof.lqc().leader().history();
                 let _ = verdict.send(Outcome::Resolved(Resolution::Complete));
                 if self.proofs.insert_record(commitment, Arc::clone(&record)) {
                     self.metrics.records.inc();
@@ -439,18 +437,50 @@ where
                 self.accept_proof(proof, fact);
             }
             Verify::Fetched(id, verdict) => {
-                // A verified certificate can answer an exact lookup even below our floor.
+                self.verifying_lqcs.remove(&id);
+                let Some((proof, fact)) = verified else {
+                    // Return retry ownership to the normal cancellation path even if the
+                    // last caller left during verification.
+                    let key = Key::Lqc { id };
+                    self.public_fetches.insert(key);
+                    self.asked.issue(key, 0, self.context.current());
+                    self.metrics.invalid_responses.inc();
+                    let _ = verdict.send(Outcome::Invalid);
+                    return;
+                };
+                // An exact lookup can be answered even below the installed floor.
                 self.answer_certificate(id, Arc::new(proof.lqc().clone()));
                 let _ = verdict.send(Outcome::Resolved(Resolution::Complete));
                 self.accept_proof(proof, fact);
             }
-            Verify::Floor => self.on_floor_verified(proof, fact),
+            Verify::Floor => match verified {
+                Some((proof, fact)) => self.on_floor_verified(proof, fact),
+                None => self.reject("the floor's certificate does not verify"),
+            },
         }
+    }
+
+    fn cancel_walk(&mut self) {
+        if let Some(walk) = self.walk.take() {
+            self.cancel_request(Key::Records {
+                before: walk.before,
+            });
+            self.metrics.history_wait_seconds.set(0);
+        }
+    }
+
+    pub(super) fn cancel_history(&mut self) {
+        self.cancel_walk();
+        if let Some(after) = self.proof_after.take() {
+            self.cancel_request(Key::Proofs { after: Some(after) });
+        }
+        self.last_ask = None;
     }
 
     /// Connects the newest unconnected L-QC's history by walking records backward from it, and
     /// asks peers for a proof when consensus has been quiet.
     pub(super) fn drive_walk(&mut self) {
+        let now = self.context.current();
         let index = self.proofs.index();
         // The newest unconnected L-QC is the target; a newer one, or a prune or floor that
         // dropped the old target, replaces the walk in progress. A floor being installed is
@@ -460,45 +490,67 @@ where
             .unconnected()
             .map(|(_, entry)| entry.history)
             .find(|history| Some(*history) != installing);
-        match target {
-            Some(target) if self.walk.is_none_or(|walk| walk.target != target) => {
+        if self.walk.as_ref().map(|walk| walk.target) != target {
+            self.cancel_walk();
+            if let Some(target) = target {
                 self.metrics.walks.inc();
                 self.walk = Some(Walk {
                     target,
                     before: target,
-                    pruned: 0,
+                    since: now,
                 });
             }
-            Some(_) => {}
-            None => self.walk = None,
         }
-        let mut fetch = None;
         if let Some(walk) = &mut self.walk {
-            // Step over the records stored since the last turn.
+            let index = self.proofs.index();
+            let old = walk.before;
             while let Some(entry) = index.record(&walk.before) {
                 if walk.before == entry.parent {
                     break;
                 }
                 walk.before = entry.parent;
             }
-            // Connection is reported when the record linking it is stored.
-            if index.ordinal(&walk.before).is_none() {
-                fetch = Some(walk.before);
+            let before = walk.before;
+            let missing = index.ordinal(&before).is_none();
+            let moved = old != before || !missing;
+            if moved {
+                walk.since = now;
+            }
+            let seconds = now.duration_since(walk.since).unwrap_or_default().as_secs();
+            let wait = i64::try_from(seconds).unwrap_or(i64::MAX);
+            if self.metrics.history_wait_seconds.get() != wait {
+                self.metrics.history_wait_seconds.set(wait);
+            }
+            if moved {
+                self.cancel_request(Key::Records { before: old });
+            }
+            if missing {
+                self.issue(Key::Records { before }, 0);
             }
         }
-        if let Some(before) = fetch {
-            self.issue(Key::Records { before }, 0);
+        let history = self.order.cut().history();
+        if let Some(after) = self.proof_after
+            && after != history
+        {
+            self.cancel_request(Key::Proofs { after: Some(after) });
+            self.proof_after = None;
         }
-        let now = self.context.current();
         let quiet = now.duration_since(self.last_proof).unwrap_or_default() >= super::QUIET;
         let asked = self
             .last_ask
             .is_some_and(|asked| now.duration_since(asked).unwrap_or_default() < super::QUIET);
-        if quiet && !asked && self.order.exhausted() && self.order.window().is_empty() {
+        if quiet
+            && !asked
+            && self.proof_after.is_none()
+            && !self.verifying_proof
+            && self.order.exhausted()
+            && self.order.window().is_empty()
+        {
+            self.proof_after = Some(history);
             self.last_ask = Some(now);
             self.issue(
                 Key::Proofs {
-                    after: Some(self.order.cut().history()),
+                    after: Some(history),
                 },
                 0,
             );
@@ -517,25 +569,6 @@ where
                 stored = true;
             }
         }
-        if stored {
-            if let Some(walk) = &mut self.walk {
-                walk.pruned = 0;
-            }
-            self.metrics.beyond_retention.set(0);
-        }
         stored
-    }
-
-    /// Notes a peer reporting the walked history pruned.
-    pub(super) fn on_pruned(&mut self) {
-        let Some(walk) = &mut self.walk else {
-            return;
-        };
-        walk.pruned += 1;
-        // More reports than the faults the protocol tolerates come from at least one correct
-        // server, so the history is gone: a floor install is needed.
-        if walk.pruned > self.codec.max_faults() {
-            self.metrics.beyond_retention.set(1);
-        }
     }
 }
