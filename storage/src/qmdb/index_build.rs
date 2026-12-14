@@ -1274,7 +1274,7 @@ where
     private_bounds,
     reason = "the Rebuild supertrait is private so only QMDB can call build_index"
 )]
-pub trait IndexBuild<F: Family>: Index<Value = Location<F>> + Rebuild<F> + Sized + 'static {}
+pub trait IndexBuild<F: Family>: Rebuild<F> + 'static {}
 
 /// Replays the log into an index owned by initialization. Implementations must drop all log
 /// clones before returning, including on error.

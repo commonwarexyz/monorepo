@@ -18,7 +18,7 @@ pub use crate::qmdb::operation::{APPEND_CONTEXT, COMMIT_CONTEXT};
 /// variable does not. A single blanket `impl Write for Operation<F, V>` dispatches here, while
 /// the two impls of this trait (on FixedEncoding and VariableEncoding) live on different Self
 /// types and therefore do not overlap.
-pub trait OperationCodec: ValueEncoding + Sized {
+pub trait OperationCodec: ValueEncoding {
     type ReadCfg: Clone + Send + Sync + 'static;
 
     fn write_operation<F: Family>(op: &Operation<F, Self>, buf: &mut impl BufMut);
