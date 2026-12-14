@@ -54,9 +54,9 @@ pub use ids::{BatchId, Cursor, EffectId};
 pub(crate) use outbox::{Discharge, DischargeKind, OutboxEntry};
 pub(crate) use snapshot::Snapshot;
 pub use snapshot::SnapshotReason;
-pub(crate) use state::DurableState;
+pub(crate) use state::{DurableState, OrdinaryCarry, ProducedCarry};
 
 /// Durable event and snapshot schema version.
 ///
 /// This version is independent of the network wire version.
-pub(crate) const DURABILITY_SCHEMA_VERSION: u8 = 0;
+pub(crate) const DURABILITY_SCHEMA_VERSION: u8 = 1;

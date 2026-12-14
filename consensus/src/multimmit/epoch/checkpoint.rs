@@ -33,6 +33,7 @@ use std::{collections::HashSet, sync::Arc};
 const CHECKPOINT_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_EPOCH_CHECKPOINT";
 
 /// Domain separator for epoch signing-authority owner commitments.
+#[cfg(not(target_arch = "wasm32"))]
 const AUTHORITY_OWNER_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_SIGNING_AUTHORITY";
 
 /// Version byte leading every encoded [`Checkpoint`].
@@ -69,7 +70,8 @@ impl CheckpointConfig {
 /// - `checkpoint` is `None` while opening (before predecessor selection is fixed) and
 ///   `Some(checkpoint.digest::<H>())` once active (root, adopted, or resumed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AuthorityBinding<D: Digest> {
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct AuthorityBinding<D: Digest> {
     /// Epoch-owner commitment, invariant from opening through adoption or resume.
     pub owner: D,
     /// Active checkpoint commitment once predecessor selection is fixed, or `None` while opening.
@@ -436,7 +438,8 @@ impl<D: Digest> Protocol<D> {
     /// Computes the stable signing-authority binding for this protocol and scheme.
     ///
     /// Returns `Err(Error::Configuration)` if `scheme` does not match `self`.
-    pub fn authority_binding<H: Hasher<Digest = D>, S: Scheme>(
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn authority_binding<H: Hasher<Digest = D>, S: Scheme>(
         &self,
         scheme: &Generic<S>,
     ) -> Result<AuthorityBinding<D>, Error> {

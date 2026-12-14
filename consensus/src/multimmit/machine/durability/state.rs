@@ -1,12 +1,19 @@
 //! The durable state at one journal cursor.
 
-use super::{Cursor, EffectId, OutboxEntry, Publication, Retained, SignEffect, SignRequest};
+use super::{
+    Cursor, DischargeKind, EffectId, OutboxEntry, Publication, Retained, SignEffect, SignRequest,
+};
 use crate::{
     Viewable,
     multimmit::{
+        algebra::FinalTips,
+        config::Profile,
         machine::job::Generation,
         scheme::Scheme,
-        types::{Artifact, ArtifactId, BlockRef, ChainId, ViewProof},
+        types::{
+            Artifact, ArtifactId, BlockRef, ChainId, SignedTransactionBlock,
+            TransactionBlockHeader, ViewProof,
+        },
     },
     types::{Height, View},
 };
@@ -30,6 +37,188 @@ pub(crate) enum Holder {
     Outbox,
     /// A reserved signing request.
     SigningReservation,
+}
+
+/// One current-epoch ordinary producer block retained in the durable carry ledger.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProducedCarry<S: Scheme, D: Digest> {
+    /// Reserved in this epoch without a current-epoch native signature recorded.
+    ///
+    /// Covers both unsigned native reservations (finished at seal) and carried headers
+    /// (`origin().is_some()`, whose original native envelope remains in `Protocol::import`).
+    Reserved(TransactionBlockHeader<D>),
+    /// Native block (`origin().is_none()`) signed in this epoch, keeping the exact original
+    /// producer envelope.
+    Signed(SignedTransactionBlock<S, D>),
+}
+
+impl<S: Scheme, D: Digest> ProducedCarry<S, D> {
+    /// Returns the committed block header.
+    pub(crate) const fn header(&self) -> &TransactionBlockHeader<D> {
+        match self {
+            Self::Reserved(header) => header,
+            Self::Signed(block) => block.header(),
+        }
+    }
+
+    /// Returns the exact original native signed block, if recorded in this epoch.
+    pub(crate) const fn signed(&self) -> Option<&SignedTransactionBlock<S, D>> {
+        match self {
+            Self::Reserved(_) => None,
+            Self::Signed(block) => Some(block),
+        }
+    }
+}
+
+/// Current-epoch ordinary choices retained above the durable safe ordered floor.
+///
+/// Populated only for validators in finite epochs (`closing_view().is_some()`), excluding payment
+/// chains. Entries at or below the durable `signing_floor` L-QC's finalized tips are trimmed
+/// because every closing candidate's frozen tips dominate those heights.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OrdinaryCarry<S: Scheme, D: Digest> {
+    /// Ordinary DA vote choices above the safe ordered floor, grouped by chain.
+    /// Each entry stores `header.digest::<H>()`, matching `Sealed::choices`.
+    pub(in crate::multimmit::machine) choices: BTreeMap<ChainId, BTreeMap<Height, D>>,
+    /// Ordinary producer reservations and native signed envelopes above the safe ordered floor,
+    /// for this validator's own chain, keyed by height.
+    pub(in crate::multimmit::machine) produced: BTreeMap<Height, ProducedCarry<S, D>>,
+}
+
+impl<S: Scheme, D: Digest> Default for OrdinaryCarry<S, D> {
+    fn default() -> Self {
+        Self {
+            choices: BTreeMap::new(),
+            produced: BTreeMap::new(),
+        }
+    }
+}
+
+impl<S: Scheme, D: Digest> OrdinaryCarry<S, D> {
+    /// Returns whether no ordinary DA or producer choices are retained.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.choices.is_empty() && self.produced.is_empty()
+    }
+
+    /// Iterates every current-epoch ordinary DA choice as `((chain, height), header_digest)`.
+    pub(crate) fn choices(&self) -> impl Iterator<Item = ((ChainId, Height), D)> + '_ {
+        self.choices.iter().flat_map(|(&chain, heights)| {
+            heights
+                .iter()
+                .map(move |(&height, &digest)| ((chain, height), digest))
+        })
+    }
+
+    /// Iterates every current-epoch ordinary producer entry as `(height, &ProducedCarry)`.
+    pub(crate) fn produced(&self) -> impl Iterator<Item = (Height, &ProducedCarry<S, D>)> + '_ {
+        self.produced.iter().map(|(&height, entry)| (height, entry))
+    }
+
+    /// Returns the recorded DA choice digest at `(chain, height)`, if any.
+    pub(crate) fn choice(&self, chain: ChainId, height: Height) -> Option<D> {
+        self.choices.get(&chain)?.get(&height).copied()
+    }
+
+    /// Returns the recorded producer entry at `height`, if any.
+    pub(crate) fn produced_at(&self, height: Height) -> Option<&ProducedCarry<S, D>> {
+        self.produced.get(&height)
+    }
+
+    /// Records one ordinary DA vote choice, rejecting any conflicting digest without mutating
+    /// existing state.
+    pub(in crate::multimmit::machine) fn record_choice(
+        &mut self,
+        chain: ChainId,
+        height: Height,
+        digest: D,
+    ) -> bool {
+        if let Some(existing) = self
+            .choices
+            .get(&chain)
+            .and_then(|heights| heights.get(&height))
+        {
+            return *existing == digest;
+        }
+        self.choices
+            .entry(chain)
+            .or_default()
+            .insert(height, digest);
+        true
+    }
+
+    /// Records one ordinary producer reservation, rejecting any conflicting header at the height.
+    pub(in crate::multimmit::machine) fn record_produced(
+        &mut self,
+        header: TransactionBlockHeader<D>,
+    ) -> bool {
+        let height = header.height();
+        match self.produced.get(&height) {
+            Some(existing) => existing.header() == &header,
+            None => {
+                self.produced
+                    .insert(height, ProducedCarry::Reserved(header));
+                true
+            }
+        }
+    }
+
+    /// Upgrades a native producer reservation to its exact signed envelope.
+    ///
+    /// Carried headers (`origin().is_some()`) stay `Reserved` so the original native envelope from
+    /// `Protocol::import` is preserved on repeated carry.
+    pub(in crate::multimmit::machine) fn record_signed(
+        &mut self,
+        block: SignedTransactionBlock<S, D>,
+    ) -> bool {
+        let height = block.header().height();
+        let Some(entry) = self.produced.get_mut(&height) else {
+            return false;
+        };
+        if entry.header() != block.header() {
+            return false;
+        }
+        if block.header().context().origin().is_some() {
+            return matches!(entry, ProducedCarry::Reserved(_));
+        }
+        match entry {
+            ProducedCarry::Reserved(_) => {
+                *entry = ProducedCarry::Signed(block);
+                true
+            }
+            ProducedCarry::Signed(existing) => existing == &block,
+        }
+    }
+
+    /// Drops every entry at or below `safe_ordered` in O(log L) per chain.
+    pub(in crate::multimmit::machine) fn trim(
+        &mut self,
+        safe_ordered: &[Height],
+        own_chain: Option<ChainId>,
+    ) {
+        self.choices.retain(|chain, heights| {
+            let Some(&floor) = safe_ordered.get(chain.index()) else {
+                return false;
+            };
+            match floor.get().checked_add(1) {
+                Some(next) => {
+                    *heights = heights.split_off(&Height::new(next));
+                }
+                None => heights.clear(),
+            }
+            !heights.is_empty()
+        });
+        if let Some(floor) = own_chain
+            .and_then(|chain| safe_ordered.get(chain.index()))
+            .copied()
+        {
+            match floor.get().checked_add(1) {
+                Some(next) => {
+                    self.produced = self.produced.split_off(&Height::new(next));
+                }
+                None => self.produced.clear(),
+            }
+        }
+    }
 }
 
 /// The acknowledged protocol state, retained artifacts, and outstanding effects.
@@ -74,11 +263,20 @@ pub(crate) struct DurableState<S: Scheme, D: Digest> {
     pub(in crate::multimmit::machine) forwarded_nullifications: BTreeMap<View, Arc<Artifact<S, D>>>,
     /// The certificate each view was exited with.
     pub(in crate::multimmit::machine) exits: BTreeMap<View, Arc<Artifact<S, D>>>,
+    /// True while this state belongs exclusively to successor-epoch opening consensus before
+    /// predecessor adoption and any data-plane activity.
+    pub(in crate::multimmit::machine) opening_only: bool,
+    /// Durable current-epoch ordinary choices above the safe ordered floor.
+    pub(in crate::multimmit::machine) carry: OrdinaryCarry<S, D>,
 }
 
 impl<S: Scheme, D: Digest> DurableState<S, D> {
     /// Creates the state of a fresh node at view one, certified at `certified_tips`.
-    pub(crate) fn new(certified_tips: Vec<BlockRef<D>>, produced_height: Height) -> Self {
+    pub(crate) fn new(
+        certified_tips: Vec<BlockRef<D>>,
+        produced_height: Height,
+        opening_only: bool,
+    ) -> Self {
         let da_safety_heights = certified_tips.iter().map(BlockRef::height).collect();
         Self {
             view: View::new(1),
@@ -98,7 +296,96 @@ impl<S: Scheme, D: Digest> DurableState<S, D> {
             forwarded_vqcs: BTreeMap::new(),
             forwarded_nullifications: BTreeMap::new(),
             exits: BTreeMap::new(),
+            opening_only,
+            carry: OrdinaryCarry::default(),
         }
+    }
+
+    /// Returns whether durable state records any data-plane or producer activity.
+    ///
+    /// Opening consensus forbids DA voting, DA certification, and block production, so an
+    /// opening-only snapshot must return `false`.
+    pub(crate) fn has_data_activity(&self) -> bool {
+        if self.produced_blocks != 0 || !self.carry.is_empty() {
+            return true;
+        }
+        if self.local.values().any(|artifact| {
+            matches!(
+                artifact.as_ref(),
+                Artifact::TransactionBlock(_) | Artifact::DaVote(_) | Artifact::DaCertificate(_)
+            )
+        }) {
+            return true;
+        }
+        if self.sign_requests().any(|request| {
+            matches!(
+                request,
+                SignRequest::TransactionBlock(_) | SignRequest::DaVote(_)
+            )
+        }) {
+            return true;
+        }
+        self.outbox.values().any(|entry| {
+            entry.discharges().iter().any(|discharge| {
+                matches!(
+                    discharge.until(),
+                    DischargeKind::BlockCertifiedAtLeast { .. }
+                        | DischargeKind::VoteCertifiedAtLeast { .. }
+                        | DischargeKind::CertificateSupersededAbove { .. }
+                )
+            }) || entry.publication().artifacts().any(|artifact| {
+                matches!(
+                    artifact.as_ref(),
+                    Artifact::TransactionBlock(_)
+                        | Artifact::DaVote(_)
+                        | Artifact::DaCertificate(_)
+                )
+            })
+        })
+    }
+
+    /// Derives each chain's durable safe ordered height from `signing_floor` and `profile`.
+    ///
+    /// Returns `None` if a finite-epoch `signing_floor` L-QC fails final-tip extraction, names a
+    /// different predecessor than the adopted epoch, or falls below `profile`'s genesis tips.
+    /// Open-ended epochs, observers, and opening states return the genesis tip heights directly
+    /// without inspecting `signing_floor`.
+    pub(crate) fn safe_ordered_heights<H: Hasher<Digest = D>>(
+        &self,
+        profile: &Profile<D>,
+    ) -> Option<Vec<Height>> {
+        let genesis: Vec<Height> = profile
+            .protocol()
+            .genesis()
+            .tips()
+            .iter()
+            .map(BlockRef::height)
+            .collect();
+        if self.opening_only || profile.protocol().opening() || profile.carry_horizon().is_none() {
+            return Some(genesis);
+        }
+        let Some(floor) = self.signing_floor.as_deref() else {
+            return Some(genesis);
+        };
+        let Artifact::Lqc(certificate) = floor else {
+            return None;
+        };
+        if profile.protocol().predecessor().is_some()
+            && certificate.leader().predecessor() != profile.protocol().predecessor()
+        {
+            return None;
+        }
+        let final_tips = FinalTips::from_lqc::<H, S>(certificate, profile.codec()).ok()?;
+        let heights: Vec<Height> = final_tips.blocks().iter().map(BlockRef::height).collect();
+        if heights.len() != genesis.len()
+            || heights
+                .iter()
+                .zip(&genesis)
+                .any(|(ordered, initial)| ordered < initial)
+        {
+            return None;
+        }
+        Some(heights)
     }
 
     /// Visits every artifact, or artifact part, durable state retains, with its holder.

@@ -659,6 +659,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         generation: Generation,
         finalized: &[Height],
         floor: Option<&crate::multimmit::types::Artifact<S, D>>,
+        carry_limit: Option<Height>,
     ) -> Result<(), ChainError> {
         let Some(chain) = self.producer.as_ref().map(|producer| producer.chain) else {
             return Ok(());
@@ -691,6 +692,9 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         if next.saturating_sub(certified.get()) > window {
             return Ok(());
         }
+        if carry_limit.is_some_and(|limit| next > limit.get()) {
+            return Ok(());
+        }
         let reference =
             if payment && (self.config.successor || self.config.closing_view().is_some()) {
                 let Some(crate::multimmit::types::Artifact::Lqc(proof)) = floor else {
@@ -710,7 +714,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             parent,
         };
         producer.wake = false;
-        if let Some(header) = self
+        if let Some((header, _)) = self
             .imported
             .as_ref()
             .and_then(|transfer| transfer.produced.get(&(chain, Height::new(next))))

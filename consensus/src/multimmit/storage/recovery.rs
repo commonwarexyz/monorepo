@@ -16,9 +16,9 @@
 //!
 //! A node with no durable checkpoint and an empty journal starts fresh; otherwise it recovers
 //! from its newest complete checkpoint and contiguous journal suffix. A validator deployment may
-//! use the fresh path only with a never-active epoch key and a new partition prefix. The engine has
-//! no trusted-checkpoint import or external key-use registry, so it cannot distinguish a first
-//! start from storage loss under an active key.
+//! use the fresh path only with a never-active epoch key and a new partition prefix. A trusted
+//! epoch checkpoint describes public history. It cannot recover a validator's private choices
+//! after storage loss.
 
 use super::{
     JournalConfig, JournalError, SafetyJournal, SnapshotError, SnapshotStore, journal::SuffixReplay,
@@ -36,7 +36,7 @@ use crate::{
     },
 };
 use commonware_cryptography::{Digest, Hasher};
-use commonware_parallel::Strategy;
+use commonware_parallel::{Sequential, Strategy};
 use commonware_runtime::{buffer::paged::CacheRef, telemetry::traces::TracedExt as _};
 use commonware_storage::Context as StorageContext;
 use futures::{StreamExt as _, TryStreamExt as _, stream};
@@ -231,7 +231,15 @@ where
 {
     let checkpoint_interval = config.checkpoint_interval;
     let inflight_application = config.inflight_application;
-    let recovered = open_stores(context, config).await?;
+    let recovered = open_stores::<_, H, _, _>(
+        context,
+        config.profile,
+        config.partition_prefix,
+        config.scheme,
+        config.strategy,
+        config.page_cache,
+    )
+    .await?;
     // A fresh machine depends on no recovered payload, so the fence passes trivially.
     verify_recovered_payloads(
         automaton,
@@ -248,11 +256,15 @@ where
     name = "multimmit.engine.open_stores",
     level = "info",
     skip_all,
-    fields(epoch = config.profile.protocol().epoch().get().traced())
+    fields(epoch = profile.protocol().epoch().get().traced())
 )]
 async fn open_stores<E, H, S, T>(
     context: &mut E,
-    config: RecoveryConfig<'_, H, S, T>,
+    profile: Profile<H::Digest>,
+    partition_prefix: &str,
+    scheme: &Generic<S>,
+    strategy: &T,
+    page_cache: CacheRef,
 ) -> Result<Recovered<E, H, S>, OpenError>
 where
     E: CryptoRng + StorageContext,
@@ -260,23 +272,6 @@ where
     S: Scheme,
     T: Strategy,
 {
-    let RecoveryConfig {
-        profile,
-        partition_prefix,
-        scheme,
-        strategy,
-        page_cache,
-        ..
-    } = config;
-    if profile.codec().closing_view().is_some() || profile.codec().successor {
-        crate::multimmit::epoch::seal::bind::<_, H, S>(
-            context.child("seal"),
-            partition_prefix,
-            profile.protocol(),
-            scheme,
-        )
-        .await?;
-    }
     let partitions = partitions(partition_prefix);
     let (checkpoints, checkpoint) = SnapshotStore::open(
         context.child("checkpoints"),
@@ -286,23 +281,11 @@ where
     )
     .instrument(info_span!("multimmit.engine.open_stores.checkpoint"))
     .await?;
-    // Opening consensus cannot make DA choices. Its checkpoint may still carry
-    // a different candidate's starting tips. Rebuild from the retained signing
-    // journal when selection changes that base.
-    let checkpoint = checkpoint.filter(|snapshot| {
-        let protocol = profile.protocol();
-        !protocol.codec_config().successor
-            || snapshot.certified_tips() == protocol.genesis().tips()
-            || snapshot
-                .local_artifacts()
-                .values()
-                .any(|artifact| matches!(artifact.as_ref(), Artifact::DaCertificate(_)))
-    });
     let has_checkpoint = checkpoint.is_some();
     let covered = checkpoint.as_ref().map_or(Cursor::zero(), Snapshot::cursor);
     let mut suffix =
         open_journal::<_, H, S>(context, &profile, partitions.journal, page_cache, covered).await?;
-    let restored = replay_journal(&mut suffix, profile, checkpoint).await?;
+    let restored = replay_journal::<_, H, S>(&mut suffix, profile, checkpoint).await?;
     let suffix_section = suffix.suffix_section();
     let journal = suffix.finish()?;
     if restored.replayed.is_some() {
@@ -344,9 +327,43 @@ where
 /// The machine rebuilt from the checkpoint and journal suffix.
 struct Restored<H: Hasher, S: Scheme> {
     /// The fresh or restored protocol owner.
-    core: CoreState<H, S>,
+    pub(crate) core: CoreState<H, S>,
     /// Journal events replayed after the checkpoint, or `None` for a fresh start.
-    replayed: Option<u64>,
+    pub(crate) replayed: Option<u64>,
+}
+
+/// Recover the same verified, acknowledged cut as startup, without launching the engine.
+/// An unused signing partition has no private history to export.
+pub(crate) async fn load_final_snapshot<E, H, S>(
+    context: &mut E,
+    profile: Profile<H::Digest>,
+    partition_prefix: &str,
+    scheme: &Generic<S>,
+    page_cache: CacheRef,
+) -> Result<Option<Snapshot<S, H::Digest>>, OpenError>
+where
+    E: CryptoRng + StorageContext,
+    H: Hasher,
+    S: Scheme,
+{
+    let restored = open_stores::<_, H, _, _>(
+        context,
+        profile,
+        partition_prefix,
+        scheme,
+        &Sequential,
+        page_cache,
+    )
+    .await?;
+    if restored.replayed.is_none() {
+        return Ok(None);
+    }
+    restored
+        .core
+        .machine()
+        .checkpoint_cut()
+        .map(Some)
+        .ok_or(OpenError::NoCheckpointCut)
 }
 
 /// Streams the journal suffix into the machine restored from `checkpoint`.
@@ -370,6 +387,9 @@ where
         events = Empty,
     );
     async {
+        let checkpoint = checkpoint
+            .map(|snapshot| snapshot.rebase_opening::<H>(&profile))
+            .transpose()?;
         let mut next = suffix.next().await?;
         if next.is_none() && checkpoint.is_none() {
             return Ok(Restored {
@@ -833,3 +853,6 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+mod carry_tests;

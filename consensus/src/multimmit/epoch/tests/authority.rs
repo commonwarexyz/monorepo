@@ -1,0 +1,1450 @@
+use super::*;
+use crate::multimmit::{
+    Config as EngineConfig, Engine, OpenError,
+    epoch::seal::{AuthorityRecord, SealState, authority_partition, frozen_digest},
+    machine::{
+        BatchId, Change, Cursor, DomainEvent, DurableEffect, EffectId, Generation, PersistJob,
+        SignRequest,
+    },
+    mocks::MockApplication,
+    scheme::Generic,
+    storage::{JournalConfig, SafetyJournal, partitions},
+    types::Artifact,
+};
+use commonware_codec::Decode;
+use commonware_cryptography::{Crc32, ed25519};
+use commonware_p2p::utils::mocks::NoopBlocker;
+use commonware_runtime::{
+    Blob as _, Storage as _, WriteOptions,
+    mocks::{RecordingContext, WriteFaultContext, WriteFaults},
+};
+use commonware_storage::metadata::{self, Metadata};
+use commonware_utils::sequence::Unit;
+use std::num::NonZeroUsize;
+
+fn page_cache() -> CacheRef {
+    CacheRef::new(paged::page_size(4_096), NZUsize!(8))
+}
+
+fn default_limits() -> SealLimits {
+    SealLimits::new(NZUsize!(16), NZUsize!(64), NZUsize!(64 * 1024))
+}
+
+fn seal_config<'a, S: Fixture>(
+    prefix: &'a str,
+    protocol: &'a Protocol<D>,
+    scheme: &'a Generic<S>,
+) -> SealConfig<'a, Sha256, S> {
+    SealConfig {
+        prefix,
+        protocol,
+        scheme,
+        tuning: Tuning::default(),
+        page_cache: page_cache(),
+        max_choices: NZUsize!(8),
+        max_bytes: NZUsize!(64 * 1024),
+    }
+}
+
+fn ordinary_committee<S: Fixture>(
+    epoch: u64,
+    participants: u32,
+    producers: Vec<Participant>,
+) -> Committee<S> {
+    let mut c = Committee::<S>::builder(epoch, participants)
+        .producers(producers)
+        .limits(PathLimits::new(0, 0).with_pipeline_window(4).unwrap())
+        .build();
+    let genesis = c.config.genesis().clone();
+    let parameters = c
+        .config
+        .parameters()
+        .as_ref()
+        .clone()
+        .with_closing_view::<S, D>(NonZeroU64::new(5).unwrap())
+        .unwrap();
+    configure(
+        &mut c,
+        Protocol::from_parameters(Arc::new(parameters), genesis).unwrap(),
+    );
+    c
+}
+
+fn close_ordinary_at_tips<S: Fixture>(
+    c: &Committee<S>,
+    frozen: Vec<BlockRef<D>>,
+) -> Arc<Candidate<D>> {
+    let genesis = c.config.genesis();
+    let block = LeaderBlock::closing::<Sha256>(
+        Round::new(c.config.epoch(), View::new(5)),
+        genesis.vqc(),
+        c.codec().successor.then_some(genesis.vqc()),
+        TipRecord::at_tips(genesis_history::<Sha256>(genesis), frozen).unwrap(),
+        c.codec(),
+    )
+    .unwrap();
+    let q = quorum(c, block, &vec![empty_report(c); c.codec().view_quorum()]);
+    Candidate::verify::<Sha256, _>(&c.config, &c.verifier, &q, &mut test_rng(), &Sequential)
+        .unwrap()
+        .finish()
+        .unwrap()
+}
+
+fn adopt_successor<S: Fixture>(
+    c: &mut Committee<S>,
+    sources: &[Option<ChainId>],
+    ending: Arc<Candidate<D>>,
+) -> (Protocol<D>, Protocol<D>) {
+    adopt_successor_with_prior(c, sources, PriorParticipation::ImmediatePredecessor, ending)
+}
+
+fn adopt_successor_with_prior<S: Fixture>(
+    c: &mut Committee<S>,
+    sources: &[Option<ChainId>],
+    prior: PriorParticipation,
+    ending: Arc<Candidate<D>>,
+) -> (Protocol<D>, Protocol<D>) {
+    let opening = c
+        .config
+        .clone()
+        .open_successor(sources, prior, &[ending], |_| true)
+        .unwrap();
+    configure(c, opening.clone());
+    let proof = quorum(c, leader(c, 1), &[]);
+    let selected =
+        Selected::verify::<Sha256, _>(&c.config, &c.verifier, &proof, &mut test_rng(), &Sequential)
+            .unwrap();
+    let active = opening.clone().adopt(&selected).unwrap();
+    configure(c, active.clone());
+    (opening, active)
+}
+
+async fn write_journal_changes<S: Fixture>(
+    context: &deterministic::Context,
+    prefix: &str,
+    committee: &Committee<S>,
+    me: usize,
+    changes: Vec<Change<S, D>>,
+) -> Cursor {
+    let profile = Profile::new::<S>(
+        committee.config.clone(),
+        Role::Validator(Participant::from_usize(me)),
+        Tuning::default(),
+    )
+    .unwrap();
+    let cfg = JournalConfig::from_profile(&profile, partitions(prefix).journal, page_cache());
+    let mut replay = SafetyJournal::<_, S, D>::open(context.child("jopen"), cfg, Cursor::zero())
+        .await
+        .unwrap();
+    let mut cursor = Cursor::zero();
+    while let Some(rec) = replay.next().await.unwrap() {
+        cursor = rec.end_cursor();
+    }
+    let mut journal = replay.finish().unwrap();
+    let epoch = committee.config.epoch();
+    for (idx, change) in changes.into_iter().enumerate() {
+        let next = Cursor::new(cursor.get() + 1);
+        let event = DomainEvent::new(epoch, next, change);
+        let job = PersistJob::new(
+            BatchId::new(next.get()),
+            Generation::new((idx as u64) + 1),
+            cursor,
+            vec![event],
+            true,
+        );
+        let (next_journal, completion, sync) = journal.start_persist(&job).await.unwrap();
+        sync.await.unwrap();
+        cursor = completion.cursor();
+        journal = next_journal;
+    }
+    cursor
+}
+
+fn engine_config<S: Fixture>(
+    committee: &Committee<S>,
+    me: Option<usize>,
+    protocol: Protocol<D>,
+    prefix: &str,
+) -> EngineConfig<
+    Sha256,
+    S,
+    MockApplication,
+    MockApplication,
+    RecordingReporter<S, D>,
+    Sequential,
+    Sequential,
+    NoopBlocker<ed25519::PublicKey>,
+> {
+    let app = MockApplication::new();
+    EngineConfig {
+        scheme: me.map_or_else(
+            || committee.verifier.clone(),
+            |i| committee.signers[i].clone(),
+        ),
+        protocol,
+        tuning: Tuning::default(),
+        automaton: app.clone(),
+        relay: app,
+        reporter: RecordingReporter::default(),
+        strategy: Sequential,
+        critical_strategy: Sequential,
+        blocker: NoopBlocker::default(),
+        partition_prefix: prefix.to_owned(),
+        page_cache: page_cache(),
+        mailbox_size: NZUsize!(32),
+    }
+}
+
+async fn write_raw_metadata_blob(
+    context: &deterministic::Context,
+    partition: &str,
+    version: u64,
+    value_bytes: &[u8],
+) {
+    let mut payload = Vec::with_capacity(8 + value_bytes.len() + 4);
+    payload.extend_from_slice(&version.to_be_bytes());
+    payload.extend_from_slice(value_bytes);
+    let checksum = Crc32::checksum(&payload);
+    payload.extend_from_slice(&checksum.to_be_bytes());
+    for name in [b"left".as_slice(), b"right".as_slice()] {
+        let (blob, _) = context.open(partition, name).await.unwrap();
+        blob.resize(0).await.unwrap();
+        blob.write_at(0, payload.clone(), WriteOptions::SYNC)
+            .await
+            .unwrap();
+    }
+}
+
+/// Restarting after durable import hydrates the protocol automatically without predecessor access
+/// or re-calling `Protocol::import`, and a brand-new validator needs no prior key or import.
+#[test]
+fn crash_restart_after_import_hydrates_without_predecessor_access() {
+    deterministic::Runner::default().start(|context| async move {
+        let old = ordinary_committee::<Old>(8, 6, vec![Participant::new(0)]);
+        let ending = close_empty_ordinary(&old);
+        let h1 = old.transaction_header(ChainId::new(0), digest(b"carry", 1));
+        let signed_h1 = old.signers[0].sign_transaction_block(h1.clone()).unwrap();
+
+        // Validator 0 produces and signs h1; validator 1 DA-votes for h1.
+        seal::bind::<_, Sha256, _>(
+            context.child("b0"),
+            "old0",
+            old.config.clone(),
+            &old.signers[0],
+            bind_limits(&old.config, &old.signers[0]),
+        )
+        .await
+        .unwrap();
+        write_journal_changes(
+            &context,
+            "old0",
+            &old,
+            0,
+            vec![
+                Change::OutboxQueued {
+                    id: EffectId::from_cursor(Cursor::new(1)),
+                    effect: Box::new(DurableEffect::sign(SignRequest::TransactionBlock(
+                        h1.clone(),
+                    ))),
+                },
+                Change::SignedArtifacts {
+                    sign: EffectId::from_cursor(Cursor::new(1)),
+                    publication: EffectId::from_cursor(Cursor::new(2)),
+                    artifacts: Arc::from([Arc::new(Artifact::TransactionBlock(signed_h1.clone()))]),
+                },
+            ],
+        )
+        .await;
+        seal::bind::<_, Sha256, _>(
+            context.child("b1"),
+            "old1",
+            old.config.clone(),
+            &old.signers[1],
+            bind_limits(&old.config, &old.signers[1]),
+        )
+        .await
+        .unwrap();
+        write_journal_changes(
+            &context,
+            "old1",
+            &old,
+            1,
+            vec![Change::OutboxQueued {
+                id: EffectId::from_cursor(Cursor::new(1)),
+                effect: Box::new(DurableEffect::sign(SignRequest::DaVote(Arc::new(
+                    signed_h1.clone(),
+                )))),
+            }],
+        )
+        .await;
+
+        let seal0 = seal::<_, Sha256, _>(
+            context.child("s0"),
+            seal_config("old0", &old.config, &old.signers[0]),
+            &ending,
+        )
+        .await
+        .unwrap();
+        let seal1 = seal::<_, Sha256, _>(
+            context.child("s1"),
+            seal_config("old1", &old.config, &old.signers[1]),
+            &ending,
+        )
+        .await
+        .unwrap();
+
+        // Epoch 9 adds a 7th brand-new validator (index 6) and adopts epoch 8.
+        let mut next = ordinary_committee::<Next>(9, 7, vec![Participant::new(0)]);
+        let fresh = ordinary_committee::<Next>(1024, 7, vec![Participant::new(0)]);
+        next.network_keys[6] = fresh.network_keys[6].clone();
+        next.identities[6] = fresh.identities[6].clone();
+        next.network_keys[..6].clone_from_slice(&old.network_keys);
+        next.identities[..6].clone_from_slice(&old.identities);
+        let base_next_params = next.config.parameters().clone();
+        let prior_ep9 =
+            PriorParticipation::with_returning(7, Epoch::new(8), [(Participant::new(6), None)])
+                .unwrap();
+        let (_opening, active) =
+            adopt_successor_with_prior(&mut next, &[Some(ChainId::new(0))], prior_ep9, ending);
+        let cp9 = Checkpoint::from_active(&active, &next.verifier).unwrap();
+        let resumed = Protocol::resume(base_next_params, cp9).unwrap();
+
+        // First Engine::open persists imported transfers atomically for returning validators.
+        let e0 = Engine::open(
+            context.child("n0_first"),
+            engine_config(
+                &next,
+                Some(0),
+                active.clone().import(&seal0).unwrap(),
+                "new0",
+            ),
+        )
+        .await
+        .unwrap();
+        drop(e0);
+        let e1 = Engine::open(
+            context.child("n1_first"),
+            engine_config(
+                &next,
+                Some(1),
+                active.clone().import(&seal1).unwrap(),
+                "new1",
+            ),
+        )
+        .await
+        .unwrap();
+        drop(e1);
+
+        // Remove all predecessor partitions so no predecessor data exists on restart.
+        for prefix in ["old0", "old1"] {
+            context
+                .remove(&partitions(prefix).journal, None)
+                .await
+                .unwrap();
+            context
+                .remove(&authority_partition(prefix), None)
+                .await
+                .unwrap();
+        }
+
+        // Crash-restart validator 0 via trusted Protocol::resume (no Candidate, no `.import`),
+        // and validator 1 via adopted protocol without `.import`.
+        let e0_restart = Engine::open(
+            context.child("n0_restart"),
+            engine_config(&next, Some(0), resumed.clone(), "new0"),
+        )
+        .await
+        .unwrap();
+        drop(e0_restart);
+        let e1_restart = Engine::open(
+            context.child("n1_restart"),
+            engine_config(&next, Some(1), active.clone(), "new1"),
+        )
+        .await
+        .unwrap();
+        drop(e1_restart);
+
+        // Confirm hydration preserves carried producer envelopes and enforces DA vote locks.
+        let hydrated0 = seal::bind::<_, Sha256, _>(
+            context.child("h0"),
+            "new0",
+            resumed,
+            &next.signers[0],
+            bind_limits(&active, &next.signers[0]),
+        )
+        .await
+        .unwrap();
+        let transferred0 = hydrated0
+            .transfer_for(next.identities[0].as_ref())
+            .unwrap()
+            .expect("hydrated producer transfer");
+        let carried = h1.carry(next.config.epoch(), ChainId::new(0)).unwrap();
+        assert_eq!(
+            transferred0
+                .produced
+                .get(&(ChainId::new(0), Height::new(1))),
+            Some(&(carried.clone(), signed_h1.encode()))
+        );
+
+        let hydrated1 = seal::bind::<_, Sha256, _>(
+            context.child("h1"),
+            "new1",
+            active.clone(),
+            &next.signers[1],
+            bind_limits(&active, &next.signers[1]),
+        )
+        .await
+        .unwrap();
+        let profile1 = Profile::new::<Next>(
+            hydrated1,
+            Role::Validator(Participant::new(1)),
+            Tuning::default(),
+        )
+        .unwrap();
+        let state1 = ChainState::<Next, D>::new(&profile1);
+        let conflict = carried.context().header(digest(b"evil", 1));
+        assert!(state1.permits_vote::<Sha256>(&carried));
+        assert!(!state1.permits_vote::<Sha256>(&conflict));
+
+        // Fresh validator 6 (never in epoch 8) opens cleanly with no import and no old key.
+        let _fresh = Engine::open(
+            context.child("fresh6"),
+            engine_config(&next, Some(6), active.clone(), "new6"),
+        )
+        .await
+        .unwrap();
+        // Observer also opens cleanly with no import and no key.
+        let _obs = Engine::open(
+            context.child("obs"),
+            engine_config(&next, None, active, "new_obs"),
+        )
+        .await
+        .unwrap();
+    });
+}
+
+/// Public keyless recovery handles absence, open partitions, deleted journals after completion,
+/// and zero metadata writes on idempotent seal retries.
+#[test]
+fn keyless_load_recovers_export_including_absence_and_deleted_journal() {
+    deterministic::Runner::default().start(|context| async move {
+        let old = ordinary_committee::<Old>(8, 6, vec![Participant::new(0)]);
+        let ending = close_empty_ordinary(&old);
+
+        // Absence: returns Ok(None) without creating any partition blobs.
+        assert_eq!(
+            Sealed::<D>::load(context.child("absent"), "never_seen", default_limits())
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            context
+                .scan(&authority_partition("never_seen"))
+                .await
+                .is_err()
+        );
+
+        // Open (unsealed) partition: returns Ok(None).
+        seal::bind::<_, Sha256, _>(
+            context.child("bind"),
+            "ep8",
+            old.config.clone(),
+            &old.signers[0],
+            bind_limits(&old.config, &old.signers[0]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            Sealed::<D>::load(context.child("open_load"), "ep8", default_limits())
+                .await
+                .unwrap(),
+            None
+        );
+
+        let h1 = old.transaction_header(ChainId::new(0), digest(b"block", 1));
+        let signed_h1 = old.signers[0].sign_transaction_block(h1.clone()).unwrap();
+        write_journal_changes(
+            &context,
+            "ep8",
+            &old,
+            0,
+            vec![
+                Change::OutboxQueued {
+                    id: EffectId::from_cursor(Cursor::new(1)),
+                    effect: Box::new(DurableEffect::sign(SignRequest::TransactionBlock(h1))),
+                },
+                Change::SignedArtifacts {
+                    sign: EffectId::from_cursor(Cursor::new(1)),
+                    publication: EffectId::from_cursor(Cursor::new(2)),
+                    artifacts: Arc::from([Arc::new(Artifact::TransactionBlock(signed_h1.clone()))]),
+                },
+            ],
+        )
+        .await;
+
+        let exported = seal::<_, Sha256, _>(
+            context.child("seal_once"),
+            seal_config("ep8", &old.config, &old.signers[0]),
+            &ending,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            exported.producers.as_slice(),
+            &[Bytes::copy_from_slice(old.identities[0].as_ref())]
+        );
+        assert_eq!(exported.signed_blocks().count(), 1);
+
+        // Delete the old safety journal completely.
+        context
+            .remove(&partitions("ep8").journal, None)
+            .await
+            .unwrap();
+
+        // Keyless recovery succeeds without the old key, protocol, or journal.
+        let loaded = Sealed::<D>::load(context.child("keyless"), "ep8", default_limits())
+            .await
+            .unwrap()
+            .expect("persisted export");
+        assert_eq!(loaded, exported);
+
+        // Idempotent seal retry after completion succeeds with deleted journal and zero writes.
+        let (recording, recordings) = RecordingContext::new(context.child("retry"));
+        let retried = seal::<_, Sha256, _>(
+            recording,
+            seal_config("ep8", &old.config, &old.signers[0]),
+            &ending,
+        )
+        .await
+        .unwrap();
+        assert_eq!(retried, exported);
+        assert!(recordings.snapshot().writes.is_empty());
+    });
+}
+
+/// Sealing permanently fences the partition before completing lost producer signatures,
+/// and recovers cleanly from a crash between Phase 1 (Fenced) and Phase 2 (Complete).
+#[test]
+fn two_phase_fencing_precedes_lost_signature_and_recovers_from_fenced_crash() {
+    deterministic::Runner::default().start(|context| async move {
+        let old = ordinary_committee::<Old>(8, 6, vec![Participant::new(0)]);
+        let ending = close_empty_ordinary(&old);
+        let h1 = old.transaction_header(ChainId::new(0), digest(b"lost_sig", 1));
+
+        // A proof from a different producer assignment must never authorize forgetting a choice.
+        let other = ordinary_committee::<Old>(8, 6, vec![Participant::new(1)]);
+        let unrelated = close_empty_ordinary(&other);
+        assert!(matches!(
+            seal::<_, Sha256, _>(
+                context.child("foreign"),
+                seal_config("lost_a", &old.config, &old.signers[0]),
+                &unrelated,
+            )
+            .await,
+            Err(OpenError::InvalidArtifact)
+        ));
+
+        // Losing the signature requires a durable fence before signing again.
+        seal::bind::<_, Sha256, _>(
+            context.child("ba"),
+            "lost_a",
+            old.config.clone(),
+            &old.signers[0],
+            bind_limits(&old.config, &old.signers[0]),
+        )
+        .await
+        .unwrap();
+        write_journal_changes(
+            &context,
+            "lost_a",
+            &old,
+            0,
+            vec![Change::OutboxQueued {
+                id: EffectId::from_cursor(Cursor::new(1)),
+                effect: Box::new(DurableEffect::sign(SignRequest::TransactionBlock(
+                    h1.clone(),
+                ))),
+            }],
+        )
+        .await;
+        let (rec_ctx, recordings) = RecordingContext::new(context.child("seal_a"));
+        let sealed_a = seal::<_, Sha256, _>(
+            rec_ctx,
+            seal_config("lost_a", &old.config, &old.signers[0]),
+            &ending,
+        )
+        .await
+        .unwrap();
+        // At least two durable writes: fencing + export commit.
+        assert!(recordings.snapshot().writes.len() >= 2);
+        let mut index = Epochs::<Sha256>::default();
+        index
+            .register(old.config.clone(), old.verifier.clone())
+            .unwrap();
+        let env = sealed_a.signed_blocks().next().unwrap().clone();
+        assert_eq!(
+            index.ordinary(env, &mut test_rng(), &Sequential).unwrap(),
+            h1
+        );
+
+        // Case B: simulate a crash right after Phase 1 (Fenced persisted, Complete not yet).
+        let cursor = write_journal_changes(
+            &context,
+            "lost_b",
+            &old,
+            0,
+            vec![Change::OutboxQueued {
+                id: EffectId::from_cursor(Cursor::new(1)),
+                effect: Box::new(DurableEffect::sign(SignRequest::TransactionBlock(
+                    h1.clone(),
+                ))),
+            }],
+        )
+        .await;
+        let store = Metadata::<_, Unit, AuthorityRecord<D>>::init(
+            context.child("seed_fence"),
+            metadata::Config {
+                partition: authority_partition("lost_b"),
+                codec_config: default_limits(),
+            },
+        )
+        .await
+        .unwrap();
+        let binding = old
+            .config
+            .authority_binding::<Sha256, _>(&old.signers[0])
+            .unwrap();
+        let frozen = frozen_digest::<Sha256>(&ending);
+        let fenced_store = store
+            .put_sync(
+                Unit,
+                AuthorityRecord {
+                    owner: binding.owner,
+                    checkpoint: binding.checkpoint,
+                    seal: SealState::Fenced {
+                        imported: None,
+                        cursor,
+                        frozen,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        drop(fenced_store);
+        // While fenced, reopening for live signing fails closed with OpenError::Sealed.
+        let reopen = seal::bind::<_, Sha256, _>(
+            context.child("reopen_fenced"),
+            "lost_b",
+            old.config.clone(),
+            &old.signers[0],
+            bind_limits(&old.config, &old.signers[0]),
+        )
+        .await;
+        assert!(matches!(reopen, Err(OpenError::Sealed)), "{reopen:?}");
+        // Keyless load reports absence until Phase 2 commits the export.
+        assert_eq!(
+            Sealed::<D>::load(context.child("load_fenced"), "lost_b", default_limits())
+                .await
+                .unwrap(),
+            None
+        );
+        // Retrying seal with a different frozen path fails closed.
+        let other_ending = close_ordinary_at_tips(&old, vec![h1.block_ref::<Sha256>()]);
+        assert!(matches!(
+            seal::<_, Sha256, _>(
+                context.child("wrong_frozen"),
+                seal_config("lost_b", &old.config, &old.signers[0]),
+                &other_ending,
+            )
+            .await,
+            Err(OpenError::InvalidArtifact)
+        ));
+        // Retrying seal with the exact matching transition completes Phase 2.
+        let completed = seal::<_, Sha256, _>(
+            context.child("finish_b"),
+            seal_config("lost_b", &old.config, &old.signers[0]),
+            &ending,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            Sealed::<D>::load(context.child("load_done"), "lost_b", default_limits())
+                .await
+                .unwrap(),
+            Some(completed)
+        );
+    });
+}
+
+/// A successor partition bound while opening (before adoption) can close and seal directly,
+/// binding adoption atomically and permanently refusing subsequent reopens.
+#[test]
+fn closure_before_adoption_seals_and_permanently_fences() {
+    deterministic::Runner::default().start(|context| async move {
+        let old = ordinary_committee::<Old>(8, 6, vec![Participant::new(0)]);
+        let ending8 = close_empty_ordinary(&old);
+        let seal8 = seal::<_, Sha256, _>(
+            context.child("s8"),
+            seal_config("cb8", &old.config, &old.signers[0]),
+            &ending8,
+        )
+        .await
+        .unwrap();
+
+        let mut next = ordinary_committee::<Next>(9, 6, vec![Participant::new(0)]);
+        next.network_keys.clone_from(&old.network_keys);
+        next.identities.clone_from(&old.identities);
+        let (opening, active) = adopt_successor(&mut next, &[Some(ChainId::new(0))], ending8);
+        let ending9 = close_empty_ordinary(&next);
+
+        // Bind epoch 9 while still opening (checkpoint = None, no import yet).
+        seal::bind::<_, Sha256, _>(
+            context.child("open9"),
+            "cb9",
+            opening.clone(),
+            &next.signers[0],
+            bind_limits(&opening, &next.signers[0]),
+        )
+        .await
+        .unwrap();
+
+        // Close before adoption: seal epoch 9 directly using the adopted protocol + seal8.
+        let seal9 = seal::<_, Sha256, _>(
+            context.child("seal9"),
+            seal_config(
+                "cb9",
+                &active.clone().import(&seal8).unwrap(),
+                &next.signers[0],
+            ),
+            &ending9,
+        )
+        .await
+        .unwrap();
+        assert_eq!(seal9.epoch(), Epoch::new(9));
+        assert!(matches!(
+            seal::bind::<_, Sha256, _>(
+                context.child("reopen9"),
+                "cb9",
+                active.clone(),
+                &next.signers[0],
+                bind_limits(&active, &next.signers[0]),
+            )
+            .await,
+            Err(OpenError::Sealed)
+        ));
+        assert_eq!(
+            Sealed::<D>::load(context.child("load9"), "cb9", default_limits())
+                .await
+                .unwrap(),
+            Some(seal9)
+        );
+    });
+}
+
+/// Preserve each original envelope across slot changes, key rotations and export retries.
+#[test]
+fn two_rotations_preserve_original_signatures_and_handle_envelope_retries() {
+    deterministic::Runner::default().start(|context| async move {
+        // Epoch 8: producers [P0, P1].
+        let ep8 = ordinary_committee::<Old>(8, 6, vec![Participant::new(0), Participant::new(1)]);
+        let end8 = close_empty_ordinary(&ep8);
+        let h1 = ep8.transaction_header(ChainId::new(0), digest(b"orig_ep8", 1));
+        let s1 = ep8.signers[0].sign_transaction_block(h1.clone()).unwrap();
+        let s1_bytes = s1.encode();
+
+        seal::bind::<_, Sha256, _>(
+            context.child("b8"),
+            "rot8",
+            ep8.config.clone(),
+            &ep8.signers[0],
+            default_limits(),
+        )
+        .await
+        .unwrap();
+        write_journal_changes(
+            &context,
+            "rot8",
+            &ep8,
+            0,
+            vec![
+                Change::OutboxQueued {
+                    id: EffectId::from_cursor(Cursor::new(1)),
+                    effect: Box::new(DurableEffect::sign(SignRequest::TransactionBlock(
+                        h1.clone(),
+                    ))),
+                },
+                Change::SignedArtifacts {
+                    sign: EffectId::from_cursor(Cursor::new(1)),
+                    publication: EffectId::from_cursor(Cursor::new(2)),
+                    artifacts: Arc::from([Arc::new(Artifact::TransactionBlock(s1))]),
+                },
+            ],
+        )
+        .await;
+        let seal8 = seal::<_, Sha256, _>(
+            context.child("s8"),
+            seal_config("rot8", &ep8.config, &ep8.signers[0]),
+            &end8,
+        )
+        .await
+        .unwrap();
+        assert_eq!(seal8.signed_blocks().collect::<Vec<_>>(), vec![&s1_bytes]);
+
+        // Epoch 9: swap producer slots to [P1, P0] (P0 moves from slot 0 to slot 1).
+        let mut ep9 =
+            ordinary_committee::<Next>(9, 6, vec![Participant::new(1), Participant::new(0)]);
+        ep9.network_keys.clone_from(&ep8.network_keys);
+        ep9.identities.clone_from(&ep8.identities);
+        let (_open9, active9) = adopt_successor(
+            &mut ep9,
+            &[Some(ChainId::new(1)), Some(ChainId::new(0))],
+            end8,
+        );
+        let end9 = close_empty_ordinary(&ep9);
+
+        // Bind epoch 9 with seal8, then record carried h1 (re-signed under ep9) + native h2.
+        seal::bind::<_, Sha256, _>(
+            context.child("b9"),
+            "rot9",
+            active9.clone().import(&seal8).unwrap(),
+            &ep9.signers[0],
+            default_limits(),
+        )
+        .await
+        .unwrap();
+        let h1_ep9 = h1.carry(Epoch::new(9), ChainId::new(1)).unwrap();
+        let s1_ep9 = ep9.signers[0]
+            .sign_transaction_block(h1_ep9.clone())
+            .unwrap();
+        let h2 = TransactionBlockHeader::new(
+            Epoch::new(9),
+            ChainId::new(1),
+            Height::new(2),
+            h1_ep9.digest::<Sha256>(),
+            digest(b"orig_ep9", 2),
+        )
+        .unwrap();
+        let s2_first = ep9.signers[0].sign_transaction_block(h2.clone()).unwrap();
+        let s2_first_bytes = s2_first.encode();
+
+        write_journal_changes(
+            &context,
+            "rot9",
+            &ep9,
+            0,
+            vec![
+                Change::OutboxQueued {
+                    id: EffectId::from_cursor(Cursor::new(1)),
+                    effect: Box::new(DurableEffect::sign(SignRequest::TransactionBlock(
+                        h1_ep9.clone(),
+                    ))),
+                },
+                Change::SignedArtifacts {
+                    sign: EffectId::from_cursor(Cursor::new(1)),
+                    publication: EffectId::from_cursor(Cursor::new(2)),
+                    artifacts: Arc::from([Arc::new(Artifact::TransactionBlock(s1_ep9))]),
+                },
+                Change::OutboxQueued {
+                    id: EffectId::from_cursor(Cursor::new(3)),
+                    effect: Box::new(DurableEffect::sign(SignRequest::TransactionBlock(
+                        h2.clone(),
+                    ))),
+                },
+                Change::SignedArtifacts {
+                    sign: EffectId::from_cursor(Cursor::new(3)),
+                    publication: EffectId::from_cursor(Cursor::new(4)),
+                    artifacts: Arc::from([Arc::new(Artifact::TransactionBlock(s2_first))]),
+                },
+            ],
+        )
+        .await;
+
+        // Sealing recovers the prior transfer from the current epoch.
+        let seal9 = seal::<_, Sha256, _>(
+            context.child("s9"),
+            seal_config("rot9", &active9, &ep9.signers[0]),
+            &end9,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            seal9.signed_blocks().collect::<Vec<_>>(),
+            vec![&s1_bytes, &s2_first_bytes]
+        );
+
+        let retried = seal::<_, Sha256, _>(
+            context.child("retry9"),
+            seal_config("rot9", &active9, &ep9.signers[0]),
+            &end9,
+        )
+        .await
+        .unwrap();
+        assert_eq!(retried, seal9);
+
+        // P2 replaces P1 at slot 0. P0 stays at slot 1.
+        let mut ep10 =
+            ordinary_committee::<Old>(10, 6, vec![Participant::new(2), Participant::new(0)]);
+        ep10.network_keys.clone_from(&ep8.network_keys);
+        ep10.identities.clone_from(&ep8.identities);
+        let (_open10, active10) = adopt_successor(&mut ep10, &[None, Some(ChainId::new(1))], end9);
+        let end10 = close_empty_ordinary(&ep10);
+        let seal10 = seal::<_, Sha256, _>(
+            context.child("s10"),
+            seal_config(
+                "rot10",
+                &active10.clone().import(&seal9).unwrap(),
+                &ep10.signers[0],
+            ),
+            &end10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            seal10.signed_blocks().collect::<Vec<_>>(),
+            vec![&s1_bytes, &s2_first_bytes]
+        );
+
+        // Verify both inherited envelopes under their original epochs via Epochs::verify_carried.
+        let mut index = Epochs::<Sha256>::default();
+        index.register(ep8.config, ep8.verifier).unwrap();
+        index.register(ep9.config, ep9.verifier).unwrap();
+        index.register(ep10.config, ep10.verifier).unwrap();
+        let h1_ep10 = h1.carry(Epoch::new(10), ChainId::new(1)).unwrap();
+        let h2_ep10 = h2.carry(Epoch::new(10), ChainId::new(1)).unwrap();
+        index
+            .verify_carried(&h1_ep10, s1_bytes, &mut test_rng(), &Sequential)
+            .unwrap();
+        index
+            .verify_carried(&h2_ep10, s2_first_bytes, &mut test_rng(), &Sequential)
+            .unwrap();
+    });
+}
+
+/// Authority identity is independent of losing candidates and proposal preference, avoids
+/// redundant metadata writes, and fails closed on every conflict class.
+#[test]
+fn authority_conflicts_losing_set_independence_and_zero_redundant_writes() {
+    deterministic::Runner::default().start(|context| async move {
+        let old = committee::<Old>(8);
+        let shorter = close(&old, 2);
+        let longer = close(&old, 3);
+        let seal8 = seal::<_, Sha256, _>(
+            context.child("s8"),
+            seal_config("conf8", &old.config, &old.signers[0]),
+            &shorter,
+        )
+        .await
+        .unwrap();
+
+        let mut next = committee::<Next>(9);
+        next.network_keys.clone_from(&old.network_keys);
+        next.identities.clone_from(&old.identities);
+        let sources = [Some(ChainId::new(0))];
+        let open_short = next
+            .config
+            .clone()
+            .open_successor(
+                &sources,
+                PriorParticipation::ImmediatePredecessor,
+                std::slice::from_ref(&shorter),
+                |_| true,
+            )
+            .unwrap();
+        let open_both = next
+            .config
+            .clone()
+            .open_successor(
+                &sources,
+                PriorParticipation::ImmediatePredecessor,
+                &[longer.clone(), shorter.clone()],
+                |_| true,
+            )
+            .unwrap();
+
+        // Opening bind writes once.
+        let (rec, writes) = RecordingContext::new(context.child("bind1"));
+        let mut next_short = next.clone();
+        configure(&mut next_short, open_short.clone());
+        seal::bind::<_, Sha256, _>(
+            rec,
+            "conf9",
+            open_short.clone(),
+            &next_short.signers[0],
+            default_limits(),
+        )
+        .await
+        .unwrap();
+        assert!(!writes.snapshot().writes.is_empty());
+
+        // Rebinding with a different preferred candidate and expanded candidate set does 0 writes.
+        let (rec, writes) = RecordingContext::new(context.child("bind2"));
+        let mut next_both = next.clone();
+        configure(&mut next_both, open_both.clone());
+        seal::bind::<_, Sha256, _>(
+            rec,
+            "conf9",
+            open_both.clone(),
+            &next_both.signers[0],
+            default_limits(),
+        )
+        .await
+        .unwrap();
+        assert!(writes.snapshot().writes.is_empty());
+
+        // Wrong validator on the same partition fails closed.
+        assert!(matches!(
+            seal::bind::<_, Sha256, _>(
+                context.child("wrong_signer"),
+                "conf9",
+                open_both.clone(),
+                &next_both.signers[1],
+                default_limits(),
+            )
+            .await,
+            Err(OpenError::InvalidArtifact)
+        ));
+
+        // Wrong remapping (`[None]` instead of `[Some(0)]`) changes owner and fails closed.
+        let wrong_map = next
+            .config
+            .clone()
+            .open_successor(
+                &[None],
+                PriorParticipation::ImmediatePredecessor,
+                std::slice::from_ref(&longer),
+                |_| true,
+            )
+            .unwrap();
+        let mut next_wrong = next.clone();
+        configure(&mut next_wrong, wrong_map.clone());
+        assert!(matches!(
+            seal::bind::<_, Sha256, _>(
+                context.child("wrong_map"),
+                "conf9",
+                wrong_map,
+                &next_wrong.signers[0],
+                default_limits(),
+            )
+            .await,
+            Err(OpenError::InvalidArtifact)
+        ));
+
+        // Adopt `longer` with missing expected transfer fails closed without mutating storage.
+        let proof_long = quorum(&next_both, leader(&next_both, 1), &[]);
+        let sel_long = Selected::verify::<Sha256, _>(
+            &next_both.config,
+            &next_both.verifier,
+            &proof_long,
+            &mut test_rng(),
+            &Sequential,
+        )
+        .unwrap();
+        let active_long = open_both.clone().adopt(&sel_long).unwrap();
+        let mut next_active = next.clone();
+        configure(&mut next_active, active_long.clone());
+        assert!(matches!(
+            seal::bind::<_, Sha256, _>(
+                context.child("missing_transfer"),
+                "conf9",
+                active_long.clone(),
+                &next_active.signers[0],
+                default_limits(),
+            )
+            .await,
+            Err(OpenError::InvalidArtifact)
+        ));
+
+        // Adopt `longer` with valid import succeeds, then idempotent retry does 0 writes.
+        seal::bind::<_, Sha256, _>(
+            context.child("adopt_ok"),
+            "conf9",
+            active_long.clone().import(&seal8).unwrap(),
+            &next_active.signers[0],
+            default_limits(),
+        )
+        .await
+        .unwrap();
+        let (rec, writes) = RecordingContext::new(context.child("adopt_retry"));
+        seal::bind::<_, Sha256, _>(
+            rec,
+            "conf9",
+            active_long.clone(),
+            &next_active.signers[0],
+            default_limits(),
+        )
+        .await
+        .unwrap();
+        assert!(writes.snapshot().writes.is_empty());
+
+        // Rollback to opening after adoption fails closed.
+        assert!(matches!(
+            seal::bind::<_, Sha256, _>(
+                context.child("rollback"),
+                "conf9",
+                open_both,
+                &next_both.signers[0],
+                default_limits(),
+            )
+            .await,
+            Err(OpenError::InvalidArtifact)
+        ));
+
+        // Mismatched selection (`shorter` instead of `longer`) fails closed.
+        let proof_short = quorum(&next_short, leader(&next_short, 1), &[]);
+        let sel_short = Selected::verify::<Sha256, _>(
+            &next_short.config,
+            &next_short.verifier,
+            &proof_short,
+            &mut test_rng(),
+            &Sequential,
+        )
+        .unwrap();
+        let active_short = open_short.adopt(&sel_short).unwrap();
+        let mut next_short_active = next.clone();
+        configure(&mut next_short_active, active_short.clone());
+        assert!(matches!(
+            seal::bind::<_, Sha256, _>(
+                context.child("mismatch_sel"),
+                "conf9",
+                active_short,
+                &next_short_active.signers[0],
+                default_limits(),
+            )
+            .await,
+            Err(OpenError::InvalidArtifact)
+        ));
+    });
+}
+
+#[test]
+fn conflicting_imports_and_unbound_journals_are_rejected() {
+    deterministic::Runner::default().start(|context| async move {
+        let ord8 = ordinary_committee::<Old>(8, 6, vec![Participant::new(0)]);
+        let end_ord8 = close_empty_ordinary(&ord8);
+        let mut ord9 = ordinary_committee::<Next>(9, 6, vec![Participant::new(0)]);
+        ord9.network_keys.clone_from(&ord8.network_keys);
+        ord9.identities.clone_from(&ord8.identities);
+        let (_o9, a9) = adopt_successor(&mut ord9, &[Some(ChainId::new(0))], end_ord8);
+        let s_a = Sealed {
+            producers: vec![Bytes::copy_from_slice(ord8.identities[0].as_ref())],
+            transfer: seal::Transfer {
+                epoch: Epoch::new(8),
+                signer: Bytes::copy_from_slice(ord8.identities[0].as_ref()),
+                choices: BTreeMap::from([((ChainId::new(0), Height::new(1)), digest(b"a", 1))]),
+                produced: BTreeMap::new(),
+            },
+        };
+        let mut s_b = s_a.clone();
+        s_b.transfer
+            .choices
+            .insert((ChainId::new(0), Height::new(1)), digest(b"b", 2));
+        seal::bind::<_, Sha256, _>(
+            context.child("imp_a"),
+            "imp9",
+            a9.clone().import(&s_a).unwrap(),
+            &ord9.signers[0],
+            default_limits(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            seal::bind::<_, Sha256, _>(
+                context.child("imp_b"),
+                "imp9",
+                a9.clone().import(&s_b).unwrap(),
+                &ord9.signers[0],
+                default_limits(),
+            )
+            .await,
+            Err(OpenError::InvalidArtifact)
+        ));
+
+        // Wrong producer identity in Sealed.producers is rejected by Protocol::import.
+        let mut wrong_prod = s_a.clone();
+        wrong_prod.producers = vec![Bytes::copy_from_slice(ord8.identities[1].as_ref())];
+        assert!(a9.import(&wrong_prod).is_err());
+
+        // Non-zero journal without an authority record fails closed on seal.
+        let h_orphan = ord8.transaction_header(ChainId::new(0), digest(b"orphan", 1));
+        let s_orphan = ord8.signers[0].sign_transaction_block(h_orphan).unwrap();
+        write_journal_changes(
+            &context,
+            "unbound_nonempty",
+            &ord8,
+            1,
+            vec![Change::OutboxQueued {
+                id: EffectId::from_cursor(Cursor::new(1)),
+                effect: Box::new(DurableEffect::sign(SignRequest::DaVote(Arc::new(s_orphan)))),
+            }],
+        )
+        .await;
+        assert!(matches!(
+            seal::<_, Sha256, _>(
+                context.child("unbound_seal"),
+                seal_config("unbound_nonempty", &ord8.config, &ord8.signers[1]),
+                &close_empty_ordinary(&ord8),
+            )
+            .await,
+            Err(OpenError::InvalidArtifact)
+        ));
+    });
+}
+
+/// Independent count and encoded-byte bounds are enforced both before storage and at decode.
+#[test]
+fn independent_count_and_byte_bounds_enforced_before_storage_and_at_decode() {
+    deterministic::Runner::default().start(|context| async move {
+        let old = ordinary_committee::<Old>(8, 6, vec![Participant::new(0), Participant::new(1)]);
+        let ending = close_empty_ordinary(&old);
+        let h0 = old.transaction_header(ChainId::new(0), digest(b"b0", 1));
+        let s0 = old.signers[0].sign_transaction_block(h0).unwrap();
+        let h1 = old.transaction_header(ChainId::new(1), digest(b"b1", 1));
+        let s1 = old.signers[1].sign_transaction_block(h1).unwrap();
+
+        seal::bind::<_, Sha256, _>(
+            context.child("b"),
+            "bnd",
+            old.config.clone(),
+            &old.signers[2],
+            default_limits(),
+        )
+        .await
+        .unwrap();
+        write_journal_changes(
+            &context,
+            "bnd",
+            &old,
+            2,
+            vec![
+                Change::OutboxQueued {
+                    id: EffectId::from_cursor(Cursor::new(1)),
+                    effect: Box::new(DurableEffect::sign(SignRequest::DaVote(Arc::new(s0)))),
+                },
+                Change::OutboxQueued {
+                    id: EffectId::from_cursor(Cursor::new(2)),
+                    effect: Box::new(DurableEffect::sign(SignRequest::DaVote(Arc::new(s1)))),
+                },
+            ],
+        )
+        .await;
+
+        // Count limit too small (1 < 2), generous byte limit -> TransferLimit before sealing.
+        assert!(matches!(
+            seal::<_, Sha256, _>(
+                context.child("too_few_choices"),
+                SealConfig {
+                    prefix: "bnd",
+                    protocol: &old.config,
+                    scheme: &old.signers[2],
+                    tuning: Tuning::default(),
+                    page_cache: page_cache(),
+                    max_choices: NZUsize!(1),
+                    max_bytes: NZUsize!(64 * 1024),
+                },
+                &ending,
+            )
+            .await,
+            Err(OpenError::TransferLimit)
+        ));
+
+        // Byte limit too small (32 bytes), generous count limit -> TransferLimit before sealing.
+        assert!(matches!(
+            seal::<_, Sha256, _>(
+                context.child("too_few_bytes"),
+                SealConfig {
+                    prefix: "bnd",
+                    protocol: &old.config,
+                    scheme: &old.signers[2],
+                    tuning: Tuning::default(),
+                    page_cache: page_cache(),
+                    max_choices: NZUsize!(16),
+                    max_bytes: NZUsize!(32),
+                },
+                &ending,
+            )
+            .await,
+            Err(OpenError::TransferLimit)
+        ));
+
+        // Partition remains open on limit failure; retrying with sufficient limits succeeds.
+        let sealed = seal::<_, Sha256, _>(
+            context.child("ok"),
+            SealConfig {
+                prefix: "bnd",
+                protocol: &old.config,
+                scheme: &old.signers[2],
+                tuning: Tuning::default(),
+                page_cache: page_cache(),
+                max_choices: NZUsize!(2),
+                max_bytes: NZUsize!(4096),
+            },
+            &ending,
+        )
+        .await
+        .unwrap();
+        let encoded = sealed.encode();
+
+        // Decode and load enforce producer count, choice count, and byte limits independently.
+        let too_few_producers = SealLimits::new(NZUsize!(1), NZUsize!(16), NZUsize!(4096));
+        let too_few_choices = SealLimits::new(NZUsize!(4), NZUsize!(1), NZUsize!(4096));
+        let too_few_bytes = SealLimits::new(
+            NZUsize!(4),
+            NZUsize!(16),
+            NonZeroUsize::new(encoded.len() - 1).unwrap(),
+        );
+        let exact = SealLimits::new(
+            NZUsize!(2),
+            NZUsize!(2),
+            NonZeroUsize::new(encoded.len()).unwrap(),
+        );
+
+        assert!(Sealed::<D>::decode_cfg(encoded.clone(), &too_few_producers).is_err());
+        assert!(Sealed::<D>::decode_cfg(encoded.clone(), &too_few_choices).is_err());
+        assert!(Sealed::<D>::decode_cfg(encoded.clone(), &too_few_bytes).is_err());
+        assert_eq!(Sealed::<D>::decode_cfg(encoded, &exact).unwrap(), sealed);
+
+        assert!(matches!(
+            Sealed::<D>::load(context.child("l_prod"), "bnd", too_few_producers).await,
+            Err(OpenError::Authority(metadata::Error::Corruption(_)))
+        ));
+        assert!(matches!(
+            Sealed::<D>::load(context.child("l_ch"), "bnd", too_few_choices).await,
+            Err(OpenError::Authority(metadata::Error::Corruption(_)))
+        ));
+        assert!(matches!(
+            Sealed::<D>::load(context.child("l_by"), "bnd", too_few_bytes).await,
+            Err(OpenError::Authority(metadata::Error::Corruption(_)))
+        ));
+        assert_eq!(
+            Sealed::<D>::load(context.child("l_ok"), "bnd", exact)
+                .await
+                .unwrap(),
+            Some(sealed)
+        );
+    });
+}
+
+/// Corrupted, truncated, unsupported-version, invalid-tag authority blobs and write faults fail
+/// closed without adopting partial state.
+#[test]
+fn corruption_truncation_version_and_write_faults_fail_closed() {
+    deterministic::Runner::default().start(|context| async move {
+        let old = ordinary_committee::<Old>(8, 6, vec![Participant::new(0)]);
+        let ending = close_empty_ordinary(&old);
+
+        // 1. Corrupt both blobs (bad checksum).
+        let part_corrupt = authority_partition("corrupt");
+        for name in [b"left".as_slice(), b"right".as_slice()] {
+            let (blob, _) = context.open(&part_corrupt, name).await.unwrap();
+            blob.write_at(0, [0xDEu8, 0xAD, 0xBE, 0xEF].repeat(8), WriteOptions::SYNC)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            seal::bind::<_, Sha256, _>(
+                context.child("c_bind"),
+                "corrupt",
+                old.config.clone(),
+                &old.signers[0],
+                default_limits(),
+            )
+            .await,
+            Err(OpenError::Authority(metadata::Error::Corruption(_)))
+        ));
+        assert!(matches!(
+            Sealed::<D>::load(context.child("c_load"), "corrupt", default_limits()).await,
+            Err(OpenError::Authority(metadata::Error::Corruption(_)))
+        ));
+
+        // 2. Truncated blobs (shorter than version + crc).
+        let part_trunc = authority_partition("trunc");
+        for name in [b"left".as_slice(), b"right".as_slice()] {
+            let (blob, _) = context.open(&part_trunc, name).await.unwrap();
+            blob.write_at(0, vec![1u8; 5], WriteOptions::SYNC)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            Sealed::<D>::load(context.child("t_load"), "trunc", default_limits()).await,
+            Err(OpenError::Authority(metadata::Error::Corruption(_)))
+        ));
+
+        // 3. Valid CRC32 wrapper with unsupported AuthorityRecord version = 2.
+        let part_ver = authority_partition("badver");
+        let mut bad_ver = vec![2u8]; // version 2
+        bad_ver.extend_from_slice(&[0u8; 40]);
+        write_raw_metadata_blob(&context, &part_ver, 1, &bad_ver).await;
+        assert!(matches!(
+            seal::bind::<_, Sha256, _>(
+                context.child("v_bind"),
+                "badver",
+                old.config.clone(),
+                &old.signers[0],
+                default_limits(),
+            )
+            .await,
+            Err(OpenError::Authority(metadata::Error::Corruption(_)))
+        ));
+
+        // 4. Valid CRC32 wrapper with valid version 1 but invalid SealState tag = 9.
+        let part_tag = authority_partition("badtag");
+        let mut bad_tag = vec![1u8]; // version 1
+        bad_tag.extend_from_slice(&[0u8; 32]); // owner
+        bad_tag.push(0); // selection = None
+        bad_tag.push(9); // invalid SealState tag
+        write_raw_metadata_blob(&context, &part_tag, 1, &bad_tag).await;
+        assert!(matches!(
+            Sealed::<D>::load(context.child("tag_load"), "badtag", default_limits()).await,
+            Err(OpenError::Authority(metadata::Error::Corruption(_)))
+        ));
+
+        // 5. Write fault during seal fails closed; once cleared, seal completes cleanly.
+        seal::bind::<_, Sha256, _>(
+            context.child("wf_bind"),
+            "wfault",
+            old.config.clone(),
+            &old.signers[0],
+            default_limits(),
+        )
+        .await
+        .unwrap();
+        let faults = WriteFaults::default();
+        faults.arm();
+        let faulty = WriteFaultContext {
+            inner: context.child("wf_seal_fail"),
+            faults: faults.clone(),
+        };
+        assert!(matches!(
+            seal::<_, Sha256, _>(
+                faulty,
+                seal_config("wfault", &old.config, &old.signers[0]),
+                &ending,
+            )
+            .await,
+            Err(OpenError::Authority(_))
+        ));
+        faults.disarm();
+        // Because the seal write failed, the partition is still open and recovers cleanly.
+        assert_eq!(
+            Sealed::<D>::load(context.child("wf_after_fail"), "wfault", default_limits())
+                .await
+                .unwrap(),
+            None
+        );
+        let sealed = seal::<_, Sha256, _>(
+            context.child("wf_retry"),
+            seal_config("wfault", &old.config, &old.signers[0]),
+            &ending,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            Sealed::<D>::load(context.child("wf_done"), "wfault", default_limits())
+                .await
+                .unwrap(),
+            Some(sealed)
+        );
+    });
+}

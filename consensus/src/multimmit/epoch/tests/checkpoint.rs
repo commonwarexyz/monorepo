@@ -46,77 +46,8 @@ fn copy_roster<A: Fixture, B: Fixture>(dst: &mut Committee<A>, src: &Committee<B
     dst.identities = src.identities[..count].to_vec();
 }
 
-fn close_no_payments<S: Fixture>(c: &Committee<S>) -> Arc<Candidate<D>> {
-    let chains = c.codec().chains();
-    let genesis = c.config.genesis();
-    let block = LeaderBlock::closing::<Sha256>(
-        Round::new(c.config.epoch(), View::new(5)),
-        genesis.vqc(),
-        c.codec().successor.then_some(genesis.vqc()),
-        TipRecord::at_tips(genesis_history::<Sha256>(genesis), genesis.tips().to_vec()).unwrap(),
-        c.codec(),
-    )
-    .unwrap();
-    let subject = DigestedLeader::new::<Sha256>(&block);
-    let body = VoteBody::for_leader(
-        subject,
-        vec![Position::new(0); chains],
-        vec![Extension::empty(); chains],
-        c.codec(),
-    )
-    .unwrap()
-    .with_reports(empty_report(c));
-    let votes: Vec<_> = c
-        .signers
-        .iter()
-        .take(c.codec().view_quorum())
-        .map(|s| s.sign_vote(body.clone()).unwrap())
-        .collect();
-    let proof = c
-        .verifier
-        .assemble_lqc::<_, Sha256, _>(&mut test_rng(), block, &votes, &Sequential)
-        .unwrap();
-    Candidate::verify::<Sha256, _>(&c.config, &c.verifier, &proof, &mut test_rng(), &Sequential)
-        .unwrap()
-        .finish()
-        .unwrap()
-}
-
 fn select_and_adopt<S: Fixture>(c: &mut Committee<S>) -> Selected<D> {
-    let chains = c.codec().chains();
-    let genesis = c.config.genesis();
-    let proposals = genesis
-        .tips()
-        .iter()
-        .map(|&tip| ChainProposal::new(tip.chain(), Anchor::Tip(tip), vec![], 0).unwrap())
-        .collect();
-    let block = LeaderBlock::with_predecessor(
-        Round::new(c.config.epoch(), View::new(1)),
-        genesis.vqc(),
-        Some(genesis.vqc()),
-        genesis_tip_commitment::<Sha256>(genesis),
-        proposals,
-        c.codec(),
-    )
-    .unwrap();
-    let subject = DigestedLeader::new::<Sha256>(&block);
-    let body = VoteBody::for_leader(
-        subject,
-        vec![Position::new(0); chains],
-        vec![Extension::empty(); chains],
-        c.codec(),
-    )
-    .unwrap();
-    let votes: Vec<_> = c
-        .signers
-        .iter()
-        .take(c.codec().view_quorum())
-        .map(|s| s.sign_vote(body.clone()).unwrap())
-        .collect();
-    let proof = c
-        .verifier
-        .assemble_lqc::<_, Sha256, _>(&mut test_rng(), block, &votes, &Sequential)
-        .unwrap();
+    let proof = quorum(c, leader(c, 1), &[]);
     let selected =
         Selected::verify::<Sha256, _>(&c.config, &c.verifier, &proof, &mut test_rng(), &Sequential)
             .unwrap();
@@ -141,6 +72,7 @@ fn open_and_adopt<S: Fixture>(
 }
 
 struct DepartedPaymentFixture {
+    e8: Committee<Old>,
     e9: Committee<Next>,
     base_e9_params: Arc<Parameters>,
     shorter: Arc<Candidate<D>>,
@@ -172,60 +104,8 @@ fn departed_payment_fixture() -> DepartedPaymentFixture {
         Protocol::from_parameters(Arc::new(p8), g8).unwrap(),
     );
 
-    let one = child(&e8, e8.config.genesis().tips()[0], 1);
-    let two = child(&e8, one.block_ref::<Sha256>(), 2);
-    let close_e8 = |supporters: usize| {
-        let block = LeaderBlock::closing::<Sha256>(
-            Round::new(e8.config.epoch(), View::new(5)),
-            e8.config.genesis().vqc(),
-            None,
-            TipRecord::at_tips(
-                genesis_history::<Sha256>(e8.config.genesis()),
-                e8.config.genesis().tips().to_vec(),
-            )
-            .unwrap(),
-            e8.codec(),
-        )
-        .unwrap();
-        let subject = DigestedLeader::new::<Sha256>(&block);
-        let votes: Vec<_> = e8
-            .signers
-            .iter()
-            .take(e8.codec().view_quorum())
-            .enumerate()
-            .map(|(i, s)| {
-                let path = [one.clone(), two.clone()];
-                let body = VoteBody::for_leader(
-                    subject,
-                    vec![Position::new(0), Position::new(0)],
-                    vec![Extension::empty(), Extension::empty()],
-                    e8.codec(),
-                )
-                .unwrap()
-                .with_reports(inherited_report::<Old>(
-                    e8.config.genesis().tips()[0],
-                    &path[..if i < supporters { 2 } else { 1 }],
-                ));
-                s.sign_vote(body).unwrap()
-            })
-            .collect();
-        let proof = e8
-            .verifier
-            .assemble_lqc::<_, Sha256, _>(&mut test_rng(), block, &votes, &Sequential)
-            .unwrap();
-        Candidate::verify::<Sha256, _>(
-            &e8.config,
-            &e8.verifier,
-            &proof,
-            &mut test_rng(),
-            &Sequential,
-        )
-        .unwrap()
-        .finish()
-        .unwrap()
-    };
-    let shorter = close_e8(2);
-    let longer = close_e8(3);
+    let shorter = close(&e8, 2);
+    let longer = close(&e8, 3);
     assert_eq!((shorter.through(), longer.through()), (1, 2));
 
     let mut e9 = ordinary_committee::<Next>(9, 6, vec![Participant::new(1)]);
@@ -246,6 +126,7 @@ fn departed_payment_fixture() -> DepartedPaymentFixture {
     configure(&mut e9, opening_9);
     let selected_9 = select_and_adopt(&mut e9);
     DepartedPaymentFixture {
+        e8,
         e9,
         base_e9_params,
         shorter,
@@ -319,7 +200,7 @@ fn resume_from_trusted_checkpoint_matches_full_replay_and_drops_orphans() {
         signers,
         verifier,
     };
-    let closing_9 = close_no_payments(&resumed_committee);
+    let closing_9 = close_empty_ordinary(&resumed_committee);
     assert_eq!(closing_9.through(), 2);
     let mut e10 = ordinary_committee::<Old>(10, 6, vec![Participant::new(1)]);
     copy_roster(&mut e10, &fx.e9, 6);
@@ -350,19 +231,37 @@ fn marshal_and_authority_bind_checkpoint_on_restart() {
             &fx.e9.network_keys,
         );
 
+        let export = seal::<_, Sha256, _>(
+            context.child("prior"),
+            SealConfig {
+                prefix: "prior",
+                protocol: &fx.e8.config,
+                scheme: &fx.e8.signers[0],
+                tuning: Tuning::default(),
+                page_cache: CacheRef::new(paged::page_size(4096), NZUsize!(8)),
+                max_choices: NZUsize!(4),
+                max_bytes: NZUsize!(65536),
+            },
+            &fx.longer,
+        )
+        .await
+        .unwrap();
+        let limits = bind_limits(&fx.e9.config, &fx.e9.signers[0]);
         seal::bind::<_, Sha256, _>(
             context.child("auth_full"),
             "auth_cp",
-            &fx.e9.config,
+            fx.e9.config.clone().import(&export).unwrap(),
             &fx.e9.signers[0],
+            limits,
         )
         .await
         .unwrap();
         seal::bind::<_, Sha256, _>(
             context.child("auth_resume"),
             "auth_cp",
-            &resumed_9,
+            resumed_9.clone(),
             &resumed_signers[0],
+            limits,
         )
         .await
         .unwrap();
@@ -370,8 +269,9 @@ fn marshal_and_authority_bind_checkpoint_on_restart() {
             seal::bind::<_, Sha256, _>(
                 context.child("auth_tampered"),
                 "auth_cp",
-                &tampered_9,
+                tampered_9.clone(),
                 &resumed_signers[0],
+                limits,
             )
             .await,
             Err(crate::multimmit::OpenError::InvalidArtifact)
@@ -703,7 +603,7 @@ fn resume_rejects_mismatched_parameters_and_suite_confusion() {
 #[test]
 fn prior_participation_fails_closed_on_missing_or_wrong_declarations() {
     let e8 = ordinary_committee::<Old>(8, 7, vec![Participant::new(0)]);
-    let end8 = close_no_payments(&e8);
+    let end8 = close_empty_ordinary(&e8);
     let mut e9 = ordinary_committee::<Old>(9, 6, vec![Participant::new(0)]);
     copy_roster(&mut e9, &e8, 6);
 
@@ -733,7 +633,7 @@ fn prior_participation_fails_closed_on_missing_or_wrong_declarations() {
         PriorParticipation::ImmediatePredecessor,
         &[end8],
     );
-    let end9 = close_no_payments(&e9);
+    let end9 = close_empty_ordinary(&e9);
 
     // Participant 6 was absent in epoch 9 and returns in epoch 10.
     let mut e10 = ordinary_committee::<Old>(10, 7, vec![Participant::new(0)]);
@@ -803,7 +703,7 @@ fn prior_participation_fails_closed_on_missing_or_wrong_declarations() {
 #[test]
 fn sealed_choices_remap_by_stable_identity_across_absence_and_slot_changes() {
     let e8 = ordinary_committee::<Old>(8, 7, vec![Participant::new(0), Participant::new(1)]);
-    let end8 = close_no_payments(&e8);
+    let end8 = close_empty_ordinary(&e8);
     let p0_block = e8.transaction_header(ChainId::new(0), digest(b"p0_retained", 1));
     let p1_block = e8.transaction_header(ChainId::new(1), digest(b"p1_retained", 1));
 
@@ -816,7 +716,7 @@ fn sealed_choices_remap_by_stable_identity_across_absence_and_slot_changes() {
         PriorParticipation::ImmediatePredecessor,
         &[end8],
     );
-    let end9 = close_no_payments(&e9);
+    let end9 = close_empty_ordinary(&e9);
 
     // Epoch 10: voter 6 returns; P2 starts fresh on slot 0, P0 continues on slot 1.
     let mut e10 = ordinary_committee::<Old>(10, 7, vec![Participant::new(2), Participant::new(0)]);
@@ -842,50 +742,29 @@ fn sealed_choices_remap_by_stable_identity_across_absence_and_slot_changes() {
         Bytes::copy_from_slice(e8.identities[1].as_ref()),
     ];
     let seal8 = Sealed {
-        epoch: Epoch::new(8),
-        signer: Bytes::copy_from_slice(e8.identities[6].as_ref()),
         producers: producers8.clone(),
-        choices: BTreeMap::from([
-            (
-                (ChainId::new(0), Height::new(1)),
-                p0_block.digest::<Sha256>(),
-            ),
-            (
-                (ChainId::new(1), Height::new(1)),
-                p1_block.digest::<Sha256>(),
-            ),
-        ]),
-        produced: BTreeMap::new(),
-        signed: BTreeMap::new(),
+        transfer: seal::Transfer {
+            epoch: Epoch::new(8),
+            signer: Bytes::copy_from_slice(e8.identities[6].as_ref()),
+            choices: BTreeMap::from([
+                (
+                    (ChainId::new(0), Height::new(1)),
+                    p0_block.digest::<Sha256>(),
+                ),
+                (
+                    (ChainId::new(1), Height::new(1)),
+                    p1_block.digest::<Sha256>(),
+                ),
+            ]),
+            produced: BTreeMap::new(),
+        },
     };
-
-    assert_eq!(
-        e10.config
-            .source_chain_for(&e10.verifier, ChainId::new(1), Epoch::new(8), &producers8)
-            .unwrap(),
-        Some(ChainId::new(0))
-    );
-    assert_eq!(
-        e10.config
-            .source_chain_for(&e10.verifier, ChainId::new(0), Epoch::new(8), &producers8)
-            .unwrap(),
-        None
-    );
 
     // Missing expected continuous producer or duplicate entry fails closed.
     for bad_producers in [
         vec![producers8[1].clone()],
         vec![producers8[0].clone(), producers8[0].clone()],
     ] {
-        assert_eq!(
-            e10.config.source_chain_for(
-                &e10.verifier,
-                ChainId::new(1),
-                Epoch::new(8),
-                &bad_producers
-            ),
-            Err(Error::Configuration)
-        );
         let mut bad_seal = seal8.clone();
         bad_seal.producers = bad_producers;
         assert_eq!(
@@ -925,7 +804,7 @@ struct CarriedChainFixture {
 /// Epoch 8 has P0 (slot 0) and P1 (slot 1); epoch 9 drops P1; epoch 10 has P0 (since=8) and P1 (since=10).
 fn carried_chain_fixture() -> CarriedChainFixture {
     let e8 = ordinary_committee::<Old>(8, 6, vec![Participant::new(0), Participant::new(1)]);
-    let end8 = close_no_payments(&e8);
+    let end8 = close_empty_ordinary(&e8);
     let orig_p0 = e8.transaction_header(ChainId::new(0), digest(b"orig_p0", 1));
     let signed_p0 = e8.signers[0]
         .sign_transaction_block(orig_p0.clone())
@@ -945,7 +824,7 @@ fn carried_chain_fixture() -> CarriedChainFixture {
         PriorParticipation::ImmediatePredecessor,
         &[end8],
     );
-    let end9 = close_no_payments(&e9);
+    let end9 = close_empty_ordinary(&e9);
 
     let mut e10 = ordinary_committee::<Old>(10, 6, vec![Participant::new(0), Participant::new(1)]);
     copy_roster(&mut e10, &e8, 6);

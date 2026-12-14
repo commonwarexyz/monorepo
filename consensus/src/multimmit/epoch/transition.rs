@@ -161,6 +161,7 @@ impl PriorParticipation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate<D: Digest> {
     epoch: Epoch,
+    pub(crate) checkpoint: D,
     id: CertificateId<D>,
     proof: Bytes,
     pub(crate) proof_limit: usize,
@@ -196,12 +197,10 @@ impl<D: Digest> Candidate<D> {
         strategy: &impl Strategy,
     ) -> Result<CandidateVerifier<H>, Error> {
         let codec = protocol.codec_config();
-        if !protocol.matches_committee(scheme)
-            || !codec.closing(proof.view())
-            || proof.leader().predecessor() != protocol.predecessor()
-        {
+        if !codec.closing(proof.view()) || proof.leader().predecessor() != protocol.predecessor() {
             return Err(Error::Configuration);
         }
+        let checkpoint = Checkpoint::from_active(protocol, scheme)?.digest::<H>();
         let votes = scheme
             .authenticated_lqc_votes::<H>(rng, proof, strategy)
             .ok_or(Error::Proof)?;
@@ -293,6 +292,7 @@ impl<D: Digest> Candidate<D> {
         Ok(CandidateVerifier {
             candidate: Self {
                 epoch: proof.epoch(),
+                checkpoint,
                 id,
                 proof: proof.encode(),
                 proof_limit,
@@ -561,7 +561,7 @@ pub struct Opening<D: Digest> {
     pub(crate) since: Arc<[Epoch]>,
     pub(crate) last_participation: Arc<[Option<Epoch>]>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) imported: Option<Arc<super::Sealed<D>>>,
+    pub(crate) imported: Option<Arc<super::seal::Transfer<D>>>,
 }
 
 impl<D: Digest> Opening<D> {
@@ -589,7 +589,7 @@ impl<D: Digest> Opening<D> {
 pub struct Adopted<D: Digest> {
     pub(crate) checkpoint: Arc<Checkpoint<D>>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) imported: Option<Arc<super::Sealed<D>>>,
+    pub(crate) imported: Option<Arc<super::seal::Transfer<D>>>,
 }
 
 impl<D: Digest> Protocol<D> {
@@ -603,6 +603,12 @@ impl<D: Digest> Protocol<D> {
             EpochState::Root => true,
             EpochState::Opening(opening) => {
                 let prior = &opening.prepared[&opening.preferred].0;
+                let previous_slots = prior
+                    .producers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, key)| (key.as_ref(), i))
+                    .collect::<BTreeMap<_, _>>();
                 let producers_match =
                     self.producers()
                         .iter()
@@ -612,11 +618,7 @@ impl<D: Digest> Protocol<D> {
                             else {
                                 return false;
                             };
-                            prior
-                                .producers
-                                .iter()
-                                .position(|p| p.as_ref() == name.as_ref())
-                                == source.map(ChainId::index)
+                            previous_slots.get(name.as_ref()).copied() == source.map(ChainId::index)
                         });
                 if !producers_match {
                     return false;
@@ -662,52 +664,6 @@ impl<D: Digest> Protocol<D> {
                     .map(Bytes::as_ref)
             }
         }
-    }
-
-    /// Maps an active ordinary `chain` back to its producer slot in `source_epoch` using
-    /// stable producer identity and uninterrupted continuity (`since <= source_epoch < active`).
-    ///
-    /// Returns:
-    /// - `Ok(None)` if `chain` is a payment chain or was not continuously produced back to
-    ///   `source_epoch`;
-    /// - `Ok(Some(old_slot))` when `source_producers[old_slot]` matches the active chain
-    ///   stable producer identity;
-    /// - `Err(Error::Configuration)` if `scheme` disagrees with `self`, `chain` is out of range,
-    ///   `source_producers` contains duplicate or empty identities, or an expected continuous
-    ///   producer is missing from `source_producers`.
-    pub fn source_chain_for<S: Scheme>(
-        &self,
-        scheme: &Generic<S>,
-        chain: ChainId,
-        source_epoch: Epoch,
-        source_producers: &[Bytes],
-    ) -> Result<Option<ChainId>, Error> {
-        if !self.matches_committee(scheme) {
-            return Err(Error::Configuration);
-        }
-        let Some(since) = self.producer_since(chain) else {
-            return Err(Error::Configuration);
-        };
-        let mut unique = HashSet::with_capacity(source_producers.len());
-        for identity in source_producers {
-            if identity.is_empty() || !unique.insert(identity.as_ref()) {
-                return Err(Error::Configuration);
-            }
-        }
-        if self.payment_chain(chain) || source_epoch < since || source_epoch >= self.epoch() {
-            return Ok(None);
-        }
-        let producer = self.producer(chain).ok_or(Error::Configuration)?;
-        let identity = scheme
-            .participants()
-            .get(usize::from(producer))
-            .ok_or(Error::Configuration)?;
-        let index = source_producers
-            .iter()
-            .position(|entry| entry.as_ref() == identity.as_ref())
-            .ok_or(Error::Configuration)?;
-        let slot = u32::try_from(index).map_err(|_| Error::Configuration)?;
-        Ok(Some(ChainId::new(slot)))
     }
 
     /// Prepare one successor execution. The first candidate is the local proposal
@@ -798,6 +754,7 @@ impl<D: Digest> Protocol<D> {
             }
             if opening.prepared.len() >= self.codec_config().participants()
                 || candidate.epoch != first.epoch
+                || candidate.checkpoint != first.checkpoint
                 || candidate.predecessor != first.predecessor
                 || candidate.frozen != first.frozen
                 || candidate.payments != first.payments
