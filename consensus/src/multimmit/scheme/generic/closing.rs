@@ -92,6 +92,8 @@ impl<S: Scheme> Generic<S> {
                     .is_some())
     }
 
+    /// Only designated votes report coverage for this leader. A conflicting
+    /// vote can name a predecessor the verifier never acquired.
     pub(super) fn check_tally_reports<H: Hasher>(
         &self,
         rng: &mut impl CryptoRng,
@@ -103,7 +105,6 @@ impl<S: Scheme> Generic<S> {
             || votes
                 .designated
                 .iter()
-                .chain(&votes.conflicting)
                 .all(|(_, body)| self.check_reports::<H>(rng, body, strategy, &mut verified))
     }
 }
