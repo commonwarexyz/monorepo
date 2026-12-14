@@ -711,7 +711,8 @@ jobs:
   # this check alongside Fast-Tests, so it still runs on pull requests.
   Slow-Tests-Gate:
     name: "Slow-Tests"
-    runs-on: ubuntu-latest
+    # Compare queue times with Fast-Tests when both gates become ready together.
+    runs-on: ubuntu-slim
     needs: Tests
     if: always()
     steps:
