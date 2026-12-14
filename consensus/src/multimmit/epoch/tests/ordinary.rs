@@ -113,7 +113,8 @@ async fn seal_isolated_epoch(
         min_view_duration: Some(Duration::from_millis(100)),
         ..ClusterOptions::new(8, 6)
     };
-    let mut old = Cluster::from_committee(&context.child("old"), options, c.clone()).await;
+    let old_context = context.child("old");
+    let mut old = Cluster::from_committee(&old_context, options, c.clone()).await;
     let reports = RecordingReporter::default();
     old.launch(LaunchSpec::new(0).reporter(reports.clone()))
         .await;
@@ -250,8 +251,8 @@ fn isolated_ordinary_producer_resumes_its_sealed_tail() {
                 .verify_carried(&other, original.clone(), &mut test_rng(), &Sequential)
                 .is_err()
         );
-        let mut new =
-            Cluster::from_committee(&context.child("new"), ClusterOptions::new(9, 6), next).await;
+        let new_context = context.child("new");
+        let mut new = Cluster::from_committee(&new_context, ClusterOptions::new(9, 6), next).await;
         let events = RecordingReporter::default();
         // Transfer the original signed envelope with the application body.
         // Every new validator checks it under the source epoch's keys.

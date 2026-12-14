@@ -154,8 +154,9 @@ async fn selected_after_departure(
         })
         .unwrap();
     configure(&mut committee, opening.clone());
+    let opening_context = context.child("opening");
     let mut cluster = Cluster::from_committee(
-        &context.child("opening"),
+        &opening_context,
         ClusterOptions::new(9, PARTICIPANTS),
         committee.clone(),
     )
@@ -224,8 +225,9 @@ async fn selected_after_departure(
 fn successor_delivery_keeps_the_departed_chains_indices_after_restart() {
     runner(797).start(|context| async move {
         let committee = selected_after_departure(&context).await;
+        let active_context = context.child("active");
         let mut cluster = Cluster::from_committee(
-            &context.child("active"),
+            &active_context,
             ClusterOptions {
                 min_view_duration: Some(Duration::from_millis(150)),
                 ..ClusterOptions::new(9, PARTICIPANTS)
@@ -296,8 +298,9 @@ fn a_late_closing_proof_opens_the_same_boundary_without_its_parent() {
             &mut committee,
             Protocol::from_parameters(Arc::new(parameters), genesis).unwrap(),
         );
+        let closing_context = context.child("closing");
         let mut cluster = Cluster::from_committee(
-            &context.child("closing"),
+            &closing_context,
             ClusterOptions::new(8, PARTICIPANTS),
             committee.clone(),
         )
