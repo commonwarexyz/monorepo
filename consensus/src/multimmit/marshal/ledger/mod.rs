@@ -113,7 +113,11 @@ pub(super) struct Read<E: Context, V: commonware_codec::CodecShared> {
 pub(super) enum Verify<D: commonware_cryptography::Digest> {
     /// A proof answering a `Proofs` request, with its leader's history record and the verdict
     /// on the peer's response.
-    Proof(D, Arc<TipRecord<D>>, oneshot::Sender<Outcome>),
+    Proof {
+        after: D,
+        record: Arc<TipRecord<D>>,
+        verdict: oneshot::Sender<Outcome>,
+    },
     /// An L-QC fetched by identifier, with the verdict on the peer's response.
     Fetched(CertificateId<D>, oneshot::Sender<Outcome>),
     /// The anchor of a floor being installed.
@@ -285,6 +289,9 @@ where
 
     /// The record walk in progress.
     walk: Option<feed::Walk<H::Digest>>,
+    /// History of the one quiet-period request. Keep it until the verifier returns.
+    proof_after: Option<H::Digest>,
+    verifying_proof: bool,
     /// When consensus last reported a proof.
     last_proof: SystemTime,
     /// When marshal last asked peers for a proof.
@@ -408,6 +415,8 @@ where
             asked: requests::Requests::new(),
             hints: vec![None; codec.chains()],
             walk: None,
+            proof_after: None,
+            verifying_proof: false,
             last_proof: now,
             last_ask: None,
             released: vec![None; codec.chains()],
@@ -518,8 +527,8 @@ where
         self.drive_dispatch()?;
         self.drive_floors()?;
         self.drive_acquire();
-        self.reassert();
         self.drive_walk();
+        self.reassert();
         self.drive_custody();
         self.drive_storage()?;
         self.drive_meta();
@@ -866,6 +875,9 @@ where
     /// Takes a block into memory and wakes whatever waits for it.
     fn on_block(&mut self, block: Block<H, B>) {
         let reference = block.reference();
+        for key in self.asked.ranges(reference) {
+            self.cancel_request(key);
+        }
         for waiter in self.waiting.remove(&reference) {
             let _ = waiter.send(Ok(Some(Arc::clone(&block))));
         }

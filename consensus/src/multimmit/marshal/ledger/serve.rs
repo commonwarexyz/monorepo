@@ -258,16 +258,21 @@ where
     /// Returns the L-QC a `Proofs` request is answered with, and its leader history.
     ///
     /// Without `after`, the strongest durable one whose history is connected; with it, the
-    /// first one whose history is `after` or descends from it.
+    /// nearest later history, falling back to the newest proof after pruning.
     fn served_proof(
         &self,
         after: Option<H::Digest>,
     ) -> Option<(CertificateId<H::Digest>, H::Digest)> {
         let index = self.proofs.index();
-        // A client asking after a history holds that history's proofs: serve a later one.
+        // If the peer is behind our pruning floor, a connected proof lets it start a
+        // record walk and discover that it needs a floor install.
         let from = match after {
-            Some(after) => index.ordinal(&after)? + 1,
-            None => 0,
+            Some(after) => match index.ordinal(&after) {
+                Some(ordinal) => Some(ordinal.checked_add(1)?),
+                None if self.meta.durable().floor.is_some() => None,
+                None => return None,
+            },
+            None => None,
         };
         // The newest durable L-QC of an ordinal's history.
         let newest = |ids: &[CertificateId<H::Digest>]| {
@@ -277,8 +282,8 @@ where
                 .max_by_key(|(_, entry)| entry.view)
                 .map(|(id, entry)| (id, entry.history))
         };
-        let mut levels = index.connected_from(from);
-        match after {
+        let mut levels = index.connected_from(from.unwrap_or(0));
+        match from {
             // The nearest proof.
             Some(_) => levels.find_map(|(_, ids)| newest(ids)),
             // The newest proof.

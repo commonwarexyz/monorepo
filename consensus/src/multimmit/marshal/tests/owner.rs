@@ -6,10 +6,11 @@ use crate::{
     multimmit::{
         actors::util::Completion,
         marshal::{
-            Bridge, Error, Key, Limits, Mailbox,
+            Bridge, Error, Key, Limits, Mailbox, OutputIndex,
             input::{Delivered, Feed, Message},
             wire,
         },
+        types::genesis_history,
     },
 };
 use commonware_actor::Feedback;
@@ -725,5 +726,207 @@ fn oversized_record_stops_the_owner_and_closes_the_reporter() {
         assert!(matches!(error, Error::Failed(_)));
         assert!(error.to_string().contains("backlog"));
         assert_eq!(mailbox.report(report), Feedback::Closed);
+    });
+}
+
+#[test]
+fn local_custody_returns_the_last_order_fetch_credit() {
+    runner(901).start(|context| async move {
+        let mut h = Harness::new(context.child("harness"), 901, 2).await;
+        let one = NZUsize!(h.limits.max_block_bytes.get() + 9);
+        h.limits.max_response_bytes = one;
+        h.limits.max_fetch_bytes = one;
+
+        h.start(1).await;
+        let a = h.script.certify([1, 0]).blocks[0][0].clone();
+        let b = h.script.certify([1, 0]).blocks[0][0].clone();
+        let node = h.mailbox(1);
+
+        h.script.prove(&node, 0);
+        h.settle(Duration::from_millis(300)).await;
+        assert_eq!(counter(&context, "ledger_fetches_total"), 1);
+        node.put_block(a.clone()).await.unwrap();
+        h.wait_progress(1, |p| p.acknowledged.get() == 1).await;
+        assert_eq!(counter(&context, "ledger_fetch_bytes"), 0);
+        h.script.prove(&node, 1);
+        h.settle(Duration::from_secs(12)).await;
+        h.start(0).await;
+        h.mailbox(0).put_block(b.clone()).await.unwrap();
+        h.settle(Duration::from_millis(1300)).await;
+        // The only peer has B but never received A.
+        assert_eq!(counter(&context, "ledger_fetches_total"), 2);
+        let delivered = h.wait_delivered(1, 2).await;
+        assert_eq!(stream(&delivered), numbered(1, &h.script.ordered()));
+        let mut bridge = h.nodes[1].as_ref().unwrap().bridge.clone();
+        let late = bridge.deliver(
+            Delivery {
+                key: Key::Blocks {
+                    head: a.reference(),
+                    len: NonZeroU16::MIN,
+                },
+                subscribers: NonEmptyVec::new(((), tracing::Span::none())),
+            },
+            wire::encode_blocks::<Sha256, TestBody>(&[a]),
+        );
+        assert_eq!(late.await.unwrap(), Outcome::Ignored);
+        assert_eq!(counter(&context, "ledger_fetch_bytes"), 0);
+    });
+}
+
+#[test]
+fn quiet_proof_requests_follow_one_history() {
+    runner(902).start(|context| async move {
+        let mut h = Harness::new(context.child("harness"), 902, 1).await;
+        h.start(0).await;
+        let node = h.mailbox(0);
+        let mut counts = Vec::new();
+        for view in 0..6 {
+            h.script.certify([1, 0]);
+            h.script.stage(&node, view).await;
+            h.script.prove(&node, view);
+            h.wait_progress(0, |p| p.acknowledged.get() == view as u64 + 1)
+                .await;
+            h.settle(Duration::from_secs(3)).await;
+            counts.push(counter(&context, "ledger_inflight_requests"));
+        }
+        assert!(
+            counts.iter().all(|n| *n <= 1),
+            "in-flight keys after each quiet period: {counts:?}"
+        );
+    });
+}
+
+#[test]
+fn an_invalid_quiet_proof_preserves_the_immediate_retry() {
+    runner(904).start(|context| async move {
+        let mut harness = Harness::new(context, 904, 1).await;
+        harness.start(0).await;
+        harness.script.certify([1, 0]);
+        let mailbox = harness.mailbox(0);
+        harness.script.stage(&mailbox, 0).await;
+        harness.settle(Duration::from_millis(2250)).await;
+        let after = genesis_history::<Sha256>(harness.script.committee.config.genesis());
+        let mut bridge = harness.nodes[0].as_ref().unwrap().bridge.clone();
+        let mut submit = |proof: &Certified| {
+            bridge.deliver(
+                Delivery {
+                    key: Key::Proofs { after: Some(after) },
+                    subscribers: NonEmptyVec::new(((), tracing::Span::none())),
+                },
+                wire::encode(&wire::Proof {
+                    lqc: Arc::clone(&proof.lqc),
+                    record: Arc::clone(&proof.history),
+                }),
+            )
+        };
+        assert_eq!(
+            submit(&harness.script.forged(0)).await.unwrap(),
+            Outcome::Invalid
+        );
+        assert!(matches!(
+            submit(&harness.script.views[0]).await.unwrap(),
+            Outcome::Resolved(_)
+        ));
+        assert_eq!(
+            stream(&harness.wait_delivered(0, 1).await),
+            numbered(1, &harness.script.ordered())
+        );
+    });
+}
+
+#[test]
+fn pruning_replies_cannot_advance_or_reset_the_current_walk() {
+    runner(905).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 905, 1).await;
+        harness.start(0).await;
+        for _ in 0..3 {
+            harness.script.certify([1, 0]);
+        }
+        let mailbox = harness.mailbox(0);
+        harness.script.prove_bare(&mailbox, 2);
+        harness.settle(Duration::from_millis(100)).await;
+        let before = harness.script.views[2].history.commitment::<Sha256>();
+        let mut bridge = harness.nodes[0].as_ref().unwrap().bridge.clone();
+        let mut pruned = || {
+            bridge.deliver(
+                Delivery {
+                    key: Key::Records { before },
+                    subscribers: NonEmptyVec::new(((), tracing::Span::none())),
+                },
+                wire::encode(&wire::Records::<D>::Pruned),
+            )
+        };
+        for _ in 0..8 {
+            assert_eq!(pruned().await.unwrap(), Outcome::Unresolved);
+        }
+        assert_eq!(counter(&context, "ledger_history_wait_seconds"), 0);
+        // Wait through reassertion. Neither a retry nor another anonymous reply
+        // is evidence that the missing record is gone or progress was made.
+        harness.settle(Duration::from_millis(6250)).await;
+        assert_eq!(pruned().await.unwrap(), Outcome::Unresolved);
+        assert_eq!(counter(&context, "ledger_history_wait_seconds"), 6);
+        let floor = harness.script.views[2].floor(harness.script.tips[3].clone());
+        harness.script.stage(&mailbox, 2).await;
+        mailbox.install_floor(floor).await.unwrap();
+        assert_eq!(pruned().await.unwrap(), Outcome::Ignored);
+        assert_eq!(counter(&context, "ledger_history_wait_seconds"), 0);
+        assert_eq!(counter(&context, "ledger_inflight_requests"), 0);
+    });
+}
+
+#[test]
+fn quiet_follower_can_recover_when_servers_pruned_its_starting_history() {
+    runner(907).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 907, 3).await;
+        for _ in 0..4 {
+            harness.script.certify([1, 0]);
+        }
+        for server in 0..2 {
+            harness.start(server).await;
+            let mailbox = harness.mailbox(server);
+            for view in 0..4 {
+                harness.script.stage(&mailbox, view).await;
+                harness.script.prove(&mailbox, view);
+            }
+            harness
+                .wait_progress(server, |p| p.acknowledged.get() == 4)
+                .await;
+            let at = OutputIndex::new(3);
+            while mailbox
+                .floor_at(at)
+                .await
+                .unwrap()
+                .is_none_or(|(index, _)| index != at)
+            {
+                harness.settle(Duration::from_millis(10)).await;
+            }
+            mailbox.prune(at).await.unwrap();
+        }
+        // Both servers have forgotten genesis. Only peer queries can supply the
+        // newer proof and start a walk from its authenticated record.
+        harness.start(2).await;
+        for _ in 0..100 {
+            harness.settle(Duration::from_millis(100)).await;
+            if counter(&context, "ledger_history_wait_seconds") >= 1 {
+                break;
+            }
+        }
+        assert!(counter(&context, "ledger_history_wait_seconds") >= 1);
+        assert!(harness.applications[2].delivered().is_empty());
+        let (_, floor) = harness
+            .mailbox(0)
+            .floor_at(OutputIndex::new(3))
+            .await
+            .unwrap()
+            .unwrap();
+        harness.mailbox(2).install_floor(floor).await.unwrap();
+        harness
+            .wait_progress(2, |p| p.acknowledged.get() == 4)
+            .await;
+        assert_eq!(counter(&context, "ledger_history_wait_seconds"), 0);
+        assert_eq!(
+            stream(&harness.applications[2].delivered()),
+            numbered(4, &harness.script.ordered()[3..])
+        );
     });
 }

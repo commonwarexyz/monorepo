@@ -48,8 +48,8 @@ pub(crate) struct Metrics {
     pub(crate) served: Counter,
     /// Record walks started to connect a proof to the delivered history.
     pub(crate) walks: Counter,
-    /// Whether peers report pruning the history marshal needs: a floor install is needed.
-    pub(crate) beyond_retention: Gauge,
+    /// Time spent waiting for the current missing history record, across peer retries.
+    pub(crate) history_wait_seconds: Gauge,
     /// Bytes of block bodies held in memory ahead of delivery.
     pub(crate) hot_bytes: BudgetMetrics,
     /// Durability cuts of the custody stream.
@@ -157,9 +157,9 @@ impl Metrics {
             invalid_responses: context.counter("invalid_responses", "Peer responses rejected"),
             served: context.counter("served", "Peer requests answered"),
             walks: context.counter("walks", "Record walks started"),
-            beyond_retention: context.gauge(
-                "beyond_retention",
-                "Whether peers pruned the history marshal needs",
+            history_wait_seconds: context.gauge(
+                "history_wait_seconds",
+                "Seconds waiting for the current missing history record",
             ),
             hot_bytes: BudgetMetrics::new(
                 context,
