@@ -15,6 +15,7 @@ no_std_packages=(
   commonware-cryptography-ml-dsa
   commonware-cryptography-ml-kem
   commonware-cryptography-slh-dsa
+  commonware-cryptography-wots-c
   commonware-math
   commonware-storage
   commonware-parallel

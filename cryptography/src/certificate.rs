@@ -400,8 +400,8 @@ pub trait Scheme: Roster {
     /// Signature emitted by individual participants.
     type Signature: Clone + Debug + Eq + Hash + Send + Sync + CodecFixed<Cfg = ()>;
 
-    /// Signs a subject, or returns `None` if the scheme cannot sign (a verifier or member
-    /// instance).
+    /// Signs a subject, or returns `None` if the scheme cannot sign (a verifier, member
+    /// instance, or exhausted stateful signer).
     fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>>;
 
     /// Verifies a single attestation against the participant material managed by the scheme.
@@ -491,6 +491,27 @@ pub trait Scheme: Roster {
     ) -> Result<Self::Certificate, AssemblyError>
     where
         I: Iterator<Item = Attestation<Self>> + Send;
+
+    /// Returns whether this scheme instance maintains monotonic signing state (such as one-time
+    /// signature slots) that callers must persist across restarts and storage pruning.
+    ///
+    /// Clones of a stateful scheme must share the same underlying signing state so concurrent
+    /// or cached clones never reuse a one-time slot. Wrappers around a potentially stateful
+    /// scheme must forward `is_stateful`, `recover_slot`, and `recover_signature`.
+    fn is_stateful(&self) -> bool {
+        false
+    }
+
+    /// Advances a stateful signer's monotonic state idempotently past a previously persisted
+    /// inclusive slot watermark during startup recovery.
+    fn recover_slot(&self, _slot: u64) {}
+
+    /// Notifies the scheme of a locally produced signature observed from durable storage or
+    /// local signing, advancing state idempotently past its slot and returning that inclusive
+    /// slot watermark if this scheme is stateful.
+    fn recover_signature(&self, _signature: &Self::Signature) -> Option<u64> {
+        None
+    }
 
     /// Returns whether per-participant fault evidence can be safely exposed.
     ///
@@ -2104,6 +2125,18 @@ mod tests {
                 non_empty![@attestations.into_iter().map(Self::inner)],
                 strategy,
             )
+        }
+
+        fn is_stateful(&self) -> bool {
+            self.inner.is_stateful()
+        }
+
+        fn recover_slot(&self, slot: u64) {
+            self.inner.recover_slot(slot);
+        }
+
+        fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {
+            self.inner.recover_signature(signature)
         }
 
         fn is_attributable() -> bool {

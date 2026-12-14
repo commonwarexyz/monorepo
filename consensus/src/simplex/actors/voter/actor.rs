@@ -35,10 +35,14 @@ use commonware_runtime::{
         traces::TracedExt as _,
     },
 };
-use commonware_storage::journal::segmented::variable::{Config as JConfig, Journal};
+use commonware_storage::{
+    journal::segmented::variable::{Config as JConfig, Journal},
+    metadata::{Config as MConfig, Metadata},
+};
 use commonware_utils::{
     channel::oneshot,
     futures::{AbortablePool, rebind},
+    sequence::U64,
 };
 use core::{
     future::{Future, pending},
@@ -51,6 +55,43 @@ use std::{
     task::{self, Poll},
 };
 use tracing::{Instrument as _, Span, debug, info, info_span, trace, warn};
+
+/// Metadata key storing the highest locally signed slot for stateful signing schemes.
+const SIGNER_SLOT_KEY: U64 = U64::new(0);
+
+/// Maximum partition name length accepted by [Storage].
+const MAX_PARTITION_NAME_LEN: usize = 255;
+
+/// Lists blobs in `partition`, returning an empty list when the partition does not exist.
+async fn scan_partition<E: Storage>(context: &E, partition: &str) -> Vec<Vec<u8>> {
+    match context.scan(partition).await {
+        Ok(blobs) => blobs,
+        Err(commonware_runtime::Error::PartitionMissing(_)) => Vec::new(),
+        Err(err) => panic!("unable to scan partition {partition}: {err}"),
+    }
+}
+
+/// Selects the journal partition for `prefix`, preferring legacy `prefix` if it already
+/// holds data and `{prefix}-journal` otherwise. Panics if both contain data.
+///
+/// Legacy `prefix` is checked first so a populated 248..=255-byte legacy partition never
+/// scans an overlong `{prefix}-journal` name that storage could not have created.
+async fn select_journal_partition<E: Storage>(context: &E, prefix: &str) -> String {
+    let legacy_blobs = scan_partition(context, prefix).await;
+    let journal_partition = format!("{prefix}-journal");
+    if !legacy_blobs.is_empty() {
+        if journal_partition.len() <= MAX_PARTITION_NAME_LEN {
+            let journal_blobs = scan_partition(context, &journal_partition).await;
+            assert!(
+                journal_blobs.is_empty(),
+                "both legacy and journal partitions contain data: legacy={prefix} journal={journal_partition}"
+            );
+        }
+        prefix.to_string()
+    } else {
+        journal_partition
+    }
+}
 
 /// Messages built and recorded during an event loop iteration, staged for
 /// broadcast after the journal sync barrier (see [Actor::construct] and
@@ -168,6 +209,10 @@ pub struct Actor<
     page_cache: CacheRef,
     journal: Option<Journal<E, Artifact<S, D>>>,
     dirty_view: Option<View>,
+    // Monotonic slot watermark for stateful signing schemes, persisted in a dedicated
+    // metadata partition so journal pruning never drops slot recovery state.
+    signer_metadata: Option<Metadata<E, U64, u64>>,
+    dirty_signer_slot: bool,
 
     mailbox_receiver: mailbox::Receiver<Message<S, D>>,
 
@@ -256,6 +301,8 @@ impl<
                 page_cache: cfg.page_cache,
                 journal: None,
                 dirty_view: None,
+                signer_metadata: None,
+                dirty_signer_slot: false,
 
                 mailbox_receiver,
 
@@ -320,6 +367,24 @@ impl<
         self
     }
 
+    /// Advances the stateful signer watermark for `artifact` and marks metadata dirty on increase.
+    ///
+    /// Returns immediately for stateless schemes (where `signer_metadata` is `None`) so replay
+    /// never decodes lazy signatures unnecessarily.
+    fn record_recovered_slot(&mut self, artifact: &Artifact<S, D>) {
+        let Some(metadata) = &mut self.signer_metadata else {
+            return;
+        };
+        if let Some(slot) = self.state.recover_artifact(artifact)
+            && metadata
+                .get(&SIGNER_SLOT_KEY)
+                .is_none_or(|&prev| slot > prev)
+        {
+            metadata.put(SIGNER_SLOT_KEY, slot);
+            self.dirty_signer_slot = true;
+        }
+    }
+
     /// Appends a verified message to the journal.
     ///
     /// The append is not immediately durable. All appends in an event loop
@@ -330,6 +395,7 @@ impl<
     /// replay do not re-journal the artifacts they restore.
     async fn append_journal(mut self, artifact: Artifact<S, D>) -> Self {
         if self.journal.is_some() {
+            self.record_recovered_slot(&artifact);
             let view = artifact.view();
             let section = self.journal_section(view);
             rebind(&mut self.journal, |journal| {
@@ -348,29 +414,50 @@ impl<
         self
     }
 
-    /// Syncs the journal section written by this iteration, if any.
+    /// Syncs the journal section and signer metadata written by this iteration, if any.
     ///
     /// Called after construction and before publication so every appended artifact
-    /// is durable by the end of the iteration. Proposal builds may start before
+    /// and stateful signer watermark is durable by the end of the iteration. Journal
+    /// and signer metadata syncs run concurrently. Proposal builds may start before
     /// this sync, but the voter consumes their responses and dispatches child
     /// certification only in the next iteration, so a durable child certification
     /// implies its parent anchor is durable. A single sync coalesces all appends.
     async fn sync_journal(mut self) -> Self {
-        let Some(view) = self.dirty_view else {
+        let pending = self
+            .dirty_view
+            .take()
+            .map(|view| (view, self.journal_section(view)));
+        let dirty_signer = core::mem::take(&mut self.dirty_signer_slot);
+        if pending.is_none() && !dirty_signer {
             return self;
+        }
+
+        let epoch = self.state.epoch();
+        let journal = &mut self.journal;
+        let signer_metadata = &mut self.signer_metadata;
+        let journal_fut = async move {
+            let Some((view, section)) = pending else {
+                return;
+            };
+            let span = info_span!(
+                "simplex.voter.journal.sync",
+                epoch = epoch.traced(),
+                view = view.traced()
+            );
+            rebind(journal, |journal| journal.sync(section).instrument(span))
+                .await
+                .expect("unable to sync journal");
         };
-        let span = info_span!(
-            "simplex.voter.journal.sync",
-            epoch = self.state.epoch().traced(),
-            view = view.traced()
-        );
-        let section = self.journal_section(view);
-        rebind(&mut self.journal, |journal| {
-            journal.sync(section).instrument(span)
-        })
-        .await
-        .expect("unable to sync journal");
-        self.dirty_view = None;
+        let metadata_fut = async move {
+            if !dirty_signer {
+                return;
+            }
+            let span = info_span!("simplex.voter.metadata.sync", epoch = epoch.traced());
+            rebind(signer_metadata, |metadata| metadata.sync().instrument(span))
+                .await
+                .expect("unable to sync signer metadata");
+        };
+        futures::join!(journal_fut, metadata_fut);
         self
     }
 
@@ -994,8 +1081,8 @@ impl<
         staged: Staged<S, D>,
     ) {
         assert!(
-            self.dirty_view.is_none(),
-            "journal must be synced before broadcast"
+            self.dirty_view.is_none() && !self.dirty_signer_slot,
+            "journal and signer metadata must be synced before broadcast"
         );
 
         if let Some((certified, notarization)) = staged.certification {
@@ -1137,12 +1224,14 @@ impl<
         let mut vote_sender = WrappedSender::new(vote_sender);
         let mut certificate_sender = WrappedSender::new(certificate_sender);
 
-        // Open the journal. Replayed artifacts become in-memory state, so journal pages don't
-        // need to stay in the OS page cache.
+        // Open the journal (at `{partition}-journal`, or legacy `{partition}` if populated).
+        // Replayed artifacts become in-memory state, so journal pages don't need OS page caching.
+        let journal_ctx = self.context.child("journal");
+        let journal_partition = select_journal_partition(&journal_ctx, &self.partition).await;
         let mut replay = Journal::<_, Artifact<S, D>>::init(
-            self.context.child("journal"),
+            journal_ctx,
             JConfig {
-                partition: self.partition.clone(),
+                partition: journal_partition,
                 compression: None, // most of the data is not compressible
                 codec_config: self.certificate_config.clone(),
                 page_cache: self.page_cache.clone(),
@@ -1153,6 +1242,24 @@ impl<
         )
         .await
         .expect("unable to open journal");
+
+        // Open the companion metadata store for stateful signing schemes and restore any
+        // persisted slot watermark before replaying the journal.
+        if self.state.is_stateful_signer() {
+            let metadata = Metadata::<_, U64, u64>::init(
+                self.context.child("metadata"),
+                MConfig {
+                    partition: format!("{}-metadata", self.partition),
+                    codec_config: (),
+                },
+            )
+            .await
+            .expect("unable to open signer metadata");
+            if let Some(&slot) = metadata.get(&SIGNER_SLOT_KEY) {
+                self.state.recover_slot(slot);
+            }
+            self.signer_metadata = Some(metadata);
+        }
 
         // Add initial view from the configured floor. Replay skips all
         // artifacts at or below the floor's view.
@@ -1212,6 +1319,11 @@ impl<
                     self.views_per_section
                 );
 
+                // Stateful one-time signature schemes must observe every journaled local vote
+                // (including entries at or below the floor) so any slot synced to the journal
+                // before a crash updates signer metadata before pruning can run.
+                self.record_recovered_slot(&artifact);
+
                 // A journaled finalization at or above the floor already anchors later restarts
                 // there, so the configured floor need not be journaled.
                 if matches!(artifact, Artifact::Finalization(_)) && view >= replay_floor {
@@ -1240,12 +1352,14 @@ impl<
         // Every recovered certificate has been forwarded, so the resolver can
         // start background repair above the recovered floor.
         resolver.replayed();
-        if let Some(finalization) = floor_finalization {
+        if floor_finalization.is_some() || self.dirty_signer_slot {
             self = async {
-                self.append_journal(Artifact::Finalization(finalization))
-                    .await
-                    .sync_journal()
-                    .await
+                if let Some(finalization) = floor_finalization {
+                    self = self
+                        .append_journal(Artifact::Finalization(finalization))
+                        .await;
+                }
+                self.sync_journal().await
             }
             .instrument(start_span)
             .await;

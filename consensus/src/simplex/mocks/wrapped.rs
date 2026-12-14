@@ -326,6 +326,18 @@ where
         result
     }
 
+    fn is_stateful(&self) -> bool {
+        self.inner.is_stateful()
+    }
+
+    fn recover_slot(&self, slot: u64) {
+        self.inner.recover_slot(slot);
+    }
+
+    fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {
+        self.inner.recover_signature(signature)
+    }
+
     fn is_attributable() -> bool {
         S::is_attributable()
     }

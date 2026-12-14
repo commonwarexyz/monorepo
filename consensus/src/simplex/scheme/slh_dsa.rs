@@ -8,8 +8,8 @@
 //! arrive. A certificate carries one signature per signer, 7,856 bytes each with
 //! `SlhDsaBlake3_128s`.
 //!
-//! Simplex requires a scheme to produce the same signature encoding every time it signs the same
-//! subject, and SLH-DSA does so by using the deterministic pure variant of FIPS 205.
+//! SLH-DSA signs deterministically using the pure variant of FIPS 205, so re-signing the same
+//! subject produces identical bytes across runs.
 
 use crate::simplex::{scheme::Namespace, types::Subject};
 use commonware_cryptography_slh_dsa::impl_certificate_slh_dsa;

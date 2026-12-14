@@ -155,9 +155,10 @@ where
     /// remain stable across both key spaces; if the order diverges, validators will reject votes as coming from
     /// the wrong validator.
     ///
-    /// Schemes must provide deterministic signatures (a participant must produce the same
-    /// signature encoding every time it signs the same subject) because Simplex compares
-    /// encoded votes when detecting equivocation.
+    /// Retransmitted votes must carry identical signature bytes because Simplex compares
+    /// encoded votes when detecting equivocation. Stateless schemes satisfy this via
+    /// deterministic signing. Stateful one-time schemes satisfy it because the voter caches
+    /// and retransmits each emitted nullify vote rather than re-signing on retry.
     pub scheme: S,
 
     /// Leader election configuration.
@@ -205,10 +206,23 @@ where
     /// Strategy for parallel operations.
     pub strategy: T,
 
-    /// Partition for the consensus engine.
+    /// Partition prefix for the consensus engine.
     ///
-    /// The partition must be unique per epoch, since journal artifacts written under
-    /// another epoch are not valid state for this engine.
+    /// Must be unique per epoch and bound to a single signing key, since journal
+    /// artifacts from another epoch or signer are not valid state for this engine.
+    /// New journals are stored in `{partition}-journal`, while existing unsuffixed
+    /// `{partition}` journals continue in place. Writing to `{partition}-journal` is
+    /// one-way: rolling back to an older binary that reads bare `{partition}` will not
+    /// see `{partition}-journal`, and populating both panics on startup. Stateful
+    /// signing schemes also store their monotonic slot watermark in
+    /// `{partition}-metadata`.
+    ///
+    /// Both `{partition}-journal` and `{partition}-metadata` are reserved and must
+    /// not be used by any other store. New prefixes must be at most 247 bytes
+    /// (246 bytes for stateful schemes) to fit the 255-byte storage limit. Each
+    /// stateful epoch signing tree must map 1:1 to one engine partition, and a
+    /// partition written by a stateful signer must only be reopened with that same
+    /// signer with `{partition}-metadata` kept intact for the key's lifetime.
     pub partition: String,
 
     /// Maximum number of messages held in the ready queue of each mailbox inside the

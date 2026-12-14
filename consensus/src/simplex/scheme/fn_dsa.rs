@@ -8,10 +8,8 @@
 //! signatures as they arrive. A certificate carries one signature per signer, 666 bytes each with
 //! FN-DSA-512.
 //!
-//! Simplex requires a scheme to produce the same signature encoding every time it signs the same
-//! subject. FN-DSA does so by signing without fresh randomness and with integer arithmetic that
-//! is the same on every target. A validator signs a nullify again on every retry, so two
-//! versions of the signer must also sign alike (see `commonware_cryptography_fn_dsa`).
+//! FN-DSA signs deterministically without fresh randomness and with integer arithmetic that
+//! matches across targets and signer versions (see `commonware_cryptography_fn_dsa`).
 
 use crate::simplex::{scheme::Namespace, types::Subject};
 use commonware_cryptography_fn_dsa::impl_certificate_fn_dsa;

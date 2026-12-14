@@ -701,7 +701,7 @@ mod tests {
         let mut replay = Journal::<_, Artifact<S, Sha256Digest>>::init(
             context.child("journal"),
             JConfig {
-                partition,
+                partition: format!("{partition}-journal"),
                 compression: None,
                 codec_config: scheme.certificate_codec_config(),
                 page_cache,
@@ -888,7 +888,7 @@ mod tests {
 
     async fn journal_sections(context: &deterministic::Context, partition: &str) -> Vec<u64> {
         let mut sections: Vec<_> = context
-            .scan(partition)
+            .scan(&format!("{partition}-journal"))
             .await
             .unwrap()
             .into_iter()
@@ -14743,7 +14743,7 @@ mod tests {
         handle
     }
 
-    /// Counts the journaled finalizations at `view` in `partition`.
+    /// Counts the journaled finalizations at `view` in `{partition}-journal`.
     async fn journaled_finalizations<S>(
         context: deterministic::Context,
         partition: String,
@@ -14757,7 +14757,7 @@ mod tests {
         let mut replay = Journal::<_, Artifact<S, Sha256Digest>>::init(
             context.child("journal"),
             JConfig {
-                partition,
+                partition: format!("{partition}-journal"),
                 compression: None,
                 codec_config: scheme.certificate_codec_config(),
                 page_cache,
@@ -14922,5 +14922,349 @@ mod tests {
             )
             .await;
         });
+    }
+
+    /// Stateful OTS slot recovery survives `prune_views` via companion signer metadata
+    /// even when every journaled view containing this validator's signatures has been pruned.
+    #[test_traced("WARN")]
+    fn test_wots_c_slot_recovery_survives_prune_views() {
+        use crate::simplex::scheme::wots_c;
+        use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
+        use commonware_storage::metadata::{Config as MConfig, Metadata};
+        use commonware_utils::{TestRng, sequence::U64};
+
+        let runner = deterministic::Runner::timed(Duration::from_secs(20));
+        runner.start(|mut context| async move {
+            let n = 4;
+            let epoch = Epoch::new(333);
+            let namespace = b"wots_c_prune_recovery".to_vec();
+            let mut rng_before = TestRng::new(42);
+            let mut rng_after = TestRng::new(42);
+            let Fixture {
+                participants,
+                schemes: schemes_before,
+                ..
+            } = wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(
+                &mut rng_before,
+                &namespace,
+                n,
+            );
+            let Fixture {
+                schemes: schemes_after,
+                ..
+            } = wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(&mut rng_after, &namespace, n);
+            let partition = "wots_c_prune_recovery".to_string();
+            let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+
+            // Seed a locally signed notarize in view 2 (consumes slot 0 of validator 0).
+            let voted_view = View::new(2);
+            let voted_proposal = Proposal::new(
+                Round::new(epoch, voted_view),
+                View::new(1),
+                Sha256::hash(&[b"local-vote-before-prune"]),
+            );
+            let notarize = Notarize::sign(&schemes_before[0], voted_proposal).unwrap();
+            assert_eq!(schemes_before[0].next_slot(), Some(1));
+            seed_voter_journal_artifacts(
+                context.child("seed_vote"),
+                partition.clone(),
+                page_cache.clone(),
+                &schemes_before[0],
+                voted_view,
+                vec![Artifact::Notarize(notarize)],
+            )
+            .await;
+
+            // Start the first voter from genesis so it replays view 2, then deliver a
+            // finalization at view 20 signed ONLY by validators 1..=3 (omitting validator 0)
+            // so prune_views deletes section 2 (< min_active = 10).
+            let mut first = context.child("first");
+            let oracle =
+                start_test_network_with_peers(first.child("network"), participants.clone(), true)
+                    .await;
+            let (mut mailbox, mut batcher_receiver, _resolver_receiver, _relay, reporter, handle) =
+                start_voter_with_floor(
+                    &mut first,
+                    &oracle,
+                    &participants,
+                    &schemes_before,
+                    RoundRobin::<Sha256>::default(),
+                    VoterFloorStart {
+                        partition: partition.clone(),
+                        epoch,
+                        floor: Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
+                        skip_budget: u64::MAX,
+                        page_cache: page_cache.clone(),
+                        certifier: mocks::application::Certifier::Always,
+                    },
+                )
+                .await;
+
+            let fin_view = View::new(20);
+            let fin_proposal = Proposal::new(
+                Round::new(epoch, fin_view),
+                View::new(19),
+                Sha256::hash(&[b"finalization-without-validator-0"]),
+            );
+            let other_votes: Vec<_> = schemes_before[1..4]
+                .iter()
+                .map(|s| Finalize::sign(s, fin_proposal.clone()).unwrap())
+                .collect();
+            let finalization = Finalization::from_finalizes(
+                &schemes_before[0],
+                non_empty![@&other_votes],
+                &Sequential,
+            )
+            .expect("quorum of 3 other validators forms valid finalization");
+            mailbox.recovered(Certificate::Finalization(finalization));
+
+            // Wait until view 20 is finalized and pruned past view 2.
+            loop {
+                if let Some(batcher::Message::Update { finalized, .. }) =
+                    batcher_receiver.recv().await
+                    && finalized >= fin_view
+                {
+                    break;
+                }
+            }
+            assert!(reporter.finalizations.lock().contains_key(&fin_view));
+            handle.abort();
+            let _ = handle.await;
+
+            // Confirm section 2 was pruned from the journal and slot 0 was persisted in the
+            // companion signer metadata partition.
+            let mut verify_replay = Journal::<
+                _,
+                Artifact<wots_c::Scheme<PublicKey, WotsCBlake3W16, Epoch2p4Roots2>, Sha256Digest>,
+            >::init(
+                context.child("verify_journal"),
+                JConfig {
+                    partition: format!("{partition}-journal"),
+                    compression: None,
+                    codec_config: schemes_after[0].certificate_codec_config(),
+                    page_cache: page_cache.clone(),
+                    write_buffer: NZUsize!(1024 * 1024),
+                    replay_buffer: NZUsize!(1024 * 1024),
+                },
+                ReadOptions::DONT_CACHE,
+            )
+            .await
+            .expect("unable to open journal");
+            let mut saw_view_2 = false;
+            while let Some(item) = verify_replay.next().await {
+                let (section, _, _, _) = item.expect("unable to replay");
+                if section == voted_view.get() {
+                    saw_view_2 = true;
+                }
+            }
+            verify_replay.finish().expect("unable to finish replay");
+            assert!(!saw_view_2, "view 2 must have been pruned");
+
+            let signer_partition = format!("{partition}-metadata");
+            let metadata = Metadata::<_, U64, u64>::init(
+                context.child("verify_signer_metadata_after_prune"),
+                MConfig {
+                    partition: signer_partition.clone(),
+                    codec_config: (),
+                },
+            )
+            .await
+            .expect("unable to open signer metadata");
+            assert_eq!(
+                metadata.get(&U64::new(0)),
+                Some(&0),
+                "signer metadata must persist slot 0 across prune_views"
+            );
+            drop(metadata);
+
+            // Restart over the same partition with a fresh signer starting at slot 0 and verify
+            // startup recovers next_slot past slot 0 from signer metadata.
+            assert_eq!(schemes_after[0].next_slot(), Some(0));
+            let mut restarted = context.child("restarted");
+            let oracle = start_test_network_with_peers(
+                restarted.child("network"),
+                participants.clone(),
+                true,
+            )
+            .await;
+            let (_mailbox, mut batcher_receiver, mut resolver_receiver, _relay, _reporter, handle) =
+                start_voter_with_floor(
+                    &mut restarted,
+                    &oracle,
+                    &participants,
+                    &schemes_after,
+                    RoundRobin::<Sha256>::default(),
+                    VoterFloorStart {
+                        partition,
+                        epoch,
+                        floor: Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
+                        skip_budget: u64::MAX,
+                        page_cache,
+                        certifier: mocks::application::Certifier::Always,
+                    },
+                )
+                .await;
+            expect_restarted_voter_at_floor(
+                &mut context,
+                &mut batcher_receiver,
+                &mut resolver_receiver,
+                fin_view,
+            )
+            .await;
+            assert!(
+                schemes_after[0].next_slot().unwrap() >= 1,
+                "restarted WOTS+C signer must not reuse slot 0 after prune_views"
+            );
+
+            // Let the restarted voter time out and broadcast a live nullify vote, verifying it
+            // signs with slot 1 and syncs the new watermark concurrently into signer metadata.
+            let live_slot = loop {
+                if let Some(batcher::Message::Constructed(Vote::Nullify(nullify))) =
+                    batcher_receiver.recv().await
+                {
+                    break nullify.attestation.signature.get().unwrap().slot;
+                }
+            };
+            assert_eq!(live_slot, 1, "live vote after restart must use slot 1");
+            handle.abort();
+            let _ = handle.await;
+
+            let metadata = Metadata::<_, U64, u64>::init(
+                context.child("verify_signer_metadata_after_live_vote"),
+                MConfig {
+                    partition: signer_partition,
+                    codec_config: (),
+                },
+            )
+            .await
+            .expect("unable to open signer metadata");
+            assert_eq!(
+                metadata.get(&U64::new(0)),
+                Some(&1),
+                "live vote sync must advance persisted signer metadata to slot 1"
+            );
+        });
+    }
+
+    /// Voters restarting over a legacy unsuffixed journal partition (including a 250-byte name
+    /// where `{partition}-journal` exceeds the 255-byte storage limit) keep reading from it
+    /// without populating `{partition}-journal`.
+    #[test_traced("WARN")]
+    fn test_voter_journal_uses_legacy_partition_when_populated() {
+        for partition in [
+            "voter_legacy_partition".to_string(),
+            format!("legacy_{}", "a".repeat(243)),
+        ] {
+            let runner = deterministic::Runner::timed(Duration::from_secs(20));
+            runner.start(move |mut context| async move {
+                let n = 4;
+                let epoch = Epoch::new(333);
+                let namespace = b"voter_legacy_partition".to_vec();
+                let Fixture {
+                    participants,
+                    schemes,
+                    ..
+                } = ed25519::fixture(&mut context, &namespace, n);
+                let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+
+                // Seed a finalization at view 10 directly in the legacy unsuffixed partition.
+                let fin_view = View::new(10);
+                let fin_proposal = Proposal::new(
+                    Round::new(epoch, fin_view),
+                    View::new(9),
+                    Sha256::hash(&[b"legacy-finalized"]),
+                );
+                let finalizes: Vec<_> = schemes[..3]
+                    .iter()
+                    .map(|s| Finalize::sign(s, fin_proposal.clone()).unwrap())
+                    .collect();
+                let finalization =
+                    Finalization::from_finalizes(&schemes[0], non_empty![@&finalizes], &Sequential)
+                        .expect("quorum forms finalization");
+
+                let mut replay =
+                    Journal::<_, Artifact<ed25519::Scheme<PublicKey>, Sha256Digest>>::init(
+                        context.child("seed_legacy_journal"),
+                        JConfig {
+                            partition: partition.clone(),
+                            compression: None,
+                            codec_config: schemes[0].certificate_codec_config(),
+                            page_cache: page_cache.clone(),
+                            write_buffer: NZUsize!(1024 * 1024),
+                            replay_buffer: NZUsize!(1024 * 1024),
+                        },
+                        ReadOptions::DONT_CACHE,
+                    )
+                    .await
+                    .expect("unable to open legacy journal");
+                while let Some(item) = replay.next().await {
+                    item.expect("unable to replay");
+                }
+                let journal = replay.finish().expect("unable to finish replay");
+                let (journal, _, _) = journal
+                    .append(fin_view.get(), &Artifact::Finalization(finalization))
+                    .await
+                    .expect("unable to append legacy finalization");
+                journal
+                    .sync(fin_view.get())
+                    .await
+                    .expect("unable to sync legacy journal");
+
+                // Start the voter over `partition` from genesis and confirm it replays view 10
+                // from the legacy partition without populating `{partition}-journal`.
+                let mut restarted = context.child("restarted");
+                let oracle = start_test_network_with_peers(
+                    restarted.child("network"),
+                    participants.clone(),
+                    true,
+                )
+                .await;
+                let (
+                    _mailbox,
+                    mut batcher_receiver,
+                    mut resolver_receiver,
+                    _relay,
+                    _reporter,
+                    handle,
+                ) = start_voter_with_floor(
+                    &mut restarted,
+                    &oracle,
+                    &participants,
+                    &schemes,
+                    RoundRobin::<Sha256>::default(),
+                    VoterFloorStart {
+                        partition: partition.clone(),
+                        epoch,
+                        floor: Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
+                        skip_budget: u64::MAX,
+                        page_cache,
+                        certifier: mocks::application::Certifier::Always,
+                    },
+                )
+                .await;
+                expect_restarted_voter_at_floor(
+                    &mut context,
+                    &mut batcher_receiver,
+                    &mut resolver_receiver,
+                    fin_view,
+                )
+                .await;
+                handle.abort();
+                let _ = handle.await;
+
+                let journal_partition = format!("{partition}-journal");
+                if journal_partition.len() <= 255 {
+                    let new_partition_empty = match context.scan(&journal_partition).await {
+                        Err(commonware_runtime::Error::PartitionMissing(_)) => true,
+                        Ok(blobs) => blobs.is_empty(),
+                        Err(err) => panic!("unexpected scan error: {err}"),
+                    };
+                    assert!(
+                        new_partition_empty,
+                        "legacy partition replay must not populate {{partition}}-journal"
+                    );
+                }
+            });
+        }
     }
 }

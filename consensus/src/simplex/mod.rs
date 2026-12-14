@@ -579,6 +579,15 @@
 //! SHA-2 and SHAKE, plus PQC Suite B BLAKE3). Like ML-DSA and FN-DSA, it does not benefit from
 //! batch verification, and certificates grow linearly with quorum size.
 //!
+//! ### [scheme::wots_c]
+//!
+//! [commonware_cryptography_wots_c] signatures use epoch-registered sliding Merkle subtrees of
+//! WOTS+C one-time keys allocated from a monotonic slot counter. Signatures are attributable and
+//! cross-signature SIMD batchable, and certificates grow linearly with quorum size. Because keys
+//! are one-time, the voter persists the highest spent slot in `{partition}-metadata` alongside
+//! the journal before broadcasting each vote. Deployments must size `E::SLOTS` for the epoch's
+//! worst-case view count, because an exhausted signer stops emitting votes until the next epoch.
+//!
 //! ### [scheme::bls12381_threshold]
 //!
 //! [scheme::bls12381_threshold] employs threshold cryptography (BLS12-381 threshold signatures with a `2f+1` of `3f+1` quorum)
@@ -634,8 +643,11 @@
 //! but pruning keeps the whole section containing the oldest active view. Startup can replay up
 //! to `views_per_section - 1` extra views. The journal keeps growing while finalization stalls.
 //!
-//! Before broadcasting a vote or certificate, the voter syncs the `Journal` appends of that event
-//! loop iteration in a single sync, so a restart cannot sign a conflicting vote. The proposal
+//! Before broadcasting a vote or certificate, the voter syncs the `Journal` appends (stored in
+//! `{partition}-journal`, or legacy `{partition}` when already populated) of that event loop
+//! iteration in a single sync and, for stateful signing schemes, concurrently syncs the
+//! monotonic slot watermark in `{partition}-metadata`, so a restart or journal prune cannot
+//! sign a conflicting vote or reuse a spent one-time slot. The proposal
 //! payload relay (see [`Plan::Propose`]), a staged handoff candidate (see [`Plan::Prepare`]), and
 //! a certificate handed to the resolver for serving do not wait for it, since none commits the
 //! node to anything a restart could contradict.
@@ -983,7 +995,7 @@ mod tests {
                     standard as bls12381_threshold_std,
                     vrf::{self as bls12381_threshold_vrf, Seedable},
                 },
-                ed25519, faest, fn_dsa, ml_dsa, secp256r1, slh_dsa,
+                ed25519, faest, fn_dsa, ml_dsa, secp256r1, slh_dsa, wots_c,
             },
             types::{
                 Certificate, Finalization as TFinalization, Finalize as TFinalize,
@@ -1674,6 +1686,21 @@ mod tests {
     fn test_all_online_slh_dsa() {
         all_online::<_, _, RoundRobin, _>(
             slh_dsa::fixture::<SlhDsaBlake3_128f, _>,
+            RoundRobin::default(),
+            |_| Sequential,
+        );
+    }
+
+    /// Runs consensus with every validator online on consensus WOTS+C (BLAKE3 W512).
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_wots_c() {
+        all_online::<_, _, RoundRobin, _>(
+            wots_c::fixture::<
+                commonware_cryptography_wots_c::WotsCBlake3W512,
+                commonware_cryptography_wots_c::consensus::Epoch2p10Roots4,
+                _,
+            >,
             RoundRobin::default(),
             |_| Sequential,
         );
@@ -4128,8 +4155,8 @@ mod tests {
             }
 
             // Local votes reach the reporter after sync. Check both layouts before the crash.
-            let legacy = participants[1].to_string();
-            let batched = participants[2].to_string();
+            let legacy = format!("{}-journal", participants[1]);
+            let batched = format!("{}-journal", participants[2]);
             assert_eq!(context.scan(&legacy).await.unwrap(), [1u64.to_be_bytes()]);
             assert_eq!(context.scan(&batched).await.unwrap(), [0u64.to_be_bytes()]);
 

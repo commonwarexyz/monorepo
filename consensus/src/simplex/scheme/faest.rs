@@ -7,9 +7,9 @@
 //! FAEST does not benefit from batch verification, so the batcher verifies signatures as they
 //! arrive. A certificate carries one signature per signer, 3,466 bytes each with `FaestEm128s`.
 //!
-//! Simplex requires a scheme to produce the same signature encoding every time it signs the same
-//! subject, and FAEST does so by passing a fixed variant-specific `rho` to `H3`. Two releases
-//! must produce the same signature for the same key and subject (see `commonware_cryptography_faest`).
+//! FAEST signs deterministically by passing a fixed variant-specific `rho` to `H3`, so
+//! re-signing the same subject produces identical bytes across releases (see
+//! `commonware_cryptography_faest`).
 
 use crate::simplex::{scheme::Namespace, types::Subject};
 use commonware_cryptography_faest::impl_certificate_faest;
