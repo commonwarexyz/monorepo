@@ -143,19 +143,23 @@ fn boundary_reopens_with_the_same_prefix_and_new_keys() {
         let first = archive
             .select(witness.encode(), &mut rng, &Sequential)
             .unwrap();
-        let open = |selected| {
-            Handoff::open(
+        let one = child(&old, old.config.genesis().tips()[0], 1).block_ref::<Sha256>();
+        let two = child(&old, one, 2).block_ref::<Sha256>();
+        let open = |selected| async {
+            Handoff::open::<Sha256, _, _>(
                 context.child("boundary"),
                 "handoff",
                 selected,
                 OutputIndex::zero(),
+                |_| async { panic!("all selected headers are embedded") },
             )
+            .await
         };
         let mut transfer = open(first).await.unwrap();
         assert_eq!(transfer.activate(opening.clone()), Err(Error::Missing));
         let payment = Delivery::Payment {
             index: OutputIndex::new(1),
-            block: c.tail()[0],
+            block: one,
         };
         assert_eq!(transfer.pending(), Some(payment));
         transfer = transfer.acknowledge(payment).await.unwrap();
@@ -171,7 +175,9 @@ fn boundary_reopens_with_the_same_prefix_and_new_keys() {
         .unwrap();
         assert_eq!(
             archive
-                .close(stored.clone(), &BTreeMap::new(), &mut rng, &Sequential)
+                .close(stored.clone(), &mut rng, &Sequential)
+                .unwrap()
+                .finish()
                 .unwrap(),
             c
         );
@@ -179,7 +185,7 @@ fn boundary_reopens_with_the_same_prefix_and_new_keys() {
         let mut transfer = open(selected.clone()).await.unwrap();
         let payment = Delivery::Payment {
             index: OutputIndex::new(2),
-            block: c.tail()[1],
+            block: two,
         };
         assert_eq!(transfer.pending(), Some(payment));
         transfer = transfer.acknowledge(payment).await.unwrap();
@@ -253,10 +259,12 @@ async fn finish_empty_epoch(
 
     let empty = quorum(next, leader(next, 5), &vec![empty_report(next); 5]);
     let closed = archive
-        .close(empty.encode(), &BTreeMap::new(), &mut rng, &Sequential)
+        .close(empty.encode(), &mut rng, &Sequential)
+        .unwrap()
+        .finish()
         .unwrap();
     assert_eq!(closed.through(), 2);
-    assert!(closed.tail().is_empty());
+    assert_eq!(closed.tail_len(), 0);
     let mut last = committee::<Old>(10);
     // Disjoint successor. The old payment producer leaves.
     let third = last
@@ -272,11 +280,12 @@ async fn finish_empty_epoch(
     let selected = archive
         .select(third_proof.encode(), &mut rng, &Sequential)
         .unwrap();
-    let empty = Handoff::open(
+    let empty = Handoff::open::<Sha256, _, _>(
         context.child("empty"),
         "handoff",
         selected,
         OutputIndex::new(2),
+        |_| async { panic!("all selected headers are embedded") },
     )
     .await
     .unwrap();
@@ -340,33 +349,22 @@ fn the_first_successor_lqc_can_itself_be_a_closing_proof() {
     // Possession permits voting, but does not authorize payment delivery.
     let mut rng = test_rng();
     assert!(
-        Candidate::verify::<Sha256, _>(
-            &opening,
-            &next.verifier,
-            &proof,
-            &BTreeMap::new(),
-            &mut rng,
-            &Sequential
-        )
-        .is_err()
+        Candidate::verify::<Sha256, _>(&opening, &next.verifier, &proof, &mut rng, &Sequential)
+            .is_err()
     );
     let selected =
         Selected::verify::<Sha256, _>(&opening, &next.verifier, &proof, &mut rng, &Sequential)
             .unwrap();
     let active = opening.adopt(&selected).unwrap();
     // Adopting does not require rebinding the verifier's parameters.
-    let closing = Candidate::verify::<Sha256, _>(
-        &active,
-        &next.verifier,
-        &proof,
-        &BTreeMap::new(),
-        &mut rng,
-        &Sequential,
-    )
-    .unwrap();
+    let closing =
+        Candidate::verify::<Sha256, _>(&active, &next.verifier, &proof, &mut rng, &Sequential)
+            .unwrap()
+            .finish()
+            .unwrap();
     assert_eq!(closing.frozen(), predecessor.tips());
     assert_eq!(closing.through(), predecessor.through());
-    assert!(closing.tail().is_empty());
+    assert_eq!(closing.tail_len(), 0);
 }
 
 #[test]
@@ -447,16 +445,13 @@ fn a_closing_report_extends_the_named_candidate_regardless_of_local_preference()
         Selected::verify::<Sha256, _>(&a, &next.verifier, &lqc, &mut test_rng(), &Sequential)
             .unwrap();
     let active = a.adopt(&selected).unwrap();
-    let extended = Candidate::verify::<Sha256, _>(
-        &active,
-        &next.verifier,
-        &lqc,
-        &BTreeMap::new(),
-        &mut test_rng(),
-        &Sequential,
-    )
-    .unwrap();
-    assert_eq!(extended.tail(), &[good.block_ref::<Sha256>()]);
+    let extended =
+        Candidate::verify::<Sha256, _>(&active, &next.verifier, &lqc, &mut test_rng(), &Sequential)
+            .unwrap()
+            .finish()
+            .unwrap();
+    assert_eq!(extended.tail_len(), 1);
+    assert_eq!(extended.tips(), &[good.block_ref::<Sha256>()]);
 
     let rival_reports =
         vec![inherited_report::<Old>(short.tips()[0], std::slice::from_ref(&rival_header)); 5];
@@ -465,13 +460,14 @@ fn a_closing_report_extends_the_named_candidate_regardless_of_local_preference()
         &active,
         &next.verifier,
         &rival_lqc,
-        &BTreeMap::new(),
         &mut test_rng(),
         &Sequential,
     )
+    .unwrap()
+    .finish()
     .unwrap();
     assert_eq!(unextended.tips(), long.tips());
-    assert!(unextended.tail().is_empty());
+    assert_eq!(unextended.tail_len(), 0);
 }
 
 #[test]
@@ -572,13 +568,14 @@ fn opening_voter_uses_leaders_named_candidate_even_when_not_preferred() {
         &active,
         &next.verifier,
         &proof,
-        &BTreeMap::new(),
         &mut test_rng(),
         &Sequential,
     )
+    .unwrap()
+    .finish()
     .unwrap();
     assert_eq!(closed.frozen(), long.tips());
-    assert!(closed.tail().is_empty());
+    assert_eq!(closed.tail_len(), 0);
     assert_eq!(closed.through(), long.through());
 }
 
