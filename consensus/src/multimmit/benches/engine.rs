@@ -41,8 +41,9 @@ fn bench_production_view_throughput(c: &mut Criterion) {
             for _ in 0..iterations {
                 let run = run_engine_profile(false);
                 elapsed += run.view_elapsed;
-                // The throughput counts the target views, so every run must advance exactly that far.
-                assert_eq!(run.report.views, ENGINE_VIEW_ADVANCE);
+                // The final inspection can observe additional views after the timer stops.
+                // Credit only the target that every engine reached in the timed region.
+                assert!(run.report.views >= ENGINE_VIEW_ADVANCE);
                 black_box(run.report.views);
             }
             elapsed
