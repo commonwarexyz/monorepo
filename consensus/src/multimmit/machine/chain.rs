@@ -81,6 +81,7 @@ pub(crate) fn forwards_at(view: View, participant: Participant, participants: us
 pub(crate) struct ChainState<S: Scheme, D: Digest> {
     pub(super) config: CodecConfig,
     pub(super) payments: bool,
+    pub(super) opening: Option<Arc<crate::multimmit::epoch::Opening<D>>>,
     pub(super) imported: Option<Arc<crate::multimmit::epoch::Sealed<D>>>,
     pub(super) proposal_policy: ProposalPolicy,
     pub(super) epoch: Epoch,
@@ -128,6 +129,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         let config = profile.codec();
         Self {
             config,
+            opening: profile.protocol().opening.clone(),
             imported: profile
                 .protocol()
                 .opening

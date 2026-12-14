@@ -46,6 +46,7 @@ mod genesis;
 mod history;
 mod primitives;
 mod proof;
+mod report;
 mod tally;
 mod vote;
 
@@ -64,6 +65,7 @@ pub use genesis::*;
 pub use history::*;
 pub use primitives::*;
 pub use proof::ViewProof;
+pub use report::*;
 pub use tally::*;
 pub use vote::*;
 #[cfg(not(target_arch = "wasm32"))]

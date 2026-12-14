@@ -1,8 +1,14 @@
 use super::*;
-use crate::multimmit::{
-    scheme::BatchError,
-    types::{Artifact, ViewMessage, Vote, Vqc},
+use crate::{
+    multimmit::{
+        actors::verifier::verify as verify_job,
+        machine::{Capability, Input, Machine},
+        types::{Artifact, Tally, ViewMessage, Vote, Vqc},
+    },
+    types::Attributable as _,
 };
+use commonware_cryptography::certificate::Aggregator as _;
+use commonware_utils::iter::NonEmpty;
 
 #[test]
 fn successor_selects_the_exact_quorum_after_transfer() {
@@ -37,11 +43,14 @@ fn successor_selects_the_exact_quorum_after_transfer() {
         .open_successor(&sources, &alternatives, |_| true)
         .unwrap();
     assert!(preferred.opening());
+    // Acquiring or varying held candidates never changes epoch parameters.
+    assert_eq!(single.parameters(), preferred.parameters());
     let other = next
         .config
         .clone()
         .open_successor(&sources, &[shorter.clone(), longer], |_| true)
         .unwrap();
+    assert_eq!(preferred.parameters(), other.parameters());
     configure(&mut next, other);
     let proof = quorum(&next, leader(&next, 1), &[]);
     assert_eq!(
@@ -81,7 +90,8 @@ fn successor_selects_the_exact_quorum_after_transfer() {
     let from_archive = archive
         .select(proof.encode(), &mut test_rng(), &Sequential)
         .unwrap();
-    configure(&mut next, preferred);
+    // No scheme rebinding is required between `other` and `preferred`.
+    next.config = preferred;
     let selected = Selected::verify::<Sha256, _>(
         &next.config,
         &next.verifier,
@@ -101,6 +111,7 @@ fn successor_selects_the_exact_quorum_after_transfer() {
     );
     assert_eq!(selected.candidate().id(), shorter.id());
     let active = next.config.adopt(&selected).unwrap();
+    assert_eq!(active.parameters(), next.verifier.parameters());
     assert!(!active.opening());
     assert_eq!(active.start_index(), 1);
     assert_eq!(active.genesis().tips(), shorter.tips());
@@ -187,7 +198,8 @@ fn boundary_reopens_with_the_same_prefix_and_new_keys() {
         let transfer = transfer.acknowledge(end).await.unwrap();
         let active = archive.activate(opening.epoch(), &transfer).unwrap();
         assert_eq!(active.start_index(), 2);
-        configure(&mut next, active);
+        assert_eq!(active.parameters(), next.verifier.parameters());
+        next.config = active;
         check_payment_reference(&next, &archive, stored.clone());
         let third = finish_empty_epoch(&context, &mut archive, &next).await;
         check_historical_proof(&archive, &c, third, stored);
@@ -239,7 +251,7 @@ async fn finish_empty_epoch(
 ) -> Epoch {
     let mut rng = test_rng();
 
-    let empty = quorum(next, leader(next, 5), &vec![report(None, &[]); 5]);
+    let empty = quorum(next, leader(next, 5), &vec![empty_report(next); 5]);
     let closed = archive
         .close(empty.encode(), &BTreeMap::new(), &mut rng, &Sequential)
         .unwrap();
@@ -324,7 +336,7 @@ fn the_first_successor_lqc_can_itself_be_a_closing_proof() {
         )
         .unwrap();
     configure(&mut next, opening.clone());
-    let proof = quorum(&next, leader(&next, 5), &vec![report(None, &[]); 5]);
+    let proof = quorum(&next, leader(&next, 5), &vec![empty_report(&next); 5]);
     // Possession permits voting, but does not authorize payment delivery.
     let mut rng = test_rng();
     assert!(
@@ -342,9 +354,9 @@ fn the_first_successor_lqc_can_itself_be_a_closing_proof() {
         Selected::verify::<Sha256, _>(&opening, &next.verifier, &proof, &mut rng, &Sequential)
             .unwrap();
     let active = opening.adopt(&selected).unwrap();
-    configure(&mut next, active);
+    // Adopting does not require rebinding the verifier's parameters.
     let closing = Candidate::verify::<Sha256, _>(
-        &next.config,
+        &active,
         &next.verifier,
         &proof,
         &BTreeMap::new(),
@@ -373,33 +385,31 @@ fn a_closing_report_extends_the_named_candidate_regardless_of_local_preference()
     let missing = open(std::slice::from_ref(&short));
     let a = open(&[short.clone(), long.clone()]);
     let b = open(&[long.clone(), short.clone()]);
+    assert_eq!(missing.parameters(), a.parameters());
+    assert_eq!(a.parameters(), b.parameters());
     configure(&mut next, b.clone());
     let block = leader(&next, 5);
-    let forged = child(&next, short.tips()[0], 9);
+    let rival_header = child(&next, short.tips()[0], 9);
     let good = child(&next, long.tips()[0], 10);
-    // The quorum authenticates the missing ID, but its nonempty report
-    // must not pass verification until the named base has been acquired.
-    let mut reports = vec![report(None, &[]); 5];
-    reports[0] = report(None, std::slice::from_ref(&good));
-    let proof = Artifact::Lqc(quorum(&next, block.clone(), &reports));
-    configure(&mut next, missing);
-    assert!(matches!(
-        next.verifier
-            .verify_artifacts_expanded::<_, Sha256, _>(&mut test_rng(), &[&proof], &[], &Sequential)
-            .as_slice(),
-        [Err(BatchError::UnverifiedReports)]
-    ));
-    assert_eq!(
-        next.verifier.verify_artifacts::<_, Sha256, _>(
-            &mut test_rng(),
-            &[&proof],
-            &[],
-            &Sequential
-        ),
-        [false]
-    );
-    for protocol in [a, b] {
-        configure(&mut next, protocol);
+
+    // Self-contained closing proofs verify identically across differing held candidate sets.
+    let mut reports = vec![inherited_report::<Old>(long.tips()[0], std::slice::from_ref(&good)); 3];
+    reports.resize(5, inherited_report::<Old>(long.tips()[0], &[]));
+    let lqc = quorum(&next, block.clone(), &reports);
+    let proof = Artifact::Lqc(lqc.clone());
+    for protocol in [&missing, &a, &b] {
+        assert_eq!(protocol.parameters(), next.verifier.parameters());
+        assert!(matches!(
+            next.verifier
+                .verify_artifacts_expanded::<_, Sha256, _>(
+                    &mut test_rng(),
+                    &[&proof],
+                    &[],
+                    &Sequential
+                )
+                .as_slice(),
+            [Ok(Some(_))]
+        ));
         assert_eq!(
             next.verifier.verify_artifacts::<_, Sha256, _>(
                 &mut test_rng(),
@@ -416,20 +426,305 @@ fn a_closing_report_extends_the_named_candidate_regardless_of_local_preference()
             next.codec(),
         )
         .unwrap();
-        for (header, valid) in [(&forged, false), (&good, true)] {
-            let raw = report(None, std::slice::from_ref(header));
-            let mut signed = crate::multimmit::types::report_buffer(block.predecessor());
-            signed.extend_from_slice(&raw[1..]);
+        // Both structurally valid self-contained reports pass independent vote verification.
+        for (base, header) in [(short.tips()[0], &rival_header), (long.tips()[0], &good)] {
             let vote = next.signers[0]
-                .sign_vote(body.clone().with_reports(signed.freeze()))
+                .sign_vote(
+                    body.clone()
+                        .with_reports(inherited_report::<Old>(base, std::slice::from_ref(header))),
+                )
                 .unwrap();
-            assert_eq!(
+            assert!(
                 next.verifier
-                    .verify_vote::<_, Sha256, _>(&mut test_rng(), &vote, &Sequential),
-                valid
+                    .verify_vote::<_, Sha256, _>(&mut test_rng(), &vote, &Sequential)
             );
         }
     }
+
+    // At cut time on adopted `long`, reports anchored on `long` extend it while reports
+    // anchored on `short` (rival inherited floor) are ignored without fetch or poisoning.
+    let selected =
+        Selected::verify::<Sha256, _>(&a, &next.verifier, &lqc, &mut test_rng(), &Sequential)
+            .unwrap();
+    let active = a.adopt(&selected).unwrap();
+    let extended = Candidate::verify::<Sha256, _>(
+        &active,
+        &next.verifier,
+        &lqc,
+        &BTreeMap::new(),
+        &mut test_rng(),
+        &Sequential,
+    )
+    .unwrap();
+    assert_eq!(extended.tail(), &[good.block_ref::<Sha256>()]);
+
+    let rival_reports =
+        vec![inherited_report::<Old>(short.tips()[0], std::slice::from_ref(&rival_header)); 5];
+    let rival_lqc = quorum(&next, block, &rival_reports);
+    let unextended = Candidate::verify::<Sha256, _>(
+        &active,
+        &next.verifier,
+        &rival_lqc,
+        &BTreeMap::new(),
+        &mut test_rng(),
+        &Sequential,
+    )
+    .unwrap();
+    assert_eq!(unextended.tips(), long.tips());
+    assert!(unextended.tail().is_empty());
+}
+
+#[test]
+fn opening_voter_uses_leaders_named_candidate_even_when_not_preferred() {
+    let old = committee::<Old>(8);
+    let short = close(&old, 2);
+    let long = close(&old, 3);
+    let unrelated = close(&old, 0);
+    let mut next = committee::<Old>(9);
+    next.network_keys = old.network_keys;
+    let opening_long = next
+        .config
+        .clone()
+        .open_successor(
+            &[Some(ChainId::new(0))],
+            std::slice::from_ref(&long),
+            |_| true,
+        )
+        .unwrap();
+    let opening_unrelated = next
+        .config
+        .clone()
+        .open_successor(
+            &[Some(ChainId::new(0))],
+            std::slice::from_ref(&unrelated),
+            |_| true,
+        )
+        .unwrap();
+    // Local preference is `short`, while `long` is the non-preferred held candidate.
+    let opening_short_preferred = next
+        .config
+        .clone()
+        .open_successor(&[Some(ChainId::new(0))], &[short, long.clone()], |_| true)
+        .unwrap();
+    configure(&mut next, opening_long);
+    let closing_long = leader(&next, 5);
+    next.config = opening_unrelated;
+    let closing_unknown = leader(&next, 5);
+    next.config = opening_short_preferred.clone();
+
+    let profile = Profile::new::<Old>(
+        opening_short_preferred.clone(),
+        Role::Validator(Participant::new(0)),
+        Tuning::default(),
+    )
+    .unwrap();
+    let chain = ChainState::<Old, D>::new(&profile);
+    assert!(chain.vote_body::<Sha256>(&closing_unknown).is_err());
+
+    let rescue = chain.vote_body::<Sha256>(&closing_long).unwrap();
+    let mut pass = chain.begin_vote_body_pass(closing_long.clone());
+    assert!(matches!(
+        chain.resume_vote_body_pass::<Sha256>(&mut pass).unwrap(),
+        VoteBodyProgress::Pending
+    ));
+    let VoteBodyProgress::Complete { body, .. } =
+        chain.resume_vote_body_pass::<Sha256>(&mut pass).unwrap()
+    else {
+        panic!("expected complete vote body pass");
+    };
+    assert_eq!(rescue, body);
+
+    // Decoded closing report carries `long`'s inherited tip (not local preference `short`)
+    // and an empty suffix (no early payment before adoption).
+    let decoded = ClosingReport::<Old, D>::decode_cfg(
+        rescue.reports().unwrap().clone(),
+        &ClosingReportConfig {
+            codec: next.codec(),
+            windows: vec![4],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        decoded.chains(),
+        &[PaymentReport::new(ReportBase::Inherited(long.tips()[0]), Vec::new(), 4).unwrap()]
+    );
+
+    let votes: Vec<_> = next
+        .signers
+        .iter()
+        .take(next.codec().view_quorum())
+        .map(|signer| signer.sign_vote(rescue.clone()).unwrap())
+        .collect();
+    let proof = next
+        .verifier
+        .assemble_lqc::<_, Sha256, _>(&mut test_rng(), closing_long, &votes, &Sequential)
+        .unwrap();
+    let selected = Selected::verify::<Sha256, _>(
+        &opening_short_preferred,
+        &next.verifier,
+        &proof,
+        &mut test_rng(),
+        &Sequential,
+    )
+    .unwrap();
+    let active = opening_short_preferred.adopt(&selected).unwrap();
+    let closed = Candidate::verify::<Sha256, _>(
+        &active,
+        &next.verifier,
+        &proof,
+        &BTreeMap::new(),
+        &mut test_rng(),
+        &Sequential,
+    )
+    .unwrap();
+    assert_eq!(closed.frozen(), long.tips());
+    assert!(closed.tail().is_empty());
+    assert_eq!(closed.through(), long.through());
+}
+
+#[test]
+fn unknown_predecessor_closing_quorum_signals_candidate_required_only_when_valid() {
+    let old = committee::<Old>(8);
+    let short = close(&old, 2);
+    let long = close(&old, 3);
+    let mut next = committee::<Old>(9);
+    next.network_keys = old.network_keys;
+    let missing = next
+        .config
+        .clone()
+        .open_successor(
+            &[Some(ChainId::new(0))],
+            std::slice::from_ref(&short),
+            |_| true,
+        )
+        .unwrap();
+    let full = next
+        .config
+        .clone()
+        .open_successor(
+            &[Some(ChainId::new(0))],
+            std::slice::from_ref(&long),
+            |_| true,
+        )
+        .unwrap();
+    configure(&mut next, full);
+    let closing_block = leader(&next, 5);
+    let good_reports = vec![inherited_report::<Old>(long.tips()[0], &[]); 5];
+    let valid_lqc = quorum(&next, closing_block.clone(), &good_reports);
+    let subject = DigestedLeader::new::<Sha256>(&closing_block);
+    let valid_votes: Vec<_> = next
+        .signers
+        .iter()
+        .take(next.codec().view_quorum())
+        .map(|signer| {
+            signer
+                .sign_vote(vote_body(&next, subject, Some(&good_reports[0])))
+                .unwrap()
+        })
+        .collect();
+    let vqc_messages: Vec<_> = valid_votes.iter().cloned().map(ViewMessage::Vote).collect();
+    let valid_vqc = next
+        .verifier
+        .assemble_vqc::<_, Sha256, _>(
+            &mut test_rng(),
+            closing_block.clone(),
+            &vqc_messages,
+            &Sequential,
+        )
+        .unwrap();
+
+    // Well-signed closing L-QC whose report bytes carry an invalid version.
+    let bad_body = vote_body(&next, subject, Some(&Bytes::from_static(&[0])));
+    let bad_votes: Vec<_> = next
+        .signers
+        .iter()
+        .take(next.codec().view_quorum())
+        .map(|signer| signer.sign_vote(bad_body.clone()).unwrap())
+        .collect();
+    let bad_tally = Tally::from_votes(
+        subject,
+        bad_votes.iter().map(|v| (v.signer(), v.body().clone())),
+        next.codec(),
+    )
+    .unwrap();
+    let bad_aggregate = next
+        .verifier
+        .ordinary()
+        .aggregate(NonEmpty::try_new(bad_votes.iter().map(Vote::attestation)).unwrap())
+        .unwrap();
+    let malformed_lqc = Lqc::new(closing_block, bad_tally, bad_aggregate, next.codec()).unwrap();
+
+    let profile = Profile::new::<Old>(
+        missing,
+        Role::Validator(Participant::new(0)),
+        Tuning::default(),
+    )
+    .unwrap();
+    let mut machine = Machine::<Sha256, Old>::new(profile);
+    let start = machine.step(Input::Start).unwrap();
+    let ack = start
+        .capabilities
+        .into_iter()
+        .find_map(|cap| match cap {
+            Capability::Journal(persist) => Some(persist.job.ack()),
+            _ => None,
+        })
+        .unwrap();
+    machine.step(Input::Persisted(ack)).unwrap();
+
+    let mut feed = |artifact: Artifact<Old, D>| {
+        let step = machine
+            .step(Input::Observe(vec![
+                artifact.identify::<Sha256>(&mut Vec::new()),
+            ]))
+            .unwrap();
+        let job = step
+            .capabilities
+            .into_iter()
+            .find_map(|cap| match cap {
+                Capability::Verify(job) => Some(job),
+                _ => None,
+            })
+            .expect("verify job issued");
+        let completion =
+            verify_job::<Sha256, _, _>(&job, &mut test_rng(), &next.verifier, &Sequential);
+        machine
+            .step(Input::Verified(completion))
+            .unwrap()
+            .activities
+    };
+
+    // Valid closing L-QC and V-QC naming an unknown predecessor request acquisition.
+    for artifact in [Artifact::Lqc(valid_lqc), Artifact::Vqc(valid_vqc)] {
+        let activities = feed(artifact);
+        assert!(activities.iter().any(|activity| matches!(
+            activity,
+            Activity::CandidateRequired { id, view, certified: true }
+                if *id == long.id() && *view == View::new(5)
+        )));
+        assert!(
+            !activities
+                .iter()
+                .any(|a| matches!(a, Activity::Proven { .. }))
+        );
+    }
+
+    // A well-signed closing L-QC with malformed reports fails verification and never
+    // emits `CandidateRequired`.
+    let malformed_activities = feed(Artifact::Lqc(malformed_lqc));
+    assert!(
+        !malformed_activities
+            .iter()
+            .any(|a| matches!(a, Activity::CandidateRequired { .. }))
+    );
+
+    // Individual votes do not signal `CandidateRequired`.
+    let vote_activities = feed(Artifact::Vote(valid_votes[0].clone()));
+    assert!(
+        !vote_activities
+            .iter()
+            .any(|a| matches!(a, Activity::CandidateRequired { .. }))
+    );
 }
 
 #[test]
@@ -461,15 +756,16 @@ fn a_conflicting_vote_does_not_require_the_losing_candidate() {
             Selected::verify::<Sha256, _>(&c.config, &c.verifier, &witness, &mut rng, &Sequential)
                 .unwrap();
         let active = c.config.clone().adopt(&selected).unwrap();
-        configure(c, active);
+        c.config = active;
         assert_eq!(c.config.predecessor(), Some(winner.id()));
     }
 
-    // One signer votes for a different leader with a nonempty payment report.
+    // One signer votes for a different leader with a nonempty payment report (and even
+    // unparseable phase-valid bytes): conflicting ballots check phase and signature only.
     let block = leader(&both, 5);
-    let empty = report(None, &[]);
+    let empty = empty_report(&both);
     let body = vote_body(&both, DigestedLeader::new::<Sha256>(&block), Some(&empty));
-    let mut messages: Vec<_> = both
+    let base_messages: Vec<_> = both
         .signers
         .iter()
         .take(both.codec().view_quorum() - 1)
@@ -478,9 +774,6 @@ fn a_conflicting_vote_does_not_require_the_losing_candidate() {
     let other = leader(&rival, 5);
     let other = DigestedLeader::new::<Sha256>(&other);
     let suffix = child(&rival, loser.tips()[0], 10);
-    let conflict = vote_body(&rival, other, Some(&report(None, &[suffix])));
-    let signed = rival.signers[messages.len()].sign_vote(conflict).unwrap();
-    messages.push(ViewMessage::Vote(signed.clone()));
     let assemble = |c: &Committee<Old>, messages: &[_]| {
         c.verifier.assemble_vqc::<_, Sha256, _>(
             &mut test_rng(),
@@ -489,31 +782,40 @@ fn a_conflicting_vote_does_not_require_the_losing_candidate() {
             &Sequential,
         )
     };
-    let bytes = assemble(&both, &messages).unwrap().encode();
-    for c in [&both, &single] {
-        let qc = Vqc::decode_cfg(bytes.clone(), &c.codec()).unwrap();
-        assert!(
-            c.verifier
-                .verify_vqc::<_, Sha256, _>(&mut rng, &qc, &Sequential)
-                .is_some()
-        );
-        assert_eq!(
-            c.verifier.verify_artifacts::<_, Sha256, _>(
-                &mut rng,
-                &[&Artifact::Vqc(qc)],
-                &[],
-                &Sequential,
-            ),
-            [true]
-        );
-        assert_eq!(assemble(c, &messages).unwrap().encode(), bytes);
-    }
+    for conflict_bytes in [
+        inherited_report::<Old>(loser.tips()[0], &[suffix]),
+        Bytes::from_static(&[0xff, 0xaa]),
+    ] {
+        let mut messages = base_messages.clone();
+        let conflict = vote_body(&rival, other, Some(&conflict_bytes));
+        let signed = rival.signers[messages.len()].sign_vote(conflict).unwrap();
+        messages.push(ViewMessage::Vote(signed.clone()));
+        let bytes = assemble(&both, &messages).unwrap().encode();
+        for c in [&both, &single] {
+            let qc = Vqc::decode_cfg(bytes.clone(), &c.codec()).unwrap();
+            assert!(
+                c.verifier
+                    .verify_vqc::<_, Sha256, _>(&mut rng, &qc, &Sequential)
+                    .is_some()
+            );
+            assert_eq!(
+                c.verifier.verify_artifacts::<_, Sha256, _>(
+                    &mut rng,
+                    &[&Artifact::Vqc(qc)],
+                    &[],
+                    &Sequential,
+                ),
+                [true]
+            );
+            assert_eq!(assemble(c, &messages).unwrap().encode(), bytes);
+        }
 
-    // The conflicting report is still covered by the signature.
-    let changed = vote_body(&rival, other, Some(&empty));
-    *messages.last_mut().unwrap() =
-        ViewMessage::Vote(Vote::new(changed, signed.attestation().clone()));
-    assert!(assemble(&single, &messages).is_err());
+        // The conflicting report is still covered by the signature.
+        let changed = vote_body(&rival, other, Some(&empty));
+        *messages.last_mut().unwrap() =
+            ViewMessage::Vote(Vote::new(changed, signed.attestation().clone()));
+        assert!(assemble(&single, &messages).is_err());
+    }
 }
 
 #[test]

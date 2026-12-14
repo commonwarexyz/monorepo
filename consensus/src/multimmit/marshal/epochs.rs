@@ -130,10 +130,7 @@ impl<H: Hasher, T: Strategy, S: Scheme> Reader<H, T> for Native<S, H::Digest> {
     }
 
     fn rebind(&mut self, active: Protocol<H::Digest>) {
-        self.scheme = self
-            .scheme
-            .clone()
-            .with_parameters(active.parameters().clone());
+        debug_assert_eq!(self.scheme.parameters(), active.parameters());
         self.protocol = active;
     }
 
