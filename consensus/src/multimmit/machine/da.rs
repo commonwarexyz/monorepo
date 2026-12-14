@@ -90,13 +90,9 @@ type CertificateCandidates<S, D> = ObservedList<ArtifactId<D>, CertificateCandid
 pub(super) struct PerChainDa<S: Scheme, D: Digest> {
     /// This node's DA choices by height, mirroring durable state.
     pub(super) local_da_votes: BTreeMap<Height, DaChoice<D>>,
-    /// A height through which every integer height above `data_retired_through` is already a local
-    /// DA choice.
-    ///
-    /// Eligibility scans resume above this height instead of rediscovering the voted prefix on
-    /// every pass. The value is a lower bound: an entry below the true contiguous run only costs
-    /// a longer scan, so a missed extension can never hide an eligible block.
-    pub(super) da_voted_run: Height,
+    /// Last choice connected by parent hashes to the durable certified tip. An intervening
+    /// rival certificate can disconnect old votes without clearing their signing heights.
+    voted_tip: BlockRef<D>,
     pub(super) da_safe_through: Height,
     pub(super) data_retired_through: Height,
     /// Reserved DA votes whose signing is in flight, in ascending height order.
@@ -123,7 +119,7 @@ impl<S: Scheme, D: Digest> PerChainDa<S, D> {
     fn new(genesis: BlockRef<D>) -> Self {
         Self {
             local_da_votes: BTreeMap::new(),
-            da_voted_run: genesis.height(),
+            voted_tip: genesis,
             da_safe_through: genesis.height(),
             data_retired_through: genesis.height(),
             pending_da_votes: VecDeque::new(),
@@ -138,6 +134,24 @@ impl<S: Scheme, D: Digest> PerChainDa<S, D> {
             ancestry: BTreeMap::new(),
             offered: Vec::new(),
             ready_through: genesis.height(),
+        }
+    }
+
+    fn extends_tip(&self, header: &TransactionBlockHeader<D>) -> bool {
+        header.chain() == self.voted_tip.chain()
+            && self.voted_tip.height().get().checked_add(1) == Some(header.height().get())
+            && header.parent() == self.voted_tip.digest()
+    }
+
+    fn chase_voted_run(&mut self) {
+        while let Some(next) = self.voted_tip.height().get().checked_add(1) {
+            let Some(choice) = self.local_da_votes.get(&Height::new(next)) else {
+                break;
+            };
+            if choice.header.parent() != self.voted_tip.digest() {
+                break;
+            }
+            self.voted_tip = choice.block_ref;
         }
     }
 
@@ -237,7 +251,7 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
             let chain = &mut self.chains[index];
             chain.da_safe_through = safe[index];
             chain.data_retired_through = tip.height();
-            chain.da_voted_run = chain.da_voted_run.max(tip.height());
+            chain.voted_tip = tip;
             if tip != applied {
                 chain.certified.insert(
                     tip.height(),
@@ -267,9 +281,9 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
         // vote needs to endorse the leader's payloads, so keep one pipelining depth of them.
         let kept = released(retired, pipeline_window);
         chain.local_da_votes.retain(|height, _| *height > kept);
-        // Retirement only drops choices below the retained window, so the prefix above the new
-        // floor stays contiguous; raising the cursor to the floor keeps it a valid lower bound.
-        chain.da_voted_run = chain.da_voted_run.max(retired);
+        // The first remaining choice may have been made on a rival branch.
+        chain.voted_tip = block;
+        chain.chase_voted_run();
         retire_prefix(&mut chain.candidates, |height| *height <= retired);
         retire_prefix(&mut chain.ancestry, |height| *height <= retired);
         chain
@@ -524,9 +538,9 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
         }
         // Recovered choices arrive in no particular order, so rebuild every prefix once the set
         // is complete rather than relying on insertion to close each gap in turn.
-        for chain in 0..self.chains.len() {
-            self.chains[chain].da_voted_run = self.chains[chain].data_retired_through;
-            self.chase_voted_run(chain);
+        for chain in &mut self.chains {
+            chain.voted_tip = chain.certified[&chain.data_retired_through].block;
+            chain.chase_voted_run();
         }
         for chain in &self.chains {
             let first = chain
@@ -549,6 +563,9 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
         header: &TransactionBlockHeader<D>,
     ) -> Result<(), ChainError> {
         let chain = header.chain().index();
+        if !self.chains[chain].extends_tip(header) {
+            return Err(ChainError::DaVoteConflict);
+        }
         if self.chains[chain]
             .pending_da_votes
             .front()
@@ -587,25 +604,10 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
                 state
                     .local_da_votes
                     .insert(header.height(), DaChoice { header, block_ref });
-                self.chase_voted_run(chain);
+                state.chase_voted_run();
                 Ok(())
             }
         }
-    }
-
-    /// Extends a chain's contiguous DA-choice prefix over every height it now covers.
-    fn chase_voted_run(&mut self, chain: usize) {
-        let chain = &mut self.chains[chain];
-        let votes = &chain.local_da_votes;
-        let run = &mut chain.da_voted_run;
-        let mut extended = *run;
-        while let Some(next) = extended.get().checked_add(1).map(Height::new) {
-            if !votes.contains_key(&next) {
-                break;
-            }
-            extended = next;
-        }
-        *run = extended;
     }
 
     /// Records one chain's offered eligible run and frontier reach from its chain plane.
@@ -697,21 +699,22 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
 
     /// Returns one chain's offered eligible run above its durable DA-vote frontier, up to `cap`.
     ///
-    /// The offer is a contiguous validated run above the plane's anchor; filtering to heights above
-    /// the durable `da_voted_run` drops any prefix a not-yet-synced plane still lists as unvoted, so
-    /// the machine never re-proposes a height it already chose. The reducer's safety-extension check
-    /// is the final authority on which prefix it reserves.
+    /// A delayed run may cross a choice or certificate on another branch. Skip its settled
+    /// prefix, then require the remaining run to extend the current linked choices.
     fn eligible_offered(
         &self,
         chain: usize,
         cap: usize,
     ) -> impl Iterator<Item = &Arc<SignedTransactionBlock<S, D>>> {
-        let voted = self.chains[chain].da_voted_run;
-        self.chains[chain]
+        let state = &self.chains[chain];
+        let start = state
             .offered
-            .iter()
-            .filter(move |block| block.header().height() > voted)
-            .take(cap)
+            .partition_point(|block| block.header().height() <= state.da_safe_through);
+        let suffix = &state.offered[start..];
+        let valid = suffix
+            .first()
+            .is_some_and(|block| state.extends_tip(block.header()));
+        suffix.iter().take(if valid { cap } else { 0 })
     }
 
     /// Returns the chain of the first offered eligible vote `select` accepts, in round-robin order.
