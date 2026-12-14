@@ -583,8 +583,8 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Ordinal<E, V> {
     }
 
     /// Hide indices below `min` and ignore subsequent puts there until restart.
-    /// Only whole blobs are deleted. On reopen the caller's committed bits determine which
-    /// records in the first retained blob are visible again.
+    /// The boundary never decreases. Only whole blobs are deleted. On reopen the caller's
+    /// committed bits determine which records in the first retained blob are visible again.
     pub async fn prune(mut self, min: u64) -> Result<Self, Error> {
         self.0 = self.0.prune(min).await?;
         Ok(self)
