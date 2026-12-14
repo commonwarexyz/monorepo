@@ -195,18 +195,28 @@ impl Spinner {
 }
 
 /// Measure iterations per microsecond by running `probe` + `spin_loop()`
-/// in a tight loop, keeping the fastest round. The probe should match the
-/// real spin condition's cost. The rate is at least one, so an enabled
-/// spinner keeps spinning on a thread that ran every round slowly.
+/// in a tight loop, keeping the fastest round (see [`fastest_rate`]). The
+/// probe should match the real spin condition's cost.
 fn calibrate(probe: impl Fn() -> bool) -> usize {
-    (0..CALIBRATION_ROUNDS)
-        .map(|_| {
-            let start = Instant::now();
-            for _ in 0..CALIBRATION_ROUND_ITERATIONS {
-                std::hint::black_box(probe());
-                core::hint::spin_loop();
-            }
-            let elapsed_ns = start.elapsed().as_nanos().max(1);
+    fastest_rate((0..CALIBRATION_ROUNDS).map(|_| {
+        let start = Instant::now();
+        for _ in 0..CALIBRATION_ROUND_ITERATIONS {
+            std::hint::black_box(probe());
+            core::hint::spin_loop();
+        }
+        start.elapsed()
+    }))
+}
+
+/// Iterations per microsecond of the fastest of `rounds`, the durations of
+/// calibration rounds of [`CALIBRATION_ROUND_ITERATIONS`] iterations each. The
+/// rate is at least one, so an enabled spinner keeps spinning on a thread that
+/// ran every round slowly.
+fn fastest_rate(rounds: impl IntoIterator<Item = Duration>) -> usize {
+    rounds
+        .into_iter()
+        .map(|elapsed| {
+            let elapsed_ns = elapsed.as_nanos().max(1);
             (CALIBRATION_ROUND_ITERATIONS as u128 * 1_000 / elapsed_ns) as usize
         })
         .fold(1, usize::max)
@@ -215,7 +225,7 @@ fn calibrate(probe: impl Fn() -> bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, thread};
+    use std::cell::Cell;
 
     fn cfg() -> Config {
         Config {
@@ -237,18 +247,20 @@ mod tests {
 
     #[test]
     fn test_calibration_ignores_a_stalled_round() {
-        // Stall the first round for longer than the whole loop takes, as a
-        // preemption would.
-        let probes = Cell::new(0);
-        let stalled = calibrate(|| {
-            if probes.get() == 0 {
-                thread::sleep(Duration::from_millis(200));
-            }
-            probes.set(probes.get() + 1);
-            false
-        });
-        let undisturbed = calibrate(|| false);
-        assert!(stalled * 2 >= undisturbed);
+        // An undisturbed round runs 1,000 iterations per microsecond. A round
+        // stalled for longer than the whole loop takes, as a preemption would
+        // stall it, does not lower the rate, wherever it falls.
+        let undisturbed = Duration::from_nanos(CALIBRATION_ROUND_ITERATIONS as u64);
+        let stalled = Duration::from_millis(200);
+        assert_eq!(fastest_rate([undisturbed; CALIBRATION_ROUNDS]), 1_000);
+        for round in 0..CALIBRATION_ROUNDS {
+            let mut rounds = [undisturbed; CALIBRATION_ROUNDS];
+            rounds[round] = stalled;
+            assert_eq!(fastest_rate(rounds), 1_000);
+        }
+
+        // Rounds that all ran slowly still give a rate of one.
+        assert_eq!(fastest_rate([stalled; CALIBRATION_ROUNDS]), 1);
     }
 
     #[test]
