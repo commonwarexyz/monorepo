@@ -1616,6 +1616,32 @@ fn a_target_that_executed_another_input_halts_once_the_input_arrives() {
 }
 
 #[test]
+#[should_panic(expected = "marshal's input differs from the one a state sync target executed")]
+fn restart_checks_inputs_against_earlier_sync_targets() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let parts = Parts {
+            adder: Adder {
+                reach: Reach::Record(100),
+                ..Adder::default()
+            },
+            checkpoint: true,
+            ..Parts::default()
+        };
+        let (executor, _inbox, mailbox) = parts.start(&context).await;
+        assert!(mailbox.sync_to(certified(3, 2, 100)).await);
+        assert!(mailbox.sync_to(certified(5, 1, 200)).await);
+        executor.abort();
+        let _ = executor.await;
+
+        // The sync resumes at 5. Marshal still has to replay the input at 3.
+        let restarted = context.child("restarted");
+        let (executor, mut inbox, _mailbox) = parts.start(&restarted).await;
+        report(&mut inbox, &[(3, 7)]);
+        let _ = executor.await;
+    });
+}
+
+#[test]
 fn a_target_below_the_inputs_marshal_delivers_is_ignored() {
     deterministic::Runner::default().start(|context| async move {
         let parts = Parts {
