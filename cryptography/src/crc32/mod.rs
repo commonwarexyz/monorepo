@@ -29,7 +29,7 @@
 use crate::Hasher;
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
-use commonware_cryptography_crc::extend;
+use commonware_cryptography_crc::{checksum as crc32c, checksum_parts, extend};
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_parallel::Strategy;
@@ -66,7 +66,7 @@ impl Crc32 {
     /// Compute the CRC-32C checksum of `data`.
     #[inline]
     pub fn checksum(data: &[u8]) -> u32 {
-        extend(0, data)
+        crc32c(data)
     }
 
     /// Continue a stream from its finalized CRC-32C checksum.
@@ -80,11 +80,7 @@ impl Hasher for Crc32 {
 
     #[inline]
     fn hash(parts: &[&[u8]]) -> Self::Digest {
-        let mut hasher = Self::default();
-        for part in parts {
-            hasher.update(part);
-        }
-        hasher.finalize().1
+        checksum_parts(parts).into()
     }
 
     fn hash_pair(
