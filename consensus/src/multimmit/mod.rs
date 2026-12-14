@@ -76,8 +76,8 @@
 //! Durable signing history is part of a validator's identity. A validator must never restart with
 //! empty storage under the same epoch key, which could authorize a conflicting subject. Recovery
 //! needs the consensus checkpoint and journal suffix together with the application's matching
-//! durable state; a node that has lost them imports a trusted checkpoint holding both, or joins a
-//! new epoch under a new key.
+//! durable state; a deployment that loses them must restore both externally from a trusted
+//! checkpoint or join a new epoch under a new key. The engine cannot detect key reuse.
 //!
 //! # Deployment
 //!
