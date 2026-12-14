@@ -89,6 +89,16 @@ impl Neon for EmulatedArmV9 {
     }
 
     #[inline]
+    fn u16_widen_madd_lo(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
+        super::neon::EmulatedNeon.u16_widen_madd_lo(acc, a, b)
+    }
+
+    #[inline]
+    fn u16_widen_madd_hi(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
+        super::neon::EmulatedNeon.u16_widen_madd_hi(acc, a, b)
+    }
+
+    #[inline]
     fn u16_doubling_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16 {
         super::neon::EmulatedNeon.u16_doubling_mul_high(a, b)
     }
@@ -118,6 +128,16 @@ impl Neon for EmulatedArmV9 {
     #[inline]
     fn u32_widen_madd(self, acc: Self::U64, a: Self::U32Half, b: Self::U32Half) -> Self::U64 {
         super::neon::EmulatedNeon.u32_widen_madd(acc, a, b)
+    }
+
+    #[inline]
+    fn u32_widen_madd_lo(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
+        super::neon::EmulatedNeon.u32_widen_madd_lo(acc, a, b)
+    }
+
+    #[inline]
+    fn u32_widen_madd_hi(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
+        super::neon::EmulatedNeon.u32_widen_madd_hi(acc, a, b)
     }
 
     #[inline]

@@ -119,12 +119,11 @@ impl NativeArmV9 {
     #[inline]
     fn sve_clz64(self, value: <Self as Simd>::U64) -> <Self as Simd>::U64 {
         let out: <Self as Simd>::U64;
-        // SAFETY: Construction established NEON and SVE. Every SVE vector length is at
-        // least 128 bits. Vn aliases Zn's low 128 bits, P0 is set all-true for 64-bit
-        // elements and declared clobbered, and CLZ writes every active lane independently
-        // so higher source bits cannot affect lanes 0..2 and no prior bits of `out` are
-        // merged. Destination bits above 128 may change and are never observed by
-        // `uint64x2_t`. Neither PTRUE (non-S) nor CLZ accesses memory, the stack, or flags.
+
+        // SAFETY: The token establishes NEON and SVE. Vn aliases the low 128 bits of Zn. PTRUE
+        // enables every 64-bit lane and P0 is declared clobbered. CLZ overwrites each lane
+        // independently, so the two low results depend only on the input V register. Upper lanes
+        // are discarded. Neither instruction touches memory, the stack or flags.
         unsafe {
             asm!(
                 ".irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
@@ -801,6 +800,16 @@ impl Neon for NativeArmV9 {
     }
 
     #[inline]
+    fn u16_widen_madd_lo(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
+        self.0.u16_widen_madd_lo(acc, a, b)
+    }
+
+    #[inline]
+    fn u16_widen_madd_hi(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
+        self.0.u16_widen_madd_hi(acc, a, b)
+    }
+
+    #[inline]
     fn u16_doubling_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16 {
         self.0.u16_doubling_mul_high(a, b)
     }
@@ -833,6 +842,16 @@ impl Neon for NativeArmV9 {
     #[inline]
     fn u32_widen_madd(self, acc: Self::U64, a: Self::U32Half, b: Self::U32Half) -> Self::U64 {
         self.0.u32_widen_madd(acc, a, b)
+    }
+
+    #[inline]
+    fn u32_widen_madd_lo(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
+        self.0.u32_widen_madd_lo(acc, a, b)
+    }
+
+    #[inline]
+    fn u32_widen_madd_hi(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
+        self.0.u32_widen_madd_hi(acc, a, b)
     }
 
     #[inline]
@@ -1008,13 +1027,13 @@ mod tests {
 
     #[test]
     fn test_clz64_encoding() {
-        // Words printed by llvm-mc -triple=aarch64-linux-gnu -mattr=+sve -show-encoding.
+        // Check the PTRUE and CLZ instruction words against llvm-mc with SVE enabled.
         assert_eq!(PTRUE_P0_D_ENCODING, 0x25d8_e3e0);
-        // clz z0.d, p0/m, z0.d
+
+        // CLZ encodes the source at bit 5 and the destination at bit 0. Exercise zero, distinct and
+        // high register indices.
         assert_eq!(CLZ_P0_D_ENCODING, 0x04d9_a000);
-        // clz z5.d, p0/m, z17.d
         assert_eq!(CLZ_P0_D_ENCODING + (17 << 5) + 5, 0x04d9_a225);
-        // clz z31.d, p0/m, z30.d
         assert_eq!(CLZ_P0_D_ENCODING + (30 << 5) + 31, 0x04d9_a3df);
     }
 

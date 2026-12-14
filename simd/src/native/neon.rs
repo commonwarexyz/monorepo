@@ -9,21 +9,22 @@ use core::arch::aarch64::{
     vbslq_u64, vceqq_u8, vcgtq_u8, vcleq_u64, vcombine_u8, vcombine_u64, vcreate_u64, vdup_n_s32,
     vdup_n_u8, vdup_n_u32, vdupq_n_s8, vdupq_n_s16, vdupq_n_s32, vdupq_n_s64, vdupq_n_u8,
     vdupq_n_u16, vdupq_n_u32, vdupq_n_u64, veorq_u8, veorq_u16, veorq_u32, veorq_u64, vextq_u8,
-    vextq_u32, vget_high_u8, vget_low_s16, vget_low_u8, vget_low_u16, vgetq_lane_u8,
+    vextq_u32, vget_high_u8, vget_low_s16, vget_low_u8, vget_low_u16, vget_low_u32, vgetq_lane_u8,
     vgetq_lane_u64, vld1_u8, vld1q_s8, vld1q_u8, vld1q_u16, vld1q_u32, vld1q_u64, vmaxq_u8,
-    vmaxq_u32, vmaxvq_u8, vminq_u8, vminq_u16, vminq_u32, vminvq_u8, vmlal_u32, vmovn_u16,
-    vmovn_u64, vmull_high_s16, vmull_high_u16, vmull_p8, vmull_p64, vmull_s16, vmull_u16,
-    vmull_u32, vmulq_u16, vmulq_u32, vnegq_s64, vorrq_u8, vorrq_u32, vorrq_u64, vpaddq_s32,
-    vqaddq_u8, vqdmulhq_s16, vqdmulhq_s32, vqsubq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpret_p8_u8,
-    vreinterpretq_s16_u16, vreinterpretq_s32_u32, vreinterpretq_s64_u64, vreinterpretq_u8_u16,
-    vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u16_p16, vreinterpretq_u16_s16,
-    vreinterpretq_u16_u8, vreinterpretq_u16_u32, vreinterpretq_u32_s32, vreinterpretq_u32_u8,
-    vreinterpretq_u32_u16, vreinterpretq_u32_u64, vreinterpretq_u64_u8, vreinterpretq_u64_u32,
-    vrev32q_u8, vrev32q_u16, vsetq_lane_u64, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32,
-    vsha256su1q_u32, vshl_u32, vshlq_n_u32, vshlq_u8, vshlq_u16, vshlq_u32, vshlq_u64, vshrn_n_u64,
-    vshrq_n_u8, vsriq_n_u32, vst1q_u8, vst1q_u16, vst1q_u32, vst1q_u64, vsubq_u8, vsubq_u16,
-    vsubq_u32, vsubq_u64, vuzp1q_u8, vuzp1q_u32, vuzp2q_u8, vuzp2q_u16, vuzp2q_u32, vzip1q_u8,
-    vzip1q_u32, vzip1q_u64, vzip2q_u8, vzip2q_u32, vzip2q_u64,
+    vmaxq_u32, vmaxvq_u8, vminq_u8, vminq_u16, vminq_u32, vminvq_u8, vmlal_high_u16,
+    vmlal_high_u32, vmlal_u16, vmlal_u32, vmovn_u16, vmovn_u64, vmull_high_s16, vmull_high_u16,
+    vmull_p8, vmull_p64, vmull_s16, vmull_u16, vmull_u32, vmulq_u16, vmulq_u32, vnegq_s64,
+    vorrq_u8, vorrq_u32, vorrq_u64, vpaddq_s32, vqaddq_u8, vqdmulhq_s16, vqdmulhq_s32, vqsubq_u8,
+    vqtbl1q_u8, vqtbl2q_u8, vreinterpret_p8_u8, vreinterpretq_s16_u16, vreinterpretq_s32_u32,
+    vreinterpretq_s64_u64, vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64,
+    vreinterpretq_u16_p16, vreinterpretq_u16_s16, vreinterpretq_u16_u8, vreinterpretq_u16_u32,
+    vreinterpretq_u32_s32, vreinterpretq_u32_u8, vreinterpretq_u32_u16, vreinterpretq_u32_u64,
+    vreinterpretq_u64_u8, vreinterpretq_u64_u32, vrev32q_u8, vrev32q_u16, vsetq_lane_u64,
+    vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vshl_u32, vshlq_n_u32,
+    vshlq_u8, vshlq_u16, vshlq_u32, vshlq_u64, vshrn_n_u64, vshrq_n_u8, vsriq_n_u32, vst1q_u8,
+    vst1q_u16, vst1q_u32, vst1q_u64, vsubq_u8, vsubq_u16, vsubq_u32, vsubq_u64, vuzp1q_u8,
+    vuzp1q_u32, vuzp2q_u8, vuzp2q_u16, vuzp2q_u32, vzip1q_u8, vzip1q_u32, vzip1q_u64, vzip2q_u8,
+    vzip2q_u32, vzip2q_u64,
 };
 
 /// Native NEON execution token for 128-bit vectors.
@@ -273,7 +274,8 @@ impl Simd for NativeNeon {
     #[inline]
     fn prefetch_read(self, data: &[u8]) {
         if !data.is_empty() {
-            // SAFETY: PRFM is a pure architectural hint that cannot fault or mutate memory.
+            // SAFETY: PRFM hints at a readable byte in a nonempty slice. It writes no memory and
+            // preserves the stack and flags.
             unsafe {
                 core::arch::asm!(
                     "prfm pldl1keep, [{ptr}]",
@@ -764,7 +766,8 @@ impl Simd for NativeNeon {
 
     #[inline]
     fn u64_shl_var(self, value: uint64x2_t, shift: uint64x2_t) -> uint64x2_t {
-        // USHL reads the low signed byte of each lane; mask off lanes with shift >= 64.
+        // USHL takes a signed count from the low byte. Check the full lane so every shift of 64 or
+        // more yields zero.
         // SAFETY: Construction of this token established NEON support.
         unsafe {
             let shifted = vshlq_u64(value, vreinterpretq_s64_u64(shift));
@@ -775,7 +778,8 @@ impl Simd for NativeNeon {
 
     #[inline]
     fn u64_shr_var(self, value: uint64x2_t, shift: uint64x2_t) -> uint64x2_t {
-        // USHL shifts right on negative counts; mask off lanes with shift >= 64.
+        // Negate the count for a right shift. Check the original full lane before keeping the
+        // result because USHL reads only the low byte.
         // SAFETY: Construction of this token established NEON support.
         unsafe {
             let shifted = vshlq_u64(value, vnegq_s64(vreinterpretq_s64_u64(shift)));
@@ -1139,6 +1143,18 @@ impl Neon for NativeNeon {
     }
 
     #[inline]
+    fn u16_widen_madd_lo(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vmlal_u16(acc, vget_low_u16(a), vget_low_u16(b)) }
+    }
+
+    #[inline]
+    fn u16_widen_madd_hi(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vmlal_high_u16(acc, a, b) }
+    }
+
+    #[inline]
     fn u16_doubling_mul_high(self, a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
         // SAFETY: Construction of this token established NEON support.
         unsafe {
@@ -1184,6 +1200,18 @@ impl Neon for NativeNeon {
     fn u32_widen_madd(self, acc: uint64x2_t, a: uint32x2_t, b: uint32x2_t) -> uint64x2_t {
         // SAFETY: Construction of this token established NEON support.
         unsafe { vmlal_u32(acc, a, b) }
+    }
+
+    #[inline]
+    fn u32_widen_madd_lo(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vmlal_u32(acc, vget_low_u32(a), vget_low_u32(b)) }
+    }
+
+    #[inline]
+    fn u32_widen_madd_hi(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vmlal_high_u32(acc, a, b) }
     }
 
     #[inline]
@@ -1437,6 +1465,8 @@ mod sha_tests {
             return;
         };
         let emulated = EmulatedNeon;
+
+        // Compare AESE and AESMC separately so an error in one cannot mask the other.
         for step in 0..64u8 {
             let s: [u8; 16] =
                 core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(step));

@@ -197,7 +197,7 @@ pub trait Simd: Copy + Send + Sync + 'static {
     /// `[a[1], a[3], b[1], b[3]]`.
     fn u32x4_unzip_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
 
-    /// Hints to the processor that `data` will be read soon.
+    /// Hints that the start of `data` will be read soon. An empty slice has no effect.
     #[inline]
     fn prefetch_read(self, _data: &[u8]) {}
 
@@ -844,14 +844,13 @@ pub trait X86V4C: ClMul {
     /// `r[i] = value[i mod 4]` for `0 <= i < 16`.
     fn u32_broadcast_u32x4(self, value: Self::U32x4) -> Self::U32;
 
-    /// One AES encryption round (`ShiftRows`, `SubBytes`, `MixColumns`, `AddRoundKey`)
-    /// independently on each of the four 128-bit groups `16*g..16*g+16` (VAESENC).
-    /// Within each 16-byte group, byte `4*c + r` holds row `r`, column `c` of the FIPS 197 state.
+    /// Applies VAESENC independently to four 16-byte AES states. Each round performs `ShiftRows`,
+    /// `SubBytes`, `MixColumns` and `AddRoundKey`. In each state, byte `4*c + r` holds row `r` of
+    /// column `c`.
     fn aes_enc_round(self, state: Self::U8, round_key: Self::U8) -> Self::U8;
 
-    /// Final AES encryption round (`ShiftRows`, `SubBytes`, `AddRoundKey`, without
-    /// `MixColumns`) independently on each of the four 128-bit groups `16*g..16*g+16` (VAESENCLAST).
-    /// Within each 16-byte group, byte `4*c + r` holds row `r`, column `c` of the FIPS 197 state.
+    /// Applies VAESENCLAST independently to four 16-byte AES states in the same column order as
+    /// `aes_enc_round`. The final round omits `MixColumns`.
     fn aes_enc_last(self, state: Self::U8, round_key: Self::U8) -> Self::U8;
 
     /// `r[i] = leading_zeros_64(value[i])` in `0..=64` (VPLZCNTQ).
@@ -943,6 +942,12 @@ pub trait Neon: ClMul {
     /// `r[i] = high[i-8] mod 2^8` for `8 <= i < 16`.
     fn u16_narrow_pair(self, low: Self::U16, high: Self::U16) -> Self::U8;
 
+    /// `r[i] = (acc[i] + a[i] * b[i]) mod 2^32` for `0 <= i < 4` (UMLAL).
+    fn u16_widen_madd_lo(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32;
+
+    /// `r[i] = (acc[i] + a[i + 4] * b[i + 4]) mod 2^32` for `0 <= i < 4` (UMLAL2).
+    fn u16_widen_madd_hi(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32;
+
     /// Let `s(x) = x` if `x < 2^15`, otherwise `x - 2^16` (the lane as a two's complement
     /// integer). `r[i] = floor(2 * s(a[i]) * s(b[i]) / 2^16) mod 2^16`, except that
     /// `r[i] = 2^15 - 1` if `a[i] = b[i] = 2^15` (SQDMULH).
@@ -977,6 +982,12 @@ pub trait Neon: ClMul {
     /// `r[i] = (acc[i] + a[i] * b[i]) mod 2^64` for `0 <= i < 2`.
     fn u32_widen_madd(self, acc: Self::U64, a: Self::U32Half, b: Self::U32Half) -> Self::U64;
 
+    /// `r[i] = (acc[i] + a[i] * b[i]) mod 2^64` for `0 <= i < 2` (UMLAL).
+    fn u32_widen_madd_lo(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64;
+
+    /// `r[i] = (acc[i] + a[i + 2] * b[i + 2]) mod 2^64` for `0 <= i < 2` (UMLAL2).
+    fn u32_widen_madd_hi(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64;
+
     /// Let `s(x) = x` if `x < 2^31`, otherwise `x - 2^32` (the lane as a two's complement
     /// integer). `r[i] = floor(2 * s(a[i]) * s(b[i]) / 2^32) mod 2^32`, except that
     /// `r[i] = 2^31 - 1` if `a[i] = b[i] = 2^31` (SQDMULH).
@@ -984,8 +995,8 @@ pub trait Neon: ClMul {
     /// For `a[i], b[i] < 2^31`, `r[i] = floor(a[i] * b[i] / 2^31)`.
     fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32;
 
-    /// Single-round AES encryption step without MixColumns: `SubBytes(ShiftRows(state ^ round_key))`
-    /// (AESE). Byte `4*c + r` holds row `r`, column `c` of the FIPS 197 state.
+    /// Applies `SubBytes(ShiftRows(state ^ round_key))` to one AES state (AESE). Byte `4*c + r`
+    /// holds row `r` of column `c`.
     fn aes_enc(self, state: Self::U8, round_key: Self::U8) -> Self::U8;
 
     /// Applies AES MixColumns to the four columns of a 128-bit state (AESMC).

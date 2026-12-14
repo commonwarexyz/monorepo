@@ -74,16 +74,16 @@ impl<S: Simd> Operation<S> for Permute<'_> {
     }
 }
 
-/// Adds `bytes` to the bytes of `state` that start at `offset`, one byte at a time.
+/// XORs an unaligned byte range into the state starting at `offset`.
 fn add_few_bytes(state: &mut [u64; WORDS], offset: usize, bytes: &[u8]) {
     for (position, &byte) in (offset..).zip(bytes) {
         state[position / 8] ^= u64::from(byte) << (8 * (position % 8));
     }
 }
 
-/// Adds `bytes` to the bytes of `state` that start at `offset`.
+/// XORs the input into the state starting at byte `offset`.
 fn add_bytes(state: &mut [u64; WORDS], offset: usize, bytes: &[u8]) {
-    // Split off the bytes that complete the word at `offset`, then add whole words.
+    // Finish the word at `offset` before absorbing whole words.
     let (head, bytes) = bytes.split_at(bytes.len().min(offset.wrapping_neg() % 8));
     let (words, tail) = bytes.as_chunks::<8>();
     add_few_bytes(state, offset, head);
@@ -94,14 +94,14 @@ fn add_bytes(state: &mut [u64; WORDS], offset: usize, bytes: &[u8]) {
     add_few_bytes(state, offset + 8 * words.len(), tail);
 }
 
-/// Copies the bytes of `state` that start at `offset` to `bytes`, one byte at a time.
+/// Copies a byte range from the state one byte at a time.
 fn copy_few_bytes(state: &[u64; WORDS], offset: usize, bytes: &mut [u8]) {
     for (position, byte) in (offset..).zip(bytes) {
         *byte = (state[position / 8] >> (8 * (position % 8))) as u8;
     }
 }
 
-/// Copies the bytes of `state` that start at `offset` to `bytes`.
+/// Copies state bytes starting at `offset` into `bytes`.
 fn copy_bytes(state: &[u64; WORDS], offset: usize, bytes: &mut [u8]) {
     // Split off the bytes that complete the word at `offset`, then copy whole words.
     let (head, bytes) = bytes.split_at_mut(bytes.len().min(offset.wrapping_neg() % 8));
@@ -114,10 +114,9 @@ fn copy_bytes(state: &[u64; WORDS], offset: usize, bytes: &mut [u8]) {
     copy_few_bytes(state, offset + 8 * words.len(), tail);
 }
 
-/// Absorbs a SHAKE128 or SHAKE256 input. Use [SHAKE128] or [SHAKE256] for `RATE`.
-///
-/// The state is zeroized on drop, since some inputs are secret.
+/// Absorbs a message at rate [SHAKE128] or [SHAKE256] and clears the state on drop.
 pub struct Shake<const RATE: usize> {
+    /// Keccak state after XORing the buffered input into the rate portion.
     state: [u64; WORDS],
 
     /// Number of bytes absorbed since the last permutation, below `RATE`.
@@ -136,6 +135,10 @@ impl<const RATE: usize> Shake<RATE> {
     /// Starts a computation with no input. Only the two FIPS 202 rates are supported.
     pub const fn new() -> Self {
         const { assert!(RATE == SHAKE128 || RATE == SHAKE256) };
+        Self::empty()
+    }
+
+    const fn empty() -> Self {
         Self {
             state: [0; WORDS],
             absorbed: 0,
@@ -143,18 +146,38 @@ impl<const RATE: usize> Shake<RATE> {
     }
 
     /// Absorbs another part of the input.
-    pub fn update(&mut self, mut input: &[u8]) {
-        while let Some(state) = self.absorb_block(&mut input) {
-            dispatch(Permute(state));
-        }
+    pub fn update(&mut self, input: &[u8]) {
+        self.absorb_with(input, |state| dispatch(Permute(state)));
     }
 
     /// Absorbs another part of the input on the caller's SIMD backend.
     #[inline]
-    pub fn absorb<S: Simd>(&mut self, simd: S, mut input: &[u8]) {
-        while let Some(state) = self.absorb_block(&mut input) {
-            simd.execute(Permute(state));
+    pub fn absorb<S: Simd>(&mut self, simd: S, input: &[u8]) {
+        self.absorb_with(input, |state| simd.execute(Permute(state)));
+    }
+
+    #[inline]
+    fn absorb_with(&mut self, mut input: &[u8], mut permute: impl FnMut(&mut [u64; WORDS])) {
+        // Complete any block left by the preceding input.
+        if self.absorbed != 0 {
+            let Some(state) = self.absorb_block(&mut input) else {
+                return;
+            };
+            permute(state);
         }
+
+        // Every full block starts at word zero and has a fixed number of words.
+        let (blocks, rest) = input.as_chunks::<RATE>();
+        for block in blocks {
+            for (word, bytes) in self.state.iter_mut().zip(block.as_chunks::<8>().0) {
+                *word ^= u64::from_le_bytes(*bytes);
+            }
+            permute(&mut self.state);
+        }
+
+        // A partial block stays open for more input or padding.
+        add_bytes(&mut self.state, 0, rest);
+        self.absorbed = rest.len();
     }
 
     /// Absorbs through the next block boundary for batching with other states.
@@ -198,10 +221,9 @@ impl<const RATE: usize> Default for Shake<RATE> {
     }
 }
 
-/// The output of a SHAKE computation with a rate of `RATE` bytes.
-///
-/// The state is zeroized on drop, since some outputs are secret.
+/// Reads SHAKE output in blocks of `RATE` bytes and clears the state on drop.
 pub struct Squeeze<const RATE: usize> {
+    /// Keccak state whose rate portion contains the current output block.
     state: [u64; WORDS],
 
     /// Number of bytes returned since the last permutation. When it is `RATE`, [Squeeze::squeeze]
@@ -218,7 +240,7 @@ impl<const RATE: usize> Drop for Squeeze<RATE> {
 impl<const RATE: usize> ZeroizeOnDrop for Squeeze<RATE> {}
 
 impl<const RATE: usize> Squeeze<RATE> {
-    /// Fills `output` with the next bytes of the output.
+    /// Fills `output` from the current position in the SHAKE stream.
     pub fn read(&mut self, output: &mut [u8]) {
         self.read_with(output, |state| dispatch(Permute(state)));
     }
@@ -253,17 +275,55 @@ pub fn shake256(parts: &[&[u8]], output: &mut [u8]) {
     shake.finish().read(output);
 }
 
+/// Computes SHA3-256 or SHA3-512 over the concatenation of `parts` on the
+/// caller's SIMD backend. The output length selects the function.
+pub struct Sha3<'a, const N: usize> {
+    /// Input slices in message order.
+    pub parts: &'a [&'a [u8]],
+    /// Receives 32 bytes for SHA3-256 or 64 bytes for SHA3-512.
+    pub output: &'a mut [u8; N],
+}
+
+impl<const N: usize> Sha3<'_, N> {
+    #[inline(always)]
+    fn hash<S: Simd, const RATE: usize>(self, simd: S) {
+        // SHA-3 reserves twice the digest length as capacity (FIPS 202, Section 6.1).
+        const { assert!(RATE + 2 * N == 8 * WORDS) };
+        let mut state = Shake::<RATE>::empty();
+        for part in self.parts {
+            state.absorb(simd, part);
+        }
+
+        // The suffix 01 and the first padding bit occupy the three low bits.
+        state.pad(0x06).squeeze(simd, self.output);
+    }
+}
+
+impl<S: Simd> Operation<S> for Sha3<'_, 32> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        self.hash::<S, 136>(simd);
+    }
+}
+
+impl<S: Simd> Operation<S> for Sha3<'_, 64> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        self.hash::<S, 72>(simd);
+    }
+}
+
 /// Computes SHA3-256 over the concatenation of `parts`.
 pub fn sha3_256(parts: &[&[u8]]) -> [u8; 32] {
-    // SHA3-256 and SHAKE256 absorb the same number of bytes per block.
-    let mut state = Shake::<SHAKE256>::new();
-    for part in parts {
-        state.update(part);
-    }
-
-    // SHA3-256 appends the domain bits 01 and returns exactly 32 bytes.
     let mut output = [0; 32];
-    state.pad(0x06).read(&mut output);
+    dispatch(Sha3 {
+        parts,
+        output: &mut output,
+    });
     output
 }
 
@@ -276,7 +336,8 @@ mod tests {
     fn domain_padding_and_stream_boundaries() {
         let input = core::array::from_fn::<_, 337, _>(|i| i as u8);
         for len in [
-            0, 1, 7, 8, 9, 135, 136, 137, 167, 168, 169, 271, 272, 335, 336, 337,
+            0, 1, 7, 8, 9, 71, 72, 73, 135, 136, 137, 143, 144, 145, 167, 168, 169, 271, 272, 335,
+            336, 337,
         ] {
             // Leave an empty part between two possibly unaligned slices.
             let bytes = &input[..len];
@@ -284,6 +345,12 @@ mod tests {
             let parts: &[&[u8]] = &[left, &[], right];
             let expected: [u8; 32] = sha3::Sha3_256::digest(bytes).into();
             assert_eq!(sha3_256(parts), expected);
+            let mut digest = [0; 64];
+            dispatch(Sha3 {
+                parts,
+                output: &mut digest,
+            });
+            assert_eq!(digest[..], sha3::Sha3_512::digest(bytes)[..]);
 
             // Cross an output block boundary after a partial word.
             let mut reference = sha3::Shake128::default();

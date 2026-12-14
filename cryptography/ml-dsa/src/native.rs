@@ -39,10 +39,10 @@
 // with the instructions of the backend enabled. The helpers that a kernel calls are
 // `#[inline(always)]`, so the compiler builds them with the same instructions.
 //
-// An `Operation` can carry a second method for one backend beside the portable one, for a kernel
-// that an instruction of that backend speeds up. `sample` packs the candidates it keeps with one
-// instruction of AVX-512, and `field` takes the high half of a product with one instruction of
-// NEON.
+// Backend-specific operations can replace the portable kernel. Matrix sampling packs accepted
+// candidates with AVX-512 compression or NEON table lookups. The field kernel uses NEON to take the
+// upper half of a product. Armv9 can advance two Keccak states in a vector alongside a third in
+// integer registers.
 //
 // # Tests
 //

@@ -1,9 +1,8 @@
-//! Vectorized 31-bit prime arithmetic and NTT over `commonware-simd` 32-bit integer lanes.
-//!
-//! Matches `crate::fn_dsa::kgen::mp31` and `poly::{mp_NTT, mp_iNTT}` bit-for-bit on every backend.
+//! Arithmetic and number-theoretic transforms over 31-bit primes. Each lane uses the same
+//! Montgomery representation and bit-reversed roots as scalar key generation.
 
-use crate::fn_dsa::kgen::mp31::{REV10, mp_R, mp_add, mp_half, mp_mmul, mp_sub};
-use commonware_simd::Simd;
+use crate::fn_dsa::kgen::mp31::{REV10, mp_add, mp_half, mp_mmul, mp_sub};
+use commonware_simd::{Neon, Operation, Simd};
 
 /// Largest `U32_LANES` of any backend.
 const MAX_LANES: usize = 16;
@@ -14,16 +13,18 @@ pub(crate) fn tbmask_vec<S: Simd>(simd: S, x: S::U32) -> S::U32 {
     simd.u32_sub(simd.u32_splat(0), simd.u32_shr::<31>(x))
 }
 
+// Because 2p fits in a word, a wrapped negative difference exceeds its representative in [0, p).
+// The unsigned minimum selects the representative.
 #[inline(always)]
 pub(crate) fn mp_add_vec<S: Simd>(simd: S, a: S::U32, b: S::U32, p: S::U32) -> S::U32 {
-    let d = simd.u32_sub(simd.u32_add(a, b), p);
-    simd.u32_add(d, simd.u32_and(p, tbmask_vec(simd, d)))
+    let sum = simd.u32_add(a, b);
+    simd.u32_min(sum, simd.u32_sub(sum, p))
 }
 
 #[inline(always)]
 pub(crate) fn mp_sub_vec<S: Simd>(simd: S, a: S::U32, b: S::U32, p: S::U32) -> S::U32 {
     let d = simd.u32_sub(a, b);
-    simd.u32_add(d, simd.u32_and(p, tbmask_vec(simd, d)))
+    simd.u32_min(d, simd.u32_add(d, p))
 }
 
 #[inline(always)]
@@ -42,25 +43,72 @@ pub(crate) fn mp_mmul_vec<S: Simd>(
     p: S::U32,
     p0i: S::U32,
 ) -> S::U32 {
-    let z_even = simd.u32_mul_even(a, b);
-    let z_odd = simd.u32_mul_odd(a, b);
-    let w_even = simd.u32_mul_even(simd.u64_as_u32(z_even), p0i);
-    let w_odd = simd.u32_mul_even(simd.u64_as_u32(z_odd), p0i);
-    let wp_even = simd.u32_mul_even(simd.u64_as_u32(w_even), p);
-    let wp_odd = simd.u32_mul_even(simd.u64_as_u32(w_odd), p);
-    let even_hi = simd.u64_shr::<32>(simd.u64_add(z_even, wp_even));
-    let odd_hi = simd.u64_and(
-        simd.u64_add(z_odd, wp_odd),
-        simd.u64_splat(0xFFFF_FFFF_0000_0000),
-    );
-    let hi = simd.u64_as_u32(simd.u64_or(even_hi, odd_hi));
-    let d = simd.u32_sub(hi, p);
-    simd.u32_add(d, simd.u32_and(p, tbmask_vec(simd, d)))
+    let hi = simd.execute(Montgomery::<S> { a, b, p, p0i });
+    simd.u32_min(hi, simd.u32_sub(hi, p))
 }
 
-/// `mp_div` across all `U32` lanes: `x / y mod p`, or zero where `y` is not invertible.
-///
-/// Runs the same 60 constant-time binary GCD iterations as the scalar function.
+/// Returns the high words of the Montgomery sums before the final subtraction. All lanes share the
+/// 31-bit prime `p` and its negative inverse `p0i` modulo 2^32.
+struct Montgomery<S: Simd> {
+    a: S::U32,
+    b: S::U32,
+    p: S::U32,
+    p0i: S::U32,
+}
+
+impl<S: Simd> Operation<S> for Montgomery<S> {
+    type Output = S::U32;
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> S::U32 {
+        // Even and odd lanes widen into separate vectors.
+        let Self { a, b, p, p0i } = self;
+        let z_even = simd.u32_mul_even(a, b);
+        let z_odd = simd.u32_mul_odd(a, b);
+        let w_even = simd.u32_mul_even(simd.u64_as_u32(z_even), p0i);
+        let w_odd = simd.u32_mul_even(simd.u64_as_u32(z_odd), p0i);
+        let wp_even = simd.u32_mul_even(simd.u64_as_u32(w_even), p);
+        let wp_odd = simd.u32_mul_even(simd.u64_as_u32(w_odd), p);
+
+        // Reassemble the high words in input order.
+        let even_hi = simd.u64_shr::<32>(simd.u64_add(z_even, wp_even));
+        let odd_hi = simd.u64_and(
+            simd.u64_add(z_odd, wp_odd),
+            simd.u64_splat(0xFFFF_FFFF_0000_0000),
+        );
+        simd.u64_as_u32(simd.u64_or(even_hi, odd_hi))
+    }
+
+    #[inline(always)]
+    fn neon(self, simd: S) -> S::U32
+    where
+        S: Neon,
+    {
+        const { assert!(S::U32_LANES == 4) };
+        let Self { a, b, p, p0i } = self;
+
+        // A parallel low product starts computing k without waiting for
+        // either widening product. Each half then takes one multiply-add.
+        //
+        //   a*b       [L0 H0 L1 H1]  [L2 H2 L3 H3]
+        //   + k*p    [ 0 R0  0 R1]  [ 0 R2  0 R3]
+        //   odd words       [R0 R1 R2 R3]
+        let lo = simd.u32_widen_madd_lo(simd.u64_splat(0), a, b);
+        let hi = simd.u32_widen_madd_hi(simd.u64_splat(0), a, b);
+        let low = simd.u32_mul(a, b);
+        let k = simd.u32_mul(low, p0i);
+        let lo = simd.u32_widen_madd_lo(lo, k, p);
+        let hi = simd.u32_widen_madd_hi(hi, k, p);
+        simd.u32_permute2(
+            simd.u64_as_u32(lo),
+            simd.u64_as_u32(hi),
+            simd.u32_load(&[1, 3, 5, 7]),
+        )
+    }
+}
+
+/// Computes `x / y mod p` in each lane using 60 binary GCD iterations. A lane with a noninvertible
+/// denominator returns zero.
 #[inline(always)]
 pub(crate) fn mp_div_vec<S: Simd>(simd: S, x: S::U32, y: S::U32, p: S::U32) -> S::U32 {
     let zero = simd.u32_splat(0);
@@ -83,11 +131,13 @@ pub(crate) fn mp_div_vec<S: Simd>(simd: S, x: S::U32, y: S::U32, p: S::U32) -> S
     simd.u32_and(v, tbmask_vec(simd, simd.u32_sub(b, simd.u32_splat(2))))
 }
 
-/// Writes `out[REV10[i << (10 - logn)]] = x0 * (w / R)^i mod p` for `i < 2^logn`, the
-/// Montgomery power chain of `poly::mp_mkgm` and `poly::mp_mkigm`.
+/// Writes Montgomery powers in bit-reversed order. For `i < 2^logn`,
 ///
-/// The first vector comes from the scalar chain, and each later vector is the previous one
-/// times `(w / R)^U32_LANES`. Every value is canonical, so the results match the chain.
+/// ```text
+///     out[REV10[i << (10 - logn)]] = x0 * (w / R)^i mod p
+/// ```
+///
+/// Each vector advances by `U32_LANES` powers from the previous one.
 #[inline(always)]
 pub(crate) fn mp_rev_powers<S: Simd>(
     simd: S,
@@ -98,6 +148,7 @@ pub(crate) fn mp_rev_powers<S: Simd>(
     p0i: u32,
     out: &mut [u32],
 ) {
+    // Seed the first vector with successive powers in Montgomery form.
     let n = 1usize << logn;
     let k = 10 - logn;
     let lanes = S::U32_LANES;
@@ -111,10 +162,15 @@ pub(crate) fn mp_rev_powers<S: Simd>(
     if n <= lanes {
         return;
     }
-    let mut step = mp_R(p);
-    for _ in 0..lanes {
-        step = mp_mmul(step, w, p, p0i);
+
+    // Squaring log2(lanes) times gives the stride between successive vectors.
+    const { assert!(S::U32_LANES.is_power_of_two()) };
+    let mut step = w;
+    for _ in 0..S::U32_LANES.ilog2() {
+        step = mp_mmul(step, step, p, p0i);
     }
+
+    // Write each vector at bit-reversed indices.
     let vstep = simd.u32_splat(step);
     let vp = simd.u32_splat(p);
     let vp0i = simd.u32_splat(p0i);
@@ -238,7 +294,7 @@ pub(crate) fn mp_intt<S: Simd>(simd: S, logn: u32, a: &mut [u32], igm: &[u32], p
 mod tests {
     use super::*;
     use crate::fn_dsa::kgen::{
-        mp31::{PRIMES, mp_hR},
+        mp31::{PRIMES, mp_R, mp_hR},
         poly::{mp_NTT, mp_iNTT, mp_mkgmigm},
     };
     use commonware_simd::{Operation, check_consistent, dispatch};
@@ -290,6 +346,7 @@ mod tests {
         }
     }
 
+    /// The forward and inverse power tables must agree with the scalar root generator.
     #[test]
     fn mp_rev_powers_matches_scalar_across_profiles() {
         for logn in 0..=10u32 {
@@ -309,12 +366,19 @@ mod tests {
                     &mut want_gm[..n],
                     &mut want_igm[..n],
                 );
-                assert_eq!(gm, want_gm, "gm logn={logn} prime={prime}");
-                assert_eq!(igm, want_igm, "igm logn={logn} prime={prime}");
+                assert_eq!(
+                    gm, want_gm,
+                    "forward roots must agree for logn={logn}, prime {prime}"
+                );
+                assert_eq!(
+                    igm, want_igm,
+                    "inverse roots must agree for logn={logn}, prime {prime}"
+                );
             }
         }
     }
 
+    /// Compare both transform directions with their scalar results.
     #[test]
     fn mp_ntt_matches_scalar_across_profiles() {
         let pr = PRIMES[0];

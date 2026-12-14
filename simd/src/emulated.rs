@@ -1049,6 +1049,44 @@ mod test_utils {
         }
     }
 
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn widening_multiply_adds() {
+        fn check<S: Neon>(simd: S) {
+            // Distinct halves expose lane swaps. The first sum in each half wraps.
+            let a = simd.u16_load(&[u16::MAX, 1, 2, 3, 4, 5, 6, 7]);
+            let b = simd.u16_load(&[u16::MAX, 8, 7, 6, 5, 4, 3, 2]);
+            let acc = simd.u32_load(&[u32::MAX, 1, 2, 3]);
+            let lo = simd.u16_widen_madd_lo(acc, a, b);
+            let hi = simd.u16_widen_madd_hi(acc, a, b);
+            assert_eq!(words(simd, lo), [0xfffe_0000, 9, 16, 21]);
+            assert_eq!(words(simd, hi), [19, 21, 20, 17]);
+
+            // A full product needs all 64 bits before the wrapping addition.
+            let a = simd.u32_load(&[u32::MAX, 2, 3, 4]);
+            let b = simd.u32_load(&[u32::MAX, 5, 6, 7]);
+            let acc = simd.u64_load(&[u64::MAX, 1]);
+            assert_eq!(
+                longs(simd, simd.u32_widen_madd_lo(acc, a, b)),
+                [0xffff_fffe_0000_0000, 11]
+            );
+            assert_eq!(longs(simd, simd.u32_widen_madd_hi(acc, a, b)), [17, 29]);
+        }
+
+        // Check the scalar models on every host and the hardware profiles where available.
+        check(super::EmulatedNeon);
+        check(super::EmulatedArmV9);
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            if let Some(simd) = crate::native::NativeNeon::new() {
+                check(simd);
+            }
+            if let Some(simd) = crate::native::NativeArmV9::new() {
+                check(simd);
+            }
+        }
+    }
+
     pub fn widening<S: Neon>(simd: S) {
         let input = [u64::MAX, 0x1234_5678_9abc_def0];
         let a = simd.u64_narrow(simd.u64_load(&input));

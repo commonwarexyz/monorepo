@@ -84,6 +84,16 @@ impl Neon for EmulatedNeon {
     }
 
     #[inline]
+    fn u16_widen_madd_lo(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
+        core::array::from_fn(|i| acc[i].wrapping_add(u32::from(a[i]) * u32::from(b[i])))
+    }
+
+    #[inline]
+    fn u16_widen_madd_hi(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
+        core::array::from_fn(|i| acc[i].wrapping_add(u32::from(a[i + 4]) * u32::from(b[i + 4])))
+    }
+
+    #[inline]
     fn u16_doubling_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16 {
         core::array::from_fn(|i| {
             if a[i] == 0x8000 && b[i] == 0x8000 {
@@ -120,6 +130,16 @@ impl Neon for EmulatedNeon {
     #[inline]
     fn u32_widen_madd(self, acc: Self::U64, a: Self::U32Half, b: Self::U32Half) -> Self::U64 {
         core::array::from_fn(|i| acc[i].wrapping_add(u64::from(a[i]) * u64::from(b[i])))
+    }
+
+    #[inline]
+    fn u32_widen_madd_lo(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
+        core::array::from_fn(|i| acc[i].wrapping_add(u64::from(a[i]) * u64::from(b[i])))
+    }
+
+    #[inline]
+    fn u32_widen_madd_hi(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
+        core::array::from_fn(|i| acc[i].wrapping_add(u64::from(a[i + 2]) * u64::from(b[i + 2])))
     }
 
     #[inline]
