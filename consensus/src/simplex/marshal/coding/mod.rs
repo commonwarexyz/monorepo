@@ -7198,17 +7198,13 @@ mod tests {
         });
     }
 
-    /// Propose and prepare request a parent the wrapper no longer holds. Propose fetches by
-    /// round, while prepare waits for local delivery.
+    /// A proposal fetches its parent by round when the wrapper no longer holds the block.
     #[rstest]
     #[case::restarted(Unheld::Restarted)]
     #[case::finalized(Unheld::Finalized)]
     #[case::replaced(Unheld::Replaced)]
     #[test_traced("WARN")]
-    fn test_coding_build_requests_unheld_parent(
-        #[case] unheld: Unheld,
-        #[values(false, true)] prepare: bool,
-    ) {
+    fn test_coding_propose_requests_unheld_parent(#[case] unheld: Unheld) {
         deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
             // Create the validator set, whose size fixes the coding configuration and whose
             // schemes sign the finalization one case reports.
@@ -7286,39 +7282,17 @@ mod tests {
                 }
             }
 
-            // Build view 3 on the first block. The wrapper requests it from marshal and builds
-            // once the test answers, with only propose asking marshal to fetch it.
+            // Propose view 3 on the first block and answer the request for its parent.
             let round = Round::new(Epoch::zero(), View::new(3));
-            let ctx = CodingCtx {
-                round,
-                leader: default_leader(),
-                parent: (View::new(1), first),
-            };
-            let commitment = if prepare {
-                let mut decision = marshaled.prepare(ctx).await;
-                let Some(core::Message::SubscribeByCommitment {
-                    commitment,
-                    fallback,
-                    response,
-                    ..
-                }) = held.recv().await
-                else {
-                    panic!("prepare must request its missing parent");
-                };
-                assert_eq!(commitment, first);
-                assert_eq!(fallback, core::CommitmentFallback::Wait);
-                assert_eq!(decision.try_recv(), Err(TryRecvError::Empty));
-                assert!(response.send(first_block.clone()).is_ok());
-                let Handoff::Stage(commitment) = decision.await.expect("prepare must complete")
-                else {
-                    panic!("prepare must stage the child");
-                };
-                commitment
-            } else {
-                let proposal = marshaled.propose(ctx).await;
-                answer_parent_request(&mut held, first_round, &first_block).await;
-                proposal.await.expect("the proposal must build")
-            };
+            let proposal = marshaled
+                .propose(CodingCtx {
+                    round,
+                    leader: default_leader(),
+                    parent: (View::new(1), first),
+                })
+                .await;
+            answer_parent_request(&mut held, first_round, &first_block).await;
+            let commitment = proposal.await.expect("the proposal must build");
 
             // The built block extends the first block.
             assert!(

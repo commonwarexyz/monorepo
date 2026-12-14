@@ -114,13 +114,16 @@ impl<D: Digest, B: Clone> Gates<D, B> {
         self.inner.lock().certifications.remove(&(round, digest))
     }
 
-    /// Removes and returns the staged proposal for `(round, digest)`, if present, and whether
-    /// it must not be sent because it was already sent or was staged at or below the decided
-    /// cutoff.
+    /// Takes the staged block and ack for `(round, digest)` at lock-in. The block becomes
+    /// the cached parent if its round is above the decided cutoff and at least as high as
+    /// the cached round.
     ///
-    /// The taken block and ack are handed to marshal exactly once: by the lock-in
-    /// broadcast, or by certification if it arrives first. The lock-in broadcast sends a
-    /// proposal that was not sent, so the proposal counts as sent once taken.
+    /// The flag tells the relay to skip sending a block already sent or staged at or below
+    /// the cutoff. Taking the proposal marks `(round, digest)` as sent.
+    ///
+    /// Lock-in and [`claim`](Self::claim) consume the same entry. In Simplex the leader
+    /// locks in its proposal before publishing the vote peers need to notarize it, so
+    /// certification follows lock-in.
     pub(crate) fn take_staged(&self, round: Round, digest: D) -> Option<(Staged<B>, bool)> {
         let mut inner = self.inner.lock();
         let staged = inner.proposals.remove(&(round, digest))?;
@@ -270,7 +273,6 @@ impl<D: Digest, B: Clone> Gates<D, B> {
             if inner.decided.is_some_and(|decided| round <= decided) {
                 inner.sent.insert((round, digest));
             }
-
             inner
                 .proposals
                 .insert((round, digest), Staged { block, ack });
