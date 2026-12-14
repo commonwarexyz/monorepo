@@ -1442,6 +1442,12 @@ mod tests {
         let merkleized = futures::executor::block_on(merkleize);
         assert_eq!(merkleized.root(&hasher, 0).unwrap(), expected);
 
+        // The root comes from the batch's peaks alone. Applying the batch to a structure without
+        // its ancestors checks the records it retains.
+        let mut applied = Mem::<mmb::Family, <Sha256 as Hasher>::Digest>::new();
+        applied.apply_batch(&merkleized).unwrap();
+        assert_eq!(applied.root(&hasher, 0).unwrap(), expected);
+
         // Drop the waiter as well. The queued worker owns its parent until it completes.
         let (a, b) = grafted_chain(&strategy, &mem);
         let parent = Arc::downgrade(&b);
