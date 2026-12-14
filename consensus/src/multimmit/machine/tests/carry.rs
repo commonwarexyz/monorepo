@@ -2,13 +2,14 @@
 //! snapshot rebase tests.
 
 use super::fixtures::{
-    Harness, TestMachine, attestation, complete_custody, digest, durable_effect, observe,
-    poll_seed, prepare_block, sign_job, snapshot_reason, start_profile, symbolic_da_certificate,
-    threshold_share, transition_reason,
+    CountingHasher, Harness, TestMachine, attestation, complete_custody, digest, durable_effect,
+    observe, poll_seed, prepare_block, sign_job, snapshot_reason, start_profile,
+    symbolic_da_certificate, threshold_share, transition_reason,
 };
 use crate::{
     Epochable as _,
     multimmit::{
+        algebra::{FinalTips, validate_lqc},
         config::{Profile, Protocol, Role, Tuning},
         epoch::{
             PriorParticipation, Selected,
@@ -26,9 +27,10 @@ use crate::{
                 CapabilitiesExt as _, Drive as _, EffectExt, MachineExt as _, Until,
                 fixtures::{symbolic_lqc, symbolic_vqc, vote},
             },
+            verification::Observation,
         },
         mocks::{Bls, Committee},
-        scheme::bls12381::Aggregate,
+        scheme::{CertificateVotes, bls12381::Aggregate},
         types::{
             Anchor, Artifact, BlockRef, ChainId, ChainProposal, DaVote, DigestedLeader, Extension,
             LeaderBlock, Lqc, PathLimits, Position, SignedTransactionBlock, TransactionBlockHeader,
@@ -546,6 +548,55 @@ fn repeated_carry_keeps_reserved_header_without_overwriting_original_envelope() 
         restored.ordinary_carry().produced_at(Height::new(1)),
         Some(&ProducedCarry::Reserved(carried_header))
     );
+}
+
+#[test]
+fn live_floor_reuses_final_tips_and_replay_derives_the_same_heights() {
+    let profile = finite_profile(Role::Validator(Participant::new(5)), 10, false, None);
+    let codec = profile.codec();
+    let epoch = profile.protocol().epoch();
+    let header = child_header(epoch, profile.protocol().genesis().tips()[0], b"placed");
+    let (lqc, exit) = lqc_for_tips(&profile, View::new(1), &[Some(header), None]);
+    let (mut machine, _) = start_profile(profile.clone());
+    let job = observe(&mut machine, Artifact::Vqc(exit));
+    let verified = machine.verify(&job, true, Until::Step);
+    machine.drain_persisting(verified);
+    assert_eq!(machine.view(), View::new(2));
+    let checkpoint = machine.checkpoint_cut().unwrap();
+
+    let leader = lqc.leader().digest::<Sha256>();
+    let validated = validate_lqc::<Sha256, _, _>(
+        &lqc,
+        codec,
+        CertificateVotes {
+            leader,
+            designated: lqc.expand_votes(leader, codec).unwrap(),
+            conflicting: Vec::new(),
+        },
+    )
+    .unwrap();
+    CountingHasher::reset();
+    FinalTips::from_lqc::<CountingHasher, _>(&lqc, codec).unwrap();
+    let extraction = CountingHasher::take();
+    assert!(extraction > 0);
+
+    // Both cases have the same V-QC projection. Only the live path has final tips.
+    let proof = Arc::new(Artifact::Lqc(lqc));
+    let advance = |validation| {
+        let mut core =
+            Machine::<CountingHasher, _>::restore(profile.clone(), checkpoint.clone()).unwrap();
+        core.apply_finality(Observation::new(2, 0), Arc::clone(&proof), validation)
+            .unwrap();
+        let change = core.next_finality_floor_change().unwrap();
+        let event = DomainEvent::new(epoch, checkpoint.cursor().next().unwrap(), change);
+        CountingHasher::reset();
+        core.apply_event(&event).unwrap();
+        let hashes = CountingHasher::take();
+        assert_eq!(core.safe_ordered_height(ChainId::new(0)), Height::new(1));
+        assert_eq!(core.safe_ordered_height(ChainId::new(1)), Height::zero());
+        hashes
+    };
+    assert_eq!(advance(None), advance(Some(validated)) + extraction);
 }
 
 #[test]

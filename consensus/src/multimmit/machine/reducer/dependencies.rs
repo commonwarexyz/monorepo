@@ -59,7 +59,7 @@ impl<S: Scheme, D: Digest> From<Option<ValidatedCertificate<S, D>>> for Validate
                 vqc: Some(vqc),
             },
             Some(ValidatedCertificate::Lqc(lqc)) => Self {
-                derivations: Some(CertificateDerivations::from(lqc)),
+                derivations: Some(CertificateDerivations::Lqc(lqc)),
                 vqc: None,
             },
             None => Self {

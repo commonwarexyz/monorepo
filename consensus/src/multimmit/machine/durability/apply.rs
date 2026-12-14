@@ -737,7 +737,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .checked_add(1)
             .map(View::new)
             .ok_or(reject(TransitionReason::Overflow))?;
-        let (anchor, anchor_id, validated) = match self.finality.finality_anchor(proof) {
+        let retained = self.finality.finality_proof(proof);
+        let (anchor, anchor_id, validated) = match retained.map(|proof| &proof.anchor) {
             Some(derived) => (
                 Arc::clone(derived.artifact.arc()),
                 derived.artifact_id,
@@ -786,8 +787,16 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     FinalityFloor
                 );
             }
-            let final_tips = FinalTips::from_lqc::<H, S>(certificate, self.profile.codec())
-                .map_err(|_| reject(TransitionReason::FinalityState))?;
+            // Journal replay has no worker derivations. Rebuild from the recorded L-QC.
+            let recovered;
+            let final_tips = match retained.and_then(|proof| proof.tips.as_ref()) {
+                Some(tips) => tips,
+                None => {
+                    recovered = FinalTips::from_lqc::<H, S>(certificate, self.profile.codec())
+                        .map_err(|_| reject(TransitionReason::FinalityState))?;
+                    &recovered
+                }
+            };
             let heights: Vec<Height> = final_tips.blocks().iter().map(BlockRef::height).collect();
             ensure!(
                 heights.len() == self.durable.safe_ordered_heights.len()

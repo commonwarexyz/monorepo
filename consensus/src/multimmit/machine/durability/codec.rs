@@ -2464,7 +2464,7 @@ mod tests {
                 }
                 assert!(entry.consistent());
             }
-            let view = snapshot.validate::<Sha256>(&profile).unwrap();
+            let (view, _) = snapshot.validate::<Sha256>(&profile).unwrap();
             for slot in view.slots.values() {
                 stances |= 1
                     << match slot.stance {

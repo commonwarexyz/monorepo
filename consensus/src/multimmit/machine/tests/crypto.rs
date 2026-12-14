@@ -896,10 +896,11 @@ fn assert_reused_application_digest_is_accepted(
     ));
     if let Some(projection) = &projection {
         let proof = &machine.store.artifacts[&id].artifact;
-        let retained = machine.finality.finality_anchor(proof).unwrap();
-        assert!(Arc::ptr_eq(retained.artifact.arc(), projection));
+        let retained = machine.finality.finality_proof(proof).unwrap();
+        assert!(Arc::ptr_eq(retained.anchor.artifact.arc(), projection));
+        assert!(retained.tips.is_some());
         let copy = Arc::new(proof.as_ref().clone());
-        assert!(machine.finality.finality_anchor(&copy).is_none());
+        assert!(machine.finality.finality_proof(&copy).is_none());
     }
     machine.settle(accepted, Until::Persist);
     assert!(machine.store.artifacts.contains_key(&id));
