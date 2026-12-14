@@ -110,8 +110,9 @@
 //!
 //! Each time the resolver looks for a request to dispatch, it tries each eligible peer at most
 //! once, whatever the number of due keys. Rate-limit skips and locally rejected or closed sends
-//! continue with the remaining peers, without changing scores or `r`. These temporary exclusions
-//! end with that pass: a later pass can choose any eligible peer again.
+//! continue with the remaining peers, without changing scores or `r`. Within one pass, each
+//! selection applies the retry mixture to the eligible peers that the pass has not yet tried.
+//! These temporary exclusions end with that pass: a later pass can choose any eligible peer again.
 //!
 //! Tracking a peer does not guarantee a connection. Sends to disconnected peers may be accepted
 //! locally and time out before a retry is scheduled.
