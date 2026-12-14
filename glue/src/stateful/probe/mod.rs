@@ -173,7 +173,7 @@ pub use limits::max_payload_size;
 mod mailbox;
 pub use mailbox::Mailbox;
 
-pub(crate) mod sample;
+mod sample;
 
 mod wire;
 
