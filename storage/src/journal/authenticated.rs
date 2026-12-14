@@ -725,12 +725,16 @@ where
         Ok((self, Location::new(loc)))
     }
 
-    /// Apply a batch to the journal.
+    /// Apply `batch` and any of its unapplied ancestors to the journal.
     ///
-    /// A batch is valid if the journal has not been modified since the batch
-    /// chain was created, or if only ancestors of this batch have been applied.
-    /// Already-committed ancestors are skipped automatically.
-    /// Applying a batch from a different fork returns an error.
+    /// # Errors
+    ///
+    /// - Returns [`Error::Merkle`] with [`merkle::Error::StaleBatch`] if the journal is not at
+    ///   the chain's base or an ancestor's tip (for example, after a different fork or `batch`
+    ///   itself was applied).
+    /// - Returns [`Error::Merkle`] with [`merkle::Error::AncestorDropped`] if an unapplied
+    ///   ancestor's items or Merkle record are missing from `batch`.
+    /// - Returns [`Error::Journal`] if appending the items fails.
     pub async fn apply_batch(
         mut self,
         batch: &MerkleizedBatch<F, H, C::Item, S>,
