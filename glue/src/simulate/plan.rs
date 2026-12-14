@@ -791,6 +791,22 @@ impl<D: EngineDefinition> Plan<D> {
         actions_applied: Arc<AtomicU64>,
     ) {
         let start = ctx.current();
+
+        // Updating a live link preserves traffic already in flight. An engine may
+        // have removed a link through its oracle before the schedule restores it.
+        let set_link = async |from: &D::Name, to: &D::Name, link: &Link| {
+            if matches!(
+                oracle
+                    .update_link(from.clone(), to.clone(), link.clone())
+                    .await,
+                Err(simulated::Error::LinkMissing)
+            ) {
+                let _ = oracle
+                    .add_link(from.clone(), to.clone(), link.clone())
+                    .await;
+            }
+        };
+
         for (time, action) in schedule.events {
             let elapsed = ctx
                 .current()
@@ -811,8 +827,7 @@ impl<D: EngineDefinition> Plan<D> {
                             if v1 == v2 {
                                 continue;
                             }
-                            let _ = oracle.remove_link(v1.clone(), v2.clone()).await;
-                            let _ = oracle.add_link(v1.clone(), v2.clone(), link.clone()).await;
+                            set_link(v1, v2, link).await;
                         }
                     }
                     actions_applied.fetch_add(1, Ordering::Relaxed);
@@ -823,10 +838,7 @@ impl<D: EngineDefinition> Plan<D> {
                     ref to,
                     ref link,
                 } => {
-                    let _ = oracle.remove_link(from.clone(), to.clone()).await;
-                    let _ = oracle
-                        .add_link(from.clone(), to.clone(), link.clone())
-                        .await;
+                    set_link(from, to, link).await;
                     actions_applied.fetch_add(1, Ordering::Relaxed);
                     info!(target: "simulator", ?from, ?to, "link updated");
                 }

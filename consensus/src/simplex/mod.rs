@@ -1305,7 +1305,8 @@ mod tests {
     /// Enum to describe the action to take when linking validators.
     enum Action {
         Link(Link),
-        Update(Link), // Unlink and then link
+        // Preserve traffic already admitted to the link.
+        Update(Link),
         Unlink,
     }
 
@@ -1334,23 +1335,22 @@ mod tests {
                     continue;
                 }
 
-                // Do any unlinking first
                 match action {
-                    Action::Update(_) | Action::Unlink => {
-                        oracle.remove_link(v1.clone(), v2.clone()).await.unwrap();
-                    }
-                    _ => {}
-                }
-
-                // Do any linking after
-                match action {
-                    Action::Link(ref link) | Action::Update(ref link) => {
+                    Action::Link(ref link) => {
                         oracle
                             .add_link(v1.clone(), v2.clone(), link.clone())
                             .await
                             .unwrap();
                     }
-                    _ => {}
+                    Action::Update(ref link) => {
+                        oracle
+                            .update_link(v1.clone(), v2.clone(), link.clone())
+                            .await
+                            .unwrap();
+                    }
+                    Action::Unlink => {
+                        oracle.remove_link(v1.clone(), v2.clone()).await.unwrap();
+                    }
                 }
             }
         }
@@ -4858,10 +4858,12 @@ mod tests {
                 })
                 .collect();
 
+            // Record blocks without disconnecting the faulty signer. It needs
+            // honest votes to assemble a certificate with its corrupted vote.
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
                 participants.clone(),
-                true,
+                false,
             )
             .await;
             let mut registrations = register_validators(&mut oracle, &participants).await;
