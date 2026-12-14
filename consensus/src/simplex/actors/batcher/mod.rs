@@ -3960,11 +3960,12 @@ mod tests {
 
     /// Regression: when forwarding a certificate-only proposal, the batcher
     /// must not target itself even though no local matching vote was observed.
-    /// The batcher runs as participant 0 with the local scheme returned by `setup`.
-    fn self_excluded_from_forward_targets<S, F>(mut setup: F)
+    /// The batcher runs as participant 0 with the scheme `local` builds.
+    fn self_excluded_from_forward_targets<S, F, L>(mut fixture: F, local: L)
     where
         S: Scheme<Sha256Digest, Name = PublicKey>,
-        F: FnMut(&mut deterministic::Context, &[u8], u32) -> (Fixture<S>, S),
+        F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
+        L: FnOnce(&Fixture<S>, &[u8]) -> S,
     {
         let n = 5;
         let quorum_size = quorum(n) as usize;
@@ -3972,7 +3973,8 @@ mod tests {
         let epoch = Epoch::new(444);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
-            let (fixture, scheme) = setup(&mut context, &namespace, n);
+            let fixture = fixture(&mut context, &namespace, n);
+            let scheme = local(&fixture, &namespace);
             let Fixture {
                 participants,
                 schemes,
@@ -4117,42 +4119,36 @@ mod tests {
 
     #[test_traced]
     fn test_self_excluded_from_forward_targets() {
-        fn with_local_signer<S: Clone>(
-            mut fixture: impl FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
-        ) -> impl FnMut(&mut deterministic::Context, &[u8], u32) -> (Fixture<S>, S) {
-            move |rng, namespace, n| {
-                let fixture = fixture(rng, namespace, n);
-                let local = fixture.schemes[0].clone();
-                (fixture, local)
-            }
+        fn local_signer<S: Clone>(fixture: &Fixture<S>, _: &[u8]) -> S {
+            fixture.schemes[0].clone()
         }
 
-        self_excluded_from_forward_targets(with_local_signer(
+        self_excluded_from_forward_targets(
             bls12381_threshold_vrf::fixture::<MinPk, _>,
-        ));
-        self_excluded_from_forward_targets(with_local_signer(
+            local_signer,
+        );
+        self_excluded_from_forward_targets(
             bls12381_threshold_vrf::fixture::<MinSig, _>,
-        ));
-        self_excluded_from_forward_targets(with_local_signer(
+            local_signer,
+        );
+        self_excluded_from_forward_targets(
             bls12381_threshold_std::fixture::<MinPk, _>,
-        ));
-        self_excluded_from_forward_targets(with_local_signer(
+            local_signer,
+        );
+        self_excluded_from_forward_targets(
             bls12381_threshold_std::fixture::<MinSig, _>,
-        ));
-        self_excluded_from_forward_targets(with_local_signer(
-            bls12381_multisig::fixture::<MinPk, _>,
-        ));
-        self_excluded_from_forward_targets(with_local_signer(
-            bls12381_multisig::fixture::<MinSig, _>,
-        ));
-        self_excluded_from_forward_targets(with_local_signer(ed25519::fixture));
-        self_excluded_from_forward_targets(with_local_signer(secp256r1::fixture));
+            local_signer,
+        );
+        self_excluded_from_forward_targets(bls12381_multisig::fixture::<MinPk, _>, local_signer);
+        self_excluded_from_forward_targets(bls12381_multisig::fixture::<MinSig, _>, local_signer);
+        self_excluded_from_forward_targets(ed25519::fixture, local_signer);
+        self_excluded_from_forward_targets(secp256r1::fixture, local_signer);
     }
 
     /// A committee member whose scheme cannot sign does not forward to itself.
     #[test_traced]
     fn test_member_without_share_excluded_from_forward_targets() {
-        self_excluded_from_forward_targets(ed25519::fixture_with_member);
+        self_excluded_from_forward_targets(ed25519::fixture, ed25519::first_member);
     }
 
     /// Regression: a peer that voted for a conflicting proposal still needs the

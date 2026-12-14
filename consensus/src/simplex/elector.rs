@@ -981,7 +981,7 @@ mod tests {
             async fn commit(seed: u64) -> Vec<u8> {
                 let mut rng = ChaCha8Rng::seed_from_u64(seed);
 
-                // Generate deterministic participant keys with the pinned draw sequence.
+                // Draw participant keys in the order the conformance output expects.
                 let n = rng.random_range(1..=100);
                 let participants =
                     commonware_cryptography::ed25519::certificate::mocks::participants(&mut rng, n)

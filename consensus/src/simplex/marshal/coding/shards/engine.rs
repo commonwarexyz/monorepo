@@ -2250,7 +2250,7 @@ mod tests {
                 private_keys.sort_by_key(|s| s.public_key());
                 let peer_keys: Vec<P> = private_keys.iter().map(|c| c.public_key()).collect();
 
-                let participants: Set<P> = Set::from_iter_dedup(peer_keys.clone());
+                let participants = BiMap::from(Set::from_iter_dedup(peer_keys.clone()));
 
                 let mut np_private_keys = (0..self.num_secondary_peers)
                     .map(|i| PrivateKey::from_seed((self.num_primary_peers + i) as u64))
@@ -2309,16 +2309,12 @@ mod tests {
                     let engine_context = context.child("peer").with_attribute("index", idx);
 
                     let scheme = if self.shareless_member == Some(idx) {
-                        Scheme::member(
-                            SCHEME_NAMESPACE,
-                            BiMap::from(participants.clone()),
-                            peer_key,
-                        )
-                        .expect("shareless member must be a participant")
+                        Scheme::member(SCHEME_NAMESPACE, participants.clone(), peer_key)
+                            .expect("shareless member must be a participant")
                     } else {
                         Scheme::signer(
                             SCHEME_NAMESPACE,
-                            BiMap::from(participants.clone()),
+                            participants.clone(),
                             private_keys[idx].clone(),
                         )
                         .expect("signer scheme must be created")
@@ -2327,7 +2323,7 @@ mod tests {
                     for epoch in self.additional_scheme_epochs.iter().copied() {
                         let scheme = Scheme::signer(
                             SCHEME_NAMESPACE,
-                            BiMap::from(participants.clone()),
+                            participants.clone(),
                             private_keys[idx].clone(),
                         )
                         .expect("signer scheme must be created");
@@ -2367,13 +2363,12 @@ mod tests {
                         .child("non_participant")
                         .with_attribute("index", idx);
 
-                    let scheme =
-                        Scheme::verifier(SCHEME_NAMESPACE, BiMap::from(participants.clone()));
+                    let scheme = Scheme::verifier(SCHEME_NAMESPACE, participants.clone());
                     let mut verifier_provider = MultiEpochProvider::single(scheme);
                     for epoch in self.additional_scheme_epochs.iter().copied() {
                         verifier_provider = verifier_provider.with_epoch(
                             epoch,
-                            Scheme::verifier(SCHEME_NAMESPACE, BiMap::from(participants.clone())),
+                            Scheme::verifier(SCHEME_NAMESPACE, participants.clone()),
                         );
                     }
 
@@ -2429,7 +2424,7 @@ mod tests {
             Set::from_iter_dedup(private_keys.iter().map(|key| key.public_key()));
         let scheme = Scheme::signer(
             SCHEME_NAMESPACE,
-            BiMap::from(participants.clone()),
+            BiMap::from(participants),
             private_keys[index].clone(),
         )
         .expect("signer scheme must be created");
