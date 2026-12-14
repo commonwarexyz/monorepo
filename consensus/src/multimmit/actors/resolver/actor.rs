@@ -10,13 +10,16 @@ use super::{
     custody::Custody, metrics::Metrics as ActorMetrics,
 };
 use crate::{
-    Epochable as _, Viewable as _,
+    Epochable as _,
     multimmit::{
         actors::{
             util::{self, Handler, WorkerPanicked, offload, some_or_pending},
             voter::Resolutions,
         },
-        machine::{CertificateCompletion, CertificateJob, ResolutionCompletion, ResolutionJob},
+        machine::{
+            CertificateCompletion, CertificateJob, ResolutionCompletion, ResolutionJob,
+            ViewRequirement,
+        },
         scheme::{Generic, Scheme},
         types::{ChainId, CodecConfig, DaCertificate, ViewProof},
     },
@@ -72,7 +75,10 @@ impl Subscriber {
     /// Returns the key that fetches this job.
     const fn key(self) -> ResolverKey {
         match self {
-            Self::View(job) => ResolverKey::View(job.view()),
+            Self::View(job) => match job.requirement {
+                ViewRequirement::Exit => ResolverKey::View(job.view()),
+                ViewRequirement::Nullification => ResolverKey::Nullification(job.view()),
+            },
             Self::Certificate(job) => ResolverKey::Certificate {
                 chain: job.chain(),
                 after: job.after(),
@@ -270,18 +276,13 @@ impl<S: Scheme, D: Digest> State<S, D> {
 
     /// Returns the retained proof that resolves `view`.
     pub(super) fn proof(&self, view: View) -> Option<Arc<ViewProof<S, D>>> {
-        self.get(view).map(|stored| Arc::clone(&stored.proof))
-    }
-
-    /// Returns the cached canonical encoding of the proof that resolves `view`.
-    fn canonical(&self, view: View) -> Option<Bytes> {
-        self.get(view)
-            .and_then(|stored| stored.canonical.as_ref().cloned())
+        self.lookup(view, ViewRequirement::Exit)
+            .map(|stored| Arc::clone(&stored.proof))
     }
 
     /// Caches `canonical` as the encoding of `proof`, if `proof` is still retained.
     fn cache(&mut self, proof: &Arc<ViewProof<S, D>>, canonical: Bytes) {
-        if let Some(stored) = self.get_mut(proof.view())
+        if let Some(stored) = self.get_mut(proof)
             && Arc::ptr_eq(&stored.proof, proof)
         {
             stored.canonical = Some(canonical);
@@ -299,17 +300,6 @@ fn usable_certificate<S: Scheme, D: Digest>(
     let header = certificate.header();
     (header.epoch() == epoch && header.chain() == chain && header.height() > after)
         .then_some(certificate)
-}
-
-/// Returns `proof` if it can resolve `view`: an exit proof for exactly `view`, or an L-QC at or
-/// above it.
-fn usable_for<S: Scheme, D: Digest>(view: View, proof: ViewProof<S, D>) -> Option<ViewProof<S, D>> {
-    let useful = match &proof {
-        ViewProof::Nullification(proof) => proof.view() == view,
-        ViewProof::Vqc(proof) => proof.view() == view,
-        ViewProof::Lqc(proof) => proof.view() >= view,
-    };
-    useful.then_some(proof)
 }
 
 /// Fetches and serves view proofs for one fixed epoch.
@@ -514,7 +504,8 @@ where
             Some(message) = self.handler.recv() else break => {
                 match message {
                     HandlerMessage::Produce { key, response } => match key {
-                        ResolverKey::View(view) => self.on_produce(view, response),
+                        ResolverKey::View(view) => self.on_produce(view, ViewRequirement::Exit,response),
+                        ResolverKey::Nullification(view) => self.on_produce(view, ViewRequirement::Nullification, response),
                         ResolverKey::Certificate { chain, after } => {
                             self.on_produce_certificate(chain, after, response);
                         }
@@ -668,8 +659,9 @@ where
                 started_at: self.context.current(),
             },
         );
-        if let Some(proof) = self.state.proof(job.view()) {
-            self.pending_local.insert(job, (proof, process.clone()));
+        if let Some(stored) = self.state.lookup(job.view(), job.requirement) {
+            self.pending_local
+                .insert(job, (Arc::clone(&stored.proof), process.clone()));
             return;
         }
         let span = info_span!(
@@ -679,7 +671,7 @@ where
             job = job.issued().id().get().traced(),
         );
         let _ = self.fetcher.fetch(Fetch {
-            key: ResolverKey::View(job.view()),
+            key: Subscriber::View(job).key(),
             subscriber: Subscriber::View(job),
             span,
         });
@@ -769,15 +761,21 @@ where
     }
 
     /// Serves one peer request for `view` from retained proofs.
-    fn on_produce(&mut self, view: View, response: oneshot::Sender<Bytes>) {
-        if let Some(value) = self.state.canonical(view) {
+    fn on_produce(
+        &mut self,
+        view: View,
+        requirement: ViewRequirement,
+        response: oneshot::Sender<Bytes>,
+    ) {
+        let Some(stored) = self.state.lookup(view, requirement) else {
+            return;
+        };
+        if let Some(value) = stored.canonical.clone() {
             self.metrics.served.inc();
             response.send_lossy(value);
             return;
         }
-        let Some(proof) = self.state.proof(view) else {
-            return;
-        };
+        let proof = Arc::clone(&stored.proof);
         let span = info_span!(
             "multimmit.resolver.serve.encode",
             epoch = self.epoch.get().traced(),
@@ -815,8 +813,9 @@ where
         value: Bytes,
         response: oneshot::Sender<bool>,
     ) {
-        let requested = match delivery.key {
-            ResolverKey::View(view) => view,
+        let (requested, requirement) = match delivery.key {
+            ResolverKey::View(view) => (view, ViewRequirement::Exit),
+            ResolverKey::Nullification(view) => (view, ViewRequirement::Nullification),
             ResolverKey::Certificate { chain, after } => {
                 return self.on_deliver_certificate(chain, after, delivery, value, response);
             }
@@ -835,7 +834,7 @@ where
         let decode = move || {
             let proof = ViewProof::<S, H::Digest>::decode_cfg(value, &codec)
                 .ok()
-                .and_then(|proof| usable_for(requested, proof))?;
+                .filter(|proof| requirement.accepts(requested, proof))?;
             let jobs = delivery
                 .subscribers
                 .iter()

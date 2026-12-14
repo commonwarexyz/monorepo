@@ -14,6 +14,8 @@ use core::fmt;
 pub(crate) enum ResolverKey {
     /// A proof of how a view ended: its V-QC or nullification, or an L-QC at or above it.
     View(View),
+    /// Evidence for a skipped view. A V-QC alone cannot close a proposal gap.
+    Nullification(View),
     /// The DA certificate of `chain` the server holds durably, if it is above `after`.
     ///
     /// The server answers with its newest certificate, not one at an exact height: lower ones are
@@ -33,6 +35,10 @@ impl Write for ResolverKey {
                 0u8.write(buf);
                 view.write(buf);
             }
+            Self::Nullification(view) => {
+                2u8.write(buf);
+                view.write(buf);
+            }
             Self::Certificate { chain, after } => {
                 1u8.write(buf);
                 chain.write(buf);
@@ -45,7 +51,7 @@ impl Write for ResolverKey {
 impl EncodeSize for ResolverKey {
     fn encode_size(&self) -> usize {
         1 + match self {
-            Self::View(view) => view.encode_size(),
+            Self::View(view) | Self::Nullification(view) => view.encode_size(),
             Self::Certificate { chain, after } => chain.encode_size() + after.encode_size(),
         }
     }
@@ -61,6 +67,7 @@ impl Read for ResolverKey {
                 chain: ChainId::read(buf)?,
                 after: Height::read(buf)?,
             }),
+            2 => Ok(Self::Nullification(View::read(buf)?)),
             tag => Err(Error::InvalidEnum(tag)),
         }
     }
@@ -70,6 +77,7 @@ impl fmt::Display for ResolverKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::View(view) => write!(f, "view {view}"),
+            Self::Nullification(view) => write!(f, "nullification {view}"),
             Self::Certificate { chain, after } => {
                 write!(f, "certificate of chain {} above {after}", chain.get())
             }
@@ -83,7 +91,12 @@ impl Span for ResolverKey {}
 impl arbitrary::Arbitrary<'_> for ResolverKey {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         if u.arbitrary()? {
-            return Ok(Self::View(View::new(u.arbitrary()?)));
+            let view = View::new(u.arbitrary()?);
+            return Ok(if u.arbitrary()? {
+                Self::View(view)
+            } else {
+                Self::Nullification(view)
+            });
         }
         Ok(Self::Certificate {
             chain: ChainId::new(u.arbitrary()?),
@@ -101,6 +114,7 @@ mod tests {
     fn keys_round_trip_and_reject_unknown_tags() {
         for key in [
             ResolverKey::View(View::new(7)),
+            ResolverKey::Nullification(View::new(7)),
             ResolverKey::Certificate {
                 chain: ChainId::new(3),
                 after: Height::new(11),
@@ -109,8 +123,8 @@ mod tests {
             assert_eq!(ResolverKey::decode(key.encode()).unwrap(), key);
         }
         assert!(matches!(
-            ResolverKey::decode(bytes::Bytes::from_static(&[2, 0])),
-            Err(Error::InvalidEnum(2))
+            ResolverKey::decode(bytes::Bytes::from_static(&[3, 0])),
+            Err(Error::InvalidEnum(3))
         ));
     }
 

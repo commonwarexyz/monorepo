@@ -2,19 +2,18 @@
 
 use super::fixtures::{
     Harness, TestConfig, TestMachine, active_machine, attestation, digest, durable_effect,
-    enqueue_due_batch_controls, genesis_tip_history, leader, leader_artifact, lqc, no_vote,
-    observe, offer_eligible, proposal_request_with_parent, queued_effect_id,
-    record_protocol_acceptances, route_blocks, sign_job, sign_request, start_profile,
-    symbolic_da_certificate, symbolic_nullification, threshold_share, validate_block, view_one_vqc,
-    view_vote, vqc,
+    enqueue_due_batch_controls, genesis_tip_history, leader, leader_artifact,
+    leader_extending_view_one_vqc, lqc, no_vote, observe, offer_eligible,
+    proposal_request_with_parent, queued_effect_id, record_protocol_acceptances, route_blocks,
+    sign_job, sign_request, start_profile, symbolic_da_certificate, symbolic_nullification,
+    threshold_share, validate_block, view_messages, view_one_vqc, view_vote, vqc,
 };
 use crate::{
     Epochable as _, Viewable as _,
     multimmit::{
-        algebra::VqcExtraction,
         config::{LeaderSchedule, Profile, ResourceLimits, Role, Tuning},
         machine::{
-            ProposalParent,
+            ProposalParent, ResolutionCompletion, ResolutionJob, ViewRequirement,
             artifact::Dependency,
             capability::{Capability, ResolverCommand, TimerCommand},
             core_state::{CoreState, CoreTurn},
@@ -35,9 +34,10 @@ use crate::{
         types::{
             Activity, Anchor, Artifact, BlockRef, CertificateId, ChainId, ChainProposal,
             ConflictingVote, DaVote, DigestedLeader, Extension, LeaderBlock, Position,
-            SignedLeaderBlock, SignedTransactionBlock, Tally, TipRecord, TransactionBlockHeader,
-            ViewMessage, Vqc,
+            SignedLeaderBlock, SignedTransactionBlock, Tally, TransactionBlockHeader, ViewMessage,
+            ViewProof, Vqc,
         },
+        wire::Frame,
     },
     types::{Attributable, Height, Participant, Round, View, ViewDelta},
 };
@@ -246,6 +246,80 @@ fn proposal_anchor_prefers_more_accounted_messages() {
         Some(&fuller_certificate)
     );
     assert!(request.attach_parent());
+}
+
+#[test]
+fn a_proposal_after_retention_recovers_the_exact_lost_parent() {
+    let start = |index| {
+        Harness::validator(index)
+            .participants(6)
+            .retention(ViewDelta::new(2))
+            .start()
+            .0
+    };
+    let mut proposer = start(0);
+    let mut follower = start(5);
+    let exact = view_one_vqc(&proposer);
+    let first = leader(&proposer, 1);
+    let messages = view_messages(&proposer, &first, &[0, 1, 2], &[3, 5]);
+    let alternate = vqc(&proposer, first, &messages);
+    assert_ne!(exact.id::<Sha256>(), alternate.id::<Sha256>());
+
+    // Drop all forwards between the replicas. Each learns a different quorum for view 1.
+    for (node, parent) in [(&mut proposer, exact.clone()), (&mut follower, alternate)] {
+        let job = observe(node, Artifact::Vqc(parent));
+        let step = node.verify(&job, true, Until::CursorAdvance);
+        node.drain_persisting(step);
+        for view in 2..6 {
+            let certificate = symbolic_nullification(node, View::new(view), view);
+            let job = observe(node, Artifact::Nullification(certificate));
+            let step = node.verify(&job, true, Until::CursorAdvance);
+            node.drain_persisting(step);
+        }
+        assert_eq!(node.inspect().view(), View::new(6));
+        assert!(node.retired_view() > View::new(1));
+    }
+    let request = proposer
+        .durable
+        .state
+        .sign_requests()
+        .find_map(|request| match request {
+            SignRequest::LeaderBlock(proposal) if proposal.block().view() == View::new(6) => {
+                Some(proposal)
+            }
+            _ => None,
+        })
+        .expect("scheduled leader proposes");
+    let proposal = SignedLeaderBlock::new(request.block().clone(), attestation(0));
+    let job = observe(&mut follower, Artifact::LeaderBlock(proposal.clone()));
+    let step = follower.verify(&job, true, Until::CursorAdvance);
+    follower.drain_persisting(step);
+    assert_eq!(follower.inspect().waiting_artifacts(), 1);
+
+    // Only the bytes the leader would now transmit can unblock this proposal.
+    assert!(
+        request.attach_parent(),
+        "the exact parent is no longer being retried"
+    );
+    let parent = request.parent().exact().unwrap();
+    assert_eq!(parent.as_ref(), &exact);
+    let frame = Frame::proposal(proposal.block().epoch(), &proposal, Some(parent));
+    assert!(
+        frame.bytes.len()
+            <= proposer
+                .profile()
+                .codec()
+                .encoded_bounds::<Bls<MinPk>, Digest>()
+                .unwrap()
+                .max_consensus_frame_bytes()
+    );
+    let job = observe(&mut follower, Artifact::Vqc(exact));
+    let step = follower.verify(&job, true, Until::CursorAdvance);
+    let effects = follower.drain_persisting(step);
+    assert!(effects.iter().any(|effect| matches!(
+        durable_effect(effect).and_then(EffectExt::sign_one),
+        Some(SignRequest::Vote(vote)) if vote.leader() == proposal.block().digest::<Sha256>()
+    )));
 }
 
 #[test]
@@ -1356,44 +1430,38 @@ fn proposal_accepts_exact_tip_history_and_rejects_an_incorrect_commitment() {
     }
 }
 
+fn gap_job(effects: &[Capability<Bls<MinPk>, Digest>], view: View) -> ResolutionJob {
+    let job = effects
+        .find(|effect| match effect {
+            Capability::Resolver(ResolverCommand::Resolve(job)) if job.view() == view => Some(*job),
+            _ => None,
+        })
+        .expect("a missing nullification requires a request even when the V-QC is held");
+    assert_eq!(job.requirement, ViewRequirement::Nullification);
+    job
+}
+
 #[test]
 fn proposal_accepts_exact_lower_parent_with_complete_gap() {
     let profile = Harness::validator(0).participants(6).profile();
     let (mut machine, _) = start_profile(profile);
 
-    let higher_leader = leader(&machine, 3);
-    let higher_votes = (0..machine.profile().codec().view_quorum())
-        .map(|signer| view_vote(&machine, &higher_leader, signer as u32))
-        .collect::<Vec<_>>();
-    let higher = lqc(&machine, higher_leader, &higher_votes);
-    let verification = observe(&mut machine, Artifact::Lqc(higher));
-    let admitted = machine.verify(&verification, true, Until::CursorAdvance);
-    machine.drain_persisting(admitted);
+    // A V-QC and a nullification can coexist. An L-QC for a skipped view would
+    // rule out that gap under the fault bound.
+    for view in 1..=3 {
+        let block = leader(&machine, view);
+        let messages = view_messages(&machine, &block, &[0, 1, 2], &[3, 5]);
+        let higher = vqc(&machine, block, &messages);
+        let verification = observe(&mut machine, Artifact::Vqc(higher));
+        let admitted = machine.verify(&verification, true, Until::CursorAdvance);
+        machine.drain_persisting(admitted);
+    }
     assert!(matches!(machine.anchor_vqc(),
         Some(Artifact::Vqc(anchor)) if anchor.view() == View::new(3)));
     assert_eq!(machine.inspect().view(), View::new(4));
 
     let parent = view_one_vqc(&machine);
-    let parent_id = parent.id::<Sha256>();
-    let extraction =
-        VqcExtraction::new::<Sha256, Bls<MinPk>>(&parent, machine.profile().codec()).unwrap();
-    let (tips, _) = extraction.into_parts();
-    let history = TipRecord::new(
-        parent.leader().history(),
-        tips.blocks().to_vec(),
-        parent.leader().proposed_heights(),
-    )
-    .unwrap()
-    .commitment::<Sha256>();
-    let base = leader(&machine, 4);
-    let proposal = LeaderBlock::new(
-        base.round(),
-        parent_id,
-        history,
-        base.proposals().to_vec(),
-        machine.profile().codec(),
-    )
-    .unwrap();
+    let (proposal, _) = leader_extending_view_one_vqc(&machine, 4, &parent);
 
     let verification = observe(&mut machine, Artifact::Vqc(parent));
     let admitted = machine.verify(&verification, true, Until::CursorAdvance);
@@ -1409,9 +1477,7 @@ fn proposal_accepts_exact_lower_parent_with_complete_gap() {
     );
     let admitted = machine.verify(&verification, true, Until::CursorAdvance);
     let blocked = machine.drain_persisting(admitted);
-    assert!(
-        blocked.has(|effect| matches!(effect, Capability::Resolver(ResolverCommand::Resolve(job)) if job.view() == View::new(2)))
-    );
+    let gap = gap_job(&blocked, View::new(2));
     assert!(blocked.iter().all(|effect| {
         !matches!(
             durable_effect(effect).and_then(EffectExt::sign_one),
@@ -1419,13 +1485,31 @@ fn proposal_accepts_exact_lower_parent_with_complete_gap() {
         )
     }));
 
-    let mut effects = Vec::new();
-    for view in [View::new(2), View::new(3)] {
-        let nullification = symbolic_nullification(&machine, view, view.get());
-        let verification = observe(&mut machine, Artifact::Nullification(nullification));
-        let admitted = machine.verify(&verification, true, Until::CursorAdvance);
-        effects.extend(machine.drain_persisting(admitted));
-    }
+    let resolve = |machine: &mut TestMachine, job: ResolutionJob, nonce| {
+        let proof = symbolic_nullification(machine, job.view(), nonce);
+        machine
+            .step(Input::ResolutionCompleted(ResolutionCompletion::new(
+                job.issued(),
+                job.view(),
+                ViewProof::Nullification(Box::new(proof)),
+            )))
+            .unwrap()
+            .verify_job()
+    };
+    let verification = resolve(&mut machine, gap, 41);
+    let rejected = machine.verify(&verification, false, Until::CursorAdvance);
+    assert!(rejected.has(
+        |effect| matches!(effect, Capability::Resolver(ResolverCommand::Reject(job)) if *job == gap)
+    ));
+    let retry = gap_job(rejected.effects(), gap.view());
+    assert_ne!(retry.issued(), gap.issued());
+    let verification = resolve(&mut machine, retry, 42);
+    let admitted = machine.verify(&verification, true, Until::CursorAdvance);
+    let pending = machine.drain_persisting(admitted);
+    let last = gap_job(&pending, View::new(3));
+    let verification = resolve(&mut machine, last, 43);
+    let admitted = machine.verify(&verification, true, Until::CursorAdvance);
+    let effects = machine.drain_persisting(admitted);
 
     assert!(effects.iter().any(|effect| {
         matches!(

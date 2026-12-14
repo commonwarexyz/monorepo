@@ -322,8 +322,11 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         if !self.gap_is_nullified(parent.view, view) {
             return Ok(None);
         }
+        // A skipped view's exit discharges retries for the previous V-QC. A follower
+        // may hold a different V-QC for that parent and needs the exact one named here.
+        let skipped = view.get().saturating_sub(parent.view.get()) > 1;
         let attach_parent = matches!(parent.proof, ParentProof::Vqc(_))
-            && self.forwarded_vqcs.get(&parent.view) != Some(&parent.id);
+            && (skipped || self.forwarded_vqcs.get(&parent.view) != Some(&parent.id));
         Ok(Some(RegularSignPass::Proposal {
             view,
             parent,
@@ -524,13 +527,11 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             .into_iter()
             .flat_map(|entry| entry.proposals.iter())
             .filter_map(|(_, record)| self.parents.get(&record.value.get().block().parent()))
-            .filter(|parent| matches!(parent.proof, ParentProof::Vqc(_)))
             .filter_map(|parent| self.first_missing_nullification(parent.view, child))
             .min();
         let local = include_local_anchor
             .then(|| self.select_anchor(child))
             .flatten()
-            .filter(|parent| matches!(parent.proof, ParentProof::Vqc(_)))
             .and_then(|parent| self.first_missing_nullification(parent.view, child));
         proposal.into_iter().chain(local).min()
     }
