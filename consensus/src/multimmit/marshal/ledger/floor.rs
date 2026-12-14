@@ -436,7 +436,11 @@ where
             .zip(&self.released)
             .map(|((current, boundary), released)| {
                 released.map_or(current, |released| {
-                    current.max(boundary.height().min(Height::new(released.get() + 1)))
+                    current.max(
+                        boundary
+                            .height()
+                            .min(Height::new(released.get().saturating_add(1))),
+                    )
                 })
             })
             .collect()
@@ -607,11 +611,6 @@ where
                     let _ = reply.send(Ok(()));
                     return Ok(None);
                 };
-                if Some(id) == durable.floor && history == durable.base {
-                    // Nothing new to prune.
-                    let _ = reply.send(Ok(()));
-                    return Ok(None);
-                }
                 let Some(cut) = self.cuts.get(&id).cloned() else {
                     if let Some((_, row)) = self.proofs.index().cut_of(&id) {
                         let stored = row.stored;
@@ -641,6 +640,11 @@ where
                     base: history,
                     retained: self.retained(durable.retained, &cut.boundary),
                 };
+                // Custody releases may advance retention without moving the floor.
+                if state == *self.meta.durable() {
+                    let _ = reply.send(Ok(()));
+                    return Ok(None);
+                }
                 self.write_meta(state.clone(), Writer::Prune);
                 Ok(Some(Waiter::Prune {
                     below,
