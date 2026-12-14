@@ -2,7 +2,7 @@
 //!
 //! A [`ViewProof`](crate::multimmit::types::ViewProof) shows how a view ended: a V-QC or a
 //! nullification of that view, or an L-QC finalizing a view at or above it. The machine asks for
-//! one when it must leave a view it holds no proof for, and peers serve the proofs they retain.
+//! an exit to leave a view, or specifically a nullification to validate a skipped view.
 //! The resolver only moves bytes; the machine verifies and admits every proof.
 //!
 //! # Request flow
@@ -20,10 +20,10 @@
 //! # Serving
 //!
 //! The voter retains the proofs the machine authenticated. The resolver keeps the highest L-QC,
-//! which covers every view at or below it, and above it one exit proof per view, where a V-QC
-//! beats a nullification. Exits at or below the machine's prune point are dropped. A peer asking
-//! for a view gets the L-QC when it covers the view, else the exit of exactly that view, else
-//! nothing. A proof's encoding is cached after its first request.
+//! which covers every view at or below it. Above that floor and the machine's prune point it
+//! keeps both a V-QC and a nullification per view when available. A request for an exit prefers
+//! the V-QC. A gap request can only use the nullification or a covering L-QC. Each proof's
+//! encoding is cached after its first request.
 //!
 //! # Relation to marshal backfill
 //!

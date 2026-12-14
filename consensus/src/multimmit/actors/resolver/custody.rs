@@ -1,7 +1,7 @@
 //! Retention rules for the view proofs the resolver serves.
 
 use crate::{
-    multimmit::{scheme::Scheme, types::ViewProof},
+    multimmit::{machine::ViewRequirement, scheme::Scheme, types::ViewProof},
     types::View,
 };
 use commonware_cryptography::Digest;
@@ -12,7 +12,7 @@ use std::{borrow::Borrow, collections::BTreeMap, marker::PhantomData};
 ///
 /// Three rules keep the set minimal:
 /// 1. A higher L-QC floor evicts every exit at or below it.
-/// 2. A V-QC beats a nullification at the same view.
+/// 2. Keep both kinds of exit. A gap needs the nullification even when a V-QC is available.
 /// 3. Pruning through a view removes the exits at or below it and refuses later ones.
 ///
 /// `T` is the stored value, which borrows as its [`ViewProof`].
@@ -20,7 +20,7 @@ pub(super) struct Custody<S: Scheme, D: Digest, T> {
     /// The highest retained L-QC.
     floor: Option<T>,
     /// Retained V-QCs and nullifications by view, all above `floor` and `pruned`.
-    exits: BTreeMap<View, T>,
+    exits: BTreeMap<(View, ViewRequirement), T>,
     /// The highest view pruned through.
     pruned: Option<View>,
     _proof: PhantomData<fn() -> ViewProof<S, D>>,
@@ -59,23 +59,18 @@ impl<S: Scheme, D: Digest, T: Borrow<ViewProof<S, D>>> Custody<S, D, T> {
                     .as_ref()
                     .is_none_or(|floor| view > Self::proof_of(floor).view())
                 {
-                    self.exits.retain(|exit, _| *exit > view);
+                    self.exits.retain(|(exit, _), _| *exit > view);
                     self.floor = Some(proof.into());
                 }
             }
-            ViewProof::Vqc(_) => {
+            ViewProof::Vqc(_) | ViewProof::Nullification(_) => {
                 if self.accepts_exit(view) {
-                    self.exits.insert(view, proof.into());
-                }
-            }
-            ViewProof::Nullification(_) => {
-                if self.accepts_exit(view)
-                    && !matches!(
-                        self.exits.get(&view).map(Self::proof_of),
-                        Some(ViewProof::Vqc(_))
-                    )
-                {
-                    self.exits.insert(view, proof.into());
+                    let kind = if matches!(retained, ViewProof::Nullification(_)) {
+                        ViewRequirement::Nullification
+                    } else {
+                        ViewRequirement::Exit
+                    };
+                    self.exits.insert((view, kind), proof.into());
                 }
             }
         }
@@ -114,7 +109,7 @@ impl<S: Scheme, D: Digest, T: Borrow<ViewProof<S, D>>> Custody<S, D, T> {
             return;
         }
         self.pruned = Some(through);
-        self.exits.retain(|view, _| *view > through);
+        self.exits.retain(|(view, _), _| *view > through);
     }
 
     /// Returns whether an exit proof for `view` is above both the prune point and the floor.
@@ -131,20 +126,29 @@ impl<S: Scheme, D: Digest, T: Borrow<ViewProof<S, D>>> Custody<S, D, T> {
         value.borrow()
     }
 
-    /// Returns the retained value that resolves `view`: the floor when it covers `view`, else the
-    /// exit of exactly `view`.
-    pub(super) fn get(&self, view: View) -> Option<&T> {
-        match &self.floor {
-            Some(floor) if Self::proof_of(floor).view() >= view => Some(floor),
-            _ => self.exits.get(&view),
+    /// An ordinary exit lookup prefers the V-QC. Only a nullification or a covering
+    /// finality certificate can answer a gap query.
+    pub(super) fn lookup(&self, view: View, requirement: ViewRequirement) -> Option<&T> {
+        if let Some(floor) = &self.floor
+            && Self::proof_of(floor).view() >= view
+        {
+            return Some(floor);
         }
+        if requirement == ViewRequirement::Exit
+            && let Some(vqc) = self.exits.get(&(view, requirement))
+        {
+            return Some(vqc);
+        }
+        self.exits.get(&(view, ViewRequirement::Nullification))
     }
 
-    /// Returns the retained value that resolves `view`, mutably.
-    pub(super) fn get_mut(&mut self, view: View) -> Option<&mut T> {
-        match &mut self.floor {
-            Some(floor) if Self::proof_of(floor).view() >= view => Some(floor),
-            _ => self.exits.get_mut(&view),
+    pub(super) fn get_mut(&mut self, proof: &ViewProof<S, D>) -> Option<&mut T> {
+        match proof {
+            ViewProof::Lqc(_) => self.floor.as_mut(),
+            ViewProof::Vqc(_) => self.exits.get_mut(&(proof.view(), ViewRequirement::Exit)),
+            ViewProof::Nullification(_) => self
+                .exits
+                .get_mut(&(proof.view(), ViewRequirement::Nullification)),
         }
     }
 }
@@ -172,12 +176,25 @@ mod tests {
         custody.retain(floor.clone());
 
         assert_eq!(
-            custody.exits.keys().copied().collect::<Vec<_>>(),
+            custody
+                .exits
+                .keys()
+                .map(|&(view, _)| view)
+                .collect::<Vec<_>>(),
             [View::new(5)]
         );
-        assert_eq!(custody.get(View::new(1)), Some(&floor));
-        assert_eq!(custody.get(View::new(4)), Some(&floor));
-        assert!(matches!(custody.get(View::new(5)), Some(ViewProof::Vqc(_))));
+        assert_eq!(
+            custody.lookup(View::new(1), ViewRequirement::Exit),
+            Some(&floor)
+        );
+        assert_eq!(
+            custody.lookup(View::new(4), ViewRequirement::Exit),
+            Some(&floor)
+        );
+        assert!(matches!(
+            custody.lookup(View::new(5), ViewRequirement::Exit),
+            Some(ViewProof::Vqc(_))
+        ));
 
         // A lower floor and exits it would cover are refused.
         custody.retain(ViewProof::Lqc(Box::new(committee.lqc(View::new(3)))));
@@ -187,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn vqc_beats_nullification_at_the_same_view() {
+    fn the_same_view_serves_both_exit_and_gap_requests() {
         let committee = committee();
         let mut custody = TestCustody::empty();
         let vqc = ViewProof::Vqc(Box::new(committee.vqc(View::new(2))));
@@ -195,19 +212,29 @@ mod tests {
             committee.nullification(View::new(2)),
         )));
         custody.retain(vqc.clone());
-        assert_eq!(custody.get(View::new(2)), Some(&vqc));
+        assert_eq!(
+            custody.lookup(View::new(2), ViewRequirement::Exit),
+            Some(&vqc)
+        );
 
         custody.retain(ViewProof::Nullification(Box::new(
             committee.nullification(View::new(2)),
         )));
-        assert_eq!(custody.get(View::new(2)), Some(&vqc));
+        assert_eq!(
+            custody.lookup(View::new(2), ViewRequirement::Exit),
+            Some(&vqc)
+        );
 
+        assert!(matches!(
+            custody.lookup(View::new(2), ViewRequirement::Nullification),
+            Some(ViewProof::Nullification(_))
+        ));
         // A nullification is kept where no V-QC is.
         custody.retain(ViewProof::Nullification(Box::new(
             committee.nullification(View::new(3)),
         )));
         assert!(matches!(
-            custody.get(View::new(3)),
+            custody.lookup(View::new(3), ViewRequirement::Exit),
             Some(ViewProof::Nullification(_))
         ));
     }
@@ -224,10 +251,17 @@ mod tests {
 
         custody.prune(View::new(4));
         assert_eq!(
-            custody.exits.keys().copied().collect::<Vec<_>>(),
+            custody
+                .exits
+                .keys()
+                .map(|&(view, _)| view)
+                .collect::<Vec<_>>(),
             [View::new(5)]
         );
-        assert_eq!(custody.get(View::new(2)), Some(&floor));
+        assert_eq!(
+            custody.lookup(View::new(2), ViewRequirement::Exit),
+            Some(&floor)
+        );
 
         // Later exits at or below the prune point are refused; a lower prune changes nothing.
         custody.retain(ViewProof::Nullification(Box::new(
