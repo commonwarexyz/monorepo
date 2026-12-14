@@ -1,48 +1,29 @@
 use super::*;
 use crate::{
     multimmit::{
-        epoch::tests::configure,
+        epoch::{
+            PriorParticipation,
+            tests::{configure, payment_committee},
+        },
         mocks::{Bls, Committee, keys::digest},
         scheme::bls12381::Aggregate,
         types::{
             Anchor, ChainId, ChainProposal, ClosingReport, Context as BlockContext, DigestedLeader,
-            Extension, LeaderBlock, Lqc, PathLimits, PaymentReport, Position, ReportBase,
-            TipRecord, VoteBody, genesis_history, genesis_tip_commitment,
+            Extension, LeaderBlock, Lqc, PaymentReport, Position, ReportBase, TipRecord, VoteBody,
+            genesis_history, genesis_tip_commitment,
         },
     },
-    types::{Participant, Round, View},
+    types::{Round, View},
 };
 use commonware_codec::{Decode, Encode};
 use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as D};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner as _, Storage as _, Supervisor as _, deterministic};
 use commonware_utils::test_rng;
-use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
+use std::collections::BTreeMap;
 
 type S = Bls<MinPk, Aggregate>;
 type Headers = BTreeMap<BlockRef<D>, TransactionBlockHeader<D>>;
-
-fn payment_committee(epoch: u64, chains: usize) -> Committee<S> {
-    let producers = (0..chains as u32).map(Participant::new).collect();
-    let mut c = Committee::<S>::builder(epoch, 6)
-        .payments(true)
-        .producers(producers)
-        .limits(PathLimits::new(0, 0).with_pipeline_window(4).unwrap())
-        .build();
-    let genesis = c.config.genesis().clone();
-    let params = c
-        .config
-        .parameters()
-        .as_ref()
-        .clone()
-        .with_closing_view::<S, D>(NonZeroU64::new(5).unwrap())
-        .unwrap();
-    configure(
-        &mut c,
-        Protocol::from_parameters(Arc::new(params), genesis).unwrap(),
-    );
-    c
-}
 
 fn make_quorum(c: &Committee<S>, view: u64, reports: &[Bytes]) -> Lqc<S, D> {
     let genesis = c.config.genesis();
@@ -165,7 +146,7 @@ fn build_selected(
     })
     .unwrap();
 
-    let mut next = payment_committee(old.config.epoch().get() + 1, per_chain.len());
+    let mut next = payment_committee::<S>(old.config.epoch().get() + 1, per_chain.len());
     next.network_keys.clone_from(&old.network_keys);
     let sources: Vec<_> = (0..per_chain.len() as u32)
         .map(|i| Some(ChainId::new(i)))
@@ -173,7 +154,12 @@ fn build_selected(
     let opening = next
         .config
         .clone()
-        .open_successor(&sources, std::slice::from_ref(&candidate), |_| true)
+        .open_successor(
+            &sources,
+            PriorParticipation::ImmediatePredecessor,
+            std::slice::from_ref(&candidate),
+            |_| true,
+        )
         .unwrap();
     configure(&mut next, opening.clone());
     let witness = make_quorum(&next, 1, &[]);
@@ -222,7 +208,7 @@ fn fetch_from<'a>(
 #[test]
 fn long_multi_chain_tail_streams_in_bounded_chunks_and_skips_rewalk_after_commit() {
     deterministic::Runner::default().start(|context| async move {
-        let old = payment_committee(8, 2);
+        let old = payment_committee::<S>(8, 2);
         let c0 = payment_chain(&old, 0, 600, 1);
         let c1 = payment_chain(&old, 1, 350, 2);
         let expected: Vec<_> = c0
@@ -275,7 +261,7 @@ fn long_multi_chain_tail_streams_in_bounded_chunks_and_skips_rewalk_after_commit
 #[test]
 fn crashes_before_commit_never_expose_partial_and_rewalk_cleanly() {
     deterministic::Runner::default().start(|context| async move {
-        let old = payment_committee(8, 1);
+        let old = payment_committee::<S>(8, 1);
         let chain = payment_chain(&old, 0, 520, 3);
         let expected: Vec<_> = chain.iter().map(|h| h.block_ref::<Sha256>()).collect();
         let (opening, selected, headers) = build_selected(&old, &[chain], 0);
@@ -339,7 +325,7 @@ fn crashes_before_commit_never_expose_partial_and_rewalk_cleanly() {
 #[test]
 fn invalid_supplied_headers_reject_without_committing_and_retry_succeeds() {
     deterministic::Runner::default().start(|context| async move {
-        let old = payment_committee(8, 1);
+        let old = payment_committee::<S>(8, 1);
         let chain = payment_chain(&old, 0, 5, 4);
         let expected: Vec<_> = chain.iter().map(|h| h.block_ref::<Sha256>()).collect();
         let (opening, selected, headers) = build_selected(&old, &[chain], 0);
@@ -399,7 +385,7 @@ fn invalid_supplied_headers_reject_without_committing_and_retry_succeeds() {
 #[test]
 fn committed_tail_blob_corruption_and_truncation_are_rejected() {
     deterministic::Runner::default().start(|context| async move {
-        let old = payment_committee(8, 1);
+        let old = payment_committee::<S>(8, 1);
         let chain = payment_chain(&old, 0, 5, 5);
         let (_, selected, headers) = build_selected(&old, &[chain], 0);
         let mut fetches = 0;
@@ -503,7 +489,7 @@ fn committed_tail_blob_corruption_and_truncation_are_rejected() {
 #[test]
 fn mismatched_decision_and_frozen_through_are_rejected() {
     deterministic::Runner::default().start(|context| async move {
-        let old = payment_committee(8, 1);
+        let old = payment_committee::<S>(8, 1);
         let (_, selected_a, headers_a) = build_selected(&old, &[payment_chain(&old, 0, 4, 10)], 0);
         let (_, selected_b, _) = build_selected(&old, &[payment_chain(&old, 0, 3, 20)], 0);
 
@@ -549,7 +535,7 @@ fn mismatched_decision_and_frozen_through_are_rejected() {
 #[test]
 fn empty_tail_yields_end_and_survives_restart() {
     deterministic::Runner::default().start(|context| async move {
-        let old = payment_committee(8, 1);
+        let old = payment_committee::<S>(8, 1);
         let (opening, selected, _) = build_selected(&old, &[vec![]], 0);
         let end = Delivery::End {
             epoch: old.config.epoch(),

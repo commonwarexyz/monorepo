@@ -239,14 +239,9 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         let genesis = profile.protocol().genesis();
         let mut parents = BTreeMap::new();
         let mut ids = Vec::new();
-        for genesis in std::iter::once(genesis).chain(
-            profile
-                .protocol()
-                .opening
-                .iter()
-                .flat_map(|o| o.bases())
-                .filter(|b| *b != genesis),
-        ) {
+        for genesis in std::iter::once(genesis)
+            .chain(profile.protocol().opening_bases().filter(|b| *b != genesis))
+        {
             let tips = Tips::new(genesis.tips().to_vec())
                 .expect("validated genesis has one tip per canonical chain");
             let history = genesis_history::<H>(genesis);

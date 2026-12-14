@@ -1,5 +1,6 @@
 //! Real signed quorums across a committee and signature-suite change.
 
+mod checkpoint;
 mod closing;
 mod handoff;
 mod ordinary;
@@ -48,9 +49,13 @@ type Next = FnDsa<FnDsa512>;
 type Header = TransactionBlockHeader<D>;
 
 fn committee<S: Fixture>(epoch: u64) -> Committee<S> {
+    payment_committee(epoch, 1)
+}
+
+pub(crate) fn payment_committee<S: Fixture>(epoch: u64, chains: usize) -> Committee<S> {
     let mut committee = Committee::<S>::builder(epoch, 6)
         .payments(true)
-        .producers(vec![Participant::new(0)])
+        .producers((0..chains).map(Participant::from_usize).collect())
         .limits(PathLimits::new(0, 0).with_pipeline_window(4).unwrap())
         .build();
     let genesis = committee.config.genesis().clone();
@@ -196,7 +201,7 @@ fn child(c: &Committee<impl Fixture>, parent: BlockRef<D>, seed: u64) -> Header 
     .header(digest(b"payment", seed))
 }
 
-fn close<S: Fixture>(c: &Committee<S>, supporters: usize) -> Arc<Candidate<D>> {
+pub(crate) fn close<S: Fixture>(c: &Committee<S>, supporters: usize) -> Arc<Candidate<D>> {
     let initial = c.config.genesis().tips()[0];
     let one = child(c, initial, 1);
     let two = child(c, one.block_ref::<Sha256>(), 2);
@@ -248,7 +253,12 @@ mod conformance {
             let opening = next
                 .config
                 .clone()
-                .open_successor(&[Some(ChainId::new(0))], &[ending], |_| true)
+                .open_successor(
+                    &[Some(ChainId::new(0))],
+                    PriorParticipation::ImmediatePredecessor,
+                    &[ending],
+                    |_| true,
+                )
                 .unwrap();
             configure(&mut next, opening);
             let witness = quorum(&next, leader(&next, 5), &vec![empty_report(&next); 5]);

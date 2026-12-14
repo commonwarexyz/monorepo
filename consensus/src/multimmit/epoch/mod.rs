@@ -4,6 +4,7 @@
 //! transfers boundary data, and runs overlapping engines. A closing L-QC gives a
 //! candidate. Only finality in the successor selects that candidate.
 
+pub(crate) mod checkpoint;
 pub(crate) mod cut;
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) mod fuzz;
@@ -15,5 +16,8 @@ pub use seal::{SealConfig, Sealed, seal};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod tests;
 
-pub(crate) use transition::Opening;
-pub use transition::{Candidate, CandidateVerifier, Error, Selected, TailRange};
+pub use checkpoint::{AuthorityBinding, Checkpoint, CheckpointConfig};
+pub(crate) use transition::{Adopted, Opening};
+pub use transition::{
+    Candidate, CandidateVerifier, Error, PriorParticipation, Selected, TailRange,
+};

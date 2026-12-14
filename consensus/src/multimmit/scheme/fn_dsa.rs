@@ -7,8 +7,10 @@
 //! committee, and each signature is verified on its own. The suite needs no key registration
 //! proofs, trusted dealer, or pairing-friendly curve.
 
-use super::{DaCertificateOf, Error, Generic, Marker};
+use super::{DaCertificateOf, Error, Generic, Marker, generic::commit_suite_keys};
 use crate::multimmit::config::Parameters;
+use commonware_codec::FixedSize;
+use commonware_cryptography::{Hasher as _, Sha256};
 use commonware_cryptography_fn_dsa::{PrivateKey, PublicKey as FnDsaPublicKey, Variant};
 use commonware_utils::{Array, ordered::BiMap};
 use core::{fmt, hash::Hash};
@@ -95,6 +97,14 @@ impl<P: Array, V: Variant> super::Scheme for Scheme<P, V> {
     fn da_signers(_: Option<&Self::Da>, certificate: &DaCertificateOf<Self>) -> Option<usize> {
         Some(certificate.signers().count())
     }
+
+    fn write_suite_id(hasher: &mut Sha256) {
+        hasher
+            .update(b"fn_dsa")
+            .update(&[0u8])
+            .update(&(<V::PublicKey as FixedSize>::SIZE as u64).to_be_bytes())
+            .update(&(<V::Signature as FixedSize>::SIZE as u64).to_be_bytes());
+    }
 }
 
 impl<P: Array, V: Variant> Scheme<P, V> {
@@ -108,6 +118,11 @@ impl<P: Array, V: Variant> Scheme<P, V> {
         private_key: PrivateKey<V>,
     ) -> Result<Generic<Self>, Error> {
         let namespace = parameters.namespace();
+        let suite_keys = commit_suite_keys::<Self, _, _, _>(
+            participants.keys().iter(),
+            participants.values().iter(),
+            core::iter::empty::<&[u8]>(),
+        );
         let ordinary =
             ordinary::Scheme::signer(namespace, participants.clone(), private_key.clone())
                 .ok_or(Error::UnknownKey)?;
@@ -115,7 +130,7 @@ impl<P: Array, V: Variant> Scheme<P, V> {
             .ok_or(Error::UnknownKey)?;
         let nullify = nullify::Scheme::signer(namespace, participants, private_key)
             .ok_or(Error::UnknownKey)?;
-        Generic::new(parameters, ordinary, da, nullify)
+        Generic::new(parameters, ordinary, da, nullify, suite_keys)
     }
 
     /// Creates a verifier for `participants`, which maps each identity to its FN-DSA public key.
@@ -124,9 +139,14 @@ impl<P: Array, V: Variant> Scheme<P, V> {
         participants: BiMap<P, FnDsaPublicKey<V>>,
     ) -> Result<Generic<Self>, Error> {
         let namespace = parameters.namespace();
+        let suite_keys = commit_suite_keys::<Self, _, _, _>(
+            participants.keys().iter(),
+            participants.values().iter(),
+            core::iter::empty::<&[u8]>(),
+        );
         let ordinary = ordinary::Scheme::verifier(namespace, participants.clone());
         let da = da::Scheme::verifier(namespace, participants.clone());
         let nullify = nullify::Scheme::verifier(namespace, participants);
-        Generic::new(parameters, ordinary, da, nullify)
+        Generic::new(parameters, ordinary, da, nullify, suite_keys)
     }
 }

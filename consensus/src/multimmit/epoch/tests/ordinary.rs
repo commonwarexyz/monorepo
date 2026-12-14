@@ -31,7 +31,12 @@ fn carried_header_preserves_identity_and_rejects_foreign_availability() {
     let proposal = next
         .config
         .clone()
-        .open_successor(&[None, Some(old_slot)], &[ending], |_| true)
+        .open_successor(
+            &[None, Some(old_slot)],
+            PriorParticipation::ImmediatePredecessor,
+            &[ending],
+            |_| true,
+        )
         .unwrap();
     let mut index = Epochs::<Sha256>::default();
     index
@@ -206,7 +211,12 @@ fn isolated_ordinary_producer_resumes_its_sealed_tail() {
         let opening = next
             .config
             .clone()
-            .open_successor(&[Some(ChainId::new(0))], &[ending], |_| true)
+            .open_successor(
+                &[Some(ChainId::new(0))],
+                PriorParticipation::ImmediatePredecessor,
+                &[ending],
+                |_| true,
+            )
             .unwrap();
         configure(&mut next, opening.clone());
         let first = quorum(&next, leader(&next, 1), &[]);
@@ -329,11 +339,11 @@ fn ordinary(epoch: u64, participants: u32) -> Committee<Old> {
     c
 }
 
-fn open_ordinary(c: &mut Committee<Old>, ending: Arc<Candidate<D>>) {
+fn open_ordinary(c: &mut Committee<Old>, prior: PriorParticipation, ending: Arc<Candidate<D>>) {
     let opening = c
         .config
         .clone()
-        .open_successor(&[Some(ChainId::new(0))], &[ending], |_| true)
+        .open_successor(&[Some(ChainId::new(0))], prior, &[ending], |_| true)
         .unwrap();
     configure(c, opening);
     let proof = quorum(c, leader(c, 1), &[]);
@@ -351,8 +361,18 @@ fn a_rejoining_voter_keeps_its_ordinary_lock_across_an_absence() {
     let mut last = ordinary(10, 7);
     middle.network_keys = old.network_keys[..6].to_vec();
     last.network_keys.clone_from(&old.network_keys);
-    open_ordinary(&mut middle, close_ordinary(&old));
-    open_ordinary(&mut last, close_ordinary(&middle));
+    open_ordinary(
+        &mut middle,
+        PriorParticipation::ImmediatePredecessor,
+        close_ordinary(&old),
+    );
+    let returning = PriorParticipation::with_returning(
+        7,
+        middle.config.epoch(),
+        [(Participant::new(6), Some(old.config.epoch()))],
+    )
+    .unwrap();
+    open_ordinary(&mut last, returning, close_ordinary(&middle));
 
     let name = old.identities.last().unwrap().as_ref();
     let slot = ChainId::new(0);
@@ -361,6 +381,7 @@ fn a_rejoining_voter_keeps_its_ordinary_lock_across_an_absence() {
     let seal = Sealed {
         epoch: old.config.epoch(),
         signer: Bytes::copy_from_slice(name),
+        producers: vec![Bytes::copy_from_slice(old.identities[0].as_ref())],
         choices: BTreeMap::from([(key, block.digest::<Sha256>())]),
         produced: BTreeMap::new(),
         signed: BTreeMap::new(),
