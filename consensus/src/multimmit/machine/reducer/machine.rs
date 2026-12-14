@@ -368,9 +368,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             },
         ]);
 
-        if let Some(opening) = &profile.protocol().opening {
-            available.extend(opening.bases().map(|base| Dependency::Vqc(base.vqc())));
-        }
+        available.extend(
+            profile
+                .protocol()
+                .opening_bases()
+                .map(|base| Dependency::Vqc(base.vqc())),
+        );
         let chain = ChainState::new(&profile);
         let views = ViewState::new::<H>(&profile);
         let finality = FinalityState::new(&profile);

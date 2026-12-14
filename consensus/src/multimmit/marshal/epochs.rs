@@ -12,7 +12,7 @@ use crate::{
         epoch::{Candidate, CandidateVerifier, Error, Selected},
         scheme::{Generic, Scheme},
         types::{
-            Body, CertificateId, Lqc, SignedTransactionBlock, TransactionBlockHeader,
+            Body, CertificateId, ChainId, Lqc, SignedTransactionBlock, TransactionBlockHeader,
             genesis_history,
         },
     },
@@ -85,6 +85,7 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Source<H::Digest> for Mailbox<H, S, B> {
 /// operations, including nested evidence verification, on the native type.
 trait Reader<H: Hasher, T>: Send + Sync {
     fn protocol(&self) -> &Protocol<H::Digest>;
+    fn producer_identity(&self, chain: ChainId) -> Option<Bytes>;
     fn rebind(&mut self, active: Protocol<H::Digest>);
     fn read(
         &self,
@@ -126,6 +127,12 @@ impl<S: Scheme, D: Digest> Native<S, D> {
 impl<H: Hasher, T: Strategy, S: Scheme> Reader<H, T> for Native<S, H::Digest> {
     fn protocol(&self) -> &Protocol<H::Digest> {
         &self.protocol
+    }
+
+    fn producer_identity(&self, chain: ChainId) -> Option<Bytes> {
+        let participant = self.protocol.producer(chain)?;
+        let identity = self.scheme.participants().get(usize::from(participant))?;
+        Some(Bytes::copy_from_slice(identity.as_ref()))
     }
 
     fn rebind(&mut self, active: Protocol<H::Digest>) {
@@ -244,6 +251,15 @@ impl<H: Hasher, T: Strategy> Epochs<H, T> {
             source: None,
         });
         Ok(())
+    }
+
+    /// Evict a historical epoch verifier and its attached Marshal source, if registered.
+    ///
+    /// Returns `true` if an entry was removed. Later operations requiring this epoch return
+    /// retryable [`Error::Missing`] until the application re-registers its verified committee
+    /// descriptor.
+    pub fn retire(&mut self, epoch: Epoch) -> bool {
+        self.routes.remove(&epoch).is_some()
     }
 
     fn reader(&self, epoch: Epoch) -> Result<&dyn Reader<H, T>, Error> {
@@ -402,8 +418,12 @@ impl<H: Hasher, T: Strategy> Epochs<H, T> {
         self.verify(header.epoch(), reference, bytes, rng, strategy)
     }
 
-    /// Authenticate a carried block against its original producer, then check
-    /// that the active slot descends from that exact ordinary chain.
+    /// Authenticate a carried block against its original producer, verifying both
+    /// uninterrupted producer continuity (`since <= origin_epoch < active`) and exact
+    /// original producer slot and stable identity under the archived source verifier.
+    ///
+    /// Returns retryable [`Error::Missing`] if either the active epoch or `origin_epoch`
+    /// is not currently registered (for example after [`Self::retire`]).
     pub fn verify_carried(
         &self,
         header: &TransactionBlockHeader<H::Digest>,
@@ -411,17 +431,31 @@ impl<H: Hasher, T: Strategy> Epochs<H, T> {
         rng: &mut impl CryptoRng,
         strategy: &T,
     ) -> Result<(), Error> {
-        let protocol = self.reader(header.epoch())?.protocol();
-        let origin = header.context().origin().ok_or(Error::Proof)?;
-        if protocol.opening()
-            || protocol.payment_chain(header.chain())
-            || protocol
-                .parameters()
-                .origins(header.chain())
-                .binary_search(&origin)
-                .is_err()
-            || self.ordinary(original, rng, strategy)? != header.original()
-        {
+        let active = self.reader(header.epoch())?;
+        let protocol = active.protocol();
+        let (origin_epoch, origin_chain) = header.context().origin().ok_or(Error::Proof)?;
+        if protocol.opening() || protocol.payment_chain(header.chain()) {
+            return Err(Error::Proof);
+        }
+        let since = protocol
+            .producer_since(header.chain())
+            .ok_or(Error::Proof)?;
+        if origin_epoch < since || origin_epoch >= header.epoch() {
+            return Err(Error::Proof);
+        }
+        let source = self.reader(origin_epoch)?;
+        let active_producer = active
+            .producer_identity(header.chain())
+            .ok_or(Error::Proof)?;
+        let origin_producer = source.producer_identity(origin_chain).ok_or(Error::Proof)?;
+        if origin_producer != active_producer {
+            return Err(Error::Proof);
+        }
+        let encoded_epoch = Epoch::read(&mut original.clone()).map_err(|_| Error::Proof)?;
+        if encoded_epoch != origin_epoch {
+            return Err(Error::Proof);
+        }
+        if source.producer(original, rng, strategy)? != header.original() {
             return Err(Error::Proof);
         }
         Ok(())

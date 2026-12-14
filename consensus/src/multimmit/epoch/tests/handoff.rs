@@ -25,22 +25,35 @@ fn successor_selects_the_exact_quorum_after_transfer() {
     let single = next
         .config
         .clone()
-        .open_successor(&sources, std::slice::from_ref(&longer), |_| true)
+        .open_successor(
+            &sources,
+            PriorParticipation::ImmediatePredecessor,
+            std::slice::from_ref(&longer),
+            |_| true,
+        )
         .unwrap();
     let mut archive = Epochs::<Sha256>::default();
     let mut first = next.clone();
     configure(&mut first, single.clone());
     archive.register(single.clone(), first.verifier).unwrap();
     assert_eq!(
-        next.config
-            .clone()
-            .open_successor(&sources, &alternatives, |q| q.id() != shorter.id()),
+        next.config.clone().open_successor(
+            &sources,
+            PriorParticipation::ImmediatePredecessor,
+            &alternatives,
+            |q| q.id() != shorter.id(),
+        ),
         Err(Error::Missing)
     );
     let preferred = next
         .config
         .clone()
-        .open_successor(&sources, &alternatives, |_| true)
+        .open_successor(
+            &sources,
+            PriorParticipation::ImmediatePredecessor,
+            &alternatives,
+            |_| true,
+        )
         .unwrap();
     assert!(preferred.opening());
     // Acquiring or varying held candidates never changes epoch parameters.
@@ -48,7 +61,12 @@ fn successor_selects_the_exact_quorum_after_transfer() {
     let other = next
         .config
         .clone()
-        .open_successor(&sources, &[shorter.clone(), longer], |_| true)
+        .open_successor(
+            &sources,
+            PriorParticipation::ImmediatePredecessor,
+            &[shorter.clone(), longer],
+            |_| true,
+        )
         .unwrap();
     assert_eq!(preferred.parameters(), other.parameters());
     configure(&mut next, other);
@@ -70,6 +88,7 @@ fn successor_selects_the_exact_quorum_after_transfer() {
     let seal = Sealed {
         signer: Bytes::copy_from_slice(name),
         epoch: c.config.epoch(),
+        producers: vec![Bytes::copy_from_slice(name)],
         choices: BTreeMap::new(),
         produced: BTreeMap::new(),
         signed: BTreeMap::new(),
@@ -82,7 +101,7 @@ fn successor_selects_the_exact_quorum_after_transfer() {
         expanded
     );
     let mut inconsistent = shorter.clone();
-    Arc::make_mut(&mut inconsistent).last_seen.clear();
+    Arc::make_mut(&mut inconsistent).participants.clear();
     assert_eq!(
         expanded.clone().acquire(&[inconsistent], |_| true),
         Err(Error::Conflict)
@@ -128,7 +147,12 @@ fn boundary_reopens_with_the_same_prefix_and_new_keys() {
         let opening = next
             .config
             .clone()
-            .open_successor(&[Some(ChainId::new(0))], std::slice::from_ref(&c), |_| true)
+            .open_successor(
+                &[Some(ChainId::new(0))],
+                PriorParticipation::ImmediatePredecessor,
+                std::slice::from_ref(&c),
+                |_| true,
+            )
             .unwrap();
         configure(&mut next, opening.clone());
         let witness = quorum(&next, leader(&next, 1), &[]);
@@ -270,7 +294,12 @@ async fn finish_empty_epoch(
     let third = last
         .config
         .clone()
-        .open_successor(&[None], std::slice::from_ref(&closed), |_| true)
+        .open_successor(
+            &[None],
+            PriorParticipation::fresh(last.codec().participants()),
+            std::slice::from_ref(&closed),
+            |_| true,
+        )
         .unwrap();
     configure(&mut last, third);
     let third_proof = quorum(&last, leader(&last, 1), &[]);
@@ -340,6 +369,7 @@ fn the_first_successor_lqc_can_itself_be_a_closing_proof() {
         .clone()
         .open_successor(
             &[Some(ChainId::new(0))],
+            PriorParticipation::ImmediatePredecessor,
             std::slice::from_ref(&predecessor),
             |_| true,
         )
@@ -377,7 +407,12 @@ fn a_closing_report_extends_the_named_candidate_regardless_of_local_preference()
     let open = |choices: &[Arc<Candidate<D>>]| {
         next.config
             .clone()
-            .open_successor(&[Some(ChainId::new(0))], choices, |_| true)
+            .open_successor(
+                &[Some(ChainId::new(0))],
+                PriorParticipation::ImmediatePredecessor,
+                choices,
+                |_| true,
+            )
             .unwrap()
     };
     let missing = open(std::slice::from_ref(&short));
@@ -483,6 +518,7 @@ fn opening_voter_uses_leaders_named_candidate_even_when_not_preferred() {
         .clone()
         .open_successor(
             &[Some(ChainId::new(0))],
+            PriorParticipation::ImmediatePredecessor,
             std::slice::from_ref(&long),
             |_| true,
         )
@@ -492,6 +528,7 @@ fn opening_voter_uses_leaders_named_candidate_even_when_not_preferred() {
         .clone()
         .open_successor(
             &[Some(ChainId::new(0))],
+            PriorParticipation::ImmediatePredecessor,
             std::slice::from_ref(&unrelated),
             |_| true,
         )
@@ -500,7 +537,12 @@ fn opening_voter_uses_leaders_named_candidate_even_when_not_preferred() {
     let opening_short_preferred = next
         .config
         .clone()
-        .open_successor(&[Some(ChainId::new(0))], &[short, long.clone()], |_| true)
+        .open_successor(
+            &[Some(ChainId::new(0))],
+            PriorParticipation::ImmediatePredecessor,
+            &[short, long.clone()],
+            |_| true,
+        )
         .unwrap();
     configure(&mut next, opening_long);
     let closing_long = leader(&next, 5);
@@ -591,6 +633,7 @@ fn unknown_predecessor_closing_quorum_signals_candidate_required_only_when_valid
         .clone()
         .open_successor(
             &[Some(ChainId::new(0))],
+            PriorParticipation::ImmediatePredecessor,
             std::slice::from_ref(&short),
             |_| true,
         )
@@ -600,6 +643,7 @@ fn unknown_predecessor_closing_quorum_signals_candidate_required_only_when_valid
         .clone()
         .open_successor(
             &[Some(ChainId::new(0))],
+            PriorParticipation::ImmediatePredecessor,
             std::slice::from_ref(&long),
             |_| true,
         )
@@ -736,7 +780,12 @@ fn a_conflicting_vote_does_not_require_the_losing_candidate() {
         let protocol = c
             .config
             .clone()
-            .open_successor(&[Some(ChainId::new(0))], choices, |_| true)
+            .open_successor(
+                &[Some(ChainId::new(0))],
+                PriorParticipation::ImmediatePredecessor,
+                choices,
+                |_| true,
+            )
             .unwrap();
         configure(&mut c, protocol);
         c
@@ -831,7 +880,12 @@ fn a_losing_opener_acquires_the_winner_and_reopens_its_checkpoint() {
         let opening = |choice| {
             unconfigured
                 .clone()
-                .open_successor(&[Some(ChainId::new(0))], &[choice], |_| true)
+                .open_successor(
+                    &[Some(ChainId::new(0))],
+                    PriorParticipation::ImmediatePredecessor,
+                    &[choice],
+                    |_| true,
+                )
                 .unwrap()
         };
         configure(&mut c, opening(loser.clone()));

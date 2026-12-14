@@ -152,6 +152,11 @@ impl crate::multimmit::scheme::Scheme for Scheme {
         da?.certificate_signers(certificate)
             .map(|signers| signers.count())
     }
+
+    fn write_suite_id(hasher: &mut commonware_cryptography::Sha256) {
+        use commonware_cryptography::Hasher as _;
+        hasher.update(b"mocks");
+    }
 }
 
 impl Scheme {
@@ -174,7 +179,7 @@ impl Scheme {
             .ok_or(Error::UnknownKey)?;
         let nullify = nullify::Scheme::signer(&namespace, participants, me, shared.clone())
             .ok_or(Error::UnknownKey)?;
-        Generic::new(parameters, ordinary, da, nullify)
+        Generic::from_identities(parameters, ordinary, da, nullify)
     }
 
     /// Creates a verifier for `participants` that checks against `ledger`.
@@ -188,7 +193,7 @@ impl Scheme {
         let ordinary = ordinary::Scheme::verifier(&namespace, participants.clone(), shared.clone());
         let da = da::Scheme::verifier(&namespace, participants.clone(), shared.clone());
         let nullify = nullify::Scheme::verifier(&namespace, participants, shared.clone());
-        Generic::new(parameters, ordinary, da, nullify)
+        Generic::from_identities(parameters, ordinary, da, nullify)
     }
 }
 

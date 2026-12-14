@@ -36,43 +36,28 @@ use commonware_storage::Context;
 use commonware_utils::{Array, channel::mpsc, sync::Mutex};
 use std::{num::NonZeroUsize, sync::Arc};
 
-/// Binds the indexed stream to the genesis and chain order, including per-chain bounds.
-/// Bump the version when the traversal rule changes.
-pub(super) fn ordering_commitment<H: Hasher>(
+/// Binds the indexed stream to the genesis, epoch profile, and adopted checkpoint.
+/// Bump the version when the traversal rule or commitment layout changes.
+pub(crate) fn ordering_commitment<H: Hasher>(
     protocol: &Protocol<H::Digest>,
     history: H::Digest,
 ) -> H::Digest {
     const DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_MARSHAL_ORDER";
-    const VERSION: u8 = 3;
+    const VERSION: u8 = 4;
     let mut hasher = H::default();
     hasher
         .update(DOMAIN)
         .update(&[VERSION])
-        .update(history.as_ref());
-    let codec = protocol.codec_config();
-    hasher.update(&[
-        u8::from(codec.closing_view().is_some()),
-        u8::from(codec.successor),
-    ]);
-    if let Some(view) = codec.closing_view() {
-        hasher.update(&view.get().to_be_bytes());
-    }
-    if let Some(id) = protocol.predecessor() {
+        .update(history.as_ref())
+        .update(protocol.parameters().profile_commitment().as_ref());
+    if let Some(checkpoint) = protocol.checkpoint()
+        && checkpoint.predecessor().is_some()
+    {
         hasher
-            .update(id.get().as_ref())
-            .update(&protocol.start_index().to_be_bytes());
-    }
-    hasher.update(&(codec.participants() as u64).to_be_bytes());
-    hasher.update(&(codec.chains() as u64).to_be_bytes());
-    for chain in codec.chain_ids() {
-        let limits = protocol.chain_limits().get(chain).expect("validated chain");
-        let producer = protocol.producer(chain).expect("validated producer");
-        hasher
-            .update(&producer.get().to_be_bytes())
-            .update(&limits.pipeline_depth().to_be_bytes())
-            .update(&limits.pipeline_window().to_be_bytes())
-            .update(&limits.extension_bound().to_be_bytes())
-            .update(&[u8::from(protocol.payment_chain(chain))]);
+            .update(&[1u8])
+            .update(checkpoint.digest::<H>().as_ref());
+    } else {
+        hasher.update(&[0u8]);
     }
     hasher.finalize().1
 }

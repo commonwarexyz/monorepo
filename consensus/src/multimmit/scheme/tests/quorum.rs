@@ -73,7 +73,7 @@ fn generic_new_checks_the_committee_and_the_local_signer() {
         ed25519_suite::da::Scheme::verifier(namespace, participants.clone()),
         ed25519_suite::nullify::Scheme::verifier(namespace, participants.clone()),
     );
-    assert!(Generic::<Ed25519>::new(&available, ordinary, da, nullify).is_ok());
+    assert!(Generic::<Ed25519>::from_identities(&available, ordinary, da, nullify).is_ok());
 
     // Roles over another committee size, or disagreeing on the local signer, are rejected.
     let (keys, _) = identities();
@@ -85,7 +85,7 @@ fn generic_new_checks_the_committee_and_the_local_signer() {
     )
     .unwrap();
     assert_eq!(
-        Generic::<Ed25519>::new(
+        Generic::<Ed25519>::from_identities(
             &available,
             ed25519_suite::ordinary::Scheme::verifier(namespace, small.into()),
             ed25519_suite::da::Scheme::verifier(namespace, participants.clone()),
@@ -95,7 +95,7 @@ fn generic_new_checks_the_committee_and_the_local_signer() {
         Error::Participants
     );
     assert_eq!(
-        Generic::<Ed25519>::new(
+        Generic::<Ed25519>::from_identities(
             &available,
             ed25519_suite::ordinary::Scheme::signer(
                 namespace,
@@ -116,7 +116,7 @@ fn generic_new_checks_the_committee_and_the_local_signer() {
         Error::Membership
     );
     assert_eq!(
-        Generic::<Ed25519>::new(
+        Generic::<Ed25519>::from_identities(
             &available,
             ed25519_suite::ordinary::Scheme::signer(
                 namespace,
