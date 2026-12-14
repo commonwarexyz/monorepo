@@ -44,12 +44,9 @@
 //! Builds inside this repository include `WIP`, and dependents build at `ALPHA`. A build in which
 //! neither row applies has no variants.
 //!
-//! The implementation of this crate computes on the vector instructions of `commonware-simd`. With
-//! the `std` feature it detects the CPU when it runs. On x86-64 it uses 512-bit vectors if the CPU
-//! has AVX-512 with GFNI, AVX-512IFMA, and SHA-NI, as Intel Ice Lake and AMD Zen 4 do, and 256-bit
-//! vectors if the CPU has AVX2. On AArch64 it uses SVE2 or NEON, if the CPU also has the SHA-2
-//! instructions. On a CPU with none of these it uses scalar words. Without `std` it uses the
-//! instructions that the build enables.
+//! The native implementation uses the [CPU profiles of commonware-simd](commonware_simd). With
+//! `commonware-simd/std`, it selects a profile at runtime. Otherwise it uses the CPU features
+//! enabled at compile time. If no profile matches, it uses scalar arithmetic.
 //!
 //! # Randomness
 //!

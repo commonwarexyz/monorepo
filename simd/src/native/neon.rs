@@ -1,32 +1,30 @@
-//! Native implementation of the AArch64 NEON and SHA2 instruction profile.
+//! Native implementation of the AArch64 NEON profile.
 
 use super::partial::{load_below_8, store_below_8};
-use crate::{Neon, Operation, Simd};
+use crate::{ClMul, Neon, Operation, Simd};
 use core::arch::aarch64::{
-    uint8x16_t, uint8x16x2_t, uint16x8_t, uint32x2_t, uint32x4_t, uint64x2_t, vadd_u32, vaddq_u8,
-    vaddq_u16, vaddq_u32, vaddq_u64, vaddv_u8, vandq_u8, vandq_u16, vandq_u32, vandq_u64,
-    vbicq_u64, vbslq_u32, vbslq_u64, vceqq_u8, vcgtq_u8, vcombine_u8, vcombine_u64, vcreate_u64,
-    vdup_n_s32, vdup_n_u8, vdup_n_u32, vdupq_n_s8, vdupq_n_s16, vdupq_n_s32, vdupq_n_s64,
-    vdupq_n_u8, vdupq_n_u16, vdupq_n_u32, vdupq_n_u64, veorq_u8, veorq_u16, veorq_u32, veorq_u64,
-    vextq_u8, vextq_u32, vget_high_u8, vget_low_s16, vget_low_u8, vget_low_u16, vgetq_lane_u8,
-    vgetq_lane_u64, vld1_u8, vld1q_s8, vld1q_u8, vld1q_u16, vld1q_u32, vld1q_u64, vmaxq_u8,
-    vmaxq_u32, vmaxvq_u8, vminq_u8, vminq_u16, vminq_u32, vminvq_u8, vmlal_u32, vmovn_u16,
-    vmovn_u64, vmull_high_s16, vmull_high_u16, vmull_p8, vmull_s16, vmull_u16, vmull_u32,
-    vmulq_u16, vmulq_u32, vorrq_u8, vorrq_u32, vorrq_u64, vpaddq_s32, vqaddq_u8, vqdmulhq_s16,
-    vqdmulhq_s32, vqsubq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpret_p8_u8, vreinterpretq_s16_u16,
-    vreinterpretq_s32_u32, vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64,
-    vreinterpretq_u16_p16, vreinterpretq_u16_s16, vreinterpretq_u16_u8, vreinterpretq_u16_u32,
-    vreinterpretq_u32_s32, vreinterpretq_u32_u8, vreinterpretq_u32_u16, vreinterpretq_u32_u64,
-    vreinterpretq_u64_u8, vreinterpretq_u64_u32, vrev32q_u8, vsetq_lane_u64, vsha256h2q_u32,
-    vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vshl_u32, vshlq_u8, vshlq_u16, vshlq_u32,
-    vshlq_u64, vshrn_n_u64, vshrq_n_u8, vst1q_u8, vst1q_u16, vst1q_u32, vst1q_u64, vsubq_u8,
-    vsubq_u16, vsubq_u32, vsubq_u64, vuzp1q_u8, vuzp2q_u8, vuzp2q_u16, vzip1q_u8, vzip2q_u8,
+    __crc32cb, __crc32cd, __crc32ch, __crc32cw, uint8x16_t, uint8x16x2_t, uint16x8_t, uint32x2_t,
+    uint32x4_t, uint64x2_t, vadd_u32, vaddq_u8, vaddq_u16, vaddq_u32, vaddq_u64, vaddv_u8,
+    vandq_u8, vandq_u16, vandq_u32, vandq_u64, vbicq_u64, vbslq_u32, vbslq_u64, vceqq_u8, vcgtq_u8,
+    vcombine_u8, vcombine_u64, vcreate_u64, vdup_n_s32, vdup_n_u8, vdup_n_u32, vdupq_n_s8,
+    vdupq_n_s16, vdupq_n_s32, vdupq_n_s64, vdupq_n_u8, vdupq_n_u16, vdupq_n_u32, vdupq_n_u64,
+    veorq_u8, veorq_u16, veorq_u32, veorq_u64, vextq_u8, vextq_u32, vget_high_u8, vget_low_s16,
+    vget_low_u8, vget_low_u16, vgetq_lane_u8, vgetq_lane_u64, vld1_u8, vld1q_s8, vld1q_u8,
+    vld1q_u16, vld1q_u32, vld1q_u64, vmaxq_u8, vmaxq_u32, vmaxvq_u8, vminq_u8, vminq_u16,
+    vminq_u32, vminvq_u8, vmlal_u32, vmovn_u16, vmovn_u64, vmull_high_s16, vmull_high_u16,
+    vmull_p8, vmull_p64, vmull_s16, vmull_u16, vmull_u32, vmulq_u16, vmulq_u32, vorrq_u8,
+    vorrq_u32, vorrq_u64, vpaddq_s32, vqaddq_u8, vqdmulhq_s16, vqdmulhq_s32, vqsubq_u8, vqtbl1q_u8,
+    vqtbl2q_u8, vreinterpret_p8_u8, vreinterpretq_s16_u16, vreinterpretq_s32_u32,
+    vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u16_p16,
+    vreinterpretq_u16_s16, vreinterpretq_u16_u8, vreinterpretq_u16_u32, vreinterpretq_u32_s32,
+    vreinterpretq_u32_u8, vreinterpretq_u32_u16, vreinterpretq_u32_u64, vreinterpretq_u64_u8,
+    vreinterpretq_u64_u32, vrev32q_u8, vsetq_lane_u64, vsha256h2q_u32, vsha256hq_u32,
+    vsha256su0q_u32, vsha256su1q_u32, vshl_u32, vshlq_u8, vshlq_u16, vshlq_u32, vshlq_u64,
+    vshrn_n_u64, vshrq_n_u8, vst1q_u8, vst1q_u16, vst1q_u32, vst1q_u64, vsubq_u8, vsubq_u16,
+    vsubq_u32, vsubq_u64, vuzp1q_u8, vuzp2q_u8, vuzp2q_u16, vzip1q_u8, vzip2q_u8,
 };
 
-/// Native NEON execution token with 16 byte, eight u16, four u32, and two u64 lanes.
-///
-/// Constructed only after checking for NEON and SHA2 support. Copies preserve this guarantee,
-/// so vector instructions and child operations need no additional feature checks.
+/// Native NEON execution token for 128-bit vectors.
 ///
 /// # Examples
 ///
@@ -47,20 +45,29 @@ use core::arch::aarch64::{
 pub struct NativeNeon(());
 
 impl NativeNeon {
-    /// Returns a token if the current CPU supports NEON and SHA2.
+    /// Returns a token if the CPU supports NEON, SHA2, CRC, AES, and PMULL.
     ///
-    /// Without `std`, SHA2 must be enabled at compile time. NEON is always enabled when
-    /// this type exists.
+    /// With `std`, checks at runtime. Otherwise the build must enable SHA2, CRC,
+    /// and AES. Rust's AES target feature includes PMULL. This type is available
+    /// only on targets with NEON.
     pub fn new() -> Option<Self> {
         #[cfg(feature = "std")]
         {
             (std::arch::is_aarch64_feature_detected!("neon")
-                && std::arch::is_aarch64_feature_detected!("sha2"))
+                && std::arch::is_aarch64_feature_detected!("sha2")
+                && std::arch::is_aarch64_feature_detected!("crc")
+                && std::arch::is_aarch64_feature_detected!("aes")
+                && std::arch::is_aarch64_feature_detected!("pmull"))
             .then_some(Self(()))
         }
         #[cfg(not(feature = "std"))]
         {
-            cfg!(target_feature = "sha2").then_some(Self(()))
+            cfg!(all(
+                target_feature = "sha2",
+                target_feature = "crc",
+                target_feature = "aes"
+            ))
+            .then_some(Self(()))
         }
     }
 }
@@ -68,6 +75,36 @@ impl NativeNeon {
 const _: () = crate::core::assert_lane_relation::<NativeNeon>();
 
 impl Simd for NativeNeon {
+    #[inline]
+    fn clmul_u64(self, a: u64, b: u64) -> u128 {
+        // SAFETY: Construction established PMULL.
+        unsafe { vmull_p64(a, b) }
+    }
+
+    #[inline]
+    fn crc32c_u8(self, crc: u32, word: u8) -> u32 {
+        // SAFETY: Construction established CRC support.
+        unsafe { __crc32cb(crc, word) }
+    }
+
+    #[inline]
+    fn crc32c_u16(self, crc: u32, word: u16) -> u32 {
+        // SAFETY: Construction established CRC support.
+        unsafe { __crc32ch(crc, word) }
+    }
+
+    #[inline]
+    fn crc32c_u32(self, crc: u32, word: u32) -> u32 {
+        // SAFETY: Construction established CRC support.
+        unsafe { __crc32cw(crc, word) }
+    }
+
+    #[inline]
+    fn crc32c_u64(self, crc: u32, word: u64) -> u32 {
+        // SAFETY: Construction established CRC support.
+        unsafe { __crc32cd(crc, word) }
+    }
+
     type U32x4 = uint32x4_t;
 
     #[inline]
@@ -877,7 +914,7 @@ impl Simd for NativeNeon {
     #[inline]
     fn execute<O: Operation<Self>>(self, operation: O) -> O::Output {
         #[inline]
-        #[target_feature(enable = "neon,sha2")]
+        #[target_feature(enable = "neon,sha2,crc,aes")]
         unsafe fn execute_neon<O: Operation<NativeNeon>>(
             simd: NativeNeon,
             operation: O,
@@ -885,8 +922,17 @@ impl Simd for NativeNeon {
             operation.neon(simd)
         }
 
-        // SAFETY: Construction of this token established NEON and SHA2 support.
+        // SAFETY: The token guarantees NEON, SHA2, CRC, and AES with PMULL.
         unsafe { execute_neon(self, operation) }
+    }
+}
+
+impl ClMul for NativeNeon {
+    #[inline]
+    fn u64_clmul<const A: usize, const B: usize>(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        const { assert!(A < 2 && B < 2) };
+        let product = self.clmul_u64(self.u64_extract::<A>(a), self.u64_extract::<B>(b));
+        self.u64_load(&[product as u64, (product >> 64) as u64])
     }
 }
 

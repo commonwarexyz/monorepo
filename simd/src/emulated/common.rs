@@ -1,5 +1,48 @@
 //! Shared array semantics for emulated backends.
 
+pub(super) fn crc32c(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0x82f6_3b78 & (crc & 1).wrapping_neg());
+        }
+    }
+    crc
+}
+
+pub(super) fn clmul(a: u64, mut b: u64) -> u128 {
+    let mut product = 0;
+    while b != 0 {
+        product ^= u128::from(a) << b.trailing_zeros();
+        b &= b - 1;
+    }
+    product
+}
+
+macro_rules! impl_clmul {
+    ($backend:ty) => {
+        impl $crate::ClMul for $backend {
+            fn u64_clmul<const A: usize, const B: usize>(
+                self,
+                a: Self::U64,
+                b: Self::U64,
+            ) -> Self::U64 {
+                const { assert!(A < 2 && B < 2) };
+                let mut out = [0; <Self as $crate::Simd>::U64_LANES];
+                for (i, pair) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let x = a[2 * i + A];
+                    let y = b[2 * i + B];
+                    let product = super::common::clmul(x, y);
+                    *pair = [product as u64, (product >> 64) as u64];
+                }
+                out
+            }
+        }
+    };
+}
+
+pub(super) use impl_clmul;
+
 macro_rules! impl_common {
     (
         $backend:ty,
@@ -12,6 +55,30 @@ macro_rules! impl_common {
         const _: () = $crate::core::assert_lane_relation::<$backend>();
 
         impl $crate::Simd for $backend {
+            fn clmul_u64(self, a: u64, b: u64) -> u128 {
+                super::common::clmul(a, b)
+            }
+
+            #[inline]
+            fn crc32c_u8(self, crc: u32, word: u8) -> u32 {
+                super::common::crc32c(crc, &word.to_le_bytes())
+            }
+
+            #[inline]
+            fn crc32c_u16(self, crc: u32, word: u16) -> u32 {
+                super::common::crc32c(crc, &word.to_le_bytes())
+            }
+
+            #[inline]
+            fn crc32c_u32(self, crc: u32, word: u32) -> u32 {
+                super::common::crc32c(crc, &word.to_le_bytes())
+            }
+
+            #[inline]
+            fn crc32c_u64(self, crc: u32, word: u64) -> u32 {
+                super::common::crc32c(crc, &word.to_le_bytes())
+            }
+
             type U32x4 = [u32; 4];
 
             #[inline]

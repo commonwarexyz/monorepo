@@ -308,16 +308,16 @@ fn start_disrupter<P: Simplex>(
     scheme: P::Scheme,
     strategy: &StrategyChoice,
     vote_network: (
-        impl commonware_p2p::Sender<PublicKey = Ed25519PublicKey>,
-        impl commonware_p2p::Receiver<PublicKey = Ed25519PublicKey>,
+        impl commonware_p2p::Sender<Name = Ed25519PublicKey>,
+        impl commonware_p2p::Receiver<Name = Ed25519PublicKey>,
     ),
     certificate_network: (
-        impl commonware_p2p::Sender<PublicKey = Ed25519PublicKey>,
-        impl commonware_p2p::Receiver<PublicKey = Ed25519PublicKey>,
+        impl commonware_p2p::Sender<Name = Ed25519PublicKey>,
+        impl commonware_p2p::Receiver<Name = Ed25519PublicKey>,
     ),
     resolver_network: (
-        impl commonware_p2p::Sender<PublicKey = Ed25519PublicKey>,
-        impl commonware_p2p::Receiver<PublicKey = Ed25519PublicKey>,
+        impl commonware_p2p::Sender<Name = Ed25519PublicKey>,
+        impl commonware_p2p::Receiver<Name = Ed25519PublicKey>,
     ),
 ) {
     match *strategy {
@@ -402,12 +402,12 @@ fn spawn_honest_validator<
 ) -> reporter::Reporter<deterministic::Context, P::Scheme, P::Elector, Sha256Digest>
 where
     P: Simplex,
-    PendingSender: commonware_p2p::Sender<PublicKey = Ed25519PublicKey>,
-    PendingReceiver: commonware_p2p::Receiver<PublicKey = Ed25519PublicKey>,
-    RecoveredSender: commonware_p2p::Sender<PublicKey = Ed25519PublicKey>,
-    RecoveredReceiver: commonware_p2p::Receiver<PublicKey = Ed25519PublicKey>,
-    ResolverSender: commonware_p2p::Sender<PublicKey = Ed25519PublicKey>,
-    ResolverReceiver: commonware_p2p::Receiver<PublicKey = Ed25519PublicKey>,
+    PendingSender: commonware_p2p::Sender<Name = Ed25519PublicKey>,
+    PendingReceiver: commonware_p2p::Receiver<Name = Ed25519PublicKey>,
+    RecoveredSender: commonware_p2p::Sender<Name = Ed25519PublicKey>,
+    RecoveredReceiver: commonware_p2p::Receiver<Name = Ed25519PublicKey>,
+    ResolverSender: commonware_p2p::Sender<Name = Ed25519PublicKey>,
+    ResolverReceiver: commonware_p2p::Receiver<Name = Ed25519PublicKey>,
 {
     let elector = P::elector(term_length, optimistic_views);
     let reporter_cfg = reporter::Config {

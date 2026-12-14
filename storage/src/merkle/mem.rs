@@ -483,7 +483,8 @@ impl<F: Family, D: Digest> Mem<F, D> {
         })
     }
 
-    /// Apply a merkleized batch. Already-committed ancestors are skipped automatically.
+    /// Apply a merkleized batch, replaying from the earliest matching state of the chain.
+    /// See the [batch module](crate::merkle::batch) for the cost when overwrites repeat a state.
     ///
     /// Pruning this structure after the batch was merkleized does not invalidate the batch: prune
     /// and apply commute.

@@ -7,6 +7,8 @@
 //! [lookup] operates under the assumption that peer addresses are known in advance,
 //! and that they can be looked up by their identifiers.
 
+use std::fmt::Debug;
+
 mod channels;
 mod connection;
 mod data;
@@ -21,3 +23,17 @@ mod relay;
 mod router;
 mod stream;
 mod throttle;
+
+/// What a tracked peer set registers for each peer: the
+/// [Upgrader::Suite](commonware_stream::Upgrader::Suite) to connect to that peer under.
+///
+/// A tracker compares suites to tell which ones a peer is accepted under and which connections
+/// an evicted peer set leaves without one.
+pub trait Suite: Clone + Debug + Eq + Send + Sync + 'static {}
+
+impl<S: Clone + Debug + Eq + Send + Sync + 'static> Suite for S {}
+
+/// Tells whether two suites can be the two suites of one connection, as
+/// [Upgrader::pairs](commonware_stream::Upgrader::pairs) of the network's handshake does. The
+/// first is the own suite and the second the suite of the peer.
+pub(crate) type Pairs<S> = fn(&S, &S) -> bool;
