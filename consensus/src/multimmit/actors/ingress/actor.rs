@@ -34,7 +34,7 @@ use commonware_runtime::{
 };
 use commonware_utils::ordered::Set;
 use rand_core::CryptoRng;
-use std::{marker::PhantomData, sync::Arc};
+use std::{marker::PhantomData, ops::ControlFlow, sync::Arc};
 use tracing::{debug, debug_span, error};
 
 /// Why the ingress actor stopped before shutdown.
@@ -242,6 +242,7 @@ where
             inflight: 0,
             capacity: self.observation_capacity,
             cohort_items: self.limits.cohort_items.get(),
+            critical_jobs: crate::multimmit::critical_threads(self.codec.participants()).get() - 1,
         }
     }
 
@@ -261,6 +262,15 @@ where
             Plane::Consensus => self.bounds.max_consensus_frame_bytes(),
             Plane::Certificate => self.bounds.max_certificate_frame_bytes(),
         };
+        let cohort = match plane {
+            Plane::Data => self.limits.cohort_items,
+            Plane::Consensus | Plane::Certificate => self.limits.view_cohort_items,
+        };
+        // Precharge full frames. A short frame cannot let the next maximum-sized one overrun.
+        let capacity = cohort
+            .get()
+            .min(self.limits.lane_items.get())
+            .min((self.limits.lane_bytes.get() / max_frame_bytes).max(1));
         IngressReceiver::new(
             context,
             receiver,
@@ -271,6 +281,7 @@ where
                 payload: self.codec,
             },
             strategy,
+            capacity,
         )
     }
 }
@@ -299,6 +310,8 @@ where
     pub(super) capacity: usize,
     /// Target artifacts in one data-plane cohort.
     pub(super) cohort_items: usize,
+    /// Leave one worker in a protocol-sized critical pool for local work.
+    critical_jobs: usize,
 }
 
 impl<E, H, P, S, T, C, DR, CR, RR> Ingress<E, H, P, S, T, C, DR, CR, RR>
@@ -319,28 +332,34 @@ where
     /// [`Plane::rotation`] order from its starting plane. The receivers have different types, so
     /// the three orders are written out instead of looped.
     pub(super) async fn recv(&mut self) -> Option<Arrival<P, S, H::Digest>> {
-        let arrival = |plane| move |outcome| Arrival { plane, outcome };
-        match self.next {
-            Plane::Consensus => {
-                select! {
-                    outcome = self.consensus.recv() => outcome.map(arrival(Plane::Consensus)),
-                    outcome = self.certificates.recv() => outcome.map(arrival(Plane::Certificate)),
-                    outcome = self.data.recv() => outcome.map(arrival(Plane::Data)),
+        loop {
+            let credit =
+                self.consensus.jobs.len() + self.certificates.jobs.len() < self.critical_jobs;
+            let (plane, step) = match self.next {
+                Plane::Consensus => {
+                    select! {
+                        step = self.consensus.advance(credit) => (Plane::Consensus, step),
+                        step = self.certificates.advance(credit) => (Plane::Certificate, step),
+                        step = self.data.advance(true) => (Plane::Data, step),
+                    }
                 }
-            }
-            Plane::Certificate => {
-                select! {
-                    outcome = self.certificates.recv() => outcome.map(arrival(Plane::Certificate)),
-                    outcome = self.data.recv() => outcome.map(arrival(Plane::Data)),
-                    outcome = self.consensus.recv() => outcome.map(arrival(Plane::Consensus)),
+                Plane::Certificate => {
+                    select! {
+                        step = self.certificates.advance(credit) => (Plane::Certificate, step),
+                        step = self.data.advance(true) => (Plane::Data, step),
+                        step = self.consensus.advance(credit) => (Plane::Consensus, step),
+                    }
                 }
-            }
-            Plane::Data => {
-                select! {
-                    outcome = self.data.recv() => outcome.map(arrival(Plane::Data)),
-                    outcome = self.consensus.recv() => outcome.map(arrival(Plane::Consensus)),
-                    outcome = self.certificates.recv() => outcome.map(arrival(Plane::Certificate)),
+                Plane::Data => {
+                    select! {
+                        step = self.data.advance(true) => (Plane::Data, step),
+                        step = self.consensus.advance(credit) => (Plane::Consensus, step),
+                        step = self.certificates.advance(credit) => (Plane::Certificate, step),
+                    }
                 }
+            };
+            if let ControlFlow::Break(result) = step {
+                return result.map(|outcome| Arrival { plane, outcome });
             }
         }
     }
