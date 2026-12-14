@@ -407,7 +407,7 @@ mod tests {
     use std::sync::Arc;
 
     type TestDigest = <Sha256 as commonware_cryptography::Hasher>::Digest;
-    type TestScheme = simplex_ed25519::Scheme;
+    type TestScheme = simplex_ed25519::Scheme<crypto_ed25519::PublicKey>;
     type FetchRecord = Fetch<Key<TestDigest>, Annotation>;
     type RecordedFetches = Arc<Mutex<Vec<FetchRecord>>>;
     type RecordedTargets = Arc<Mutex<Vec<Key<TestDigest>>>>;

@@ -30,7 +30,7 @@ use tracing::debug;
 /// # use commonware_parallel::Strategy;
 /// # use commonware_runtime::{Clock, Metrics, Spawner, Storage};
 /// # use rand_core::CryptoRng;
-/// type S = ed25519::Scheme;
+/// type S = ed25519::Scheme<PublicKey>;
 ///
 /// fn engine<E, L, B, A, R, F, T>(_: Engine<E, S, L, B, Digest, A, R, F, T>)
 /// where
@@ -60,10 +60,11 @@ use tracing::debug;
 /// # use rand_core::CryptoRng;
 /// mod index {
 ///     use commonware_consensus::{simplex::scheme::ed25519, types::Epoch};
+///     use commonware_cryptography::ed25519::PublicKey;
 ///
 ///     commonware_cryptography::impl_certificate_indexed!(
 ///         Epoch;
-///         Ed25519 => ed25519::Scheme,
+///         Ed25519 => ed25519::Scheme<PublicKey>,
 ///     );
 /// }
 /// type S = index::Verifier;

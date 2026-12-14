@@ -50,7 +50,7 @@ where
 pub struct SimplexEd25519;
 
 impl Simplex for SimplexEd25519 {
-    type Scheme = ed25519::Scheme;
+    type Scheme = ed25519::Scheme<Ed25519PublicKey>;
     type Elector = RoundRobin;
 
     fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector {

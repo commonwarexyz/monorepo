@@ -872,9 +872,13 @@ mod tests {
         },
         types::{Epoch, Participant, View},
     };
-    use commonware_cryptography::{certificate::mocks::Fixture, sha256::Digest as Sha256Digest};
+    use commonware_cryptography::{
+        certificate::mocks::Fixture, ed25519::PublicKey, sha256::Digest as Sha256Digest,
+    };
     use commonware_parallel::Sequential;
     use commonware_utils::{futures::AbortablePool, non_empty, test_rng};
+
+    type TestScheme = ed25519::Scheme<PublicKey>;
 
     #[test]
     fn ancestry_request_deduplicates_view() {
@@ -1954,7 +1958,7 @@ mod tests {
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([4u8; 32]));
 
         // Certification stays outstanding, succeeds, fails, or is aborted.
-        let outcomes: [fn(&mut Round<ed25519::Scheme, Sha256Digest>); 4] = [
+        let outcomes: [fn(&mut Round<TestScheme, Sha256Digest>); 4] = [
             |_| {},
             |round| round.certified(true),
             |round| round.certified(false),
@@ -1981,10 +1985,10 @@ mod tests {
     /// signed by every participant but this node, so the proposal is recovered
     /// without a local vote or verification.
     fn notarized_round(
-        schemes: &[ed25519::Scheme],
+        schemes: &[TestScheme],
         proposal: &Proposal<Sha256Digest>,
         leader: Participant,
-    ) -> Round<ed25519::Scheme, Sha256Digest> {
+    ) -> Round<TestScheme, Sha256Digest> {
         let mut round = Round::new(schemes[0].clone(), proposal.round);
         round.set_leader(leader);
         let votes: Vec<_> = schemes

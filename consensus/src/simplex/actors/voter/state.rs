@@ -1950,6 +1950,7 @@ mod tests {
     use commonware_cryptography::{
         Hasher as _,
         certificate::{Roster as _, mocks::Fixture},
+        ed25519::PublicKey,
         sha256::{Digest as Sha256Digest, Sha256},
     };
     use commonware_macros::test_traced;
@@ -1990,8 +1991,8 @@ mod tests {
     /// Notarizes and certifies view 1 so later views have certified ancestry.
     fn certify_first_view(
         state: &mut TestState,
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
     ) {
         let proposal = fetch_proposal(1, 0, 101);
         let notarization = build_notarization(verifier, schemes, &proposal);
@@ -2003,10 +2004,10 @@ mod tests {
     }
 
     fn build_notarization(
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
         proposal: &Proposal<Sha256Digest>,
-    ) -> Notarization<ed25519::Scheme, Sha256Digest> {
+    ) -> Notarization<ed25519::Scheme<PublicKey>, Sha256Digest> {
         let votes: Vec<_> = schemes
             .iter()
             .map(|scheme| Notarize::sign(scheme, proposal.clone()).expect("notarize"))
@@ -2016,10 +2017,10 @@ mod tests {
     }
 
     fn build_nullification(
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
         round: Rnd,
-    ) -> Nullification<ed25519::Scheme> {
+    ) -> Nullification<ed25519::Scheme<PublicKey>> {
         let votes: Vec<_> = schemes
             .iter()
             .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, round).expect("nullify"))
@@ -2029,10 +2030,10 @@ mod tests {
     }
 
     fn build_finalization(
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
         proposal: &Proposal<Sha256Digest>,
-    ) -> Finalization<ed25519::Scheme, Sha256Digest> {
+    ) -> Finalization<ed25519::Scheme<PublicKey>, Sha256Digest> {
         let votes: Vec<_> = schemes
             .iter()
             .map(|scheme| Finalize::sign(scheme, proposal.clone()).expect("finalize"))
@@ -2093,8 +2094,8 @@ mod tests {
 
     type TestState = State<
         deterministic::Context,
-        ed25519::Scheme,
-        RoundRobinElector<ed25519::Scheme>,
+        ed25519::Scheme<PublicKey>,
+        RoundRobinElector<ed25519::Scheme<PublicKey>>,
         Sha256Digest,
     >;
 
@@ -2105,7 +2106,7 @@ mod tests {
         view_retention: u64,
         term_length: u32,
         skip_budget: u64,
-    ) -> (Fixture<ed25519::Scheme>, TestState) {
+    ) -> (Fixture<ed25519::Scheme<PublicKey>>, TestState) {
         let namespace = b"ns".to_vec();
         let fixture = ed25519::fixture(
             context,
@@ -2151,7 +2152,7 @@ mod tests {
         term_length: TermLength,
         optimistic_views: ViewDelta,
         skip_budget: u64,
-    ) -> (Fixture<ed25519::Scheme>, TestState) {
+    ) -> (Fixture<ed25519::Scheme<PublicKey>>, TestState) {
         let namespace = b"ns".to_vec();
         let fixture = ed25519::fixture(
             context,
@@ -2174,7 +2175,7 @@ mod tests {
     /// can rebuild that validator's state.
     fn build_state(
         context: deterministic::Context,
-        scheme: ed25519::Scheme,
+        scheme: ed25519::Scheme<PublicKey>,
         epoch: u64,
         view_retention: u64,
         term_length: TermLength,
@@ -2585,8 +2586,8 @@ mod tests {
             let oldest_deadline = context.current() + Duration::from_secs(4);
 
             let certify_view = |state: &mut TestState,
-                                schemes: &[ed25519::Scheme],
-                                verifier: &ed25519::Scheme,
+                                schemes: &[ed25519::Scheme<PublicKey>],
+                                verifier: &ed25519::Scheme<PublicKey>,
                                 view: View,
                                 parent: View,
                                 payload: [u8; 32]| {
@@ -6288,7 +6289,7 @@ mod tests {
             let leader_idx = usize::from(elector.elect(Rnd::new(epoch, View::new(1)), ()));
             let local_idx = (leader_idx + 1) % schemes.len();
 
-            let config = |scheme: ed25519::Scheme, elector| {
+            let config = |scheme: ed25519::Scheme<PublicKey>, elector| {
                 let skip_budget = scheme.participants().len() as u64;
                 Config {
                     scheme,
@@ -7359,8 +7360,8 @@ mod tests {
     /// view-4 and view-5 proposals.
     fn prepare_term_boundary(
         state: &mut TestState,
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
     ) -> (Proposal<Sha256Digest>, Proposal<Sha256Digest>) {
         let certified = certify_view_4(state, verifier, schemes);
         assert_eq!(state.current_view(), View::new(5));
@@ -7381,8 +7382,8 @@ mod tests {
     /// later would request a parent fetch.
     fn certify_view_4(
         state: &mut TestState,
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
     ) -> Proposal<Sha256Digest> {
         let certified = fetch_proposal(4, 3, 64);
         let notarization = build_notarization(verifier, schemes, &certified);
@@ -7396,8 +7397,8 @@ mod tests {
     /// at view 5 and the child built on it at view 6 before the tip certifies.
     fn notarize_single_participant_handoff(
         state: &mut TestState,
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
     ) -> (Proposal<Sha256Digest>, Proposal<Sha256Digest>) {
         certify_view_4(state, verifier, schemes);
 
@@ -7428,7 +7429,7 @@ mod tests {
     fn journaled_vote(
         state: &mut TestState,
         proposal: &Proposal<Sha256Digest>,
-    ) -> Artifact<ed25519::Scheme, Sha256Digest> {
+    ) -> Artifact<ed25519::Scheme<PublicKey>, Sha256Digest> {
         assert!(state.set_proposal(proposal.view(), proposal));
         assert!(matches!(state.try_verify(), Verify::Ready(..)));
         assert!(state.verified(proposal.view()));
@@ -7443,10 +7444,10 @@ mod tests {
     /// the journal entries for each view's vote, notarization, and certification.
     fn certified_chain(
         state: &mut TestState,
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
         tip: u64,
-    ) -> Vec<Artifact<ed25519::Scheme, Sha256Digest>> {
+    ) -> Vec<Artifact<ed25519::Scheme<PublicKey>, Sha256Digest>> {
         let mut journal = Vec::new();
         for view in 1..=tip {
             let proposal = fetch_proposal(view, view - 1, view as u8);
@@ -7465,8 +7466,8 @@ mod tests {
     /// also applies each journaled notarization and certification.
     fn replayed_state(
         context: deterministic::Context,
-        scheme: ed25519::Scheme,
-        journal: &[Artifact<ed25519::Scheme, Sha256Digest>],
+        scheme: ed25519::Scheme<PublicKey>,
+        journal: &[Artifact<ed25519::Scheme<PublicKey>, Sha256Digest>],
     ) -> TestState {
         let mut state = build_state(
             context,
@@ -8052,11 +8053,11 @@ mod tests {
     /// That certificate includes a vote from an honest validator that certified view 5, so
     /// a validator that is not the incoming leader must certify it without first fetching
     /// and certifying view 5.
-    fn certify_conflicting_term_start<L: Elector<ed25519::Scheme>>(
-        state: &mut State<deterministic::Context, ed25519::Scheme, L, Sha256Digest>,
+    fn certify_conflicting_term_start<L: Elector<ed25519::Scheme<PublicKey>>>(
+        state: &mut State<deterministic::Context, ed25519::Scheme<PublicKey>, L, Sha256Digest>,
         signer: usize,
-        verifier: &ed25519::Scheme,
-        schemes: &[ed25519::Scheme],
+        verifier: &ed25519::Scheme<PublicKey>,
+        schemes: &[ed25519::Scheme<PublicKey>],
     ) {
         let nullification =
             build_nullification(verifier, schemes, Rnd::new(Epoch::new(9), View::new(5)));
@@ -9055,7 +9056,7 @@ mod tests {
     /// index 0, so signer index 1 follows) for ancestry-resolution tests.
     fn setup_follower_state(
         context: &mut deterministic::Context,
-    ) -> (Fixture<ed25519::Scheme>, TestState) {
+    ) -> (Fixture<ed25519::Scheme<PublicKey>>, TestState) {
         let namespace = b"ns".to_vec();
         let fixture = ed25519::fixture(context, &namespace, 4);
         let local_scheme = fixture.schemes[1].clone();

@@ -177,10 +177,10 @@ where
 /// # use commonware_cryptography::{
 /// #     Digest, Signer as _,
 /// #     certificate::{ConstantProvider, Provider as _, Roster as _, Scoped, Subject, indexed::Index},
-/// #     ed25519::PrivateKey,
+/// #     ed25519::{PrivateKey, PublicKey},
 /// #     impl_certificate_ed25519, impl_certificate_indexed,
 /// # };
-/// # use commonware_utils::{N3f1, ordered::Set};
+/// # use commonware_utils::{N3f1, ordered::{BiMap, Set}};
 /// # use std::sync::Arc;
 /// # #[derive(Clone, Copy, Debug)]
 /// # pub struct Message<'a, D: Digest>(&'a D);
@@ -199,12 +199,12 @@ where
 /// # }
 /// mod index {
 /// #     use super::*;
-///     impl_certificate_indexed!(u64; Ed25519 => native::Scheme);
+///     impl_certificate_indexed!(u64; Ed25519 => native::Scheme<PublicKey>);
 /// }
 ///
 /// # fn main() {
 /// # let names = (0..4).map(|seed| PrivateKey::from_seed(seed).public_key());
-/// # let participants = Set::try_from(names.collect::<Vec<_>>()).unwrap();
+/// # let participants = BiMap::from(Set::try_from(names.collect::<Vec<_>>()).unwrap());
 /// let native = native::Scheme::verifier(b"example", participants);
 /// let schedule = Index::new();
 /// schedule.set(0, index::Kind::Ed25519);
@@ -224,10 +224,10 @@ where
 /// # use commonware_cryptography::{
 /// #     Digest, Signer as _,
 /// #     certificate::{ConstantProvider, Provider as _, Roster as _, Scoped, Subject, indexed::Index},
-/// #     ed25519::PrivateKey,
+/// #     ed25519::{PrivateKey, PublicKey},
 /// #     impl_certificate_ed25519, impl_certificate_indexed,
 /// # };
-/// # use commonware_utils::{N3f1, ordered::Set};
+/// # use commonware_utils::{N3f1, ordered::{BiMap, Set}};
 /// # use std::sync::Arc;
 /// # #[derive(Clone, Copy, Debug)]
 /// # pub struct Message<'a, D: Digest>(&'a D);
@@ -246,12 +246,12 @@ where
 /// # }
 /// mod index {
 /// #     use super::*;
-///     impl_certificate_indexed!(u64; Ed25519 => native::Scheme);
+///     impl_certificate_indexed!(u64; Ed25519 => native::Scheme<PublicKey>);
 /// }
 ///
 /// # fn main() {
 /// # let names = (0..4).map(|seed| PrivateKey::from_seed(seed).public_key());
-/// # let participants = Set::try_from(names.collect::<Vec<_>>()).unwrap();
+/// # let participants = BiMap::from(Set::try_from(names.collect::<Vec<_>>()).unwrap());
 /// let native = native::Scheme::verifier(b"example", participants);
 /// let verifier = index::Verifier::Ed25519(Scoped::verifier(Arc::new(native)));
 /// let _ = verifier.participants();
@@ -693,7 +693,7 @@ mod tests {
 
         crate::impl_certificate_indexed!(
             u64;
-            Ed25519 => ed::Scheme,
+            Ed25519 => ed::Scheme<PublicKey>,
             Secp256r1 => secp::Scheme<PublicKey>,
         );
     }
@@ -703,7 +703,7 @@ mod tests {
     mod relative {
         crate::impl_certificate_indexed!(
             u64;
-            Ed25519 => super::ed::Scheme,
+            Ed25519 => super::ed::Scheme<super::PublicKey>,
             Secp256r1 => super::secp::Scheme<super::PublicKey>,
         );
     }
@@ -720,13 +720,9 @@ mod tests {
     fn decodes_and_verifies_generic_subject_across_scopes() {
         let mut rng = test_rng();
         let ed_keys: Vec<_> = (0..4).map(ed25519::PrivateKey::from_seed).collect();
-        let names: Set<PublicKey> = Set::try_from(
-            ed_keys
-                .iter()
-                .map(ed25519::PrivateKey::public_key)
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
+        let names = BiMap::from(
+            Set::try_from(ed_keys.iter().map(|k| k.public_key()).collect::<Vec<_>>()).unwrap(),
+        );
         let secp_keys: Vec<_> = (0..4)
             .map(secp256r1::standard::PrivateKey::from_seed)
             .collect();
@@ -811,7 +807,7 @@ mod tests {
         );
         assert_eq!(
             two_kind::Verifier::max_certificate_size(10),
-            ed::Scheme::max_certificate_size(10)
+            ed::Scheme::<PublicKey>::max_certificate_size(10)
                 .max(secp::Scheme::<PublicKey>::max_certificate_size(10))
         );
     }
@@ -869,13 +865,9 @@ mod tests {
     #[test]
     fn provider_keeps_whether_each_scope_is_full() {
         let ed_keys: Vec<_> = (0..4).map(ed25519::PrivateKey::from_seed).collect();
-        let names: Set<PublicKey> = Set::try_from(
-            ed_keys
-                .iter()
-                .map(ed25519::PrivateKey::public_key)
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
+        let names = BiMap::from(
+            Set::try_from(ed_keys.iter().map(|k| k.public_key()).collect::<Vec<_>>()).unwrap(),
+        );
         let secp_keys: Vec<_> = (0..4)
             .map(secp256r1::standard::PrivateKey::from_seed)
             .collect();
@@ -963,13 +955,9 @@ mod tests {
     #[test]
     fn provider_keeps_a_verifier_supplied_beside_a_verify_only_scope() {
         let ed_keys: Vec<_> = (0..4).map(ed25519::PrivateKey::from_seed).collect();
-        let names: Set<PublicKey> = Set::try_from(
-            ed_keys
-                .iter()
-                .map(ed25519::PrivateKey::public_key)
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
+        let names = BiMap::from(
+            Set::try_from(ed_keys.iter().map(|k| k.public_key()).collect::<Vec<_>>()).unwrap(),
+        );
         let shared = ed::Scheme::verifier(b"multi-ed", names.clone());
         let own = ed::Scheme::signer(b"multi-ed", names, ed_keys[1].clone()).unwrap();
         assert!(shared.me().is_none());
@@ -1097,18 +1085,20 @@ mod tests {
 
         crate::impl_certificate_indexed!(
             u64;
-            Ed25519 => Counted<ed::Scheme>,
+            Ed25519 => Counted<ed::Scheme<PublicKey>>,
             Secp256r1 => Counted<secp::Scheme<PublicKey>>,
         );
     }
 
     /// Provider of [counted] over one fixed scope for each era.
-    type CountedProvider =
-        counted::Provider<Served<Counted<ed::Scheme>>, Served<Counted<secp::Scheme<PublicKey>>>>;
+    type CountedProvider = counted::Provider<
+        Served<Counted<ed::Scheme<PublicKey>>>,
+        Served<Counted<secp::Scheme<PublicKey>>>,
+    >;
 
     /// A committee that signs with ed25519 and with secp256r1, behind one counted scheme each.
     struct Committee {
-        ed: Vec<ed::Scheme>,
+        ed: Vec<ed::Scheme<PublicKey>>,
         secp: Vec<secp::Scheme<PublicKey>>,
         ed_calls: Arc<Calls>,
         secp_calls: Arc<Calls>,
@@ -1133,11 +1123,13 @@ mod tests {
                         .collect::<Vec<_>>(),
                 )
                 .unwrap();
-            let names = Set::try_from(names).unwrap();
+            let ed_participants = BiMap::from(Set::try_from(names).unwrap());
             Self {
                 ed: ed_keys
                     .into_iter()
-                    .map(|key| ed::Scheme::signer(b"counted-ed", names.clone(), key).unwrap())
+                    .map(|key| {
+                        ed::Scheme::signer(b"counted-ed", ed_participants.clone(), key).unwrap()
+                    })
                     .collect(),
                 secp: secp_keys
                     .into_iter()
@@ -1228,7 +1220,7 @@ mod tests {
         let mut rng = test_rng();
 
         // ed25519 verifies a batch at once, whatever the other variant of the index does.
-        assert!(ed::Scheme::is_batchable());
+        assert!(ed::Scheme::<PublicKey>::is_batchable());
         assert!(!secp::Scheme::<PublicKey>::is_batchable());
 
         // Four certificates of the ed25519 era reach the scheme of the era together.
@@ -1347,7 +1339,7 @@ mod tests {
         // The size bound has no scope to look at, so it covers every era.
         assert_eq!(
             counted::Verifier::max_certificate_size(4),
-            ed::Scheme::max_certificate_size(4)
+            ed::Scheme::<PublicKey>::max_certificate_size(4)
                 .max(secp::Scheme::<PublicKey>::max_certificate_size(4))
         );
     }

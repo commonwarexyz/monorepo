@@ -1875,15 +1875,15 @@ mod tests {
     struct BufferedFinalization {
         oracle: Oracle<PublicKey, deterministic::Context>,
         participants: Vec<PublicKey>,
-        schemes: Vec<ed25519::Scheme>,
+        schemes: Vec<ed25519::Scheme<PublicKey>>,
         /// Vote-channel senders per participant (`None` for the local node).
         participant_senders: Vec<Option<Sender<PublicKey, deterministic::Context>>>,
         me: PublicKey,
         proposal: Proposal<Sha256Digest>,
         quorum: usize,
-        voter_receiver: mailbox::Receiver<voter::Message<ed25519::Scheme, Sha256Digest>>,
+        voter_receiver: mailbox::Receiver<voter::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         /// Keeps the batcher's mailbox open for the life of the test.
-        _batcher_mailbox: Mailbox<ed25519::Scheme, Sha256Digest>,
+        _batcher_mailbox: Mailbox<ed25519::Scheme<PublicKey>, Sha256Digest>,
         /// Keeps the local node's registered channels open.
         _local_senders: (
             Sender<PublicKey, deterministic::Context>,
@@ -1921,7 +1921,7 @@ mod tests {
         );
         let (batcher, mut batcher_mailbox) = Actor::new(context.child("actor"), batcher_cfg);
         let (voter_sender, voter_receiver) = mailbox::new::<
-            voter::Message<ed25519::Scheme, Sha256Digest>,
+            voter::Message<ed25519::Scheme<PublicKey>, Sha256Digest>,
         >(context.child("mailbox"), NZUsize!(1024));
         let voter_mailbox = voter::Mailbox::new(voter_sender);
 
@@ -2089,7 +2089,8 @@ mod tests {
             let notarization = build_notarization(&s.schemes, &s.proposal, s.quorum);
             certificate_injector.send(
                 Recipients::One(s.me.clone()),
-                Certificate::<ed25519::Scheme, Sha256Digest>::Notarization(notarization).encode(),
+                Certificate::<ed25519::Scheme<PublicKey>, Sha256Digest>::Notarization(notarization)
+                    .encode(),
                 true,
             );
 
@@ -3959,12 +3960,11 @@ mod tests {
 
     /// Regression: when forwarding a certificate-only proposal, the batcher
     /// must not target itself even though no local matching vote was observed.
-    /// The batcher runs as participant 0 with the scheme `local` builds.
-    fn self_excluded_from_forward_targets<S, F, L>(mut fixture: F, local: L)
+    /// The batcher runs as participant 0 with the local scheme returned by `setup`.
+    fn self_excluded_from_forward_targets<S, F>(mut setup: F)
     where
         S: Scheme<Sha256Digest, Name = PublicKey>,
-        F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
-        L: FnOnce(&Fixture<S>, &[u8]) -> S,
+        F: FnMut(&mut deterministic::Context, &[u8], u32) -> (Fixture<S>, S),
     {
         let n = 5;
         let quorum_size = quorum(n) as usize;
@@ -3972,8 +3972,7 @@ mod tests {
         let epoch = Epoch::new(444);
         let executor = deterministic::Runner::timed(Duration::from_secs(10));
         executor.start(|mut context| async move {
-            let fixture = fixture(&mut context, &namespace, n);
-            let scheme = local(&fixture, &namespace);
+            let (fixture, scheme) = setup(&mut context, &namespace, n);
             let Fixture {
                 participants,
                 schemes,
@@ -4118,39 +4117,42 @@ mod tests {
 
     #[test_traced]
     fn test_self_excluded_from_forward_targets() {
-        fn local_signer<S: Clone>(fixture: &Fixture<S>, _: &[u8]) -> S {
-            fixture.schemes[0].clone()
+        fn with_local_signer<S: Clone>(
+            mut fixture: impl FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
+        ) -> impl FnMut(&mut deterministic::Context, &[u8], u32) -> (Fixture<S>, S) {
+            move |rng, namespace, n| {
+                let fixture = fixture(rng, namespace, n);
+                let local = fixture.schemes[0].clone();
+                (fixture, local)
+            }
         }
 
-        self_excluded_from_forward_targets(
+        self_excluded_from_forward_targets(with_local_signer(
             bls12381_threshold_vrf::fixture::<MinPk, _>,
-            local_signer,
-        );
-        self_excluded_from_forward_targets(
+        ));
+        self_excluded_from_forward_targets(with_local_signer(
             bls12381_threshold_vrf::fixture::<MinSig, _>,
-            local_signer,
-        );
-        self_excluded_from_forward_targets(
+        ));
+        self_excluded_from_forward_targets(with_local_signer(
             bls12381_threshold_std::fixture::<MinPk, _>,
-            local_signer,
-        );
-        self_excluded_from_forward_targets(
+        ));
+        self_excluded_from_forward_targets(with_local_signer(
             bls12381_threshold_std::fixture::<MinSig, _>,
-            local_signer,
-        );
-        self_excluded_from_forward_targets(bls12381_multisig::fixture::<MinPk, _>, local_signer);
-        self_excluded_from_forward_targets(bls12381_multisig::fixture::<MinSig, _>, local_signer);
-        self_excluded_from_forward_targets(ed25519::fixture, local_signer);
-        self_excluded_from_forward_targets(secp256r1::fixture, local_signer);
+        ));
+        self_excluded_from_forward_targets(with_local_signer(
+            bls12381_multisig::fixture::<MinPk, _>,
+        ));
+        self_excluded_from_forward_targets(with_local_signer(
+            bls12381_multisig::fixture::<MinSig, _>,
+        ));
+        self_excluded_from_forward_targets(with_local_signer(ed25519::fixture));
+        self_excluded_from_forward_targets(with_local_signer(secp256r1::fixture));
     }
 
     /// A committee member whose scheme cannot sign does not forward to itself.
     #[test_traced]
     fn test_member_without_share_excluded_from_forward_targets() {
-        self_excluded_from_forward_targets(ed25519::fixture, |fixture, namespace| {
-            let participants = Set::try_from(fixture.participants.clone()).unwrap();
-            ed25519::Scheme::member(namespace, participants, &fixture.participants[0]).unwrap()
-        });
+        self_excluded_from_forward_targets(ed25519::fixture_with_member);
     }
 
     /// Regression: a peer that voted for a conflicting proposal still needs the
@@ -5589,7 +5591,7 @@ mod tests {
             let (batcher, mut batcher_mailbox) = Actor::new(context.child("actor"), batcher_cfg);
 
             let (voter_sender, mut voter_receiver) = mailbox::new::<
-                voter::Message<ed25519::Scheme, Sha256Digest>,
+                voter::Message<ed25519::Scheme<PublicKey>, Sha256Digest>,
             >(
                 context.child("mailbox"), NZUsize!(1024)
             );
@@ -5639,7 +5641,7 @@ mod tests {
                     .expect("peer nullify");
                 sender.send(
                     Recipients::One(me.clone()),
-                    Vote::<ed25519::Scheme, Sha256Digest>::Nullify(vote).encode(),
+                    Vote::<ed25519::Scheme<PublicKey>, Sha256Digest>::Nullify(vote).encode(),
                     true,
                 );
             }
@@ -5664,7 +5666,7 @@ mod tests {
             .expect("leader nullify");
             leader_sender.send(
                 Recipients::One(me.clone()),
-                Vote::<ed25519::Scheme, Sha256Digest>::Nullify(leader_nullify).encode(),
+                Vote::<ed25519::Scheme<PublicKey>, Sha256Digest>::Nullify(leader_nullify).encode(),
                 true,
             );
             expect_timeout(
@@ -7831,13 +7833,13 @@ mod tests {
     ) -> (
         Oracle<PublicKey, deterministic::Context>,
         Vec<PublicKey>,
-        Vec<ed25519::Scheme>,
+        Vec<ed25519::Scheme<PublicKey>>,
         Vec<Sender<PublicKey, deterministic::Context>>,
-        Mailbox<ed25519::Scheme, Sha256Digest>,
-        mailbox::Receiver<voter::Message<ed25519::Scheme, Sha256Digest>>,
+        Mailbox<ed25519::Scheme<PublicKey>, Sha256Digest>,
+        mailbox::Receiver<voter::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         mocks::reporter::Reporter<
             deterministic::Context,
-            ed25519::Scheme,
+            ed25519::Scheme<PublicKey>,
             RoundRobin,
             Sha256Digest,
         >,

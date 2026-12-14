@@ -26,7 +26,10 @@ use commonware_runtime::{
     deterministic::{self, Context},
 };
 use commonware_utils::{
-    N3f1, NZUsize, TestRng, TryCollect, channel::mpsc, ordered::Quorum, probability,
+    N3f1, NZUsize, TestRng, TryCollect,
+    channel::mpsc,
+    ordered::{BiMap, Quorum},
+    probability,
 };
 use rand::seq::SliceRandom;
 use rstest::rstest;
@@ -227,7 +230,7 @@ impl Simulation {
 
         // Verify independently of the provider installed in this node.
         let roster = &self.committees[epoch as usize];
-        let verifier = Ed::verifier(NAMESPACE, roster.clone());
+        let verifier = Ed::verifier(NAMESPACE, BiMap::from(roster.clone()));
         assert!(proof.verify(&mut TestRng::new(0), &verifier, &Sequential));
         let signers = proof.certificate.signers();
         assert_eq!(signers.len(), roster.len());
@@ -718,7 +721,7 @@ fn full_rotation_backfills_from_successors(#[values(0, 1)] seed: u64) {
             sim.agree(&[4, 5, 6, 7], 127).await;
             sim.handoff(4, 2).await;
             let proof = sim.proof(4, 63).await;
-            let wrong = Ed::verifier(NAMESPACE, sim.committees[2].clone());
+            let wrong = Ed::verifier(NAMESPACE, BiMap::from(sim.committees[2].clone()));
             assert!(!proof.verify(&mut TestRng::new(0), &wrong, &Sequential));
             let seen = sim.nodes[4].observations.lock();
             assert!(!seen.archive[&63]);

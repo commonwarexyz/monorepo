@@ -166,7 +166,7 @@ mod tests {
         type AB = Block<Sha256Digest, Context<Sha256Digest, PublicKey>>;
         type TestCommitment = Commitment<AB, ReedSolomon<Sha256>, Sha256>;
         type B = CodedBlock<AB, ReedSolomon<Sha256>, Sha256>;
-        type Provider = ConstantProvider<ed25519::Scheme, Epoch>;
+        type Provider = ConstantProvider<ed25519::Scheme<PublicKey>, Epoch>;
 
         fn assert_well_formed<T>() {}
 

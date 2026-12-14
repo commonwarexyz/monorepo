@@ -65,7 +65,11 @@ use commonware_stream::{
     cups::{self, Cups},
     sake::{self, Sake},
 };
-use commonware_utils::{NZDuration, NZU16, NZU32, NZUsize, TryCollect, ordered::Set, union};
+use commonware_utils::{
+    NZDuration, NZU16, NZU32, NZUsize, TryCollect,
+    ordered::{BiMap, Set},
+    union,
+};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroUsize,
@@ -212,8 +216,9 @@ fn main() {
 
         // Initialize application
         let namespace = union(APPLICATION_NAMESPACE, b"_CONSENSUS");
-        let scheme = application::Scheme::signer(&namespace, validators.clone(), signer.clone())
-            .expect("private key must be in participants");
+        let scheme =
+            application::Scheme::signer(&namespace, BiMap::from(validators), signer.clone())
+                .expect("private key must be in participants");
         let (application, scheme, reporter, mailbox) = application::Application::<_, Sha256>::new(
             context.child("application"),
             application::Config {

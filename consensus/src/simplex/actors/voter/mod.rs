@@ -481,13 +481,15 @@ mod tests {
     /// Certifies view 1 and drives the local validator at `local_index` through its notarize
     /// vote for view 2, leaving the outgoing tip uncertified for handoff tests.
     async fn prepare_pipelined_handoff_tip(
-        schemes: &[ed25519::Scheme],
+        schemes: &[ed25519::Scheme<PublicKey>],
         local_index: usize,
         outgoing: &PublicKey,
-        voter_mailbox: &mut Mailbox<ed25519::Scheme, Sha256Digest>,
-        batcher_receiver: &mut mailbox::Receiver<batcher::Message<ed25519::Scheme, Sha256Digest>>,
+        voter_mailbox: &mut Mailbox<ed25519::Scheme<PublicKey>, Sha256Digest>,
+        batcher_receiver: &mut mailbox::Receiver<
+            batcher::Message<ed25519::Scheme<PublicKey>, Sha256Digest>,
+        >,
         resolver_receiver: &mut mailbox::Receiver<
-            resolver::MailboxMessage<ed25519::Scheme, Sha256Digest>,
+            resolver::MailboxMessage<ed25519::Scheme<PublicKey>, Sha256Digest>,
         >,
         relay: &Arc<mocks::relay::Relay<Sha256Digest, PublicKey>>,
     ) -> Proposal<Sha256Digest> {
@@ -1052,7 +1054,7 @@ mod tests {
             // application, and reported to the resolver.
             loop {
                 let (_, encoded) = certificates.recv().await.unwrap();
-                let certificate: Certificate<ed25519::Scheme, Sha256Digest> =
+                let certificate: Certificate<ed25519::Scheme<PublicKey>, Sha256Digest> =
                     Certificate::decode_cfg(encoded, &schemes[0].certificate_codec_config())
                         .unwrap();
                 assert_ne!(
@@ -3501,7 +3503,7 @@ mod tests {
                 }
             }
             let (_, encoded) = certificates.recv().await.unwrap();
-            let certificate: Certificate<ed25519::Scheme, Sha256Digest> =
+            let certificate: Certificate<ed25519::Scheme<PublicKey>, Sha256Digest> =
                 Certificate::decode_cfg(encoded, &schemes[0].certificate_codec_config()).unwrap();
             assert!(matches!(
                 certificate,
@@ -3512,7 +3514,7 @@ mod tests {
                 build_nullification(&schemes, Round::new(epoch, View::new(2)), quorum);
             mailbox.recovered(Certificate::Nullification(nullification.clone()));
             let (_, encoded) = certificates.recv().await.unwrap();
-            let certificate: Certificate<ed25519::Scheme, Sha256Digest> =
+            let certificate: Certificate<ed25519::Scheme<PublicKey>, Sha256Digest> =
                 Certificate::decode_cfg(encoded, &schemes[0].certificate_codec_config()).unwrap();
             assert!(matches!(
                 certificate,
@@ -3544,7 +3546,7 @@ mod tests {
             }
 
             let (_, encoded) = certificates.recv().await.unwrap();
-            let certificate: Certificate<ed25519::Scheme, Sha256Digest> =
+            let certificate: Certificate<ed25519::Scheme<PublicKey>, Sha256Digest> =
                 Certificate::decode_cfg(encoded, &schemes[0].certificate_codec_config()).unwrap();
             assert!(matches!(
                 certificate,
@@ -3835,7 +3837,7 @@ mod tests {
                 NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             );
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let local_index =
                 usize::from(built_elector.elect(Round::new(epoch, View::new(1)), ()));
@@ -3931,7 +3933,7 @@ mod tests {
                 NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             );
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let local_index =
                 usize::from(built_elector.elect(Round::new(epoch, View::new(1)), ()));
@@ -4131,7 +4133,7 @@ mod tests {
                 NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             );
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let leader_idx = built_elector.elect(Round::new(epoch, View::new(1)), ());
             let local_index = (usize::from(leader_idx) + 1) % participants.len();
@@ -4255,7 +4257,7 @@ mod tests {
                 NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(1),
             );
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
 
             // Views 1 and 2 form term 1. View 3 starts term 2.
@@ -4474,7 +4476,7 @@ mod tests {
     /// the application's handoff response.
     struct HandoffFixture<C = Candidate> {
         participants: Vec<PublicKey>,
-        schemes: Vec<ed25519::Scheme>,
+        schemes: Vec<ed25519::Scheme<PublicKey>>,
         oracle: Oracle<PublicKey, deterministic::Context>,
         elector: RoundRobin<Sha256>,
         local_index: usize,
@@ -4482,9 +4484,10 @@ mod tests {
         certification_requests: CertificationRequests,
         pending_syncs: PendingSyncs,
         actor_handle: Arc<Mutex<Option<Handle<()>>>>,
-        mailbox: Mailbox<ed25519::Scheme, Sha256Digest>,
-        batcher: mailbox::Receiver<batcher::Message<ed25519::Scheme, Sha256Digest>>,
-        resolver: mailbox::Receiver<resolver::MailboxMessage<ed25519::Scheme, Sha256Digest>>,
+        mailbox: Mailbox<ed25519::Scheme<PublicKey>, Sha256Digest>,
+        batcher: mailbox::Receiver<batcher::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
+        resolver:
+            mailbox::Receiver<resolver::MailboxMessage<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         relay: Arc<mocks::relay::Relay<Sha256Digest, PublicKey>>,
         propose_requests: ProposeRequests,
         handoff_responses: HandoffResponses,
@@ -4519,7 +4522,7 @@ mod tests {
                 NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(1),
             );
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let local_index = usize::from(built_elector.elect(Round::new(epoch, View::new(3)), ()));
             let outgoing_index =
@@ -4779,8 +4782,8 @@ mod tests {
             context: &deterministic::Context,
             options: VoterOptions,
         ) -> (
-            Mailbox<ed25519::Scheme, Sha256Digest>,
-            mailbox::Receiver<batcher::Message<ed25519::Scheme, Sha256Digest>>,
+            Mailbox<ed25519::Scheme<PublicKey>, Sha256Digest>,
+            mailbox::Receiver<batcher::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
             Arc<mocks::relay::Relay<Sha256Digest, PublicKey>>,
         ) {
             let handle = self.actor_handle.lock().take().unwrap();
@@ -4819,7 +4822,7 @@ mod tests {
 
     /// Waits until the voter constructs a nullify vote for `view`.
     async fn wait_for_local_nullify(
-        batcher: &mut mailbox::Receiver<batcher::Message<ed25519::Scheme, Sha256Digest>>,
+        batcher: &mut mailbox::Receiver<batcher::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         view: View,
     ) {
         loop {
@@ -4852,7 +4855,7 @@ mod tests {
 
     /// Asserts that a batcher `message` is not a notarize vote for any `stale` candidate.
     fn assert_no_stale_vote(
-        message: &batcher::Message<ed25519::Scheme, Sha256Digest>,
+        message: &batcher::Message<ed25519::Scheme<PublicKey>, Sha256Digest>,
         stale: &[Sha256Digest],
     ) {
         assert!(
@@ -4866,7 +4869,7 @@ mod tests {
     /// any `stale` candidate.
     fn assert_handoff_silent(
         relayed: &mut mpsc::UnboundedReceiver<(Sha256Digest, Bytes)>,
-        batcher: &mut mailbox::Receiver<batcher::Message<ed25519::Scheme, Sha256Digest>>,
+        batcher: &mut mailbox::Receiver<batcher::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         stale: &[Sha256Digest],
     ) {
         while let Some((relayed_digest, _)) = relayed.recv().now_or_never().flatten() {
@@ -4896,7 +4899,7 @@ mod tests {
     /// relayed when it was held, so no second relay may arrive.
     async fn observe_handoff_vote(
         relayed: &mut mpsc::UnboundedReceiver<(Sha256Digest, Bytes)>,
-        batcher: &mut mailbox::Receiver<batcher::Message<ed25519::Scheme, Sha256Digest>>,
+        batcher: &mut mailbox::Receiver<batcher::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         digest: Sha256Digest,
     ) {
         loop {
@@ -4920,7 +4923,7 @@ mod tests {
 
     async fn observe_handoff_relay_and_vote(
         relayed: &mut mpsc::UnboundedReceiver<(Sha256Digest, Bytes)>,
-        batcher: &mut mailbox::Receiver<batcher::Message<ed25519::Scheme, Sha256Digest>>,
+        batcher: &mut mailbox::Receiver<batcher::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         digest: Sha256Digest,
     ) {
         let mut observed_relay = false;
@@ -6044,7 +6047,7 @@ mod tests {
                 NZDuration!(Duration::from_secs(300)),
                 ViewDelta::new(2),
             );
-            let schedule: RoundRobinElector<ed25519::Scheme> =
+            let schedule: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let outgoing_index = usize::from(schedule.elect(Round::new(epoch, View::new(1)), ()));
             let local_index = usize::from(schedule.elect(Round::new(epoch, View::new(4)), ()));
@@ -6232,10 +6235,10 @@ mod tests {
     struct OutgoingTermHandoff {
         epoch: Epoch,
         quorum: u32,
-        schemes: Vec<ed25519::Scheme>,
+        schemes: Vec<ed25519::Scheme<PublicKey>>,
         local_index: usize,
-        mailbox: Mailbox<ed25519::Scheme, Sha256Digest>,
-        batcher: mailbox::Receiver<batcher::Message<ed25519::Scheme, Sha256Digest>>,
+        mailbox: Mailbox<ed25519::Scheme<PublicKey>, Sha256Digest>,
+        batcher: mailbox::Receiver<batcher::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         proposals: Vec<Proposal<Sha256Digest>>,
         propose_requests: ProposeRequests,
         /// The application's held response to the view 4 handoff request.
@@ -6264,7 +6267,7 @@ mod tests {
                 NZDuration!(Duration::from_secs(300)),
                 ViewDelta::new(1),
             );
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let local_index = usize::from(built_elector.elect(Round::new(epoch, View::new(4)), ()));
             let outgoing_index =
@@ -6521,7 +6524,7 @@ mod tests {
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
             let elector = RoundRobin::<Sha256>::default();
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let local_index = usize::from(built_elector.elect(Round::new(epoch, View::new(4)), ()));
             let propose_requests = Arc::new(Mutex::new(Vec::new()));
@@ -6631,7 +6634,7 @@ mod tests {
                 NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(1),
             );
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let outgoing_index =
                 usize::from(built_elector.elect(Round::new(epoch, View::new(1)), ()));
@@ -6763,7 +6766,7 @@ mod tests {
                 NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             );
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let leader_idx = built_elector.elect(Round::new(epoch, View::new(1)), ());
             let local_index = (usize::from(leader_idx) + 1) % participants.len();
@@ -8013,7 +8016,7 @@ mod tests {
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
             let elector = RoundRobin::<Sha256>::default();
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let leader_index =
                 usize::from(built_elector.elect(Round::new(epoch, View::new(1)), ()));
@@ -8112,7 +8115,7 @@ mod tests {
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
             let elector = RoundRobin::<Sha256>::default();
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let leader_index =
                 usize::from(built_elector.elect(Round::new(epoch, View::new(1)), ()));
@@ -8195,7 +8198,7 @@ mod tests {
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
             let elector = RoundRobin::<Sha256>::default();
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let leaders: Vec<_> = (1..=3)
                 .map(|view| {

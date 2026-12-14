@@ -359,7 +359,7 @@ mod tests {
 
         commonware_cryptography::impl_certificate_indexed!(
             Epoch;
-            Ed25519 => ed25519::Scheme,
+            Ed25519 => ed25519::Scheme<Ed25519PublicKey>,
             Multisig => bls12381_multisig::Scheme<Ed25519PublicKey, MinPk>,
         );
     }
