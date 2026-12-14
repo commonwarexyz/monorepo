@@ -414,13 +414,15 @@ impl State {
 mod tests {
     use super::{super::test_helpers::*, *};
     use crate::{simplex::scheme::ed25519, types::Epoch};
-    use commonware_cryptography::{certificate::mocks::Fixture, sha256::Digest as Sha256Digest};
+    use commonware_cryptography::{
+        certificate::mocks::Fixture, ed25519::PublicKey, sha256::Digest as Sha256Digest,
+    };
     use commonware_utils::{NZU32, test_rng};
 
     const NAMESPACE: &[u8] = b"resolver-state";
     const EPOCH: Epoch = Epoch::new(9);
 
-    type TestScheme = ed25519::Scheme;
+    type TestScheme = ed25519::Scheme<PublicKey>;
     type TestCertificate = Certificate<TestScheme, Sha256Digest>;
 
     fn fixture() -> (Vec<TestScheme>, TestScheme) {

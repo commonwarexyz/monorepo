@@ -170,15 +170,15 @@ pub mod test {
                 .await
                 .unwrap();
             assert_eq!(overridden.root(), explicit.root());
-            let child = staged.new_batch::<Sha256>().merkleize(&db).await.unwrap();
+            let child = staged.new_batch().merkleize(&db).await.unwrap();
             let sibling = staged
-                .new_batch::<Sha256>()
+                .new_batch()
                 .with_metadata(metadata)
                 .with_metadata(None);
             let sibling = sibling.merkleize(&db).await.unwrap();
             assert_eq!(child.root(), sibling.root());
             let (cleared, _) = staged
-                .new_batch::<Sha256>()
+                .new_batch()
                 .with_metadata(metadata)
                 .stage(&[&key], &db)
                 .await
@@ -291,7 +291,7 @@ pub mod test {
                 let new_batch = || {
                     parent
                         .as_ref()
-                        .map_or_else(|| db.new_batch(), |p| p.new_batch::<Sha256>())
+                        .map_or_else(|| db.new_batch(), |p| p.new_batch())
                 };
 
                 let mut nb = new_batch();
@@ -356,18 +356,14 @@ pub mod test {
                 .await
                 .unwrap();
             let parent = grandparent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(1), Some(val(1_002)))
                 .merkleize(&db)
                 .await
                 .unwrap();
 
             let keys = [key(0), key(100)];
-            let (staged, values) = parent
-                .new_batch::<Sha256>()
-                .stage(&keys, &db)
-                .await
-                .unwrap();
+            let (staged, values) = parent.new_batch().stage(&keys, &db).await.unwrap();
             assert_eq!(values, vec![Some(val(1_000)), Some(val(1_001))]);
 
             // Apply and drop the grandparent, so the staged resolutions' locations migrate
@@ -379,7 +375,7 @@ pub mod test {
 
             // The explicit path over the same applied state must agree.
             let explicit_root = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(0), Some(val(2_000)))
                 .write(key(100), Some(val(2_001)))
                 .merkleize(&db)

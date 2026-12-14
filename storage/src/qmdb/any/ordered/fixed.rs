@@ -223,7 +223,7 @@ pub(crate) mod test {
             std::sync::Arc<
                 crate::qmdb::any::batch::MerkleizedBatch<
                     mmr::Family,
-                    Digest,
+                    Sha256,
                     crate::qmdb::any::operation::update::Ordered<Digest, FixedEncoding<Digest>>,
                     Sequential,
                 >,
@@ -279,7 +279,7 @@ pub(crate) mod test {
                 for d in 0..depth {
                     let mut p = chain
                         .last()
-                        .map_or_else(|| db.new_batch(), |l| l.new_batch::<Sha256>());
+                        .map_or_else(|| db.new_batch(), |l| l.new_batch());
                     for (k, v) in make(900 + d) {
                         p = p.write(k, v);
                     }
@@ -290,7 +290,7 @@ pub(crate) mod test {
                 let new_batch = || {
                     chain
                         .last()
-                        .map_or_else(|| db.new_batch(), |p| p.new_batch::<Sha256>())
+                        .map_or_else(|| db.new_batch(), |p| p.new_batch())
                 };
 
                 // Normal path.
@@ -374,7 +374,7 @@ pub(crate) mod test {
                     gp = gp.write(key(i), Some(val(i + 1000)));
                 }
                 let gp = gp.merkleize(&db).await.unwrap();
-                let mut p = gp.new_batch::<Sha256>();
+                let mut p = gp.new_batch();
                 for i in 50..60u64 {
                     p = p.write(key(i), Some(val(i + 2000)));
                 }
@@ -382,7 +382,7 @@ pub(crate) mod test {
 
                 // Child reads the grandparent-touched keys (resolving through its diff,
                 // caching nothing) and keys 20..30 (committed-resolved, cached).
-                let b = p.new_batch::<Sha256>();
+                let b = p.new_batch();
                 if read_first {
                     let keys: Vec<Digest> = (0..10u64).chain(20..30u64).map(key).collect();
                     let values = b.get_many(&keys, &db).await.unwrap();
@@ -1836,7 +1836,7 @@ pub(crate) mod test {
         batch = batch.write(ka, Some(val(0)));
         let merkleized = batch.merkleize(&db).await.unwrap();
 
-        let mut child = merkleized.new_batch::<Sha256>();
+        let mut child = merkleized.new_batch();
         assert_eq!(child.get(&ka, &db).await.unwrap(), Some(val(0)));
 
         child = child.write(ka, Some(val(100)));
@@ -1863,7 +1863,7 @@ pub(crate) mod test {
         assert_eq!(parent_m.get(&ka, &db).await.unwrap(), None);
 
         let child_m = parent_m
-            .new_batch::<Sha256>()
+            .new_batch()
             .write(ka, Some(val(200)))
             .merkleize(&db)
             .await
@@ -2029,7 +2029,7 @@ pub(crate) mod test {
             let parent_m = parent.merkleize(&db).await.unwrap();
 
             // Child batch: delete K.
-            let mut child = parent_m.new_batch::<Sha256>();
+            let mut child = parent_m.new_batch();
             child = child.write(key_k, None);
             let child_m = child.merkleize_with(&db, policy).await.unwrap();
 

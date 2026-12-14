@@ -390,11 +390,8 @@ pub enum Error<F: Family> {
         actual: Position<F>,
     },
 
-    /// The batch lacks the changes of an ancestor that the structure has not applied. A batch
-    /// lacks an ancestor's changes when the structure it was merkleized against had applied them,
-    /// or when they could not be collected because the ancestor had been dropped. Keep an
-    /// ancestor alive until it is applied or until the descendants that will be applied have been
-    /// merkleized.
+    /// The structure needs changes from an ancestor whose record this batch does not retain.
+    /// Apply the missing ancestor's changes before applying this batch.
     #[error("ancestor dropped: expected size {expected}, actual size {actual}")]
     AncestorDropped {
         /// The size the structure would have after applying the batch and its ancestors.

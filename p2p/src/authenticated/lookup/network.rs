@@ -7,20 +7,19 @@ use super::{
 use crate::{
     Channel,
     authenticated::{
-        MAX_PAYLOAD_OVERHEAD,
+        MAX_PAYLOAD_OVERHEAD, Suite,
         channels::{self, Channels},
         max_size, router,
         stream::Config as StreamConfig,
     },
     sizing::max_retained_peers,
 };
-use commonware_cryptography::PublicKey;
 use commonware_macros::select;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Network as RNetwork, Quota, Resolver, Spawner, spawn_cell,
 };
 use commonware_stream::{Upgrader, utils::Timeout};
-use commonware_utils::union;
+use commonware_utils::{Array, union};
 use rand_core::CryptoRng;
 use std::sync::Arc;
 use tracing::{debug, info};
@@ -31,21 +30,22 @@ const STREAM_SUFFIX: &[u8] = b"_STREAM";
 /// Implementation of an `authenticated` network.
 pub struct Network<E: Spawner + Clock + CryptoRng + RNetwork + Metrics, U: Upgrader>
 where
-    U::PublicKey: PublicKey,
+    U::Name: Array,
 {
     context: ContextCell<E>,
     cfg: Config<U>,
     max_frame_size: u32,
 
-    channels: Channels<U::PublicKey>,
-    tracker: tracker::Actor<E, U::PublicKey>,
-    tracker_mailbox: tracker::Mailbox<U::PublicKey>,
+    channels: Channels<U::Name>,
+    tracker: tracker::Actor<E, U::Name, U::Suite>,
+    tracker_mailbox: tracker::Mailbox<U::Name, U::Suite>,
     listener: listener::Updates,
 }
 
 impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader> Network<E, U>
 where
-    U::PublicKey: PublicKey,
+    U::Name: Array,
+    U::Suite: Suite,
 {
     /// Create a new instance of an `authenticated` network.
     ///
@@ -61,7 +61,7 @@ where
     /// # Panics
     ///
     /// Panics if the configured frame size exceeds the stream limit or capacity arithmetic overflows.
-    pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::PublicKey>) {
+    pub fn new(context: E, cfg: Config<U>) -> (Self, tracker::Oracle<U::Name, U::Suite>) {
         // `max_size` subtracts framing overhead from `U::MAX_SIZE`, so this bound guarantees
         // that adding the overhead back cannot overflow.
         assert!(
@@ -80,7 +80,7 @@ where
         let (tracker, tracker_mailbox, oracle) = tracker::Actor::new(
             context.child("tracker"),
             tracker::Config {
-                public_key: cfg.handshake.public_key(),
+                name: cfg.handshake.name(),
                 mailbox_size: cfg.mailbox_size,
                 max_peers_per_set: cfg.max_peers_per_set.get(),
                 tracked_peer_sets: cfg.tracked_peer_sets,
@@ -91,6 +91,7 @@ where
                 listener: listener_mailbox,
                 block_duration: cfg.block_duration,
             },
+            U::pairs,
         );
         let messenger = router::Messenger::unbound();
         let channels = Channels::new(messenger, cfg.max_message_size, max_retained_peers);
@@ -115,9 +116,9 @@ where
     /// # Parameters
     ///
     /// * `channel`: Unique identifier for the channel.
-    /// * `rate`: Per-peer message quota for the channel. Inbound traffic from each connected peer
-    ///   is paced independently. The returned sender applies the same quota independently to each
-    ///   recipient.
+    /// * `rate`: Message quota for the channel. Inbound traffic on each connection is paced
+    ///   independently, so a peer is paced on both of its connections while one replaces the
+    ///   other. The returned sender applies the same quota independently to each recipient.
     ///
     /// # Backpressure
     ///
@@ -156,10 +157,7 @@ where
         &mut self,
         channel: Channel,
         rate: Quota,
-    ) -> (
-        channels::Sender<U::PublicKey, E>,
-        channels::Receiver<U::PublicKey>,
-    ) {
+    ) -> (channels::Sender<U::Name, E>, channels::Receiver<U::Name>) {
         let context = self
             .context
             .child("channel")
@@ -190,8 +188,8 @@ where
 
     async fn run(
         self,
-        router: router::Actor<E, U::PublicKey>,
-        router_mailbox: router::Mailbox<U::PublicKey>,
+        router: router::Actor<E, U::Name>,
+        router_mailbox: router::Mailbox<U::Name>,
     ) {
         // Start tracker
         let mut tracker_task = self.tracker.start();

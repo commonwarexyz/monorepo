@@ -328,9 +328,9 @@ mod tests {
                         .with_metadata(U64::new(9))
                         .with_inactivity_floor(Location::new(1));
                     let parent = parent.merkleize(&db).await.unwrap();
-                    let child = parent.new_batch::<Sha256>().merkleize(&db).await.unwrap();
+                    let child = parent.new_batch().merkleize(&db).await.unwrap();
                     let explicit = parent
-                        .new_batch::<Sha256>()
+                        .new_batch()
                         .with_metadata(U64::new(9))
                         .with_metadata(None)
                         .with_inactivity_floor(Location::new(1));
@@ -338,7 +338,7 @@ mod tests {
                     assert_eq!(child.root(), explicit.root());
                     assert_eq!(child.bounds().inactivity_floor, Location::new(1));
                     let regressed = parent
-                        .new_batch::<Sha256>()
+                        .new_batch()
                         .with_inactivity_floor(Location::new(0))
                         .merkleize(&db)
                         .await;
@@ -422,7 +422,7 @@ mod tests {
         let db = db.apply_batch(other).await.unwrap();
         assert_eq!(db.bounds().end, start);
         assert!(matches!(
-            batch.new_batch::<Sha256>().merkleize(&db).await,
+            batch.new_batch().merkleize(&db).await,
             Err(Error::StaleBatch)
         ));
 
@@ -663,7 +663,7 @@ mod tests {
                     for count in [1, 4, 0, 2, 3] {
                         let mut batch = held
                             .last()
-                            .map_or_else(|| db.new_batch(), |parent| parent.new_batch::<Sha256>());
+                            .map_or_else(|| db.new_batch(), |parent| parent.new_batch());
                         for _ in 0..count {
                             let loc = batch.size();
                             let value = U64::new(*loc);
@@ -684,7 +684,7 @@ mod tests {
                     } else {
                         None
                     };
-                    let batch = held.last().unwrap().new_batch::<Sha256>();
+                    let batch = held.last().unwrap().new_batch();
                     expected.push((batch.size(), None));
                     let leaf = batch.merkleize(&db).await.unwrap();
                     if detach_oldest {
@@ -703,7 +703,7 @@ mod tests {
                         } else if phase == 2 {
                             db = db.apply_batch(Arc::clone(&leaf)).await.unwrap();
                         }
-                        let child = leaf.new_batch::<Sha256>();
+                        let child = leaf.new_batch();
                         for (loc, value) in locations.iter().zip(&values) {
                             assert_eq!(leaf.get(*loc, &db).await.unwrap(), *value);
                             assert_eq!(child.get(*loc, &db).await.unwrap(), *value);
@@ -733,11 +733,7 @@ mod tests {
             let batch = batch.merkleize(&source).await.unwrap();
 
             // The descendant must serve omitted operations after its parent is dropped.
-            let retained = batch
-                .new_batch::<Sha256>()
-                .merkleize(&source)
-                .await
-                .unwrap();
+            let retained = batch.new_batch().merkleize(&source).await.unwrap();
             let parent = Arc::downgrade(&batch);
             let source = source.apply_batch(batch).await.unwrap();
             assert!(parent.upgrade().is_none());

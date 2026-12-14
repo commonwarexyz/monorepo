@@ -1,19 +1,36 @@
 //! Cryptographic primitives for generating and verifying certificates.
 //!
-//! This module provides the [`Verifier`] and [`Scheme`] traits and implementations for
-//! producing signatures, validating them (individually or in batches), assembling certificates, and
-//! verifying recovered certificates.
+//! This module provides the [`Verifier`], [`Roster`] and [`Scheme`] traits and implementations
+//! for producing signatures, validating them (individually or in batches), assembling
+//! certificates, and verifying recovered certificates.
+//!
+//! Each trait extends the one before it, and a consumer asks for the first one that has what it
+//! uses:
+//!
+//! ```text
+//!   trait      adds                                   asked for by a consumer that
+//!   Verifier   verifies certificates                  stores, serves or checks certificates
+//!      ^
+//!   Roster     names the participants and the         addresses the participants
+//!      ^       holder's own place among them
+//!   Scheme     signs, verifies attestations and       votes
+//!              assembles certificates
+//! ```
+//!
+//! A type implements only the traits it can honour. A verifier of the certificates of several
+//! schemes (see [`indexed`]) has no signature of its own, so it is not a [`Scheme`], and a
+//! consumer that votes does not compile with it.
 //!
 //! # Pluggable Cryptography
 //!
 //! Certificates are generic over the signing scheme, allowing users to choose
 //! the scheme best suited for their requirements:
 //!
-//! - [`ed25519`]: Attributable signatures with individual verification. HSM-friendly, no trusted
+//! - [`ed25519`]: Attributable signatures with batch verification. HSM-friendly, no trusted
 //!   setup required, and widely supported. Certificates contain individual signatures from each
 //!   signer.
 //!
-//! - [`secp256r1`]: Attributable signatures with individual verification. HSM-friendly, no trusted
+//! - `secp256r1`: Attributable signatures with individual verification. HSM-friendly, no trusted
 //!   setup required, and widely supported by hardware security modules. Unlike ed25519, does not
 //!   benefit from batch verification. Certificates contain individual signatures from each signer.
 #![cfg_attr(
@@ -47,19 +64,22 @@
 //! The [`Scheme::is_attributable()`] associated function signals whether evidence can be safely
 //! exposed to third parties.
 //!
-//! # Identity Keys vs Signing Keys
+//! # Names vs Signing Keys
 //!
-//! A participant may supply both an identity key and a signing key. The identity key
-//! is used for assigning a unique order to the participant set and authenticating connections
-//! whereas the signing key is used for producing and verifying signatures/certificates.
+//! A participant has a name and a signing key. The name gives the participant its position in
+//! the ordered participant set, and a certificate refers to its signers by that position. The
+//! signing key produces and verifies signatures and certificates. A name is any fixed-size value
+//! ([`Roster::Name`]). Whether it is also a key, and what that key is used for, is up to the
+//! network. See [`crate::impl_certificate_ed25519!`] for examples with shared and separate
+//! identity and signing keys.
 //!
 #![cfg_attr(
     feature = "bls12381",
     doc = "Some cryptographic schemes are only performant when used in batch verification (like
 [`bls12381_multisig`]) and/or are refreshed frequently (like [`bls12381_threshold`])."
 )]
-//! Refer to [ed25519] for an example of a scheme that uses the same key for both purposes.
 
+use crate::Digest;
 #[cfg(feature = "bls12381")]
 pub use crate::bls12381::certificate::{
     multisig as bls12381_multisig, threshold as bls12381_threshold,
@@ -67,17 +87,22 @@ pub use crate::bls12381::certificate::{
 pub use crate::ed25519::certificate as ed25519;
 #[commonware_macros::stability(ALPHA)]
 pub use crate::secp256r1::certificate as secp256r1;
-use crate::{Digest, PublicKey};
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, Read,
-    ReadExt, Write, types::lazy::Lazy, util::max_items_size,
+    Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, RangeCfg,
+    Read, ReadExt, Write, types::lazy::Lazy, util::max_items_size,
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{Faults, Participant, Widen, bitmap::BitMap, iter::NonEmpty, ordered::Set};
-use core::{fmt::Debug, hash::Hash};
+use commonware_utils::{
+    Array, Faults, Participant, Widen, bitmap::BitMap, iter::NonEmpty, ordered::Set,
+};
+use core::{
+    fmt::Debug,
+    hash::Hash,
+    num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize},
+};
 use rand_chacha::ChaCha20Rng;
 use rand_core::{CryptoRng, SeedableRng};
 #[cfg(feature = "std")]
@@ -250,9 +275,6 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
     /// Fault model used to compute certificate quorums.
     type Faults: Faults;
 
-    /// Public key type for participant identity used to order and index the participant set.
-    type PublicKey: PublicKey;
-
     /// Certificate assembled from a set of attestations.
     type Certificate: Clone + Debug + Eq + Hash + Send + Sync + Codec;
 
@@ -272,35 +294,12 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
         R: CryptoRng,
         D: Digest;
 
-    /// Verifies a non-empty stream of certificates, returning `false` at the first verification
-    /// failure.
-    fn verify_certificates<'a, R, D, I>(
-        &self,
-        rng: &mut R,
-        certificates: NonEmpty<I>,
-        strategy: &impl Strategy,
-    ) -> bool
-    where
-        R: CryptoRng,
-        D: Digest,
-        I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
-    {
-        for (subject, certificate) in certificates {
-            if !self.verify_certificate(rng, subject, certificate, strategy) {
-                return false;
-            }
-        }
-
-        true
-    }
-
-    /// Batch-verifies certificates and returns a per-item result.
+    /// Verifies certificates and returns a per-item result.
     ///
-    /// For batchable schemes, attempts batch verification first and bisects
-    /// on failure to efficiently identify invalid certificates. For
-    /// non-batchable schemes, verifies each certificate individually.
-    /// Empty input returns an empty result.
-    fn verify_certificates_bisect<'a, R, D>(
+    /// The default verifies each certificate once, in order, with [`Self::verify_certificate`].
+    /// A verifier with a batch check overrides it with [`bisect`]. A verifier that wraps another
+    /// forwards it, so the wrapped verifier decides how a batch is verified.
+    fn verify_certificates<'a, R, D>(
         &self,
         rng: &mut R,
         certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
@@ -311,58 +310,13 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
         D: Digest,
         Self::Subject<'a, D>: Copy,
     {
-        let len = certificates.len();
-        let mut verified = vec![false; len];
-        if len == 0 {
-            return verified;
-        }
-
-        // Non-batchable schemes (e.g. secp256r1) gain nothing from bisection
-        // since verify_certificates already checks one-by-one.
-        if !Self::is_batchable() {
-            for (i, (subject, certificate)) in certificates.iter().enumerate() {
-                verified[i] = self.verify_certificate(rng, *subject, certificate, strategy);
-            }
-            return verified;
-        }
-
-        // Iterative bisection: try the full range first. If batch verification
-        // passes, mark the entire range valid. If it fails, split in half and
-        // retry each half. Singletons that fail remain false.
-        //
-        //       [0..8) fail
-        //      /            \
-        //   [0..4) pass   [4..8) fail
-        //                /          \
-        //            [4..6) pass  [6..8) fail
-        //                        /        \
-        //                    [6..7) pass  [7..8) fail
-        let mut stack = vec![(0, len)];
-        while let Some((start, end)) = stack.pop() {
-            let (first, rest) = certificates[start..end]
-                .split_first()
-                .expect("bisection ranges are non-empty");
-            let certificates = NonEmpty::new(*first, rest.iter().copied());
-            if self.verify_certificates(rng, certificates, strategy) {
-                verified[start..end].fill(true);
-            } else if end - start > 1 {
-                let mid = start + (end - start) / 2;
-                stack.push((mid, end));
-                stack.push((start, mid));
-            }
-        }
-
-        verified
+        certificates
+            .iter()
+            .map(|(subject, certificate)| {
+                self.verify_certificate(rng, *subject, certificate, strategy)
+            })
+            .collect()
     }
-
-    /// Returns whether this scheme benefits from batch verification.
-    ///
-    /// Schemes that benefit from batch verification should return `true`, allowing callers to
-    /// optimize by deferring verification until multiple signatures are available.
-    ///
-    /// Schemes that don't benefit from batch verification (like [`secp256r1`]) should
-    /// return `false`, indicating that eager per-signature verification is preferred.
-    fn is_batchable() -> bool;
 
     /// Returns an upper bound on the encoded size of a certificate that decodes under
     /// [`Self::certificate_codec_config`] for a verifier over at most `participants` participants.
@@ -370,7 +324,51 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
 
     /// Encoding configuration for bounded-size certificate decoding used in network payloads.
     fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg;
+}
 
+/// Finds the valid items of a batch with a check that passes only if every item is valid.
+///
+/// Checks the whole range first. A range that passes is valid. A range that fails is split in
+/// halves, left half first, down to single items. Empty input returns an empty result without
+/// a call of `all_valid`.
+pub fn bisect<T>(items: &[T], mut all_valid: impl FnMut(&[T]) -> bool) -> Vec<bool> {
+    let len = items.len();
+    let mut valid = vec![false; len];
+    if len == 0 {
+        return valid;
+    }
+
+    // Iterative bisection: try the full range first. If the check passes,
+    // mark the entire range valid. If it fails, split in half and retry
+    // each half. Singletons that fail remain false.
+    //
+    //       [0..8) fail
+    //      /            \
+    //   [0..4) pass   [4..8) fail
+    //                /          \
+    //            [4..6) pass  [6..8) fail
+    //                        /        \
+    //                    [6..7) pass  [7..8) fail
+    let mut stack = vec![(0, len)];
+    while let Some((start, end)) = stack.pop() {
+        if all_valid(&items[start..end]) {
+            valid[start..end].fill(true);
+        } else if end - start > 1 {
+            let mid = start + (end - start) / 2;
+            stack.push((mid, end));
+            stack.push((start, mid));
+        }
+    }
+
+    valid
+}
+
+/// A [`Verifier`] that decodes certificates from trusted local storage with one configuration
+/// that needs no instance.
+///
+/// [`ConstantProvider`] serves this configuration, so its stores stay readable after the
+/// committee changes size.
+pub trait UnboundedCodec: Verifier {
     /// Encoding configuration that allows unbounded certificate decoding.
     ///
     /// Only use this when decoding data from trusted local storage, it must not be exposed to
@@ -378,21 +376,29 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
     fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg;
 }
 
-/// Cryptographic surface for multi-party certificate schemes.
+/// A [`Verifier`] that knows the committee whose certificates it verifies.
 ///
-/// A `Scheme` extends [`Verifier`] with the signing surface: it produces attestations, validates
-/// them (individually or in batches), and assembles certificates. Implementations may override the
-/// provided defaults to take advantage of scheme-specific batching strategies.
-pub trait Scheme: Verifier {
-    /// Signature emitted by individual participants.
-    type Signature: Clone + Debug + Eq + Hash + Send + Sync + CodecFixed<Cfg = ()>;
+/// The roster is the ordered set of participants and the holder's own place in it.
+pub trait Roster: Verifier {
+    /// Name type for participant identity used to order and index the participant set.
+    type Name: Array;
 
-    /// Returns the scheme's own [`Membership`] in [`Self::participants`], or `None` if it
-    /// holds no participant identity.
+    /// Returns the holder's own [`Membership`] in [`Self::participants`], or `None` if it holds
+    /// no participant identity.
     fn me(&self) -> Option<Membership>;
 
-    /// Returns the ordered set of participant public identity keys managed by the scheme.
-    fn participants(&self) -> &Set<Self::PublicKey>;
+    /// Returns the ordered set of participant names.
+    fn participants(&self) -> &Set<Self::Name>;
+}
+
+/// Cryptographic surface for multi-party certificate schemes.
+///
+/// A `Scheme` extends [`Roster`] with the signing surface: it produces attestations, validates
+/// them (individually or in batches), and assembles certificates. Implementations may override the
+/// provided defaults to take advantage of scheme-specific batching strategies.
+pub trait Scheme: Roster {
+    /// Signature emitted by individual participants.
+    type Signature: Clone + Debug + Eq + Hash + Send + Sync + CodecFixed<Cfg = ()>;
 
     /// Signs a subject, or returns `None` if the scheme cannot sign (a verifier or member
     /// instance).
@@ -491,6 +497,15 @@ pub trait Scheme: Verifier {
     /// Schemes where individual signatures can be safely reported as fault evidence should
     /// return `true`.
     fn is_attributable() -> bool;
+
+    /// Returns whether callers should defer the verification of votes until several signatures
+    /// are available.
+    ///
+    /// A scheme that verifies a batch of votes faster than one by one returns `true`, including
+    /// any individual scheme declared with batch verification (such as [`ed25519`]). A scheme
+    /// that verifies signatures one by one (such as `secp256r1`) returns `false`, and its votes
+    /// are verified as they arrive.
+    fn is_batchable() -> bool;
 }
 
 /// Verifies pending attestations before assembling them with verified attestations.
@@ -606,44 +621,57 @@ where
     Err(result)
 }
 
-/// A scheme handle returned by a [`Provider`] for one scope.
+/// A handle returned by a [`Provider`] for one scope.
 ///
-/// Always usable as a [`Verifier`] for certificate verification. The full signing scheme is
-/// recoverable with [`Scoped::into_scheme`] only when the scope was built with [`Scoped::scheme`].
-/// A scope built with [`Scoped::verifier`] yields `None`.
+/// It always verifies the certificates of the scope. It gives out the value it holds only when
+/// the scope was built with [`Scoped::full`]:
+///
+/// ```text
+///   built with          verifies certificates   into_full(), as_full()
+///   Scoped::verifier    yes                     None
+///   Scoped::full        yes                     the value, with its Roster and all else it implements
+/// ```
+///
+/// A verify-only scope hides its value because the value may belong to another scope. A fixed
+/// group key verifies the certificates of every scope, but its participants are those of one.
+/// So a scope is never a [`Roster`] itself.
 #[derive(Clone, Debug)]
-pub struct Scoped<S: Scheme> {
-    scheme: Arc<S>,
-    can_sign: bool,
+pub struct Scoped<S: Verifier> {
+    verifier: Arc<S>,
+    full: bool,
 }
 
-impl<S: Scheme> Scoped<S> {
+impl<S: Verifier> Scoped<S> {
     /// Builds a verify-only scope.
-    pub const fn verifier(scheme: Arc<S>) -> Self {
+    pub const fn verifier(verifier: Arc<S>) -> Self {
         Self {
-            scheme,
-            can_sign: false,
+            verifier,
+            full: false,
         }
     }
 
-    /// Builds a full signing scope.
-    pub const fn scheme(scheme: Arc<S>) -> Self {
+    /// Builds a full scope, which also gives out `verifier`.
+    pub const fn full(verifier: Arc<S>) -> Self {
         Self {
-            scheme,
-            can_sign: true,
+            verifier,
+            full: true,
         }
     }
 
-    /// Returns the full signing scheme, or `None` for a verify-only scope.
-    pub fn into_scheme(self) -> Option<Arc<S>> {
-        self.can_sign.then_some(self.scheme)
+    /// Returns the value the scope holds, or `None` for a verify-only scope.
+    pub fn into_full(self) -> Option<Arc<S>> {
+        self.full.then_some(self.verifier)
+    }
+
+    /// Borrows the value the scope holds, or returns `None` for a verify-only scope.
+    pub fn as_full(&self) -> Option<&S> {
+        self.full.then_some(&*self.verifier)
     }
 }
 
-impl<S: Scheme> Verifier for Scoped<S> {
+impl<S: Verifier> Verifier for Scoped<S> {
     type Subject<'a, D: Digest> = S::Subject<'a, D>;
     type Faults = S::Faults;
-    type PublicKey = S::PublicKey;
     type Certificate = S::Certificate;
 
     fn verify_certificate<R, D>(
@@ -657,26 +685,23 @@ impl<S: Scheme> Verifier for Scoped<S> {
         R: CryptoRng,
         D: Digest,
     {
-        self.scheme
+        self.verifier
             .verify_certificate(rng, subject, certificate, strategy)
     }
 
-    fn verify_certificates<'a, R, D, I>(
+    fn verify_certificates<'a, R, D>(
         &self,
         rng: &mut R,
-        certificates: NonEmpty<I>,
+        certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
         strategy: &impl Strategy,
-    ) -> bool
+    ) -> Vec<bool>
     where
         R: CryptoRng,
         D: Digest,
-        I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
+        Self::Subject<'a, D>: Copy,
     {
-        self.scheme.verify_certificates(rng, certificates, strategy)
-    }
-
-    fn is_batchable() -> bool {
-        S::is_batchable()
+        self.verifier
+            .verify_certificates(rng, certificates, strategy)
     }
 
     fn max_certificate_size(participants: u32) -> usize {
@@ -684,40 +709,52 @@ impl<S: Scheme> Verifier for Scoped<S> {
     }
 
     fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {
-        self.scheme.certificate_codec_config()
+        self.verifier.certificate_codec_config()
     }
+}
 
+impl<S: UnboundedCodec> UnboundedCodec for Scoped<S> {
     fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {
         S::certificate_codec_config_unbounded()
     }
 }
 
-/// Supplies the signing scheme for a given scope.
+/// Supplies the verifier of certificates for a given scope.
 ///
 /// This trait uses an associated `Scope` type, allowing implementations to work
 /// with any scope representation (e.g., epoch numbers, block heights, etc.).
 pub trait Provider: Clone + Send + Sync + 'static {
-    /// The scope type used to look up schemes.
+    /// The scope type used to look up verifiers.
     type Scope: Clone + Send + Sync + 'static;
-    /// The signing scheme to provide.
-    type Scheme: Scheme;
+    /// The type to provide. A consumer bounds it by what it uses: [`Verifier`] alone,
+    /// [`Roster`], or [`Scheme`] if it signs.
+    type Verifier: Verifier;
 
     /// Return a [`Scoped`] for `scope` capable of verifying certificates produced under it.
     ///
-    /// A scheme that can verify certificates from any scope without scope-specific state should
+    /// A verifier that can verify certificates from any scope without scope-specific state should
     /// return a verify-only [`Scoped`] (via [`Scoped::verifier`]) for every scope. A fixed group
-    /// public key that survives committee rotation is one such case. A scheme that needs
+    /// public key that survives committee rotation is one such case. A verifier that needs
     /// scope-specific verification state should return `None` once that state is unavailable.
-    fn scoped(&self, scope: Self::Scope) -> Option<Scoped<Self::Scheme>>;
+    fn scoped(&self, scope: Self::Scope) -> Option<Scoped<Self::Verifier>>;
 
-    /// Return the full signing scheme that corresponds to `scope`, if available.
+    /// Return the value that belongs to `scope` itself, if available. Its roster is that of the
+    /// scope, and it signs for the scope if it is a [`Scheme`].
     ///
-    /// The default returns a scheme only when [`Provider::scoped`] yields a signing scope, so a
-    /// verify-only scope produces `None`. Override this when the signing scheme is available even
-    /// for scopes that [`Provider::scoped`] serves with a verify-only result.
-    fn scheme(&self, scope: Self::Scope) -> Option<Arc<Self::Scheme>> {
-        self.scoped(scope).and_then(Scoped::into_scheme)
+    /// The default returns it only when [`Provider::scoped`] yields a full scope, so a
+    /// verify-only scope produces `None`. Override this when the value is available even for
+    /// scopes that [`Provider::scoped`] serves with a verify-only result.
+    fn verifier(&self, scope: Self::Scope) -> Option<Arc<Self::Verifier>> {
+        self.scoped(scope).and_then(Scoped::into_full)
     }
+
+    /// Encoding configuration to decode certificates of every scope from trusted local storage.
+    ///
+    /// Only use this when decoding data from trusted local storage, it must not be exposed to
+    /// adversarial inputs or network payloads.
+    fn certificate_codec_config_unbounded(
+        &self,
+    ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg;
 }
 
 /// Bitmap wrapper that tracks which participants signed a certificate.
@@ -829,7 +866,7 @@ impl Read for Signers {
     fn read_cfg(reader: &mut impl Buf, max_participants: &usize) -> Result<Self, CodecError> {
         let bitmap = BitMap::read_cfg(reader, &(..=*max_participants as u64).into())?;
         // The participant count is treated as an upper bound for decoding flexibility, e.g. one
-        // might use `Scheme::certificate_codec_config_unbounded` for decoding certificates from
+        // might use `Provider::certificate_codec_config_unbounded` for decoding certificates from
         // local storage.
         //
         // Exact length validation **must** be enforced at verification time by the signing schemes
@@ -851,46 +888,146 @@ impl arbitrary::Arbitrary<'_> for Signers {
     }
 }
 
-/// A scheme provider that always returns the same scheme regardless of scope.
+/// A provider that always returns the same value regardless of scope.
 #[derive(Clone, Debug)]
-pub struct ConstantProvider<S: Scheme, Sc = ()> {
-    scheme: Arc<S>,
+pub struct ConstantProvider<S: Verifier, Sc = ()> {
+    verifier: Arc<S>,
     _scope: core::marker::PhantomData<Sc>,
 }
 
-impl<S: Scheme, Sc> ConstantProvider<S, Sc> {
-    /// Creates a new provider that always returns the given scheme.
-    pub fn new(scheme: S) -> Self {
+impl<S: Verifier, Sc> ConstantProvider<S, Sc> {
+    /// Creates a new provider that always returns the given value.
+    pub fn new(verifier: S) -> Self {
         Self {
-            scheme: Arc::new(scheme),
+            verifier: Arc::new(verifier),
             _scope: core::marker::PhantomData,
         }
     }
 }
 
-impl<S: Scheme, Sc: Clone + Send + Sync + 'static> crate::certificate::Provider
+impl<S: UnboundedCodec, Sc: Clone + Send + Sync + 'static> crate::certificate::Provider
     for ConstantProvider<S, Sc>
 {
     type Scope = Sc;
-    type Scheme = S;
+    type Verifier = S;
 
     fn scoped(&self, _: Sc) -> Option<Scoped<S>> {
-        Some(Scoped::scheme(self.scheme.clone()))
+        Some(Scoped::full(self.verifier.clone()))
+    }
+
+    /// Returns [`UnboundedCodec::certificate_codec_config_unbounded`] of the value, so storage
+    /// written under a larger committee stays readable.
+    ///
+    /// Deployments whose scheme changes across scopes over reused storage must use a scope-aware
+    /// [`Provider`] instead.
+    fn certificate_codec_config_unbounded(
+        &self,
+    ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
+        S::certificate_codec_config_unbounded()
     }
 }
 
-// Modules containing #[macro_export] macros must use verbose cfg.
-#[cfg(not(any(
-    commonware_stability_BETA,
-    commonware_stability_GAMMA,
-    commonware_stability_DELTA,
-    commonware_stability_EPSILON,
-    commonware_stability_RESERVED
-)))] // ALPHA
+/// Derives a certificate codec configuration for a specific `Scope`.
+///
+/// A configuration that does not depend on the scope returns itself. That holds for `()`, the
+/// unsigned integers and their non-zero forms, and [`RangeCfg`], which together with tuples are
+/// the configurations the types of `commonware-codec` read with. A tuple resolves each of its
+/// elements. Indexed configurations resolve `scope` to the active era's configuration.
+///
+/// ```text
+///   configuration                  for_scope(scope)
+///   (), usize, RangeCfg<T>, ...    itself
+///   (A, B)                         (A.for_scope(scope), B.for_scope(scope))
+///   indexed Config                 the configuration of the era of scope
+/// ```
+pub trait ScopeCfg<Scope>: Clone + Send + Sync + 'static {
+    /// Returns the certificate codec configuration for `scope`.
+    fn for_scope(&self, scope: Scope) -> Result<Self, CodecError>;
+}
+
+impl<Scope> ScopeCfg<Scope> for () {
+    fn for_scope(&self, _scope: Scope) -> Result<Self, CodecError> {
+        Ok(())
+    }
+}
+
+/// Implements [`ScopeCfg`] for configurations that are a plain limit.
+macro_rules! impl_scope_cfg_identity {
+    ($($cfg:ty),+ $(,)?) => {
+        $(
+            impl<Scope> ScopeCfg<Scope> for $cfg {
+                fn for_scope(&self, _scope: Scope) -> Result<Self, CodecError> {
+                    Ok(*self)
+                }
+            }
+        )+
+    };
+}
+
+impl_scope_cfg_identity!(
+    u8,
+    u16,
+    u32,
+    u64,
+    usize,
+    NonZeroU8,
+    NonZeroU16,
+    NonZeroU32,
+    NonZeroU64,
+    NonZeroUsize,
+);
+
+impl<Scope, T> ScopeCfg<Scope> for RangeCfg<T>
+where
+    T: Copy + PartialOrd + Send + Sync + 'static,
+{
+    fn for_scope(&self, _scope: Scope) -> Result<Self, CodecError> {
+        Ok(*self)
+    }
+}
+
+/// Implements [`ScopeCfg`] for a tuple of configurations, as `commonware-codec` composes them.
+macro_rules! impl_scope_cfg_for_tuple {
+    ($($cfg:ident),+) => {
+        impl<Scope: Copy, $($cfg: ScopeCfg<Scope>),+> ScopeCfg<Scope> for ($($cfg,)+) {
+            fn for_scope(&self, scope: Scope) -> Result<Self, CodecError> {
+                #[allow(non_snake_case)]
+                let ($($cfg,)+) = self;
+                Ok(($($cfg.for_scope(scope)?,)+))
+            }
+        }
+    };
+}
+
+impl_scope_cfg_for_tuple!(A);
+impl_scope_cfg_for_tuple!(A, B);
+impl_scope_cfg_for_tuple!(A, B, C);
+impl_scope_cfg_for_tuple!(A, B, C, D);
+impl_scope_cfg_for_tuple!(A, B, C, D, E);
+impl_scope_cfg_for_tuple!(A, B, C, D, E, F);
+impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G);
+impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G, H);
+impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G, H, I);
+impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G, H, I, J);
+impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G, H, I, J, K);
+impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G, H, I, J, K, L);
+
 pub mod individual;
+
+#[cfg(feature = "std")]
+pub mod indexed;
 
 #[cfg(feature = "mocks")]
 pub mod mocks;
+
+/// Re-exports used by the certificate macros so invoking crates need no extra imports.
+#[doc(hidden)]
+pub mod __private {
+    #[cfg(not(feature = "std"))]
+    pub use alloc::vec::Vec;
+    #[cfg(feature = "std")]
+    pub use std::vec::Vec;
+}
 
 /// Emits the given items when this crate's `mocks` feature is enabled.
 ///
@@ -928,23 +1065,27 @@ mod tests {
         },
     };
     use crate::{
-        Signer as _,
+        Signer,
+        certificate::individual::Generic,
         ed25519::{PrivateKey, Signature},
         sha256::Digest as Sha256Digest,
     };
-    use commonware_codec::{Decode, Encode, varint::MAX_U32_VARINT_SIZE};
+    use commonware_codec::{Decode, Encode, RangeCfg, varint::MAX_U32_VARINT_SIZE};
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_utils::{
-        N3f1, TryCollect, Widen, non_empty,
-        ordered::{Quorum as _, Set},
+        N3f1, TestRng, TryCollect, Widen, non_empty,
+        ordered::{BiMap, Quorum as _, Set},
         test_rng,
     };
     #[cfg(feature = "bls12381")]
-    use commonware_utils::{NZU32, ordered::BiMap, sync::Mutex};
+    use commonware_utils::{NZU32, sync::Mutex};
     #[cfg(feature = "bls12381")]
     use core::sync::atomic::{AtomicUsize, Ordering};
-    use ed25519_fixture::{Scheme as Ed25519Scheme, TestSubject};
+    use ed25519_fixture::TestSubject;
+    use rand_core::Rng as _;
+
+    type Ed25519Scheme = ed25519_fixture::Scheme<crate::ed25519::PublicKey>;
 
     #[test]
     fn test_max_individual_certificate_size() {
@@ -1101,11 +1242,13 @@ mod tests {
     fn setup_ed25519(n: u32) -> (Vec<Ed25519Scheme>, Ed25519Scheme) {
         let mut rng = test_rng();
         let private_keys: Vec<_> = (0..n).map(|_| PrivateKey::random(&mut rng)).collect();
-        let participants: Set<crate::ed25519::PublicKey> = private_keys
-            .iter()
-            .map(|sk| sk.public_key())
-            .try_collect()
-            .unwrap();
+        let participants = BiMap::from(
+            private_keys
+                .iter()
+                .map(Signer::public_key)
+                .try_collect::<Set<_>>()
+                .unwrap(),
+        );
         let signers: Vec<_> = private_keys
             .into_iter()
             .map(|sk| Ed25519Scheme::signer(NAMESPACE, participants.clone(), sk).unwrap())
@@ -1119,10 +1262,10 @@ mod tests {
     #[test]
     fn membership_reports_index_and_signing() {
         let (signers, verifier) = setup_ed25519(4);
-        let participants = verifier.participants().clone();
+        let participants = BiMap::from(verifier.participants().clone());
         let signer = signers[0].me().unwrap();
         let index = signer.index();
-        let key = participants.key(index).unwrap().clone();
+        let key = participants.keys().key(index).unwrap().clone();
 
         let member = Ed25519Scheme::member(NAMESPACE, participants, &key).unwrap();
         assert_eq!(member.me(), Some(Membership::Member(index)));
@@ -1135,29 +1278,68 @@ mod tests {
         assert_eq!(verifier.me(), None);
     }
 
+    /// `bisect` checks the whole range, then the halves of a range that fails, left half first.
+    ///
+    /// ```text
+    ///   items    0 1 2 3 4 5 6 7        item 5 is invalid
+    ///   checks   [0..8) fail
+    ///            [0..4) pass
+    ///            [4..8) fail
+    ///            [4..6) fail
+    ///            [4..5) pass
+    ///            [5..6) fail
+    ///            [6..8) pass
+    /// ```
     #[test]
-    fn test_bisect_empty() {
+    fn test_bisect() {
+        /// Bisects `0..len` where `invalid` is the only invalid item, and returns the result
+        /// with each range the check was asked for.
+        fn run(len: usize, invalid: Option<usize>) -> (Vec<bool>, Vec<(usize, usize)>) {
+            let items: Vec<usize> = (0..len).collect();
+            let mut ranges = Vec::new();
+            let valid = bisect(&items, |range| {
+                ranges.push((range[0], range[range.len() - 1] + 1));
+                !invalid.is_some_and(|invalid| range.contains(&invalid))
+            });
+            (valid, ranges)
+        }
+
+        // No item: no check.
+        assert_eq!(run(0, None), (vec![], vec![]));
+
+        // Every item valid: one check of the whole range.
+        assert_eq!(run(8, None), (vec![true; 8], vec![(0, 8)]));
+
+        // One invalid item: the ranges that hold it fail and are split, left half first.
+        let (valid, ranges) = run(8, Some(5));
+        assert_eq!(valid, [true, true, true, true, true, false, true, true]);
+        assert_eq!(
+            ranges,
+            [(0, 8), (0, 4), (4, 8), (4, 6), (4, 5), (5, 6), (6, 8)]
+        );
+    }
+
+    #[test]
+    fn test_verify_certificates_empty() {
         let mut rng = test_rng();
         let (_, verifier) = setup_ed25519(4);
-        let result =
-            verifier.verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &[], &Sequential);
+        let result = verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &[], &Sequential);
         assert!(result.is_empty());
     }
 
     #[test]
-    fn test_bisect_all_valid() {
+    fn test_verify_certificates_all_valid() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_ed25519(4);
         let cert = make_certificate(&schemes, MESSAGE);
         let good = TestSubject { message: MESSAGE };
         let pairs: Vec<_> = (0..5).map(|_| (good, &cert)).collect();
-        let result =
-            verifier.verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
+        let result = verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
         assert_eq!(result, vec![true; 5]);
     }
 
     #[test]
-    fn test_bisect_mixed() {
+    fn test_verify_certificates_mixed() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_ed25519(4);
         let cert = make_certificate(&schemes, MESSAGE);
@@ -1176,13 +1358,12 @@ mod tests {
             (bad, &cert),
         ];
         let expected = vec![true, false, true, false, true, true, false, false];
-        let result =
-            verifier.verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
+        let result = verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
         assert_eq!(result, expected);
     }
 
     #[test]
-    fn test_bisect_all_invalid() {
+    fn test_verify_certificates_all_invalid() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_ed25519(4);
         let cert = make_certificate(&schemes, MESSAGE);
@@ -1190,24 +1371,22 @@ mod tests {
             message: BAD_MESSAGE,
         };
         let pairs: Vec<_> = (0..4).map(|_| (bad, &cert)).collect();
-        let result =
-            verifier.verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
+        let result = verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
         assert_eq!(result, vec![false; 4]);
     }
 
     #[test]
-    fn test_bisect_single_valid() {
+    fn test_verify_certificates_single_valid() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_ed25519(4);
         let cert = make_certificate(&schemes, MESSAGE);
         let pairs = vec![(TestSubject { message: MESSAGE }, &cert)];
-        let result =
-            verifier.verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
+        let result = verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
         assert_eq!(result, vec![true]);
     }
 
     #[test]
-    fn test_bisect_single_invalid() {
+    fn test_verify_certificates_single_invalid() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_ed25519(4);
         let cert = make_certificate(&schemes, MESSAGE);
@@ -1217,46 +1396,113 @@ mod tests {
             },
             &cert,
         )];
-        let result =
-            verifier.verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
+        let result = verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
         assert_eq!(result, vec![false]);
     }
 
+    /// A scheme with a batch check verifies valid certificates with one batch check.
+    ///
+    /// ed25519 draws one seed per check, so the randomness left tells how many checks ran:
+    ///
+    /// ```text
+    ///   verify_certificates of 4 valid certificates   1 seed, as one batch check
+    ///   verify_certificate 4 times                    4 seeds
+    /// ```
     #[test]
-    fn test_scoped_verifies_and_into_scheme() {
+    fn test_verify_certificates_one_batch_check() {
+        let (schemes, verifier) = setup_ed25519(4);
+        let certificate = make_certificate(&schemes, MESSAGE);
+        let pairs = [(TestSubject { message: MESSAGE }, &certificate); 4];
+
+        // The method verifies the four certificates.
+        let mut actual = TestRng::new(0);
+        assert_eq!(
+            verifier.verify_certificates::<_, Sha256Digest>(&mut actual, &pairs, &Sequential),
+            [true; 4]
+        );
+        let left = actual.next_u64();
+
+        // One batch check of the generic scheme leaves the same randomness.
+        let generic = Generic::<_, PrivateKey, Vec<u8>>::verifier(
+            NAMESPACE,
+            BiMap::from(verifier.participants().clone()),
+        );
+        let mut batch = TestRng::new(0);
+        assert!(generic.verify_certificates_batch::<Ed25519Scheme, _, _, _>(
+            &mut batch,
+            non_empty![@pairs.iter().copied()],
+            &Sequential,
+        ));
+        assert_eq!(left, batch.next_u64());
+
+        // One check per certificate leaves another.
+        let mut each = TestRng::new(0);
+        for (subject, certificate) in pairs {
+            assert!(verifier.verify_certificate::<_, Sha256Digest>(
+                &mut each,
+                subject,
+                certificate,
+                &Sequential,
+            ));
+        }
+        assert_ne!(left, each.next_u64());
+    }
+
+    /// Configuration that depends on the scope: it resolves to the scope, or fails for scope zero.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ByScope(u64);
+
+    impl ScopeCfg<u64> for ByScope {
+        fn for_scope(&self, scope: u64) -> Result<Self, CodecError> {
+            if scope == 0 {
+                return Err(CodecError::Invalid("ByScope", "unknown scope"));
+            }
+            Ok(Self(scope))
+        }
+    }
+
+    #[test]
+    fn test_scope_cfg_of_codec_configurations() {
+        // A configuration that does not depend on the scope returns itself.
+        let range = RangeCfg::new(1..=8usize);
+        assert_eq!(range.for_scope(7u64).unwrap(), range);
+        assert_eq!(16usize.for_scope(7u64).unwrap(), 16);
+        let one = core::num::NonZeroU32::MIN;
+        assert_eq!(one.for_scope(7u64).unwrap(), one);
+        let nested = (range, ((), 3u64));
+        assert_eq!(nested.for_scope(7u64).unwrap(), nested);
+
+        // A tuple resolves each of its elements, and fails if one of them fails.
+        let mixed = (range, ByScope(1));
+        assert_eq!(mixed.for_scope(7).unwrap(), (range, ByScope(7)));
+        assert!(mixed.for_scope(0).is_err());
+    }
+
+    #[test]
+    fn test_scoped_verifies_and_into_full() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_ed25519(4);
         let cert = make_certificate(&schemes, MESSAGE);
         let subject = TestSubject { message: MESSAGE };
 
-        let as_verifier = Scoped::verifier(Arc::new(verifier));
-        let as_scheme = Scoped::scheme(Arc::new(schemes[0].clone()));
+        let verify_only = Scoped::verifier(Arc::new(verifier));
+        let full = Scoped::full(Arc::new(schemes[0].clone()));
 
         // Both scopes verify a valid certificate through the `Verifier` impl.
-        assert!(as_verifier.verify_certificate::<_, Sha256Digest>(
+        assert!(verify_only.verify_certificate::<_, Sha256Digest>(
             &mut rng,
             subject,
             &cert,
             &Sequential,
         ));
-        assert!(as_scheme.verify_certificate::<_, Sha256Digest>(
-            &mut rng,
-            subject,
-            &cert,
-            &Sequential,
-        ));
+        assert!(full.verify_certificate::<_, Sha256Digest>(&mut rng, subject, &cert, &Sequential,));
         let pairs = [(subject, &cert)];
-        assert!(as_verifier.verify_certificates::<_, Sha256Digest, _>(
-            &mut rng,
-            non_empty![@pairs.iter().copied()],
-            &Sequential,
-        ));
         assert_eq!(
-            <Scoped<Ed25519Scheme> as Verifier>::is_batchable(),
-            <Ed25519Scheme as Verifier>::is_batchable(),
+            verify_only.verify_certificates::<_, Sha256Digest>(&mut rng, &pairs, &Sequential),
+            [true]
         );
         assert_eq!(
-            as_verifier.certificate_codec_config(),
+            verify_only.certificate_codec_config(),
             schemes[0].certificate_codec_config(),
         );
         for participants in [0, 4, 128] {
@@ -1265,15 +1511,40 @@ mod tests {
                 <Ed25519Scheme as Verifier>::max_certificate_size(participants),
             );
         }
-        let _ = <Scoped<Ed25519Scheme> as Verifier>::certificate_codec_config_unbounded();
+        assert_eq!(
+            <Scoped<Ed25519Scheme> as UnboundedCodec>::certificate_codec_config_unbounded(),
+            <Ed25519Scheme as UnboundedCodec>::certificate_codec_config_unbounded(),
+        );
 
         // A verify-only scope never yields its scheme; a full scope always does.
-        assert!(as_verifier.into_scheme().is_none());
-        assert!(as_scheme.into_scheme().is_some());
+        assert!(verify_only.as_full().is_none());
+        assert_eq!(full.as_full().unwrap().me(), schemes[0].me());
+        assert!(verify_only.into_full().is_none());
+        assert!(full.into_full().is_some());
 
         let provider = ConstantProvider::<_, ()>::new(schemes[0].clone());
         assert!(provider.scoped(()).is_some());
-        assert!(provider.scheme(()).is_some());
+        assert!(provider.verifier(()).is_some());
+    }
+
+    #[test]
+    fn test_constant_provider_reads_stored_certificates_of_a_larger_committee() {
+        // A 7-member committee certifies a message that is then stored.
+        let (schemes, _) = setup_ed25519(7);
+        let stored = make_certificate(&schemes, MESSAGE).encode();
+
+        // After a restart with a 4-member committee, storage still decodes it.
+        let (schemes, _) = setup_ed25519(4);
+        let provider = ConstantProvider::<_, ()>::new(schemes[0].clone());
+        let unbounded = provider.certificate_codec_config_unbounded();
+        assert!(
+            <Ed25519Scheme as Verifier>::Certificate::decode_cfg(stored.clone(), &unbounded)
+                .is_ok()
+        );
+
+        // Network payloads stay bounded to the committee.
+        let bounded = schemes[0].certificate_codec_config();
+        assert!(<Ed25519Scheme as Verifier>::Certificate::decode_cfg(stored, &bounded).is_err());
     }
 
     #[cfg(feature = "bls12381")]
@@ -1368,6 +1639,41 @@ mod tests {
             .collect()
     }
 
+    /// The threshold scheme and its group-key verifier give each certificate its own result.
+    #[cfg(feature = "bls12381")]
+    #[test]
+    fn test_verify_certificates_threshold() {
+        let mut rng = test_rng();
+        let schemes = threshold_signers::<MinSig>(&mut rng, 5);
+        let attestations: Vec<_> = schemes
+            .iter()
+            .map(|scheme| scheme.sign::<Sha256Digest>(SUBJECT).unwrap())
+            .collect();
+        let certificate = schemes[0]
+            .assemble(non_empty![@attestations], &Sequential)
+            .unwrap();
+
+        // The second certificate does not certify its subject.
+        let batch = [
+            (SUBJECT, &certificate),
+            (OTHER_SUBJECT, &certificate),
+            (SUBJECT, &certificate),
+        ];
+        let expected = [true, false, true];
+        assert_eq!(
+            schemes[0].verify_certificates::<_, Sha256Digest>(&mut rng, &batch, &Sequential),
+            expected
+        );
+        let group_key = threshold::CertificateVerifier::<MinSig>::new(
+            THRESHOLD_NAMESPACE,
+            *schemes[0].identity(),
+        );
+        assert_eq!(
+            group_key.verify_certificates::<_, Sha256Digest>(&mut rng, &batch, &Sequential),
+            expected
+        );
+    }
+
     #[cfg(feature = "bls12381")]
     fn threshold_success<V: Variant>() {
         let mut rng = test_rng();
@@ -1402,6 +1708,7 @@ mod tests {
         let certificate = result.ok().expect("valid quorum must certify");
         assert_eq!(certificate, expected);
         assert!(calls.attestations.lock().is_empty());
+        assert_eq!(verifier.participants(), schemes[0].participants());
         assert!(schemes[0].verify_certificate::<_, Sha256Digest>(
             &mut rng,
             SUBJECT,
@@ -1665,7 +1972,6 @@ mod tests {
     impl<S: Scheme> Verifier for Recording<S> {
         type Subject<'a, D: Digest> = S::Subject<'a, D>;
         type Faults = S::Faults;
-        type PublicKey = S::PublicKey;
         type Certificate = S::Certificate;
 
         fn verify_certificate<R, D>(
@@ -1684,10 +1990,6 @@ mod tests {
                 .verify_certificate(rng, subject, certificate, strategy)
         }
 
-        fn is_batchable() -> bool {
-            S::is_batchable()
-        }
-
         fn max_certificate_size(participants: u32) -> usize {
             S::max_certificate_size(participants)
         }
@@ -1695,23 +1997,24 @@ mod tests {
         fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {
             self.inner.certificate_codec_config()
         }
+    }
 
-        fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {
-            S::certificate_codec_config_unbounded()
+    #[cfg(feature = "bls12381")]
+    impl<S: Scheme> Roster for Recording<S> {
+        type Name = S::Name;
+
+        fn me(&self) -> Option<Membership> {
+            self.inner.me()
+        }
+
+        fn participants(&self) -> &Set<Self::Name> {
+            self.inner.participants()
         }
     }
 
     #[cfg(feature = "bls12381")]
     impl<S: Scheme> Scheme for Recording<S> {
         type Signature = S::Signature;
-
-        fn me(&self) -> Option<Membership> {
-            self.inner.me()
-        }
-
-        fn participants(&self) -> &Set<Self::PublicKey> {
-            self.inner.participants()
-        }
 
         fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
             self.inner.sign(subject).map(Self::outer)
@@ -1804,6 +2107,10 @@ mod tests {
 
         fn is_attributable() -> bool {
             S::is_attributable()
+        }
+
+        fn is_batchable() -> bool {
+            S::is_batchable()
         }
     }
 
@@ -2201,8 +2508,10 @@ mod tests {
 
     #[cfg(feature = "arbitrary")]
     mod conformance {
-        use super::{ed25519_fixture::Scheme, *};
+        use super::*;
         use commonware_codec::conformance::CodecConformance;
+
+        type Scheme = ed25519_fixture::Scheme<crate::ed25519::PublicKey>;
 
         commonware_conformance::conformance_tests! {
             CodecConformance<Signers>,

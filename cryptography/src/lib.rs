@@ -152,7 +152,7 @@ commonware_macros::stability_scope!(BETA {
     }
 
     /// A [Signer] that can be serialized/deserialized.
-    pub trait PrivateKey: Signer + Sized + ReadExt + Encode {}
+    pub trait PrivateKey: Signer + ReadExt + Encode {}
 
     /// Verifies [Signature]s over messages.
     pub trait Verifier {
@@ -170,10 +170,10 @@ commonware_macros::stability_scope!(BETA {
     }
 
     /// A [PublicKey], able to verify [Signature]s.
-    pub trait PublicKey: Verifier + Sized + ReadExt + Array {}
+    pub trait PublicKey: Verifier + ReadExt + Array {}
 
     /// A [Signature] over a message.
-    pub trait Signature: Sized + ReadExt + Array {}
+    pub trait Signature: ReadExt + Array {}
 
     /// An extension of [Signature] that supports public key recovery.
     pub trait Recoverable: Signature {
@@ -283,7 +283,7 @@ commonware_macros::stability_scope!(BETA {
     }
 
     /// An object that can be uniquely represented as a [Digest].
-    pub trait Digestible: Clone + Sized + Send + Sync + 'static {
+    pub trait Digestible: Clone + Send + Sync + 'static {
         /// The type of digest produced by this object.
         type Digest: Digest;
 
@@ -440,7 +440,7 @@ commonware_macros::stability_scope!(BETA {
     }
 
     /// An object that can produce a commitment of itself.
-    pub trait Committable: Clone + Sized + Send + Sync + 'static {
+    pub trait Committable: Clone + Send + Sync + 'static {
         /// The type of commitment produced by this object.
         type Commitment: Digest;
 

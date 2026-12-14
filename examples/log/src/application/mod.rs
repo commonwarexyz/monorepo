@@ -10,7 +10,9 @@ pub use actor::Application;
 mod ingress;
 mod reporter;
 
-pub type Scheme = commonware_consensus::simplex::scheme::ed25519::Scheme;
+pub type Scheme = commonware_consensus::simplex::scheme::ed25519::Scheme<
+    commonware_cryptography::ed25519::PublicKey,
+>;
 
 /// Genesis message to use during initialization.
 const GENESIS: &[u8] = b"commonware is neat";

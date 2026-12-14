@@ -300,18 +300,14 @@ pub(crate) mod test {
                 .await
                 .unwrap();
             let parent = grandparent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(1), Some(to_bytes(1_002)))
                 .merkleize(&db)
                 .await
                 .unwrap();
 
             let keys = [key(0), key(100)];
-            let (staged, values) = parent
-                .new_batch::<Sha256>()
-                .stage(&keys, &db)
-                .await
-                .unwrap();
+            let (staged, values) = parent.new_batch().stage(&keys, &db).await.unwrap();
             assert_eq!(values, vec![Some(to_bytes(1_000)), Some(to_bytes(1_001))]);
 
             // Apply and drop the grandparent, so the staged resolutions' locations migrate
@@ -323,7 +319,7 @@ pub(crate) mod test {
 
             // The explicit path over the same applied state must agree.
             let explicit_root = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(0), Some(to_bytes(2_000)))
                 .write(key(100), Some(to_bytes(2_001)))
                 .merkleize(&db)
@@ -384,7 +380,7 @@ pub(crate) mod test {
                     .await
                     .unwrap();
                 let parent = grandparent
-                    .new_batch::<Sha256>()
+                    .new_batch()
                     .write(key(1), Some(to_bytes(1_002)))
                     .merkleize(&db)
                     .await
@@ -393,11 +389,7 @@ pub(crate) mod test {
                 // key(3) is untouched by the ancestors (their floor raises move other
                 // keys), so its staged read stays committed-resolved.
                 let keys = [key(0), key(100), key(1), key(3)];
-                let (staged, values) = parent
-                    .new_batch::<Sha256>()
-                    .stage(&keys, &db)
-                    .await
-                    .unwrap();
+                let (staged, values) = parent.new_batch().stage(&keys, &db).await.unwrap();
                 assert_eq!(
                     values,
                     vec![
@@ -420,7 +412,7 @@ pub(crate) mod test {
 
                 // The explicit path over the same chain must agree.
                 let explicit_root = parent
-                    .new_batch::<Sha256>()
+                    .new_batch()
                     .write(key(0), Some(to_bytes(2_000)))
                     .write(key(100), Some(to_bytes(2_001)))
                     .write(key(1), None)
@@ -731,7 +723,7 @@ pub(crate) mod test {
                 .await
                 .unwrap();
             let parent = grandparent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(1), Some(to_bytes(2_000)))
                 .merkleize(&db)
                 .await
@@ -740,7 +732,7 @@ pub(crate) mod test {
 
             // Compute the reference root while the caller holds every ancestor handle.
             let expected_root = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(0), Some(to_bytes(3_000)))
                 .write(key(101), Some(to_bytes(3_001)))
                 .merkleize(&db)
@@ -750,11 +742,7 @@ pub(crate) mod test {
 
             // Stage an overwrite that reads its current value from the grandparent.
             let target = key(0);
-            let (staged, values) = parent
-                .new_batch::<Sha256>()
-                .stage(&[&target], &db)
-                .await
-                .unwrap();
+            let (staged, values) = parent.new_batch().stage(&[&target], &db).await.unwrap();
             assert_eq!(values, vec![Some(to_bytes(1_000))]);
 
             // Check ancestor ownership after prefetch releases the caller's handles.
@@ -899,13 +887,13 @@ pub(crate) mod test {
                 .await
                 .unwrap();
             let b = a
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key2, Some(vec![20]))
                 .merkleize(&db)
                 .await
                 .unwrap();
             let c = b
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key3, Some(vec![30]))
                 .merkleize(&db)
                 .await
@@ -940,13 +928,13 @@ pub(crate) mod test {
                 .await
                 .unwrap();
             let sibling_a = common_parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(Sha256::hash(&[&[11]]), Some(vec![11]))
                 .merkleize(&db)
                 .await
                 .unwrap();
             let sibling_b = common_parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(Sha256::hash(&[&[12]]), Some(vec![12]))
                 .merkleize(&db)
                 .await
@@ -971,7 +959,7 @@ pub(crate) mod test {
                 .await
                 .unwrap();
             let child_b = parent_b
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(Sha256::hash(&[&[3]]), Some(vec![30]))
                 .merkleize(&db)
                 .await
@@ -1008,7 +996,7 @@ pub(crate) mod test {
                 .await
                 .unwrap();
             let child = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key2, Some(vec![20]))
                 .merkleize(&db)
                 .await
@@ -1042,7 +1030,7 @@ pub(crate) mod test {
                 .await
                 .unwrap();
             let child = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key2, Some(vec![20]))
                 .merkleize(&db)
                 .await
@@ -1157,7 +1145,7 @@ pub(crate) mod test {
             let borrow_root = batch.merkleize(&db).await.unwrap().root();
 
             // Owned batch path.
-            let mut batch = base.new_batch::<Sha256>();
+            let mut batch = base.new_batch();
             for op in &ops {
                 match op {
                     unordered::Operation::Update(unordered::Update(k, v)) => {
@@ -1194,7 +1182,7 @@ pub(crate) mod test {
             let key = Digest::random(commonware_utils::TestRng::new(200));
             let value = vec![42u8; 16];
             let child_batch = base
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key, Some(value.clone()))
                 .merkleize(&db)
                 .await
@@ -1229,7 +1217,7 @@ pub(crate) mod test {
             let key_a = Digest::random(commonware_utils::TestRng::new(300));
             let val_a = vec![1u8; 10];
             let parent_batch = base
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_a, Some(val_a.clone()))
                 .merkleize(&db)
                 .await
@@ -1239,7 +1227,7 @@ pub(crate) mod test {
             let key_b = Digest::random(commonware_utils::TestRng::new(301));
             let val_b = vec![2u8; 10];
             let child_batch = parent_batch
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_b, Some(val_b.clone()))
                 .merkleize(&db)
                 .await
@@ -1275,7 +1263,7 @@ pub(crate) mod test {
             // Child A.
             let key_a = Digest::random(commonware_utils::TestRng::new(400));
             let fork_a = base
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_a, Some(vec![10u8; 8]))
                 .merkleize(&db)
                 .await
@@ -1284,7 +1272,7 @@ pub(crate) mod test {
             // Child B (different key, same parent).
             let key_b = Digest::random(commonware_utils::TestRng::new(401));
             let fork_b = base
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_b, Some(vec![20u8; 8]))
                 .merkleize(&db)
                 .await
@@ -1311,12 +1299,8 @@ pub(crate) mod test {
         use commonware_cryptography::sha256;
         use std::collections::HashMap;
 
-        type Snap = MerkleizedBatch<
-            mmr::Family,
-            sha256::Digest,
-            super::Update<Digest, Vec<u8>>,
-            Sequential,
-        >;
+        type Snap =
+            MerkleizedBatch<mmr::Family, Sha256, super::Update<Digest, Vec<u8>>, Sequential>;
 
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
@@ -1333,7 +1317,7 @@ pub(crate) mod test {
             // Depth 1.
             let key = Digest::random(commonware_utils::TestRng::new(500));
             let batch1 = base
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key, Some(vec![1u8; 8]))
                 .merkleize(&db)
                 .await
@@ -1345,7 +1329,7 @@ pub(crate) mod test {
             let batch1_ref = collection.get(&batch1_root).unwrap();
             let key = Digest::random(commonware_utils::TestRng::new(501));
             let batch2 = batch1_ref
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key, Some(vec![2u8; 8]))
                 .merkleize(&db)
                 .await
@@ -1375,7 +1359,7 @@ pub(crate) mod test {
             let key_x = Digest::random(commonware_utils::TestRng::new(700));
             let val_a = vec![10u8; 8];
             let parent_batch = base
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_x, Some(val_a.clone()))
                 .merkleize(&db)
                 .await
@@ -1383,7 +1367,7 @@ pub(crate) mod test {
 
             // Child batch: delete key_x.
             let child_batch = parent_batch
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_x, None)
                 .merkleize(&db)
                 .await
@@ -1421,7 +1405,7 @@ pub(crate) mod test {
             let key_x = Digest::random(commonware_utils::TestRng::new(600));
             let val_a = vec![10u8; 8];
             let parent_batch = base
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_x, Some(val_a.clone()))
                 .merkleize(&db)
                 .await
@@ -1430,7 +1414,7 @@ pub(crate) mod test {
             // Child batch: update key_x to value_b (overlapping key).
             let val_b = vec![20u8; 8];
             let child_batch = parent_batch
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_x, Some(val_b.clone()))
                 .merkleize(&db)
                 .await
@@ -1470,7 +1454,7 @@ pub(crate) mod test {
             let key_a = Digest::random(commonware_utils::TestRng::new(900));
             let val_a = vec![1u8; 10];
             let grandparent_batch = base
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_a, Some(val_a.clone()))
                 .merkleize(&db)
                 .await
@@ -1480,7 +1464,7 @@ pub(crate) mod test {
             let key_b = Digest::random(commonware_utils::TestRng::new(901));
             let val_b = vec![2u8; 10];
             let parent_batch = grandparent_batch
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_b, Some(val_b.clone()))
                 .merkleize(&db)
                 .await
@@ -1490,7 +1474,7 @@ pub(crate) mod test {
             let key_c = Digest::random(commonware_utils::TestRng::new(902));
             let val_c = vec![3u8; 10];
             let child_batch = parent_batch
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_c, Some(val_c.clone()))
                 .merkleize(&db)
                 .await
@@ -1535,7 +1519,7 @@ pub(crate) mod test {
             // Grandparent: insert key_x = val_a.
             let val_a = vec![10u8; 8];
             let grandparent_batch = base
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_x, Some(val_a.clone()))
                 .merkleize(&db)
                 .await
@@ -1544,7 +1528,7 @@ pub(crate) mod test {
             // Parent: update key_x = val_b.
             let val_b = vec![20u8; 8];
             let parent_batch = grandparent_batch
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_x, Some(val_b.clone()))
                 .merkleize(&db)
                 .await
@@ -1552,7 +1536,7 @@ pub(crate) mod test {
 
             // Child: delete key_x.
             let child_batch = parent_batch
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_x, None)
                 .merkleize(&db)
                 .await
@@ -1600,7 +1584,7 @@ pub(crate) mod test {
             let key_b = Digest::random(commonware_utils::TestRng::new(801));
             let val_b = vec![20u8; 8];
             let b = a
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_b, Some(val_b.clone()))
                 .merkleize(&db)
                 .await
@@ -1613,7 +1597,7 @@ pub(crate) mod test {
             let key_c = Digest::random(commonware_utils::TestRng::new(802));
             let val_c = vec![30u8; 8];
             let c = b
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_c, Some(val_c.clone()))
                 .merkleize(&db)
                 .await
@@ -1656,7 +1640,7 @@ pub(crate) mod test {
             let key_a = Digest::random(commonware_utils::TestRng::new(700));
             let val_a = vec![1u8; 10];
             let a = base
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_a, Some(val_a.clone()))
                 .merkleize(&db)
                 .await
@@ -1665,7 +1649,7 @@ pub(crate) mod test {
             let key_b = Digest::random(commonware_utils::TestRng::new(701));
             let val_b = vec![2u8; 10];
             let b = a
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_b, Some(val_b.clone()))
                 .merkleize(&db)
                 .await
@@ -1674,7 +1658,7 @@ pub(crate) mod test {
             let key_c = Digest::random(commonware_utils::TestRng::new(702));
             let val_c = vec![3u8; 10];
             let c = b
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key_c, Some(val_c.clone()))
                 .merkleize(&db)
                 .await

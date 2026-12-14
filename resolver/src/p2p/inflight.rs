@@ -3,30 +3,30 @@ use crate::{
     delivery::{Completion, Tracker},
 };
 use bytes::Bytes;
-use commonware_cryptography::PublicKey;
 use commonware_runtime::{Clock, telemetry::metrics::histogram};
+use commonware_utils::Array;
 use futures::future::Aborted;
 use std::time::Duration;
 
 /// Verdict on a delivery, with the peer that served the response, how long the
 /// response took, and its size.
-type Verdict<Con, P> =
-    Completion<<Con as Consumer>::Key, <Con as Consumer>::Subscriber, (P, Duration, usize)>;
+type Verdict<Con, N> =
+    Completion<<Con as Consumer>::Key, <Con as Consumer>::Subscriber, (N, Duration, usize)>;
 
 /// Tracks all in-flight fetch state.
-pub(super) struct Inflight<Con, P>
+pub(super) struct Inflight<Con, N>
 where
     Con: Consumer<Value = Bytes>,
-    P: PublicKey,
+    N: Array,
 {
     /// Resolver-agnostic delivery state shared with non-P2P resolver implementations.
-    deliveries: Tracker<Con, (P, Duration, usize), histogram::Timer>,
+    deliveries: Tracker<Con, (N, Duration, usize), histogram::Timer>,
 }
 
-impl<Con, P> Inflight<Con, P>
+impl<Con, N> Inflight<Con, N>
 where
     Con: Consumer<Value = Bytes>,
-    P: PublicKey,
+    N: Array,
 {
     pub(super) fn new(consumer: Con) -> Self {
         Self {
@@ -81,7 +81,7 @@ where
     pub(super) fn deliver(
         &mut self,
         delivery: Delivery<Con::Key, Con::Subscriber>,
-        peer: P,
+        peer: N,
         elapsed: Duration,
         value: Con::Value,
     ) {
@@ -109,14 +109,14 @@ where
 
     /// Returns the key's verdict if the consumer has already sent it or dropped its
     /// sender, without waiting for [`next_delivery`](Self::next_delivery) to report it.
-    pub(super) fn try_delivery(&mut self, key: &Con::Key) -> Option<Verdict<Con, P>> {
+    pub(super) fn try_delivery(&mut self, key: &Con::Key) -> Option<Verdict<Con, N>> {
         self.deliveries.try_completion(key)
     }
 
     /// Returns the next verdict, or [Aborted] for cancellation without a verdict and for
     /// a delivery [`try_delivery`](Self::try_delivery) returned. Canceled completions
     /// retain source feedback but cannot affect current demand.
-    pub(super) async fn next_delivery(&mut self) -> Result<Verdict<Con, P>, Aborted> {
+    pub(super) async fn next_delivery(&mut self) -> Result<Verdict<Con, N>, Aborted> {
         self.deliveries.next_completion().await
     }
 }

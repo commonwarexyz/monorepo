@@ -343,7 +343,7 @@ fn fuzz_family<F: Family, S: Strategy>(
                         .await
                         .expect("valid parent must merkleize");
                     let Err(err) = parent
-                        .new_batch::<Sha256>()
+                        .new_batch()
                         .append(vec![1u8; 1])
                         .with_inactivity_floor(child_floor).merkleize(&db)
                         .await
