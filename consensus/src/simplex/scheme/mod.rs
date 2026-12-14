@@ -213,8 +213,8 @@ mod indexed_tests {
                 bls12381_multisig, bls12381_threshold::vrf as bls12381_threshold_vrf, ed25519,
             },
             types::{
-                Finalization, Finalize, Notarization, Notarize, Nullification, Nullify, Proposal,
-                verify_certificates,
+                Certificate, Finalization, Finalize, Notarization, Notarize, Nullification,
+                Nullify, Proposal, verify_certificates,
             },
         },
         types::{Round, View},
@@ -238,14 +238,14 @@ mod indexed_tests {
             Epoch;
             Ed25519 => ed25519::Scheme<PublicKey>,
             Multisig => bls12381_multisig::Scheme<PublicKey, MinPk>,
-            Threshold => bls12381_threshold_vrf::Scheme<PublicKey, MinPk>,
+            Threshold => bls12381_threshold_vrf::CertificateVerifier<MinPk>,
         );
     }
 
     type ThreeProvider = three_era::Provider<
         ConstantProvider<ed25519::Scheme<PublicKey>, Epoch>,
         ConstantProvider<bls12381_multisig::Scheme<PublicKey, MinPk>, Epoch>,
-        ConstantProvider<bls12381_threshold_vrf::Scheme<PublicKey, MinPk>, Epoch>,
+        ConstantProvider<bls12381_threshold_vrf::CertificateVerifier<MinPk>, Epoch>,
     >;
 
     fn finalization<S: crate::simplex::scheme::Scheme<Sha256Digest>>(
@@ -328,8 +328,41 @@ mod indexed_tests {
             schedule,
             ConstantProvider::new(ed.verifier.clone()),
             ConstantProvider::new(ms.verifier.clone()),
-            ConstantProvider::new(th.verifier.clone()),
+            ConstantProvider::new(bls12381_threshold_vrf::CertificateVerifier::new(
+                b"multi-threshold",
+                *th.verifier.identity(),
+            )),
         )
+    }
+
+    #[test]
+    fn certificate_roundtrips_with_only_a_group_key() {
+        let (ed, ms, th) = fixtures();
+        let schedule = Index::new();
+        schedule.set(Epoch::zero(), three_era::Kind::Ed25519);
+        schedule.set(Epoch::new(1), three_era::Kind::Threshold);
+        let provider = make_provider(schedule, &ed, &ms, &th);
+        let cfg = provider.certificate_codec_config_unbounded();
+        let threshold = provider.scoped(Epoch::new(1)).unwrap();
+        let other = provider.scoped(Epoch::zero()).unwrap();
+        let mut rng = test_rng();
+
+        // Each native tag precedes a proof whose epoch selects the threshold decoder.
+        for (tag, proof) in [
+            (0u8, notarization(&th.schemes, 1, 1, b"a")),
+            (1, nullification(&th.schemes, 1, 2)),
+            (2, finalization(&th.schemes, 1, 3, b"b")),
+        ] {
+            let raw = Bytes::from([&[tag][..], &proof].concat());
+            let decoded =
+                Certificate::<three_era::Verifier, Sha256Digest>::decode_cfg(raw.clone(), &cfg)
+                    .unwrap();
+            assert_eq!(decoded.encode(), raw);
+            let bounded = threshold.certificate_codec_config();
+            assert_eq!(decoded, Certificate::decode_cfg(raw, &bounded).unwrap());
+            assert!(decoded.verify(&mut rng, &threshold, &Sequential));
+            assert!(!decoded.verify(&mut rng, &other, &Sequential));
+        }
     }
 
     #[test]
@@ -392,6 +425,8 @@ mod indexed_tests {
         let provider = make_provider(schedule.clone(), &ed, &ms, &th);
         let cfg = provider.certificate_codec_config_unbounded();
 
+        // Neither the network verifier nor the storage decoder knows this epoch yet.
+        assert!(provider.scoped(Epoch::zero()).is_none());
         let raw = finalization(&ed.schemes, 0, 1, b"unknown");
         assert!(
             Finalization::<three_era::Verifier, Sha256Digest>::decode_cfg(raw.clone(), &cfg)
@@ -401,9 +436,16 @@ mod indexed_tests {
         // Decoding a bare Certificate directly with Config::Select fails.
         assert!(three_era::Certificate::decode_cfg(raw.clone(), &cfg).is_err());
 
-        // Once the epoch is recorded, decoding succeeds.
-        schedule.set(Epoch::new(0), three_era::Kind::Ed25519);
-        assert!(Finalization::<three_era::Verifier, Sha256Digest>::decode_cfg(raw, &cfg).is_ok());
+        // Registering the epoch makes both decoders available.
+        schedule.set(Epoch::zero(), three_era::Kind::Ed25519);
+        let bounded = provider
+            .scoped(Epoch::zero())
+            .unwrap()
+            .certificate_codec_config();
+        let stored =
+            Finalization::<three_era::Verifier, Sha256Digest>::decode_cfg(raw.clone(), &cfg)
+                .unwrap();
+        assert_eq!(Finalization::decode_cfg(raw, &bounded).unwrap(), stored);
     }
 
     #[test]
