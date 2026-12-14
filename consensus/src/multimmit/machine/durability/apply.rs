@@ -223,6 +223,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .checked_add(1)
                 .ok_or(reject(TransitionReason::Overflow))?;
             self.durable.state.produced_height = header.height();
+            self.note_carry_height(header.chain(), header.height());
         }
         self.observe_da_votes(requests)?;
         for request in requests {
@@ -281,6 +282,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .observe_choice::<H>(header)
                 .map_err(|_| reject(TransitionReason::ChainState))?;
             *safe = header.height();
+            self.note_carry_height(header.chain(), header.height());
             if self.profile.ordinary_carry_chain(header.chain())
                 && header.height() > self.durable.safe_ordered_heights[header.chain().index()]
             {
@@ -530,6 +532,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             Role::Validator(_) => self.durable.state.da_safety_heights[chain].max(block.height()),
             Role::Observer => block.height(),
         };
+        self.note_carry_height(block.chain(), block.height());
         self.retire_publication_obligations(retired)?;
         if let (Some(id), Some(successor)) = (publication, successor) {
             self.queue_publication(id, successor, vec![artifact_id])?;
@@ -837,6 +840,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                         && next > current
                 });
             self.durable.safe_ordered_heights = next_safe_ordered;
+            // Raising the floor can only release pressure.
+            if advanced && self.durable.carry_full {
+                self.refresh_carry_pressure();
+            }
             self.durable.state.carry.trim(
                 &self.durable.safe_ordered_heights,
                 self.profile.ordinary_producer_chain(),

@@ -208,8 +208,15 @@ release them.
 
 `Tuning::carry_horizon` limits new ordinary choices per chain above this
 floor. A full chain pauses builds and DA signing until the floor advances.
-View votes, payment chains and other producers can still progress. Use a
-horizon large enough for the incoming transfer and the stored choices on
+View votes, payment chains and other producers can still progress. When a
+chain fills, the validator probes for a newer L-QC without waiting for the
+usual view lag. It asks for the view after the signing floor, bypassing
+its own exact exit. A peer with a covering L-QC serves that proof first.
+An exact exit from the peer ends this probe. If the chain remains full,
+the validator can probe again in the next view. A pending local L-QC
+assembly suppresses the probe.
+
+Use a horizon large enough for the incoming transfer and the stored choices on
 restart. Reducing the storage limits below those requirements fails recovery.
 
 An opening engine can checkpoint and prune too. Its snapshot records the
