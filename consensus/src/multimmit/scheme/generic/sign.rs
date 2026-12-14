@@ -25,6 +25,7 @@ impl<S: Scheme> Generic<S> {
             &self,
             header: TransactionBlockHeader<D>,
         ) -> Result<SignedTransactionBlock<S, D>, Error> {
+            self.ensure_header(&header)?;
             let expected = self.producer(header.chain())?;
             let attestation =
                 self.sign_expected(OrdinarySubject::transaction_block(&header), expected)?;
@@ -38,7 +39,7 @@ impl<S: Scheme> Generic<S> {
             &self,
             header: TransactionBlockHeader<D>,
         ) -> Result<DaVote<S, D>, Error> {
-            self.ensure_chain(header.chain())?;
+            self.ensure_header(&header)?;
             let subject = DaSubject::new(&header);
             self.ensure_epoch(subject.epoch())?;
             let attestation = self

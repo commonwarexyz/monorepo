@@ -718,7 +718,11 @@ impl<D: Digest> Profile<D> {
         role: Role,
         tuning: Tuning,
     ) -> Result<Self, Error> {
-        let tuning = tuning.resolve::<S, D>(protocol.codec_config())?;
+        let codec = protocol.codec_config();
+        if !codec.fits_suite::<S, D>() {
+            return Err(Error::EpochConfiguration);
+        }
+        let tuning = tuning.resolve::<S, D>(codec)?;
         let resources = Self::derive(&protocol, tuning);
         Self::validate(&protocol, role, tuning, resources)?;
         Ok(Self {

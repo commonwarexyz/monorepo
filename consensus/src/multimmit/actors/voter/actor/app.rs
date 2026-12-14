@@ -89,13 +89,7 @@ impl<T: VoterTypes> AppExecutor<T> {
         root: &Span,
     ) {
         let parent = job.parent();
-        let context = Context::new(
-            self.epoch,
-            parent.chain(),
-            parent.height().next(),
-            parent.digest(),
-        )
-        .expect("build job has a non-genesis position");
+        let context = job.context(self.epoch);
         let (id, generation) = (job.issued().id(), job.issued().generation());
         let span = info_span!(
             "multimmit.voter.produce",

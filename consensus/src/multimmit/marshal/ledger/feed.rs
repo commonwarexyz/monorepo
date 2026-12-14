@@ -110,6 +110,9 @@ where
         proof: LqcProof<S, H::Digest>,
         fact: Arc<SweepFact<H::Digest>>,
     ) {
+        if proof.lqc().leader().predecessor() != self.base.predecessor {
+            return;
+        }
         // Distinct quorums for the same leader can prove different prefix lengths.
         // At the floor only a strict extension of the acknowledged cut can help.
         let durable = self.meta.durable();

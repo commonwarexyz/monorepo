@@ -4,8 +4,8 @@
 //! (committee shape, path limits, producer assignment, leader schedule, and namespace) and its
 //! genesis. A signing scheme holds the same parameters. [`Tuning`] holds what each operator
 //! chooses locally, such as timeouts and the view retention window. The engine's root
-//! [`Config`](crate::multimmit::Config) supplies the scheme, the genesis, and the tuning; the
-//! engine pairs the scheme's parameters with the genesis, derives this node's role from the
+//! [`Config`](crate::multimmit::Config) supplies the scheme, protocol and tuning. The
+//! engine checks that the scheme uses the same parameters, derives this node's role from the
 //! scheme's key material, and derives every internal resource bound from the tuning, so the pieces
 //! cannot disagree.
 
@@ -53,6 +53,9 @@ pub enum ProposalPolicy {
 /// An invalid protocol, tuning, or engine configuration.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
+    /// The closing configuration and the epoch's initial chain facts disagree.
+    #[error("invalid epoch configuration")]
+    EpochConfiguration,
     /// A producer is not a validator in this epoch.
     #[error("producer {0} is outside the participant set")]
     ProducerOutOfRange(Participant),

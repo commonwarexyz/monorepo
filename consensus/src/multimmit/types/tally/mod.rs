@@ -20,13 +20,14 @@ use super::{
     },
 };
 use crate::{
+    Viewable,
     multimmit::{
         scheme::Scheme,
         types::{CodecConfig, LeaderBlock},
     },
     types::{Attributable, Round},
 };
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use commonware_codec::{Buf, EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write};
 use commonware_cryptography::{Digest, certificate::Signers};
 use commonware_utils::Participant;
@@ -218,6 +219,7 @@ impl EncodeSize for Deviation {
 /// bit. Only lower positions or a different extension vector require a [`Deviation`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Tally<D: Digest> {
+    reports: Vec<Bytes>,
     reference_extensions: Vec<Extension<D>>,
     signers: Signers,
     deviations: Vec<Deviation>,
@@ -286,7 +288,15 @@ impl<D: Digest> Tally<D> {
                 extension_paths.len(),
             )?);
         }
+        let mut reports = Vec::new();
+        if config.closing(leader.view()) {
+            let limit = config.report_limit().expect("closing epoch");
+            for _ in 0..signers.count() {
+                reports.push(Bytes::read_cfg(reader, &RangeCfg::from(1..=limit))?);
+            }
+        }
         let tally = Self {
+            reports,
             reference_extensions,
             signers,
             deviations,
@@ -328,6 +338,7 @@ impl<D: Digest> Tally<D> {
             checked_product(chains, encoded_len(paths)?)?,
         ])?;
         checked_sum(&[
+            checked_product(votes, codec.report_size()?)?,
             encoded_vec(chains, extension)?,
             signers_size(codec.participants())?,
             encoded_vec(paths, extension)?,
@@ -355,6 +366,9 @@ impl<D: Digest> Write for Tally<D> {
         self.signers.write(writer);
         self.extension_paths.write(writer);
         self.deviations.write(writer);
+        for report in &self.reports {
+            report.write(writer);
+        }
     }
 }
 
@@ -364,6 +378,11 @@ impl<D: Digest> EncodeSize for Tally<D> {
             + self.signers.encode_size()
             + self.extension_paths.encode_size()
             + self.deviations.encode_size()
+            + self
+                .reports
+                .iter()
+                .map(EncodeSize::encode_size)
+                .sum::<usize>()
     }
 }
 

@@ -39,7 +39,7 @@ pub enum GenesisError {
     },
 }
 
-/// Synthetic per-chain and leader-chain facts for one epoch.
+/// Initial per-chain and leader-chain facts for one epoch.
 ///
 /// The attached deployment supplies opaque digests for the distinguished
 /// leader and certificate facts. Multimmit validates only the epoch context
@@ -73,6 +73,16 @@ impl<D: Digest> EpochGenesis<D> {
         })
     }
 
+    pub(crate) const fn inherit(&self, id: CertificateId<D>, tips: Vec<BlockRef<D>>) -> Self {
+        Self {
+            epoch: self.epoch,
+            leader: self.leader,
+            vqc: id,
+            lqc: id,
+            tips,
+        }
+    }
+
     /// Returns the epoch initialized by these facts.
     pub const fn epoch(&self) -> Epoch {
         self.epoch
@@ -93,12 +103,12 @@ impl<D: Digest> EpochGenesis<D> {
         self.lqc
     }
 
-    /// Returns one synthetic height-zero tip for every producer chain.
+    /// Returns one initial tip for every producer chain.
     pub fn tips(&self) -> &[BlockRef<D>] {
         &self.tips
     }
 
-    /// Returns the synthetic tip for `chain`.
+    /// Returns the initial tip for `chain`.
     pub fn tip(&self, chain: ChainId) -> Option<&BlockRef<D>> {
         self.tips.get(chain.get() as usize)
     }
@@ -120,6 +130,21 @@ impl<D: Digest> Read for EpochGenesis<D> {
         let lqc = CertificateId::read(buf)?;
         let tips = Vec::<BlockRef<D>>::read_cfg(buf, &(RangeCfg::exact(cfg.chains()), ()))?;
 
+        if cfg.successor {
+            if vqc != lqc || ensure_canonical_chains(tips.iter().map(BlockRef::chain)).is_err() {
+                return Err(CodecError::Invalid(
+                    "EpochGenesis",
+                    "invalid successor base",
+                ));
+            }
+            return Ok(Self {
+                epoch,
+                leader,
+                vqc,
+                lqc,
+                tips,
+            });
+        }
         Self::new(epoch, leader, vqc, lqc, tips)
             .map_err(|error| CodecError::Wrapped("EpochGenesis", error.into()))
     }

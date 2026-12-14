@@ -655,9 +655,13 @@ where
 {
     let protocol = profile.protocol();
     match parent {
-        ProposalParent::Genesis => block.parent() == protocol.genesis().vqc(),
+        ProposalParent::Genesis => block.predecessor().map_or_else(
+            || !protocol.codec_config().successor && block.parent() == protocol.genesis().vqc(),
+            |id| block.parent() == id && protocol.candidate(id).is_some(),
+        ),
         ProposalParent::Exact(parent) => {
             block.parent() != protocol.genesis().vqc()
+                && block.predecessor() == parent.leader().predecessor()
                 && parent.epoch() == protocol.epoch()
                 && parent.view() < block.view()
                 && parent.encode_size() <= profile.resources().max_artifact_bytes()

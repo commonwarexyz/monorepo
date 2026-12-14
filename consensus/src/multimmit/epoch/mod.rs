@@ -1,0 +1,18 @@
+//! Finite Multimmit epochs (paper sections 7.4-7.7).
+//!
+//! Keep one signing history per epoch. The application authenticates membership,
+//! transfers boundary data, and runs overlapping engines. A closing L-QC gives a
+//! candidate. Only finality in the successor selects that candidate.
+
+#[cfg(any(test, feature = "mocks"))]
+pub(crate) mod fuzz;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod seal;
+pub(crate) mod transition;
+#[cfg(not(target_arch = "wasm32"))]
+pub use seal::{SealConfig, Sealed, seal};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
+
+pub(crate) use transition::Opening;
+pub use transition::{Candidate, Error, Selected};

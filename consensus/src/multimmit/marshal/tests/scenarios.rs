@@ -2,14 +2,15 @@
 
 use super::harness::*;
 use crate::{
-    Reporter as _,
+    Epochable as _, Reporter as _,
     multimmit::{
-        marshal::{Error, OutputIndex},
+        marshal::{Error, OutputIndex, epochs::Epochs},
         testing::metric_total,
         types::{Activity, BlockRef, DigestedLeader, Extension, Position, VoteBody},
     },
     types::Height,
 };
+use commonware_codec::Encode;
 use commonware_cryptography::Sha256;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Metrics as _, Runner as _, Spawner as _, Supervisor as _};
@@ -116,6 +117,57 @@ fn a_node_fetches_every_body_from_a_peer() {
         let expected = harness.script.ordered();
         let delivered = harness.wait_delivered(1, expected.len()).await;
         assert_eq!(stream(&delivered), numbered(1, &expected));
+    });
+}
+
+#[test]
+fn indexed_certificates_survive_peer_fetch_and_cold_reopen() {
+    runner(781).start(|context| async move {
+        let mut harness = Harness::new(context, 781, 2).await;
+        harness.start(0).await;
+        harness.start(1).await;
+        harness.script.certify([1, 1]);
+        let holder = harness.mailbox(0);
+        harness.script.stage(&holder, 0).await;
+        harness.script.prove(&holder, 0);
+        harness
+            .wait_progress(0, |p| p.acknowledged.get() == 2)
+            .await;
+
+        let committee = &harness.script.committee;
+        let epoch = committee.config.epoch();
+        let proof = harness.script.views[0].lqc.clone();
+        let id = proof.id::<Sha256>();
+        let mut archive = Epochs::<Sha256, _, Sequential>::default();
+        archive
+            .register(committee.config.clone(), committee.verifier.clone())
+            .unwrap();
+        archive.connect(epoch, harness.mailbox(1)).unwrap();
+        assert!(archive.get_certificate(epoch, id).await.unwrap().is_none());
+        let wire = archive.fetch_certificate(epoch, id).await.unwrap();
+        assert_eq!(wire, proof.encode());
+        archive
+            .verify(epoch, id, wire.clone(), &mut test_rng(), &Sequential)
+            .unwrap();
+
+        // Persist the proof under the native codec before dropping the service.
+        let follower = harness.mailbox(1);
+        harness.script.prove(&follower, 0);
+        harness
+            .wait_progress(1, |p| p.acknowledged.get() == 2)
+            .await;
+        harness.crash(1).await;
+        harness.start(1).await;
+        archive.connect(epoch, harness.mailbox(1)).unwrap();
+        assert_eq!(
+            archive.get_certificate(epoch, id).await.unwrap(),
+            Some(wire)
+        );
+
+        let other = Script::new(782).committee;
+        let other_epoch = other.config.epoch();
+        archive.register(other.config, other.verifier).unwrap();
+        assert!(archive.connect(other_epoch, harness.mailbox(1)).is_err());
     });
 }
 

@@ -140,7 +140,11 @@ impl InclusionTrace {
             ConsensusMessage::Vote(vote)
                 if self
                     .verifier
-                    .verify_vote(&mut test_rng(), &vote, &Sequential) =>
+                    .verify_vote::<_, commonware_cryptography::Sha256, _>(
+                        &mut test_rng(),
+                        &vote,
+                        &Sequential,
+                    ) =>
             {
                 assert_eq!(vote.signer(), Participant::from_usize(source));
                 events.votes.push((source, vote));
@@ -1318,7 +1322,11 @@ fn well_disseminated_block_survives_byzantine_leader_censorship() {
         assert!(
             fixture
                 .verifier
-                .verify_vote(&mut test_rng(), &byzantine_vote, &Sequential)
+                .verify_vote::<_, commonware_cryptography::Sha256, _>(
+                    &mut test_rng(),
+                    &byzantine_vote,
+                    &Sequential
+                )
         );
         assert!(!vote_counts_for(&byzantine_vote, &primary, target_header));
         assert_eq!(supporting.len() + 1, fixture.codec().view_quorum());

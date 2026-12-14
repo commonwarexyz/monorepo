@@ -80,6 +80,8 @@ pub(crate) fn forwards_at(view: View, participant: Participant, participants: us
 /// is rebuildable from admitted artifacts and durable anchors.
 pub(crate) struct ChainState<S: Scheme, D: Digest> {
     pub(super) config: CodecConfig,
+    pub(super) payments: bool,
+    pub(super) imported: Option<Arc<crate::multimmit::epoch::Sealed<D>>>,
     pub(super) proposal_policy: ProposalPolicy,
     pub(super) epoch: Epoch,
     /// This node's participant when it validates, or `None` when it observes.
@@ -126,6 +128,12 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         let config = profile.codec();
         Self {
             config,
+            imported: profile
+                .protocol()
+                .opening
+                .as_ref()
+                .and_then(|opening| opening.imported.clone()),
+            payments: profile.protocol().parameters().payments(),
             proposal_policy: profile.tuning().proposal_policy,
             epoch: profile.protocol().epoch(),
             me,
@@ -147,6 +155,17 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             signing: ReservationBook::new(profile.resources().max_outbox_effects()),
             capabilities: Vec::new(),
         }
+    }
+
+    /// A previous choice vetoes conflicts but never supplies current availability.
+    pub(crate) fn permits_vote<H: Hasher<Digest = D>>(
+        &self,
+        header: &crate::multimmit::types::TransactionBlockHeader<D>,
+    ) -> bool {
+        self.imported
+            .as_ref()
+            .and_then(|previous| previous.choices.get(&(header.chain(), header.height())))
+            .is_none_or(|prior| *prior == header.digest::<H>())
     }
 
     /// Returns whether any chain's placement implies a DA certificate; see

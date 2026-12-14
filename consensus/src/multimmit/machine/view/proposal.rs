@@ -202,7 +202,18 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         for processed in 1..=budget {
             match parent.tips.blocks().get(proposals.len()).copied() {
                 Some(tip) => {
-                    proposals.push(chain.propose_chain(tip).map_err(|_| ViewError::Chain)?);
+                    let entry = if config.closing(round.view()) {
+                        ChainProposal::new(
+                            tip.chain(),
+                            Anchor::Tip(tip),
+                            Vec::new(),
+                            config.pipeline_depth(),
+                        )
+                        .map_err(|_| ViewError::Chain)?
+                    } else {
+                        chain.propose_chain(tip).map_err(|_| ViewError::Chain)?
+                    };
+                    proposals.push(entry);
                 }
                 None => {
                     let request = Self::finish_proposal_request(
@@ -348,9 +359,14 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
                 ProposalParent::Exact(Arc::new(certificate.get().clone()))
             }
         };
-        let block = LeaderBlock::new(
+        let predecessor = match &parent.proof {
+            ParentProof::Genesis => config.successor.then_some(parent.id),
+            ParentProof::Vqc(parent) => parent.get().leader().predecessor(),
+        };
+        let block = LeaderBlock::with_predecessor(
             round,
             parent.id,
+            predecessor,
             parent.child_history()?,
             proposals.to_vec(),
             config,
@@ -479,7 +495,11 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         if block.proposals().len() != parent.tips.blocks().len() {
             return Ok(false);
         }
-        if parent.child_history()? != block.history() {
+        let predecessor = match &parent.proof {
+            ParentProof::Genesis => self.config.successor.then_some(parent.id),
+            ParentProof::Vqc(parent) => parent.get().leader().predecessor(),
+        };
+        if block.predecessor() != predecessor || parent.child_history()? != block.history() {
             return Ok(false);
         }
         for (proposal, tip) in block.proposals().iter().zip(parent.tips.blocks()) {
@@ -553,7 +573,10 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
     }
 
     fn select_anchor(&self, view: View) -> Option<&ParentRecord<S, D>> {
-        let (_, ids) = self.parents_by_view.range(..view).next_back()?;
+        let (parent_view, ids) = self.parents_by_view.range(..view).next_back()?;
+        if parent_view.is_zero() {
+            return self.parents.get(ids.first()?);
+        }
         ids.iter()
             .filter_map(|id| self.parents.get(id))
             .min_by(|left, right| {

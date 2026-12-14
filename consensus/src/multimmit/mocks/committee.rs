@@ -25,6 +25,7 @@ use commonware_utils::{Participant, TestRng, test_rng};
 use std::{marker::PhantomData, sync::Arc};
 
 /// One complete epoch committee with real cryptographic material.
+#[derive(Clone)]
 pub struct Committee<S: Fixture> {
     /// The validated immutable epoch configuration.
     pub config: Protocol<Sha256Digest>,

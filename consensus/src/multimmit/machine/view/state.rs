@@ -234,31 +234,43 @@ pub(crate) enum ViewError {
 }
 
 impl<S: Scheme, D: Digest> ViewState<S, D> {
-    /// Creates the view state for the profile's epoch, with the genesis anchor as the only
-    /// proposal parent.
+    /// Seed the preferred view-zero parent first, followed by other acquired candidates.
     pub(crate) fn new<H: Hasher<Digest = D>>(profile: &Profile<H::Digest>) -> Self {
         let genesis = profile.protocol().genesis();
-        let tips = Tips::new(genesis.tips().to_vec())
-            .expect("validated genesis has one tip per canonical chain");
-        let history = genesis_history::<H>(genesis);
-        let proposed = genesis
-            .tips()
-            .iter()
-            .map(|tip| tip.height())
-            .collect::<Vec<_>>();
-        let parent = ParentRecord {
-            id: genesis.vqc(),
-            view: View::zero(),
-            history,
-            canonical: Bytes::new(),
-            proof: ParentProof::Genesis,
-            child_history: TipRecord::new(history, tips.blocks().to_vec(), proposed.clone())
-                .ok()
-                .map(|record| record.commitment::<H>()),
-            proposed,
-            tips: Arc::new(tips),
-            messages: 0,
-        };
+        let mut parents = BTreeMap::new();
+        let mut ids = Vec::new();
+        for genesis in std::iter::once(genesis).chain(
+            profile
+                .protocol()
+                .opening
+                .iter()
+                .flat_map(|o| o.bases())
+                .filter(|b| *b != genesis),
+        ) {
+            let tips = Tips::new(genesis.tips().to_vec())
+                .expect("validated genesis has one tip per canonical chain");
+            let history = genesis_history::<H>(genesis);
+            let proposed = genesis
+                .tips()
+                .iter()
+                .map(|tip| tip.height())
+                .collect::<Vec<_>>();
+            let parent = ParentRecord {
+                id: genesis.vqc(),
+                view: View::zero(),
+                history,
+                canonical: Bytes::new(),
+                proof: ParentProof::Genesis,
+                child_history: TipRecord::new(history, tips.blocks().to_vec(), proposed.clone())
+                    .ok()
+                    .map(|record| record.commitment::<H>()),
+                proposed,
+                tips: Arc::new(tips),
+                messages: 0,
+            };
+            ids.push(parent.id);
+            parents.insert(parent.id, parent);
+        }
         let me = match profile.role() {
             Role::Validator(participant) => Some(participant),
             Role::Observer => None,
@@ -270,8 +282,8 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             retired_transitions: View::zero(),
             proposal_anchor_view: View::zero(),
             proposal_nullified_through: View::zero(),
-            parents: BTreeMap::from([(genesis.vqc(), parent)]),
-            parents_by_view: BTreeMap::from([(View::zero(), vec![genesis.vqc()])]),
+            parents,
+            parents_by_view: BTreeMap::from([(View::zero(), ids)]),
             views: BTreeMap::new(),
             claims: ClaimIndex::default(),
             certificate_jobs: JobTable::new(),

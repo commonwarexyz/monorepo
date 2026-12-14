@@ -1,11 +1,14 @@
 //! Reconstructing each signer's vote from a tally and checking that a tally is canonical.
 
 use super::{Deviation, Tally, compress::canonical_reference};
-use crate::multimmit::{
-    scheme::Scheme,
-    types::{
-        CodecConfig, DigestedLeader, Error, Extension, LeaderBlock, Position, VoteBody,
-        vote::paths_valid_for,
+use crate::{
+    Viewable,
+    multimmit::{
+        scheme::Scheme,
+        types::{
+            CodecConfig, DigestedLeader, Error, Extension, LeaderBlock, Position, VoteBody,
+            vote::paths_valid_for,
+        },
     },
 };
 use commonware_cryptography::Digest;
@@ -32,11 +35,18 @@ impl<D: Digest> Tally<D> {
         {
             return Err(Error::Context);
         }
-        if !self.signers.iter().any(|candidate| candidate == signer) {
-            return Err(Error::Participants);
-        }
+        let index = self
+            .signers
+            .iter()
+            .position(|candidate| candidate == signer)
+            .ok_or(Error::Participants)?;
         let paths = self.expand(block, signer, config)?;
-        VoteBody::for_leader(leader, paths.positions, paths.extensions, config)
+        let vote = VoteBody::for_leader(leader, paths.positions, paths.extensions, config)?;
+        if config.closing(block.view()) {
+            Ok(vote.with_reports(self.reports.get(index).ok_or(Error::Transcript)?.clone()))
+        } else {
+            Ok(vote)
+        }
     }
 
     /// Applies `signer`'s deviation, if any, to the proposal tips and reference extensions.
@@ -85,6 +95,21 @@ impl<D: Digest> Tally<D> {
         leader: &LeaderBlock<S, D>,
         config: CodecConfig,
     ) -> Result<(), Error> {
+        if config.closing(leader.view()) {
+            let limit = config.report_limit().ok_or(Error::Transcript)?;
+            if self.reports.len() != self.signers.count()
+                || self.reports.iter().any(|r| r.is_empty() || r.len() > limit)
+                || self
+                    .reference_extensions
+                    .iter()
+                    .any(|extension| !extension.is_empty())
+                || !self.deviations.is_empty()
+            {
+                return Err(Error::Transcript);
+            }
+        } else if !self.reports.is_empty() {
+            return Err(Error::Transcript);
+        }
         if self.reference_extensions.len() != config.chains()
             || self
                 .reference_extensions
