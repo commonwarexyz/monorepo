@@ -305,15 +305,14 @@ impl<S: Scheme> Generic<S> {
                 match message {
                     ViewMessage::Vote(vote) => {
                         self.ensure_vote_body(vote.body())?;
-                        if !self.check_reports::<H>(rng, vote.body(), strategy, &mut verified) {
-                            return Err(Error::Transcript);
-                        }
                         if vote.body().round() != leader.round() {
                             return Err(Error::Transcript);
                         }
                         signed.push((OrdinarySubject::vote(vote.body()), vote.attestation()));
                         if vote.body().leader() == digested.digest() {
-                            if !vote.body().valid_for(digested) {
+                            if !vote.body().valid_for(digested)
+                                || !self.check_reports::<H>(rng, vote.body(), strategy, &mut verified)
+                            {
                                 return Err(Error::Transcript);
                             }
                             target.push((vote.signer(), vote.body().clone()));

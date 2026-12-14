@@ -107,6 +107,26 @@ fn report(base: Option<&DaCertificate<Old, D>>, suffix: &[Header]) -> Bytes {
     buf.freeze()
 }
 
+fn vote_body<S: Fixture>(
+    c: &Committee<S>,
+    leader: DigestedLeader<'_, S, D>,
+    report: Option<&Bytes>,
+) -> VoteBody<D> {
+    let mut body = VoteBody::for_leader(
+        leader,
+        vec![Position::new(0)],
+        vec![Extension::empty()],
+        c.codec(),
+    )
+    .unwrap();
+    if let Some(bytes) = report {
+        let mut signed = crate::multimmit::types::report_buffer(leader.block().predecessor());
+        signed.extend_from_slice(&bytes[1..]);
+        body = body.with_reports(signed.freeze());
+    }
+    body
+}
+
 fn quorum<S: Fixture>(c: &Committee<S>, leader: LeaderBlock<S, D>, reports: &[Bytes]) -> Lqc<S, D> {
     let subject = DigestedLeader::new::<Sha256>(&leader);
     let votes = c
@@ -115,19 +135,9 @@ fn quorum<S: Fixture>(c: &Committee<S>, leader: LeaderBlock<S, D>, reports: &[By
         .take(c.codec().view_quorum())
         .enumerate()
         .map(|(i, signer)| {
-            let mut body = VoteBody::for_leader(
-                subject,
-                vec![Position::new(0)],
-                vec![Extension::empty()],
-                c.codec(),
-            )
-            .unwrap();
-            if let Some(bytes) = reports.get(i) {
-                let mut signed = crate::multimmit::types::report_buffer(leader.predecessor());
-                signed.extend_from_slice(&bytes[1..]);
-                body = body.with_reports(signed.freeze());
-            }
-            signer.sign_vote(body).unwrap()
+            signer
+                .sign_vote(vote_body(c, subject, reports.get(i)))
+                .unwrap()
         })
         .collect::<Vec<_>>();
     let proof = c
