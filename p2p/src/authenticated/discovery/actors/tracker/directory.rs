@@ -284,6 +284,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
             let Some(record) = self.peers.get_mut(&peer) else {
                 continue;
             };
+            record.observe_start(info.timestamp(), |active| *active == suite);
             if !record.update(suite, info) {
                 continue;
             }
@@ -310,6 +311,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
 
             // The suites give the peer one key, so the one signature is a record under each.
             let keys = &self.myself.keys;
+            record.observe_start(info.timestamp, |active| keys.scheme(active).is_none());
             let mut updated = false;
             for suite in record.suites() {
                 if keys.scheme(&suite).is_some() {
@@ -4376,6 +4378,110 @@ mod tests {
             assert!(lagging.update(1, refreshed));
             assert!(!lagging.want(&1, 1));
             assert_eq!(lagging.ingress(), Some(&Ingress::Socket(x)));
+        });
+    }
+
+    /// The bootstrapper changes keys while the old link stays up. Its new key also
+    /// signed a record before the last restart.
+    ///
+    /// ```text
+    ///   address       X at 100     Y at 200
+    ///   old key                    greeting on the live link
+    ///   new key       replay  ->   reply from the owner
+    /// ```
+    #[rstest]
+    #[case::named_before_eviction(1, false, false)]
+    #[case::named_after_eviction(1, true, false)]
+    #[case::keyed_after_eviction(2, true, false)]
+    #[case::named_during_promotion(1, false, true)]
+    fn test_bootstrapper_refreshes_a_replay_after_key_eviction(
+        #[case] old: u8,
+        #[case] delayed: bool,
+        #[case] promote: bool,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            let (mut relay, local, peer) = paired_directory(&context, 1);
+            relay.myself.keys = Arc::new(types::Parity(types::Keyed(PrivateKey::from_seed(0))));
+            let x = test_socket();
+            let y = SocketAddr::from(([8, 8, 8, 8], 9090));
+            let myself = |socket: SocketAddr, timestamp| Myself {
+                name: peer.clone(),
+                ingress: socket.into(),
+                timestamp,
+                namespace: NAMESPACE.to_vec(),
+                keys: Arc::new(Seeded(Arc::default())),
+            };
+            let replay = myself(x, 100).sign(&11).unwrap();
+            let mut owner = suited_directory(context.child("owner"), myself(y, 200), 1);
+
+            // A secondary reaches its bootstrapper under the configured key.
+            let configured = if promote { 2 } else { old };
+            relay
+                .peers
+                .insert(peer.clone(), Record::bootstrapper(y, configured));
+            let (mut link, pair) = relay.dial(&peer).unwrap();
+            assert_eq!(pair.peer, configured);
+            assert_eq!(
+                relay.connect(&peer, configured, true),
+                ConnectResult::Session
+            );
+
+            // The greeting can reach the tracker before the previous link closes.
+            let previous = if promote {
+                relay.track(0, suited_set(&[&peer], old)).unwrap();
+                context.sleep(Duration::from_secs(1)).await;
+                let (replacement, pair) = relay.dial(&peer).unwrap();
+                assert_eq!(pair.peer, old);
+                assert_eq!(relay.connect(&peer, old, true), ConnectResult::Replacement);
+                Some(std::mem::replace(&mut link, replacement))
+            } else {
+                None
+            };
+            let mut greet = |relay: &mut Directory<_, _, u8>| {
+                if old == 1 {
+                    relay.update_peers(vec![(owner.greeting(&old).unwrap(), old)]);
+                } else {
+                    relay.update_keyed(vec![create_info(&PrivateKey::from_seed(1), y, 200)]);
+                }
+            };
+            if !delayed {
+                greet(&mut relay);
+            }
+
+            if let Some(previous) = previous {
+                relay.release(previous.metadata().clone(), previous.id());
+            }
+
+            // The next set retires that key. Only the replay is shareable.
+            let set = || {
+                TrackedPeers::new(
+                    Map::try_from([(peer.clone(), 11)]).unwrap(),
+                    Map::try_from([(local.clone(), 1)]).unwrap(),
+                )
+            };
+            assert!(relay.track(1, set()).unwrap().is_empty());
+            relay.update_peers(vec![(replay, 11)]);
+            if delayed {
+                greet(&mut relay);
+            }
+            context.sleep(Duration::from_secs(1)).await;
+            assert_eq!(dialed(&mut relay, &peer), (x.into(), 11));
+            assert!(knows(&relay, 1, &peer));
+            let sent = relay.bit_vec(1, &peer);
+            assert!(!bit(&relay, &sent, &peer));
+
+            // Once the owner learns the set, its reply ends the refresh on the old link.
+            owner.track(1, set()).unwrap();
+            let fresh = owner.infos(&sent).unwrap().pop().unwrap();
+            assert_eq!(fresh.timestamp(), 200);
+            relay.update_peers(vec![(fresh, 11)]);
+            assert!(bit(&relay, &relay.bit_vec(1, &peer), &peer));
+
+            // A disconnect leaves the new key and the refreshed address in place.
+            relay.release(link.metadata().clone(), link.id());
+            context.sleep(Duration::from_secs(1)).await;
+            assert_eq!(relay.acceptable(&peer).peer(), [11]);
+            assert_eq!(dialed(&mut relay, &peer), (y.into(), 11));
         });
     }
 

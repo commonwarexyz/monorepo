@@ -979,8 +979,8 @@ impl<U: Upgrader> InfoVerifier<U> {
     /// Validate a `NamedPeers` message.
     ///
     /// A message for a set this node does not track is skipped as a whole. A message for a
-    /// tracked set of a legacy entry is rejected, with or without records, because that set
-    /// answers with legacy records. Otherwise each record is checked, after self and synchrony
+    /// tracked set that registers a legacy suite is rejected, even with no records.
+    /// Otherwise each record is checked, after self and synchrony
     /// checks, against the suite that set `peers.index` registers for its peer. The set must
     /// name the peer, and the record must carry that suite's scheme byte and verify under it,
     /// or the whole message is rejected.
@@ -988,7 +988,8 @@ impl<U: Upgrader> InfoVerifier<U> {
     /// ```text
     ///   set `peers.index`          message
     ///   not tracked              skipped as a whole
-    ///   tracked, legacy entry    rejected, also when it holds no record
+    ///   tracked, no members      only an empty reply is accepted
+    ///   tracked, legacy suite    rejected, even with no records
     ///   tracked, named entry     every record checked, one failure rejects the message
     /// ```
     #[allow(clippy::type_complexity)]
@@ -2263,6 +2264,8 @@ mod tests {
     enum Tracked {
         /// No set at the index. Another index holds a set that names the record's peer.
         Nothing,
+        /// The set exists but registers no suites.
+        Empty,
         /// A set of a named entry that names only the verifier.
         OnlyVerifier,
         /// A set of a legacy entry that names the record's peer.
@@ -2283,11 +2286,12 @@ mod tests {
     /// as it holds no more records than the gossip bound. A message over the bound
     /// is rejected before the index is looked up. A tracked set of a named entry checks every
     /// record, also a set that names only the verifier (a record of a stranger is uncovered),
-    /// and accepts a message without records. A tracked set of a legacy entry rejects the
-    /// message whatever it holds, also without records.
+    /// and accepts a message without records. A set registering a legacy suite rejects both.
     #[rstest::rstest]
     #[case::untracked(Tracked::Nothing, 2, Outcome::Empty)]
     #[case::untracked_over_the_bound(Tracked::Nothing, 5, Outcome::TooMany)]
+    #[case::empty_set(Tracked::Empty, 1, Outcome::Uncovered)]
+    #[case::empty_set_without_records(Tracked::Empty, 0, Outcome::Empty)]
     #[case::only_the_verifier(Tracked::OnlyVerifier, 1, Outcome::Uncovered)]
     #[case::only_the_verifier_without_records(Tracked::OnlyVerifier, 0, Outcome::Empty)]
     #[case::legacy(Tracked::Legacy, 1, Outcome::Uncovered)]
@@ -2333,6 +2337,7 @@ mod tests {
             // Track the set of the case at index 0, or the peer's set at index 1 only.
             let (index, set) = match tracked {
                 Tracked::Nothing => (1, HashMap::from([(peer, named_suite(&peer_key))])),
+                Tracked::Empty => (0, HashMap::new()),
                 Tracked::OnlyVerifier => (0, HashMap::from([(me, named_suite(&ml_dsa))])),
                 Tracked::Legacy => (0, HashMap::from([(peer, keyed_suite)])),
             };

@@ -76,8 +76,9 @@
 //! behind. So two nodes that dial each other at the same moment may connect under an older pair
 //! first and then move to the preferred one.
 //!
-//! While a link is live, a node dials only the pairs ranked ahead of the link's pair, to replace
-//! it. It never connects again under the pair it has or under an older one:
+//! A replacement must rank ahead of the live link when chosen. If no tracked set names
+//! a compatible local key, the link ranks at the newest set naming its peer suite.
+//! Older shared sets become available again if the link closes.
 //!
 //! ```text
 //!   candidates       (a2, b2)   (a1, b1)   (a0, b0)
@@ -287,9 +288,10 @@
 //! ```
 //!
 //! In a `BitVec` sent to P, the relay clears P's bit if the record for that set is older than
-//! the newest record it holds for P under any accepted suite. Only P receives this request.
-//! P can answer while it tracks the set and holds the key. The relay keeps sharing the record
-//! it has until a newer one arrives.
+//! the newest record it holds for P under any accepted suite. On a bootstrapper link, the
+//! relay also uses the startup time signed by the link's key, even after that key retires.
+//! Only P receives this request. P can answer while it tracks the set and holds the key.
+//! The relay keeps sharing the record it has until a newer one arrives.
 //!
 //! Each legacy `Info` contains:
 //! - `ingress`: The [`Ingress`](crate::Ingress) of the peer, a socket address or a DNS name.
@@ -322,8 +324,8 @@
 //!   records, nothing else. The whole message is skipped if the receiver does not track set `i`.
 //!   Otherwise each record must be covered by set `i`: that set registers a suite with a scheme
 //!   byte for its peer, the record carries that byte, and it verifies under that suite. Any other
-//!   record closes the connection. So does the message itself, with or without records, if set
-//!   `i` is tracked and has a legacy entry.
+//!   record closes the connection. If set `i` registers a legacy suite, even a message with
+//!   zero records closes the connection.
 //!
 //! A network that registers no suites with a scheme byte answers with `Payload::Peers` alone and
 //! exchanges the bytes it always has.
@@ -381,10 +383,9 @@
 //! - A legacy entry whose key type is not the type of the names is a wrong registration that
 //!   is not detected. Handshakes complete and every connection is then dropped, because the
 //!   node cannot sign its legacy record.
-//! - With only legacy suites registered, a peer that sends a `NamedPeers` message is not
-//!   disconnected for its message type. The message is checked like any other. It is skipped
-//!   for a set the receiver does not track, and it closes the connection for a tracked set,
-//!   with or without records, as a set of a legacy entry answers with `Peers`.
+//! - A `NamedPeers` message for an untracked set is skipped. A tracked set with no members
+//!   registers no suites, so it accepts only an empty reply. A nonempty legacy set rejects
+//!   every `NamedPeers` reply.
 //! - A gossip record verified just before its set is evicted is dropped if its suite is no
 //!   longer accepted when the tracker applies it.
 //! - A record of a peer that arrives while no tracked set names the peer is refused, also a

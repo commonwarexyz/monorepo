@@ -138,8 +138,9 @@
 //! behind. So two nodes that dial each other at the same moment may connect under an older pair
 //! first and then move to the preferred one.
 //!
-//! While a link is live, a node dials only the pairs ranked ahead of the link's pair, to replace
-//! it. It never connects again under the pair it has or under an older one:
+//! A replacement must rank ahead of the live link when chosen. If no tracked set names
+//! a compatible local key, the link ranks at the newest set naming its peer suite.
+//! Older shared sets become available again if the link closes.
 //!
 //! ```text
 //!   candidates       (a2, b2)   (a1, b1)   (a0, b0)
@@ -232,9 +233,8 @@
 //! ```
 //!
 //! Only eviction of the peer's suite closes a link. The own suite leaving the tracked sets never
-//! does, and the node keeps moving the link to its newest own key. A link whose pair is no longer
-//! a candidate ranks last. Peers never named together in a tracked set have no assurance of
-//! connecting.
+//! does. When sets name compatible local keys, a pair outside the candidate list ranks
+//! last. Peers never named together in a tracked set have no assurance of connecting.
 //!
 //! When a replacement takes over, this end's router has installed it before the tracker asks the
 //! old connection to close. The tracker asks only if the replacement is still its pending
