@@ -164,7 +164,7 @@ pub fn bounded_fuzz_runtime_config(
 }
 
 /// Samples the mailbox capacity of an honest engine: the default for half the inputs,
-/// otherwise a capacity of one to eight messages.
+/// otherwise 1, 2, 4, 512 or 2048 messages.
 pub fn fuzz_mailbox_size(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<NonZeroUsize> {
     Ok(match u.int_in_range(0..=99)? {
         0..=49 => DEFAULT_MAILBOX_SIZE,
