@@ -8,7 +8,7 @@ use super::{
 use crate::{
     Viewable,
     multimmit::{
-        algebra::{CertificateDerivations, DerivedVqc},
+        algebra::{CertificateDerivations, ValidatedLqc},
         config::Role,
         machine::{
             capability::{Capabilities, Capability, ChainCommand, ResolverCommand},
@@ -104,8 +104,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         outputs: Vec<FinalityOutput<S, H::Digest>>,
     ) -> Result<(), StepError> {
         for output in outputs {
-            self.report_certificate_history(&output.certificate, output.leader);
-            self.apply_finality(output.observation, output.certificate, output.derived)?;
+            self.report_certificate_history(
+                &output.certificate,
+                output.validated.as_ref().map(|v| v.leader),
+            );
+            self.apply_finality(output.observation, output.certificate, output.validated)?;
         }
         Ok(())
     }
@@ -114,7 +117,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         &mut self,
         observation: Observation,
         certificate: Arc<Artifact<S, H::Digest>>,
-        derived: Option<DerivedVqc<S, H::Digest>>,
+        validated: Option<ValidatedLqc<S, H::Digest>>,
     ) -> Result<(), StepError> {
         let Artifact::Lqc(lqc) = certificate.as_ref() else {
             return Err(StepError::ViewInvariant);
@@ -122,7 +125,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if lqc.view() <= self.signing_floor_view() {
             return Ok(());
         }
-        let selected = self.finality.retain_proof::<H>(&certificate, derived)?;
+        let selected = self.finality.retain_proof::<H>(&certificate, validated)?;
         if !selected || lqc.view() < self.durable.state.view {
             return Ok(());
         }
@@ -770,10 +773,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         certificate: &Arc<Artifact<S, H::Digest>>,
         observation: Observation,
     ) -> Result<(), StepError> {
-        let derived = self
+        let derived = &self
             .finality
-            .finality_anchor(certificate)
-            .ok_or(StepError::ViewInvariant)?;
+            .finality_proof(certificate)
+            .ok_or(StepError::ViewInvariant)?
+            .anchor;
         let artifact = Arc::clone(derived.artifact.arc());
         let id = derived.artifact_id;
         let validated = derived.validated.clone();

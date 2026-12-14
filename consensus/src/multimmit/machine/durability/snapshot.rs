@@ -191,11 +191,11 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         self.state.carry.produced.insert(height, entry);
     }
 
-    /// Validates the snapshot against `profile` and derives its view projection.
+    /// Validates the snapshot against `profile` and derives its view and ordered heights.
     pub(crate) fn validate<H: Hasher<Digest = D>>(
         &self,
         profile: &Profile<H::Digest>,
-    ) -> Result<ViewSnapshot<S, D>, ReplayError> {
+    ) -> Result<(ViewSnapshot<S, D>, Vec<Height>), ReplayError> {
         if self.epoch != profile.protocol().epoch() || self.role != profile.role() {
             return Err(ReplayError::Context);
         }
@@ -210,8 +210,12 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         self.check_forwarded(profile)?;
         self.check_exits()?;
         self.check_proposal_anchor(profile)?;
-        self.check_carry_ledger::<H>(profile)?;
-        Ok(projection)
+        let safe_ordered = self
+            .state
+            .safe_ordered_heights::<H>(profile)
+            .ok_or(invalid(SnapshotReason::CarryLedger))?;
+        self.check_carry_ledger::<H>(profile, &safe_ordered)?;
+        Ok((projection, safe_ordered))
     }
 
     /// Checks entry counts, effect ownership, artifact occupancy, and produced height.
@@ -526,6 +530,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
     fn check_carry_ledger<H: Hasher<Digest = D>>(
         &self,
         profile: &Profile<H::Digest>,
+        safe_ordered: &[Height],
     ) -> Result<(), ReplayError> {
         let state = &self.state;
         let Some(horizon) = profile.carry_horizon().filter(|_| !state.opening_only) else {
@@ -537,9 +542,6 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         let Role::Validator(me) = self.role else {
             return Err(invalid(SnapshotReason::CarryLedger));
         };
-        let safe_ordered = state
-            .safe_ordered_heights::<H>(profile)
-            .ok_or(invalid(SnapshotReason::CarryLedger))?;
         let horizon_u64 = horizon as u64;
 
         for (&chain, heights) in &state.carry.choices {

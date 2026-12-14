@@ -34,7 +34,7 @@ use crate::{
             da::DaChoice,
             durability::{
                 BatchId, Cursor, DurableState, EffectId, ReplayError, SignRequest, Snapshot,
-                SnapshotReason, TransitionReason,
+                TransitionReason,
             },
             finality::FinalityState,
             input::{DaVotesOffer, StepStatus},
@@ -426,14 +426,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         profile: Profile<H::Digest>,
         snapshot: Snapshot<S, H::Digest>,
     ) -> Result<Self, ReplayError> {
-        let view = snapshot.validate::<H>(&profile)?;
+        let (view, safe_ordered) = snapshot.validate::<H>(&profile)?;
         let mut machine = Self::new(profile);
         machine.durable.state = snapshot.into_state();
-        machine.durable.safe_ordered_heights = machine
-            .durable
-            .state
-            .safe_ordered_heights::<H>(&machine.profile)
-            .ok_or(ReplayError::Snapshot(SnapshotReason::CarryLedger))?;
+        machine.durable.safe_ordered_heights = safe_ordered;
         machine.pipeline.acked = machine.durable.state.cursor;
         machine.views.restore_slots(view.slots);
         machine

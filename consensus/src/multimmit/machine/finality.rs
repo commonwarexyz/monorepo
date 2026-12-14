@@ -97,31 +97,24 @@ pub(super) struct FinalityOutput<S: Scheme, D: Digest> {
     pub(super) observation: Observation,
     /// The verified L-QC artifact.
     pub(super) certificate: Arc<Artifact<S, D>>,
-    /// The V-QC projection verification derived from the certificate, if any.
-    pub(super) derived: Option<DerivedVqc<S, D>>,
-    /// The digest of the certified leader block, when verification already derived it.
-    pub(super) leader: Option<D>,
+    /// The exact proof's worker derivations, after its votes settle into the pool.
+    pub(super) validated: Option<ValidatedLqc<S, D>>,
 }
 
 impl<S: Scheme, D: Digest> FinalityOutput<S, D> {
-    /// Releases a verified L-QC, taking the V-QC projection its verification derived.
     fn lqc(
         observation: Observation,
         certificate: &Arc<Artifact<S, D>>,
-        derivations: Option<&mut CertificateDerivations<S, D>>,
+        derivations: Option<CertificateDerivations<S, D>>,
     ) -> Self {
-        let leader = match derivations.as_deref() {
-            Some(
-                CertificateDerivations::Vqc { leader, .. }
-                | CertificateDerivations::Lqc { leader, .. },
-            ) => Some(*leader),
-            None => None,
+        let validated = match derivations {
+            Some(CertificateDerivations::Lqc(validated)) => Some(validated),
+            _ => None,
         };
         Self {
             observation,
             certificate: Arc::clone(certificate),
-            derived: derivations.and_then(CertificateDerivations::take_derived),
-            leader,
+            validated,
         }
     }
 }
@@ -308,11 +301,12 @@ pub(crate) struct FinalityState<S: Scheme, D: Digest> {
     proof: Option<FinalityProof<S, D>>,
 }
 
-/// An admitted L-QC with the V-QC projection it implies.
-struct FinalityProof<S: Scheme, D: Digest> {
+/// An admitted L-QC and the projections of its exact transcript.
+pub(super) struct FinalityProof<S: Scheme, D: Digest> {
     view: View,
     artifact: Arc<Artifact<S, D>>,
-    derived: DerivedVqc<S, D>,
+    pub(super) anchor: DerivedVqc<S, D>,
+    pub(super) tips: Option<FinalTips<D>>,
 }
 
 /// The verification verdict of one finality claim.
@@ -439,8 +433,8 @@ impl<S: Scheme, D: Digest> FinalityClaim<S, D> {
     /// Returns the leader-block digest off-pool verification already derived for this claim.
     const fn derived_leader(&self) -> Option<D> {
         match self.derivations.as_ref() {
-            Some(CertificateDerivations::Vqc { leader, .. })
-            | Some(CertificateDerivations::Lqc { leader, .. }) => Some(*leader),
+            Some(CertificateDerivations::Vqc { leader, .. }) => Some(*leader),
+            Some(CertificateDerivations::Lqc(validated)) => Some(validated.leader),
             None => None,
         }
     }
@@ -1260,7 +1254,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
     pub(crate) fn retain_proof<H: Hasher<Digest = D>>(
         &mut self,
         artifact: &Arc<Artifact<S, D>>,
-        derived: Option<DerivedVqc<S, D>>,
+        validated: Option<ValidatedLqc<S, D>>,
     ) -> Result<bool, FinalityError> {
         let Artifact::Lqc(certificate) = artifact.as_ref() else {
             return Err(FinalityError::Invariant);
@@ -1272,15 +1266,19 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         {
             return Ok(false);
         }
-        let derived = match derived {
-            Some(derived) => derived,
-            None => DerivedVqc::from_lqc::<H>(certificate, self.config)
-                .map_err(|_| FinalityError::Invariant)?,
+        let (anchor, tips) = match validated {
+            Some(validated) => (validated.derived, Some(validated.tips)),
+            None => (
+                DerivedVqc::from_lqc::<H>(certificate, self.config)
+                    .map_err(|_| FinalityError::Invariant)?,
+                None,
+            ),
         };
         self.proof = Some(FinalityProof {
             view: certificate.view(),
             artifact: Arc::clone(artifact),
-            derived,
+            anchor,
+            tips,
         });
         Ok(true)
     }
@@ -1293,14 +1291,14 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             .and_then(|proof| (proof.view > floor).then(|| Arc::clone(&proof.artifact)))
     }
 
-    /// Reuses the projection only for the immutable proof that owns it.
-    pub(crate) fn finality_anchor(
+    /// A different L-QC for the same view or leader can have different final tips.
+    pub(super) fn finality_proof(
         &self,
         artifact: &Arc<Artifact<S, D>>,
-    ) -> Option<&DerivedVqc<S, D>> {
+    ) -> Option<&FinalityProof<S, D>> {
         self.proof
             .as_ref()
-            .and_then(|proof| Arc::ptr_eq(&proof.artifact, artifact).then_some(&proof.derived))
+            .filter(|proof| Arc::ptr_eq(&proof.artifact, artifact))
     }
 
     /// Drops the retained proof once the signing floor reaches its view.
@@ -1406,7 +1404,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         observation: Observation,
         artifact: &Arc<Artifact<S, D>>,
         profile: &Profile<H::Digest>,
-        mut derivations: Option<CertificateDerivations<S, D>>,
+        derivations: Option<CertificateDerivations<S, D>>,
     ) -> Result<FinalityOutputs<S, D>, FinalityError> {
         if matches!(artifact.as_ref(), Artifact::Lqc(_)) && self.is_retired(artifact) {
             // Diagnostic retention may discard an L-QC claim before verification completes.
@@ -1421,7 +1419,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             return Ok(vec![FinalityOutput::lqc(
                 observation,
                 artifact,
-                derivations.as_mut(),
+                derivations,
             )]);
         }
         self.resolve_finality_claim::<H>(
@@ -1447,19 +1445,14 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
             return None;
         };
         let block = certificate.leader();
-        if let Some(CertificateDerivations::Lqc {
-            leader,
-            tips,
-            votes,
-            ..
-        }) = derivations
-        {
-            let leader = DigestedLeader::with_digest(block, *leader);
-            return tips
+        if let Some(CertificateDerivations::Lqc(validated)) = derivations {
+            let leader = DigestedLeader::with_digest(block, validated.leader);
+            return validated
+                .tips
                 .fact(
                     FinalityId::Lqc(id.certificate()),
                     leader,
-                    votes.len(),
+                    validated.votes.len(),
                     self.config,
                 )
                 .ok();
@@ -1674,14 +1667,14 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
                     &claim,
                     leader,
                 );
+                self.observe_finality::<H>(id, observation, &mut claim, profile)?;
                 if matches!(claim.artifact.as_ref(), Artifact::Lqc(_)) {
                     outputs.push(FinalityOutput::lqc(
                         observation,
                         &claim.artifact,
-                        claim.derivations.as_mut(),
+                        claim.derivations.take(),
                     ));
                 }
-                self.observe_finality::<H>(id, observation, &mut claim, profile)?;
             }
             ClaimVerdict::Pending => unreachable!("pending claims do not drain"),
         }
@@ -1894,10 +1887,15 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
                     derived,
                     true,
                 )?;
-                let derivations = claim.derivations.take();
                 let proof = LqcProof::new(id.certificate(), Arc::clone(&artifact))
                     .ok_or(FinalityError::Invariant)?;
-                self.observe_lqc::<H>(id, observation, certificate, proof, derivations)?;
+                self.observe_lqc::<H>(
+                    id,
+                    observation,
+                    certificate,
+                    proof,
+                    claim.derivations.as_mut(),
+                )?;
             }
             Artifact::TransactionBlock(_)
             | Artifact::DaVote(_)
@@ -2310,23 +2308,23 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         observation: Observation,
         certificate: &Lqc<S, D>,
         proof: LqcProof<S, D>,
-        derivations: Option<CertificateDerivations<S, D>>,
+        derivations: Option<&mut CertificateDerivations<S, D>>,
     ) -> Result<(), FinalityError> {
         let leader = certificate.leader();
+        let recovered;
         let (leader_digest, tips, votes) = match derivations {
-            Some(CertificateDerivations::Lqc {
-                leader,
-                tips,
-                votes,
-                ..
-            }) => (leader, tips, votes),
+            Some(CertificateDerivations::Lqc(validated)) => (
+                validated.leader,
+                &validated.tips,
+                take(&mut validated.votes),
+            ),
             _ => {
                 // Recovery path: no compute-pool derivation accompanies the certificate.
                 let leader_digest = leader.digest::<H>();
                 let expanded = certificate
                     .expand_votes(leader_digest, self.config)
                     .map_err(|_| FinalityError::Invariant)?;
-                let tips = FinalTips::from_pool::<H, S, _>(
+                recovered = FinalTips::from_pool::<H, S, _>(
                     leader,
                     expanded.iter().map(|(signer, body)| (*signer, body)),
                     self.config,
@@ -2336,7 +2334,7 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
                     .into_iter()
                     .map(|(signer, body)| VerifiedVote::new::<H>(signer, body))
                     .collect();
-                (leader_digest, tips, votes)
+                (leader_digest, &recovered, votes)
             }
         };
         let key = PoolKey::new(leader.round(), leader_digest);

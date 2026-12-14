@@ -7,7 +7,7 @@ use super::fixtures::{
 use crate::{
     Epochable as _,
     multimmit::{
-        algebra::{CertificateDerivations, DerivedVqc, validate_vqc},
+        algebra::{CertificateDerivations, validate_lqc, validate_vqc},
         config::{Profile, ResourceLimits, Role, Tuning},
         machine::{
             capability::{Capability, CryptoJob},
@@ -27,6 +27,7 @@ use crate::{
             view::{ViewState, VqcAggregateCompletion},
         },
         mocks::Bls,
+        scheme::CertificateVotes,
         types::{
             Artifact, ChainId, ChainProposal, DaVote, DigestedLeader, Extension, LeaderBlock,
             Position, SignedLeaderBlock, SignedTransactionBlock, TransactionBlockHeader,
@@ -116,9 +117,20 @@ fn verified_lqc_reuses_its_exact_parent_projection() {
         .map(|signer| view_vote(&source, &block, signer))
         .collect::<Vec<_>>();
     let certificate = lqc(&source, block, &votes);
-    let projection =
-        DerivedVqc::from_lqc::<CountingHasher>(&certificate, source.profile.codec()).unwrap();
-    let expected = Arc::clone(projection.artifact.arc());
+    let codec = source.profile.codec();
+    let leader = certificate.leader().digest::<CountingHasher>();
+    let validated = validate_lqc::<CountingHasher, _, _>(
+        &certificate,
+        codec,
+        CertificateVotes {
+            leader,
+            designated: certificate.expand_votes(leader, codec).unwrap(),
+            conflicting: Vec::new(),
+        },
+    )
+    .unwrap();
+    let expected = Arc::clone(validated.derived.artifact.arc());
+    let expected_tips = validated.tips.blocks().as_ptr();
     let proof = Arc::new(Artifact::Lqc(certificate));
     let profile = Profile::new::<Bls<MinPk>>(
         TestConfig::new(6).depth(4).build(),
@@ -130,15 +142,19 @@ fn verified_lqc_reuses_its_exact_parent_projection() {
 
     CountingHasher::reset();
     machine
-        .apply_finality(Observation::new(1, 0), Arc::clone(&proof), Some(projection))
+        .apply_finality(Observation::new(1, 0), Arc::clone(&proof), Some(validated))
         .unwrap();
     assert_eq!(CountingHasher::count(), 0);
-    let projection = machine.finality.finality_anchor(&proof).unwrap();
-    assert!(Arc::ptr_eq(projection.artifact.arc(), &expected));
+    let projection = machine.finality.finality_proof(&proof).unwrap();
+    assert!(Arc::ptr_eq(projection.anchor.artifact.arc(), &expected));
+    assert_eq!(
+        projection.tips.as_ref().unwrap().blocks().as_ptr(),
+        expected_tips
+    );
     assert!(
         machine
             .finality
-            .finality_anchor(&Arc::new(proof.as_ref().clone()))
+            .finality_proof(&Arc::new(proof.as_ref().clone()))
             .is_none()
     );
     let forwarded = machine.views.next_forward().unwrap();

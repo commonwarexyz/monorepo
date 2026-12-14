@@ -396,29 +396,7 @@ pub(crate) enum CertificateDerivations<S: Scheme, D: Digest> {
         leader: D,
         votes: Vec<VerifiedVote<D>>,
     },
-    Lqc {
-        leader: D,
-        tips: FinalTips<D>,
-        votes: Vec<VerifiedVote<D>>,
-        derived: Option<DerivedVqc<S, D>>,
-    },
-}
-
-impl<S: Scheme, D: Digest> From<ValidatedLqc<S, D>> for CertificateDerivations<S, D> {
-    fn from(validated: ValidatedLqc<S, D>) -> Self {
-        let ValidatedLqc {
-            leader,
-            tips,
-            votes,
-            derived,
-        } = validated;
-        Self::Lqc {
-            leader,
-            tips,
-            votes,
-            derived: Some(derived),
-        }
-    }
+    Lqc(ValidatedLqc<S, D>),
 }
 
 /// Takes the attested votes out of the validated V-QC, leaving its ordering data in place.
@@ -434,14 +412,8 @@ impl<S: Scheme, D: Digest> From<&mut ValidatedVqc<D>> for CertificateDerivations
 impl<S: Scheme, D: Digest> CertificateDerivations<S, D> {
     pub(crate) fn votes(&self) -> &[VerifiedVote<D>] {
         match self {
-            Self::Vqc { votes, .. } | Self::Lqc { votes, .. } => votes,
-        }
-    }
-
-    pub(crate) const fn take_derived(&mut self) -> Option<DerivedVqc<S, D>> {
-        match self {
-            Self::Lqc { derived, .. } => derived.take(),
-            Self::Vqc { .. } => None,
+            Self::Vqc { votes, .. } => votes,
+            Self::Lqc(validated) => &validated.votes,
         }
     }
 }
