@@ -70,7 +70,7 @@ pub(crate) fn mp_norm(x: u32, p: u32) -> i32 {
 
 // Compute R = 2^32 mod p.
 #[inline(always)]
-pub(crate) fn mp_R(p: u32) -> u32 {
+pub(crate) const fn mp_R(p: u32) -> u32 {
     // Since we assume that 1.34*2^30 < p < 2^31, we have:
     //    2*p < 2^32 < 3*p
     // Hence, 2^32 = 2*p + R with 0 <= R < p.
@@ -80,7 +80,7 @@ pub(crate) fn mp_R(p: u32) -> u32 {
 
 // Compute hR = 2^31 mod p.
 #[inline(always)]
-pub(crate) fn mp_hR(p: u32) -> u32 {
+pub(crate) const fn mp_hR(p: u32) -> u32 {
     // Since we assume that 1.34*2^30 < p < 2^31, we have:
     //    p < 2^31 < 2*p
     // Hence, 2^31 = p + hR with 0 <= R < p.
@@ -120,7 +120,7 @@ pub(crate) fn mp_half(a: u32, p: u32) -> u32 {
 // Compute a*b/2^32 mod p; parameter p0i is equal to -1/p mod 2^32.
 // This is the "Montgomery multiplication".
 #[inline(always)]
-pub(crate) fn mp_mmul(a: u32, b: u32, p: u32, p0i: u32) -> u32 {
+pub(crate) const fn mp_mmul(a: u32, b: u32, p: u32, p0i: u32) -> u32 {
     let z = (a as u64) * (b as u64);
     let w = (z as u32).wrapping_mul(p0i);
     let d = (((z + (w as u64) * (p as u64)) >> 32) as u32).wrapping_sub(p);

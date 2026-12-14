@@ -38,6 +38,11 @@ impl ArmV9 for EmulatedArmV9 {
     fn u64_bcax(self, a: Self::U64, b: Self::U64, c: Self::U64) -> Self::U64 {
         core::array::from_fn(|i| a[i] ^ (b[i] & !c[i]))
     }
+
+    #[inline]
+    fn u64_leading_zeros(self, value: Self::U64) -> Self::U64 {
+        value.map(|v| u64::from(v.leading_zeros()))
+    }
 }
 
 impl Neon for EmulatedArmV9 {

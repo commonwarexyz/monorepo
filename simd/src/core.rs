@@ -498,6 +498,12 @@ pub trait Simd: Copy + Send + Sync + 'static {
     /// Panics if `N >= 64`.
     fn u64_shr<const N: u32>(self, value: Self::U64) -> Self::U64;
 
+    /// `r[i] = (value[i] << shift[i]) mod 2^64` if `shift[i] < 64`, otherwise `0`.
+    fn u64_shl_var(self, value: Self::U64, shift: Self::U64) -> Self::U64;
+
+    /// `r[i] = value[i] >> shift[i]` if `shift[i] < 64`, otherwise `0`.
+    fn u64_shr_var(self, value: Self::U64, shift: Self::U64) -> Self::U64;
+
     /// `r[i] = a[i] & b[i]`.
     fn u64_and(self, a: Self::U64, b: Self::U64) -> Self::U64;
 
@@ -649,8 +655,8 @@ pub trait ClMul: Simd {
 /// The x86v4c profile uses 512-bit vectors with 64 byte lanes, 32 `u16` lanes, 16 `u32` lanes,
 /// or eight `u64` lanes.
 ///
-/// Native execution requires SSE4.2, AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, SHA-NI,
-/// PCLMULQDQ, VAES, and VPCLMULQDQ.
+/// Native execution requires SSE4.2, AVX-512F, AVX-512CD, AVX-512BW, GFNI, AVX-512IFMA,
+/// SHA-NI, PCLMULQDQ, VAES, and VPCLMULQDQ.
 ///
 /// Instruction contracts use the [notation defined by `Simd`](Simd#instruction-notation).
 pub trait X86V4C: ClMul {
@@ -771,6 +777,9 @@ pub trait X86V4C: ClMul {
     /// `MixColumns`) independently on each of the four 128-bit groups `16*g..16*g+16` (VAESENCLAST).
     /// Within each 16-byte group, byte `4*c + r` holds row `r`, column `c` of the FIPS 197 state.
     fn aes_enc_last(self, state: Self::U8, round_key: Self::U8) -> Self::U8;
+
+    /// `r[i] = leading_zeros_64(value[i])` in `0..=64` (VPLZCNTQ).
+    fn u64_leading_zeros(self, value: Self::U64) -> Self::U64;
 }
 
 /// The Armv9 profile requires the NEON profile plus SVE and SVE2. Vectors retain NEON's
@@ -794,6 +803,9 @@ pub trait ArmV9: Neon {
 
     /// `r[i] = a[i] ^ (b[i] & !c[i])` (SVE2 BCAX).
     fn u64_bcax(self, a: Self::U64, b: Self::U64, c: Self::U64) -> Self::U64;
+
+    /// `r[i] = leading_zeros_64(value[i])` in `0..=64` (SVE CLZ).
+    fn u64_leading_zeros(self, value: Self::U64) -> Self::U64;
 }
 
 /// The AArch64 NEON profile uses 128-bit vectors with 16 byte lanes, eight `u16` lanes,

@@ -687,6 +687,18 @@ impl Simd for NativeX86V3 {
     }
 
     #[inline]
+    fn u64_shl_var(self, value: __m256i, shift: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_sllv_epi64(value, shift) }
+    }
+
+    #[inline]
+    fn u64_shr_var(self, value: __m256i, shift: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_srlv_epi64(value, shift) }
+    }
+
+    #[inline]
     fn u64_and(self, a: __m256i, b: __m256i) -> __m256i {
         // SAFETY: Token construction established AVX2 support.
         unsafe { _mm256_and_si256(a, b) }

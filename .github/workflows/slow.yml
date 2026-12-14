@@ -35,6 +35,8 @@ jobs:
             test_flags: ""
           - package: commonware-cryptography-curve25519
             test_flags: ""
+          - package: commonware-cryptography-fn-dsa
+            test_flags: ""
           - package: commonware-cryptography-ml-dsa
             test_flags: ""
           - package: commonware-cryptography-ml-kem

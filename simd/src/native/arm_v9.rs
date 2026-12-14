@@ -114,6 +114,39 @@ impl NativeArmV9 {
         }
         dn
     }
+
+    /// Counts leading zeros in each 64-bit lane via SVE `CLZ Zd.D, P0/M, Zn.D`.
+    #[inline]
+    fn sve_clz64(self, value: <Self as Simd>::U64) -> <Self as Simd>::U64 {
+        let out: <Self as Simd>::U64;
+        // SAFETY: Construction established NEON and SVE. Every SVE vector length is at
+        // least 128 bits. Vn aliases Zn's low 128 bits, P0 is set all-true for 64-bit
+        // elements and declared clobbered, and CLZ writes every active lane independently
+        // so higher source bits cannot affect lanes 0..2 and no prior bits of `out` are
+        // merged. Destination bits above 128 may change and are never observed by
+        // `uint64x2_t`. Neither PTRUE (non-S) nor CLZ accesses memory, the stack, or flags.
+        unsafe {
+            asm!(
+                ".irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+                ".ifc {out:v},v\\n",
+                ".set .Lclz_d, \\n",
+                ".endif",
+                ".ifc {src:v},v\\n",
+                ".set .Lclz_n, \\n",
+                ".endif",
+                ".endr",
+                ".inst {ptrue}",
+                ".inst {clz} + (.Lclz_n << 5) + .Lclz_d",
+                out = lateout(vreg) out,
+                src = in(vreg) value,
+                ptrue = const PTRUE_P0_D_ENCODING,
+                clz = const CLZ_P0_D_ENCODING,
+                out("p0") _,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        out
+    }
 }
 
 const _: () = crate::core::assert_lane_relation::<NativeArmV9>();
@@ -533,6 +566,16 @@ impl Simd for NativeArmV9 {
     }
 
     #[inline]
+    fn u64_shl_var(self, value: Self::U64, shift: Self::U64) -> Self::U64 {
+        self.0.u64_shl_var(value, shift)
+    }
+
+    #[inline]
+    fn u64_shr_var(self, value: Self::U64, shift: Self::U64) -> Self::U64 {
+        self.0.u64_shr_var(value, shift)
+    }
+
+    #[inline]
     fn u64_and(self, a: Self::U64, b: Self::U64) -> Self::U64 {
         self.0.u64_and(a, b)
     }
@@ -774,6 +817,11 @@ impl ArmV9 for NativeArmV9 {
     fn u64_bcax(self, a: Self::U64, b: Self::U64, c: Self::U64) -> Self::U64 {
         self.sve2_bitwise3::<BCAX_ENCODING>(a, b, c)
     }
+
+    #[inline]
+    fn u64_leading_zeros(self, value: Self::U64) -> Self::U64 {
+        self.sve_clz64(value)
+    }
 }
 
 /// Encodes XAR Zdn, Zdn, Zm on `element_bits`-bit elements with zero register fields.
@@ -795,9 +843,19 @@ const EOR3_ENCODING: u32 = 0x0420_3800;
 /// BCAX Zdn.D, Zdn.D, Zm.D, Zk.D with zero register fields.
 const BCAX_ENCODING: u32 = 0x0460_3800;
 
+/// PTRUE P0.D (all 64-bit lanes active, non-flag-setting).
+const PTRUE_P0_D_ENCODING: u32 = 0x25d8_e3e0;
+
+/// CLZ Zd.D, P0/M, Zn.D with zero register fields.
+const CLZ_P0_D_ENCODING: u32 = 0x04d9_a000;
+
 #[cfg(test)]
 mod tests {
-    use super::{BCAX_ENCODING, EOR3_ENCODING, xar_encoding};
+    use super::{
+        BCAX_ENCODING, CLZ_P0_D_ENCODING, EOR3_ENCODING, NativeArmV9, PTRUE_P0_D_ENCODING,
+        xar_encoding,
+    };
+    use crate::{ArmV9, Simd};
 
     #[test]
     fn test_xar32_encoding() {
@@ -876,5 +934,32 @@ mod tests {
         assert_eq!(bitwise3_registers(BCAX_ENCODING, 7, 19, 31), 0x0473_3be7);
         // bcax z31.d, z31.d, z3.d, z16.d
         assert_eq!(bitwise3_registers(BCAX_ENCODING, 31, 3, 16), 0x0463_3a1f);
+    }
+
+    #[test]
+    fn test_clz64_encoding() {
+        // Words printed by llvm-mc -triple=aarch64-linux-gnu -mattr=+sve -show-encoding.
+        assert_eq!(PTRUE_P0_D_ENCODING, 0x25d8_e3e0);
+        // clz z0.d, p0/m, z0.d
+        assert_eq!(CLZ_P0_D_ENCODING, 0x04d9_a000);
+        // clz z5.d, p0/m, z17.d
+        assert_eq!(CLZ_P0_D_ENCODING + (17 << 5) + 5, 0x04d9_a225);
+        // clz z31.d, p0/m, z30.d
+        assert_eq!(CLZ_P0_D_ENCODING + (30 << 5) + 31, 0x04d9_a3df);
+    }
+
+    #[test]
+    fn test_clz64_lanes() {
+        let Some(simd) = NativeArmV9::new() else {
+            return;
+        };
+
+        // Exercise the register operands as well as the instruction encoding.
+        for lanes in [[0u64, 1], [1 << 63, 1 << 32], [1 << 7, u64::MAX]] {
+            let counts = simd.u64_leading_zeros(simd.u64_load(&lanes));
+            let mut actual = [0; 2];
+            simd.u64_store(counts, &mut actual);
+            assert_eq!(actual, lanes.map(|x| u64::from(x.leading_zeros())));
+        }
     }
 }
