@@ -109,7 +109,7 @@ const PEER_QUEUE: usize = 1024;
 pub(super) struct Base<D: Digest> {
     pub(super) offset: u64,
     pub(super) predecessor: Option<CertificateId<D>>,
-    inherited: Vec<BlockRef<D>>,
+    pub(super) inherited: Vec<BlockRef<D>>,
 }
 
 impl<D: Digest> Base<D> {
