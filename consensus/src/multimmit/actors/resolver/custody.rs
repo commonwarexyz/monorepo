@@ -134,12 +134,15 @@ impl<S: Scheme, D: Digest, T: Borrow<ViewProof<S, D>>> Custody<S, D, T> {
         {
             return Some(floor);
         }
-        if requirement == ViewRequirement::Exit
-            && let Some(vqc) = self.exits.get(&(view, requirement))
-        {
-            return Some(vqc);
+        // A local exact exit cannot tell us whether a peer has finalized.
+        match requirement {
+            ViewRequirement::FloorProbe => None,
+            ViewRequirement::Nullification => self.exits.get(&(view, requirement)),
+            ViewRequirement::Exit => self
+                .exits
+                .get(&(view, requirement))
+                .or_else(|| self.exits.get(&(view, ViewRequirement::Nullification))),
         }
-        self.exits.get(&(view, ViewRequirement::Nullification))
     }
 
     pub(super) fn get_mut(&mut self, proof: &ViewProof<S, D>) -> Option<&mut T> {

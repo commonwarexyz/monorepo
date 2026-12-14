@@ -16,13 +16,14 @@ use crate::{
             tests::{close, configure},
         },
         machine::{
-            capability::{AppJob, Capability},
+            capability::{AppJob, Capability, ResolverCommand},
             durability::{
                 Change, DomainEvent, DurableEffect, EffectId, OrdinaryCarry, ProducedCarry,
                 SignRequest, SigningCompletion, Snapshot, SnapshotReason, TransitionReason,
             },
             input::{DaVotesOffer, Input, StepStatus},
             reducer::machine::Machine,
+            resolution::{ResolutionCompletion, ViewRequirement},
             testing::{
                 CapabilitiesExt as _, Drive as _, EffectExt, MachineExt as _, Until,
                 fixtures::{symbolic_lqc, symbolic_vqc, vote},
@@ -34,7 +35,7 @@ use crate::{
         types::{
             Anchor, Artifact, BlockRef, ChainId, ChainProposal, DaVote, DigestedLeader, Extension,
             LeaderBlock, Lqc, PathLimits, Position, SignedTransactionBlock, TransactionBlockHeader,
-            ViewMessage, Vote, VoteBody, Vqc, genesis_tip_commitment,
+            ViewMessage, ViewProof, Vote, VoteBody, Vqc, genesis_tip_commitment,
         },
     },
     types::{Epoch, Height, Participant, Round, View},
@@ -597,6 +598,110 @@ fn live_floor_reuses_final_tips_and_replay_derives_the_same_heights() {
         hashes
     };
     assert_eq!(advance(None), advance(Some(validated)) + extraction);
+}
+
+#[test]
+fn only_ordinary_reservations_trigger_carry_pressure_before_certification() {
+    let profile = finite_profile(Role::Validator(Participant::new(0)), 10, true, Some(1));
+    let genesis = profile.protocol().genesis();
+    let payment = crate::multimmit::types::Context::new(
+        profile.protocol().epoch(),
+        ChainId::new(2),
+        Height::new(1),
+        genesis.tips()[2].digest(),
+    )
+    .unwrap()
+    .payment(genesis.lqc())
+    .header(digest(b"payment"));
+    let (mut voter, _) = start_profile(profile.clone());
+    da_vote_and_optionally_certify(
+        &mut voter,
+        &SignedTransactionBlock::new(payment, attestation(2)),
+        true,
+    );
+    assert_eq!(voter.inspect().resolution_jobs(), 0);
+
+    let ordinary = child_header(profile.protocol().epoch(), genesis.tips()[1], b"ordinary");
+    da_vote_and_optionally_certify(
+        &mut voter,
+        &SignedTransactionBlock::new(ordinary, attestation(1)),
+        false,
+    );
+    assert_eq!(voter.inspect().resolution_jobs(), 1);
+
+    let (mut producer, _) = start_profile(profile.clone());
+    produce_run(&mut producer, [b"local"], false);
+    assert_eq!(producer.inspect().resolution_jobs(), 1);
+    for machine in [voter, producer] {
+        let restored =
+            TestMachine::restore(profile.clone(), machine.checkpoint_cut().unwrap()).unwrap();
+        assert!(restored.durable.carry_full);
+    }
+}
+
+#[test]
+fn exhausted_carry_probes_a_recent_vqc_exit_and_resumes_on_its_lqc() {
+    let profile = finite_profile(Role::Validator(Participant::new(5)), 10, false, Some(1));
+    let protocol = profile.protocol();
+    let header = child_header(protocol.epoch(), protocol.genesis().tips()[0], b"placed");
+    let (lqc, exit) = lqc_for_tips(&profile, View::new(1), &[Some(header.clone()), None]);
+    let (mut machine, _) = start_profile(profile);
+    let job = observe(&mut machine, Artifact::Vqc(exit));
+    let verified = machine.verify(&job, true, Until::Step);
+    machine.drain_persisting(verified);
+    assert_eq!(machine.view(), View::new(2));
+    assert_eq!(machine.inspect().resolution_jobs(), 0);
+
+    // The certificate exhausts voting room long before the usual view-lag probe.
+    let certificate = symbolic_da_certificate(header, 100);
+    let job = observe(&mut machine, Artifact::DaCertificate(certificate));
+    let verified = machine.verify(&job, true, Until::Step);
+    let effects = machine.drain_persisting(verified);
+    assert_eq!(machine.da_credit()[0], 0);
+    let mut probes = effects.iter().filter_map(|effect| match effect {
+        Capability::Resolver(ResolverCommand::Resolve(job)) => Some(*job),
+        _ => None,
+    });
+    let probe = probes.next().expect("a full chain needs a newer L-QC");
+    assert!(probes.next().is_none());
+    assert_eq!(probe.view(), View::new(1));
+    assert_eq!(probe.requirement, ViewRequirement::FloorProbe);
+    assert_eq!(machine.inspect().resolution_jobs(), 1);
+
+    // Unrelated progress must neither reissue the probe nor cancel it because
+    // the resolver already holds an exact exit for the requested view.
+    let other = child_header(
+        machine.profile().protocol().epoch(),
+        machine.profile().protocol().genesis().tips()[1],
+        b"other",
+    );
+    let job = observe(
+        &mut machine,
+        Artifact::DaCertificate(symbolic_da_certificate(other, 101)),
+    );
+    let verified = machine.verify(&job, true, Until::Step);
+    let effects = machine.drain_persisting(verified);
+    assert!(!effects.has(|cap| matches!(
+        cap,
+        Capability::Resolver(ResolverCommand::Resolve(_) | ResolverCommand::Cancel(_))
+    )));
+    assert_eq!(machine.inspect().resolution_jobs(), 1);
+
+    let response =
+        ResolutionCompletion::new(probe.issued(), probe.view(), ViewProof::Lqc(Box::new(lqc)));
+    let resolving = machine.step(Input::ResolutionCompleted(response)).unwrap();
+    let [Capability::Verify(job)] = resolving.capabilities() else {
+        panic!("the peer L-QC must be authenticated");
+    };
+    let verified = machine.verify(job, true, Until::Step);
+    let effects = machine.drain_persisting(verified);
+    assert!(effects.has(
+        |cap| matches!(cap, Capability::Resolver(ResolverCommand::Cancel(job)) if *job == probe)
+    ));
+    assert_eq!(machine.inspect().resolution_jobs(), 0);
+    assert_eq!(machine.inspect().finality_floor(), View::new(1));
+    assert_eq!(machine.view(), View::new(2));
+    assert_eq!(machine.da_credit()[0], 1);
 }
 
 #[test]

@@ -266,6 +266,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let generation = self.durable.state.generation;
         let event = DomainEvent::new(self.profile.protocol().epoch(), cursor, change);
         let view_before = self.durable.state.view;
+        let carry_was_full = self.durable.carry_full;
         let retired_before = self.durable.state.retired_view;
         let bytes = event.encode_size();
         let target = if self.pipeline.staged.back().is_some_and(|open| {
@@ -293,6 +294,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             capabilities.push(Capability::Resolver(ResolverCommand::Prune(
                 self.durable.state.retired_view,
             )));
+        }
+        if !carry_was_full && self.durable.carry_full {
+            self.scheduler
+                .enqueue(WorkKey::Drive(ProtocolComponent::Finality));
         }
         if matches!(event.change(), Change::FinalityFloorAdvanced { .. }) {
             // Advancing the durable finality floor can trim the ordinary carry ledger and open
