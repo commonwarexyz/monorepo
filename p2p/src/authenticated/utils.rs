@@ -1,9 +1,37 @@
-//! Test streams for authenticated peer actors.
+//! Shared helpers for multi-headed authenticated network chaos and Byzantine tests.
 
-use commonware_runtime::{Error, IoBufs};
-use commonware_stream::{Receiver as StreamReceiver, Sender as StreamSender};
-use commonware_utils::channel::{mpsc, oneshot};
-use std::{convert::Infallible, future::pending};
+use crate::{
+    Receiver as _, Recipients, Sender,
+    authenticated::{channels, stream::test_upgrader},
+};
+use commonware_codec::{Encode, varint::UInt};
+use commonware_cryptography::{ChaCha20Poly1305, ed25519};
+use commonware_macros::select;
+use commonware_runtime::{
+    Clock, Error, Handle, IoBufs, Listener as _, ListenerOf, Metrics, Network as _, Sink as _,
+    SinkOf, Spawner, Stream as _, StreamOf, Supervisor as _,
+    deterministic::{Context, Host, network::Oracle as NetOracle},
+    reschedule,
+    telemetry::metrics::{count_running_tasks, metric_sum},
+};
+use commonware_stream::{
+    Receiver as StreamReceiver, SakeCups, SakeCupsSuite, Sender as StreamSender, Upgrader, cups,
+    sake,
+};
+use commonware_utils::{
+    Array,
+    channel::{mpsc, oneshot},
+    sync::Mutex,
+    union,
+};
+use std::{
+    collections::HashSet,
+    convert::Infallible,
+    future::pending,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 /// Lets `allow` writes through, then signals the first stalled write.
 pub(super) struct StalledSender {
@@ -33,5 +61,294 @@ impl StreamReceiver for ChannelReceiver {
 
     async fn recv(&mut self) -> Result<IoBufs, Self::Error> {
         self.0.recv().await.ok_or(Error::Closed)
+    }
+}
+
+type SendHalf = cups::Sender<ChaCha20Poly1305, SinkOf<Context>>;
+type ReceiveHalf = cups::Receiver<ChaCha20Poly1305, StreamOf<Context>>;
+
+fn upgrader(signer: ed25519::PrivateKey) -> SakeCups<ed25519::PublicKey, ChaCha20Poly1305> {
+    test_upgrader(signer, Duration::from_secs(5), Duration::from_secs(10))
+}
+
+fn suite() -> SakeCupsSuite {
+    SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+}
+
+/// Readers record only authenticated probes with this tag. Each test reserves it for this phase.
+pub(super) async fn assert_mesh(
+    clock: &impl Clock,
+    senders: &mut [impl Sender],
+    seen: &[Arc<Mutex<HashSet<usize>>>],
+    tag: u8,
+    interval: Duration,
+    timeout: Duration,
+    case: &str,
+) {
+    assert_eq!(senders.len(), seen.len());
+    let deadline = clock.current() + timeout;
+    loop {
+        // Retry every direction while connections and peer discovery recover.
+        for (i, sender) in senders.iter_mut().enumerate() {
+            let _ = sender.send(Recipients::All, vec![tag, i as u8], true);
+        }
+        clock.sleep(interval).await;
+
+        // A single missing direction prevents the mesh from passing.
+        let missing = seen.iter().enumerate().find_map(|(to, received)| {
+            let received = received.lock();
+            (0..senders.len())
+                .find(|&from| from != to && !received.contains(&from))
+                .map(|from| (from, to))
+        });
+        let Some((from, to)) = missing else {
+            return;
+        };
+        assert!(
+            clock.current() < deadline,
+            "{case} failed to deliver a probe from {from} to {to}"
+        );
+    }
+}
+
+/// Accept a raw peer connection with the same suite and namespace as the test network.
+pub(super) async fn listen_as(
+    ctx: Context,
+    listener: &mut ListenerOf<Context>,
+    signer: ed25519::PrivateKey,
+    max_frame: u32,
+) -> (ed25519::PublicKey, SendHalf, ReceiveHalf) {
+    let (_, sink, stream) = listener.accept().await.unwrap();
+    let ns = union(b"test_namespace", b"_STREAM");
+    let (peer, _, _, tx, rx) = upgrader(signer)
+        .listen(
+            ctx,
+            &ns,
+            max_frame,
+            |_| async { vec![suite()].into() },
+            stream,
+            sink,
+        )
+        .await
+        .unwrap();
+    (peer, tx, rx)
+}
+
+/// Completes the cryptographic handshake. The listener still has to reserve the peer.
+pub(super) async fn dial_as(
+    ctx: Context,
+    signer: ed25519::PrivateKey,
+    target: SocketAddr,
+    target_pk: ed25519::PublicKey,
+    max_frame: u32,
+) -> Option<(SendHalf, ReceiveHalf)> {
+    let (sink, stream) = ctx.dial(target).await.ok()?;
+    let ns = union(b"test_namespace", b"_STREAM");
+    let (_, tx, rx) = upgrader(signer)
+        .dial(
+            ctx.child("upgrade"),
+            &ns,
+            max_frame,
+            target_pk,
+            suite(),
+            None,
+            stream,
+            sink,
+        )
+        .await
+        .ok()?;
+    Some((tx, rx))
+}
+
+/// Keep the peer's read half stalled until a write proves the old connection closed.
+pub(super) async fn probe_closed(
+    mut tx: SendHalf,
+    _unread: ReceiveHalf,
+    probe: impl Encode,
+    closed: oneshot::Sender<()>,
+) {
+    while tx.send(probe.encode()).await.is_ok() {
+        reschedule().await;
+    }
+    let _ = closed.send(());
+}
+
+/// Waits for a raw authenticated stream receiver to hit EOF or error within 2 simulated seconds.
+pub(super) async fn wait_closed<R: StreamReceiver>(ctx: &impl Clock, mut rx: R, label: &str) {
+    select! {
+        _ = async { while rx.recv().await.is_ok() {} } => {},
+        _ = ctx.sleep(Duration::from_secs(2)) => {
+            panic!("{label}: peer did not disconnect within 2s");
+        },
+    }
+}
+
+/// Keeps partial handshakes open past the timeout during a mesh liveness test.
+pub(super) fn slow_handshakes(host: &Host, targets: Vec<SocketAddr>) -> Handle<()> {
+    host.context()
+        .child("slowloris")
+        .spawn(move |ctx| async move {
+            let mut held = Vec::new();
+            for round in 0..8 {
+                for &target in &targets {
+                    if let Ok((mut sink, stream)) = ctx.dial(target).await {
+                        if round % 2 == 0 {
+                            let _ = sink.send(UInt(32u32).encode()).await;
+                        }
+                        held.push((sink, stream));
+                    }
+                }
+                ctx.sleep(Duration::from_millis(300)).await;
+            }
+            assert!(!held.is_empty());
+        })
+}
+
+/// Check that malformed frames and floods reached peer actors. Each slow reader dials a
+/// given server once and never reads, so eight 8 KiB payloads plus framing fill its window.
+pub(super) fn assert_attacks(
+    hosts: &[Host],
+    attacker: &ed25519::PublicKey,
+    flood: &str,
+    slow: &ed25519::PublicKey,
+) {
+    let metrics: Vec<_> = hosts.iter().map(|host| host.context().encode()).collect();
+    let hit = |name: &str, peer: &ed25519::PublicKey, message: &str, count: f64| {
+        metrics.iter().any(|m| {
+            metric_sum(
+                m,
+                name,
+                &[("peer", &peer.to_string()), ("message", message)],
+            ) >= count
+        })
+    };
+    assert!(hit("messages_received_total", attacker, "invalid", 1.0));
+    assert!(hit("messages_rate_limited_total", attacker, flood, 1.0));
+    assert!(hit("messages_sent_total", slow, "data_0", 8.0));
+}
+
+/// Proves all four inbound permits return at the handshake timeout. Keep the clients
+/// open across both waves so their drops cannot release a permit.
+pub(super) async fn stall_handshakes(
+    server: &Context,
+    clients: [&Context; 2],
+    addr: SocketAddr,
+) -> Vec<(SinkOf<Context>, StreamOf<Context>)> {
+    let handshakers = || count_running_tasks(server, "network_listener_handshaker");
+    let limited = || {
+        metric_sum(
+            &server.encode(),
+            "handshake_concurrent_rate_limited_total",
+            &[],
+        )
+    };
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        // Each client promises 32 bytes of handshake data and withholds the body.
+        let start = server.current();
+        let before = limited();
+        for client in clients {
+            for _ in 0..2 {
+                let (mut sink, stream) = client.dial(addr).await.unwrap();
+                sink.send(UInt(32u32).encode()).await.unwrap();
+                held.push((sink, stream));
+            }
+        }
+        while handshakers() < 4 && server.current() < start + Duration::from_millis(50) {
+            reschedule().await;
+        }
+        assert_eq!(handshakers(), 4);
+        assert_eq!(limited(), before);
+
+        // Only the fifth connection should hit the concurrency limit.
+        let (_sink, mut extra) = clients[0].dial(addr).await.unwrap();
+        assert!(extra.recv(1).await.is_err());
+        assert_eq!(limited(), before + 1.0);
+        assert_eq!(handshakers(), 4);
+
+        // Check both sides of the 300 ms timeout while the clients still hold their sockets.
+        server.sleep_until(start + Duration::from_millis(250)).await;
+        assert_eq!(handshakers(), 4);
+        server.sleep_until(start + Duration::from_millis(350)).await;
+        assert_eq!(handshakers(), 0);
+    }
+    held
+}
+
+/// With no link delay and a reader that has stopped, a partial write stays pending.
+///
+/// ```text
+///  peer submitted     >  all completed socket writes on this host
+///  fabric delivered  >=  one 64 KiB receive window
+/// ```
+pub(super) async fn stall_writer(
+    net: &NetOracle,
+    host: &Host,
+    sender: &mut impl Sender<Name = ed25519::PublicKey>,
+    peer: &ed25519::PublicKey,
+    payload: Vec<u8>,
+    count: usize,
+) {
+    // The peer counts a batch on submission. The runtime counts bytes only on completion.
+    let name = peer.to_string();
+    let submitted = |metrics: &str| {
+        metric_sum(
+            metrics,
+            "messages_sent_total",
+            &[("peer", &name), ("message", "data_0")],
+        )
+    };
+    let server = host.context();
+    let before = server.encode();
+    let delivered = net.statistics().bytes;
+    for _ in 0..count {
+        assert_eq!(
+            sender.send(Recipients::One(peer.clone()), payload.clone(), false),
+            vec![peer.clone()]
+        );
+    }
+
+    // Competing traffic only increases the upper bound on completed bytes for this peer.
+    while net.statistics().bytes - delivered < 64 * 1024 {
+        reschedule().await;
+    }
+    let after = server.encode();
+    let queued = (submitted(&after) - submitted(&before)) * payload.len() as f64;
+    let completed = metric_sum(&after, "outbound_bandwidth_total", &[])
+        - metric_sum(&before, "outbound_bandwidth_total", &[]);
+    assert!(
+        queued > completed,
+        "submitted {queued} B, completed {completed} B"
+    );
+}
+
+/// Require a failed write on the old connection within 50 ms of the controller
+/// action. Honest peers can still deliver while the close probe runs.
+pub(super) async fn assert_closed_without_peer_payload<P: Array>(
+    ctx: &impl Clock,
+    receiver: &mut channels::Receiver<P>,
+    forbidden: &P,
+    mut closed_rx: oneshot::Receiver<()>,
+    start: SystemTime,
+    label: &str,
+) {
+    let deadline = start + Duration::from_millis(50);
+    loop {
+        select! {
+            msg = receiver.recv() => {
+                let (from, body) = msg.unwrap();
+                if &from == forbidden {
+                    panic!("{label}: peer delivered message after kill/eviction: {body:?}");
+                }
+            },
+            res = &mut closed_rx => {
+                res.unwrap_or_else(|_| panic!("{label}: close probe channel cancelled"));
+                assert!(ctx.current() < deadline, "{label}: connection still open after 50 ms");
+                return;
+            },
+            _ = ctx.sleep_until(deadline) => {
+                panic!("{label}: connection still open after 50 ms");
+            },
+        }
     }
 }

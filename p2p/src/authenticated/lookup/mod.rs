@@ -509,6 +509,8 @@ mod actors;
 mod config;
 mod metrics;
 mod network;
+#[cfg(test)]
+mod tests_multihead;
 mod types;
 
 pub use crate::authenticated::{
@@ -539,7 +541,7 @@ mod tests {
     use commonware_runtime::{
         Clock, IoBuf, IoBufs, Metrics, Network as RNetwork, Quota, Resolver, Runner, Sink, Spawner,
         Stream, Supervisor as _, deterministic,
-        telemetry::metrics::{count_running_tasks, metric_samples},
+        telemetry::metrics::{count_running_tasks, metric_samples, metric_sum},
         tokio,
     };
     use commonware_stream::{
@@ -574,11 +576,11 @@ mod tests {
         One,
     }
 
-    const MAX_MESSAGE_SIZE: u32 = 1_024 * 1_024; // 1MB
+    pub(super) const MAX_MESSAGE_SIZE: u32 = 1_024 * 1_024;
 
     /// Entry every peer runs under the upgrader of [Config::test]: peers named by their Ed25519
     /// keys at SAKE V1 and CUPS V1.
-    type Legacy = cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>>;
+    pub(super) type Legacy = cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>>;
 
     /// Returns the [Legacy] entry, from a handshake configured as [Config::test] configures
     /// every node.
@@ -593,7 +595,9 @@ mod tests {
     }
 
     /// Binds every peer address in `peers` to the [Legacy] entry.
-    fn keyed_peers<R>(peers: R) -> Peers<Legacy, TrackedPeers<Map<ed25519::PublicKey, Address>>>
+    pub(super) fn keyed_peers<R>(
+        peers: R,
+    ) -> Peers<Legacy, TrackedPeers<Map<ed25519::PublicKey, Address>>>
     where
         R: Into<TrackedPeers<Map<ed25519::PublicKey, Address>>>,
     {
@@ -3309,6 +3313,133 @@ mod tests {
             assert!(
                 context.current().duration_since(stalled_at).unwrap() >= Duration::from_millis(50)
             );
+        });
+    }
+
+    /// Runs real authenticated lookup peers on distinct deterministic hosts (same port, unique
+    /// IPs) over the runtime's simulated network with link latency, bandwidth limits, partitions,
+    /// and isolated per-host metrics.
+    #[test_traced]
+    fn test_multihead_simulated_network() {
+        deterministic::Runner::timed(Duration::from_secs(60)).simulate(|context| async move {
+            let ips = [
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
+            ];
+            let addrs: Vec<SocketAddr> = ips.iter().map(|&ip| SocketAddr::new(ip, 8080)).collect();
+            let hosts: Vec<_> = ips.iter().map(|&ip| context.host(ip)).collect();
+
+            // Configure full-mesh links with 20ms latency and a 100 KB/s cap on host 0.
+            let oracle = context.network();
+            let link = deterministic::network::Link::new(Duration::from_millis(20));
+            for &from in &ips {
+                for &to in &ips {
+                    if from != to {
+                        oracle.add_link(from, to, link).unwrap();
+                    }
+                }
+            }
+            oracle.limit_bandwidth(ips[0], Some(100_000), Some(100_000));
+
+            // Start three lookup peers bound to the same port on distinct host IPs.
+            let signers: Vec<_> = (0..3)
+                .map(|i| ed25519::PrivateKey::from_seed(100 + i))
+                .collect();
+            let pks: Vec<_> = signers.iter().map(|s| s.public_key()).collect();
+            let peer_map = Map::from_iter_dedup(
+                pks.iter()
+                    .cloned()
+                    .zip(addrs.iter().copied().map(Address::Symmetric)),
+            );
+
+            let mut senders = Vec::new();
+            let mut receivers = Vec::new();
+            for (i, (host, signer)) in hosts.iter().zip(signers.iter()).enumerate() {
+                let config = Config::test(signer.clone(), addrs[i], MAX_MESSAGE_SIZE);
+                let (mut network, mut peer_oracle) = Network::new(host.context(), config);
+                let (sender, receiver) = network.register(0, Quota::per_second(NZU32!(100)));
+                peer_oracle.track(0, keyed_peers(peer_map.clone()));
+                network.start();
+                senders.push(sender);
+                receivers.push(receiver);
+            }
+
+            // Wait for host 0 and host 1 to establish an authenticated connection.
+            let mut s0 = senders.remove(0);
+            let mut r1 = receivers.remove(1);
+            loop {
+                let _ = s0.send(Recipients::One(pks[1].clone()), b"warmup".as_slice(), false);
+                select! {
+                    msg = r1.recv() => {
+                        let (from, payload) = msg.unwrap();
+                        assert_eq!(from, pks[0]);
+                        assert_eq!(payload.as_ref(), b"warmup");
+                        break;
+                    },
+                    _ = context.sleep(Duration::from_millis(25)) => {},
+                }
+            }
+            // Drain any duplicate warmup frames that were already in flight.
+            loop {
+                select! {
+                    msg = r1.recv() => {
+                        let (from, payload) = msg.unwrap();
+                        assert_eq!(from, pks[0]);
+                        assert_eq!(payload.as_ref(), b"warmup");
+                    },
+                    _ = context.sleep(Duration::from_millis(50)) => break,
+                }
+            }
+
+            // Measure one-way delivery latency and bandwidth pacing (16 KB @ 100 KB/s >= 160ms + 20ms).
+            let payload = vec![7u8; 16_000];
+            let sent_at = context.current();
+            let sent = s0.send(Recipients::One(pks[1].clone()), payload.clone(), false);
+            assert_eq!(sent, vec![pks[1].clone()]);
+            let (from, msg) = r1.recv().await.unwrap();
+            assert_eq!(from, pks[0]);
+            assert_eq!(msg.as_ref(), payload.as_slice());
+            let elapsed = context.current().duration_since(sent_at).unwrap();
+            assert!(
+                elapsed >= Duration::from_millis(180),
+                "expected at least 180ms (160ms tx + 20ms latency), got {elapsed:?}"
+            );
+
+            // Partition host 0 and host 1, verify traffic drops, then heal and verify recovery.
+            oracle.partition(ips[0], ips[1]);
+            context.sleep(Duration::from_millis(50)).await;
+            let _ = s0.send(
+                Recipients::One(pks[1].clone()),
+                b"during-partition".as_slice(),
+                false,
+            );
+            select! {
+                msg = r1.recv() => panic!("unexpected message during partition: {msg:?}"),
+                _ = context.sleep(Duration::from_millis(200)) => {},
+            }
+
+            oracle.heal(ips[0], ips[1]);
+            loop {
+                let _ = s0.send(Recipients::One(pks[1].clone()), b"healed".as_slice(), false);
+                select! {
+                    msg = r1.recv() => {
+                        let (from, payload) = msg.unwrap();
+                        assert_eq!(from, pks[0]);
+                        assert_eq!(payload.as_ref(), b"healed");
+                        break;
+                    },
+                    _ = context.sleep(Duration::from_millis(100)) => {},
+                }
+            }
+
+            // Each active host exports its own socket counters, whichever side dialed.
+            for host in &hosts[..2] {
+                let metrics = host.context().encode();
+                let connections = metric_sum(&metrics, "inbound_connections_total", &[])
+                    + metric_sum(&metrics, "outbound_connections_total", &[]);
+                assert!(connections > 0.0);
+            }
         });
     }
 }
