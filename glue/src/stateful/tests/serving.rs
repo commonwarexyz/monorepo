@@ -34,17 +34,17 @@ use commonware_broadcast::buffered;
 use commonware_codec::FixedSize as _;
 use commonware_consensus::{
     Heightable,
-    marshal::{
-        self,
-        ancestry::Ancestry,
-        core::{Actor as MarshalActor, CommitmentFallback},
-        resolver::p2p as marshal_resolver,
-        standard::{Deferred, Standard},
-    },
     simplex::{
         self,
         config::{ForwardPolicy, SkipPolicy},
         elector::RoundRobin,
+        marshal::{
+            self,
+            ancestry::Ancestry,
+            core::{Actor as MarshalActor, CommitmentFallback},
+            resolver::p2p as marshal_resolver,
+            standard::{Deferred, Standard},
+        },
         mocks::scheme::{self as scheme_mocks, Scheme as MockScheme},
         types::Context,
     },
@@ -454,7 +454,7 @@ pub(super) struct ServingApp<L: Layout> {
 }
 
 impl<L: Layout> Application<Ctx> for ServingApp<L> {
-    type SigningScheme = MockScheme<ed25519::PublicKey>;
+    type Verifier = MockScheme<ed25519::PublicKey>;
     type Context = Context<sha256::Digest, ed25519::PublicKey>;
     type Block = Block;
     type Databases = SlowSet<L>;
@@ -575,11 +575,11 @@ impl<L: Layout> ServingEngine<L> {
 macro_rules! serving_engine {
     ($layout:ty) => {
         impl EngineDefinition for ServingEngine<$layout> {
-            type PublicKey = ed25519::PublicKey;
+            type Name = ed25519::PublicKey;
             type Engine = Handle<()>;
             type State = MockValidatorState<Standard<Block>>;
 
-            fn participants(&self) -> Vec<Self::PublicKey> {
+            fn participants(&self) -> Vec<Self::Name> {
                 self.participants.clone()
             }
 
@@ -615,13 +615,13 @@ macro_rules! serving_engine {
 
             async fn init(
                 &self,
-                ctx: InitContext<'_, Self::PublicKey>,
+                ctx: InitContext<'_, Self::Name>,
             ) -> (Self::Engine, Self::State) {
                 let InitContext {
                     context,
                     index,
                     delayed,
-                    public_key,
+                    name: public_key,
                     oracle,
                     channels,
                     participants: _,
@@ -660,7 +660,7 @@ macro_rules! serving_engine {
                 let resolver = marshal_resolver::init(
                     context.child("marshal_resolver"),
                     marshal_resolver::Config {
-                        public_key: public_key.clone(),
+                        name: public_key.clone(),
                         peer_provider: oracle.manager(),
                         blocker: oracle.control(public_key.clone()),
                         mailbox_size: NZUsize!(100),
@@ -674,7 +674,7 @@ macro_rules! serving_engine {
                 let (broadcast_engine, buffer) = buffered::Engine::new(
                     context.child("broadcast"),
                     buffered::Config {
-                        public_key: public_key.clone(),
+                        name: public_key.clone(),
                         mailbox_size: NZUsize!(100),
                         deque_size: 10,
                         priority: false,
@@ -702,7 +702,7 @@ macro_rules! serving_engine {
                 let genesis_block = <$layout as Layout>::genesis();
                 let startup = context.child("stateful_startup");
                 let mut plan =
-                    SyncPlan::init(startup.child("plan"), partition_prefix.clone()).await;
+                    SyncPlan::init(startup.child("plan"), partition_prefix.clone(), ()).await;
                 let should_state_sync = plan.should_sync(delayed);
                 let state_sync_resumed = plan.floor().is_some();
                 let provider = ConstantProvider::new(scheme.clone());
@@ -873,9 +873,9 @@ macro_rules! serving_engine {
                         replay_buffer: IO_BUFFER_SIZE,
                         write_buffer: IO_BUFFER_SIZE,
                         page_cache,
-                        leader_timeout: Duration::from_secs(1),
+                        leader_timeout: NZDuration!(Duration::from_secs(1)),
                         certification_timeout: Duration::from_secs(2),
-                        timeout_retry: Duration::from_millis(500),
+                        timeout_retry: NZDuration!(Duration::from_millis(500)),
                         view_retention: ViewDelta::new(10),
                         skip: SkipPolicy::Enabled {
                             timeout: Duration::from_secs(5),
@@ -985,10 +985,8 @@ const JOINER: usize = 0;
 fn run<L>(delay: Duration, max_pending_acks: usize, seed: u64, bound: u64) -> Outcome
 where
     L: Layout,
-    ServingEngine<L>: EngineDefinition<
-            PublicKey = ed25519::PublicKey,
-            State = MockValidatorState<Standard<Block>>,
-        >,
+    ServingEngine<L>:
+        EngineDefinition<Name = ed25519::PublicKey, State = MockValidatorState<Standard<Block>>>,
 {
     let log = Log::default();
     let engine = ServingEngine::<L>::new(delay, max_pending_acks, log.clone());

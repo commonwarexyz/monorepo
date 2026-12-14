@@ -7,33 +7,32 @@ use super::{
 use crate::{Operation, Simd};
 use core::arch::x86_64::*;
 
-/// Native x86-64-v3 execution token with 32 byte, eight u32, and four u64 lanes.
+/// Native x86-64-v3 execution token for 256-bit AVX2 vectors.
 ///
-/// Implements only the common [`Simd`] instructions, with 256-bit AVX2 vectors, and has
-/// no instruction profile. [`Simd::execute`] runs [`Operation::portable`] within an AVX2
-/// target-feature scope.
-///
-/// Construction checks AVX2 alone among the x86-64-v3 features. AVX2 implies the SSE
-/// levels the fixed four-word instructions use. Copies preserve the feature guarantee.
-/// No CPU vendor or model is required.
+/// This backend implements only the common [`Simd`] instructions. [`Simd::execute`]
+/// runs [`Operation::portable`] with 32 byte lanes, 16 `u16` lanes, eight `u32` lanes,
+/// or four `u64` lanes.
 #[derive(Clone, Copy, Debug)]
 pub struct NativeX86V3(());
 
 impl NativeX86V3 {
-    /// Returns a token if AVX2 is available.
+    /// Returns a token if AVX2, SSE4.2, and PCLMULQDQ are available.
     ///
     /// With `std`, checks the current CPU and operating system's vector support.
-    /// Without `std`, requires AVX2 to be enabled at compile time.
+    /// Without `std`, requires AVX2 and PCLMULQDQ at compile time. Rust enables
+    /// SSE4.2 with AVX2.
     pub fn new() -> Option<Self> {
         #[cfg(feature = "std")]
-        let supported = std::arch::is_x86_feature_detected!("avx2");
+        let supported = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("sse4.2")
+            && std::arch::is_x86_feature_detected!("pclmulqdq");
         #[cfg(not(feature = "std"))]
-        let supported = cfg!(target_feature = "avx2");
+        let supported = cfg!(target_feature = "avx2") && cfg!(target_feature = "pclmulqdq");
         supported.then_some(Self(()))
     }
 
     #[inline]
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,pclmulqdq")]
     unsafe fn execute_x86_v3<O: Operation<Self>>(self, operation: O) -> O::Output {
         operation.portable(self)
     }
@@ -42,6 +41,8 @@ impl NativeX86V3 {
 const _: () = crate::core::assert_lane_relation::<NativeX86V3>();
 
 impl Simd for NativeX86V3 {
+    impl_polynomial!();
+
     type U32x4 = __m128i;
 
     #[inline]
@@ -99,9 +100,11 @@ impl Simd for NativeX86V3 {
     }
 
     type U8 = __m256i;
+    type U16 = __m256i;
     type U32 = __m256i;
     type U64 = __m256i;
     const U8_LANES: usize = 32;
+    const U16_LANES: usize = 16;
     const U32_LANES: usize = 8;
     const U64_LANES: usize = 4;
 
@@ -416,6 +419,90 @@ impl Simd for NativeX86V3 {
     }
 
     #[inline]
+    fn u16_load(self, input: &[u16]) -> __m256i {
+        assert!(input.len() >= 16);
+        // SAFETY: The token guarantees AVX2 and the slice has 32 readable bytes.
+        // The load accepts unaligned memory.
+        unsafe { _mm256_loadu_si256(input.as_ptr().cast()) }
+    }
+
+    #[inline]
+    fn u16_store(self, value: __m256i, output: &mut [u16]) {
+        assert!(output.len() >= 16);
+        // SAFETY: The token guarantees AVX2 and the slice has 32 writable bytes.
+        // The store accepts unaligned memory.
+        unsafe { _mm256_storeu_si256(output.as_mut_ptr().cast(), value) };
+    }
+
+    #[inline]
+    fn u16_splat(self, value: u16) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_set1_epi16(value as i16) }
+    }
+
+    #[inline]
+    fn u16_add(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_add_epi16(a, b) }
+    }
+
+    #[inline]
+    fn u16_sub(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_sub_epi16(a, b) }
+    }
+
+    #[inline]
+    fn u16_mul(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_mullo_epi16(a, b) }
+    }
+
+    #[inline]
+    fn u16_mul_high(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_mulhi_epu16(a, b) }
+    }
+
+    #[inline]
+    fn u16_mul_add_pairs(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_madd_epi16(a, b) }
+    }
+
+    #[inline]
+    fn u16_min(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_min_epu16(a, b) }
+    }
+
+    #[inline]
+    fn u16_and(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_and_si256(a, b) }
+    }
+
+    #[inline]
+    fn u16_xor(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_xor_si256(a, b) }
+    }
+
+    #[inline]
+    fn u16_shl<const N: u32>(self, value: __m256i) -> __m256i {
+        assert!(N < 16);
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_sll_epi16(value, _mm_cvtsi32_si128(N as i32)) }
+    }
+
+    #[inline]
+    fn u16_shr<const N: u32>(self, value: __m256i) -> __m256i {
+        assert!(N < 16);
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_srl_epi16(value, _mm_cvtsi32_si128(N as i32)) }
+    }
+
+    #[inline]
     fn u32_load(self, input: &[u32]) -> __m256i {
         assert!(input.len() >= 8);
         // SAFETY: The token guarantees AVX2 and the slice has 32 readable bytes.
@@ -500,6 +587,37 @@ impl Simd for NativeX86V3 {
     fn u32_select(self, mask: __m256i, a: __m256i, b: __m256i) -> __m256i {
         // SAFETY: Token construction established AVX2 support.
         unsafe { _mm256_or_si256(_mm256_and_si256(mask, a), _mm256_andnot_si256(mask, b)) }
+    }
+
+    #[inline]
+    fn u32_mul(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_mullo_epi32(a, b) }
+    }
+
+    #[inline]
+    fn u32_mul_even(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_mul_epu32(a, b) }
+    }
+
+    #[inline]
+    fn u32_mul_odd(self, a: __m256i, b: __m256i) -> __m256i {
+        // VPMULUDQ multiplies the low word of each quadword, so shift the odd words down.
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_mul_epu32(_mm256_srli_epi64::<32>(a), _mm256_srli_epi64::<32>(b)) }
+    }
+
+    #[inline]
+    fn u32_min(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_min_epu32(a, b) }
+    }
+
+    #[inline]
+    fn u32_max(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_max_epu32(a, b) }
     }
 
     #[inline]
@@ -670,6 +788,26 @@ impl Simd for NativeX86V3 {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[inline]
+    fn u8_as_u16(self, value: __m256i) -> __m256i {
+        value
+    }
+
+    #[inline]
+    fn u16_as_u8(self, value: __m256i) -> __m256i {
+        value
+    }
+
+    #[inline]
+    fn u16_as_u32(self, value: __m256i) -> __m256i {
+        value
+    }
+
+    #[inline]
+    fn u32_as_u16(self, value: __m256i) -> __m256i {
+        value
     }
 
     #[inline]

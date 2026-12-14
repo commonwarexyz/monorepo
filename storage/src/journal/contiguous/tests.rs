@@ -1065,6 +1065,13 @@ where
     let items = journal.read_many(&[1, 4, 12]).await.unwrap();
     assert_eq!(items, vec![100, 400, 1200]);
 
+    let borrowed = [&1u64, &4, &12];
+    assert_eq!(journal.read_many(&borrowed).await.unwrap(), items);
+    assert_eq!(
+        journal.try_read_many_sync(&borrowed),
+        journal.try_read_many_sync(&[1, 4, 12])
+    );
+
     journal.destroy().await.unwrap();
 }
 
@@ -2034,12 +2041,16 @@ async fn test_prune_waits_for_pending_sync<F, Fut, J>(
     }
     assert!(pending.starts() > 0);
 
+    let entered = pending.entered();
     let prune = journal.prune(3);
     futures::pin_mut!(prune);
-    assert!(
-        prune.as_mut().now_or_never().is_none(),
-        "prune proceeded while the rollover sync was pending"
-    );
+    while pending.entered() == entered {
+        assert!(
+            prune.as_mut().now_or_never().is_none(),
+            "prune proceeded while the rollover sync was pending"
+        );
+        reschedule().await;
+    }
     pending.unblock();
     let (journal, _) = prune.await.unwrap();
     assert_eq!(journal.bounds(), 3..4);

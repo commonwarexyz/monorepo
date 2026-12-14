@@ -1,5 +1,6 @@
 use crate::{Error, IoBufMut, IoBufs};
-use std::{net::SocketAddr, time::Duration};
+use commonware_utils::NZUsize;
+use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader},
     net::{
@@ -113,13 +114,19 @@ impl crate::Stream for Stream {
         self.poisoned = true;
 
         let recv = async {
+            // Read into the buffer's spare capacity, which is exactly `len` bytes, until it is
+            // full. Its length grows only over bytes a read wrote.
             let mut buf = IoBufMut::with_capacity(len);
-            // SAFETY: `len` bytes are written by read_exact below.
-            unsafe { buf.set_len(len) };
-            self.stream
-                .read_exact(buf.as_mut())
-                .await
-                .map_err(|_| Error::RecvFailed)?;
+            while buf.len() < len {
+                let read = self
+                    .stream
+                    .read_buf(&mut buf)
+                    .await
+                    .map_err(|_| Error::RecvFailed)?;
+                if read == 0 {
+                    return Err(Error::RecvFailed);
+                }
+            }
             Ok(IoBufs::from(buf.freeze()))
         };
 
@@ -182,7 +189,7 @@ impl crate::Listener for Listener {
             },
             Stream {
                 read_timeout: self.cfg.read_timeout,
-                stream: BufReader::with_capacity(self.cfg.read_buffer_size, stream),
+                stream: BufReader::with_capacity(self.cfg.read_buffer_size.get(), stream),
                 poisoned: false,
             },
         ))
@@ -230,9 +237,10 @@ pub struct Config {
     write_timeout: Duration,
     /// Size of the read buffer for batching network reads.
     ///
-    /// A larger buffer reduces syscall overhead by reading more data per call,
-    /// but uses more memory per connection. Defaults to 64 KB.
-    read_buffer_size: usize,
+    /// A one-byte buffer disables read-ahead because every nonempty read
+    /// bypasses it. Larger buffers trade memory for fewer syscalls.
+    /// Defaults to 64 KiB.
+    read_buffer_size: NonZeroUsize,
 }
 
 impl Config {
@@ -263,7 +271,7 @@ impl Config {
         self
     }
     /// See [Config]
-    pub const fn with_read_buffer_size(mut self, read_buffer_size: usize) -> Self {
+    pub const fn with_read_buffer_size(mut self, read_buffer_size: NonZeroUsize) -> Self {
         self.read_buffer_size = read_buffer_size;
         self
     }
@@ -290,7 +298,7 @@ impl Config {
         self.write_timeout
     }
     /// See [Config]
-    pub const fn read_buffer_size(&self) -> usize {
+    pub const fn read_buffer_size(&self) -> NonZeroUsize {
         self.read_buffer_size
     }
 }
@@ -303,7 +311,7 @@ impl Default for Config {
             connect_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(60),
             write_timeout: Duration::from_secs(60),
-            read_buffer_size: 64 * 1024, // 64 KB
+            read_buffer_size: NZUsize!(64 * 1024),
         }
     }
 }
@@ -368,7 +376,7 @@ impl crate::Network for Network {
             },
             Stream {
                 read_timeout: self.cfg.read_timeout,
-                stream: BufReader::with_capacity(self.cfg.read_buffer_size, stream),
+                stream: BufReader::with_capacity(self.cfg.read_buffer_size.get(), stream),
                 poisoned: false,
             },
         ))
@@ -383,6 +391,7 @@ mod tests {
         tokio::Runner,
     };
     use commonware_macros::test_group;
+    use commonware_utils::NZUsize;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -510,10 +519,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_unbuffered_mode() {
-        // Set read_buffer_size to 0 to disable buffering
+        // Disable read-ahead on both ends of the connection.
         let network = TokioNetwork::Network::new(
             TokioNetwork::Config::default()
-                .with_read_buffer_size(0)
+                .with_read_buffer_size(NZUsize!(1))
                 .with_read_timeout(Duration::from_secs(5))
                 .with_write_timeout(Duration::from_secs(5)),
         );

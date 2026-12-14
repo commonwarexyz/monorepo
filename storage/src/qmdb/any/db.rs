@@ -11,7 +11,7 @@ use crate::{
         contiguous::{Contiguous, Mutable},
     },
     merkle::{Family, Location, Proof},
-    qmdb::{Error, bitmap::Shared, chain::Commitment, metrics::Metrics},
+    qmdb::{Error, bitmap::Candidates as _, chain::Commitment, metrics::Metrics},
 };
 use commonware_codec::{Codec, CodecShared};
 use commonware_cryptography::Hasher;
@@ -263,7 +263,7 @@ pub struct Db<
     /// - `bitmap.len() == log.size()`.
     /// - For every unpruned location `i`, `bitmap[i] == 1` if and only if `index` maps a
     ///   key to `i` or `i` is the last commit.
-    pub(crate) bitmap: Arc<Shared<N>>,
+    pub(crate) bitmap: bitmap::Prunable<N>,
 
     /// Metrics for this database.
     pub(crate) metrics: Metrics<E>,
@@ -395,6 +395,72 @@ where
         self.get_many_map(keys, |data, _| data.into_value()).await
     }
 
+    /// Return a future that reads the storage holding the applied operations of `keys` into
+    /// the page cache, so later reads of those keys can avoid storage I/O.
+    ///
+    /// The keys are looked up in the index before this returns, and every operation the index
+    /// holds for a key's translated key is read. Keys absent from the index are skipped, but an
+    /// absent key whose translated key collides with an indexed key's causes that key's
+    /// operations to be read. Unapplied batches are ignored.
+    ///
+    /// Only the keys' own operations are read. The neighbor an ordered index reads when a key is
+    /// created or deleted is not, and [Self::prefetch_floor] warms the operations read by raising
+    /// the inactivity floor.
+    ///
+    /// The future does not borrow the database, so it can run alongside any database operation,
+    /// and it can be dropped at any point. Prefetching is best effort. Failures are logged.
+    /// A prefetch may hold backing blobs open before it is first polled. Finish or drop
+    /// outstanding prefetches before reopening the same database.
+    ///
+    /// With the built-in [fixed](crate::journal::contiguous::fixed) and
+    /// [variable](crate::journal::contiguous::variable) journals, each call to `prefetch`,
+    /// `prefetch_floor`, or `prefetch_neighbors` gets its own page budget, even for the same
+    /// block. Warmed pages are not pinned. Together the calls can warm more pages than Main
+    /// holds, evicting each other's pages before they are read and potentially costing more
+    /// reads than skipping prefetch.
+    /// Warmed pages can also displace Main residents not read since the eviction sweep last
+    /// passed them, so prefetching many cold keys evicts the existing working set faster than
+    /// reading them on demand would.
+    pub fn prefetch<Q: Borrow<U::Key>>(
+        &self,
+        keys: &[Q],
+    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S, Q> {
+        let mut positions = Vec::with_capacity(keys.len());
+        self.index
+            .get_many(keys.iter().map(Borrow::borrow), |_, &loc| {
+                positions.push(*loc)
+            });
+        positions.sort_unstable();
+        positions.dedup();
+        self.log.prefetch(&positions)
+    }
+
+    /// Return a future that reads the first `candidates` active operations at or above the
+    /// inactivity floor into the page cache, so a later batch can raise the floor without
+    /// storage I/O.
+    ///
+    /// A batch raises the floor by reading active operations in location order from the floor of
+    /// the state it builds on, up to the `entries` of its policy's
+    /// [Limits](crate::qmdb::floor::Limits). It passes the operations its own writes supersede
+    /// without counting them, so its walk spans at most its entries plus the keys it updates or
+    /// deletes. The next batch continues where that one stopped, so warming that span for a batch
+    /// and for the batch after it covers both. Otherwise behaves like [Self::prefetch].
+    pub fn prefetch_floor(
+        &self,
+        candidates: usize,
+    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S> {
+        let candidates = candidates.min(self.active_keys);
+        let mut locations = Vec::with_capacity(candidates);
+        (&self.bitmap).fill(
+            self.inactivity_floor_loc,
+            *self.log.size(),
+            candidates,
+            &mut locations,
+        );
+        let positions: Vec<u64> = locations.iter().map(|loc| **loc).collect();
+        self.log.prefetch(&positions)
+    }
+
     /// Like [`Self::get_many`] but maps each matched update through `map`, which takes the
     /// update by value along with the committed location it was read from. A key repeated in
     /// `keys` receives a clone of its update in every slot but the last.
@@ -455,7 +521,7 @@ where
     /// Prune the bitmap to `prune_loc`, rounded down to a chunk boundary. Skips the
     /// inactivity-floor check.
     pub(crate) fn prune_bitmap(&mut self, prune_loc: Location<F>) {
-        self.bitmap.write().prune_to_bit(*prune_loc);
+        self.bitmap.prune_to_bit(*prune_loc);
     }
 
     /// Prune the operations log to `prune_loc`. Does not touch the bitmap.
@@ -569,7 +635,7 @@ where
             .await
     }
 
-    /// Returns a [Db] initialized from `log`. `shared_bitmap = None` allocates a fresh bitmap;
+    /// Returns a [Db] initialized from `log`. `bitmap = None` allocates a fresh bitmap;
     /// `Some(b)` adopts a pre-allocated bitmap (used by `current::Db`, which sizes pruned chunks
     /// from grafted metadata). `init_concurrency` is the index build's task budget (see
     /// [crate::qmdb::any::Config::init_concurrency]).
@@ -583,7 +649,7 @@ where
         context: E,
         mut index: I,
         log: AuthenticatedLog<F, E, C, H, S>,
-        shared_bitmap: Option<Arc<Shared<N>>>,
+        bitmap: Option<bitmap::Prunable<N>>,
         init_concurrency: NonZeroUsize,
         init_buffer: NonZeroUsize,
         cache_size: Option<NonZeroUsize>,
@@ -628,7 +694,7 @@ where
             inactivity_floor_loc,
             active_keys,
             &activity,
-            shared_bitmap,
+            bitmap,
             metrics,
         )
     }
@@ -642,37 +708,34 @@ where
         inactivity_floor_loc: Location<F>,
         active_keys: usize,
         activity: &bitmap::BitMap,
-        shared_bitmap: Option<Arc<Shared<N>>>,
+        bitmap: Option<bitmap::Prunable<N>>,
         metrics: Metrics<E>,
     ) -> Result<Self, crate::qmdb::Error<F>> {
         // Seed the bitmap so its pruned prefix matches the retained log boundary. Bits in
         // [pruned_bits, bounds.start) correspond to pruned operations and remain 0.
-        let bitmap = shared_bitmap.unwrap_or_else(|| {
+        let mut bitmap = bitmap.unwrap_or_else(|| {
             let pruned_chunks =
                 (log.bounds().start / bitmap::Prunable::<N>::CHUNK_SIZE_BITS) as usize;
-            let bm = bitmap::Prunable::<N>::new_with_pruned_chunks(pruned_chunks)
-                .expect("pruned chunk count fits in u64 bits");
-            Arc::new(Shared::new(bm))
+            bitmap::Prunable::<N>::new_with_pruned_chunks(pruned_chunks)
+                .expect("pruned chunk count fits in u64 bits")
         });
 
+        // A caller-supplied bitmap must be pruned to a chunk boundary at or below the inactivity
+        // floor. Anything past it would make `extend_to` silently leave gaps.
+        assert!(
+            bitmap.pruned_bits() <= *inactivity_floor_loc,
+            "bitmap pruned_bits {} exceeds inactivity_floor_loc {}",
+            bitmap.pruned_bits(),
+            *inactivity_floor_loc,
+        );
+
         // Extend the bitmap up to the inactivity floor (zero-fill), then append the replayed
-        // suffix, all under a single lock acquisition.
-        {
-            // A caller-supplied bitmap must be pruned to a chunk boundary at or below the
-            // inactivity floor. Anything past it would make `extend_to` silently leave gaps.
-            let mut guard = bitmap.write();
-            assert!(
-                guard.pruned_bits() <= *inactivity_floor_loc,
-                "shared_bitmap pruned_bits {} exceeds inactivity_floor_loc {}",
-                guard.pruned_bits(),
-                *inactivity_floor_loc,
-            );
-            guard.extend_to(*inactivity_floor_loc);
-            guard.extend_from_bitmap(activity);
-        }
+        // suffix.
+        bitmap.extend_to(*inactivity_floor_loc);
+        bitmap.extend_from_bitmap(activity);
 
         // The bitmap must have exactly one bit per retained log location.
-        if bitmap::Readable::<N>::len(bitmap.as_ref()) != log.size() {
+        if bitmap.len() != log.size() {
             return Err(crate::qmdb::Error::DataCorrupted(
                 "bitmap length diverged from log size during init",
             ));
@@ -718,10 +781,13 @@ where
     ///
     /// Awaiting the returned [Handle] provides the same durability guarantee as [Self::commit].
     /// Also makes a best-effort attempt to bound the recovery needed on startup. Use
-    /// [Self::sync] to guarantee none is needed. A new sync waits for the prior sync before
-    /// starting. Failures of the deferred durability work surface on the returned handle. A
-    /// failed data sync also fails the next durability operation. A failed recovery-watermark
-    /// sync is not observed by [Self::commit]. It resurfaces on the next [Self::sync].
+    /// [Self::sync] to guarantee none is needed. A new call waits for the current tail's prior
+    /// data sync (and offsets sync for variable journals) before starting its own (joining any
+    /// pending rollover on the returned handle), and for the prior watermark sync only if it
+    /// starts a new one. Failures of the deferred durability work surface on the returned handle.
+    /// A failed data sync also fails the next durability operation. A failed offsets or
+    /// recovery-watermark sync is not observed by [Self::commit] and resurfaces on the next
+    /// [Self::sync].
     #[tracing::instrument(
         name = "qmdb.any.db.start_sync",
         level = "info",

@@ -15,6 +15,7 @@ use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use commonware_utils::{futures::try_join_all, range::contains_cyclic};
 use core::{
+    borrow::Borrow,
     future::Future,
     mem,
     ops::{
@@ -187,6 +188,37 @@ where
         self.get_with_loc(key)
             .await
             .map(|res| res.map(|(data, _)| (data.value, data.next_key)))
+    }
+
+    /// Return a future that reads into the page cache the applied operations a batch reads to
+    /// link the keys it creates or deletes into the key order: those of the translated key
+    /// before each of `writes` absent from the index, and before each of `deletes`.
+    ///
+    /// A key's predecessor is in its own translated key or the one before it, and
+    /// [Self::prefetch] of the batch's keys warms the former, so a batch that creates or deletes
+    /// keys needs both. Lookups are candidate-based: a write whose translated key collides with
+    /// an indexed key's is taken for an update, and nothing is read for it. Predecessors are found
+    /// in the applied state, so keys that unapplied batches create or delete are not considered.
+    ///
+    /// Otherwise behaves like [Self::prefetch].
+    pub fn prefetch_neighbors<W: Borrow<K>, D: Borrow<K>>(
+        &self,
+        writes: &[W],
+        deletes: &[D],
+    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, K, V, C, I, H, N, S, W, D> {
+        let creates = writes
+            .iter()
+            .map(Borrow::borrow)
+            .filter(|key| self.index.get(key.as_ref()).next().is_none());
+        let mut positions = Vec::new();
+        for key in creates.chain(deletes.iter().map(Borrow::borrow)) {
+            if let Some((locs, _)) = self.index.prev_translated_key(key.as_ref()) {
+                positions.extend(locs.map(|loc| **loc));
+            }
+        }
+        positions.sort_unstable();
+        positions.dedup();
+        self.log.prefetch(&positions)
     }
 
     /// Streams active (key, value) pairs in ascending key order within `range`. Read errors are
@@ -1256,7 +1288,7 @@ mod test {
                         assert!(
                             parent_diff
                                 .iter()
-                                .any(|(key, entry)| key == &parent_key && entry.value().is_some())
+                                .any(|(key, entry)| key == &parent_key && entry.loc().is_some())
                         );
                         let (committed_index, &committed_only) = base_keys
                             .iter()
@@ -1313,7 +1345,7 @@ mod test {
 
                         let child_key = layered_neighbor_key(45);
                         let child = parent
-                            .new_batch::<Sha256>()
+                            .new_batch()
                             .write(layered_neighbor_key(48), None)
                             .write(parent_key, None)
                             .write(layered_neighbor_key(40), None)
@@ -1333,7 +1365,7 @@ mod test {
                         assert_neighbors!(child, &child_active, &queries, "child merkleized", &db);
 
                         let grandchild = child
-                            .new_batch::<Sha256>()
+                            .new_batch()
                             .write(child_key, None)
                             .write(parent_key, Some(Sha256::fill(5)))
                             .write(layered_neighbor_key(44), Some(Sha256::fill(6)));
@@ -1974,7 +2006,10 @@ mod test {
             Ok(item)
         }
 
-        async fn read_many(&self, positions: &[u64]) -> Result<Vec<Self::Item>, JournalError> {
+        async fn read_many(
+            &self,
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
+        ) -> Result<Vec<Self::Item>, JournalError> {
             self.inner.read_many(positions).await
         }
 
@@ -1982,8 +2017,18 @@ mod test {
             self.inner.try_read_sync(position)
         }
 
-        fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<Self::Item>> {
+        fn try_read_many_sync(
+            &self,
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
+        ) -> Vec<Option<Self::Item>> {
             self.inner.try_read_many_sync(positions)
+        }
+
+        fn prefetch(
+            &self,
+            positions: &[u64],
+        ) -> impl Future<Output = ()> + Send + 'static + use<C> {
+            self.inner.prefetch(positions)
         }
 
         async fn replay(

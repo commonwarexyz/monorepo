@@ -241,15 +241,15 @@ pub(crate) mod test {
                 .await
                 .unwrap();
             assert_eq!(overridden.root(), explicit.root());
-            let child = staged.new_batch::<Sha256>().merkleize(&db).await.unwrap();
+            let child = staged.new_batch().merkleize(&db).await.unwrap();
             let sibling = staged
-                .new_batch::<Sha256>()
+                .new_batch()
                 .with_metadata(metadata)
                 .with_metadata(None);
             let sibling = sibling.merkleize(&db).await.unwrap();
             assert_eq!(child.root(), sibling.root());
             let (cleared, _) = staged
-                .new_batch::<Sha256>()
+                .new_batch()
                 .with_metadata(metadata)
                 .stage(&[&key], &db)
                 .await
@@ -539,12 +539,12 @@ pub(crate) mod test {
                     .await
                     .unwrap();
                 let parent = grandparent
-                    .new_batch::<Sha256>()
+                    .new_batch()
                     .write(Digest::random(&mut rng), Some(Digest::random(&mut rng)))
                     .merkleize(&db)
                     .await
                     .unwrap();
-                let mut abandoned = parent.new_batch::<Sha256>();
+                let mut abandoned = parent.new_batch();
                 for _ in 0..4200 {
                     abandoned =
                         abandoned.write(Digest::random(&mut rng), Some(Digest::random(&mut rng)));
@@ -1051,10 +1051,10 @@ pub(crate) mod test {
 
         fn read_many(
             &self,
-            positions: &[u64],
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
         ) -> impl Future<Output = Result<Vec<Self::Item>, JournalError>> + Send {
             ready(Err(JournalError::ItemPruned(
-                positions.first().copied().unwrap_or_default(),
+                positions.first().map_or(0, |pos| *pos.borrow()),
             )))
         }
 
@@ -1062,8 +1062,18 @@ pub(crate) mod test {
             None
         }
 
-        fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<Self::Item>> {
+        fn try_read_many_sync(
+            &self,
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
+        ) -> Vec<Option<Self::Item>> {
             positions.iter().map(|_| None).collect()
+        }
+
+        fn prefetch(
+            &self,
+            positions: &[u64],
+        ) -> impl Future<Output = ()> + Send + 'static + use<C> {
+            self.0.prefetch(positions)
         }
 
         fn replay(
@@ -1247,7 +1257,7 @@ pub(crate) mod test {
             std::sync::Arc<
                 crate::qmdb::any::batch::MerkleizedBatch<
                     mmr::Family,
-                    Digest,
+                    Sha256,
                     crate::qmdb::any::operation::update::Unordered<Digest, FixedEncoding<Digest>>,
                     Sequential,
                 >,
@@ -1295,7 +1305,7 @@ pub(crate) mod test {
                 for d in 0..depth {
                     let mut p = chain
                         .last()
-                        .map_or_else(|| db.new_batch(), |l| l.new_batch::<Sha256>());
+                        .map_or_else(|| db.new_batch(), |l| l.new_batch());
                     for (k, v) in make(900 + d) {
                         p = p.write(k, v);
                     }
@@ -1306,7 +1316,7 @@ pub(crate) mod test {
                 let new_batch = || {
                     chain
                         .last()
-                        .map_or_else(|| db.new_batch(), |p| p.new_batch::<Sha256>())
+                        .map_or_else(|| db.new_batch(), |p| p.new_batch())
                 };
 
                 // Normal path.

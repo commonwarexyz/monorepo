@@ -14,6 +14,35 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
+use core::{
+    fmt::{Display, Write},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+// The monorepo compiles `WIP` items by default and marks its builds as requiring a stability cfg
+// (see `.cargo/config.toml`). Flags that replace the configured ones would silently skip `WIP`
+// code, so a marked build that selects no level is rejected.
+#[cfg(all(
+    commonware_stability_required,
+    not(any(
+        commonware_stability_WIP,
+        commonware_stability_ALPHA,
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    ))
+))]
+compile_error!(concat!(
+    "a stability cfg must be set when building in the monorepo\n",
+    "\n",
+    "RUSTFLAGS, RUSTDOCFLAGS or target rustflags replaced the flags in `.cargo/config.toml`.\n",
+    "Add one of these to the flags you set:\n",
+    "  --cfg commonware_stability_WIP    compiles everything (the default here)\n",
+    "  --cfg commonware_stability_ALPHA  compiles what consumers get",
+));
+
 /// Heap-allocate an async function's state machine.
 ///
 /// An async function's future embeds every nested future and all locals held
@@ -226,6 +255,10 @@ pub use commonware_macros_impl::select_loop;
 /// When building with `RUSTFLAGS="--cfg commonware_stability_X"`, items with stability
 /// less than X are excluded. Unmarked items are always included.
 ///
+/// `ALPHA` is the default level: a build that sets no stability cfg compiles every item
+/// marked `ALPHA` or higher. `WIP` items are the exception. They are compiled only when
+/// `commonware_stability_WIP` is set (and no other level is).
+///
 /// See [commonware README](https://github.com/commonwarexyz/monorepo#stability) for stability level definitions.
 ///
 /// # Example
@@ -234,6 +267,9 @@ pub use commonware_macros_impl::select_loop;
 ///
 /// #[stability(BETA)]  // excluded at GAMMA, DELTA, EPSILON
 /// pub struct StableApi { }
+///
+/// #[stability(WIP)]  // excluded unless commonware_stability_WIP is set
+/// pub struct UnreleasedApi { }
 /// ```
 ///
 /// # Limitation: `#[macro_export]` macros
@@ -253,11 +289,31 @@ pub use commonware_macros_impl::select_loop;
 /// #[macro_export]
 /// macro_rules! my_macro { ... }
 /// ```
+///
+/// `WIP` is additive, so its manual form also requires the `WIP` cfg:
+/// ```rust,ignore
+/// #[cfg(all(
+///     commonware_stability_WIP,
+///     not(any(
+///         commonware_stability_ALPHA,
+///         commonware_stability_BETA,
+///         commonware_stability_GAMMA,
+///         commonware_stability_DELTA,
+///         commonware_stability_EPSILON,
+///         commonware_stability_RESERVED
+///     ))
+/// ))] // WIP
+/// #[macro_export]
+/// macro_rules! my_wip_macro { ... }
+/// ```
 pub use commonware_macros_impl::stability;
 /// Marks a module with a stability level.
 ///
 /// When building with `RUSTFLAGS="--cfg commonware_stability_N"`, modules with stability
 /// less than N are excluded.
+///
+/// `WIP` modules are compiled only when `commonware_stability_WIP` is set (and no other level
+/// is). See [macro@stability].
 ///
 /// # Example
 /// ```rust,ignore
@@ -270,6 +326,9 @@ pub use commonware_macros_impl::stability_mod;
 ///
 /// When building with `RUSTFLAGS="--cfg commonware_stability_N"`, items with stability
 /// less than N are excluded.
+///
+/// `WIP` items are compiled only when `commonware_stability_WIP` is set (and no other level
+/// is). See [macro@stability].
 ///
 /// # Example
 /// ```rust,ignore
@@ -317,7 +376,8 @@ pub use commonware_macros_impl::test_async;
 ///
 /// # Note
 ///
-/// This macro requires the resolution of the `commonware-runtime`, `tracing`, and `tracing_subscriber` crates.
+/// The test subscriber is scoped to the current thread. This macro requires the resolution of the
+/// `commonware-runtime`, `tracing`, and `tracing_subscriber` crates.
 ///
 /// # Example
 /// ```rust,ignore
@@ -352,6 +412,8 @@ pub use commonware_macros_impl::test_group;
 /// over the macro argument, enabling per-module filtering (e.g.,
 /// `RUST_LOG=commonware_consensus=trace,warn`).
 ///
+/// The test subscriber is scoped to the current thread.
+///
 /// This macro is powered by the [tracing](https://docs.rs/tracing) and
 /// [tracing-subscriber](https://docs.rs/tracing-subscriber) crates.
 ///
@@ -368,6 +430,41 @@ pub use commonware_macros_impl::test_group;
 /// }
 /// ```
 pub use commonware_macros_impl::test_traced;
+
+/// Retains one silent, `LevelFilter::OFF` tracing dispatcher for process lifetime.
+///
+/// `tracing-core` takes an unlocked single-dispatcher fast path (`Rebuilder::JustOne`) while at
+/// most one dispatcher is registered, consulting the registering thread's default subscriber. When
+/// that sole dispatcher is thread-scoped (`with_default`), another thread reaching a callsite first
+/// resolves `NoSubscriber` and caches `Interest::never()` process-wide. Retaining one permanent
+/// `OFF` dispatcher keeps `MAX_LEVEL` at `OFF` until the first test dispatcher registers as the
+/// second live dispatcher, disabling the fast path without consuming the global default slot.
+#[doc(hidden)]
+pub fn __init_test_tracing<T>(make: impl FnOnce() -> T) {
+    static INITIALIZED: AtomicBool = AtomicBool::new(false);
+    if !INITIALIZED.load(Ordering::Acquire) {
+        let guard = make();
+        if !INITIALIZED.swap(true, Ordering::AcqRel) {
+            core::mem::forget(guard);
+        }
+    }
+}
+
+/// Returns `true` if a formatted `EnvFilter` contains any dynamic span or field directive.
+#[doc(hidden)]
+pub fn __has_span_directive(filter: &impl Display) -> bool {
+    struct Scan(bool);
+    impl Write for Scan {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            self.0 |= s.contains('[');
+            Ok(())
+        }
+    }
+
+    let mut scan = Scan(false);
+    let _ = write!(scan, "{filter}");
+    scan.0
+}
 
 #[doc(hidden)]
 #[cfg(feature = "std")]

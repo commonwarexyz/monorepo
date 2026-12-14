@@ -1,0 +1,5855 @@
+{
+  "runs": [
+    {
+      "suite": "dev",
+      "machine": "linux",
+      "description": "AMD EPYC 9R45, Debian GNU/Linux 13 (trixie), Linux 7.2.13",
+      "date": "2026-12-05",
+      "samples": 10,
+      "baseline": "mimalloc",
+      "allocators": [
+        "system",
+        "bcmalloc",
+        "mimalloc",
+        "jemalloc",
+        "snmalloc"
+      ],
+      "workloads": [
+        {
+          "group": "pair",
+          "name": "pair 16 B",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 565.6,
+                  "lo": 564.6,
+                  "hi": 567.3,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 406.7,
+                  "lo": 406.3,
+                  "hi": 407.0,
+                  "peak_mib": 2.7
+                },
+                "mimalloc": {
+                  "median": 443.5,
+                  "lo": 443.3,
+                  "hi": 444.2,
+                  "peak_mib": 4.3
+                },
+                "snmalloc": {
+                  "median": 493.5,
+                  "lo": 493.1,
+                  "hi": 494.1,
+                  "peak_mib": 3.8
+                },
+                "system": {
+                  "median": 248.4,
+                  "lo": 243.3,
+                  "hi": 248.9,
+                  "peak_mib": 2.7
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 564.6,
+                  "lo": 563.1,
+                  "hi": 566.2,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 406.5,
+                  "lo": 406.3,
+                  "hi": 406.8,
+                  "peak_mib": 2.7
+                },
+                "mimalloc": {
+                  "median": 444.0,
+                  "lo": 443.5,
+                  "hi": 444.3,
+                  "peak_mib": 4.3
+                },
+                "snmalloc": {
+                  "median": 493.1,
+                  "lo": 492.6,
+                  "hi": 494.0,
+                  "peak_mib": 3.8
+                },
+                "system": {
+                  "median": 249.2,
+                  "lo": 244.1,
+                  "hi": 249.6,
+                  "peak_mib": 2.7
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "pair",
+          "name": "pair 64 B",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 568.4,
+                  "lo": 560.4,
+                  "hi": 571.3,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 369.8,
+                  "lo": 369.5,
+                  "hi": 395.2,
+                  "peak_mib": 2.7
+                },
+                "mimalloc": {
+                  "median": 386.1,
+                  "lo": 370.8,
+                  "hi": 388.0,
+                  "peak_mib": 4.3
+                },
+                "snmalloc": {
+                  "median": 471.1,
+                  "lo": 468.2,
+                  "hi": 472.8,
+                  "peak_mib": 3.8
+                },
+                "system": {
+                  "median": 248.7,
+                  "lo": 248.4,
+                  "hi": 249.2,
+                  "peak_mib": 2.7
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 563.1,
+                  "lo": 555.7,
+                  "hi": 567.5,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 369.9,
+                  "lo": 369.6,
+                  "hi": 401.8,
+                  "peak_mib": 2.7
+                },
+                "mimalloc": {
+                  "median": 388.3,
+                  "lo": 371.7,
+                  "hi": 390.3,
+                  "peak_mib": 4.3
+                },
+                "snmalloc": {
+                  "median": 471.3,
+                  "lo": 469.9,
+                  "hi": 473.2,
+                  "peak_mib": 3.8
+                },
+                "system": {
+                  "median": 249.2,
+                  "lo": 248.9,
+                  "hi": 249.4,
+                  "peak_mib": 2.7
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "pair",
+          "name": "pair 256 B",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 501.9,
+                  "lo": 500.8,
+                  "hi": 506.2,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 381.8,
+                  "lo": 380.0,
+                  "hi": 391.2,
+                  "peak_mib": 2.7
+                },
+                "mimalloc": {
+                  "median": 315.8,
+                  "lo": 310.3,
+                  "hi": 319.8,
+                  "peak_mib": 4.3
+                },
+                "snmalloc": {
+                  "median": 416.2,
+                  "lo": 412.6,
+                  "hi": 417.0,
+                  "peak_mib": 3.8
+                },
+                "system": {
+                  "median": 247.7,
+                  "lo": 247.4,
+                  "hi": 248.1,
+                  "peak_mib": 2.7
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 569.8,
+                  "lo": 501.8,
+                  "hi": 573.1,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 382.7,
+                  "lo": 379.9,
+                  "hi": 392.5,
+                  "peak_mib": 2.7
+                },
+                "mimalloc": {
+                  "median": 314.2,
+                  "lo": 309.5,
+                  "hi": 332.7,
+                  "peak_mib": 4.3
+                },
+                "snmalloc": {
+                  "median": 413.4,
+                  "lo": 409.3,
+                  "hi": 416.2,
+                  "peak_mib": 3.8
+                },
+                "system": {
+                  "median": 247.9,
+                  "lo": 247.6,
+                  "hi": 248.3,
+                  "peak_mib": 2.7
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "pair",
+          "name": "pair 1 KiB",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 551.8,
+                  "lo": 550.5,
+                  "hi": 553.3,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 318.6,
+                  "lo": 314.0,
+                  "hi": 330.8,
+                  "peak_mib": 2.7
+                },
+                "mimalloc": {
+                  "median": 313.1,
+                  "lo": 304.6,
+                  "hi": 314.3,
+                  "peak_mib": 4.3
+                },
+                "snmalloc": {
+                  "median": 410.1,
+                  "lo": 391.6,
+                  "hi": 412.2,
+                  "peak_mib": 3.8
+                },
+                "system": {
+                  "median": 247.6,
+                  "lo": 247.3,
+                  "hi": 248.0,
+                  "peak_mib": 2.7
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 549.7,
+                  "lo": 548.8,
+                  "hi": 551.9,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 318.9,
+                  "lo": 313.6,
+                  "hi": 330.0,
+                  "peak_mib": 2.7
+                },
+                "mimalloc": {
+                  "median": 318.9,
+                  "lo": 307.3,
+                  "hi": 319.3,
+                  "peak_mib": 4.3
+                },
+                "snmalloc": {
+                  "median": 396.2,
+                  "lo": 356.9,
+                  "hi": 413.6,
+                  "peak_mib": 3.8
+                },
+                "system": {
+                  "median": 247.9,
+                  "lo": 247.7,
+                  "hi": 248.2,
+                  "peak_mib": 2.7
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "pair",
+          "name": "pair 4 KiB",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 573.0,
+                  "lo": 571.8,
+                  "hi": 575.0,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 243.4,
+                  "lo": 241.5,
+                  "hi": 253.9,
+                  "peak_mib": 2.7
+                },
+                "mimalloc": {
+                  "median": 97.12,
+                  "lo": 97.07,
+                  "hi": 97.22,
+                  "peak_mib": 4.3
+                },
+                "snmalloc": {
+                  "median": 289.7,
+                  "lo": 254.2,
+                  "hi": 295.6,
+                  "peak_mib": 3.8
+                },
+                "system": {
+                  "median": 85.13,
+                  "lo": 85.02,
+                  "hi": 85.26,
+                  "peak_mib": 2.7
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 574.2,
+                  "lo": 564.5,
+                  "hi": 575.6,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 243.6,
+                  "lo": 241.3,
+                  "hi": 254.5,
+                  "peak_mib": 2.7
+                },
+                "mimalloc": {
+                  "median": 97.13,
+                  "lo": 97.09,
+                  "hi": 97.24,
+                  "peak_mib": 4.3
+                },
+                "snmalloc": {
+                  "median": 271.8,
+                  "lo": 248.2,
+                  "hi": 283.8,
+                  "peak_mib": 3.8
+                },
+                "system": {
+                  "median": 85.2,
+                  "lo": 85.13,
+                  "hi": 85.34,
+                  "peak_mib": 2.7
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "pair",
+          "name": "pair 16 KiB",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 406.9,
+                  "lo": 405.0,
+                  "hi": 407.5,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 80.96,
+                  "lo": 78.9,
+                  "hi": 81.99,
+                  "peak_mib": 2.7
+                },
+                "mimalloc": {
+                  "median": 73.49,
+                  "lo": 73.11,
+                  "hi": 73.53,
+                  "peak_mib": 4.3
+                },
+                "snmalloc": {
+                  "median": 296.1,
+                  "lo": 287.7,
+                  "hi": 296.8,
+                  "peak_mib": 3.8
+                },
+                "system": {
+                  "median": 84.16,
+                  "lo": 81.72,
+                  "hi": 84.28,
+                  "peak_mib": 2.7
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 405.0,
+                  "lo": 400.7,
+                  "hi": 407.1,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 81.06,
+                  "lo": 78.89,
+                  "hi": 81.99,
+                  "peak_mib": 2.7
+                },
+                "mimalloc": {
+                  "median": 73.47,
+                  "lo": 73.35,
+                  "hi": 73.58,
+                  "peak_mib": 4.3
+                },
+                "snmalloc": {
+                  "median": 292.6,
+                  "lo": 274.7,
+                  "hi": 297.0,
+                  "peak_mib": 3.8
+                },
+                "system": {
+                  "median": 84.32,
+                  "lo": 84.16,
+                  "hi": 84.4,
+                  "peak_mib": 2.7
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "pair",
+          "name": "pair 64 KiB",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 406.9,
+                  "lo": 402.5,
+                  "hi": 408.2,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 6.066,
+                  "lo": 6.014,
+                  "hi": 6.087,
+                  "peak_mib": 2.7
+                },
+                "mimalloc": {
+                  "median": 73.47,
+                  "lo": 73.43,
+                  "hi": 73.52,
+                  "peak_mib": 4.4
+                },
+                "snmalloc": {
+                  "median": 284.5,
+                  "lo": 279.0,
+                  "hi": 285.8,
+                  "peak_mib": 3.8
+                },
+                "system": {
+                  "median": 82.9,
+                  "lo": 81.66,
+                  "hi": 83.02,
+                  "peak_mib": 2.7
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 406.3,
+                  "lo": 390.9,
+                  "hi": 406.9,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 6.07,
+                  "lo": 6.008,
+                  "hi": 6.093,
+                  "peak_mib": 2.7
+                },
+                "mimalloc": {
+                  "median": 73.52,
+                  "lo": 73.44,
+                  "hi": 73.58,
+                  "peak_mib": 4.4
+                },
+                "snmalloc": {
+                  "median": 284.0,
+                  "lo": 282.2,
+                  "hi": 286.4,
+                  "peak_mib": 3.8
+                },
+                "system": {
+                  "median": 83.02,
+                  "lo": 81.72,
+                  "hi": 83.14,
+                  "peak_mib": 2.7
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "pair",
+          "name": "pair 256 KiB",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 233.8,
+                  "lo": 231.9,
+                  "hi": 234.0,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 5.861,
+                  "lo": 5.821,
+                  "hi": 5.887,
+                  "peak_mib": 2.7
+                },
+                "mimalloc": {
+                  "median": 73.37,
+                  "lo": 72.75,
+                  "hi": 73.42,
+                  "peak_mib": 4.3
+                },
+                "snmalloc": {
+                  "median": 30.04,
+                  "lo": 30.0,
+                  "hi": 30.07,
+                  "peak_mib": 3.8
+                },
+                "system": {
+                  "median": 86.63,
+                  "lo": 83.95,
+                  "hi": 86.73,
+                  "peak_mib": 2.7
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 235.2,
+                  "lo": 233.8,
+                  "hi": 235.7,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 5.875,
+                  "lo": 5.828,
+                  "hi": 5.913,
+                  "peak_mib": 2.7
+                },
+                "mimalloc": {
+                  "median": 73.51,
+                  "lo": 72.86,
+                  "hi": 73.56,
+                  "peak_mib": 4.3
+                },
+                "snmalloc": {
+                  "median": 30.05,
+                  "lo": 30.02,
+                  "hi": 30.08,
+                  "peak_mib": 3.8
+                },
+                "system": {
+                  "median": 86.81,
+                  "lo": 86.48,
+                  "hi": 86.92,
+                  "peak_mib": 2.7
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "pair",
+          "name": "pair 1 MiB",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 225.4,
+                  "lo": 221.4,
+                  "hi": 226.6,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 6.09,
+                  "lo": 6.044,
+                  "hi": 6.104,
+                  "peak_mib": 2.7
+                },
+                "mimalloc": {
+                  "median": 2.65,
+                  "lo": 2.639,
+                  "hi": 2.712,
+                  "peak_mib": 4.3
+                },
+                "snmalloc": {
+                  "median": 14.3,
+                  "lo": 14.28,
+                  "hi": 14.32,
+                  "peak_mib": 3.85
+                },
+                "system": {
+                  "median": 85.85,
+                  "lo": 85.14,
+                  "hi": 86.65,
+                  "peak_mib": 2.7
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 235.5,
+                  "lo": 230.7,
+                  "hi": 235.8,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 6.086,
+                  "lo": 6.044,
+                  "hi": 6.11,
+                  "peak_mib": 2.7
+                },
+                "mimalloc": {
+                  "median": 2.647,
+                  "lo": 2.641,
+                  "hi": 2.714,
+                  "peak_mib": 4.3
+                },
+                "snmalloc": {
+                  "median": 14.33,
+                  "lo": 14.3,
+                  "hi": 14.34,
+                  "peak_mib": 3.85
+                },
+                "system": {
+                  "median": 86.05,
+                  "lo": 85.6,
+                  "hi": 86.58,
+                  "peak_mib": 2.7
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "bulk",
+          "name": "bulk 32 B in order",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 256.9,
+                  "lo": 254.9,
+                  "hi": 258.3,
+                  "peak_mib": 50.7
+                },
+                "jemalloc": {
+                  "median": 71.68,
+                  "lo": 70.7,
+                  "hi": 72.05,
+                  "peak_mib": 49.6
+                },
+                "mimalloc": {
+                  "median": 228.9,
+                  "lo": 227.0,
+                  "hi": 235.3,
+                  "peak_mib": 66.3
+                },
+                "snmalloc": {
+                  "median": 105.2,
+                  "lo": 104.0,
+                  "hi": 107.1,
+                  "peak_mib": 57.1
+                },
+                "system": {
+                  "median": 51.07,
+                  "lo": 50.64,
+                  "hi": 52.02,
+                  "peak_mib": 63.1
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 283.4,
+                  "lo": 282.6,
+                  "hi": 284.8,
+                  "peak_mib": 50.7
+                },
+                "jemalloc": {
+                  "median": 87.47,
+                  "lo": 87.05,
+                  "hi": 87.98,
+                  "peak_mib": 49.6
+                },
+                "mimalloc": {
+                  "median": 254.7,
+                  "lo": 242.6,
+                  "hi": 256.6,
+                  "peak_mib": 66.3
+                },
+                "snmalloc": {
+                  "median": 147.8,
+                  "lo": 147.3,
+                  "hi": 149.0,
+                  "peak_mib": 57.1
+                },
+                "system": {
+                  "median": 46.91,
+                  "lo": 46.7,
+                  "hi": 47.01,
+                  "peak_mib": 63.1
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "bulk",
+          "name": "bulk 32 B shuffled",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 172.1,
+                  "lo": 170.0,
+                  "hi": 172.9,
+                  "peak_mib": 50.7
+                },
+                "jemalloc": {
+                  "median": 64.95,
+                  "lo": 64.64,
+                  "hi": 65.15,
+                  "peak_mib": 49.6
+                },
+                "mimalloc": {
+                  "median": 68.13,
+                  "lo": 67.68,
+                  "hi": 68.73,
+                  "peak_mib": 66.35
+                },
+                "snmalloc": {
+                  "median": 68.17,
+                  "lo": 67.5,
+                  "hi": 68.23,
+                  "peak_mib": 57.1
+                },
+                "system": {
+                  "median": 11.39,
+                  "lo": 11.15,
+                  "hi": 11.48,
+                  "peak_mib": 63.1
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 180.9,
+                  "lo": 180.1,
+                  "hi": 182.5,
+                  "peak_mib": 50.7
+                },
+                "jemalloc": {
+                  "median": 74.19,
+                  "lo": 73.95,
+                  "hi": 74.79,
+                  "peak_mib": 49.6
+                },
+                "mimalloc": {
+                  "median": 70.08,
+                  "lo": 69.94,
+                  "hi": 70.52,
+                  "peak_mib": 66.35
+                },
+                "snmalloc": {
+                  "median": 80.66,
+                  "lo": 79.71,
+                  "hi": 81.49,
+                  "peak_mib": 57.1
+                },
+                "system": {
+                  "median": 9.701,
+                  "lo": 9.632,
+                  "hi": 9.801,
+                  "peak_mib": 63.1
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "bulk",
+          "name": "bulk 512 B shuffled",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 64.67,
+                  "lo": 64.09,
+                  "hi": 65.3,
+                  "peak_mib": 268.9
+                },
+                "jemalloc": {
+                  "median": 10.31,
+                  "lo": 10.18,
+                  "hi": 10.39,
+                  "peak_mib": 275.3
+                },
+                "mimalloc": {
+                  "median": 36.14,
+                  "lo": 35.8,
+                  "hi": 36.58,
+                  "peak_mib": 270.4
+                },
+                "snmalloc": {
+                  "median": 13.18,
+                  "lo": 13.03,
+                  "hi": 13.47,
+                  "peak_mib": 274.1
+                },
+                "system": {
+                  "median": 7.075,
+                  "lo": 6.967,
+                  "hi": 7.114,
+                  "peak_mib": 274.2
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 79.64,
+                  "lo": 78.9,
+                  "hi": 79.97,
+                  "peak_mib": 268.9
+                },
+                "jemalloc": {
+                  "median": 13.94,
+                  "lo": 13.82,
+                  "hi": 14.0,
+                  "peak_mib": 275.3
+                },
+                "mimalloc": {
+                  "median": 38.67,
+                  "lo": 38.24,
+                  "hi": 38.95,
+                  "peak_mib": 270.4
+                },
+                "snmalloc": {
+                  "median": 19.59,
+                  "lo": 19.29,
+                  "hi": 19.78,
+                  "peak_mib": 274.1
+                },
+                "system": {
+                  "median": 8.792,
+                  "lo": 8.641,
+                  "hi": 8.836,
+                  "peak_mib": 274.2
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "churn",
+          "name": "churn small",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 191.8,
+                  "lo": 191.5,
+                  "hi": 192.8,
+                  "peak_mib": 2.8
+                },
+                "jemalloc": {
+                  "median": 152.5,
+                  "lo": 152.2,
+                  "hi": 152.7,
+                  "peak_mib": 3.05
+                },
+                "mimalloc": {
+                  "median": 171.6,
+                  "lo": 171.5,
+                  "hi": 171.9,
+                  "peak_mib": 6.3
+                },
+                "snmalloc": {
+                  "median": 175.3,
+                  "lo": 175.0,
+                  "hi": 175.5,
+                  "peak_mib": 4.2
+                },
+                "system": {
+                  "median": 83.69,
+                  "lo": 83.5,
+                  "hi": 83.75,
+                  "peak_mib": 2.7
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 192.3,
+                  "lo": 192.0,
+                  "hi": 192.7,
+                  "peak_mib": 2.8
+                },
+                "jemalloc": {
+                  "median": 152.8,
+                  "lo": 152.5,
+                  "hi": 153.0,
+                  "peak_mib": 3.05
+                },
+                "mimalloc": {
+                  "median": 172.7,
+                  "lo": 172.4,
+                  "hi": 172.9,
+                  "peak_mib": 6.3
+                },
+                "snmalloc": {
+                  "median": 175.6,
+                  "lo": 175.3,
+                  "hi": 176.1,
+                  "peak_mib": 4.2
+                },
+                "system": {
+                  "median": 83.81,
+                  "lo": 83.7,
+                  "hi": 83.86,
+                  "peak_mib": 2.7
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "churn",
+          "name": "churn medium",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 185.8,
+                  "lo": 184.4,
+                  "hi": 186.3,
+                  "peak_mib": 7.65
+                },
+                "jemalloc": {
+                  "median": 110.1,
+                  "lo": 108.6,
+                  "hi": 111.0,
+                  "peak_mib": 6.0
+                },
+                "mimalloc": {
+                  "median": 95.67,
+                  "lo": 90.84,
+                  "hi": 96.48,
+                  "peak_mib": 10.25
+                },
+                "snmalloc": {
+                  "median": 107.1,
+                  "lo": 106.8,
+                  "hi": 107.4,
+                  "peak_mib": 7.4
+                },
+                "system": {
+                  "median": 50.15,
+                  "lo": 49.92,
+                  "hi": 50.38,
+                  "peak_mib": 5.1
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 188.0,
+                  "lo": 185.6,
+                  "hi": 188.8,
+                  "peak_mib": 7.65
+                },
+                "jemalloc": {
+                  "median": 110.8,
+                  "lo": 109.4,
+                  "hi": 112.0,
+                  "peak_mib": 6.0
+                },
+                "mimalloc": {
+                  "median": 95.85,
+                  "lo": 91.46,
+                  "hi": 96.41,
+                  "peak_mib": 10.25
+                },
+                "snmalloc": {
+                  "median": 107.9,
+                  "lo": 107.6,
+                  "hi": 108.3,
+                  "peak_mib": 7.4
+                },
+                "system": {
+                  "median": 50.56,
+                  "lo": 50.53,
+                  "hi": 50.6,
+                  "peak_mib": 5.1
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "churn",
+          "name": "churn mixed",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 183.1,
+                  "lo": 181.8,
+                  "hi": 183.5,
+                  "peak_mib": 5.7
+                },
+                "jemalloc": {
+                  "median": 117.8,
+                  "lo": 116.9,
+                  "hi": 118.1,
+                  "peak_mib": 5.4
+                },
+                "mimalloc": {
+                  "median": 115.9,
+                  "lo": 115.0,
+                  "hi": 116.3,
+                  "peak_mib": 8.3
+                },
+                "snmalloc": {
+                  "median": 115.8,
+                  "lo": 115.7,
+                  "hi": 116.3,
+                  "peak_mib": 6.7
+                },
+                "system": {
+                  "median": 52.02,
+                  "lo": 51.86,
+                  "hi": 52.08,
+                  "peak_mib": 4.6
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 183.9,
+                  "lo": 182.9,
+                  "hi": 184.4,
+                  "peak_mib": 5.7
+                },
+                "jemalloc": {
+                  "median": 118.5,
+                  "lo": 117.9,
+                  "hi": 118.9,
+                  "peak_mib": 5.4
+                },
+                "mimalloc": {
+                  "median": 116.0,
+                  "lo": 115.4,
+                  "hi": 116.5,
+                  "peak_mib": 8.3
+                },
+                "snmalloc": {
+                  "median": 116.6,
+                  "lo": 116.4,
+                  "hi": 117.0,
+                  "peak_mib": 6.7
+                },
+                "system": {
+                  "median": 52.13,
+                  "lo": 52.09,
+                  "hi": 52.22,
+                  "peak_mib": 4.6
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "churn",
+          "name": "churn skewed",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 199.1,
+                  "lo": 198.6,
+                  "hi": 199.3,
+                  "peak_mib": 4.2
+                },
+                "jemalloc": {
+                  "median": 165.4,
+                  "lo": 165.2,
+                  "hi": 165.4,
+                  "peak_mib": 5.0
+                },
+                "mimalloc": {
+                  "median": 166.5,
+                  "lo": 165.9,
+                  "hi": 166.9,
+                  "peak_mib": 14.3
+                },
+                "snmalloc": {
+                  "median": 170.2,
+                  "lo": 169.9,
+                  "hi": 170.4,
+                  "peak_mib": 5.45
+                },
+                "system": {
+                  "median": 69.82,
+                  "lo": 69.66,
+                  "hi": 69.89,
+                  "peak_mib": 3.55
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 200.9,
+                  "lo": 200.3,
+                  "hi": 201.1,
+                  "peak_mib": 4.2
+                },
+                "jemalloc": {
+                  "median": 166.7,
+                  "lo": 166.5,
+                  "hi": 167.0,
+                  "peak_mib": 5.0
+                },
+                "mimalloc": {
+                  "median": 167.5,
+                  "lo": 167.1,
+                  "hi": 168.0,
+                  "peak_mib": 14.3
+                },
+                "snmalloc": {
+                  "median": 171.3,
+                  "lo": 171.0,
+                  "hi": 171.6,
+                  "peak_mib": 5.45
+                },
+                "system": {
+                  "median": 70.11,
+                  "lo": 70.0,
+                  "hi": 70.21,
+                  "peak_mib": 3.55
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "churn",
+          "name": "churn mixed 4 threads",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 718.4,
+                  "lo": 707.0,
+                  "hi": 724.4,
+                  "peak_mib": 20.1
+                },
+                "jemalloc": {
+                  "median": 460.4,
+                  "lo": 457.7,
+                  "hi": 460.9,
+                  "peak_mib": 13.7
+                },
+                "mimalloc": {
+                  "median": 453.6,
+                  "lo": 439.4,
+                  "hi": 459.1,
+                  "peak_mib": 26.6
+                },
+                "snmalloc": {
+                  "median": 455.9,
+                  "lo": 453.9,
+                  "hi": 457.6,
+                  "peak_mib": 15.55
+                },
+                "system": {
+                  "median": 193.5,
+                  "lo": 192.7,
+                  "hi": 194.5,
+                  "peak_mib": 12.4
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 739.8,
+                  "lo": 732.2,
+                  "hi": 743.2,
+                  "peak_mib": 20.1
+                },
+                "jemalloc": {
+                  "median": 460.5,
+                  "lo": 458.5,
+                  "hi": 461.3,
+                  "peak_mib": 13.7
+                },
+                "mimalloc": {
+                  "median": 449.9,
+                  "lo": 447.7,
+                  "hi": 457.6,
+                  "peak_mib": 26.6
+                },
+                "snmalloc": {
+                  "median": 458.8,
+                  "lo": 457.4,
+                  "hi": 460.4,
+                  "peak_mib": 15.55
+                },
+                "system": {
+                  "median": 195.0,
+                  "lo": 194.6,
+                  "hi": 195.3,
+                  "peak_mib": 12.4
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "churn",
+          "name": "churn mixed 8 threads",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 1415.0,
+                  "lo": 1405.0,
+                  "hi": 1423.0,
+                  "peak_mib": 35.6
+                },
+                "jemalloc": {
+                  "median": 904.5,
+                  "lo": 896.4,
+                  "hi": 904.8,
+                  "peak_mib": 24.8
+                },
+                "mimalloc": {
+                  "median": 802.1,
+                  "lo": 750.7,
+                  "hi": 866.0,
+                  "peak_mib": 60.6
+                },
+                "snmalloc": {
+                  "median": 900.5,
+                  "lo": 897.8,
+                  "hi": 901.3,
+                  "peak_mib": 29.0
+                },
+                "system": {
+                  "median": 381.4,
+                  "lo": 380.1,
+                  "hi": 382.2,
+                  "peak_mib": 22.8
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 1465.0,
+                  "lo": 1455.0,
+                  "hi": 1472.0,
+                  "peak_mib": 35.6
+                },
+                "jemalloc": {
+                  "median": 908.3,
+                  "lo": 901.6,
+                  "hi": 917.6,
+                  "peak_mib": 24.8
+                },
+                "mimalloc": {
+                  "median": 849.2,
+                  "lo": 816.1,
+                  "hi": 862.4,
+                  "peak_mib": 60.6
+                },
+                "snmalloc": {
+                  "median": 905.6,
+                  "lo": 893.1,
+                  "hi": 907.8,
+                  "peak_mib": 29.0
+                },
+                "system": {
+                  "median": 388.8,
+                  "lo": 387.7,
+                  "hi": 389.9,
+                  "peak_mib": 22.8
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "churn",
+          "name": "churn mixed 16 threads",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 1953.0,
+                  "lo": 1822.0,
+                  "hi": 2466.0,
+                  "peak_mib": 51.2
+                },
+                "jemalloc": {
+                  "median": 1726.0,
+                  "lo": 1463.0,
+                  "hi": 1748.0,
+                  "peak_mib": 46.85
+                },
+                "mimalloc": {
+                  "median": 1445.0,
+                  "lo": 1402.0,
+                  "hi": 1485.0,
+                  "peak_mib": 119.8
+                },
+                "snmalloc": {
+                  "median": 1315.0,
+                  "lo": 1181.0,
+                  "hi": 1492.0,
+                  "peak_mib": 49.75
+                },
+                "system": {
+                  "median": 640.2,
+                  "lo": 626.1,
+                  "hi": 678.8,
+                  "peak_mib": 43.35
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 2601.0,
+                  "lo": 2083.0,
+                  "hi": 2821.0,
+                  "peak_mib": 51.2
+                },
+                "jemalloc": {
+                  "median": 1736.0,
+                  "lo": 1661.0,
+                  "hi": 1777.0,
+                  "peak_mib": 46.85
+                },
+                "mimalloc": {
+                  "median": 1549.0,
+                  "lo": 1392.0,
+                  "hi": 1639.0,
+                  "peak_mib": 119.8
+                },
+                "snmalloc": {
+                  "median": 1730.0,
+                  "lo": 1679.0,
+                  "hi": 1785.0,
+                  "peak_mib": 49.75
+                },
+                "system": {
+                  "median": 734.1,
+                  "lo": 684.1,
+                  "hi": 752.6,
+                  "peak_mib": 43.35
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "churn",
+          "name": "churn skewed 8 threads",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 1431.0,
+                  "lo": 1317.0,
+                  "hi": 1546.0,
+                  "peak_mib": 20.2
+                },
+                "jemalloc": {
+                  "median": 1281.0,
+                  "lo": 1276.0,
+                  "hi": 1285.0,
+                  "peak_mib": 20.4
+                },
+                "mimalloc": {
+                  "median": 1207.0,
+                  "lo": 1176.0,
+                  "hi": 1268.0,
+                  "peak_mib": 116.5
+                },
+                "snmalloc": {
+                  "median": 1326.0,
+                  "lo": 1319.0,
+                  "hi": 1331.0,
+                  "peak_mib": 22.85
+                },
+                "system": {
+                  "median": 501.9,
+                  "lo": 500.6,
+                  "hi": 503.0,
+                  "peak_mib": 14.2
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 1415.0,
+                  "lo": 1326.0,
+                  "hi": 1568.0,
+                  "peak_mib": 20.2
+                },
+                "jemalloc": {
+                  "median": 1296.0,
+                  "lo": 1265.0,
+                  "hi": 1300.0,
+                  "peak_mib": 20.4
+                },
+                "mimalloc": {
+                  "median": 1241.0,
+                  "lo": 1188.0,
+                  "hi": 1264.0,
+                  "peak_mib": 116.5
+                },
+                "snmalloc": {
+                  "median": 1341.0,
+                  "lo": 1337.0,
+                  "hi": 1344.0,
+                  "peak_mib": 22.85
+                },
+                "system": {
+                  "median": 505.8,
+                  "lo": 505.4,
+                  "hi": 506.5,
+                  "peak_mib": 14.2
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "churn",
+          "name": "churn mixed oversubscribed",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 2706.0,
+                  "lo": 2683.0,
+                  "hi": 2730.0,
+                  "peak_mib": 190.1
+                },
+                "jemalloc": {
+                  "median": 1708.0,
+                  "lo": 1692.0,
+                  "hi": 1720.0,
+                  "peak_mib": 180.6
+                },
+                "mimalloc": {
+                  "median": 1688.0,
+                  "lo": 1670.0,
+                  "hi": 1704.0,
+                  "peak_mib": 411.3
+                },
+                "snmalloc": {
+                  "median": 1698.0,
+                  "lo": 1681.0,
+                  "hi": 1707.0,
+                  "peak_mib": 191.7
+                },
+                "system": {
+                  "median": 708.1,
+                  "lo": 703.9,
+                  "hi": 715.0,
+                  "peak_mib": 166.5
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 2777.0,
+                  "lo": 2755.0,
+                  "hi": 2811.0,
+                  "peak_mib": 190.1
+                },
+                "jemalloc": {
+                  "median": 1746.0,
+                  "lo": 1713.0,
+                  "hi": 1751.0,
+                  "peak_mib": 180.6
+                },
+                "mimalloc": {
+                  "median": 1716.0,
+                  "lo": 1707.0,
+                  "hi": 1721.0,
+                  "peak_mib": 411.3
+                },
+                "snmalloc": {
+                  "median": 1712.0,
+                  "lo": 1701.0,
+                  "hi": 1718.0,
+                  "peak_mib": 191.7
+                },
+                "system": {
+                  "median": 729.5,
+                  "lo": 719.6,
+                  "hi": 735.0,
+                  "peak_mib": 166.5
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "churn",
+          "name": "churn large set",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 29.08,
+                  "lo": 28.76,
+                  "hi": 29.88,
+                  "peak_mib": 2112.0
+                },
+                "jemalloc": {
+                  "median": 10.42,
+                  "lo": 10.34,
+                  "hi": 10.47,
+                  "peak_mib": 2467.0
+                },
+                "mimalloc": {
+                  "median": 8.015,
+                  "lo": 7.882,
+                  "hi": 8.093,
+                  "peak_mib": 2233.0
+                },
+                "snmalloc": {
+                  "median": 9.955,
+                  "lo": 9.897,
+                  "hi": 10.0,
+                  "peak_mib": 2180.0
+                },
+                "system": {
+                  "median": 5.207,
+                  "lo": 5.183,
+                  "hi": 5.257,
+                  "peak_mib": 2129.0
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 33.27,
+                  "lo": 32.44,
+                  "hi": 33.46,
+                  "peak_mib": 2112.0
+                },
+                "jemalloc": {
+                  "median": 12.92,
+                  "lo": 12.7,
+                  "hi": 13.0,
+                  "peak_mib": 2467.0
+                },
+                "mimalloc": {
+                  "median": 8.234,
+                  "lo": 8.094,
+                  "hi": 8.329,
+                  "peak_mib": 2233.0
+                },
+                "snmalloc": {
+                  "median": 12.95,
+                  "lo": 12.9,
+                  "hi": 12.98,
+                  "peak_mib": 2180.0
+                },
+                "system": {
+                  "median": 5.857,
+                  "lo": 5.791,
+                  "hi": 5.92,
+                  "peak_mib": 2129.0
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "churn",
+          "name": "churn with work",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 4.102,
+                  "lo": 4.096,
+                  "hi": 4.107,
+                  "peak_mib": 5.6
+                },
+                "jemalloc": {
+                  "median": 4.043,
+                  "lo": 4.02,
+                  "hi": 4.051,
+                  "peak_mib": 5.3
+                },
+                "mimalloc": {
+                  "median": 4.069,
+                  "lo": 4.051,
+                  "hi": 4.073,
+                  "peak_mib": 8.35
+                },
+                "snmalloc": {
+                  "median": 4.057,
+                  "lo": 4.037,
+                  "hi": 4.073,
+                  "peak_mib": 6.6
+                },
+                "system": {
+                  "median": 3.897,
+                  "lo": 3.889,
+                  "hi": 3.906,
+                  "peak_mib": 4.7
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 4.11,
+                  "lo": 4.104,
+                  "hi": 4.113,
+                  "peak_mib": 5.6
+                },
+                "jemalloc": {
+                  "median": 4.037,
+                  "lo": 4.016,
+                  "hi": 4.056,
+                  "peak_mib": 5.3
+                },
+                "mimalloc": {
+                  "median": 4.073,
+                  "lo": 4.069,
+                  "hi": 4.078,
+                  "peak_mib": 8.35
+                },
+                "snmalloc": {
+                  "median": 4.067,
+                  "lo": 4.052,
+                  "hi": 4.08,
+                  "peak_mib": 6.6
+                },
+                "system": {
+                  "median": 3.907,
+                  "lo": 3.904,
+                  "hi": 3.911,
+                  "peak_mib": 4.7
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "sharing",
+          "name": "larson 8 threads",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 1321.0,
+                  "lo": 1314.0,
+                  "hi": 1326.0,
+                  "peak_mib": 13.2
+                },
+                "jemalloc": {
+                  "median": 841.0,
+                  "lo": 827.8,
+                  "hi": 848.8,
+                  "peak_mib": 10.75
+                },
+                "mimalloc": {
+                  "median": 800.3,
+                  "lo": 789.6,
+                  "hi": 802.7,
+                  "peak_mib": 18.55
+                },
+                "snmalloc": {
+                  "median": 732.8,
+                  "lo": 728.4,
+                  "hi": 738.1,
+                  "peak_mib": 19.2
+                },
+                "system": {
+                  "median": 174.8,
+                  "lo": 163.6,
+                  "hi": 177.6,
+                  "peak_mib": 10.05
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 1359.0,
+                  "lo": 1351.0,
+                  "hi": 1364.0,
+                  "peak_mib": 13.2
+                },
+                "jemalloc": {
+                  "median": 850.4,
+                  "lo": 846.4,
+                  "hi": 857.8,
+                  "peak_mib": 10.75
+                },
+                "mimalloc": {
+                  "median": 813.8,
+                  "lo": 796.1,
+                  "hi": 821.6,
+                  "peak_mib": 18.55
+                },
+                "snmalloc": {
+                  "median": 742.6,
+                  "lo": 740.3,
+                  "hi": 746.0,
+                  "peak_mib": 19.2
+                },
+                "system": {
+                  "median": 164.4,
+                  "lo": 160.6,
+                  "hi": 171.6,
+                  "peak_mib": 10.05
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "sharing",
+          "name": "ring 4 threads",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 204.6,
+                  "lo": 188.1,
+                  "hi": 333.0,
+                  "peak_mib": 9.7
+                },
+                "jemalloc": {
+                  "median": 298.6,
+                  "lo": 186.1,
+                  "hi": 393.9,
+                  "peak_mib": 6.55
+                },
+                "mimalloc": {
+                  "median": 89.05,
+                  "lo": 62.15,
+                  "hi": 116.8,
+                  "peak_mib": 10.5
+                },
+                "snmalloc": {
+                  "median": 128.3,
+                  "lo": 102.5,
+                  "hi": 139.5,
+                  "peak_mib": 6.5
+                },
+                "system": {
+                  "median": 40.3,
+                  "lo": 37.56,
+                  "hi": 44.09,
+                  "peak_mib": 3.9
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 202.4,
+                  "lo": 196.2,
+                  "hi": 319.0,
+                  "peak_mib": 9.7
+                },
+                "jemalloc": {
+                  "median": 213.3,
+                  "lo": 142.8,
+                  "hi": 274.5,
+                  "peak_mib": 6.55
+                },
+                "mimalloc": {
+                  "median": 92.83,
+                  "lo": 75.55,
+                  "hi": 105.3,
+                  "peak_mib": 10.5
+                },
+                "snmalloc": {
+                  "median": 107.8,
+                  "lo": 79.65,
+                  "hi": 118.9,
+                  "peak_mib": 6.5
+                },
+                "system": {
+                  "median": 38.43,
+                  "lo": 33.59,
+                  "hi": 41.61,
+                  "peak_mib": 3.9
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "sharing",
+          "name": "ring 8 threads",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 396.9,
+                  "lo": 384.4,
+                  "hi": 496.7,
+                  "peak_mib": 17.0
+                },
+                "jemalloc": {
+                  "median": 361.2,
+                  "lo": 305.6,
+                  "hi": 410.9,
+                  "peak_mib": 11.75
+                },
+                "mimalloc": {
+                  "median": 108.7,
+                  "lo": 57.24,
+                  "hi": 184.1,
+                  "peak_mib": 14.5
+                },
+                "snmalloc": {
+                  "median": 156.0,
+                  "lo": 87.8,
+                  "hi": 225.6,
+                  "peak_mib": 9.1
+                },
+                "system": {
+                  "median": 65.29,
+                  "lo": 59.28,
+                  "hi": 72.25,
+                  "peak_mib": 6.15
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 394.8,
+                  "lo": 385.3,
+                  "hi": 400.1,
+                  "peak_mib": 17.0
+                },
+                "jemalloc": {
+                  "median": 322.7,
+                  "lo": 313.1,
+                  "hi": 358.7,
+                  "peak_mib": 11.75
+                },
+                "mimalloc": {
+                  "median": 52.82,
+                  "lo": 51.85,
+                  "hi": 53.7,
+                  "peak_mib": 14.5
+                },
+                "snmalloc": {
+                  "median": 82.05,
+                  "lo": 80.66,
+                  "hi": 84.06,
+                  "peak_mib": 9.1
+                },
+                "system": {
+                  "median": 24.48,
+                  "lo": 23.83,
+                  "hi": 36.89,
+                  "peak_mib": 6.15
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "sharing",
+          "name": "channel 1 pair",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 12.8,
+                  "lo": 11.97,
+                  "hi": 14.56,
+                  "peak_mib": 3.7
+                },
+                "jemalloc": {
+                  "median": 23.55,
+                  "lo": 23.09,
+                  "hi": 23.74,
+                  "peak_mib": 3.9
+                },
+                "mimalloc": {
+                  "median": 22.2,
+                  "lo": 21.17,
+                  "hi": 22.55,
+                  "peak_mib": 6.5
+                },
+                "snmalloc": {
+                  "median": 18.55,
+                  "lo": 17.89,
+                  "hi": 18.81,
+                  "peak_mib": 4.85
+                },
+                "system": {
+                  "median": 4.194,
+                  "lo": 3.946,
+                  "hi": 4.398,
+                  "peak_mib": 2.7
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 11.13,
+                  "lo": 10.26,
+                  "hi": 12.19,
+                  "peak_mib": 3.7
+                },
+                "jemalloc": {
+                  "median": 21.82,
+                  "lo": 15.97,
+                  "hi": 22.48,
+                  "peak_mib": 3.9
+                },
+                "mimalloc": {
+                  "median": 20.34,
+                  "lo": 18.73,
+                  "hi": 22.49,
+                  "peak_mib": 6.5
+                },
+                "snmalloc": {
+                  "median": 12.35,
+                  "lo": 9.646,
+                  "hi": 13.18,
+                  "peak_mib": 4.85
+                },
+                "system": {
+                  "median": 3.722,
+                  "lo": 3.031,
+                  "hi": 4.126,
+                  "peak_mib": 2.7
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "sharing",
+          "name": "channel 4 pairs",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 35.12,
+                  "lo": 32.47,
+                  "hi": 50.14,
+                  "peak_mib": 5.15
+                },
+                "jemalloc": {
+                  "median": 67.13,
+                  "lo": 47.46,
+                  "hi": 79.72,
+                  "peak_mib": 7.5
+                },
+                "mimalloc": {
+                  "median": 68.3,
+                  "lo": 22.54,
+                  "hi": 80.33,
+                  "peak_mib": 10.5
+                },
+                "snmalloc": {
+                  "median": 42.83,
+                  "lo": 37.64,
+                  "hi": 48.34,
+                  "peak_mib": 5.8
+                },
+                "system": {
+                  "median": 9.827,
+                  "lo": 5.976,
+                  "hi": 15.16,
+                  "peak_mib": 3.4
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 29.84,
+                  "lo": 28.22,
+                  "hi": 31.62,
+                  "peak_mib": 5.15
+                },
+                "jemalloc": {
+                  "median": 39.78,
+                  "lo": 38.77,
+                  "hi": 59.94,
+                  "peak_mib": 7.5
+                },
+                "mimalloc": {
+                  "median": 21.42,
+                  "lo": 20.78,
+                  "hi": 21.88,
+                  "peak_mib": 10.5
+                },
+                "snmalloc": {
+                  "median": 17.77,
+                  "lo": 17.65,
+                  "hi": 45.37,
+                  "peak_mib": 5.8
+                },
+                "system": {
+                  "median": 7.344,
+                  "lo": 4.018,
+                  "hi": 12.01,
+                  "peak_mib": 3.4
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "sharing",
+          "name": "shared table 8 threads",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 130.8,
+                  "lo": 99.66,
+                  "hi": 227.2,
+                  "peak_mib": 44.2
+                },
+                "jemalloc": {
+                  "median": 155.3,
+                  "lo": 109.4,
+                  "hi": 233.2,
+                  "peak_mib": 35.0
+                },
+                "mimalloc": {
+                  "median": 81.91,
+                  "lo": 65.64,
+                  "hi": 101.9,
+                  "peak_mib": 32.35
+                },
+                "snmalloc": {
+                  "median": 36.92,
+                  "lo": 31.62,
+                  "hi": 56.51,
+                  "peak_mib": 45.6
+                },
+                "system": {
+                  "median": 8.171,
+                  "lo": 7.082,
+                  "hi": 11.75,
+                  "peak_mib": 32.0
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 93.33,
+                  "lo": 91.67,
+                  "hi": 102.1,
+                  "peak_mib": 44.2
+                },
+                "jemalloc": {
+                  "median": 87.75,
+                  "lo": 83.3,
+                  "hi": 95.36,
+                  "peak_mib": 35.0
+                },
+                "mimalloc": {
+                  "median": 44.75,
+                  "lo": 44.53,
+                  "hi": 47.76,
+                  "peak_mib": 32.35
+                },
+                "snmalloc": {
+                  "median": 26.6,
+                  "lo": 26.52,
+                  "hi": 27.22,
+                  "peak_mib": 45.6
+                },
+                "system": {
+                  "median": 5.71,
+                  "lo": 5.496,
+                  "hi": 6.655,
+                  "peak_mib": 32.0
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "sharing",
+          "name": "thread lifecycle",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 122.9,
+                  "lo": 117.8,
+                  "hi": 123.8,
+                  "peak_mib": 5.5
+                },
+                "jemalloc": {
+                  "median": 94.47,
+                  "lo": 93.63,
+                  "hi": 95.77,
+                  "peak_mib": 5.6
+                },
+                "mimalloc": {
+                  "median": 126.5,
+                  "lo": 125.3,
+                  "hi": 127.1,
+                  "peak_mib": 14.55
+                },
+                "snmalloc": {
+                  "median": 117.4,
+                  "lo": 116.2,
+                  "hi": 119.0,
+                  "peak_mib": 6.9
+                },
+                "system": {
+                  "median": 116.3,
+                  "lo": 115.7,
+                  "hi": 119.4,
+                  "peak_mib": 3.3
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 123.3,
+                  "lo": 117.6,
+                  "hi": 124.8,
+                  "peak_mib": 5.5
+                },
+                "jemalloc": {
+                  "median": 96.26,
+                  "lo": 94.8,
+                  "hi": 96.49,
+                  "peak_mib": 5.6
+                },
+                "mimalloc": {
+                  "median": 126.5,
+                  "lo": 125.4,
+                  "hi": 127.7,
+                  "peak_mib": 14.55
+                },
+                "snmalloc": {
+                  "median": 117.9,
+                  "lo": 117.1,
+                  "hi": 120.0,
+                  "peak_mib": 6.9
+                },
+                "system": {
+                  "median": 117.9,
+                  "lo": 115.1,
+                  "hi": 119.4,
+                  "peak_mib": 3.3
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "sharing",
+          "name": "worker start",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 19.87,
+                  "lo": 18.8,
+                  "hi": 22.3,
+                  "peak_mib": 109.0
+                },
+                "jemalloc": {
+                  "median": 6.672,
+                  "lo": 5.978,
+                  "hi": 7.65,
+                  "peak_mib": 70.4
+                },
+                "mimalloc": {
+                  "median": 29.95,
+                  "lo": 28.88,
+                  "hi": 34.43,
+                  "peak_mib": 97.9
+                },
+                "snmalloc": {
+                  "median": 10.75,
+                  "lo": 6.64,
+                  "hi": 12.01,
+                  "peak_mib": 124.2
+                },
+                "system": {
+                  "median": 1.128,
+                  "lo": 1.003,
+                  "hi": 1.293,
+                  "peak_mib": 59.2
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 75.57,
+                  "lo": 57.78,
+                  "hi": 80.64,
+                  "peak_mib": 109.0
+                },
+                "jemalloc": {
+                  "median": 14.24,
+                  "lo": 12.62,
+                  "hi": 14.81,
+                  "peak_mib": 70.4
+                },
+                "mimalloc": {
+                  "median": 54.69,
+                  "lo": 49.22,
+                  "hi": 75.25,
+                  "peak_mib": 97.9
+                },
+                "snmalloc": {
+                  "median": 32.7,
+                  "lo": 28.28,
+                  "hi": 40.59,
+                  "peak_mib": 124.2
+                },
+                "system": {
+                  "median": 14.01,
+                  "lo": 13.04,
+                  "hi": 15.72,
+                  "peak_mib": 59.2
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "false sharing",
+          "name": "cache scratch 8 threads",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 58570.0,
+                  "lo": 57930.0,
+                  "hi": 58840.0,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 58340.0,
+                  "lo": 57770.0,
+                  "hi": 58620.0,
+                  "peak_mib": 3.6
+                },
+                "mimalloc": {
+                  "median": 58600.0,
+                  "lo": 58130.0,
+                  "hi": 58730.0,
+                  "peak_mib": 4.45
+                },
+                "snmalloc": {
+                  "median": 58500.0,
+                  "lo": 57900.0,
+                  "hi": 58630.0,
+                  "peak_mib": 4.1
+                },
+                "system": {
+                  "median": 56060.0,
+                  "lo": 55110.0,
+                  "hi": 57280.0,
+                  "peak_mib": 2.7
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 58880.0,
+                  "lo": 56780.0,
+                  "hi": 58950.0,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 58730.0,
+                  "lo": 56310.0,
+                  "hi": 58790.0,
+                  "peak_mib": 3.6
+                },
+                "mimalloc": {
+                  "median": 58770.0,
+                  "lo": 58090.0,
+                  "hi": 58880.0,
+                  "peak_mib": 4.45
+                },
+                "snmalloc": {
+                  "median": 58750.0,
+                  "lo": 58550.0,
+                  "hi": 58820.0,
+                  "peak_mib": 4.1
+                },
+                "system": {
+                  "median": 56250.0,
+                  "lo": 54500.0,
+                  "hi": 57550.0,
+                  "peak_mib": 2.7
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "false sharing",
+          "name": "cache thrash 8 threads",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 58760.0,
+                  "lo": 58680.0,
+                  "hi": 58860.0,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 58470.0,
+                  "lo": 58450.0,
+                  "hi": 58580.0,
+                  "peak_mib": 3.45
+                },
+                "mimalloc": {
+                  "median": 58670.0,
+                  "lo": 58530.0,
+                  "hi": 58800.0,
+                  "peak_mib": 4.4
+                },
+                "snmalloc": {
+                  "median": 58610.0,
+                  "lo": 58450.0,
+                  "hi": 58680.0,
+                  "peak_mib": 4.2
+                },
+                "system": {
+                  "median": 57020.0,
+                  "lo": 56360.0,
+                  "hi": 58450.0,
+                  "peak_mib": 2.7
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 58890.0,
+                  "lo": 57390.0,
+                  "hi": 58950.0,
+                  "peak_mib": 2.7
+                },
+                "jemalloc": {
+                  "median": 58750.0,
+                  "lo": 58700.0,
+                  "hi": 58820.0,
+                  "peak_mib": 3.45
+                },
+                "mimalloc": {
+                  "median": 58850.0,
+                  "lo": 57630.0,
+                  "hi": 58900.0,
+                  "peak_mib": 4.4
+                },
+                "snmalloc": {
+                  "median": 58330.0,
+                  "lo": 57270.0,
+                  "hi": 58840.0,
+                  "peak_mib": 4.2
+                },
+                "system": {
+                  "median": 58620.0,
+                  "lo": 57890.0,
+                  "hi": 58730.0,
+                  "peak_mib": 2.7
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "collections",
+          "name": "hash map",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 11.8,
+                  "lo": 11.67,
+                  "hi": 11.84,
+                  "peak_mib": 200.1
+                },
+                "jemalloc": {
+                  "median": 8.62,
+                  "lo": 8.555,
+                  "hi": 8.733,
+                  "peak_mib": 170.5
+                },
+                "mimalloc": {
+                  "median": 9.602,
+                  "lo": 9.563,
+                  "hi": 9.66,
+                  "peak_mib": 230.4
+                },
+                "snmalloc": {
+                  "median": 8.101,
+                  "lo": 8.019,
+                  "hi": 8.175,
+                  "peak_mib": 214.2
+                },
+                "system": {
+                  "median": 5.339,
+                  "lo": 5.282,
+                  "hi": 5.43,
+                  "peak_mib": 193.1
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 11.94,
+                  "lo": 11.88,
+                  "hi": 12.04,
+                  "peak_mib": 200.1
+                },
+                "jemalloc": {
+                  "median": 9.02,
+                  "lo": 8.888,
+                  "hi": 9.091,
+                  "peak_mib": 170.5
+                },
+                "mimalloc": {
+                  "median": 9.524,
+                  "lo": 9.407,
+                  "hi": 9.596,
+                  "peak_mib": 230.4
+                },
+                "snmalloc": {
+                  "median": 9.0,
+                  "lo": 8.97,
+                  "hi": 9.035,
+                  "peak_mib": 214.2
+                },
+                "system": {
+                  "median": 4.565,
+                  "lo": 4.533,
+                  "hi": 4.593,
+                  "peak_mib": 193.1
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "collections",
+          "name": "btree map",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 6.819,
+                  "lo": 6.786,
+                  "hi": 6.83,
+                  "peak_mib": 37.85
+                },
+                "jemalloc": {
+                  "median": 5.95,
+                  "lo": 5.921,
+                  "hi": 6.005,
+                  "peak_mib": 37.3
+                },
+                "mimalloc": {
+                  "median": 6.232,
+                  "lo": 6.203,
+                  "hi": 6.251,
+                  "peak_mib": 38.4
+                },
+                "snmalloc": {
+                  "median": 5.766,
+                  "lo": 5.735,
+                  "hi": 5.784,
+                  "peak_mib": 40.2
+                },
+                "system": {
+                  "median": 4.72,
+                  "lo": 4.697,
+                  "hi": 4.768,
+                  "peak_mib": 45.0
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 6.873,
+                  "lo": 6.859,
+                  "hi": 6.877,
+                  "peak_mib": 37.85
+                },
+                "jemalloc": {
+                  "median": 6.211,
+                  "lo": 6.171,
+                  "hi": 6.239,
+                  "peak_mib": 37.3
+                },
+                "mimalloc": {
+                  "median": 6.282,
+                  "lo": 6.256,
+                  "hi": 6.301,
+                  "peak_mib": 38.4
+                },
+                "snmalloc": {
+                  "median": 5.995,
+                  "lo": 5.952,
+                  "hi": 6.012,
+                  "peak_mib": 40.2
+                },
+                "system": {
+                  "median": 3.561,
+                  "lo": 3.516,
+                  "hi": 3.589,
+                  "peak_mib": 45.0
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "collections",
+          "name": "strings",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 10.62,
+                  "lo": 10.59,
+                  "hi": 10.64,
+                  "peak_mib": 16.5
+                },
+                "jemalloc": {
+                  "median": 9.029,
+                  "lo": 9.003,
+                  "hi": 9.046,
+                  "peak_mib": 16.95
+                },
+                "mimalloc": {
+                  "median": 9.907,
+                  "lo": 9.791,
+                  "hi": 10.07,
+                  "peak_mib": 18.4
+                },
+                "snmalloc": {
+                  "median": 10.55,
+                  "lo": 10.47,
+                  "hi": 10.61,
+                  "peak_mib": 19.25
+                },
+                "system": {
+                  "median": 8.533,
+                  "lo": 8.479,
+                  "hi": 8.55,
+                  "peak_mib": 16.1
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 10.65,
+                  "lo": 10.63,
+                  "hi": 10.68,
+                  "peak_mib": 16.5
+                },
+                "jemalloc": {
+                  "median": 9.145,
+                  "lo": 9.122,
+                  "hi": 9.179,
+                  "peak_mib": 16.95
+                },
+                "mimalloc": {
+                  "median": 9.917,
+                  "lo": 9.817,
+                  "hi": 10.09,
+                  "peak_mib": 18.4
+                },
+                "snmalloc": {
+                  "median": 10.78,
+                  "lo": 10.72,
+                  "hi": 10.82,
+                  "peak_mib": 19.25
+                },
+                "system": {
+                  "median": 8.666,
+                  "lo": 8.616,
+                  "hi": 8.691,
+                  "peak_mib": 16.1
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "collections",
+          "name": "linked list",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 233.6,
+                  "lo": 232.8,
+                  "hi": 234.7,
+                  "peak_mib": 27.6
+                },
+                "jemalloc": {
+                  "median": 94.74,
+                  "lo": 93.36,
+                  "hi": 95.95,
+                  "peak_mib": 34.3
+                },
+                "mimalloc": {
+                  "median": 218.8,
+                  "lo": 218.0,
+                  "hi": 220.1,
+                  "peak_mib": 34.3
+                },
+                "snmalloc": {
+                  "median": 138.9,
+                  "lo": 135.8,
+                  "hi": 145.4,
+                  "peak_mib": 49.8
+                },
+                "system": {
+                  "median": 116.6,
+                  "lo": 116.2,
+                  "hi": 117.3,
+                  "peak_mib": 32.6
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 248.1,
+                  "lo": 247.1,
+                  "hi": 248.7,
+                  "peak_mib": 27.6
+                },
+                "jemalloc": {
+                  "median": 101.7,
+                  "lo": 98.81,
+                  "hi": 102.5,
+                  "peak_mib": 34.3
+                },
+                "mimalloc": {
+                  "median": 224.9,
+                  "lo": 224.1,
+                  "hi": 226.1,
+                  "peak_mib": 34.3
+                },
+                "snmalloc": {
+                  "median": 157.7,
+                  "lo": 155.9,
+                  "hi": 167.3,
+                  "peak_mib": 49.8
+                },
+                "system": {
+                  "median": 132.3,
+                  "lo": 131.7,
+                  "hi": 132.7,
+                  "peak_mib": 32.6
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "collections",
+          "name": "binary trees",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 166.2,
+                  "lo": 165.0,
+                  "hi": 167.2,
+                  "peak_mib": 5.4
+                },
+                "jemalloc": {
+                  "median": 81.0,
+                  "lo": 80.17,
+                  "hi": 81.28,
+                  "peak_mib": 4.8
+                },
+                "mimalloc": {
+                  "median": 148.9,
+                  "lo": 148.5,
+                  "hi": 149.5,
+                  "peak_mib": 6.3
+                },
+                "snmalloc": {
+                  "median": 145.0,
+                  "lo": 144.2,
+                  "hi": 145.7,
+                  "peak_mib": 6.65
+                },
+                "system": {
+                  "median": 88.51,
+                  "lo": 87.61,
+                  "hi": 89.74,
+                  "peak_mib": 6.1
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 173.3,
+                  "lo": 172.8,
+                  "hi": 174.6,
+                  "peak_mib": 5.4
+                },
+                "jemalloc": {
+                  "median": 82.95,
+                  "lo": 82.34,
+                  "hi": 83.22,
+                  "peak_mib": 4.8
+                },
+                "mimalloc": {
+                  "median": 149.8,
+                  "lo": 149.5,
+                  "hi": 150.7,
+                  "peak_mib": 6.3
+                },
+                "snmalloc": {
+                  "median": 151.5,
+                  "lo": 150.8,
+                  "hi": 152.3,
+                  "peak_mib": 6.65
+                },
+                "system": {
+                  "median": 95.47,
+                  "lo": 94.67,
+                  "hi": 95.84,
+                  "peak_mib": 6.1
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "collections",
+          "name": "tree rewrite",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 189.6,
+                  "lo": 187.4,
+                  "hi": 190.5,
+                  "peak_mib": 5.35
+                },
+                "jemalloc": {
+                  "median": 71.33,
+                  "lo": 70.73,
+                  "hi": 71.71,
+                  "peak_mib": 4.8
+                },
+                "mimalloc": {
+                  "median": 158.9,
+                  "lo": 157.7,
+                  "hi": 160.2,
+                  "peak_mib": 6.25
+                },
+                "snmalloc": {
+                  "median": 156.9,
+                  "lo": 155.4,
+                  "hi": 157.2,
+                  "peak_mib": 5.95
+                },
+                "system": {
+                  "median": 68.66,
+                  "lo": 68.29,
+                  "hi": 69.16,
+                  "peak_mib": 6.1
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 190.0,
+                  "lo": 188.4,
+                  "hi": 191.2,
+                  "peak_mib": 5.35
+                },
+                "jemalloc": {
+                  "median": 71.57,
+                  "lo": 70.93,
+                  "hi": 71.87,
+                  "peak_mib": 4.8
+                },
+                "mimalloc": {
+                  "median": 157.2,
+                  "lo": 156.1,
+                  "hi": 158.2,
+                  "peak_mib": 6.25
+                },
+                "snmalloc": {
+                  "median": 157.4,
+                  "lo": 155.8,
+                  "hi": 157.6,
+                  "peak_mib": 5.95
+                },
+                "system": {
+                  "median": 55.39,
+                  "lo": 55.1,
+                  "hi": 55.79,
+                  "peak_mib": 6.1
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "collections",
+          "name": "binary trees with work",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 80.89,
+                  "lo": 80.8,
+                  "hi": 81.05,
+                  "peak_mib": 7.4
+                },
+                "jemalloc": {
+                  "median": 51.87,
+                  "lo": 51.6,
+                  "hi": 52.14,
+                  "peak_mib": 6.75
+                },
+                "mimalloc": {
+                  "median": 79.4,
+                  "lo": 78.78,
+                  "hi": 79.61,
+                  "peak_mib": 8.3
+                },
+                "snmalloc": {
+                  "median": 71.68,
+                  "lo": 70.66,
+                  "hi": 72.07,
+                  "peak_mib": 9.85
+                },
+                "system": {
+                  "median": 67.5,
+                  "lo": 67.12,
+                  "hi": 67.87,
+                  "peak_mib": 6.15
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 81.12,
+                  "lo": 80.97,
+                  "hi": 81.28,
+                  "peak_mib": 7.4
+                },
+                "jemalloc": {
+                  "median": 52.04,
+                  "lo": 51.75,
+                  "hi": 52.34,
+                  "peak_mib": 6.75
+                },
+                "mimalloc": {
+                  "median": 79.43,
+                  "lo": 78.81,
+                  "hi": 79.65,
+                  "peak_mib": 8.3
+                },
+                "snmalloc": {
+                  "median": 72.17,
+                  "lo": 70.79,
+                  "hi": 72.35,
+                  "peak_mib": 9.85
+                },
+                "system": {
+                  "median": 68.37,
+                  "lo": 67.95,
+                  "hi": 68.59,
+                  "peak_mib": 6.15
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "resizing",
+          "name": "vec growth",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 2993.0,
+                  "lo": 2981.0,
+                  "hi": 3020.0,
+                  "peak_mib": 12.4
+                },
+                "jemalloc": {
+                  "median": 748.1,
+                  "lo": 743.7,
+                  "hi": 751.9,
+                  "peak_mib": 17.6
+                },
+                "mimalloc": {
+                  "median": 2508.0,
+                  "lo": 2469.0,
+                  "hi": 2512.0,
+                  "peak_mib": 28.35
+                },
+                "snmalloc": {
+                  "median": 1507.0,
+                  "lo": 1487.0,
+                  "hi": 1554.0,
+                  "peak_mib": 23.4
+                },
+                "system": {
+                  "median": 3192.0,
+                  "lo": 3140.0,
+                  "hi": 3228.0,
+                  "peak_mib": 9.9
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 3194.0,
+                  "lo": 3191.0,
+                  "hi": 3202.0,
+                  "peak_mib": 12.4
+                },
+                "jemalloc": {
+                  "median": 778.8,
+                  "lo": 776.8,
+                  "hi": 781.3,
+                  "peak_mib": 17.6
+                },
+                "mimalloc": {
+                  "median": 2637.0,
+                  "lo": 2635.0,
+                  "hi": 2639.0,
+                  "peak_mib": 28.35
+                },
+                "snmalloc": {
+                  "median": 1850.0,
+                  "lo": 1831.0,
+                  "hi": 1858.0,
+                  "peak_mib": 23.4
+                },
+                "system": {
+                  "median": 3924.0,
+                  "lo": 3915.0,
+                  "hi": 3949.0,
+                  "peak_mib": 9.9
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "resizing",
+          "name": "string growth",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 2120.0,
+                  "lo": 2116.0,
+                  "hi": 2122.0,
+                  "peak_mib": 10.4
+                },
+                "jemalloc": {
+                  "median": 3655.0,
+                  "lo": 3622.0,
+                  "hi": 3665.0,
+                  "peak_mib": 9.5
+                },
+                "mimalloc": {
+                  "median": 3671.0,
+                  "lo": 3660.0,
+                  "hi": 3682.0,
+                  "peak_mib": 20.3
+                },
+                "snmalloc": {
+                  "median": 2014.0,
+                  "lo": 2008.0,
+                  "hi": 2988.0,
+                  "peak_mib": 12.0
+                },
+                "system": {
+                  "median": 3736.0,
+                  "lo": 3670.0,
+                  "hi": 3758.0,
+                  "peak_mib": 6.0
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 2139.0,
+                  "lo": 2137.0,
+                  "hi": 2139.0,
+                  "peak_mib": 10.4
+                },
+                "jemalloc": {
+                  "median": 3763.0,
+                  "lo": 3728.0,
+                  "hi": 3767.0,
+                  "peak_mib": 9.5
+                },
+                "mimalloc": {
+                  "median": 3720.0,
+                  "lo": 3705.0,
+                  "hi": 3731.0,
+                  "peak_mib": 20.3
+                },
+                "snmalloc": {
+                  "median": 2067.0,
+                  "lo": 2065.0,
+                  "hi": 3139.0,
+                  "peak_mib": 12.0
+                },
+                "system": {
+                  "median": 3872.0,
+                  "lo": 3854.0,
+                  "hi": 3900.0,
+                  "peak_mib": 6.0
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "resizing",
+          "name": "many vectors",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 137.2,
+                  "lo": 136.2,
+                  "hi": 138.1,
+                  "peak_mib": 21.15
+                },
+                "jemalloc": {
+                  "median": 141.4,
+                  "lo": 140.7,
+                  "hi": 142.1,
+                  "peak_mib": 27.5
+                },
+                "mimalloc": {
+                  "median": 130.4,
+                  "lo": 130.1,
+                  "hi": 130.7,
+                  "peak_mib": 22.3
+                },
+                "snmalloc": {
+                  "median": 134.1,
+                  "lo": 133.3,
+                  "hi": 135.5,
+                  "peak_mib": 25.1
+                },
+                "system": {
+                  "median": 726.9,
+                  "lo": 721.0,
+                  "hi": 733.4,
+                  "peak_mib": 18.3
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 138.4,
+                  "lo": 137.5,
+                  "hi": 139.6,
+                  "peak_mib": 21.15
+                },
+                "jemalloc": {
+                  "median": 144.8,
+                  "lo": 144.6,
+                  "hi": 145.6,
+                  "peak_mib": 27.5
+                },
+                "mimalloc": {
+                  "median": 130.8,
+                  "lo": 130.4,
+                  "hi": 131.2,
+                  "peak_mib": 22.3
+                },
+                "snmalloc": {
+                  "median": 136.2,
+                  "lo": 135.7,
+                  "hi": 137.0,
+                  "peak_mib": 25.1
+                },
+                "system": {
+                  "median": 797.1,
+                  "lo": 791.2,
+                  "hi": 803.1,
+                  "peak_mib": 18.3
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "resizing",
+          "name": "realloc random",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 15.0,
+                  "lo": 14.98,
+                  "hi": 15.06,
+                  "peak_mib": 24.0
+                },
+                "jemalloc": {
+                  "median": 8.333,
+                  "lo": 8.224,
+                  "hi": 8.391,
+                  "peak_mib": 17.0
+                },
+                "mimalloc": {
+                  "median": 11.52,
+                  "lo": 11.48,
+                  "hi": 11.6,
+                  "peak_mib": 18.4
+                },
+                "snmalloc": {
+                  "median": 11.58,
+                  "lo": 11.29,
+                  "hi": 11.68,
+                  "peak_mib": 16.65
+                },
+                "system": {
+                  "median": 7.559,
+                  "lo": 7.541,
+                  "hi": 7.576,
+                  "peak_mib": 15.0
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 15.06,
+                  "lo": 15.0,
+                  "hi": 15.11,
+                  "peak_mib": 24.0
+                },
+                "jemalloc": {
+                  "median": 8.371,
+                  "lo": 8.273,
+                  "hi": 8.419,
+                  "peak_mib": 17.0
+                },
+                "mimalloc": {
+                  "median": 11.54,
+                  "lo": 11.5,
+                  "hi": 11.62,
+                  "peak_mib": 18.4
+                },
+                "snmalloc": {
+                  "median": 11.61,
+                  "lo": 11.32,
+                  "hi": 11.72,
+                  "peak_mib": 16.65
+                },
+                "system": {
+                  "median": 7.535,
+                  "lo": 7.516,
+                  "hi": 7.568,
+                  "peak_mib": 15.0
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "large",
+          "name": "medium blocks",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 0.9115,
+                  "lo": 0.906,
+                  "hi": 0.916,
+                  "peak_mib": 62.4
+                },
+                "jemalloc": {
+                  "median": 0.585,
+                  "lo": 0.5815,
+                  "hi": 0.588,
+                  "peak_mib": 57.2
+                },
+                "mimalloc": {
+                  "median": 0.782,
+                  "lo": 0.775,
+                  "hi": 0.785,
+                  "peak_mib": 122.3
+                },
+                "snmalloc": {
+                  "median": 0.6745,
+                  "lo": 0.662,
+                  "hi": 0.68,
+                  "peak_mib": 67.65
+                },
+                "system": {
+                  "median": 0.4155,
+                  "lo": 0.413,
+                  "hi": 0.4165,
+                  "peak_mib": 53.1
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 0.917,
+                  "lo": 0.9115,
+                  "hi": 0.923,
+                  "peak_mib": 62.4
+                },
+                "jemalloc": {
+                  "median": 0.633,
+                  "lo": 0.629,
+                  "hi": 0.635,
+                  "peak_mib": 57.2
+                },
+                "mimalloc": {
+                  "median": 0.7915,
+                  "lo": 0.784,
+                  "hi": 0.794,
+                  "peak_mib": 122.3
+                },
+                "snmalloc": {
+                  "median": 0.7055,
+                  "lo": 0.694,
+                  "hi": 0.711,
+                  "peak_mib": 67.65
+                },
+                "system": {
+                  "median": 0.4165,
+                  "lo": 0.415,
+                  "hi": 0.418,
+                  "peak_mib": 53.1
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "large",
+          "name": "large blocks",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 0.079,
+                  "lo": 0.078,
+                  "hi": 0.08,
+                  "peak_mib": 23.6
+                },
+                "jemalloc": {
+                  "median": 0.002,
+                  "lo": 0.002,
+                  "hi": 0.002,
+                  "peak_mib": 24.15
+                },
+                "mimalloc": {
+                  "median": 0.079,
+                  "lo": 0.078,
+                  "hi": 0.0795,
+                  "peak_mib": 22.4
+                },
+                "snmalloc": {
+                  "median": 0.019,
+                  "lo": 0.018,
+                  "hi": 0.019,
+                  "peak_mib": 25.2
+                },
+                "system": {
+                  "median": 0.055,
+                  "lo": 0.054,
+                  "hi": 0.057,
+                  "peak_mib": 18.1
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 0.085,
+                  "lo": 0.083,
+                  "hi": 0.085,
+                  "peak_mib": 23.6
+                },
+                "jemalloc": {
+                  "median": 0.002,
+                  "lo": 0.002,
+                  "hi": 0.002,
+                  "peak_mib": 24.15
+                },
+                "mimalloc": {
+                  "median": 0.0815,
+                  "lo": 0.0805,
+                  "hi": 0.082,
+                  "peak_mib": 22.4
+                },
+                "snmalloc": {
+                  "median": 0.021,
+                  "lo": 0.021,
+                  "hi": 0.021,
+                  "peak_mib": 25.2
+                },
+                "system": {
+                  "median": 0.092,
+                  "lo": 0.092,
+                  "hi": 0.093,
+                  "peak_mib": 18.1
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "memory",
+          "name": "burst retention",
+          "lower": true,
+          "size": true,
+          "primary": "value",
+          "metrics": {
+            "value": {
+              "unit": "MiB",
+              "results": {
+                "bcmalloc": {
+                  "median": 10.71,
+                  "lo": 10.71,
+                  "hi": 55.68,
+                  "peak_mib": 265.0
+                },
+                "jemalloc": {
+                  "median": 268.5,
+                  "lo": 268.5,
+                  "hi": 268.5,
+                  "peak_mib": 271.2
+                },
+                "mimalloc": {
+                  "median": 264.0,
+                  "lo": 264.0,
+                  "hi": 264.1,
+                  "peak_mib": 268.5
+                },
+                "snmalloc": {
+                  "median": 261.3,
+                  "lo": 261.3,
+                  "hi": 261.3,
+                  "peak_mib": 265.2
+                },
+                "system": {
+                  "median": 0.195,
+                  "lo": 0.195,
+                  "hi": 0.2265,
+                  "peak_mib": 266.2
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "memory",
+          "name": "half freed",
+          "lower": true,
+          "size": true,
+          "primary": "value",
+          "metrics": {
+            "value": {
+              "unit": "MiB",
+              "results": {
+                "bcmalloc": {
+                  "median": 157.3,
+                  "lo": 157.3,
+                  "hi": 157.4,
+                  "peak_mib": 159.7
+                },
+                "jemalloc": {
+                  "median": 156.8,
+                  "lo": 156.8,
+                  "hi": 156.8,
+                  "peak_mib": 159.5
+                },
+                "mimalloc": {
+                  "median": 156.0,
+                  "lo": 156.0,
+                  "hi": 156.0,
+                  "peak_mib": 160.5
+                },
+                "snmalloc": {
+                  "median": 153.4,
+                  "lo": 153.4,
+                  "hi": 153.4,
+                  "peak_mib": 157.3
+                },
+                "system": {
+                  "median": 183.2,
+                  "lo": 183.2,
+                  "hi": 183.3,
+                  "peak_mib": 185.3
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "memory",
+          "name": "phase churn",
+          "lower": true,
+          "size": true,
+          "primary": "value",
+          "metrics": {
+            "value": {
+              "unit": "MiB",
+              "results": {
+                "bcmalloc": {
+                  "median": 184.2,
+                  "lo": 184.2,
+                  "hi": 184.3,
+                  "peak_mib": 284.2
+                },
+                "jemalloc": {
+                  "median": 162.5,
+                  "lo": 160.0,
+                  "hi": 163.9,
+                  "peak_mib": 231.6
+                },
+                "mimalloc": {
+                  "median": 182.8,
+                  "lo": 182.7,
+                  "hi": 182.8,
+                  "peak_mib": 262.5
+                },
+                "snmalloc": {
+                  "median": 149.7,
+                  "lo": 149.7,
+                  "hi": 149.8,
+                  "peak_mib": 200.9
+                },
+                "system": {
+                  "median": 135.2,
+                  "lo": 135.2,
+                  "hi": 135.2,
+                  "peak_mib": 179.3
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "latency",
+          "name": "latency churn 1 thread",
+          "lower": true,
+          "size": false,
+          "primary": "p99",
+          "metrics": {
+            "p50": {
+              "unit": "ns",
+              "results": {
+                "bcmalloc": {
+                  "median": 2.812,
+                  "lo": 2.656,
+                  "hi": 2.812,
+                  "peak_mib": 11.75
+                },
+                "jemalloc": {
+                  "median": 3.281,
+                  "lo": 3.281,
+                  "hi": 3.281,
+                  "peak_mib": 11.3
+                },
+                "mimalloc": {
+                  "median": 3.594,
+                  "lo": 3.594,
+                  "hi": 3.75,
+                  "peak_mib": 14.3
+                },
+                "snmalloc": {
+                  "median": 3.594,
+                  "lo": 3.594,
+                  "hi": 3.594,
+                  "peak_mib": 12.7
+                },
+                "system": {
+                  "median": 8.594,
+                  "lo": 8.594,
+                  "hi": 8.594,
+                  "peak_mib": 10.6
+                }
+              }
+            },
+            "p99": {
+              "unit": "ns",
+              "results": {
+                "bcmalloc": {
+                  "median": 4.297,
+                  "lo": 4.219,
+                  "hi": 4.375,
+                  "peak_mib": 11.75
+                },
+                "jemalloc": {
+                  "median": 12.81,
+                  "lo": 12.66,
+                  "hi": 12.97,
+                  "peak_mib": 11.3
+                },
+                "mimalloc": {
+                  "median": 5.156,
+                  "lo": 5.156,
+                  "hi": 5.234,
+                  "peak_mib": 14.3
+                },
+                "snmalloc": {
+                  "median": 5.156,
+                  "lo": 5.0,
+                  "hi": 5.156,
+                  "peak_mib": 12.7
+                },
+                "system": {
+                  "median": 14.53,
+                  "lo": 14.53,
+                  "hi": 14.61,
+                  "peak_mib": 10.6
+                }
+              }
+            },
+            "p999": {
+              "unit": "ns",
+              "results": {
+                "bcmalloc": {
+                  "median": 5.469,
+                  "lo": 5.391,
+                  "hi": 5.625,
+                  "peak_mib": 11.75
+                },
+                "jemalloc": {
+                  "median": 16.09,
+                  "lo": 15.94,
+                  "hi": 16.09,
+                  "peak_mib": 11.3
+                },
+                "mimalloc": {
+                  "median": 6.25,
+                  "lo": 6.094,
+                  "hi": 6.406,
+                  "peak_mib": 14.3
+                },
+                "snmalloc": {
+                  "median": 10.86,
+                  "lo": 10.78,
+                  "hi": 10.94,
+                  "peak_mib": 12.7
+                },
+                "system": {
+                  "median": 19.69,
+                  "lo": 19.69,
+                  "hi": 20.0,
+                  "peak_mib": 10.6
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "latency",
+          "name": "latency churn 8 threads",
+          "lower": true,
+          "size": false,
+          "primary": "p99",
+          "metrics": {
+            "p50": {
+              "unit": "ns",
+              "results": {
+                "bcmalloc": {
+                  "median": 2.812,
+                  "lo": 2.812,
+                  "hi": 2.812,
+                  "peak_mib": 88.1
+                },
+                "jemalloc": {
+                  "median": 3.281,
+                  "lo": 3.281,
+                  "hi": 3.281,
+                  "peak_mib": 61.75
+                },
+                "mimalloc": {
+                  "median": 3.75,
+                  "lo": 3.75,
+                  "hi": 3.75,
+                  "peak_mib": 102.6
+                },
+                "snmalloc": {
+                  "median": 3.75,
+                  "lo": 3.75,
+                  "hi": 3.75,
+                  "peak_mib": 84.2
+                },
+                "system": {
+                  "median": 9.062,
+                  "lo": 9.062,
+                  "hi": 9.062,
+                  "peak_mib": 60.35
+                }
+              }
+            },
+            "p99": {
+              "unit": "ns",
+              "results": {
+                "bcmalloc": {
+                  "median": 4.531,
+                  "lo": 4.531,
+                  "hi": 4.531,
+                  "peak_mib": 88.1
+                },
+                "jemalloc": {
+                  "median": 13.13,
+                  "lo": 13.13,
+                  "hi": 13.13,
+                  "peak_mib": 61.75
+                },
+                "mimalloc": {
+                  "median": 8.438,
+                  "lo": 7.812,
+                  "hi": 8.672,
+                  "peak_mib": 102.6
+                },
+                "snmalloc": {
+                  "median": 7.266,
+                  "lo": 6.719,
+                  "hi": 7.656,
+                  "peak_mib": 84.2
+                },
+                "system": {
+                  "median": 15.78,
+                  "lo": 15.78,
+                  "hi": 15.78,
+                  "peak_mib": 60.35
+                }
+              }
+            },
+            "p999": {
+              "unit": "ns",
+              "results": {
+                "bcmalloc": {
+                  "median": 7.578,
+                  "lo": 7.266,
+                  "hi": 7.656,
+                  "peak_mib": 88.1
+                },
+                "jemalloc": {
+                  "median": 16.56,
+                  "lo": 16.56,
+                  "hi": 16.56,
+                  "peak_mib": 61.75
+                },
+                "mimalloc": {
+                  "median": 12.5,
+                  "lo": 11.72,
+                  "hi": 13.59,
+                  "peak_mib": 102.6
+                },
+                "snmalloc": {
+                  "median": 12.34,
+                  "lo": 12.03,
+                  "hi": 12.5,
+                  "peak_mib": 84.2
+                },
+                "system": {
+                  "median": 46.17,
+                  "lo": 44.22,
+                  "hi": 47.27,
+                  "peak_mib": 60.35
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "latency",
+          "name": "latency remote frees",
+          "lower": true,
+          "size": false,
+          "primary": "p99",
+          "metrics": {
+            "p50": {
+              "unit": "ns",
+              "results": {
+                "bcmalloc": {
+                  "median": 1.875,
+                  "lo": 1.875,
+                  "hi": 2.032,
+                  "peak_mib": 76.5
+                },
+                "jemalloc": {
+                  "median": 11.09,
+                  "lo": 10.0,
+                  "hi": 13.75,
+                  "peak_mib": 44.85
+                },
+                "mimalloc": {
+                  "median": 10.94,
+                  "lo": 10.63,
+                  "hi": 11.72,
+                  "peak_mib": 54.6
+                },
+                "snmalloc": {
+                  "median": 15.0,
+                  "lo": 5.312,
+                  "hi": 17.19,
+                  "peak_mib": 47.9
+                },
+                "system": {
+                  "median": 87.97,
+                  "lo": 82.81,
+                  "hi": 88.75,
+                  "peak_mib": 43.9
+                }
+              }
+            },
+            "p99": {
+              "unit": "ns",
+              "results": {
+                "bcmalloc": {
+                  "median": 82.34,
+                  "lo": 29.38,
+                  "hi": 105.0,
+                  "peak_mib": 76.5
+                },
+                "jemalloc": {
+                  "median": 78.44,
+                  "lo": 74.84,
+                  "hi": 89.84,
+                  "peak_mib": 44.85
+                },
+                "mimalloc": {
+                  "median": 428.0,
+                  "lo": 280.6,
+                  "hi": 559.4,
+                  "peak_mib": 54.6
+                },
+                "snmalloc": {
+                  "median": 274.7,
+                  "lo": 49.06,
+                  "hi": 349.4,
+                  "peak_mib": 47.9
+                },
+                "system": {
+                  "median": 272.5,
+                  "lo": 265.3,
+                  "hi": 275.6,
+                  "peak_mib": 43.9
+                }
+              }
+            },
+            "p999": {
+              "unit": "ns",
+              "results": {
+                "bcmalloc": {
+                  "median": 136.1,
+                  "lo": 44.38,
+                  "hi": 143.4,
+                  "peak_mib": 76.5
+                },
+                "jemalloc": {
+                  "median": 113.5,
+                  "lo": 110.3,
+                  "hi": 124.8,
+                  "peak_mib": 44.85
+                },
+                "mimalloc": {
+                  "median": 830.2,
+                  "lo": 744.8,
+                  "hi": 954.4,
+                  "peak_mib": 54.6
+                },
+                "snmalloc": {
+                  "median": 452.3,
+                  "lo": 78.44,
+                  "hi": 506.6,
+                  "peak_mib": 47.9
+                },
+                "system": {
+                  "median": 565.3,
+                  "lo": 500.3,
+                  "hi": 603.8,
+                  "peak_mib": 43.9
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "suite": "apps",
+      "machine": "linux",
+      "description": "AMD EPYC 9R45, Debian GNU/Linux 13 (trixie), Linux 7.2.13",
+      "date": "2026-12-05",
+      "samples": 10,
+      "baseline": "mimalloc",
+      "allocators": [
+        "system",
+        "bcmalloc",
+        "mimalloc",
+        "jemalloc",
+        "snmalloc"
+      ],
+      "workloads": [
+        {
+          "group": "apps",
+          "name": "json",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "MB/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 266.0,
+                  "lo": 265.3,
+                  "hi": 266.6,
+                  "peak_mib": 61.25
+                },
+                "jemalloc": {
+                  "median": 230.4,
+                  "lo": 230.0,
+                  "hi": 231.0,
+                  "peak_mib": 59.05
+                },
+                "mimalloc": {
+                  "median": 245.6,
+                  "lo": 244.0,
+                  "hi": 246.2,
+                  "peak_mib": 108.2
+                },
+                "snmalloc": {
+                  "median": 235.9,
+                  "lo": 235.2,
+                  "hi": 237.2,
+                  "peak_mib": 61.85
+                },
+                "system": {
+                  "median": 165.0,
+                  "lo": 164.7,
+                  "hi": 166.5,
+                  "peak_mib": 58.55
+                }
+              }
+            },
+            "warm": {
+              "unit": "MB/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 265.4,
+                  "lo": 264.9,
+                  "hi": 266.3,
+                  "peak_mib": 61.25
+                },
+                "jemalloc": {
+                  "median": 233.8,
+                  "lo": 232.6,
+                  "hi": 235.7,
+                  "peak_mib": 59.05
+                },
+                "mimalloc": {
+                  "median": 245.6,
+                  "lo": 245.0,
+                  "hi": 245.9,
+                  "peak_mib": 108.2
+                },
+                "snmalloc": {
+                  "median": 239.6,
+                  "lo": 238.7,
+                  "hi": 240.0,
+                  "peak_mib": 61.85
+                },
+                "system": {
+                  "median": 171.5,
+                  "lo": 170.1,
+                  "hi": 171.9,
+                  "peak_mib": 58.55
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "apps",
+          "name": "regex",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "MB/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 1421.0,
+                  "lo": 1419.0,
+                  "hi": 1423.0,
+                  "peak_mib": 29.15
+                },
+                "jemalloc": {
+                  "median": 1373.0,
+                  "lo": 1370.0,
+                  "hi": 1377.0,
+                  "peak_mib": 22.55
+                },
+                "mimalloc": {
+                  "median": 1414.0,
+                  "lo": 1411.0,
+                  "hi": 1416.0,
+                  "peak_mib": 49.1
+                },
+                "snmalloc": {
+                  "median": 1412.0,
+                  "lo": 1411.0,
+                  "hi": 1415.0,
+                  "peak_mib": 25.2
+                },
+                "system": {
+                  "median": 1324.0,
+                  "lo": 1321.0,
+                  "hi": 1327.0,
+                  "peak_mib": 17.75
+                }
+              }
+            },
+            "warm": {
+              "unit": "MB/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 1425.0,
+                  "lo": 1422.0,
+                  "hi": 1427.0,
+                  "peak_mib": 29.15
+                },
+                "jemalloc": {
+                  "median": 1379.0,
+                  "lo": 1378.0,
+                  "hi": 1383.0,
+                  "peak_mib": 22.55
+                },
+                "mimalloc": {
+                  "median": 1418.0,
+                  "lo": 1414.0,
+                  "hi": 1420.0,
+                  "peak_mib": 49.1
+                },
+                "snmalloc": {
+                  "median": 1422.0,
+                  "lo": 1420.0,
+                  "hi": 1424.0,
+                  "peak_mib": 25.2
+                },
+                "system": {
+                  "median": 1331.0,
+                  "lo": 1329.0,
+                  "hi": 1333.0,
+                  "peak_mib": 17.75
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "apps",
+          "name": "syn",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "MB/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 13.7,
+                  "lo": 13.63,
+                  "hi": 13.82,
+                  "peak_mib": 72.9
+                },
+                "jemalloc": {
+                  "median": 11.44,
+                  "lo": 11.36,
+                  "hi": 11.46,
+                  "peak_mib": 100.1
+                },
+                "mimalloc": {
+                  "median": 12.65,
+                  "lo": 12.63,
+                  "hi": 12.67,
+                  "peak_mib": 98.75
+                },
+                "snmalloc": {
+                  "median": 11.59,
+                  "lo": 11.46,
+                  "hi": 11.63,
+                  "peak_mib": 75.7
+                },
+                "system": {
+                  "median": 8.979,
+                  "lo": 8.94,
+                  "hi": 9.044,
+                  "peak_mib": 64.9
+                }
+              }
+            },
+            "warm": {
+              "unit": "MB/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 13.71,
+                  "lo": 13.69,
+                  "hi": 13.85,
+                  "peak_mib": 72.9
+                },
+                "jemalloc": {
+                  "median": 11.54,
+                  "lo": 11.48,
+                  "hi": 11.6,
+                  "peak_mib": 100.1
+                },
+                "mimalloc": {
+                  "median": 12.66,
+                  "lo": 12.63,
+                  "hi": 12.69,
+                  "peak_mib": 98.75
+                },
+                "snmalloc": {
+                  "median": 11.68,
+                  "lo": 11.56,
+                  "hi": 11.75,
+                  "peak_mib": 75.7
+                },
+                "system": {
+                  "median": 9.067,
+                  "lo": 9.014,
+                  "hi": 9.133,
+                  "peak_mib": 64.9
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "apps",
+          "name": "http",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "kreq/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 424.2,
+                  "lo": 419.8,
+                  "hi": 434.3,
+                  "peak_mib": 6.8
+                },
+                "jemalloc": {
+                  "median": 411.2,
+                  "lo": 401.7,
+                  "hi": 424.1,
+                  "peak_mib": 6.35
+                },
+                "mimalloc": {
+                  "median": 413.0,
+                  "lo": 393.8,
+                  "hi": 422.8,
+                  "peak_mib": 12.7
+                },
+                "snmalloc": {
+                  "median": 402.1,
+                  "lo": 393.5,
+                  "hi": 410.9,
+                  "peak_mib": 7.6
+                },
+                "system": {
+                  "median": 355.3,
+                  "lo": 337.9,
+                  "hi": 369.3,
+                  "peak_mib": 5.2
+                }
+              }
+            },
+            "warm": {
+              "unit": "kreq/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 406.7,
+                  "lo": 379.7,
+                  "hi": 429.7,
+                  "peak_mib": 6.8
+                },
+                "jemalloc": {
+                  "median": 418.1,
+                  "lo": 412.3,
+                  "hi": 421.2,
+                  "peak_mib": 6.35
+                },
+                "mimalloc": {
+                  "median": 416.2,
+                  "lo": 400.5,
+                  "hi": 422.7,
+                  "peak_mib": 12.7
+                },
+                "snmalloc": {
+                  "median": 411.2,
+                  "lo": 401.5,
+                  "hi": 423.1,
+                  "peak_mib": 7.6
+                },
+                "system": {
+                  "median": 347.5,
+                  "lo": 339.5,
+                  "hi": 369.6,
+                  "peak_mib": 5.2
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "apps",
+          "name": "tokio channels",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "Mmsg/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 5.604,
+                  "lo": 5.317,
+                  "hi": 5.819,
+                  "peak_mib": 6.45
+                },
+                "jemalloc": {
+                  "median": 5.474,
+                  "lo": 5.407,
+                  "hi": 5.541,
+                  "peak_mib": 6.75
+                },
+                "mimalloc": {
+                  "median": 4.451,
+                  "lo": 4.319,
+                  "hi": 4.518,
+                  "peak_mib": 10.35
+                },
+                "snmalloc": {
+                  "median": 5.489,
+                  "lo": 5.365,
+                  "hi": 5.582,
+                  "peak_mib": 7.2
+                },
+                "system": {
+                  "median": 4.079,
+                  "lo": 4.004,
+                  "hi": 4.237,
+                  "peak_mib": 5.05
+                }
+              }
+            },
+            "warm": {
+              "unit": "Mmsg/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 5.729,
+                  "lo": 5.546,
+                  "hi": 5.807,
+                  "peak_mib": 6.45
+                },
+                "jemalloc": {
+                  "median": 5.546,
+                  "lo": 5.356,
+                  "hi": 5.716,
+                  "peak_mib": 6.75
+                },
+                "mimalloc": {
+                  "median": 4.492,
+                  "lo": 4.395,
+                  "hi": 4.585,
+                  "peak_mib": 10.35
+                },
+                "snmalloc": {
+                  "median": 5.531,
+                  "lo": 5.458,
+                  "hi": 5.58,
+                  "peak_mib": 7.2
+                },
+                "system": {
+                  "median": 4.143,
+                  "lo": 4.045,
+                  "hi": 4.173,
+                  "peak_mib": 5.05
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "apps",
+          "name": "kv store",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "ops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 90640.0,
+                  "lo": 90400.0,
+                  "hi": 99820.0,
+                  "peak_mib": 618.8
+                },
+                "jemalloc": {
+                  "median": 91790.0,
+                  "lo": 91280.0,
+                  "hi": 97600.0,
+                  "peak_mib": 788.4
+                },
+                "mimalloc": {
+                  "median": 88960.0,
+                  "lo": 88910.0,
+                  "hi": 98680.0,
+                  "peak_mib": 727.7
+                },
+                "snmalloc": {
+                  "median": 93680.0,
+                  "lo": 92890.0,
+                  "hi": 99520.0,
+                  "peak_mib": 789.1
+                },
+                "system": {
+                  "median": 92890.0,
+                  "lo": 92630.0,
+                  "hi": 96830.0,
+                  "peak_mib": 530.9
+                }
+              }
+            },
+            "warm": {
+              "unit": "ops/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 88820.0,
+                  "lo": 88580.0,
+                  "hi": 88970.0,
+                  "peak_mib": 618.8
+                },
+                "jemalloc": {
+                  "median": 90250.0,
+                  "lo": 89970.0,
+                  "hi": 91740.0,
+                  "peak_mib": 788.4
+                },
+                "mimalloc": {
+                  "median": 89040.0,
+                  "lo": 88770.0,
+                  "hi": 89230.0,
+                  "peak_mib": 727.7
+                },
+                "snmalloc": {
+                  "median": 89750.0,
+                  "lo": 89660.0,
+                  "hi": 89970.0,
+                  "peak_mib": 789.1
+                },
+                "system": {
+                  "median": 90120.0,
+                  "lo": 89900.0,
+                  "hi": 90460.0,
+                  "peak_mib": 530.9
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "apps",
+          "name": "http many",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "req/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 585700.0,
+                  "lo": 571600.0,
+                  "hi": 605600.0,
+                  "peak_mib": 46.35
+                },
+                "jemalloc": {
+                  "median": 546900.0,
+                  "lo": 532500.0,
+                  "hi": 571200.0,
+                  "peak_mib": 28.45
+                },
+                "mimalloc": {
+                  "median": 514900.0,
+                  "lo": 500000.0,
+                  "hi": 522800.0,
+                  "peak_mib": 66.9
+                },
+                "snmalloc": {
+                  "median": 560900.0,
+                  "lo": 531400.0,
+                  "hi": 595300.0,
+                  "peak_mib": 35.05
+                },
+                "system": {
+                  "median": 206100.0,
+                  "lo": 189600.0,
+                  "hi": 223500.0,
+                  "peak_mib": 26.2
+                }
+              }
+            },
+            "p99": {
+              "unit": "us",
+              "results": {
+                "bcmalloc": {
+                  "median": 719.0,
+                  "lo": 694.0,
+                  "hi": 746.5,
+                  "peak_mib": 46.35
+                },
+                "jemalloc": {
+                  "median": 767.0,
+                  "lo": 730.0,
+                  "hi": 798.0,
+                  "peak_mib": 28.45
+                },
+                "mimalloc": {
+                  "median": 782.5,
+                  "lo": 772.5,
+                  "hi": 837.5,
+                  "peak_mib": 66.9
+                },
+                "snmalloc": {
+                  "median": 739.5,
+                  "lo": 717.0,
+                  "hi": 763.5,
+                  "peak_mib": 35.05
+                },
+                "system": {
+                  "median": 2191.0,
+                  "lo": 2177.0,
+                  "hi": 2195.0,
+                  "peak_mib": 26.2
+                }
+              }
+            },
+            "warm": {
+              "unit": "req/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 632100.0,
+                  "lo": 628300.0,
+                  "hi": 634100.0,
+                  "peak_mib": 46.35
+                },
+                "jemalloc": {
+                  "median": 587000.0,
+                  "lo": 580100.0,
+                  "hi": 594200.0,
+                  "peak_mib": 28.45
+                },
+                "mimalloc": {
+                  "median": 565100.0,
+                  "lo": 556300.0,
+                  "hi": 569900.0,
+                  "peak_mib": 66.9
+                },
+                "snmalloc": {
+                  "median": 599500.0,
+                  "lo": 594100.0,
+                  "hi": 608300.0,
+                  "peak_mib": 35.05
+                },
+                "system": {
+                  "median": 225100.0,
+                  "lo": 223900.0,
+                  "hi": 228800.0,
+                  "peak_mib": 26.2
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "apps",
+          "name": "rayon",
+          "lower": false,
+          "size": false,
+          "primary": "warm",
+          "metrics": {
+            "cold": {
+              "unit": "records/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 2756000.0,
+                  "lo": 2735000.0,
+                  "hi": 2796000.0,
+                  "peak_mib": 1341.0
+                },
+                "jemalloc": {
+                  "median": 1921000.0,
+                  "lo": 1886000.0,
+                  "hi": 1954000.0,
+                  "peak_mib": 1311.0
+                },
+                "mimalloc": {
+                  "median": 1312000.0,
+                  "lo": 1307000.0,
+                  "hi": 1321000.0,
+                  "peak_mib": 1485.0
+                },
+                "snmalloc": {
+                  "median": 2020000.0,
+                  "lo": 1984000.0,
+                  "hi": 2041000.0,
+                  "peak_mib": 1473.0
+                },
+                "system": {
+                  "median": 1275000.0,
+                  "lo": 1251000.0,
+                  "hi": 1297000.0,
+                  "peak_mib": 1591.0
+                }
+              }
+            },
+            "warm": {
+              "unit": "records/s",
+              "results": {
+                "bcmalloc": {
+                  "median": 2798000.0,
+                  "lo": 2763000.0,
+                  "hi": 2821000.0,
+                  "peak_mib": 1341.0
+                },
+                "jemalloc": {
+                  "median": 2058000.0,
+                  "lo": 2039000.0,
+                  "hi": 2063000.0,
+                  "peak_mib": 1311.0
+                },
+                "mimalloc": {
+                  "median": 1325000.0,
+                  "lo": 1306000.0,
+                  "hi": 1332000.0,
+                  "peak_mib": 1485.0
+                },
+                "snmalloc": {
+                  "median": 1973000.0,
+                  "lo": 1971000.0,
+                  "hi": 1978000.0,
+                  "peak_mib": 1473.0
+                },
+                "system": {
+                  "median": 744500.0,
+                  "lo": 690200.0,
+                  "hi": 763600.0,
+                  "peak_mib": 1591.0
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "suite": "mimalloc-bench",
+      "machine": "linux",
+      "description": "AMD EPYC 9354P 32-Core Processor, Ubuntu 24.04.5 LTS, Linux 6.8.0",
+      "date": "2026-12-02",
+      "samples": 10,
+      "baseline": "mimalloc",
+      "allocators": [
+        "bcmalloc",
+        "mimalloc",
+        "snmalloc",
+        "jemalloc"
+      ],
+      "workloads": [
+        {
+          "group": "mimalloc-bench",
+          "name": "cfrac",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 3.199,
+                  "lo": 3.194,
+                  "hi": 3.21,
+                  "peak_mib": 3.5
+                },
+                "jemalloc": {
+                  "median": 3.302,
+                  "lo": 3.298,
+                  "hi": 3.32,
+                  "peak_mib": 5.25
+                },
+                "mimalloc": {
+                  "median": 3.193,
+                  "lo": 3.189,
+                  "hi": 3.237,
+                  "peak_mib": 4.418
+                },
+                "snmalloc": {
+                  "median": 3.172,
+                  "lo": 3.153,
+                  "hi": 3.214,
+                  "peak_mib": 3.25
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "espresso",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 3.451,
+                  "lo": 3.443,
+                  "hi": 3.471,
+                  "peak_mib": 4.0
+                },
+                "jemalloc": {
+                  "median": 3.558,
+                  "lo": 3.55,
+                  "hi": 3.571,
+                  "peak_mib": 6.125
+                },
+                "mimalloc": {
+                  "median": 3.499,
+                  "lo": 3.494,
+                  "hi": 3.523,
+                  "peak_mib": 10.17
+                },
+                "snmalloc": {
+                  "median": 3.434,
+                  "lo": 3.427,
+                  "hi": 3.45,
+                  "peak_mib": 4.5
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "barnes",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 2.184,
+                  "lo": 2.18,
+                  "hi": 2.187,
+                  "peak_mib": 63.46
+                },
+                "jemalloc": {
+                  "median": 2.273,
+                  "lo": 2.269,
+                  "hi": 2.277,
+                  "peak_mib": 59.75
+                },
+                "mimalloc": {
+                  "median": 2.221,
+                  "lo": 2.217,
+                  "hi": 2.226,
+                  "peak_mib": 65.65
+                },
+                "snmalloc": {
+                  "median": 2.273,
+                  "lo": 2.267,
+                  "hi": 2.281,
+                  "peak_mib": 58.0
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "redis",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 3.38,
+                  "lo": 3.34,
+                  "hi": 3.46,
+                  "peak_mib": 11.01
+                },
+                "jemalloc": {
+                  "median": 3.88,
+                  "lo": 3.88,
+                  "hi": 3.9,
+                  "peak_mib": 9.625
+                },
+                "mimalloc": {
+                  "median": 3.56,
+                  "lo": 3.56,
+                  "hi": 3.64,
+                  "peak_mib": 20.09
+                },
+                "snmalloc": {
+                  "median": 3.3,
+                  "lo": 3.24,
+                  "hi": 3.32,
+                  "peak_mib": 7.75
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "larsonN",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 1.058,
+                  "lo": 1.046,
+                  "hi": 1.077,
+                  "peak_mib": 367.5
+                },
+                "jemalloc": {
+                  "median": 1.35,
+                  "lo": 1.334,
+                  "hi": 1.376,
+                  "peak_mib": 269.0
+                },
+                "mimalloc": {
+                  "median": 1.163,
+                  "lo": 1.143,
+                  "hi": 1.198,
+                  "peak_mib": 322.5
+                },
+                "snmalloc": {
+                  "median": 1.223,
+                  "lo": 1.21,
+                  "hi": 1.254,
+                  "peak_mib": 405.5
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "larsonN-sized",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 1.022,
+                  "lo": 1.006,
+                  "hi": 1.04,
+                  "peak_mib": 373.8
+                },
+                "jemalloc": {
+                  "median": 1.203,
+                  "lo": 1.194,
+                  "hi": 1.225,
+                  "peak_mib": 282.1
+                },
+                "mimalloc": {
+                  "median": 1.108,
+                  "lo": 1.098,
+                  "hi": 1.139,
+                  "peak_mib": 323.7
+                },
+                "snmalloc": {
+                  "median": 1.199,
+                  "lo": 1.187,
+                  "hi": 1.218,
+                  "peak_mib": 410.6
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "mstressN",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 0.6932,
+                  "lo": 0.6832,
+                  "hi": 0.7159,
+                  "peak_mib": 615.7
+                },
+                "jemalloc": {
+                  "median": 1.246,
+                  "lo": 1.24,
+                  "hi": 1.253,
+                  "peak_mib": 526.3
+                },
+                "mimalloc": {
+                  "median": 0.6575,
+                  "lo": 0.6475,
+                  "hi": 0.7002,
+                  "peak_mib": 955.3
+                },
+                "snmalloc": {
+                  "median": 0.8331,
+                  "lo": 0.8226,
+                  "hi": 0.8424,
+                  "peak_mib": 810.0
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "rptestN",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 0.2417,
+                  "lo": 0.2268,
+                  "hi": 0.2627,
+                  "peak_mib": 316.8
+                },
+                "jemalloc": {
+                  "median": 0.4861,
+                  "lo": 0.4703,
+                  "hi": 0.5066,
+                  "peak_mib": 211.9
+                },
+                "mimalloc": {
+                  "median": 0.277,
+                  "lo": 0.2485,
+                  "hi": 0.3217,
+                  "peak_mib": 301.0
+                },
+                "snmalloc": {
+                  "median": 0.2524,
+                  "lo": 0.2421,
+                  "hi": 0.2825,
+                  "peak_mib": 252.4
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "gs",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 0.2445,
+                  "lo": 0.243,
+                  "hi": 0.2482,
+                  "peak_mib": 35.27
+                },
+                "jemalloc": {
+                  "median": 0.2613,
+                  "lo": 0.2594,
+                  "hi": 0.265,
+                  "peak_mib": 33.5
+                },
+                "mimalloc": {
+                  "median": 0.2464,
+                  "lo": 0.2432,
+                  "hi": 0.2498,
+                  "peak_mib": 46.56
+                },
+                "snmalloc": {
+                  "median": 0.2577,
+                  "lo": 0.2561,
+                  "hi": 0.2596,
+                  "peak_mib": 30.0
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "alloc-test1",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 2.555,
+                  "lo": 2.527,
+                  "hi": 2.584,
+                  "peak_mib": 16.23
+                },
+                "jemalloc": {
+                  "median": 2.599,
+                  "lo": 2.583,
+                  "hi": 2.65,
+                  "peak_mib": 13.0
+                },
+                "mimalloc": {
+                  "median": 2.561,
+                  "lo": 2.531,
+                  "hi": 2.588,
+                  "peak_mib": 16.01
+                },
+                "snmalloc": {
+                  "median": 2.615,
+                  "lo": 2.603,
+                  "hi": 2.628,
+                  "peak_mib": 13.5
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "alloc-testN",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 2.345,
+                  "lo": 2.327,
+                  "hi": 2.357,
+                  "peak_mib": 15.75
+                },
+                "jemalloc": {
+                  "median": 2.348,
+                  "lo": 2.322,
+                  "hi": 2.421,
+                  "peak_mib": 16.25
+                },
+                "mimalloc": {
+                  "median": 2.368,
+                  "lo": 2.325,
+                  "hi": 2.404,
+                  "peak_mib": 62.07
+                },
+                "snmalloc": {
+                  "median": 2.366,
+                  "lo": 2.298,
+                  "hi": 2.382,
+                  "peak_mib": 16.13
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "sh6benchN",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 0.06395,
+                  "lo": 0.0621,
+                  "hi": 0.066,
+                  "peak_mib": 281.0
+                },
+                "jemalloc": {
+                  "median": 0.1078,
+                  "lo": 0.1053,
+                  "hi": 0.1107,
+                  "peak_mib": 227.3
+                },
+                "mimalloc": {
+                  "median": 0.0607,
+                  "lo": 0.0578,
+                  "hi": 0.0667,
+                  "peak_mib": 226.4
+                },
+                "snmalloc": {
+                  "median": 0.0949,
+                  "lo": 0.0921,
+                  "hi": 0.0963,
+                  "peak_mib": 275.8
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "sh8benchN",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 0.145,
+                  "lo": 0.1412,
+                  "hi": 0.1481,
+                  "peak_mib": 273.1
+                },
+                "jemalloc": {
+                  "median": 0.2781,
+                  "lo": 0.2746,
+                  "hi": 0.2847,
+                  "peak_mib": 172.2
+                },
+                "mimalloc": {
+                  "median": 0.1502,
+                  "lo": 0.1472,
+                  "hi": 0.1515,
+                  "peak_mib": 506.5
+                },
+                "snmalloc": {
+                  "median": 0.1911,
+                  "lo": 0.1859,
+                  "hi": 0.1951,
+                  "peak_mib": 206.6
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "xmalloc-testN",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 0.187,
+                  "lo": 0.186,
+                  "hi": 0.19,
+                  "peak_mib": 75.79
+                },
+                "jemalloc": {
+                  "median": 0.172,
+                  "lo": 0.17,
+                  "hi": 0.173,
+                  "peak_mib": 139.6
+                },
+                "mimalloc": {
+                  "median": 0.205,
+                  "lo": 0.203,
+                  "hi": 0.208,
+                  "peak_mib": 66.33
+                },
+                "snmalloc": {
+                  "median": 0.1925,
+                  "lo": 0.191,
+                  "hi": 0.194,
+                  "peak_mib": 135.8
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "cache-scratch1",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 1.062,
+                  "lo": 1.062,
+                  "hi": 1.062,
+                  "peak_mib": 4.25
+                },
+                "jemalloc": {
+                  "median": 1.063,
+                  "lo": 1.062,
+                  "hi": 1.063,
+                  "peak_mib": 4.5
+                },
+                "mimalloc": {
+                  "median": 1.062,
+                  "lo": 1.062,
+                  "hi": 1.062,
+                  "peak_mib": 6.25
+                },
+                "snmalloc": {
+                  "median": 1.062,
+                  "lo": 1.062,
+                  "hi": 1.062,
+                  "peak_mib": 4.25
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "cache-scratchN",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 0.0376,
+                  "lo": 0.0375,
+                  "hi": 0.038,
+                  "peak_mib": 4.25
+                },
+                "jemalloc": {
+                  "median": 0.03815,
+                  "lo": 0.038,
+                  "hi": 0.044,
+                  "peak_mib": 4.5
+                },
+                "mimalloc": {
+                  "median": 0.0374,
+                  "lo": 0.0373,
+                  "hi": 0.0387,
+                  "peak_mib": 6.25
+                },
+                "snmalloc": {
+                  "median": 0.0373,
+                  "lo": 0.0373,
+                  "hi": 0.0377,
+                  "peak_mib": 3.75
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "cache-thrash1",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 1.062,
+                  "lo": 1.062,
+                  "hi": 1.062,
+                  "peak_mib": 4.25
+                },
+                "jemalloc": {
+                  "median": 1.063,
+                  "lo": 1.062,
+                  "hi": 1.063,
+                  "peak_mib": 4.5
+                },
+                "mimalloc": {
+                  "median": 1.062,
+                  "lo": 1.061,
+                  "hi": 1.062,
+                  "peak_mib": 6.25
+                },
+                "snmalloc": {
+                  "median": 1.062,
+                  "lo": 1.061,
+                  "hi": 1.062,
+                  "peak_mib": 4.25
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "cache-thrashN",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 0.03735,
+                  "lo": 0.0373,
+                  "hi": 0.0374,
+                  "peak_mib": 4.25
+                },
+                "jemalloc": {
+                  "median": 0.0381,
+                  "lo": 0.0379,
+                  "hi": 0.044,
+                  "peak_mib": 4.5
+                },
+                "mimalloc": {
+                  "median": 0.0374,
+                  "lo": 0.0372,
+                  "hi": 0.0375,
+                  "peak_mib": 6.25
+                },
+                "snmalloc": {
+                  "median": 0.0372,
+                  "lo": 0.0371,
+                  "hi": 0.0372,
+                  "peak_mib": 4.0
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "glibc-simple",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 1.625,
+                  "lo": 1.54,
+                  "hi": 1.649,
+                  "peak_mib": 2.25
+                },
+                "jemalloc": {
+                  "median": 1.927,
+                  "lo": 1.897,
+                  "hi": 1.947,
+                  "peak_mib": 4.5
+                },
+                "mimalloc": {
+                  "median": 1.617,
+                  "lo": 1.532,
+                  "hi": 1.642,
+                  "peak_mib": 3.906
+                },
+                "snmalloc": {
+                  "median": 1.526,
+                  "lo": 1.51,
+                  "hi": 1.628,
+                  "peak_mib": 2.5
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "glibc-thread",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 0.198,
+                  "lo": 0.1895,
+                  "hi": 0.2053,
+                  "peak_mib": 10.5
+                },
+                "jemalloc": {
+                  "median": 0.2056,
+                  "lo": 0.2006,
+                  "hi": 0.2129,
+                  "peak_mib": 14.88
+                },
+                "mimalloc": {
+                  "median": 0.2072,
+                  "lo": 0.2006,
+                  "hi": 0.21,
+                  "peak_mib": 88.14
+                },
+                "snmalloc": {
+                  "median": 0.1944,
+                  "lo": 0.1805,
+                  "hi": 0.1966,
+                  "peak_mib": 21.0
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "rocksdb",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 4.819,
+                  "lo": 4.78,
+                  "hi": 4.884,
+                  "peak_mib": 99.49
+                },
+                "jemalloc": {
+                  "median": 4.988,
+                  "lo": 4.952,
+                  "hi": 5.022,
+                  "peak_mib": 99.34
+                },
+                "mimalloc": {
+                  "median": 4.84,
+                  "lo": 4.801,
+                  "hi": 4.868,
+                  "peak_mib": 142.5
+                },
+                "snmalloc": {
+                  "median": 4.989,
+                  "lo": 4.972,
+                  "hi": 5.063,
+                  "peak_mib": 106.5
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "leanN",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 9.1,
+                  "lo": 9.045,
+                  "hi": 9.149,
+                  "peak_mib": 256.9
+                },
+                "jemalloc": {
+                  "median": 9.222,
+                  "lo": 9.188,
+                  "hi": 9.26,
+                  "peak_mib": 216.5
+                },
+                "mimalloc": {
+                  "median": 9.075,
+                  "lo": 9.055,
+                  "hi": 9.127,
+                  "peak_mib": 339.3
+                },
+                "snmalloc": {
+                  "median": 9.08,
+                  "lo": 9.019,
+                  "hi": 9.12,
+                  "peak_mib": 239.0
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "malloc-large",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 1.42,
+                  "lo": 1.388,
+                  "hi": 1.442,
+                  "peak_mib": 579.8
+                },
+                "jemalloc": {
+                  "median": 15.2,
+                  "lo": 14.94,
+                  "hi": 15.28,
+                  "peak_mib": 429.4
+                },
+                "mimalloc": {
+                  "median": 1.425,
+                  "lo": 1.388,
+                  "hi": 1.443,
+                  "peak_mib": 592.1
+                },
+                "snmalloc": {
+                  "median": 3.595,
+                  "lo": 3.543,
+                  "hi": 3.65,
+                  "peak_mib": 658.8
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "mleak10",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 0.1594,
+                  "lo": 0.1585,
+                  "hi": 0.1611,
+                  "peak_mib": 2.25
+                },
+                "jemalloc": {
+                  "median": 0.1649,
+                  "lo": 0.1638,
+                  "hi": 0.1658,
+                  "peak_mib": 4.5
+                },
+                "mimalloc": {
+                  "median": 0.1555,
+                  "lo": 0.1546,
+                  "hi": 0.1566,
+                  "peak_mib": 3.906
+                },
+                "snmalloc": {
+                  "median": 0.1563,
+                  "lo": 0.1555,
+                  "hi": 0.1575,
+                  "peak_mib": 2.5
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "mleak100",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 1.566,
+                  "lo": 1.538,
+                  "hi": 1.573,
+                  "peak_mib": 2.0
+                },
+                "jemalloc": {
+                  "median": 1.602,
+                  "lo": 1.573,
+                  "hi": 1.622,
+                  "peak_mib": 4.48
+                },
+                "mimalloc": {
+                  "median": 1.523,
+                  "lo": 1.518,
+                  "hi": 1.566,
+                  "peak_mib": 3.906
+                },
+                "snmalloc": {
+                  "median": 1.544,
+                  "lo": 1.526,
+                  "hi": 1.562,
+                  "peak_mib": 2.5
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "rbstress1",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 2.904,
+                  "lo": 2.883,
+                  "hi": 2.917,
+                  "peak_mib": 118.9
+                },
+                "jemalloc": {
+                  "median": 2.894,
+                  "lo": 2.879,
+                  "hi": 2.904,
+                  "peak_mib": 119.1
+                },
+                "mimalloc": {
+                  "median": 2.914,
+                  "lo": 2.897,
+                  "hi": 2.942,
+                  "peak_mib": 126.5
+                },
+                "snmalloc": {
+                  "median": 2.932,
+                  "lo": 2.909,
+                  "hi": 2.951,
+                  "peak_mib": 120.0
+                }
+              }
+            }
+          }
+        },
+        {
+          "group": "mimalloc-bench",
+          "name": "rbstressN",
+          "lower": true,
+          "size": false,
+          "primary": "time",
+          "metrics": {
+            "time": {
+              "unit": "s",
+              "results": {
+                "bcmalloc": {
+                  "median": 3.105,
+                  "lo": 3.032,
+                  "hi": 3.22,
+                  "peak_mib": 159.1
+                },
+                "jemalloc": {
+                  "median": 3.129,
+                  "lo": 3.075,
+                  "hi": 3.205,
+                  "peak_mib": 197.5
+                },
+                "mimalloc": {
+                  "median": 3.127,
+                  "lo": 3.088,
+                  "hi": 3.22,
+                  "peak_mib": 180.5
+                },
+                "snmalloc": {
+                  "median": 3.131,
+                  "lo": 3.073,
+                  "hi": 3.201,
+                  "peak_mib": 209.4
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -66,6 +66,9 @@ impl<K: Read + Ord + Hash> Read for HashSet<K> {
     fn read_cfg(buf: &mut impl Buf, (range, cfg): &Self::Cfg) -> Result<Self, Error> {
         // Read and validate the length prefix
         let len = usize::read_cfg(buf, range)?;
+
+        // `len` counts items and `remaining` counts bytes. Items of at least one byte cannot
+        // outnumber the bytes left, so a truncated payload reserves no more than that.
         let mut set = Self::with_capacity(len.min(buf.remaining()));
 
         // Read items in ascending order

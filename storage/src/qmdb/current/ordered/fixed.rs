@@ -103,10 +103,7 @@ pub mod test {
     use commonware_macros::{boxed, test_traced};
     use commonware_parallel::Sequential;
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
-    use commonware_utils::{
-        NZU64,
-        bitmap::{Prunable as BitMap, Readable as _},
-    };
+    use commonware_utils::{NZU64, bitmap::Prunable as BitMap};
 
     /// A type alias for the concrete [Db] type used in these unit tests.
     type CurrentTest<F = mmr::Family> =
@@ -282,7 +279,7 @@ pub mod test {
                 .await
                 .unwrap();
             let parent = grandparent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(1), Some(val(1_002)))
                 .merkleize(&db)
                 .await
@@ -291,11 +288,7 @@ pub mod test {
             // Stage both keys through the parent. Each must resolve in the grandparent's diff.
             let read_keys = [key(0), key(100)];
             let keys: Vec<&Digest> = read_keys.iter().collect();
-            let (staged, values) = parent
-                .new_batch::<Sha256>()
-                .stage(&keys, &db)
-                .await
-                .unwrap();
+            let (staged, values) = parent.new_batch().stage(&keys, &db).await.unwrap();
             assert_eq!(values, vec![Some(val(1_000)), Some(val(1_001))]);
             for (resolved, key) in staged.resolved_locs().into_iter().zip(&read_keys) {
                 let written =
@@ -319,7 +312,7 @@ pub mod test {
 
             // The explicit path over the same applied state must agree.
             let explicit_root = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(key(0), Some(val(2_000)))
                 .write(key(100), Some(val(2_001)))
                 .merkleize(&db)

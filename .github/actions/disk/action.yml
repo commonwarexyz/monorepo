@@ -11,6 +11,11 @@ runs:
       if: runner.os == 'Linux'
       shell: bash
       run: |
+        avail_gb=$(df -Pk / | awk 'NR==2 {print int($4 / 1048576)}')
+        if [ "$avail_gb" -ge 40 ]; then
+          echo "Skipping Linux disk cleanup: ${avail_gb} GiB free on / (>= 40 GiB)"
+          exit 0
+        fi
         (
           TIMEFORMAT='Docker pruning: %3R s'
           time sudo docker image prune --all --force

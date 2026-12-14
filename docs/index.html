@@ -126,18 +126,24 @@
         <p>A minimal (and wicked fast) blockchain built with the Commonware Library.</p>
         <h3><a href="https://battleware.xyz">battleware</a></h3>
         <p>An onchain battle secured by a VRF, Timelock Encryption, and MMRs.</p>
-        <h3><a href="https://docs.rs/commonware-bridge">bridge</a></h3>
+        <h3><a href="https://github.com/commonwarexyz/monorepo/tree/main/examples/bridge">bridge</a></h3>
         <p>Send succinct consensus certificates between two networks.</p>
-        <h3><a href="https://docs.rs/commonware-chat">chat</a></h3>
+        <h3><a href="https://github.com/commonwarexyz/monorepo/tree/main/examples/chat">chat</a></h3>
         <p>Send encrypted messages to a group of friends.</p>
-        <h3><a href="https://docs.rs/commonware-dkg">dkg</a></h3>
-        <p>Generate and reshare a threshold secret over an epoched log.</p>
-        <h3><a href="https://docs.rs/commonware-estimator">estimator</a></h3>
+        <h3><a href="https://github.com/commonwarexyz/monorepo/tree/main/examples/estimator">estimator</a></h3>
         <p>Simulate mechanism performance under realistic network conditions.</p>
-        <h3><a href="https://docs.rs/commonware-log">log</a></h3>
+        <h3><a href="https://github.com/commonwarexyz/monorepo/tree/main/examples/log">log</a></h3>
         <p>Commit to a secret log and agree to its hash.</p>
+        <h3><a href="https://github.com/commonwarexyz/monorepo/tree/main/examples/upgrade">upgrade</a></h3>
+        <p>Upgrade a running network to new cryptography.</p>
 
         <h2>Blogs</h2>
+        <h3><a href="/blogs/mac.html">Return of the MAC</a></h3>
+        <div class="meta">
+            <div class="author">By <a href="https://x.com/guruvamsip">Guru Vamsi Policharla</a></div>
+            <div class="date">December 3rd, 2026</div>
+        </div>
+        <p>Because NIST-approved schemes like ML-DSA have signatures over 2 KB, post-quantum adoption for blockchains bottlenecks on user transaction signatures. We replace them with short tags: each validator checks only its own tag, as short as a few bits. Even against today's elliptic-curve signatures (Ed25519), this cuts validator CPU by 49% and outbound bandwidth by 42% on a 50-validator testnet, within 3.2% of Ed25519's peak throughput.</p>
         <h3><a href="/blogs/multimmit-pay.html">The Payment Heard Round the World</a></h3>
         <div class="meta">
             <div class="author">By <a href="https://x.com/AndrewLewisPye">Andrew Lewis-Pye</a></div>

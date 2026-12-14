@@ -351,9 +351,9 @@ mod tests {
                         .with_metadata(Digest::from([9; 32]))
                         .with_inactivity_floor(Location::new(1));
                     let parent = parent.merkleize(&db).await.unwrap();
-                    let child = parent.new_batch::<Sha256>().merkleize(&db).await.unwrap();
+                    let child = parent.new_batch().merkleize(&db).await.unwrap();
                     let explicit = parent
-                        .new_batch::<Sha256>()
+                        .new_batch()
                         .with_metadata(Digest::from([9; 32]))
                         .with_metadata(None)
                         .with_inactivity_floor(Location::new(1));
@@ -361,7 +361,7 @@ mod tests {
                     assert_eq!(child.root(), explicit.root());
                     assert_eq!(child.bounds().inactivity_floor, Location::new(1));
                     let regressed = parent
-                        .new_batch::<Sha256>()
+                        .new_batch()
                         .with_inactivity_floor(Location::new(0))
                         .merkleize(&db)
                         .await;
@@ -922,6 +922,7 @@ mod tests {
         test_fixed_get_many_duplicate_keys => run_get_many_duplicate_keys, open;
         test_fixed_dropped_ancestor_reads => run_dropped_ancestor_reads, open;
         test_fixed_multi_key_batch_reads => run_multi_key_batch_reads, open;
+        test_fixed_retained_operations_serve_reads => run_retained_operations_serve_reads, open;
         test_fixed_merkleize_across_prune => run_merkleize_across_prune, open;
         test_fixed_stale_fork_refuses => run_stale_fork_refuses, open;
         test_fixed_snapshot => run_snapshot, open;

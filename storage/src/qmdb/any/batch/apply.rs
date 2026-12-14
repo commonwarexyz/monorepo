@@ -17,7 +17,7 @@ use crate::{
     },
 };
 use commonware_codec::Codec;
-use commonware_cryptography::{Digest, Hasher};
+use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use commonware_utils::bitmap;
 use std::{iter, sync::Arc};
@@ -50,11 +50,11 @@ fn probe_index<'a, F: Family, K: Key + 'a, I: UnorderedIndex<Value = Location<F>
 
 /// Apply a single diff entry to the key index and activity bitmap in lockstep:
 /// install the entry's `Active` location and clear the key's prior location.
-fn apply_diff<F: Family, V, I: UnorderedIndex<Value = Location<F>>, const N: usize>(
+fn apply_diff<F: Family, I: UnorderedIndex<Value = Location<F>>, const N: usize>(
     index: &mut I,
     bitmap: &mut bitmap::Prunable<N>,
     key: &[u8],
-    entry: &DiffEntry<F, V>,
+    entry: &DiffEntry<F>,
     old_loc: Option<Location<F>>,
 ) {
     match entry {
@@ -76,7 +76,7 @@ fn apply_diff<F: Family, V, I: UnorderedIndex<Value = Location<F>>, const N: usi
     }
 }
 
-impl<F: Family, D: Digest, U: update::Update, S: Strategy> MerkleizedBatch<F, D, U, S> {
+impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H, U, S> {
     /// Publish this batch's key-level changes to the in-memory key index and activity bitmap.
     ///
     /// `index` and `bitmap` must hold the state already applied through the first `db_size`
@@ -137,19 +137,20 @@ impl<F: Family, D: Digest, U: update::Update, S: Strategy> MerkleizedBatch<F, D,
                     })
                     .unwrap_or_else(|| entry.base_old_loc());
                 (key, entry, old)
-            });
+            })
+            .fuse();
 
             // Prior locations come from the diffs alone, so a chunk of merged entries is resolved
-            // and probed before any of it is applied, as the diff's chunks are above.
-            let mut chunk = Vec::with_capacity(PROBE_CHUNK);
+            // and probed before any of it is applied, as the diff's chunks are above. The last
+            // chunk ends at its first empty slot.
+            let mut chunk = [None; PROBE_CHUNK];
             loop {
-                chunk.clear();
-                chunk.extend(merge.by_ref().take(PROBE_CHUNK));
-                if chunk.is_empty() {
+                chunk.fill_with(|| merge.next());
+                if chunk[0].is_none() {
                     break;
                 }
-                probe_index(index, chunk.iter().map(|(key, _, _)| *key));
-                for &(key, entry, old) in &chunk {
+                probe_index(index, chunk.iter().flatten().map(|(key, _, _)| *key));
+                for &(key, entry, old) in chunk.iter().flatten() {
                     apply_diff(index, bitmap, key.as_ref(), entry, old);
                 }
             }
@@ -179,7 +180,7 @@ where
     /// fails; callers that want to reject a bad batch and keep the handle can check first.
     pub fn validate_batch(
         &self,
-        batch: &MerkleizedBatch<F, H::Digest, U, S>,
+        batch: &MerkleizedBatch<F, H, U, S>,
     ) -> Result<(), crate::qmdb::Error<F>> {
         batch.bounds.validate_apply_to(self.commitment())
     }
@@ -207,7 +208,7 @@ where
     )]
     pub async fn apply_batch(
         mut self,
-        batch: Arc<MerkleizedBatch<F, H::Digest, U, S>>,
+        batch: Arc<MerkleizedBatch<F, H, U, S>>,
     ) -> Result<Self, crate::qmdb::Error<F>>
     where
         I: 'static,
@@ -220,14 +221,12 @@ where
         // The journal append and the in-memory index application touch disjoint state (the log vs
         // the index and bitmap), so run them concurrently. The index application is spawned as a
         // job on the strategy while the journal append proceeds on this task. The job owns the
-        // index until it returns it, so this method requires `I: 'static`. A journal failure
-        // leaves the instance unusable either way (mutable storage failures are fatal and consume
-        // the database), so the index job's effects on error do not need to be rolled back.
-        let strategy = self.strategy().clone();
-        let log = self.log;
+        // index and bitmap until it returns them, so this method requires `I: 'static`. A journal
+        // failure leaves the instance unusable either way (mutable storage failures are fatal and
+        // consume the database), so the index job's effects on error do not need to be rolled back.
         let mut index = self.index;
         let index_batch = Arc::clone(&batch);
-        let index_bitmap = Arc::clone(&self.bitmap);
+        let mut bitmap = self.bitmap;
 
         // The job's size class counts the diff entries it merges or scans. The strategy estimates
         // cost per call site, so databases of different index types that share a strategy blend
@@ -238,15 +237,18 @@ where
                 .iter()
                 .map(|diff| diff.len())
                 .sum::<usize>();
-        let index_job = strategy.spawn(work_hint, move |_| {
-            index_batch.apply_to_index(&mut index, &mut index_bitmap.write(), db_size);
-            index
+        let index_job = self.log.strategy().spawn(work_hint, move |_| {
+            index_batch.apply_to_index(&mut index, &mut bitmap, db_size);
+            (index, bitmap)
         });
+        let log = self.log;
 
         // Apply journal (handles its own partial ancestor skipping) while the index job runs.
-        let (log, index) = futures::join!(log.apply_batch(&batch.journal_batch), index_job);
+        let (log, (index, bitmap)) =
+            futures::join!(log.apply_batch(&batch.journal_batch), index_job);
         self.log = log?;
         self.index = index;
+        self.bitmap = bitmap;
 
         // Update DB metadata.
         self.active_keys = batch.total_active_keys;
