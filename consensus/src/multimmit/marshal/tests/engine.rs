@@ -324,17 +324,19 @@ fn a_late_closing_proof_opens_the_same_boundary_without_its_parent() {
         let last = proofs.next_back().expect("closing descendant");
         assert!(first.0.lqc().view() < last.0.lqc().view());
         let history = first.0.lqc().leader().history();
-        // Each store gets only one proof and has no peers from which to fetch its record.
-        for (label, (proof, fact)) in [("early", first), ("late", last)] {
-            let mut harness = Harness::with_script(
-                context.child(label),
-                Script::from_committee(committee.clone()),
-                1,
-            )
-            .await;
-            harness.start(0).await;
+        let mut harness = Harness::with_script(
+            context.child("delivery"),
+            Script::from_committee(committee),
+            2,
+        )
+        .await;
+        // Use distinct partitions and run only one node at a time. Neither
+        // store can obtain a missing record from its peer.
+        for (node, (proof, fact)) in [first, last].into_iter().enumerate() {
+            harness.start(node).await;
+            let id = proof.id();
             assert_eq!(
-                harness.mailbox(0).report(Activity::Proven {
+                harness.mailbox(node).report(Activity::Proven {
                     proof,
                     fact,
                     records: Arc::from([]),
@@ -343,13 +345,27 @@ fn a_late_closing_proof_opens_the_same_boundary_without_its_parent() {
             );
             harness.settle(Duration::from_millis(500)).await;
             assert_eq!(
-                harness.applications[0].boundaries(),
+                harness.applications[node].boundaries(),
                 [Closed {
                     through: OutputIndex::zero(),
                     record: history,
                     after: 0,
-                }]
+                }],
+                "node {node}"
             );
+            harness.crash(node).await;
+            harness.start(node).await;
+            assert!(
+                harness
+                    .mailbox(node)
+                    .get_certificate(id)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            harness.settle(Duration::from_millis(500)).await;
+            assert_eq!(harness.applications[node].boundaries().len(), 1);
+            harness.crash(node).await;
         }
     });
 }
