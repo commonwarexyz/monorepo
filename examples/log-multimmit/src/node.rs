@@ -14,7 +14,7 @@ use commonware_consensus::{
     multimmit::{self, Engine, Planes, marshal::Limits},
     types::Participant,
 };
-use commonware_cryptography::{ChaCha20Poly1305, Sha256, Signer as _};
+use commonware_cryptography::{ChaCha20Poly1305, Sha256, ed25519};
 use commonware_macros::select;
 use commonware_p2p::{
     Manager as _,
@@ -27,6 +27,7 @@ use commonware_runtime::{
     tokio,
 };
 use commonware_stream::{
+    Entry as _,
     cups::{self, Cups},
     sake::{self, Sake},
 };
@@ -152,6 +153,18 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
 
     // Start the network with one channel per protocol plane.
     let validators = Set::try_from(committee.identities.clone()).expect("participants are unique");
+    let max_peers_per_set = authenticated::peer_set_limit(&validators, &identity);
+    let upgrader = Cups::<_, ChaCha20Poly1305>::new(
+        Sake::new(
+            identity.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .with(committee.network_keys[index].clone(), sake::X25519),
+    );
+    let legacy =
+        upgrader.keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+    let suite = legacy.suite(&());
     let bootstrappers = config
         .network
         .bootstrappers
@@ -166,24 +179,13 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
             (
                 committee.identities[position].clone(),
                 bootstrapper.address.into(),
+                suite.clone(),
             )
         })
         .collect();
-    let network_key = committee.network_keys[index].clone();
-    let max_peers_per_set =
-        authenticated::peer_set_limit(validators.iter(), &network_key.public_key());
     let max_block_size = Body::max_block_size(config.tuning.body_size);
     let p2p = discovery::Config::local(
-        Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer: network_key,
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(5),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake::Version::V1,
-            },
-            cups::Version::V1,
-        ),
+        upgrader,
         P2P_NAMESPACE,
         SocketAddr::new(config.network.listen_ip, port),
         SocketAddr::new(config.network.public_ip, port),
@@ -193,7 +195,7 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
         MAILBOX_SIZE,
     );
     let (mut network, mut oracle) = discovery::Network::new(context.child("network"), p2p);
-    oracle.track(0, validators);
+    oracle.track(0, legacy.peers(validators));
     let quota = Quota::per_second(CHANNEL_RATE);
     let data = network.register(DATA_CHANNEL, quota);
     let consensus = network.register(CONSENSUS_CHANNEL, quota);

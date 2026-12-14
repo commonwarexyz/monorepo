@@ -43,13 +43,13 @@ struct Silent;
 
 impl Receiver for Silent {
     type Error = Infallible;
-    type PublicKey = Ed25519PublicKey;
+    type Name = Ed25519PublicKey;
 
     fn capacity(&self) -> NonZeroUsize {
         NonZeroUsize::MIN
     }
 
-    async fn recv(&mut self) -> Result<(Self::PublicKey, IoBuf), Self::Error> {
+    async fn recv(&mut self) -> Result<(Self::Name, IoBuf), Self::Error> {
         pending().await
     }
 }

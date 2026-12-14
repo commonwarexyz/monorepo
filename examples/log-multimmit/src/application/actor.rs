@@ -463,7 +463,7 @@ mod tests {
             let (peer_engine, peer) = buffered::Engine::new(
                 context.child("peer_broadcast"),
                 buffered::Config {
-                    public_key: peer_identity,
+                    name: peer_identity,
                     mailbox_size: NZUsize!(64),
                     deque_size: 16,
                     priority: false,
@@ -480,7 +480,7 @@ mod tests {
             let (broadcast_engine, buffer) = buffered::Engine::new(
                 context.child("broadcast"),
                 buffered::Config {
-                    public_key: identity.clone(),
+                    name: identity.clone(),
                     mailbox_size: NZUsize!(64),
                     deque_size: 16,
                     priority: false,

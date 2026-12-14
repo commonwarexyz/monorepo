@@ -18,7 +18,7 @@ use crate::{
 use ::arbitrary::{Arbitrary, Result as ArbitraryResult, Unstructured};
 use commonware_codec::types::lazy::Lazy;
 use commonware_cryptography::{
-    Digest, Hasher, PublicKey, Sha256,
+    Digest, Hasher, Sha256,
     bls12381::{
         certificate::threshold,
         primitives::{
@@ -30,7 +30,7 @@ use commonware_cryptography::{
     ed25519,
     sha256::Digest as Sha256Digest,
 };
-use commonware_utils::Participant;
+use commonware_utils::{Array, Participant};
 use core::num::NonZeroUsize;
 
 /// A suite whose attestations, certificates, and aggregates can be generated arbitrarily.
@@ -73,7 +73,7 @@ macro_rules! impl_arbitrary_bls12381 {
     ($suite:ident) => {
         impl<P, V> ArbitraryScheme for $suite::Scheme<P, V, $suite::Threshold>
         where
-            P: PublicKey,
+            P: Array,
             V: Variant,
             V::Signature: for<'a> Arbitrary<'a>,
         {
@@ -126,10 +126,10 @@ fn arbitrary_listed_certificate(
         .iter()
         .map(|_| Ok(Lazy::from(u.arbitrary::<ed25519::Signature>()?)))
         .collect::<ArbitraryResult<_>>()?;
-    Ok(ed25519::certificate::Certificate {
-        signers: signers(PARTICIPANTS, indices),
+    Ok(ed25519::certificate::Certificate::new(
+        signers(PARTICIPANTS, indices),
         signatures,
-    })
+    ))
 }
 
 impl ArbitraryScheme for ed25519_suite::Scheme {

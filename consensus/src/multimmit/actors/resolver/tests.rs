@@ -134,9 +134,9 @@ struct PriorityCheckedSender<C> {
 }
 
 impl<C: CheckedSender> CheckedSender for PriorityCheckedSender<C> {
-    type PublicKey = C::PublicKey;
+    type Name = C::Name;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         self.inner.recipients()
     }
 
@@ -147,7 +147,7 @@ impl<C: CheckedSender> CheckedSender for PriorityCheckedSender<C> {
 }
 
 impl<S: LimitedSender> LimitedSender for PrioritySender<S> {
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
     type Checked<'a>
         = PriorityCheckedSender<S::Checked<'a>>
     where
@@ -155,7 +155,7 @@ impl<S: LimitedSender> LimitedSender for PrioritySender<S> {
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         self.inner
             .check(recipients)

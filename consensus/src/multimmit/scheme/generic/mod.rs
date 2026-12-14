@@ -48,7 +48,7 @@ pub use assemble::SignatureVerification;
 pub(crate) use batch::CertificateVotes;
 use commonware_cryptography::{
     Digest,
-    certificate::{self, Membership, Scheme as _},
+    certificate::{self, Membership, Roster as _},
 };
 use commonware_utils::{Faults as _, Participant, ordered::Set};
 use core::fmt;
@@ -136,6 +136,22 @@ pub(crate) enum DaRecoveryError {
     InvalidShares(Vec<Participant>),
 }
 
+/// A group key can verify recovered certificates without a public sharing.
+#[derive(Clone)]
+enum Role<R, V> {
+    Full(R),
+    Certificates(V),
+}
+
+impl<R, V> Role<R, V> {
+    const fn full(&self) -> Option<&R> {
+        match self {
+            Self::Full(role) => Some(role),
+            Self::Certificates(_) => None,
+        }
+    }
+}
+
 /// Multimmit's signing and verification for one epoch over the suite `S`.
 ///
 /// A [`Generic`] holds one scheme per role (see [`Scheme`]) and the epoch [`Parameters`] it
@@ -150,12 +166,8 @@ pub(crate) enum DaRecoveryError {
 pub struct Generic<S: Scheme> {
     parameters: Arc<Parameters>,
     ordinary: S::Ordinary,
-    da: S::Da,
-    nullify: S::Nullify,
-    /// Whether the threshold roles can check and recover attestations. A certificate verifier
-    /// holds only group identities: its DA votes and nullify shares fail their structural checks
-    /// and their assembly fails, so no role scheme is asked for material it does not hold.
-    attestations: bool,
+    da: Role<S::Da, S::DaVerifier>,
+    nullify: Role<S::Nullify, S::NullifyVerifier>,
 }
 
 impl<S: Scheme> fmt::Debug for Generic<S> {
@@ -184,6 +196,40 @@ impl<S: Scheme> Generic<S> {
         da: S::Da,
         nullify: S::Nullify,
     ) -> Result<Self, Error> {
+        Self::validate(parameters, &ordinary)?;
+        let signer = |membership: Option<Membership>| membership.and_then(|m| m.signer());
+        let me = signer(ordinary.me());
+        if signer(da.me()) != me || signer(nullify.me()) != me {
+            return Err(Error::Membership);
+        }
+        Ok(Self {
+            parameters: Arc::clone(parameters),
+            ordinary,
+            da: Role::Full(da),
+            nullify: Role::Full(nullify),
+        })
+    }
+
+    /// Combines a public roster with verifiers for complete certificates only.
+    pub(super) fn certificates_only(
+        parameters: &Arc<Parameters>,
+        ordinary: S::Ordinary,
+        da: S::DaVerifier,
+        nullify: S::NullifyVerifier,
+    ) -> Result<Self, Error> {
+        Self::validate(parameters, &ordinary)?;
+        if ordinary.me().and_then(|m| m.signer()).is_some() {
+            return Err(Error::Membership);
+        }
+        Ok(Self {
+            parameters: Arc::clone(parameters),
+            ordinary,
+            da: Role::Certificates(da),
+            nullify: Role::Certificates(nullify),
+        })
+    }
+
+    fn validate(parameters: &Parameters, ordinary: &S::Ordinary) -> Result<(), Error> {
         let codec = parameters.codec_config();
         debug_assert_eq!(
             Available::quorum(codec.participants()) as usize,
@@ -196,29 +242,7 @@ impl<S: Scheme> Generic<S> {
         if participants == 0 || participants != codec.participants() {
             return Err(Error::Participants);
         }
-        let signer = |membership: Option<Membership>| membership.and_then(|m| m.signer());
-        let me = signer(ordinary.me());
-        if signer(da.me()) != me || signer(nullify.me()) != me {
-            return Err(Error::Membership);
-        }
-        Ok(Self {
-            parameters: Arc::clone(parameters),
-            ordinary,
-            da,
-            nullify,
-            attestations: true,
-        })
-    }
-
-    /// Returns this scheme with threshold roles that verify only complete certificates.
-    ///
-    /// Such roles cannot check or recover DA votes or nullify shares: those artifacts fail their
-    /// structural checks (so [`Self::verify_da_vote`] and [`Self::verify_nullify`] return
-    /// `false`), and assembling DA certificates or nullifications fails with
-    /// [`Error::SharingUnavailable`] before any role scheme is called.
-    pub(super) const fn certificates_only(mut self) -> Self {
-        self.attestations = false;
-        self
+        Ok(())
     }
 
     /// Returns this scheme bound to `parameters`, which must differ from its own only in their
@@ -242,7 +266,7 @@ impl<S: Scheme> Generic<S> {
     }
 
     /// Returns the ordered identity-key committee.
-    pub fn participants(&self) -> &Set<S::PublicKey> {
+    pub fn participants(&self) -> &Set<S::Name> {
         self.ordinary.participants()
     }
 
@@ -263,14 +287,14 @@ impl<S: Scheme> Generic<S> {
         &self.ordinary
     }
 
-    /// Returns the data-availability role scheme.
-    pub const fn da(&self) -> &S::Da {
-        &self.da
+    /// Returns the data-availability role scheme, if shares can be verified.
+    pub const fn da(&self) -> Option<&S::Da> {
+        self.da.full()
     }
 
-    /// Returns the nullification role scheme.
-    pub const fn nullify(&self) -> &S::Nullify {
-        &self.nullify
+    /// Returns the nullification role scheme, if shares can be verified.
+    pub const fn nullify(&self) -> Option<&S::Nullify> {
+        self.nullify.full()
     }
 
     /// Returns how many DA votes form a payment chain's receipt: `n - f`.
@@ -281,7 +305,7 @@ impl<S: Scheme> Generic<S> {
     /// Returns how many distinct signers a DA certificate aggregates, or `None` when the suite's
     /// DA certificates do not reveal their signers. The certificate is not verified.
     pub fn da_signers(&self, certificate: &DaCertificateOf<S>) -> Option<usize> {
-        S::da_signers(&self.da, certificate)
+        S::da_signers(self.da(), certificate)
     }
 
     /// Returns whether a DA certificate counts at least [`Self::receipt_quorum`] signers. The

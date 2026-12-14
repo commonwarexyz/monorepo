@@ -8,8 +8,8 @@ use crate::{
     },
     types::Epoch,
 };
-use commonware_cryptography::{Digest, PublicKey};
-use commonware_utils::{Faults as _, N5f1, ordered::Set};
+use commonware_cryptography::Digest;
+use commonware_utils::{Array, Faults as _, N5f1, ordered::Set};
 use std::{num::NonZeroUsize, sync::Arc};
 
 /// Smallest byte bound of one lane.
@@ -100,7 +100,7 @@ impl IngressLimits {
 }
 
 /// Configuration for the ingress actor.
-pub(crate) struct Config<P: PublicKey, T, C> {
+pub(crate) struct Config<P: Array, T, C> {
     /// The engine's immutable epoch; frames naming another epoch are dropped.
     pub(crate) epoch: Epoch,
     /// The identity-key committee, so a data-availability vote whose claimed signer is not the

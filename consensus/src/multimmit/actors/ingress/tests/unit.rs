@@ -329,13 +329,13 @@ struct RawReceiver(VecDeque<(ed25519::PublicKey, IoBuf)>);
 
 impl Receiver for RawReceiver {
     type Error = std::io::Error;
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
 
     fn capacity(&self) -> NonZeroUsize {
         NonZeroUsize::new(1_024).expect("non-zero")
     }
 
-    async fn recv(&mut self) -> Result<(Self::PublicKey, IoBuf), Self::Error> {
+    async fn recv(&mut self) -> Result<(Self::Name, IoBuf), Self::Error> {
         self.0
             .pop_front()
             .ok_or_else(|| std::io::ErrorKind::UnexpectedEof.into())

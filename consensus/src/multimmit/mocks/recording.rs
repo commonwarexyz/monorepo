@@ -5,8 +5,8 @@ use crate::{
     multimmit::{scheme::Scheme, types::Activity},
 };
 use commonware_actor::Feedback;
-use commonware_cryptography::{Digest, PublicKey};
-use commonware_utils::sync::Mutex;
+use commonware_cryptography::Digest;
+use commonware_utils::{Array, sync::Mutex};
 use std::{collections::VecDeque, marker::PhantomData, sync::Arc};
 
 struct RelayState<D: Digest> {
@@ -16,12 +16,12 @@ struct RelayState<D: Digest> {
 }
 
 /// Configurable block relay that records every canonical digest and returned response.
-pub struct RecordingRelay<D: Digest, P: PublicKey> {
+pub struct RecordingRelay<D: Digest, P: Array> {
     state: Arc<Mutex<RelayState<D>>>,
     _marker: PhantomData<fn() -> P>,
 }
 
-impl<D: Digest, P: PublicKey> Clone for RecordingRelay<D, P> {
+impl<D: Digest, P: Array> Clone for RecordingRelay<D, P> {
     fn clone(&self) -> Self {
         Self {
             state: Arc::clone(&self.state),
@@ -30,7 +30,7 @@ impl<D: Digest, P: PublicKey> Clone for RecordingRelay<D, P> {
     }
 }
 
-impl<D: Digest, P: PublicKey> RecordingRelay<D, P> {
+impl<D: Digest, P: Array> RecordingRelay<D, P> {
     /// Creates a relay that always returns `feedback`.
     pub fn with_feedback(feedback: Feedback) -> Self {
         Self::scripted([], feedback)
@@ -54,15 +54,15 @@ impl<D: Digest, P: PublicKey> RecordingRelay<D, P> {
     }
 }
 
-impl<D: Digest, P: PublicKey> Default for RecordingRelay<D, P> {
+impl<D: Digest, P: Array> Default for RecordingRelay<D, P> {
     fn default() -> Self {
         Self::with_feedback(Feedback::Ok)
     }
 }
 
-impl<D: Digest, P: PublicKey> Relay for RecordingRelay<D, P> {
+impl<D: Digest, P: Array> Relay for RecordingRelay<D, P> {
     type Digest = D;
-    type PublicKey = P;
+    type Name = P;
     type Plan = ();
 
     fn broadcast(&mut self, payload: Self::Digest, (): Self::Plan) -> Feedback {

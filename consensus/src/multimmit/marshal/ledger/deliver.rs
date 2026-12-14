@@ -20,10 +20,11 @@ use crate::{
     types::Height,
 };
 use commonware_actor::Feedback;
-use commonware_cryptography::{Hasher, PublicKey};
+use commonware_cryptography::Hasher;
 use commonware_resolver::{Outcome, Resolution, Resolver};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
+use commonware_utils::Array;
 use std::{num::NonZeroU16, sync::Arc};
 
 /// Most positions whose bodies are read ahead of dispatch (fewer when the hot cache cannot pin
@@ -39,7 +40,7 @@ where
     H: Hasher,
     S: Scheme,
     B: Body<H>,
-    P: PublicKey,
+    P: Array,
     R: Resolver<Key = Key<H::Digest>, Subscriber = ()>,
     V: LqcVerifier<H, S> + Clone,
     A: Reporter<Activity = Update<TransactionBlock<H, B>>>,

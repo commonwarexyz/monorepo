@@ -9,9 +9,8 @@
 
 use super::{DaCertificateOf, Error, Generic, Marker};
 use crate::multimmit::config::Parameters;
-use commonware_cryptography::PublicKey;
 use commonware_cryptography_fn_dsa::{PrivateKey, PublicKey as FnDsaPublicKey, Variant};
-use commonware_utils::ordered::BiMap;
+use commonware_utils::{Array, ordered::BiMap};
 use core::{fmt, hash::Hash};
 use std::sync::Arc;
 
@@ -29,7 +28,7 @@ pub mod da {
     use crate::multimmit::scheme::{Available, DaSubject, Namespace};
     use commonware_cryptography_fn_dsa::impl_certificate_fn_dsa;
 
-    impl_certificate_fn_dsa!(DaSubject, Namespace, Available);
+    impl_certificate_fn_dsa!(&'a DaSubject, Namespace, Available);
 }
 
 /// FN-DSA nullifications at `2f+1`.
@@ -37,7 +36,7 @@ pub mod nullify {
     use crate::multimmit::scheme::{Namespace, NullifyFaults, NullifySubject};
     use commonware_cryptography_fn_dsa::impl_certificate_fn_dsa;
 
-    impl_certificate_fn_dsa!(NullifySubject, Namespace, NullifyFaults);
+    impl_certificate_fn_dsa!(&'a NullifySubject, Namespace, NullifyFaults);
 }
 
 /// The FN-DSA suite over identities `P` and FN-DSA parameter set `V`.
@@ -77,11 +76,13 @@ impl<P, V> fmt::Debug for Scheme<P, V> {
     }
 }
 
-impl<P: PublicKey, V: Variant> super::Scheme for Scheme<P, V> {
-    type PublicKey = P;
+impl<P: Array, V: Variant> super::Scheme for Scheme<P, V> {
+    type Name = P;
     type Ordinary = ordinary::Scheme<P, V>;
     type Da = da::Scheme<P, V>;
     type Nullify = nullify::Scheme<P, V>;
+    type DaVerifier = Self::Da;
+    type NullifyVerifier = Self::Nullify;
 
     fn da_certificate_config(participants: usize) -> usize {
         participants
@@ -91,12 +92,12 @@ impl<P: PublicKey, V: Variant> super::Scheme for Scheme<P, V> {
         participants
     }
 
-    fn da_signers(_: &da::Scheme<P, V>, certificate: &DaCertificateOf<Self>) -> Option<usize> {
-        Some(certificate.signers.count())
+    fn da_signers(_: Option<&Self::Da>, certificate: &DaCertificateOf<Self>) -> Option<usize> {
+        Some(certificate.signers().count())
     }
 }
 
-impl<P: PublicKey, V: Variant> Scheme<P, V> {
+impl<P: Array, V: Variant> Scheme<P, V> {
     /// Creates a signer for the participant whose FN-DSA key is `private_key`.
     ///
     /// `participants` maps each identity to its FN-DSA public key. Fails when the key is not one of

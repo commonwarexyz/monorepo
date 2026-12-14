@@ -55,7 +55,7 @@ pub(super) struct IngressReceiver<E, R: Receiver, H: Hasher, S: Scheme, St> {
     plane: Plane,
     config: EnvelopeConfig<CodecConfig>,
     strategy: St,
-    pub(super) jobs: IngressResults<R::PublicKey, S, H::Digest>,
+    pub(super) jobs: IngressResults<R::Name, S, H::Digest>,
     pub(super) closed: bool,
     pub(super) capacity: usize,
 }
@@ -89,7 +89,7 @@ impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<
     pub(super) async fn advance(
         &mut self,
         credit: bool,
-    ) -> ControlFlow<Option<IngressOutcome<R::PublicKey, S, H::Digest>>> {
+    ) -> ControlFlow<Option<IngressOutcome<R::Name, S, H::Digest>>> {
         if self.closed && self.jobs.is_empty() {
             return ControlFlow::Break(None);
         }
@@ -124,7 +124,7 @@ impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<
     }
 
     #[cfg(test)]
-    pub(super) async fn recv(&mut self) -> Option<IngressOutcome<R::PublicKey, S, H::Digest>> {
+    pub(super) async fn recv(&mut self) -> Option<IngressOutcome<R::Name, S, H::Digest>> {
         loop {
             if let ControlFlow::Break(result) = self.advance(true).await {
                 return result;
@@ -133,7 +133,7 @@ impl<E: Clock, R: Receiver, H: Hasher, S: Scheme, St: Strategy> IngressReceiver<
     }
 
     /// Returns a decode that has already completed, without receiving more frames.
-    pub(super) fn try_completed(&mut self) -> Option<IngressOutcome<R::PublicKey, S, H::Digest>> {
+    pub(super) fn try_completed(&mut self) -> Option<IngressOutcome<R::Name, S, H::Digest>> {
         self.jobs.next_completed().now_or_never()
     }
 }

@@ -21,9 +21,9 @@ use commonware_actor::{
     Feedback, Unreliable,
     mailbox::{self, UnreliablePolicy},
 };
-use commonware_cryptography::{Digest, PublicKey};
+use commonware_cryptography::Digest;
 use commonware_runtime::Metrics;
-use commonware_utils::channel::oneshot;
+use commonware_utils::{Array, channel::oneshot};
 use std::{collections::VecDeque, num::NonZeroUsize, time::SystemTime};
 use tracing::Span;
 
@@ -74,7 +74,7 @@ impl<D: Digest> UnreliablePolicy for Query<D> {
 ///
 /// The ingress actor bounds these with explicit credits and stops admitting network traffic before
 /// the queue can saturate, so an admitted artifact is not lost.
-pub(crate) struct Observed<P: PublicKey, S: Scheme, D: Digest> {
+pub(crate) struct Observed<P: Array, S: Scheme, D: Digest> {
     /// Decoded, identified artifacts in observation order, each with its authenticated source.
     pub(crate) artifacts: Vec<(P, IdentifiedArtifact<S, D>)>,
     /// Total canonical encoded length of the artifacts.
@@ -87,7 +87,7 @@ pub(crate) struct Observed<P: PublicKey, S: Scheme, D: Digest> {
     pub(crate) forwarded_at: SystemTime,
 }
 
-impl<P: PublicKey, S: Scheme, D: Digest> UnreliablePolicy for Observed<P, S, D> {
+impl<P: Array, S: Scheme, D: Digest> UnreliablePolicy for Observed<P, S, D> {
     type Overflow = VecDeque<Self>;
 
     fn handle(_: &mut Self::Overflow, _: Self) -> bool {
@@ -108,14 +108,14 @@ pub(crate) struct Completed<S: Scheme, D: Digest> {
 reliable_policy!(impl<S: Scheme, D: Digest> for Completed<S, D>);
 
 /// Typed endpoints for every queue the voter receives.
-pub(crate) struct Mailbox<P: PublicKey, S: Scheme, D: Digest> {
+pub(crate) struct Mailbox<P: Array, S: Scheme, D: Digest> {
     resolutions: Resolutions<S, D>,
     observations: Observations<P, S, D>,
     completions: Completions<S, D>,
     inspector: Inspector<D>,
 }
 
-impl<P: PublicKey, S: Scheme, D: Digest> Clone for Mailbox<P, S, D> {
+impl<P: Array, S: Scheme, D: Digest> Clone for Mailbox<P, S, D> {
     fn clone(&self) -> Self {
         Self {
             resolutions: self.resolutions.clone(),
@@ -127,7 +127,7 @@ impl<P: PublicKey, S: Scheme, D: Digest> Clone for Mailbox<P, S, D> {
 }
 
 /// The voter's endpoints split by producer.
-pub(crate) struct Endpoints<P: PublicKey, S: Scheme, D: Digest> {
+pub(crate) struct Endpoints<P: Array, S: Scheme, D: Digest> {
     /// Resolution completions, sent by the resolver.
     pub(crate) resolutions: Resolutions<S, D>,
     /// Observation cohorts, offered by the ingress actor.
@@ -184,11 +184,11 @@ impl<S: Scheme, D: Digest> Resolutions<S, D> {
 }
 
 /// The ingress actor's endpoint into the voter.
-pub(crate) struct Observations<P: PublicKey, S: Scheme, D: Digest> {
+pub(crate) struct Observations<P: Array, S: Scheme, D: Digest> {
     sender: mailbox::UnreliableSender<Observed<P, S, D>>,
 }
 
-impl<P: PublicKey, S: Scheme, D: Digest> Clone for Observations<P, S, D> {
+impl<P: Array, S: Scheme, D: Digest> Clone for Observations<P, S, D> {
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
@@ -196,7 +196,7 @@ impl<P: PublicKey, S: Scheme, D: Digest> Clone for Observations<P, S, D> {
     }
 }
 
-impl<P: PublicKey, S: Scheme, D: Digest> Observations<P, S, D> {
+impl<P: Array, S: Scheme, D: Digest> Observations<P, S, D> {
     /// Offers one observation cohort; the voter rejects it when the queue is full.
     pub(crate) fn observed(&self, observed: Observed<P, S, D>) -> Unreliable<Feedback> {
         self.sender.enqueue(observed)
@@ -223,7 +223,7 @@ impl<S: Scheme, D: Digest> Completions<S, D> {
     }
 }
 
-impl<P: PublicKey, S: Scheme, D: Digest> Mailbox<P, S, D> {
+impl<P: Array, S: Scheme, D: Digest> Mailbox<P, S, D> {
     /// Creates the voter's four inbound queues, each bounded by `capacity`.
     ///
     /// `queues` labels the observation and completion queues; `context` labels the others.
@@ -304,7 +304,7 @@ impl<D: Digest> Inspector<D> {
 }
 
 /// The receiving side of the voter's inbound queues.
-pub(crate) struct Inbox<P: PublicKey, S: Scheme, D: Digest> {
+pub(crate) struct Inbox<P: Array, S: Scheme, D: Digest> {
     /// Resolution completions from the resolver.
     pub(crate) resolutions: mailbox::Receiver<Message<S, D>>,
     /// Observation cohorts from the ingress actor.

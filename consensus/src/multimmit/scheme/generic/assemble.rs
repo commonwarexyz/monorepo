@@ -117,9 +117,7 @@ impl<S: Scheme> Generic<S> {
         verification: SignatureVerification,
         strategy: &impl Strategy,
     ) -> Result<DaCertificate<S, D>, Error> {
-        if !self.attestations {
-            return Err(Error::SharingUnavailable);
-        }
+        let da = self.da().ok_or(Error::SharingUnavailable)?;
         if votes.len() != quorum {
             return Err(Error::Quorum);
         }
@@ -130,7 +128,7 @@ impl<S: Scheme> Generic<S> {
             return Err(Error::Transcript);
         }
         let certificate = assemble_role(
-            &self.da,
+            da,
             rng,
             DaSubject::new(&header),
             votes.iter().map(DaVote::attestation),
@@ -206,14 +204,12 @@ impl<S: Scheme> Generic<S> {
         votes: &[DaVote<S, D>],
         strategy: &impl Strategy,
     ) -> Result<Vec<Participant>, Error> {
-        if !self.attestations {
-            return Err(Error::SharingUnavailable);
-        }
+        let da = self.da().ok_or(Error::SharingUnavailable)?;
         let header = votes.first().ok_or(Error::Quorum)?.header();
         let verification = certificate::Scheme::verify_attestations::<_, RoleDigest, _>(
-            &self.da,
+            da,
             rng,
-            DaSubject::new(header),
+            &DaSubject::new(header),
             votes
                 .iter()
                 .map(|vote| vote.attestation().clone())
@@ -243,9 +239,7 @@ impl<S: Scheme> Generic<S> {
             verification: SignatureVerification,
             strategy: &impl Strategy,
         ) -> Result<Nullification<S>, Error> {
-            if !self.attestations {
-                return Err(Error::SharingUnavailable);
-            }
+            let nullify = self.nullify().ok_or(Error::SharingUnavailable)?;
             if shares.len() != self.codec_config().nullification_quorum() {
                 return Err(Error::Quorum);
             }
@@ -255,7 +249,7 @@ impl<S: Scheme> Generic<S> {
                 return Err(Error::Transcript);
             }
             let certificate = assemble_role(
-                &self.nullify,
+                nullify,
                 rng,
                 NullifySubject::new(round),
                 shares.iter().map(Nullify::attestation),
@@ -453,15 +447,14 @@ fn assemble_role<'a, R, T, G>(
     strategy: &impl Strategy,
 ) -> Result<R::Certificate, Error>
 where
-    R: for<'s> certificate::Scheme<Subject<'s, RoleDigest> = T>,
-    T: Clone,
+    R: for<'s> certificate::Scheme<Subject<'s, RoleDigest> = &'s T>,
     G: CryptoRng,
 {
     let attestations = attestations.cloned().collect::<Vec<_>>();
     if verification == SignatureVerification::Checked {
         let verification = role.verify_attestations::<_, RoleDigest, _>(
             rng,
-            subject.clone(),
+            &subject,
             attestations.clone(),
             strategy,
         );
@@ -474,7 +467,7 @@ where
         .assemble(attestations, strategy)
         .map_err(assembly_error)?;
     if verification == SignatureVerification::Preverified
-        && !role.verify_certificate::<_, RoleDigest>(rng, subject, &certificate, strategy)
+        && !role.verify_certificate::<_, RoleDigest>(rng, &subject, &certificate, strategy)
     {
         return Err(Error::Signature);
     }

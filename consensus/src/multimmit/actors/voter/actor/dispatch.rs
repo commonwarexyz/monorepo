@@ -39,7 +39,7 @@ use tracing::{Span, debug, info_span};
 impl<T, S> Live<T, S>
 where
     T: VoterTypes,
-    S: Sender<PublicKey = T::PublicKey>,
+    S: Sender<Name = T::Name>,
 {
     /// Executes core capabilities in order.
     pub(crate) fn execute_capabilities(
@@ -263,7 +263,7 @@ where
     }
 
     /// Returns the identity of committee member `participant`.
-    fn recipient(&self, participant: Participant) -> Result<T::PublicKey, Fatal> {
+    fn recipient(&self, participant: Participant) -> Result<T::Name, Fatal> {
         self.crypto
             .scheme()
             .participants()
@@ -594,8 +594,8 @@ where
     fn frame(
         &self,
         artifact: &Arc<Artifact<T::Scheme, DigestOf<T>>>,
-        recipient: Option<T::PublicKey>,
-    ) -> Result<Transmission<T::PublicKey, DigestOf<T>>, Fatal> {
+        recipient: Option<T::Name>,
+    ) -> Result<Transmission<T::Name, DigestOf<T>>, Fatal> {
         self.egress
             .frame::<T::Hasher, T::Scheme>(artifact, recipient)
             .ok_or(Fatal::Step(StepError::UnauthorizedEffect))
