@@ -2785,7 +2785,7 @@ mod tests {
     }
 
     #[test]
-    fn test_connected_subscription_updates_after_track() {
+    fn test_connected_peers_update_after_track() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let (network, oracle) = Network::new(
