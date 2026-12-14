@@ -29,7 +29,7 @@ use crate::{
     },
     types::{Epoch, Height, Participant, Round, View},
 };
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use commonware_codec::{Decode, Encode, Write};
 use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as D};
 use commonware_cryptography_fn_dsa::FnDsa512;
@@ -90,8 +90,7 @@ fn leader<S: Fixture>(c: &Committee<S>, view: u64) -> LeaderBlock<S, D> {
 }
 
 fn report(base: Option<&DaCertificate<Old, D>>, suffix: &[Header]) -> Bytes {
-    let mut buf = BytesMut::new();
-    1u8.write(&mut buf);
+    let mut buf = crate::multimmit::types::report_buffer::<D>(None);
     base.cloned().write(&mut buf);
     suffix.write(&mut buf);
     buf.freeze()
@@ -113,7 +112,9 @@ fn quorum<S: Fixture>(c: &Committee<S>, leader: LeaderBlock<S, D>, reports: &[By
             )
             .unwrap();
             if let Some(bytes) = reports.get(i) {
-                body = body.with_reports(bytes.clone());
+                let mut signed = crate::multimmit::types::report_buffer(leader.predecessor());
+                signed.extend_from_slice(&bytes[1..]);
+                body = body.with_reports(signed.freeze());
             }
             signer.sign_vote(body).unwrap()
         })
@@ -174,4 +175,57 @@ fn close(c: &Committee<impl Fixture>, supporters: usize) -> Arc<Candidate<D>> {
 /// A signed two-payment ending whose producer leaves before the BLS epoch.
 pub(crate) fn departed_payments() -> Arc<Candidate<D>> {
     close(&committee::<Next>(8), 3)
+}
+
+#[cfg(feature = "arbitrary")]
+mod conformance {
+    use super::*;
+    use commonware_conformance::Conformance;
+
+    struct EpochBoundary;
+
+    impl Conformance for EpochBoundary {
+        async fn commit(seed: u64) -> Vec<u8> {
+            let c = committee::<Old>(8);
+            let first = child(&c, c.config.genesis().tips()[0], seed);
+            let cert = c.da_certificate(first.clone());
+            let reports = vec![report(Some(&cert), &[]); 5];
+            let closing = quorum(&c, leader(&c, 5), &reports);
+            let ending = Candidate::verify::<Sha256, _>(
+                &c.config,
+                &c.verifier,
+                &closing,
+                &BTreeMap::new(),
+                &mut test_rng(),
+                &Sequential,
+            )
+            .unwrap();
+            let mut next = committee::<Old>(9);
+            next.network_keys.clone_from(&c.network_keys);
+            let opening = next
+                .config
+                .clone()
+                .open_successor(&[Some(ChainId::new(0))], &[ending], |_| true)
+                .unwrap();
+            configure(&mut next, opening);
+            let witness = quorum(&next, leader(&next, 5), &vec![report(None, &[]); 5]);
+            let carried = c
+                .transaction_header(ChainId::new(0), digest(b"ordinary", seed))
+                .carry(next.config.epoch(), ChainId::new(1))
+                .unwrap();
+            let mut bytes = Vec::new();
+            for header in [first, carried] {
+                assert_eq!(Header::decode_cfg(header.encode(), &()).unwrap(), header);
+                header.write(&mut bytes);
+            }
+            closing.write(&mut bytes);
+            next.config.genesis().write(&mut bytes);
+            witness.write(&mut bytes);
+            bytes
+        }
+    }
+
+    commonware_conformance::conformance_tests! {
+        EpochBoundary => 4,
+    }
 }

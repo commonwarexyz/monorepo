@@ -29,8 +29,8 @@ use commonware_utils::sequence::Unit;
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
 
 // Identity of the local journal owner, adopted predecessor, final cursor.
-// Cursor zero is the live state. Selection and sealing are irreversible.
-type Authority<E, D> = Metadata<E, Unit, (D, Option<D>, u64)>;
+// A sealed cursor can be zero if this validator never started.
+type Authority<E, D> = Metadata<E, Unit, (D, Option<D>, Option<Cursor>)>;
 
 async fn marker<E: Context, D: Digest>(
     context: E,
@@ -70,7 +70,7 @@ pub(crate) async fn bind<E: Context, H: Hasher, S: Scheme>(
     let owner = owner::<H, S>(scheme);
     let selection = protocol.predecessor().map(|id| id.get());
     if let Some(&(prior, chosen, cursor)) = marker.get(&Unit) {
-        if cursor != 0 {
+        if cursor.is_some() {
             return Err(OpenError::Sealed);
         }
         if prior != owner || (chosen.is_some() && chosen != selection) {
@@ -80,7 +80,7 @@ pub(crate) async fn bind<E: Context, H: Hasher, S: Scheme>(
             return Ok(());
         }
     }
-    marker.put_sync(Unit, (owner, selection, 0)).await?;
+    marker.put_sync(Unit, (owner, selection, None)).await?;
     Ok(())
 }
 
@@ -188,6 +188,8 @@ impl<D: Digest> Sealed<D> {
     }
 
     /// Original producer signatures to redistribute with the retained bodies.
+    /// Transfer these bytes through the application data path before requesting
+    /// fresh votes. Receivers verify them with `marshal::epochs::Epochs::verify_carried`.
     pub fn signed_blocks(&self) -> impl Iterator<Item = &Bytes> {
         self.signed.values()
     }
@@ -212,7 +214,8 @@ pub struct SealConfig<'a, S: Scheme, D: Digest> {
 /// Seal the old partition and read the ordinary suffix into bounded local
 /// memory. Supply the same profile inputs and exclusive storage access used by
 /// the stopped engine. On overflow retry with more room. Never start a second
-/// engine concurrently on the same partition.
+/// engine concurrently on the same partition. As on first startup, an empty
+/// partition is valid only for a never-used signing key in this epoch.
 pub async fn seal<E: Context, H: Hasher, S: Scheme>(
     context: E,
     config: SealConfig<'_, S, H::Digest>,
@@ -265,20 +268,26 @@ pub async fn seal<E: Context, H: Hasher, S: Scheme>(
             sealed.observe::<H, S>(event.change(), protocol, ending, max_choices)?;
         }
     }
-    if cursor == Cursor::zero() {
-        return Err(OpenError::InvalidArtifact);
-    }
     let seal = marker(context.child("seal"), prefix).await?;
-    let &(id, selection, previous) = seal.get(&Unit).ok_or(OpenError::InvalidArtifact)?;
-    if id != owner::<H, S>(scheme)
-        || selection != protocol.predecessor().map(|id| id.get())
-        || (previous != 0 && previous != cursor.get())
-    {
-        return Err(OpenError::InvalidArtifact);
+    let id = owner::<H, S>(scheme);
+    let selected = protocol.predecessor().map(|id| id.get());
+    match seal.get(&Unit) {
+        Some(&(prior, selection, sealed)) => {
+            // The first L-QC may both select a predecessor and close this
+            // epoch. The opening engine need never restart after selection.
+            if prior != id || (selection.is_some() && selection != selected) {
+                return Err(OpenError::InvalidArtifact);
+            }
+            if let Some(previous) = sealed
+                && (previous != cursor || selection != selected)
+            {
+                return Err(OpenError::InvalidArtifact);
+            }
+        }
+        None if cursor != Cursor::zero() => return Err(OpenError::InvalidArtifact),
+        None => {}
     }
-    if previous == 0 {
-        seal.put_sync(Unit, (id, selection, cursor.get())).await?;
-    }
+    seal.put_sync(Unit, (id, selected, Some(cursor))).await?;
     // Finish lost producer signatures only after sealing the durable choices.
     for (&key, header) in &sealed.produced {
         if let std::collections::btree_map::Entry::Vacant(entry) = sealed.signed.entry(key) {

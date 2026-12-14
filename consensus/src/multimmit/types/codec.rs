@@ -232,6 +232,7 @@ impl CodecConfig {
     >(
         mut self,
         first: std::num::NonZeroU64,
+        windows: impl Iterator<Item = usize>,
     ) -> Option<Self> {
         use super::{
             DaCertificate, TransactionBlockHeader,
@@ -239,27 +240,19 @@ impl CodecConfig {
         };
         // Include the reference extension in each payment header.
         self.closing = Some((first, 0));
-        let one = checked_sum(&[
-            1,
-            DaCertificate::<S, D>::max_encode_size(self)?,
-            encoded_vec(
-                self.pipeline_window(),
-                TransactionBlockHeader::<D>::max_encode_size(self)?,
-            )?,
-        ])?;
-        let max = one.checked_mul(self.chains())?.checked_add(1)?;
+        // One version byte, space for the selected predecessor, then one
+        // certificate and each chain's own suffix bound on payment lanes.
+        let mut max = 1usize.checked_add(D::SIZE)?;
+        for window in windows {
+            max = checked_sum(&[
+                max,
+                1,
+                DaCertificate::<S, D>::max_encode_size(self)?,
+                encoded_vec(window, TransactionBlockHeader::<D>::max_encode_size(self)?)?,
+            ])?;
+        }
         self.closing = Some((first, max.try_into().ok()?));
         Some(self)
-    }
-
-    pub(crate) fn fits_suite<
-        S: crate::multimmit::scheme::Scheme,
-        D: commonware_cryptography::Digest,
-    >(
-        self,
-    ) -> bool {
-        self.closing
-            .is_none_or(|(first, _)| self.with_closing::<S, D>(first) == Some(self))
     }
 
     /// First view in which proposals freeze and votes carry payment reports.

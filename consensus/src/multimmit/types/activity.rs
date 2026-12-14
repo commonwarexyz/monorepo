@@ -93,6 +93,18 @@ impl<S: Scheme, D: Digest> LqcProof<S, D> {
 /// retains for the engine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Activity<S: Scheme, D: Digest> {
+    /// A signed proposal or quorum names a predecessor this opening engine
+    /// lacks. Acquire and verify its complete log before reopening the same
+    /// journal with the expanded candidate set. A reference alone does not
+    /// establish that the previous epoch certified the named log.
+    CandidateRequired {
+        /// Closing proof to acquire.
+        id: CertificateId<D>,
+        /// Successor view that referenced this candidate.
+        view: View,
+        /// Whether the request came from a quorum instead of a proposal.
+        certified: bool,
+    },
     /// A local transaction block has been signed, before its publication is persisted.
     ///
     /// This is not evidence of dissemination or finality. Retries may report the same block.

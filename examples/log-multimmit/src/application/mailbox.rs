@@ -230,7 +230,8 @@ impl<C: Clock> Reporter for Mailbox<C> {
                 block: receipt.header().block_ref::<Sha256>(),
                 at: self.clock.current(),
             },
-            Activity::ProtocolAccepted { .. }
+            Activity::CandidateRequired { .. }
+            | Activity::ProtocolAccepted { .. }
             | Activity::TransactionProposed { .. }
             | Activity::HistoryAccepted { .. }
             | Activity::Proven { .. } => return Feedback::Ok,

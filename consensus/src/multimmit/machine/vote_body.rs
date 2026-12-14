@@ -17,12 +17,12 @@ use crate::{
         scheme::Scheme,
         types::{
             Anchor, BlockRef, ChainProposal, DigestedLeader, Extension, LeaderBlock, Position,
-            VoteBody,
+            VoteBody, report_buffer,
         },
     },
     types::{Height, Round},
 };
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use commonware_codec::Write;
 use commonware_cryptography::{Digest, Hasher};
 use std::{collections::BTreeMap, mem::take};
@@ -195,12 +195,10 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
     // Freeze one complete transcript together. Include a reserved vote even
     // while its private signature is in flight. An older fork contributes
     // nothing once a higher certified base has displaced it.
-    fn closing_reports(&self) -> Result<Bytes, ChainError> {
-        let mut out = BytesMut::new();
-        1u8.write(&mut out);
+    fn closing_reports(&self, leader: &LeaderBlock<S, D>) -> Result<Bytes, ChainError> {
+        let mut out = report_buffer(leader.predecessor());
         for chain in self.config.chain_ids() {
-            let limits = self.chain_limits(chain)?;
-            if !self.payments || limits.pipeline_depth() != 0 || limits.extension_bound() != 0 {
+            if !self.payment_chain(chain) {
                 continue;
             }
             let state = &self.da.chains[chain.index()];
@@ -208,6 +206,9 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
                 .certified
                 .last_key_value()
                 .ok_or(ChainError::Context)?;
+            if base.certificate.is_none() && base.block != self.da.genesis[chain.index()] {
+                return Err(ChainError::Context);
+            }
             base.certificate.write(&mut out);
             let mut tip = base.block;
             let mut suffix = Vec::new();
@@ -419,7 +420,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         )
         .map_err(|_| ChainError::Context)?;
         if self.config.closing(leader.round().view()) {
-            return Ok(body.with_reports(self.closing_reports()?));
+            return Ok(body.with_reports(self.closing_reports(leader)?));
         }
         Ok(body)
     }

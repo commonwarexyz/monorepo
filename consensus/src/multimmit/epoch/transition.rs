@@ -30,6 +30,10 @@ pub enum Error {
     /// Transfer has yet to supply an authenticated ancestor or the full log.
     #[error("missing boundary data")]
     Missing,
+    /// Transfer needs this exact canonical block reference. Decode the
+    /// bytes as `BlockRef<D>` and authenticate the supplied header on retry.
+    #[error("missing certified ancestor {0:?}")]
+    MissingAncestor(Bytes),
     /// The cumulative output index would overflow.
     #[error("output index overflow")]
     Overflow,
@@ -45,6 +49,7 @@ pub struct Candidate<D: Digest> {
     epoch: Epoch,
     id: CertificateId<D>,
     proof: Bytes,
+    pub(crate) proof_limit: usize,
     history: D,
     frozen: Vec<BlockRef<D>>,
     tail: Vec<BlockRef<D>>,
@@ -105,6 +110,7 @@ impl<D: Digest> Candidate<D> {
             payments.push(protocol.payment_chain(tip.chain()));
         }
 
+        let mut verified = std::collections::BTreeSet::new();
         let mut paths = BTreeMap::new();
         let mut coverage = BTreeMap::new();
         for (_, body) in votes.designated {
@@ -112,7 +118,7 @@ impl<D: Digest> Candidate<D> {
                 return Err(Error::Proof);
             }
             let tops = scheme
-                .report_paths::<H>(rng, &body, strategy, |header| {
+                .report_paths::<H>(rng, &body, strategy, &mut verified, |header| {
                     paths.insert(header.block_ref::<H>(), header.parent_ref());
                 })
                 .ok_or(Error::Proof)?;
@@ -122,7 +128,9 @@ impl<D: Digest> Candidate<D> {
         }
         let threshold = codec.participants() - 3 * codec.max_faults();
         let (tips, tail) = payment_cut(&frozen, threshold, paths, coverage, |block| {
-            let header = ancestors.get(&block).ok_or(Error::Missing)?;
+            let header = ancestors
+                .get(&block)
+                .ok_or_else(|| Error::MissingAncestor(block.encode()))?;
             if header.block_ref::<H>() != block
                 || header.epoch() != proof.epoch()
                 || header.context().origin().is_some()
@@ -138,6 +146,10 @@ impl<D: Digest> Candidate<D> {
             epoch: proof.epoch(),
             id,
             proof: proof.encode(),
+            proof_limit: codec
+                .max_artifact_bytes::<S, D>()
+                .ok_or(Error::Overflow)?
+                .get(),
             history: proof.leader().history(),
             frozen,
             tail,
@@ -310,7 +322,7 @@ impl<D: Digest> Protocol<D> {
 
     /// Producer identity, unlike a committee slot, survives reordering.
     pub(crate) fn matches_committee<S: Scheme>(&self, scheme: &Generic<S>) -> bool {
-        if self.parameters() != scheme.parameters() || !self.codec_config().fits_suite::<S, D>() {
+        if self.parameters() != scheme.parameters() || !self.parameters().fits_suite::<S, D>() {
             return false;
         }
         let Some(opening) = &self.opening else {
@@ -360,6 +372,7 @@ impl<D: Digest> Protocol<D> {
     ) -> Result<Self, Error> {
         let first = candidates.first().ok_or(Error::Missing)?;
         if self.opening.is_some()
+            || candidates.len() > self.codec_config().participants()
             || sources.len() != self.codec_config().chains()
             || first.epoch.get().checked_add(1) != Some(self.epoch().get())
         {
@@ -450,37 +463,32 @@ pub(crate) fn payment_cut<D: Digest>(
     // signer count down each edge once, including the shared suffix of
     // paths whose bases were at different heights.
 
-    let mut tips = frozen.to_vec();
+    let mut supported = BTreeMap::new();
     while let Some((block, count)) = coverage.pop_last() {
         let i = block.chain().index();
         let floor = frozen[i];
         if block.height() <= floor.height() {
             continue;
         }
-        let parent = if let Some(parent) = paths.get(&block) {
-            *parent
-        } else {
-            let parent = fetch(block)?;
-            paths.insert(block, parent);
-            parent
+        let parent = match paths.remove(&block) {
+            Some(parent) => parent,
+            None => fetch(block)?,
         };
-        if count >= threshold && block.height() > tips[i].height() {
-            tips[i] = block;
+        // Two qualifying siblings would require more than n - f reports.
+        if count >= threshold && supported.insert(parent, block).is_some() {
+            return Err(Error::Conflict);
         }
         *coverage.entry(parent).or_default() += count;
     }
+    // A report can cover a fork below the emitted tip. Only descendants
+    // of the exact emitted block can become part of the completed log.
+    let mut tips = frozen.to_vec();
     let mut tail = Vec::new();
-    for (&tip, &floor) in tips.iter().zip(frozen) {
-        let start = tail.len();
-        let mut cursor = tip;
-        while cursor.height() > floor.height() {
-            tail.push(cursor);
-            cursor = *paths.get(&cursor).ok_or(Error::Missing)?;
+    for tip in &mut tips {
+        while let Some(child) = supported.remove(tip) {
+            tail.push(child);
+            *tip = child;
         }
-        if cursor != floor {
-            return Err(Error::Conflict);
-        }
-        tail[start..].reverse();
     }
 
     Ok((tips, tail))

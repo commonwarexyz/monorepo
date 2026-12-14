@@ -664,6 +664,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             return Ok(());
         };
         let window = self.pipeline_window(chain);
+        let payment = self.payment_chain(chain);
         let Some(producer) = &mut self.producer else {
             return Ok(());
         };
@@ -690,20 +691,15 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         if next.saturating_sub(certified.get()) > window {
             return Ok(());
         }
-        let reference = if self.payments
-            && self
-                .limits
-                .get(chain)
-                .is_some_and(|l| l.certified_only() && l.extension_bound() == 0)
-            && (self.config.successor || self.config.closing_view().is_some())
-        {
-            let Some(crate::multimmit::types::Artifact::Lqc(proof)) = floor else {
-                return Ok(());
+        let reference =
+            if payment && (self.config.successor || self.config.closing_view().is_some()) {
+                let Some(crate::multimmit::types::Artifact::Lqc(proof)) = floor else {
+                    return Ok(());
+                };
+                Some(proof.id::<H>())
+            } else {
+                None
             };
-            Some(proof.id::<H>())
-        } else {
-            None
-        };
         let id = producer
             .next_job
             .issue()

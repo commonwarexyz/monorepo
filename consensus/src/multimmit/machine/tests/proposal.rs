@@ -1407,6 +1407,7 @@ fn proposal_accepts_exact_tip_history_and_rejects_an_incorrect_commitment() {
                 | Activity::CertificateRecorded { .. }
                 | Activity::Placed { .. }
                 | Activity::Proven { .. }
+                | Activity::CandidateRequired { .. }
                 | Activity::Receipt { .. } => None,
             })
             .collect::<Vec<_>>();

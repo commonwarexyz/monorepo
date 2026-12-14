@@ -22,7 +22,8 @@ use commonware_storage::Context;
 /// durably applying the block or recording the boundary in application state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Delivery<D: Digest> {
-    /// Fetch this exact block through the previous epoch's Marshal.
+    /// Fetch this exact block from the transferred boundary data. The old
+    /// Marshal can also serve it if it acquired this unplaced block.
     Payment {
         /// Next global block position.
         index: OutputIndex,
@@ -90,7 +91,7 @@ impl<E: Context, D: Digest> Handoff<E, D> {
             context.child("decision"),
             format!("{prefix}_link_{epoch}"),
             (
-                RangeCfg::from(1..=candidate.proof().len()),
+                RangeCfg::from(1..=candidate.proof_limit),
                 RangeCfg::from(1..=selected.witness_limit),
             ),
             None,

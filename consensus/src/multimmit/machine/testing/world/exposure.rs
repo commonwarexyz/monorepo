@@ -21,7 +21,8 @@ impl Replica {
                 Activity::ProtocolAccepted { artifact, .. } => self.expose(artifact),
                 Activity::Proven { proof, .. } => self.expose(proof.artifact()),
                 Activity::Receipt { receipt } => self.check_certificate(receipt),
-                Activity::TransactionProposed { .. }
+                Activity::CandidateRequired { .. }
+                | Activity::TransactionProposed { .. }
                 | Activity::LeaderFinalized { .. }
                 | Activity::LeaderFinalityUpdated { .. }
                 | Activity::HistoryAccepted { .. }

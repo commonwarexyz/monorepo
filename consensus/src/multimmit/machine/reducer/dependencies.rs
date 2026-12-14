@@ -19,7 +19,7 @@ use crate::{
             verification::{Observation, Verdict},
         },
         scheme::Scheme,
-        types::{Anchor, Artifact, ArtifactId, LeaderBlock},
+        types::{Activity, Anchor, Artifact, ArtifactId, LeaderBlock},
     },
     types::Participant,
 };
@@ -173,6 +173,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         verdict: Verdict<H::Digest>,
         validated: Option<ValidatedCertificate<S, H::Digest>>,
         da_equivocator: Option<Participant>,
+        requests: &mut Vec<Activity<S, H::Digest>>,
     ) -> Result<Option<bool>, StepError> {
         let ticket = verdict.ticket();
         let current = matches!(
@@ -187,6 +188,29 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 let entry = &self.store.artifacts[&ticket.artifact()];
                 (entry.observation, Arc::clone(&entry.artifact))
             };
+            // Only authenticated references can ask the application for
+            // boundary data. Stop before finality, voting or view advance.
+            let protocol = self.profile.protocol();
+            if protocol.opening() {
+                let reference = match artifact.as_ref() {
+                    Artifact::LeaderBlock(signed) => Some((signed.block(), false)),
+                    Artifact::Vqc(proof) => Some((proof.leader(), true)),
+                    Artifact::Lqc(proof) => Some((proof.leader(), true)),
+                    _ => None,
+                };
+                if let Some((block, certified)) = reference
+                    && let Some(id) = block.predecessor()
+                    && protocol.candidate(id).is_none()
+                {
+                    requests.push(Activity::CandidateRequired {
+                        id,
+                        view: block.view(),
+                        certified,
+                    });
+                    self.remove_terminal_artifact(ticket.artifact())?;
+                    return Ok(Some(true));
+                }
+            }
             // The compute pool already expanded and hashed every attested vote; hand the finality
             // pool those derivations instead of recomputing them on this thread.
             let ValidatedParts {

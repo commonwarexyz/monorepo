@@ -22,6 +22,7 @@ use commonware_parallel::Strategy;
 use commonware_utils::Participant;
 use commonware_utils::iter::NonEmpty;
 use rand_core::CryptoRng;
+use std::collections::BTreeSet;
 
 /// Whether assembly verifies each input signature or trusts that the caller already has.
 ///
@@ -291,6 +292,7 @@ impl<S: Scheme> Generic<S> {
                 return Err(Error::Quorum);
             }
 
+            let mut verified = BTreeSet::new();
             let digested = DigestedLeader::new::<H>(&leader);
             let mut target = Vec::new();
             let mut conflicting = Vec::new();
@@ -300,9 +302,9 @@ impl<S: Scheme> Generic<S> {
                 match message {
                     ViewMessage::Vote(vote) => {
                         self.ensure_vote_body(vote.body())?;
-                if !self.check_reports::<H>(rng, vote.body(), strategy) {
-                    return Err(Error::Transcript);
-                }
+                        if !self.check_reports::<H>(rng, vote.body(), strategy, &mut verified) {
+                            return Err(Error::Transcript);
+                        }
                         if vote.body().round() != leader.round() {
                             return Err(Error::Transcript);
                         }
@@ -376,12 +378,13 @@ impl<S: Scheme> Generic<S> {
                 return Err(Error::Quorum);
             }
 
+            let mut verified = BTreeSet::new();
             let digested = DigestedLeader::new::<H>(&leader);
             let mut tally_votes = Vec::with_capacity(votes.len());
             let mut signed = Vec::with_capacity(votes.len());
             for vote in votes {
                 self.ensure_vote_body(vote.body())?;
-                if !self.check_reports::<H>(rng, vote.body(), strategy) {
+                if !self.check_reports::<H>(rng, vote.body(), strategy, &mut verified) {
                     return Err(Error::Transcript);
                 }
                 if !vote.body().valid_for(digested) {

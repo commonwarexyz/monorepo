@@ -295,10 +295,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 let Some(id) = block.predecessor() else {
                     return Some(Rejection::Context);
                 };
-                if protocol.candidate(id).is_none()
-                    || protocol
-                        .predecessor()
-                        .is_some_and(|selected| selected != id)
+                if protocol
+                    .predecessor()
+                    .is_some_and(|selected| selected != id)
                 {
                     return Some(Rejection::Unsolicited);
                 }
