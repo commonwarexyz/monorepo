@@ -33,7 +33,7 @@ use commonware_consensus::{
     Epochable as _,
     simplex::{
         marshal::core::{Processed, Variant as MarshalVariant},
-        scheme::Scheme,
+        scheme::CertificateVerifier,
         types::Finalization,
     },
     types::{Epoch, Epocher, FixedEpocher, Height},
@@ -41,9 +41,9 @@ use commonware_consensus::{
 #[cfg(feature = "arbitrary")]
 use commonware_cryptography::bls12381::dkg::feldman_desmedt::Output;
 use commonware_cryptography::{
-    Digest,
+    Digest, PublicKey,
     bls12381::primitives::{sharing::ModeVersion, variant::Variant},
-    certificate::Verifier,
+    certificate::Roster,
 };
 use commonware_storage::{
     Context,
@@ -63,10 +63,11 @@ type EpochInfoCodecConfig = (NonZeroU32, ModeVersion);
 
 /// Storage settings for a DKG state-sync recovery plan.
 ///
-/// The participant and mode limits bound every [`EpochInfo`] in persisted state-sync material, and
-/// the block codec configuration bounds the boundary block of each checkpoint.
+/// The participant and mode limits bound every [`EpochInfo`] in persisted state-sync material,
+/// the block codec configuration bounds the boundary block of each checkpoint, and the certificate
+/// codec configuration decodes persisted certificates from trusted local storage.
 #[derive(Clone, Debug)]
-pub struct Config<B> {
+pub struct Config<B, C> {
     /// Stable node-wide partition prefix.
     pub partition_prefix: String,
 
@@ -79,6 +80,9 @@ pub struct Config<B> {
     /// Codec configuration for the application's blocks. Must match marshal's configuration
     /// so the plan can decode checkpointed boundary blocks on restart.
     pub block_codec_config: B,
+
+    /// Codec configuration for decoding persisted certificates from trusted local storage.
+    pub certificate_codec_config: C,
 }
 
 /// Public material needed to start DKG actors in a state-synced epoch.
@@ -90,26 +94,31 @@ pub struct Config<B> {
 /// The info must describe the epoch containing the floor, and [`Plan::init`]
 /// panics otherwise. See [State Sync](crate::dkg#state-sync) for how startup
 /// pairs a probe artifact with a persisted floor.
-pub struct StateSync<S, D, V, Dir = Unit>
+///
+/// `P` is the key that names the participants in the epoch info. It defaults to the participant
+/// name of a roster, and a caller states another key by naming the last type argument.
+pub struct StateSync<S, D, V, Dir = Unit, P = <S as Roster>::Name>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<P>,
+    P: PublicKey,
 {
     /// Public information for the epoch containing the state-sync floor.
-    pub info: EpochInfo<V, S::PublicKey, Dir>,
+    pub info: EpochInfo<V, P, Dir>,
 
     /// Finalized floor selected for application state sync.
     pub floor: Finalization<S, D>,
 }
 
-impl<S, D, V, Dir> Clone for StateSync<S, D, V, Dir>
+impl<S, D, V, Dir, P> Clone for StateSync<S, D, V, Dir, P>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<P>,
+    P: PublicKey,
 {
     fn clone(&self) -> Self {
         Self {
@@ -119,12 +128,13 @@ where
     }
 }
 
-impl<S, D, V, Dir> fmt::Debug for StateSync<S, D, V, Dir>
+impl<S, D, V, Dir, P> fmt::Debug for StateSync<S, D, V, Dir, P>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<P>,
+    P: PublicKey,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -135,33 +145,36 @@ where
     }
 }
 
-impl<S, D, V, Dir> PartialEq for StateSync<S, D, V, Dir>
+impl<S, D, V, Dir, P> PartialEq for StateSync<S, D, V, Dir, P>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<P>,
+    P: PublicKey,
 {
     fn eq(&self, other: &Self) -> bool {
         self.info == other.info && self.floor == other.floor
     }
 }
 
-impl<S, D, V, Dir> Eq for StateSync<S, D, V, Dir>
+impl<S, D, V, Dir, P> Eq for StateSync<S, D, V, Dir, P>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<P>,
+    P: PublicKey,
 {
 }
 
-impl<S, D, V, Dir> Write for StateSync<S, D, V, Dir>
+impl<S, D, V, Dir, P> Write for StateSync<S, D, V, Dir, P>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<P>,
+    P: PublicKey,
 {
     fn write(&self, writer: &mut impl BufMut) {
         self.info.write(writer);
@@ -169,24 +182,26 @@ where
     }
 }
 
-impl<S, D, V, Dir> EncodeSize for StateSync<S, D, V, Dir>
+impl<S, D, V, Dir, P> EncodeSize for StateSync<S, D, V, Dir, P>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<P>,
+    P: PublicKey,
 {
     fn encode_size(&self) -> usize {
         self.info.encode_size() + self.floor.encode_size()
     }
 }
 
-impl<S, D, V, Dir> Read for StateSync<S, D, V, Dir>
+impl<S, D, V, Dir, P> Read for StateSync<S, D, V, Dir, P>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<P>,
+    P: PublicKey,
 {
     type Cfg = (EpochInfoCodecConfig, <S::Certificate as Read>::Cfg);
 
@@ -202,15 +217,15 @@ where
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S, D, V, Dir> arbitrary::Arbitrary<'_> for StateSync<S, D, V, Dir>
+impl<S, D, V, Dir, P> arbitrary::Arbitrary<'_> for StateSync<S, D, V, Dir, P>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest + for<'a> arbitrary::Arbitrary<'a>,
     V: Variant,
-    Dir: Directory<S::PublicKey> + for<'a> arbitrary::Arbitrary<'a>,
-    S::PublicKey: for<'a> arbitrary::Arbitrary<'a>,
+    Dir: Directory<P> + for<'a> arbitrary::Arbitrary<'a>,
+    P: PublicKey + for<'a> arbitrary::Arbitrary<'a>,
     S::Certificate: for<'a> arbitrary::Arbitrary<'a>,
-    Output<V, S::PublicKey>: for<'a> arbitrary::Arbitrary<'a>,
+    Output<V, P>: for<'a> arbitrary::Arbitrary<'a>,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         Ok(Self {
@@ -227,17 +242,22 @@ pub(crate) type BlsVariant<MV> =
 /// Directory carried by a marshal variant's application block.
 type Dir<MV> = <<MV as MarshalVariant>::ApplicationBlock as ReshareBlock>::Directory;
 
+/// Participant key carried by a marshal variant's application block.
+pub(crate) type Key<MV> = <<MV as MarshalVariant>::ApplicationBlock as ReshareBlock>::PublicKey;
+
 /// Codec configuration of a marshal variant's application block.
 type BlockCfg<MV> = <<MV as MarshalVariant>::ApplicationBlock as Read>::Cfg;
 
 /// State-sync material for a marshal variant.
-type Material<S, MV> = StateSync<S, <MV as MarshalVariant>::Commitment, BlsVariant<MV>, Dir<MV>>;
+type Material<S, MV> =
+    StateSync<S, <MV as MarshalVariant>::Commitment, BlsVariant<MV>, Dir<MV>, Key<MV>>;
 
 /// The stored state-sync record for a marshal variant.
-type Stored<S, MV> = Record<S, <MV as MarshalVariant>::Commitment, BlsVariant<MV>, Dir<MV>>;
+type Stored<S, MV> =
+    Record<S, <MV as MarshalVariant>::Commitment, BlsVariant<MV>, Dir<MV>, Key<MV>>;
 
 /// Epoch info for a marshal variant.
-type Info<S, MV> = EpochInfo<BlsVariant<MV>, <S as Verifier>::PublicKey, Dir<MV>>;
+type Info<MV> = EpochInfo<BlsVariant<MV>, Key<MV>, Dir<MV>>;
 
 /// The boundary block an epoch starts from, with marshal's finalization of it when marshal has one.
 ///
@@ -251,9 +271,9 @@ type Info<S, MV> = EpochInfo<BlsVariant<MV>, <S as Verifier>::PublicKey, Dir<MV>
 /// still restarts its epoch, but the probe does not serve that epoch.
 pub(crate) struct Checkpoint<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock,
 {
     block: MV::StoredBlock,
     commitment: MV::Commitment,
@@ -262,9 +282,9 @@ where
 
 impl<S, MV> Checkpoint<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock,
 {
     /// Creates a checkpoint of the boundary `block` with marshal's `finalization` of it, if any.
     pub(crate) fn new(
@@ -304,7 +324,7 @@ where
     ///
     /// The checkpoint keeps no separate copy, so this reads the info from the block's payload.
     /// Panics if the block carries no epoch info.
-    pub(crate) fn info(&self) -> Info<S, MV> {
+    pub(crate) fn info(&self) -> Info<MV> {
         let block = MV::into_shared(self.block());
         match block.inner().payload() {
             Some(Payload::EpochInfo(info)) => info,
@@ -315,9 +335,9 @@ where
 
 impl<S, MV> Clone for Checkpoint<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock,
 {
     fn clone(&self) -> Self {
         Self {
@@ -330,9 +350,9 @@ where
 
 impl<S, MV> fmt::Debug for Checkpoint<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -345,9 +365,9 @@ where
 
 impl<S, MV> PartialEq for Checkpoint<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock,
     MV::StoredBlock: PartialEq,
 {
     fn eq(&self, other: &Self) -> bool {
@@ -359,9 +379,9 @@ where
 
 impl<S, MV> Write for Checkpoint<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock,
 {
     fn write(&self, writer: &mut impl BufMut) {
         self.block.write(writer);
@@ -372,9 +392,9 @@ where
 
 impl<S, MV> EncodeSize for Checkpoint<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock,
 {
     fn encode_size(&self) -> usize {
         self.block.encode_size() + self.commitment.encode_size() + self.finalization.encode_size()
@@ -383,9 +403,9 @@ where
 
 impl<S, MV> Read for Checkpoint<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock,
 {
     type Cfg = (BlockCfg<MV>, <S::Certificate as Read>::Cfg);
 
@@ -404,9 +424,9 @@ where
 #[cfg(feature = "arbitrary")]
 impl<S, MV> arbitrary::Arbitrary<'_> for Checkpoint<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock,
     MV::StoredBlock: for<'a> arbitrary::Arbitrary<'a>,
     MV::Commitment: for<'a> arbitrary::Arbitrary<'a>,
     S::Certificate: for<'a> arbitrary::Arbitrary<'a>,
@@ -434,23 +454,25 @@ pub(crate) fn recovered_epoch(processed: Processed, epocher: &FixedEpocher) -> E
 /// A restart in the synced epoch that finds the floor block processed takes the height from
 /// here and resumes from marshal's processed position, so marshal may prune the block.
 /// Material provided to [`Plan::init`] starts with no height.
-struct Record<S, D, V, Dir = Unit>
+struct Record<S, D, V, Dir = Unit, P = <S as Roster>::Name>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<P>,
+    P: PublicKey,
 {
-    material: StateSync<S, D, V, Dir>,
+    material: StateSync<S, D, V, Dir, P>,
     floor_height: Option<Height>,
 }
 
-impl<S, D, V, Dir> Clone for Record<S, D, V, Dir>
+impl<S, D, V, Dir, P> Clone for Record<S, D, V, Dir, P>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<P>,
+    P: PublicKey,
 {
     fn clone(&self) -> Self {
         Self {
@@ -460,12 +482,13 @@ where
     }
 }
 
-impl<S, D, V, Dir> Write for Record<S, D, V, Dir>
+impl<S, D, V, Dir, P> Write for Record<S, D, V, Dir, P>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<P>,
+    P: PublicKey,
 {
     fn write(&self, writer: &mut impl BufMut) {
         self.material.write(writer);
@@ -473,26 +496,28 @@ where
     }
 }
 
-impl<S, D, V, Dir> EncodeSize for Record<S, D, V, Dir>
+impl<S, D, V, Dir, P> EncodeSize for Record<S, D, V, Dir, P>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<P>,
+    P: PublicKey,
 {
     fn encode_size(&self) -> usize {
         self.material.encode_size() + self.floor_height.encode_size()
     }
 }
 
-impl<S, D, V, Dir> Read for Record<S, D, V, Dir>
+impl<S, D, V, Dir, P> Read for Record<S, D, V, Dir, P>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<P>,
+    P: PublicKey,
 {
-    type Cfg = <StateSync<S, D, V, Dir> as Read>::Cfg;
+    type Cfg = <StateSync<S, D, V, Dir, P> as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
         Ok(Self {
@@ -503,15 +528,15 @@ where
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S, D, V, Dir> arbitrary::Arbitrary<'_> for Record<S, D, V, Dir>
+impl<S, D, V, Dir, P> arbitrary::Arbitrary<'_> for Record<S, D, V, Dir, P>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest + for<'a> arbitrary::Arbitrary<'a>,
     V: Variant,
-    Dir: Directory<S::PublicKey> + for<'a> arbitrary::Arbitrary<'a>,
-    S::PublicKey: for<'a> arbitrary::Arbitrary<'a>,
+    Dir: Directory<P> + for<'a> arbitrary::Arbitrary<'a>,
+    P: PublicKey + for<'a> arbitrary::Arbitrary<'a>,
     S::Certificate: for<'a> arbitrary::Arbitrary<'a>,
-    Output<V, S::PublicKey>: for<'a> arbitrary::Arbitrary<'a>,
+    Output<V, P>: for<'a> arbitrary::Arbitrary<'a>,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         Ok(Self {
@@ -523,17 +548,18 @@ where
 
 /// Partition prefix and codec limits shared by the plan's records.
 #[derive(Clone)]
-struct Storage<C> {
+struct Storage<C, CertCfg> {
     partition_prefix: String,
     codec_config: EpochInfoCodecConfig,
     block_codec_config: C,
+    certificate_codec_config: CertCfg,
 }
 
 enum MaterialState<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock,
 {
     Pending(Option<Stored<S, MV>>),
     Resolved(Option<Stored<S, MV>>),
@@ -543,9 +569,9 @@ where
 /// reopen the partition.
 struct PlanState<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock,
 {
     material: MaterialState<S, MV>,
     checkpoints: BTreeMap<Epoch, Checkpoint<S, MV>>,
@@ -568,19 +594,19 @@ where
 /// epoch, such as a one-shot DKG.
 pub struct Plan<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock,
 {
     state: Arc<AsyncMutex<PlanState<S, MV>>>,
-    storage: Option<Storage<BlockCfg<MV>>>,
+    storage: Option<Storage<BlockCfg<MV>, <S::Certificate as Read>::Cfg>>,
 }
 
 impl<S, MV> Clone for Plan<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock,
 {
     fn clone(&self) -> Self {
         Self {
@@ -592,9 +618,9 @@ where
 
 impl<S, MV> fmt::Debug for Plan<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock,
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Plan").finish_non_exhaustive()
@@ -603,9 +629,9 @@ where
 
 impl<S, MV> Plan<S, MV>
 where
-    S: Scheme<MV::Commitment>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock,
 {
     /// Opens the plan's partitions, durably stores any provided state-sync material, and loads the
     /// retained checkpoints into memory.
@@ -621,17 +647,18 @@ where
     /// provided material violates the configured codec limits.
     pub async fn init<E: Context>(
         context: E,
-        config: Config<BlockCfg<MV>>,
+        config: Config<BlockCfg<MV>, <S::Certificate as Read>::Cfg>,
         provided: Option<Material<S, MV>>,
     ) -> Self {
         let codec_config = (config.max_participants, config.max_supported_mode);
         if let Some(provided) = &provided {
-            assert_provided(provided, codec_config);
+            assert_provided(provided, codec_config, &config.certificate_codec_config);
         }
         let storage = Storage {
             partition_prefix: config.partition_prefix,
             codec_config,
             block_codec_config: config.block_codec_config,
+            certificate_codec_config: config.certificate_codec_config,
         };
         let checkpoints_context = context.child("checkpoints");
         let mut store = open_state_sync::<E, S, MV>(context, &storage).await;
@@ -813,13 +840,13 @@ where
 
 async fn open_state_sync<E, S, MV>(
     context: E,
-    storage: &Storage<BlockCfg<MV>>,
+    storage: &Storage<BlockCfg<MV>, <S::Certificate as Read>::Cfg>,
 ) -> Metadata<E, FixedBytes<1>, Stored<S, MV>>
 where
     E: Context,
-    S: Scheme<MV::Commitment>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock,
 {
     Metadata::init(
         context,
@@ -827,7 +854,7 @@ where
             partition: format!("{}{STATE_SYNC_SUFFIX}", storage.partition_prefix),
             codec_config: (
                 storage.codec_config,
-                S::certificate_codec_config_unbounded(),
+                storage.certificate_codec_config.clone(),
             ),
         },
     )
@@ -837,13 +864,13 @@ where
 
 async fn open_checkpoints<E, S, MV>(
     context: E,
-    storage: &Storage<BlockCfg<MV>>,
+    storage: &Storage<BlockCfg<MV>, <S::Certificate as Read>::Cfg>,
 ) -> Metadata<E, U64, Checkpoint<S, MV>>
 where
     E: Context,
-    S: Scheme<MV::Commitment>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant,
-    MV::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    MV::ApplicationBlock: ReshareBlock,
 {
     Metadata::init(
         context,
@@ -851,7 +878,7 @@ where
             partition: format!("{}{CHECKPOINT_SUFFIX}", storage.partition_prefix),
             codec_config: (
                 storage.block_codec_config.clone(),
-                S::certificate_codec_config_unbounded(),
+                storage.certificate_codec_config.clone(),
             ),
         },
     )
@@ -859,29 +886,32 @@ where
     .expect("failed to load DKG checkpoint metadata")
 }
 
-fn assert_provided<S, D, V, Dir>(
-    state_sync: &StateSync<S, D, V, Dir>,
+fn assert_provided<S, D, V, Dir, P>(
+    state_sync: &StateSync<S, D, V, Dir, P>,
     codec_config: EpochInfoCodecConfig,
+    certificate_codec_config: &<S::Certificate as Read>::Cfg,
 ) where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<P>,
+    P: PublicKey,
 {
     assert_epoch(state_sync);
-    StateSync::<S, D, V, Dir>::decode_cfg(
+    StateSync::<S, D, V, Dir, P>::decode_cfg(
         state_sync.encode(),
-        &(codec_config, S::certificate_codec_config_unbounded()),
+        &(codec_config, certificate_codec_config.clone()),
     )
     .expect("provided state sync material must satisfy codec config");
 }
 
-fn assert_epoch<S, D, V, Dir>(state_sync: &StateSync<S, D, V, Dir>)
+fn assert_epoch<S, D, V, Dir, P>(state_sync: &StateSync<S, D, V, Dir, P>)
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
     V: Variant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<P>,
+    P: PublicKey,
 {
     assert!(
         state_sync.info.epoch == state_sync.floor.epoch(),
@@ -959,12 +989,13 @@ mod tests {
 
     type TestPlan = Plan<mocks::TestScheme, mocks::TestMarshalVariant>;
 
-    fn config(partition: &str) -> Config<()> {
+    fn config(partition: &str) -> Config<(), ()> {
         Config {
             partition_prefix: partition.into(),
             max_participants: NZU32!(16),
             max_supported_mode: crate::dkg::tests::max_supported_mode(),
             block_codec_config: (),
+            certificate_codec_config: mocks::TestScheme::certificate_codec_config_unbounded(),
         }
     }
 

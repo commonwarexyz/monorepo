@@ -11,10 +11,12 @@ use commonware_codec::{
 };
 use commonware_cryptography::{
     Digest,
-    certificate::{AssemblyError, Attestation, Namespace as CertificateNamespace, Scheme, Subject},
+    certificate::{
+        AssemblyError, Attestation, Namespace as CertificateNamespace, Scheme, Subject, Verifier,
+    },
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{channel::oneshot, iter::NonEmpty, union};
+use commonware_utils::{N3f1, channel::oneshot, iter::NonEmpty, union};
 use rand_core::CryptoRng;
 use std::hash::Hash;
 
@@ -32,7 +34,7 @@ pub enum Error {
     UnknownValidator(Epoch, String),
 
     // Peer Errors
-    /// The sender's public key doesn't match the expected key
+    /// The sender's name maps to a different index than the attestation's signer.
     #[error("Peer mismatch")]
     PeerMismatch,
 
@@ -349,13 +351,24 @@ impl<S: Scheme, D: Digest> Certificate<S, D> {
         Ok(Self { item, certificate })
     }
 
-    /// Verifies the recovered certificate for the item.
-    pub fn verify<R>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
+    /// Verifies the recovered certificate for the item with the provided verifier.
+    ///
+    /// Any verifier of the certificates of `S` does. It need not be `S` or hold a roster: a
+    /// verifier that holds the group key alone verifies the certificates of a threshold scheme.
+    pub fn verify<R>(
+        &self,
+        rng: &mut R,
+        verifier: &impl for<'a> Verifier<
+            Subject<'a, D> = &'a Item<D>,
+            Faults = N3f1,
+            Certificate = S::Certificate,
+        >,
+        strategy: &impl Strategy,
+    ) -> bool
     where
         R: CryptoRng,
-        S: scheme::Scheme<D>,
     {
-        scheme.verify_certificate::<_, D>(rng, &self.item, &self.certificate, strategy)
+        verifier.verify_certificate::<_, D>(rng, &self.item, &self.certificate, strategy)
     }
 }
 
@@ -611,6 +624,68 @@ mod tests {
         codec(bls12381_multisig::fixture::<MinSig, _>);
         codec(bls12381_threshold::fixture::<MinPk, _>);
         codec(bls12381_threshold::fixture::<MinSig, _>);
+    }
+
+    /// A certificate typed on a scheme verifies with any verifier of the scheme's certificates.
+    /// `group_key` builds the verifier that holds the group key of a scheme and nothing else.
+    ///
+    /// ```text
+    ///   scheme (participants, shares)  --assemble-->  Certificate<S, D>  --encode, decode-->
+    ///
+    ///   verify with the scheme                             true
+    ///   verify with the group key of the scheme            true
+    ///   verify with the group key of another committee     false
+    /// ```
+    fn certificate_verify_group_key<S, C>(
+        fixture: impl Fn(&mut TestRng, &[u8], u32) -> Fixture<S>,
+        group_key: impl Fn(&S) -> C,
+    ) where
+        S: Scheme<Sha256Digest>,
+        C: for<'a> Verifier<
+                Subject<'a, Sha256Digest> = &'a Item<Sha256Digest>,
+                Faults = N3f1,
+                Certificate = S::Certificate,
+            >,
+    {
+        // Two committees certify under their own group keys.
+        let mut rng = test_rng();
+        let fixture_a = fixture(&mut rng, NAMESPACE, 4);
+        let fixture_b = fixture(&mut rng, NAMESPACE, 4);
+        let schemes = &fixture_a.schemes;
+        let verifier = group_key(&schemes[0]);
+        let stranger = group_key(&fixture_b.schemes[0]);
+
+        // The first committee certifies an item.
+        let item = Item {
+            height: Height::new(100),
+            digest: Sha256::hash(&[b"test_item"]),
+        };
+        let acks: Vec<_> = schemes
+            .iter()
+            .filter_map(|scheme| Ack::sign(scheme, Epoch::new(1), item.clone()))
+            .collect();
+        let certificate =
+            Certificate::from_acks(&schemes[0], non_empty![@acks.iter()], &Sequential).unwrap();
+
+        // The certificate, decoded as the scheme's type, verifies with the scheme and with its
+        // group key, and with no other group key.
+        let cfg = schemes[0].certificate_codec_config();
+        let decoded =
+            Certificate::<S, Sha256Digest>::decode_cfg(certificate.encode(), &cfg).unwrap();
+        assert_eq!(decoded.encode(), certificate.encode());
+        assert!(decoded.verify(&mut rng, &schemes[0], &Sequential));
+        assert!(decoded.verify(&mut rng, &verifier, &Sequential));
+        assert!(!decoded.verify(&mut rng, &stranger, &Sequential));
+    }
+
+    #[test]
+    fn test_certificate_verify_group_key() {
+        certificate_verify_group_key(bls12381_threshold::fixture::<MinPk, _>, |scheme| {
+            bls12381_threshold::CertificateVerifier::new(NAMESPACE, *scheme.identity())
+        });
+        certificate_verify_group_key(bls12381_threshold::fixture::<MinSig, _>, |scheme| {
+            bls12381_threshold::CertificateVerifier::new(NAMESPACE, *scheme.identity())
+        });
     }
 
     fn activity_invalid_enum<S, F>(fixture: F)

@@ -1,11 +1,11 @@
 #[cfg(test)]
-use commonware_cryptography::{ChaCha20Poly1305, Signer};
+use commonware_cryptography::{ChaCha20Poly1305, PublicKey, Signer};
 use commonware_runtime::Quota;
 use commonware_stream::Upgrader;
 #[cfg(test)]
 use commonware_stream::{
     SakeCups,
-    cups::{self, Cups},
+    cups::Cups,
     sake::{self, Sake},
 };
 use commonware_utils::{NZDuration, NZU32, NZUsize, NonZeroDuration};
@@ -96,6 +96,18 @@ pub struct Config<U: Upgrader> {
     pub dial_timeout: NonZeroDuration,
 
     /// Minimum time between connection reservations for a single peer.
+    ///
+    /// Must be longer than the handshake rate limits of the peers
+    /// ([Config::allowed_handshake_rate_per_ip] and [Config::allowed_handshake_rate_per_subnet])
+    /// take to admit the same address again. Take into account that dials vary in the time
+    /// they take to arrive. A slow dial followed by a fast one reaches the peer closer
+    /// together than they were sent:
+    ///
+    /// ```text
+    ///   sent       dial 1 |<--------------- cooldown --------------->| dial 2
+    ///   travels           |-------- slow -------->                   |-> fast
+    ///   arrives                            dial 1 |<------- gap ------>| dial 2
+    /// ```
     pub peer_connection_cooldown: Duration,
 
     /// Maximum number of concurrent handshake attempts allowed.
@@ -209,18 +221,20 @@ impl<U: Upgrader> Config<U> {
 }
 
 #[cfg(test)]
-impl<C: Signer> Config<SakeCups<C, ChaCha20Poly1305>> {
-    pub fn test(signer: C, listen: SocketAddr, max_message_size: u32) -> Self {
+impl<P: PublicKey> Config<SakeCups<P, ChaCha20Poly1305>> {
+    pub fn test<C: Signer<PublicKey = P>>(
+        signer: C,
+        listen: SocketAddr,
+        max_message_size: u32,
+    ) -> Self {
         let mut config = Self::local(
             Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer,
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(5),
-                    max_handshake_age: Duration::from_secs(10),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
+                Sake::new(
+                    signer.public_key(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                )
+                .with(signer, sake::X25519),
             ),
             b"test_namespace",
             listen,

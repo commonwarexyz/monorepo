@@ -131,7 +131,7 @@ mod tests {
         oracle: &Oracle<PublicKey, deterministic::Context>,
     ) -> Config<PublicKey, RangeCfg<usize>, TestManager, TestControl, Sequential> {
         Config {
-            public_key: peer.clone(),
+            name: peer.clone(),
             mailbox_size: NZUsize!(1024),
             deque_size: CACHE_SIZE,
             priority: false,

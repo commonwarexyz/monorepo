@@ -2,7 +2,7 @@ use crate::{
     dkg::{
         ReshareBlock,
         probe::{ActorArtifact, mailbox::Message, wire},
-        state_sync::Plan,
+        state_sync::{Key, Plan},
     },
     stateful::probe::sample,
 };
@@ -11,7 +11,7 @@ use commonware_codec::Encode as _;
 use commonware_consensus::{
     simplex::{
         marshal::core::{Mailbox as MarshalMailbox, Variant},
-        scheme::Scheme,
+        scheme::CertificateVerifier,
         types::Finalization,
     },
     types::Epoch,
@@ -30,14 +30,14 @@ use tracing::debug;
 pub(super) struct Service<E, S, V, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    V::ApplicationBlock: ReshareBlock,
+    B: Blocker<Name = Key<V>>,
 {
     pub(super) context: ContextCell<E>,
     pub(super) mailbox: ActorReceiver<Message<S, V>>,
-    pub(super) marshal: MarshalMailbox<S, V>,
+    pub(super) marshal: MarshalMailbox<S, V, Key<V>>,
     pub(super) plan: Plan<S, V>,
     pub(super) blocker: B,
     pub(super) artifact: Option<ActorArtifact<S, V>>,
@@ -46,16 +46,16 @@ where
 impl<E, S, V, B> Service<E, S, V, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    V::ApplicationBlock: ReshareBlock,
+    B: Blocker<Name = Key<V>>,
 {
     /// Runs the serving loop until the actor shuts down.
     pub(super) async fn run(
         mut self,
-        mut sender: impl Sender<PublicKey = S::PublicKey>,
-        mut receiver: impl Receiver<PublicKey = S::PublicKey>,
+        mut sender: impl Sender<Name = Key<V>>,
+        mut receiver: impl Receiver<Name = Key<V>>,
     ) {
         let mut mailbox_drained = false;
         select_loop! {

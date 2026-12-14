@@ -8,8 +8,7 @@
 use super::tracker::FinalizationUpdate;
 use commonware_actor::Feedback;
 use commonware_consensus::{Block, Reporter, simplex::marshal::Update};
-use commonware_cryptography::PublicKey;
-use commonware_utils::channel::mpsc;
+use commonware_utils::{Array, channel::mpsc};
 
 /// Wraps another [`Reporter`] and forwards marshal [`Update`]
 /// finalization events to the simulation harness via a monitor channel.
@@ -17,30 +16,34 @@ use commonware_utils::channel::mpsc;
 /// Place this in the marshal reporter chain so it intercepts
 /// [`Update::Tip`] events before delegation.
 #[derive(Clone)]
-pub struct MonitorReporter<P: PublicKey, R> {
+pub struct MonitorReporter<N: Array, R> {
     inner: R,
-    monitor: mpsc::UnboundedSender<FinalizationUpdate<P>>,
-    pk: P,
+    monitor: mpsc::UnboundedSender<FinalizationUpdate<N>>,
+    name: N,
 }
 
-impl<P: PublicKey, R> MonitorReporter<P, R> {
+impl<N: Array, R> MonitorReporter<N, R> {
     /// Create a new monitor reporter.
     ///
-    /// - `pk`: the public key of the validator this reporter belongs to.
+    /// - `name`: the reporting validator's name.
     /// - `monitor`: channel for sending finalization updates to the harness.
     /// - `inner`: the wrapped reporter to delegate to after interception.
     pub const fn new(
-        pk: P,
-        monitor: mpsc::UnboundedSender<FinalizationUpdate<P>>,
+        name: N,
+        monitor: mpsc::UnboundedSender<FinalizationUpdate<N>>,
         inner: R,
     ) -> Self {
-        Self { inner, monitor, pk }
+        Self {
+            inner,
+            monitor,
+            name,
+        }
     }
 }
 
-impl<P, B, R> Reporter for MonitorReporter<P, R>
+impl<N, B, R> Reporter for MonitorReporter<N, R>
 where
-    P: PublicKey,
+    N: Array,
     B: Block,
     R: Reporter<Activity = Update<B>>,
 {
@@ -49,7 +52,7 @@ where
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         if let Update::Tip(round, height, ref digest) = activity {
             let _ = self.monitor.send(FinalizationUpdate {
-                pk: self.pk.clone(),
+                name: self.name.clone(),
                 round,
                 height,
                 block_digest: digest.as_ref().to_vec(),

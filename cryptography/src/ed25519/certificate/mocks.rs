@@ -37,7 +37,7 @@ pub fn fixture<S, R>(
 ) -> Fixture<S>
 where
     R: CryptoRng,
-    S: Scheme<PublicKey = PublicKey>,
+    S: Scheme<Name = PublicKey>,
 {
     assert!(n > 0);
 

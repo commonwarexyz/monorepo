@@ -44,7 +44,7 @@ pub enum MailboxMessage<S: Scheme, D: Digest> {
         /// The certificate that is needed.
         kind: Kind,
         /// When set, the resolver queries only this peer.
-        target: Option<S::PublicKey>,
+        target: Option<S::Name>,
     },
     /// The voter finished replaying its journal, so every recovered
     /// certificate precedes this message and background repair may begin.
@@ -288,7 +288,7 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
         proposal: View,
         view: View,
         kind: Kind,
-        target: Option<S::PublicKey>,
+        target: Option<S::Name>,
     ) {
         let _ = self.sender.enqueue(MailboxMessage::Resolve {
             span: info_span!(

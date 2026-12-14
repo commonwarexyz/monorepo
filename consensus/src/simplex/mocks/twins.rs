@@ -69,7 +69,7 @@ where
 {
     type Elector = ElectorState<C::Elector>;
 
-    fn build(self, participants: &Set<S::PublicKey>) -> Self::Elector {
+    fn build(self, participants: &Set<S::Name>) -> Self::Elector {
         ElectorState {
             fallback: self.fallback.build(participants),
             round_leaders: self.round_leaders,

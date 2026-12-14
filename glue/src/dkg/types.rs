@@ -167,7 +167,7 @@ impl<P: PublicKey> Participants<P> {
     ///
     /// Dealers send the epoch's dealings. Players and next players are tracked for the
     /// connectivity needed to receive dealings and to prepare the next epoch.
-    pub fn tracked_peers(&self) -> TrackedPeers<P> {
+    pub fn tracked_peers(&self) -> TrackedPeers<Set<P>> {
         TrackedPeers::new(
             self.dealers.clone(),
             Set::from_iter_dedup(self.players.iter().chain(self.next_players.iter()).cloned()),
