@@ -12,7 +12,7 @@ use crate::{
     sizing::{max_retained_peers, peer_set_size},
     utils::{
         PeerSetsAtIndex as PeerSetsAtIndexBase,
-        limited::{LimitedSender, Peers},
+        limited::{LimitedSender, PeerList},
     },
 };
 use commonware_actor::{Feedback, Unreliable};
@@ -772,21 +772,21 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
         });
     }
 
-    /// Returns the [`Peers`] that the senders of `name` send to for [`Recipients::All`].
+    /// Returns the [`PeerList`] that the senders of `name` send to for [`Recipients::All`].
     ///
-    /// All channels of `name` share one [`Peers`], which this creates when `name` registers its
+    /// All channels of `name` share one [`PeerList`], which this creates when `name` registers its
     /// first channel. `name` must exist.
-    fn connected_peers(&mut self, name: &N) -> Peers<N> {
+    fn connected_peers(&mut self, name: &N) -> PeerList<N> {
         if let Some(peers) = &self.peers[name].connected {
             return peers.clone();
         }
-        let peers = Peers::default();
+        let peers = PeerList::default();
         peers.set(self.connected_peers_for(name));
         self.peers.get_mut(name).unwrap().connected = Some(peers.clone());
         peers
     }
 
-    /// Updates the [`Peers`] of every peer that has registered a channel.
+    /// Updates the [`PeerList`] of every peer that has registered a channel.
     ///
     /// This runs when tracked membership changes ([`ingress::Message::Track`] or
     /// [`ingress::Message::ResetPeerSets`]), not when peers are first discovered via register,
@@ -1098,7 +1098,7 @@ impl<N: Array, E: Clock> Sender<N, E> {
         channel: Channel,
         max_size: u32,
         ingress: mpsc::UnboundedSender<ingress::Message<N, E>>,
-        peers: Peers<N>,
+        peers: PeerList<N>,
         clock: E,
         quota: Quota,
     ) -> (Self, RegistrationGuard) {
@@ -1303,7 +1303,7 @@ struct Peer<N: Array> {
 
     // Peers that the senders of the peer send to for Recipients::All, set when the peer registers
     // its first channel
-    connected: Option<Peers<N>>,
+    connected: Option<PeerList<N>>,
 }
 
 impl<N: Array> Peer<N> {

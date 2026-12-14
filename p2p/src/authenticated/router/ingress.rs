@@ -1,7 +1,7 @@
 use crate::{
     Channel, Recipients,
     authenticated::{channels::Channels, data::EncodedData, relay::Relay},
-    utils::limited::Peers,
+    utils::limited::PeerList,
 };
 use commonware_actor::{
     Feedback, Unreliable,
@@ -129,10 +129,10 @@ impl<N: Array, R> Drop for Registration<N, R> {
 }
 
 // Channels register before the router mailbox exists. They share the peers that the router
-// publishes, which stay empty until the router starts.
+// publishes. The list is empty until the first connection is ready.
 struct Shared<N: Array> {
     mailbox: OnceLock<Option<Mailbox<N>>>,
-    peers: Peers<N>,
+    peers: PeerList<N>,
 }
 
 /// Sends messages containing content to the router to send to peers.
@@ -188,14 +188,14 @@ impl<N: Array> Messenger<N> {
         let messenger = Self {
             shared: Arc::new(Shared {
                 mailbox: OnceLock::new(),
-                peers: Peers::default(),
+                peers: PeerList::default(),
             }),
         };
         Arc::new(OwnedMessenger { messenger })
     }
 
     /// Returns the peers that the router has a connection with.
-    pub(in crate::authenticated) fn peers(&self) -> Peers<N> {
+    pub(in crate::authenticated) fn peers(&self) -> PeerList<N> {
         self.shared.peers.clone()
     }
 

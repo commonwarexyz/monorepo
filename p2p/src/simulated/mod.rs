@@ -2801,11 +2801,8 @@ mod tests {
 
             let pk1 = PrivateKey::from_seed(1).public_key();
             let pk2 = PrivateKey::from_seed(2).public_key();
-            let (mut sender, _) = oracle
-                .control(pk1.clone())
-                .register(0, TEST_QUOTA)
-                .await
-                .unwrap();
+            let control = oracle.control(pk1.clone());
+            let (mut sender, _) = control.register(0, TEST_QUOTA).await.unwrap();
 
             assert!(sender.available(Recipients::All).unwrap().is_empty());
 
@@ -2813,7 +2810,18 @@ mod tests {
             manager.track(1, Set::try_from([pk1, pk2.clone()]).unwrap());
             assert!(manager.peer_set(1).await.is_some());
 
-            assert_eq!(sender.available(Recipients::All).unwrap(), vec![pk2]);
+            assert_eq!(
+                sender.available(Recipients::All).unwrap(),
+                vec![pk2.clone()]
+            );
+
+            // A second channel of the same peer shares the list of the first
+            let (mut second, _) = control.register(1, TEST_QUOTA).await.unwrap();
+            assert_eq!(second.available(Recipients::All).unwrap(), vec![pk2]);
+            control.reset_peer_sets();
+            assert!(control.manager().peer_set(1).await.is_none());
+            assert!(sender.available(Recipients::All).unwrap().is_empty());
+            assert!(second.available(Recipients::All).unwrap().is_empty());
         });
     }
 

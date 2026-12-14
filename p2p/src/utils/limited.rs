@@ -8,24 +8,24 @@ use std::{cmp, collections::HashSet, fmt, mem, sync::Arc, time::SystemTime};
 
 /// The peers that a [`LimitedSender`] sends to for [`Recipients::All`].
 ///
-/// Clones share one list. Each call to [`Peers::set`] replaces the list and increments its
-/// version. A [`LimitedSender`] reads the version and the list together on each send to
-/// [`Recipients::All`], and prunes its rate limiter when the version changed since it last read
-/// the list.
+/// Clones share one list. Each call to [`PeerList::set`] replaces the list and increments its
+/// version, even if the entries are the same. A [`LimitedSender`] reads the version and the list
+/// together on each send to [`Recipients::All`], and prunes its rate limiter when the version
+/// differs from the one it last read.
 ///
-/// A sender reads the list while it holds its own lock. [`Peers::set`] takes only the lock of the
-/// list, and holds it only to replace the list.
-#[derive(Clone, Debug)]
-pub struct Peers<N: Array>(Arc<Mutex<(u64, Arc<[N]>)>>);
+/// A sender reads the list while it holds its own lock. [`PeerList::set`] takes only the lock of
+/// the list, and holds it only to replace the list.
+#[derive(Clone)]
+pub struct PeerList<N: Array>(Arc<Mutex<(u64, Arc<[N]>)>>);
 
-impl<N: Array> Default for Peers<N> {
+impl<N: Array> Default for PeerList<N> {
     /// Returns an empty list at version zero.
     fn default() -> Self {
         Self(Arc::new(Mutex::new((0, Vec::new().into()))))
     }
 }
 
-impl<N: Array> Peers<N> {
+impl<N: Array> PeerList<N> {
     /// Replaces the list with `peers` without repeats, keeping the first occurrence of each peer.
     pub fn set(&self, peers: Vec<N>) {
         let peers: Arc<[N]> = unique(peers).into();
@@ -81,7 +81,7 @@ struct State<N: Array, E: Clock> {
     // Per-peer rate limiter shared by all clones
     rate_limit: KeyedRateLimiter<N, E>,
     // Peers used for Recipients::All
-    peers: Peers<N>,
+    peers: PeerList<N>,
     // Version of peers at the last read
     peers_version: u64,
     // Number of tracked peers at which an accepted send next prunes the rate limiter
@@ -104,7 +104,7 @@ impl<N: Array, E: Clock> State<N, E> {
                 filter_rate_limited(unique(peers).iter(), &mut self.rate_limit)
             }
             Recipients::All => {
-                // Prune when the peers changed since the last read
+                // Prune when the version differs from the last read
                 let (version, peers) = self.peers.get();
                 if version != self.peers_version {
                     self.peers_version = version;
@@ -176,9 +176,9 @@ where
     E: Clock,
     S: UnlimitedSender,
 {
-    /// Create a new [`LimitedSender`] with the given sender, [`Quota`], and [`Peers`] for
+    /// Create a new [`LimitedSender`] with the given sender, [`Quota`], and [`PeerList`] for
     /// [`Recipients::All`].
-    pub fn new(sender: S, quota: Quota, clock: E, peers: Peers<S::Name>) -> Self {
+    pub fn new(sender: S, quota: Quota, clock: E, peers: PeerList<S::Name>) -> Self {
         let (peers_version, _) = peers.get();
         let state = Arc::new(Mutex::new(State {
             rate_limit: KeyedRateLimiter::new(quota, clock),
@@ -345,8 +345,8 @@ mod tests {
         }
     }
 
-    fn with_peers(list: Vec<PublicKey>) -> Peers<PublicKey> {
-        let peers = Peers::default();
+    fn with_peers(list: Vec<PublicKey>) -> PeerList<PublicKey> {
+        let peers = PeerList::default();
         peers.set(list);
         peers
     }
@@ -363,7 +363,7 @@ mod tests {
     fn send_one_not_rate_limited() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = Peers::default();
+            let peers = PeerList::default();
             let mut limited = LimitedSender::new(sender, quota_per_second(10), context, peers);
 
             let peer = key(1);
@@ -378,7 +378,7 @@ mod tests {
     fn send_one_rate_limited() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = Peers::default();
+            let peers = PeerList::default();
             let mut limited = LimitedSender::new(sender, quota_per_second(1), context, peers);
 
             let peer = key(1);
@@ -398,7 +398,7 @@ mod tests {
     fn send_some_all_not_rate_limited() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = Peers::default();
+            let peers = PeerList::default();
             let mut limited =
                 LimitedSender::new(sender.clone(), quota_per_second(1), context, peers);
 
@@ -419,7 +419,7 @@ mod tests {
     fn send_some_filters_rate_limited_peers() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = Peers::default();
+            let peers = PeerList::default();
             let mut limited =
                 LimitedSender::new(sender.clone(), quota_per_second(1), context, peers);
 
@@ -450,7 +450,7 @@ mod tests {
     fn send_some_all_rate_limited_returns_error() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = Peers::default();
+            let peers = PeerList::default();
             let mut limited =
                 LimitedSender::new(sender, quota_per_second(1), context.child("limiter"), peers);
 
@@ -489,7 +489,7 @@ mod tests {
     fn send_some_empty_returns_as_is() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = Peers::default();
+            let peers = PeerList::default();
             let mut limited =
                 LimitedSender::new(sender.clone(), quota_per_second(10), context, peers);
 
@@ -504,14 +504,14 @@ mod tests {
     }
 
     #[test]
-    fn send_all_uses_known_peers() {
+    fn send_all_uses_peer_list() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = Peers::default();
+            let peers = PeerList::default();
             let mut limited =
                 LimitedSender::new(sender.clone(), quota_per_second(10), context, peers);
 
-            // No known peers yet
+            // The list is empty
             assert_eq!(
                 limited.try_send(Recipients::All, IoBuf::from(b"empty"), false),
                 Ok(Vec::new())
@@ -523,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn send_all_filters_rate_limited_known_peers() {
+    fn send_all_filters_rate_limited_peers() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
             let peer1 = key(1);
@@ -546,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn send_all_returns_error_when_all_known_peers_rate_limited() {
+    fn send_all_returns_error_when_all_peers_rate_limited() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
             let peer1 = key(1);
@@ -562,7 +562,7 @@ mod tests {
                 .try_send(Recipients::One(peer2), IoBuf::from(b"limit2"), false)
                 .unwrap();
 
-            // Sending to all should fail since all known peers are rate limited
+            // Sending to all should fail since all peers are rate limited
             let result = limited.try_send(Recipients::All, IoBuf::from(b"limited"), false);
             assert!(matches!(result, Err(SendError::Limited(_))));
         });
@@ -591,7 +591,7 @@ mod tests {
     fn send_with_priority() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = Peers::default();
+            let peers = PeerList::default();
             let mut limited =
                 LimitedSender::new(sender.clone(), quota_per_second(10), context, peers);
 
@@ -610,7 +610,7 @@ mod tests {
     fn rate_limit_shared_across_clones() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = Peers::default();
+            let peers = PeerList::default();
             let mut limited1 = LimitedSender::new(sender, quota_per_second(1), context, peers);
             let mut limited2 = limited1.clone();
 
@@ -630,7 +630,7 @@ mod tests {
     fn unaccepted_send_does_not_charge() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = Peers::default();
+            let peers = PeerList::default();
             let mut limited =
                 LimitedSender::new(sender.clone(), quota_per_second(1), context, peers);
             let peer1 = key(1);
@@ -754,7 +754,7 @@ mod tests {
     fn targeted_sends_prune_replenished_peers() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = Peers::default();
+            let peers = PeerList::default();
             let mut limited =
                 LimitedSender::new(sender, quota_per_second(1), context.child("limiter"), peers);
 

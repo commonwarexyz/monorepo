@@ -116,10 +116,10 @@ impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
                     let first = relays.is_empty();
                     let position = relays.partition_point(|(ready, _)| *ready < id);
                     relays.insert(position, (id, relay));
-                    let _ = channels.send(routing.clone());
                     if first {
                         peers.set(self.connections.keys().cloned().collect());
                     }
+                    let _ = channels.send(routing.clone());
                 }
                 Message::Release { peer, id } => {
                     debug!(?peer, id, "peer released");

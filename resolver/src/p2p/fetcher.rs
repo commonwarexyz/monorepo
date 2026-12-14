@@ -814,7 +814,7 @@ mod tests {
     };
     use commonware_p2p::{
         Recipients, UnlimitedSender,
-        utils::limited::{self, Peers},
+        utils::limited::{self, PeerList},
     };
     use commonware_runtime::{
         Clock, IoBufs, Quota, Runner as _, Supervisor as _,
@@ -2031,7 +2031,7 @@ mod tests {
                 SuccessMockSenderInner,
                 Quota::per_second(NZU32!(1)),
                 context.child("rate_limiter"),
-                Peers::default(),
+                PeerList::default(),
             ));
 
             // Key 1 exhausts its target's quota and schedules a retry.
@@ -2180,7 +2180,7 @@ mod tests {
                 Toggle(accept.clone()),
                 Quota::per_second(NZU32!(1)),
                 context.child("rate_limiter"),
-                Peers::default(),
+                PeerList::default(),
             ));
             assert_eq!(fetcher.request_id, None);
 
@@ -2245,7 +2245,7 @@ mod tests {
                     Toggle(accept.clone()),
                     Quota::per_second(NZU32!(1)),
                     context.child("rate_limiter"),
-                    Peers::default(),
+                    PeerList::default(),
                 ));
 
                 // Spend the first peer's token, leaving the second peer available.
@@ -2567,7 +2567,7 @@ mod tests {
                 SuccessMockSenderInner,
                 Quota::per_second(NZU32!(1)),
                 context.child("rate_limiter"),
-                Peers::default(),
+                PeerList::default(),
             ));
 
             // Exhaust the peer's token before queuing requests at the same instant.
@@ -2623,7 +2623,7 @@ mod tests {
                 SuccessMockSenderInner,
                 quota,
                 context.child("rate_limiter"),
-                Peers::default(),
+                PeerList::default(),
             ));
 
             // Add three keys with different targets:
@@ -3119,7 +3119,7 @@ mod tests {
                     SuccessMockSenderInner,
                     Quota::per_second(NZU32!(1)),
                     context.child("rate_limiter"),
-                    Peers::default(),
+                    PeerList::default(),
                 ));
 
                 // Have B report missing data, then let its send token refill for the retry.

@@ -1,7 +1,7 @@
 use super::router::{Messenger, OwnedMessenger};
 use crate::{
     Channel, Message as NetworkMessage, Recipients, SendError,
-    utils::limited::{LimitedSender, Peers},
+    utils::limited::{LimitedSender, PeerList},
 };
 use commonware_actor::{
     Feedback, Unreliable,
@@ -214,7 +214,7 @@ impl<N: Array> Channels<N> {
 
     /// Returns the peers that the router publishes and that every registered channel sender sends
     /// to for [`Recipients::All`].
-    pub(super) fn peers(&self) -> Peers<N> {
+    pub(super) fn peers(&self) -> PeerList<N> {
         self.messenger.peers()
     }
 
