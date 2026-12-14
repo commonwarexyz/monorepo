@@ -3,12 +3,12 @@
 use super::memory;
 use crate::{
     BlobVersion, Error, Handle, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
-    deterministic::BoxDynRng,
+    deterministic::{BoxDynRng, Revocation},
 };
 use bytes::Buf;
 use commonware_utils::{
     Probability, probability,
-    sync::{AsyncMutex, Mutex, RwLock},
+    sync::{AsyncMutex, AsyncMutexGuard, Mutex, RwLock},
 };
 use futures::{
     FutureExt as _,
@@ -22,7 +22,7 @@ use std::{
     io::Error as IoError,
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll, Waker},
 };
@@ -309,6 +309,8 @@ impl Config {
 struct Oracle {
     rng: Arc<Mutex<BoxDynRng>>,
     config: Arc<RwLock<Config>>,
+    /// The logical open registry and mutation queue share the host's revocation flag.
+    revoked: Option<Arc<Revocation>>,
 }
 
 /// An issued mutation or durability cut whose crash outcome remains unresolved.
@@ -380,7 +382,7 @@ type PendingMutations<B> = Arc<Mutex<Vec<PendingMutation<B>>>>;
 /// before dropping it.
 pub(crate) struct Retired<B> {
     _mutations: Vec<PendingMutation<B>>,
-    _accepted: Vec<Arc<Accepted>>,
+    _accepted: Vec<Accepted>,
 }
 
 impl<B> Default for Retired<B> {
@@ -425,60 +427,16 @@ type MutationWork = BoxFuture<'static, (Result<(), Error>, Vec<IoBufs>)>;
 struct Accepted {
     /// File generation the mutation targets, isolating removed incarnations that share a name.
     generation: Arc<FileGeneration>,
-    /// The mutation, absent once it has taken effect.
-    work: Mutex<Option<MutationWork>>,
-    /// The mutation's result, until its future takes it.
-    result: Mutex<Option<Result<(), Error>>>,
-    /// Caller and crash-evidence buffers retired when the mutation completes, kept alive until
-    /// the caller driving [`settle`] releases any namespace locks.
-    retired: Mutex<Vec<IoBufs>>,
-    /// Whether the mutation has taken effect.
-    done: AtomicBool,
+    work: MutationWork,
+    /// The queue owns the work. Its caller needs only the result, even after a crash.
+    result: Arc<OnceLock<Result<(), Error>>>,
+    /// Keep retired byte owners until the driver releases its storage locks.
+    retired: Vec<IoBufs>,
 }
 
-impl Accepted {
-    fn new(generation: Arc<FileGeneration>, work: MutationWork) -> Self {
-        Self {
-            generation,
-            work: Mutex::new(Some(work)),
-            result: Mutex::new(None),
-            retired: Mutex::new(Vec::new()),
-            done: AtomicBool::new(false),
-        }
-    }
-
-    /// Poll the mutation once, returning whether it has taken effect.
-    fn drive(&self) -> bool {
-        // Hold the work lock across polling so a concurrent driver waits instead of observing a
-        // transiently empty slot.
-        let mut slot = self.work.lock();
-        let Some(mut work) = slot.take() else {
-            return self.is_done();
-        };
-        match work.poll_unpin(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready((result, mut retired)) => {
-                *self.result.lock() = Some(result);
-                self.retired.lock().append(&mut retired);
-                self.done.store(true, Ordering::Release);
-                drop(slot);
-                drop(work);
-                true
-            }
-            Poll::Pending => {
-                *slot = Some(work);
-                false
-            }
-        }
-    }
-
-    /// Whether the mutation has taken effect.
-    fn is_done(&self) -> bool {
-        self.done.load(Ordering::Acquire)
-    }
-}
-
-/// Mutations accepted but not yet applied, shared by every blob of one storage.
-type AcceptedMutations = Arc<Mutex<Vec<Arc<Accepted>>>>;
+/// One queue serializes fault selection and application for a host's memory blobs.
+/// A crash drains it after revoking the host and waiting for namespace transactions.
+type AcceptedMutations = Arc<Mutex<Vec<Accepted>>>;
 
 /// Drive pending mutations: every one on `only`'s generation when given, otherwise each with
 /// probability one minus the reorder rate. Draws nothing from the RNG while none is pending.
@@ -487,20 +445,18 @@ type AcceptedMutations = Arc<Mutex<Vec<Arc<Accepted>>>>;
 /// only after releasing those locks.
 #[must_use]
 fn settle(
-    accepted: &AcceptedMutations,
+    pending: &mut Vec<Accepted>,
     ctx: &Oracle,
     only: Option<&Arc<FileGeneration>>,
-) -> Vec<Arc<Accepted>> {
-    // Drive a snapshot without holding the list, since a mutation may record crash evidence.
-    let pending = accepted.lock().clone();
+) -> Vec<Accepted> {
     if pending.is_empty() {
         return Vec::new();
     }
 
     // Mutations left pending after reordering is disabled take effect at once.
-    let rate = ctx.config.read().deferral();
-    let mut due: Vec<&Arc<Accepted>> = pending
-        .iter()
+    let rate = ctx.policy(Config::deferral);
+    let mut due: Vec<_> = pending
+        .iter_mut()
         .filter(|mutation| {
             only.map_or_else(
                 || rate.is_none_or(|rate| !ctx.roll(rate)),
@@ -518,19 +474,30 @@ fn settle(
         }
     }
 
+    // Only memory blobs can defer. A reopen must settle this entire generation.
     for mutation in due {
-        let applied = mutation.drive();
-        assert!(
-            applied || only.is_none(),
-            "a pending mutation must apply before its blob opens again"
-        );
+        match mutation
+            .work
+            .poll_unpin(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready((result, retired)) => {
+                mutation.retired = retired;
+                mutation
+                    .result
+                    .set(result)
+                    .expect("a mutation completes once");
+            }
+            Poll::Pending => assert!(
+                only.is_none(),
+                "a pending mutation must apply before its blob opens again"
+            ),
+        }
     }
-    let mut retired: Vec<_> = accepted
-        .lock()
-        .extract_if(.., |mutation| mutation.is_done())
-        .collect();
-    retired.extend(pending.into_iter().filter(|mutation| mutation.is_done()));
-    retired
+
+    // Move completed work out before releasing its buffer owners.
+    pending
+        .extract_if(.., |entry| entry.result.get().is_some())
+        .collect()
 }
 
 fn clear_pending<B>(
@@ -578,20 +545,65 @@ fn resolve_pending_sync<B>(
 }
 
 impl Oracle {
+    /// Check for revocation under the settings lock. A later edit through an
+    /// old handle cannot change a fault decision still owed by admitted work.
+    fn policy<T>(&self, read: impl FnOnce(&Config) -> T) -> T {
+        let live = self.config.read();
+        let frozen = self.revoked.as_deref().and_then(Revocation::settings);
+        read(frozen.unwrap_or(&live))
+    }
+
+    /// Memory operations settle earlier mutations and sample faults in one transaction.
+    /// Drop settled buffers after releasing the lock. Their owners can crash the host.
+    ///
+    /// ```text
+    /// admit -> settle -> sample -> apply -> unlock -> drop buffers
+    /// ```
+    async fn apply<T>(
+        &self,
+        accepted: &AcceptedMutations,
+        op: Option<Op>,
+        work: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        // Sample the fault only after admission and settlement.
+        let apply = async {
+            if op.is_some_and(|op| self.should_fail(op)) {
+                return Err(injected_io_error().into());
+            }
+            work.await
+        };
+
+        // Keep completed work alive until both the operation and its lock are gone.
+        let _retired;
+        if let Some(revoked) = &self.revoked {
+            let mut queue = accepted.lock();
+            if revoked.is_set() {
+                return Err(Error::Closed);
+            }
+            _retired = settle(&mut queue, self, None);
+            return apply
+                .now_or_never()
+                .expect("memory I/O completes in one poll");
+        }
+
+        // A generic backing store may suspend during I/O.
+        _retired = settle(&mut accepted.lock(), self, None);
+        apply.await
+    }
+
     /// Check if a fault should be injected for the given operation.
     fn should_fail(&self, op: Op) -> bool {
-        self.roll(self.config.read().rate_for(op))
+        self.roll(self.policy(|config| config.rate_for(op)))
     }
 
     /// Snapshot the write and sync fault policies active when a write is issued.
     fn write_policy(&self) -> (Option<WriteConfig>, Option<Probability>) {
-        let config = self.config.read();
-        (config.write_rate, config.sync_rate)
+        self.policy(|config| (config.write_rate, config.sync_rate))
     }
 
     /// Snapshot the resize fault policy active when a resize is issued.
     fn resize_policy(&self) -> Option<ResizeConfig> {
-        self.config.read().resize_rate
+        self.policy(|config| config.resize_rate)
     }
 
     /// Check if a write fault should be injected under a snapshotted write policy.
@@ -689,7 +701,11 @@ impl<S: crate::Storage> Storage<S> {
     pub fn new(inner: S, rng: Arc<Mutex<BoxDynRng>>, config: Arc<RwLock<Config>>) -> Self {
         Self {
             inner,
-            ctx: Oracle { rng, config },
+            ctx: Oracle {
+                rng,
+                config,
+                revoked: None,
+            },
             pending: Arc::new(Mutex::new(Vec::new())),
             generations: Arc::new(Mutex::new(BTreeMap::new())),
             accepted: Arc::new(Mutex::new(Vec::new())),
@@ -782,7 +798,7 @@ impl<S: crate::Storage> Storage<S> {
         super::validate_names(partition, name)?;
         retired
             ._accepted
-            .extend(settle(&self.accepted, &self.ctx, None));
+            .extend(settle(&mut self.accepted.lock(), &self.ctx, None));
         if self.ctx.should_fail(Op::Remove) {
             return Err(injected_io_error().into());
         }
@@ -793,6 +809,11 @@ impl<S: crate::Storage> Storage<S> {
 }
 
 impl Storage<crate::storage::memory::Storage> {
+    pub(crate) fn with_revocation(mut self, revoked: Arc<Revocation>) -> Self {
+        self.ctx.revoked = Some(revoked);
+        self
+    }
+
     /// Retire crash evidence excluded from the durable snapshot admitted by a successful open.
     /// The caller holds the logical namespace guard through admission and retirement.
     pub(crate) fn admit(&self, partition: &str, name: &[u8]) -> Retired<memory::Blob> {
@@ -816,27 +837,20 @@ impl Storage<crate::storage::memory::Storage> {
         let generation = self.generations.lock().get(&key).and_then(Weak::upgrade);
         let settled = generation
             .as_ref()
-            .map(|generation| settle(&self.accepted, &self.ctx, Some(generation)))
+            .map(|generation| settle(&mut self.accepted.lock(), &self.ctx, Some(generation)))
             .unwrap_or_default();
+
+        // Host start_sync retires durable mutations before it returns a handle.
+        // Only unsynced writes and resizes can remain for this generation.
+        debug_assert!(self.ctx.revoked.is_some());
         let has_evidence = generation.as_ref().is_some_and(|generation| {
             self.pending
                 .lock()
                 .iter()
                 .rev()
-                .take_while(|mutation| {
-                    !matches!(
-                        mutation,
-                        PendingMutation::Sync { sync }
-                            if Arc::ptr_eq(&sync.generation, generation)
-                                && sync.completed_successfully()
-                    )
-                })
-                .any(|mutation| {
-                    !matches!(mutation, PendingMutation::Sync { .. })
-                        && Arc::ptr_eq(mutation.generation(), generation)
-                })
+                .any(|mutation| Arc::ptr_eq(mutation.generation(), generation))
         });
-        let rate = self.ctx.config.read().reopen_flush_rate;
+        let rate = self.ctx.policy(|c| c.reopen_flush_rate);
         let mut retired = if self
             .inner
             .flush_previous_open(partition, name, has_evidence, || self.ctx.roll(rate))
@@ -849,11 +863,24 @@ impl Storage<crate::storage::memory::Storage> {
         retired
     }
 
+    /// Detaches and closes every unapplied accepted mutation with [Error::Closed], returning
+    /// their owned work and buffers so the caller drops them after revocation is visible.
+    #[must_use]
+    pub(crate) fn detach_accepted(&self) -> Retired<memory::Blob> {
+        let accepted = std::mem::take(&mut *self.accepted.lock());
+        for entry in &accepted {
+            let _ = entry.result.set(Err(Error::Closed));
+        }
+        Retired {
+            _accepted: accepted,
+            ..Retired::default()
+        }
+    }
+
     /// Replay selected crash outcomes in application order. Mutations that have not taken effect
     /// are discarded, as if the crash came first.
     pub(crate) fn crash(&self) -> Result<(), Error> {
-        let accepted = std::mem::take(&mut *self.accepted.lock());
-        drop(accepted);
+        drop(self.detach_accepted());
         let pending = std::mem::take(&mut *self.pending.lock());
         let mut synced = HashSet::new();
         let mut replay = Vec::with_capacity(pending.len());
@@ -937,7 +964,8 @@ impl<S: crate::Storage> crate::Storage for Storage<S> {
             .get(&(partition.to_string(), name.to_vec()))
             .and_then(Weak::upgrade);
         if let Some(generation) = generation {
-            drop(settle(&self.accepted, &self.ctx, Some(&generation)));
+            let retired = settle(&mut self.accepted.lock(), &self.ctx, Some(&generation));
+            drop(retired);
         }
         self.open_versioned_unsettled(partition, name, versions)
             .await
@@ -952,11 +980,11 @@ impl<S: crate::Storage> crate::Storage for Storage<S> {
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
         super::validate_names(partition, None)?;
-        drop(settle(&self.accepted, &self.ctx, None));
-        if self.ctx.should_fail(Op::Scan) {
-            return Err(injected_io_error().into());
-        }
-        self.inner.scan(partition).await
+        self.ctx
+            .apply(&self.accepted, Some(Op::Scan), async {
+                self.inner.scan(partition).await
+            })
+            .await
     }
 }
 
@@ -1006,9 +1034,13 @@ impl<B: crate::Blob> Blob<B> {
         }
     }
 
-    /// Drive mutations accepted earlier (see [`Config::reorder_rate`]).
-    fn drive_pending(&self) {
-        drop(settle(&self.accepted, &self.ctx, None));
+    /// A host's mutation queue already serializes its in-memory writes.
+    /// Other backends need a per-file guard that can span asynchronous I/O.
+    async fn lock_mutation(&self) -> Option<AsyncMutexGuard<'_, ()>> {
+        if self.ctx.revoked.is_some() {
+            return None;
+        }
+        Some(self.generation.mutation.lock().await)
     }
 
     /// Return whether mutations on this blob should defer through `self.accepted`.
@@ -1016,27 +1048,41 @@ impl<B: crate::Blob> Blob<B> {
     /// Deferral requires synchronous single-poll backing completion, so only memory-backed blobs
     /// defer. Non-memory async backends apply mutations in call order.
     fn should_defer(&self) -> bool {
-        self.memory_blob().is_some() && self.ctx.config.read().deferral().is_some()
+        self.memory_blob().is_some() && self.ctx.policy(Config::deferral).is_some()
     }
 
     /// Accept `mutation` to take effect later when mutations are reordered
     /// (see [`Config::reorder_rate`]).
     async fn defer(&self, mutation: MutationWork) -> Result<(), Error> {
-        // From here on the mutation takes effect whether or not this future is polled again.
-        let accepted = Arc::new(Accepted::new(self.generation.clone(), mutation));
-        self.accepted.lock().push(accepted.clone());
+        let result = Arc::new(OnceLock::new());
+        let mut submission = Some(Accepted {
+            generation: self.generation.clone(),
+            work: mutation,
+            result: result.clone(),
+            retired: Vec::new(),
+        });
         poll_fn(|cx| {
-            // Each poll drives the pending mutations, this one included, passing over each at
-            // the reorder rate.
-            self.drive_pending();
-            if accepted.is_done() {
-                return Poll::Ready(
-                    accepted
-                        .result
-                        .lock()
-                        .take()
-                        .expect("an applied mutation keeps its result for its future"),
-                );
+            // A crash must see the operation either before selection or after
+            // application. A driver must never sample from a detached queue.
+            let _retired = {
+                let mut queue = self.accepted.lock();
+                if self
+                    .ctx
+                    .revoked
+                    .as_ref()
+                    .is_some_and(|revoked| revoked.is_set())
+                {
+                    return Poll::Ready(result.get().cloned().unwrap_or(Err(Error::Closed)));
+                }
+                if let Some(entry) = submission.take() {
+                    queue.push(entry);
+                }
+                settle(&mut queue, &self.ctx, None)
+            };
+
+            // Release storage locks before invoking the caller's waker.
+            if let Some(result) = result.get() {
+                return Poll::Ready(result.clone());
             }
 
             // Only polls and later storage calls drive the mutation, so ask to be polled again.
@@ -1261,7 +1307,7 @@ impl<B: crate::Blob> Blob<B> {
         let sync = options.contains(WriteOptions::SYNC);
         let (should_fail, write_retention) = self.ctx.check_write_fault(write_policy);
 
-        let _mutation = self.generation.mutation.lock().await;
+        let _mutation = self.lock_mutation().await;
         if should_fail {
             let mut failure = Err(injected_io_error().into());
             if let Some(retention) = write_retention {
@@ -1348,7 +1394,7 @@ impl<B: crate::Blob> Blob<B> {
     /// Apply a `resize`, injecting its faults and recording its crash evidence.
     async fn resize_now(&self, len: u64, policy: Option<ResizeConfig>) -> Result<(), Error> {
         let (should_fail, partial_rate, retain) = self.ctx.check_resize_fault(policy);
-        let _mutation = self.generation.mutation.lock().await;
+        let _mutation = self.lock_mutation().await;
         if should_fail {
             let current = self.size.load(Ordering::Relaxed);
             if let Some(len) = self.ctx.try_partial(partial_rate, current, len) {
@@ -1375,13 +1421,11 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         len: usize,
         options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
-        if self.preflight_read(offset, len)? {
-            self.drive_pending();
-            if self.ctx.should_fail(Op::Read) {
-                return Err(injected_io_error().into());
-            }
+        let read = async { self.inner.read_at(offset, len, options).await };
+        if !self.preflight_read(offset, len)? {
+            return read.await;
         }
-        self.inner.read_at(offset, len, options).await
+        self.ctx.apply(&self.accepted, Some(Op::Read), read).await
     }
 
     async fn read_at_buf(
@@ -1396,13 +1440,11 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
             len <= bufs.capacity(),
             "read length exceeds buffer capacity"
         );
-        if self.preflight_read(offset, len)? {
-            self.drive_pending();
-            if self.ctx.should_fail(Op::Read) {
-                return Err(injected_io_error().into());
-            }
+        let read = async { self.inner.read_at_buf(offset, len, bufs, options).await };
+        if !self.preflight_read(offset, len)? {
+            return read.await;
         }
-        self.inner.read_at_buf(offset, len, bufs, options).await
+        self.ctx.apply(&self.accepted, Some(Op::Read), read).await
     }
 
     async fn write_at(
@@ -1420,11 +1462,14 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         self.write_range(offset, total_bytes)?;
         let (write_policy, sync_rate) = self.ctx.write_policy();
         if !self.should_defer() {
-            self.drive_pending();
-            let (result, retired) = self
-                .write_now(offset, bufs, options, write_policy, sync_rate)
-                .await;
-            drop(retired);
+            let (result, _retired) = self
+                .ctx
+                .apply(&self.accepted, None, async {
+                    Ok(self
+                        .write_now(offset, bufs, options, write_policy, sync_rate)
+                        .await)
+                })
+                .await?;
             return result;
         }
         let blob = self.handle();
@@ -1444,8 +1489,10 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         }
         let policy = self.ctx.resize_policy();
         if !self.should_defer() {
-            self.drive_pending();
-            return self.resize_now(len, policy).await;
+            return self
+                .ctx
+                .apply(&self.accepted, None, self.resize_now(len, policy))
+                .await;
         }
         let blob = self.handle();
         let resize = async move { (blob.resize_now(len, policy).await, Vec::new()) };
@@ -1453,38 +1500,48 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
     }
 
     async fn sync(&self) -> Result<(), Error> {
-        self.drive_pending();
-        if self.ctx.should_fail(Op::Sync) {
-            return Err(injected_io_error().into());
-        }
-        let mutation = self.generation.mutation.lock().await;
-        self.inner.sync().await?;
-        let retired = clear_pending(&self.pending, std::slice::from_ref(&self.generation));
-        drop(mutation);
-        drop(retired);
-        Ok(())
+        self.ctx
+            .apply(&self.accepted, Some(Op::Sync), async {
+                let _mutation = self.lock_mutation().await;
+                self.inner.sync().await?;
+                Ok(clear_pending(
+                    &self.pending,
+                    std::slice::from_ref(&self.generation),
+                ))
+            })
+            .await
+            .map(drop)
     }
 
     async fn start_sync(&self) -> Handle<()> {
-        self.drive_pending();
-        if self.ctx.should_fail(Op::Sync) {
-            return Handle::ready(Err(injected_io_error().into()));
+        // A host's memory sync completes in one poll. Retire its evidence in the
+        // same transaction so a crash cannot race observation of the handle.
+        if self.ctx.revoked.is_some() {
+            return Handle::ready(self.sync().await);
         }
 
         // Record the cut in mutation order, so writes issued after it stay pending even if they
         // arrive before this sync's result is observed.
-        let mutation = self.generation.mutation.lock().await;
-        let sync = Arc::new(PendingSync {
-            generation: self.generation.clone(),
-            completion: self.inner.start_sync().await.shared(),
-        });
-        self.pending
-            .lock()
-            .push(PendingMutation::Sync { sync: sync.clone() });
+        let sync = self
+            .ctx
+            .apply(&self.accepted, Some(Op::Sync), async {
+                let _mutation = self.lock_mutation().await;
+                let sync = Arc::new(PendingSync {
+                    generation: self.generation.clone(),
+                    completion: self.inner.start_sync().await.shared(),
+                });
+                self.pending
+                    .lock()
+                    .push(PendingMutation::Sync { sync: sync.clone() });
+                Ok(sync)
+            })
+            .await;
+        let sync = match sync {
+            Ok(sync) => sync,
+            Err(err) => return Handle::ready(Err(err)),
+        };
 
-        // Polling and dropping the backing completion may run backend code that takes the
-        // mutation guard, so release it first.
-        drop(mutation);
+        // Polling and dropping the backing completion may reenter the storage.
         let pending = self.pending.clone();
         let mut completion = sync.completion.clone().map(move |result| {
             resolve_pending_sync(&pending, &sync, result.is_ok());
@@ -4103,7 +4160,7 @@ mod tests {
 
         // Without a crash or reopen the mutation stays pending, but nothing it holds keeps the
         // list of accepted mutations, and so the mutation itself, alive.
-        let pending = Arc::downgrade(&h.storage.accepted.lock()[0]);
+        let pending = Arc::downgrade(&h.storage.accepted.lock()[0].result);
         drop(h);
         assert!(pending.upgrade().is_none());
     }

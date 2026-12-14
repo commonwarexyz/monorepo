@@ -66,6 +66,56 @@ type Partition = BTreeMap<Vec<u8>, Vec<u8>>;
 #[cfg_attr(any(test, feature = "test-utils"), derive(Clone))]
 pub(crate) struct Snapshot(BTreeMap<String, Partition>);
 
+impl Snapshot {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn logical_blob(&self, partition: &str, name: &[u8]) -> Option<Vec<u8>> {
+        logical_blob(&self.0, partition, name)
+    }
+
+    /// Compute a CRC32C digest of all blob contents in this snapshot.
+    pub(crate) fn audit(&self) -> [u8; 4] {
+        audit_partitions(&self.0)
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+fn logical_blob(
+    partitions: &BTreeMap<String, Partition>,
+    partition: &str,
+    name: &[u8],
+) -> Option<Vec<u8>> {
+    // Inspection never recreates a torn header. Only an open should emit a
+    // recovery warning, whose subscriber might inspect this same store.
+    let content = partitions.get(partition)?.get(name)?;
+    let raw_len = content.len() as u64;
+    if Header::missing(raw_len) {
+        return None;
+    }
+
+    // All stored versions are visible to the inspector.
+    let versions = BlobVersion::new(0)..=BlobVersion::new(u16::MAX);
+    let (_, _, data_offset) = Header::parse(content, raw_len, &Layout::ALL, &versions).ok()?;
+    Some(content[data_offset as usize..].to_vec())
+}
+
+fn audit_partitions(partitions: &BTreeMap<String, Partition>) -> [u8; 4] {
+    let mut hasher = AuditHasher::default();
+    hasher.update(b"commonware-runtime-storage-audit-v1");
+
+    for (partition_name, blobs) in partitions.iter() {
+        for (blob_name, content) in blobs.iter() {
+            hasher.update(b"partition");
+            hasher.update(partition_name.as_bytes());
+            hasher.update(b"blob");
+            hasher.update(blob_name);
+            hasher.update(b"content");
+            hasher.update(content);
+        }
+    }
+
+    hasher.finalize()
+}
+
 /// The live contents of one open, shared with its handle.
 #[derive(Clone)]
 struct Live {
@@ -184,21 +234,7 @@ impl Storage {
     /// Compute a CRC32C digest of all blob contents.
     pub fn audit(&self) -> [u8; 4] {
         let partitions = self.partitions.lock();
-        let mut hasher = AuditHasher::default();
-        hasher.update(b"commonware-runtime-storage-audit-v1");
-
-        for (partition_name, blobs) in partitions.iter() {
-            for (blob_name, content) in blobs.iter() {
-                hasher.update(b"partition");
-                hasher.update(partition_name.as_bytes());
-                hasher.update(b"blob");
-                hasher.update(blob_name);
-                hasher.update(b"content");
-                hasher.update(content);
-            }
-        }
-
-        hasher.finalize()
+        audit_partitions(&partitions)
     }
 
     fn open_inner(
@@ -353,10 +389,7 @@ impl Storage {
     /// its container header does not resolve.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn logical_blob(&self, partition: &str, name: &[u8]) -> Option<Vec<u8>> {
-        let content = self.raw_blob(partition, name)?;
-        let versions = BlobVersion::new(0)..=BlobVersion::new(u16::MAX);
-        let (_, _, data_offset) = resolve_header(&content, &versions, partition, name).ok()??;
-        Some(content[data_offset as usize..].to_vec())
+        logical_blob(&self.partitions.lock(), partition, name)
     }
 
     /// Install durable raw contents without validating the blob's container header.
@@ -827,6 +860,7 @@ mod tests {
     use futures::executor::block_on;
     use rstest::rstest;
     use std::sync::Barrier;
+    use tracing_subscriber::layer::SubscriberExt as _;
 
     #[rstest]
     #[case::range_then_range(true, true)]
@@ -1078,6 +1112,37 @@ mod tests {
         assert_eq!(storage.scan(partition).await.unwrap(), [name]);
         storage.remove(partition, Some(name)).await.unwrap();
         storage.remove(partition, None).await.unwrap();
+    }
+
+    #[test]
+    fn test_logical_blob_inspection_does_not_trace_under_lock() {
+        struct Inspect(Storage);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Inspect {
+            fn on_event(
+                &self,
+                _: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                assert!(self.0.partitions.try_lock().is_some());
+            }
+        }
+
+        // A crash can persist the file length before writing the header.
+        let storage = Storage::new();
+        let size = Layout::V1.data_offset() as usize;
+        storage.set_raw_blob("p", b"torn", vec![0; size]);
+        storage.set_raw_blob("p", b"short", vec![0; Header::PRELUDE_SIZE - 1]);
+        let intact = crate::storage::header::tests::v1_blob_bytes(0, b"data");
+        storage.set_raw_blob("p", b"intact", intact);
+
+        // A tracing subscriber may inspect the same durable storage.
+        let subscriber = tracing_subscriber::registry().with(Inspect(storage.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            assert_eq!(storage.logical_blob("p", b"torn"), None);
+            assert_eq!(storage.logical_blob("p", b"short"), None);
+            assert_eq!(storage.logical_blob("p", b"intact").unwrap(), b"data");
+        });
     }
 
     #[tokio::test]

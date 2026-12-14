@@ -515,7 +515,9 @@ impl Drop for RegistryGuard {
         let Some(registry) = self.registry.upgrade() else {
             return;
         };
-        registry.lock().release_registration(self.id);
+        // A metric destructor may release another registration in this registry.
+        let retired = registry.lock().release_registration(self.id);
+        drop(retired);
     }
 }
 
@@ -741,8 +743,64 @@ impl Registry {
     where
         M: Metric,
     {
+        let attributes = owned_attributes(attributes);
+        let help = normalize_help(help);
+        let metric_type = metric.metric_type();
+        let key = (name.clone(), attributes.clone());
+        let registry = Arc::downgrade(&self.inner);
+
+        // Keep the incoming metric alive until after the lock is released, even on a duplicate.
         let mut inner = self.inner.lock();
-        inner.register(Arc::downgrade(&self.inner), name, help, attributes, metric)
+        if let Some(existing_id) = inner.keys.get(&key).copied() {
+            let entry = inner.metric_ref(existing_id);
+            if let Some(family) = inner.families.get(&name) {
+                assert_eq!(
+                    family.help, help,
+                    "metric family `{}` registered with inconsistent help text",
+                    name
+                );
+            }
+            let existing_metric = Arc::clone(&entry.metric_any)
+                .downcast::<M>()
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "duplicate metric `{}` with attributes {:?} registered with different type",
+                        key.0, key.1
+                    )
+                });
+            inner.claim_registration(existing_id);
+            return Registered {
+                metric: existing_metric,
+                registration: Registration::from(RegistryGuard {
+                    id: existing_id,
+                    registry,
+                }),
+            };
+        }
+
+        // The first registration owns the encoder. Subsequent claims share it.
+        inner.assert_family_matches(&name, &help, metric_type);
+        let encode_samples =
+            create_sample_encoder(name.clone(), attributes.clone(), metric.clone());
+
+        let id = inner.allocate_metric_id();
+        let registration = Registration::from(RegistryGuard { id, registry });
+        let metric_any: Arc<dyn Any + Send + Sync> = metric.clone();
+        inner.insert_metric_entry(
+            id,
+            help,
+            metric_type,
+            PendingMetricEntry {
+                family_name: name,
+                attributes,
+                encode_samples,
+                metric_any,
+            },
+        );
+        Registered {
+            metric,
+            registration,
+        }
     }
 
     pub fn encode(&self) -> String {
@@ -758,71 +816,6 @@ impl RegistryInner {
             families: BTreeMap::new(),
             keys: HashMap::new(),
             next_metric_id: 0,
-        }
-    }
-
-    fn register<M>(
-        &mut self,
-        registry: Weak<Mutex<Self>>,
-        name: String,
-        help: String,
-        attributes: Vec<(String, String)>,
-        metric: Arc<M>,
-    ) -> Registered<M>
-    where
-        M: Metric,
-    {
-        let attributes = owned_attributes(attributes);
-        let help = normalize_help(help);
-        let metric_type = metric.metric_type();
-        let encode_samples =
-            create_sample_encoder(name.clone(), attributes.clone(), metric.clone());
-        let key = (name.clone(), attributes.clone());
-        if let Some(existing_id) = self.keys.get(&key).copied() {
-            let entry = self.metric_ref(existing_id);
-            if let Some(family) = self.families.get(&name) {
-                assert_eq!(
-                    family.help, help,
-                    "metric family `{}` registered with inconsistent help text",
-                    name
-                );
-            }
-            let existing_metric = Arc::clone(&entry.metric_any)
-                .downcast::<M>()
-                .unwrap_or_else(|_| {
-                    panic!(
-                        "duplicate metric `{}` with attributes {:?} registered with different type",
-                        key.0, key.1
-                    )
-                });
-            self.claim_registration(existing_id);
-            return Registered {
-                metric: existing_metric,
-                registration: Registration::from(RegistryGuard {
-                    id: existing_id,
-                    registry,
-                }),
-            };
-        }
-        self.assert_family_matches(&name, &help, metric_type);
-
-        let id = self.allocate_metric_id();
-        let registration = Registration::from(RegistryGuard { id, registry });
-        let metric_any: Arc<dyn Any + Send + Sync> = metric.clone();
-        self.insert_metric_entry(
-            id,
-            help,
-            metric_type,
-            PendingMetricEntry {
-                family_name: name,
-                attributes,
-                encode_samples,
-                metric_any,
-            },
-        );
-        Registered {
-            metric,
-            registration,
         }
     }
 
@@ -924,19 +917,17 @@ impl RegistryInner {
             .expect("registration claims overflow");
     }
 
-    fn release_registration(&mut self, id: usize) {
+    fn release_registration(&mut self, id: usize) -> Option<Arc<dyn Any + Send + Sync>> {
         let entry = self.metric_mut(id);
         entry.claims = entry
             .claims
             .checked_sub(1)
             .expect("registration claim count underflow");
         if entry.claims > 0 {
-            return;
+            return None;
         }
-        self.drop_metric_entry(id);
-    }
 
-    fn drop_metric_entry(&mut self, id: usize) {
+        // Detach the metric while preserving the family's dense index.
         let metric = self
             .metrics
             .get_mut(id)
@@ -946,6 +937,7 @@ impl RegistryInner {
             family_name,
             attributes,
             family_index,
+            metric_any,
             ..
         } = metric;
         let key = (family_name, attributes);
@@ -970,6 +962,7 @@ impl RegistryInner {
             self.families.remove(&family_name);
         }
         self.free_metric_ids.push(id);
+        Some(metric_any)
     }
 
     pub fn encode(&self) -> String {
@@ -1378,6 +1371,53 @@ latency_bucket{node=\"b\",le=\"+Inf\"} 1
     }
 
     #[test]
+    fn test_metric_destructors_run_outside_the_registry_lock() {
+        #[derive(Debug)]
+        struct Probe {
+            registry: Weak<Mutex<RegistryInner>>,
+            unlocked: mpsc::Sender<bool>,
+        }
+
+        impl EncodeMetric for Probe {
+            fn encode(&self, encoder: MetricEncoder<'_>) -> std::fmt::Result {
+                raw::Counter::<u64>::default().encode(encoder)
+            }
+
+            fn metric_type(&self) -> MetricType {
+                MetricType::Counter
+            }
+        }
+
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let registry = self.registry.upgrade().unwrap();
+                let unlocked = registry.try_lock().is_some();
+                self.unlocked.send(unlocked).unwrap();
+            }
+        }
+
+        // A metric destructor may release another registration in the same registry.
+        let registry = Registry::new();
+        let (tx, rx) = mpsc::channel();
+        let register = || {
+            let metric = Probe {
+                registry: Arc::downgrade(&registry.inner),
+                unlocked: tx.clone(),
+            };
+            registry.register("probe".into(), "Probe".into(), Vec::new(), Arc::new(metric))
+        };
+
+        // Discard the duplicate input, then remove the shared metric on the last release.
+        let first = register();
+        let second = register();
+        let duplicate = rx.try_recv();
+        drop(first);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        drop(second);
+        assert_eq!([duplicate, rx.try_recv()], [Ok(true), Ok(true)]);
+    }
+
+    #[test]
     fn test_claims_track_register_calls_not_handle_clones() {
         let registry = Registry::new();
         let key: MetricKey = ("votes".to_string(), Vec::new());
@@ -1475,7 +1515,13 @@ latency_bucket{node=\"b\",le=\"+Inf\"} 1
         );
         assert!(Arc::ptr_eq(&original_metric, &duplicate.metric));
 
-        registry.inner.lock().release_registration(original_id);
+        assert!(
+            registry
+                .inner
+                .lock()
+                .release_registration(original_id)
+                .is_none()
+        );
 
         duplicate.inc_by(7);
         let encoded = registry.encode();
