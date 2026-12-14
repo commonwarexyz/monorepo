@@ -9587,8 +9587,7 @@ pub(crate) mod tests {
     /// it decides.
     async fn compact_matches_scripted_keep<D>(db: D)
     where
-        D: DbAny<Family = mmr::Family, Key = sha256::Digest, Value = sha256::Digest>
-            + crate::qmdb::any::test::Inspect<mmr::Family>,
+        D: crate::qmdb::any::test::Inspect<mmr::Family>,
         Operation<mmr::Family, <D as crate::qmdb::any::test::Inspect<mmr::Family>>::Update>:
             commonware_codec::Codec,
     {

@@ -28,4 +28,14 @@ where
     v.into_iter()
 }
 
+// Report redundant bounds in a macro without editing its shared template.
+macro_rules! generated {
+    () => {
+        pub fn generated<T: Ord + Eq>(t: T) -> T {
+            t
+        }
+    };
+}
+generated!();
+
 fn main() {}
