@@ -947,6 +947,42 @@ impl<'a> World<'a> {
         self.assert_invariants(replica);
     }
 
+    /// Reconstruct each authorized path at the instant the reservation enters the journal.
+    /// A later certificate may validly supersede a choice on a rival branch.
+    fn assert_da_parents(
+        machine: &Machine<Sha256, Bls<MinPk>>,
+        event: &DomainEvent<Bls<MinPk>, Digest>,
+    ) {
+        let Change::OutboxQueued { effect, .. } = event.change() else {
+            return;
+        };
+        let DurableEffect::Sign(sign) = effect.as_ref() else {
+            return;
+        };
+        let mut tips = BTreeMap::new();
+        for request in sign.requests() {
+            let SignRequest::DaVote(block) = request else {
+                continue;
+            };
+            let header = block.header();
+            let tip = tips.entry(header.chain()).or_insert_with(|| {
+                let mut tip = machine.certified_anchor(header.chain());
+                for choice in machine.chosen_choices(header.chain()) {
+                    if choice.header().height() <= tip.height() {
+                        continue;
+                    }
+                    assert_eq!(choice.header().height(), tip.height().next());
+                    assert_eq!(choice.header().parent(), tip.digest());
+                    tip = choice.header().block_ref::<Sha256>();
+                }
+                tip
+            });
+            assert_eq!(header.height(), tip.height().next());
+            assert_eq!(header.parent(), tip.digest());
+            *tip = header.block_ref::<Sha256>();
+        }
+    }
+
     fn assert_invariants(&mut self, replica: usize) {
         let action_index = self.actions.len() - 1;
         let action = self.actions[action_index];
@@ -963,6 +999,7 @@ impl<'a> World<'a> {
         )
         .expect("the invariant replay checkpoint must restore");
         for event in runner.journal() {
+            Self::assert_da_parents(&replayed, event);
             replayed
                 .replay(event.clone())
                 .unwrap_or_else(|error| panic!("{}: replay failed: {error:?}", coordinate()));
