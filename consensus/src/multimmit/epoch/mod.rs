@@ -12,7 +12,7 @@ pub(crate) mod transition;
 #[cfg(not(target_arch = "wasm32"))]
 pub use seal::{SealConfig, Sealed, seal};
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use transition::Opening;
 pub use transition::{Candidate, Error, Selected};

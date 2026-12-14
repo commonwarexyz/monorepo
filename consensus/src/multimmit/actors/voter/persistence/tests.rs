@@ -54,6 +54,7 @@ fn config(partition: &str, epoch: Epoch) -> JournalConfig {
     JournalConfig {
         partition: partition.to_owned(),
         epoch,
+        retain_choices: false,
         event_codec: event_codec(),
         max_events_per_record: NZUsize!(4),
         max_record_bytes: NZUsize!(16 * 1024),
