@@ -2014,6 +2014,7 @@ dependencies = [
  "commonware-cryptography-faest",
  "commonware-cryptography-fn-dsa",
  "commonware-cryptography-ml-dsa",
+ "commonware-cryptography-slh-dsa",
  "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",
@@ -2315,6 +2316,30 @@ dependencies = [
  "arbitrary",
  "commonware-cryptography-ml-kem",
  "libfuzzer-sys",
+]
+
+[[package]]
+name = "commonware-cryptography-slh-dsa"
+version = "2026.11.0"
+dependencies = [
+ "arbitrary",
+ "bytes",
+ "commonware-codec",
+ "commonware-conformance",
+ "commonware-cryptography",
+ "commonware-cryptography-blake3",
+ "commonware-formatting",
+ "commonware-invariants",
+ "commonware-macros",
+ "commonware-math",
+ "commonware-parallel",
+ "commonware-simd",
+ "commonware-utils",
+ "rand_core 0.10.1",
+ "rstest",
+ "sha2 0.11.0",
+ "sha3",
+ "zeroize",
 ]
 
 [[package]]
