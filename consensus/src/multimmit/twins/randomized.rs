@@ -527,7 +527,7 @@ impl AccountabilityOracle {
 }
 
 #[derive(Default)]
-struct Agreement {
+pub(in crate::multimmit) struct Agreement<S: crate::multimmit::scheme::Scheme = Bls<MinPk>> {
     leaders: BTreeMap<View, Sha256Digest>,
     facts: BTreeMap<FinalityId<Sha256Digest>, FinalityFact<Sha256Digest>>,
     leader_views: BTreeMap<Sha256Digest, View>,
@@ -535,12 +535,16 @@ struct Agreement {
     certificates: BTreeMap<CertificateId<Sha256Digest>, Sha256Digest>,
     producer_parents: BTreeMap<BlockRef<Sha256Digest>, BlockRef<Sha256Digest>>,
     blocks: BTreeMap<u32, BTreeMap<u64, BlockRef<Sha256Digest>>>,
-    leader_blocks: BTreeMap<Sha256Digest, LeaderBlock<Bls<MinPk>, Sha256Digest>>,
+    leader_blocks: BTreeMap<Sha256Digest, LeaderBlock<S, Sha256Digest>>,
     pending_votes: BTreeMap<Sha256Digest, Vec<VoteBody<Sha256Digest>>>,
 }
 
-impl Agreement {
-    fn record_header(&mut self, node: usize, header: &TransactionBlockHeader<Sha256Digest>) {
+impl<S: crate::multimmit::scheme::Scheme> Agreement<S> {
+    pub(in crate::multimmit) fn record_header(
+        &mut self,
+        node: usize,
+        header: &TransactionBlockHeader<Sha256Digest>,
+    ) {
         let block = header.block_ref::<Sha256>();
         let parent = BlockRef::new(
             header.chain(),
@@ -625,12 +629,72 @@ impl Agreement {
         Some(descendant == ancestor)
     }
 
+    /// A final rank or extension excludes a rival certificate. An inherited tip may
+    /// have only f + 1 supporters. In that case require an actual certified jump
+    /// on the later leader's authenticated ancestry (paper Section 4.2, Lemma 13).
+    fn compatible_tips(
+        &self,
+        earlier: BlockRef<Sha256Digest>,
+        later: BlockRef<Sha256Digest>,
+    ) -> Option<bool> {
+        if self.descends_from(later, earlier)? {
+            return Some(true);
+        }
+        let chain = earlier.chain().index();
+        let mut inherited = None;
+        for fact in self
+            .facts
+            .values()
+            .filter(|fact| fact.blocks()[chain] == earlier)
+        {
+            if fact.positions()[chain].get() != 0 || earlier.height() > fact.proposed()[chain] {
+                return Some(false);
+            }
+            let leader = self.leader_blocks.get(&fact.leader())?;
+            if !matches!(leader.proposals()[chain].anchor(), Anchor::Tip(tip) if *tip == earlier) {
+                return Some(false);
+            }
+            inherited = Some(fact.round().view().max(inherited.unwrap_or_default()));
+        }
+        let Some(view) = inherited else {
+            return Some(false);
+        };
+        let mut witnessed = false;
+        for fact in self
+            .facts
+            .values()
+            .filter(|fact| fact.blocks()[chain] == later)
+        {
+            let mut leader = self.leader_blocks.get(&fact.leader())?;
+            loop {
+                if leader.view() <= view {
+                    return Some(false);
+                }
+                if let Anchor::Certificate(certificate) = leader.proposals()[chain].anchor() {
+                    let anchor = certificate.header().block_ref::<Sha256>();
+                    if anchor.height() > earlier.height() && self.descends_from(later, anchor)? {
+                        witnessed = true;
+                        break;
+                    }
+                }
+                let parent = self.certificates.get(&leader.parent())?;
+                let previous = self.leader_blocks.get(parent)?;
+                assert!(
+                    previous.view() < leader.view(),
+                    "leader ancestry must decrease"
+                );
+                leader = previous;
+            }
+        }
+        Some(witnessed)
+    }
+
     fn validate_producer_histories(&self, node: usize) {
         for (&chain_id, chain) in &self.blocks {
             let known = chain.values().copied().collect::<Vec<_>>();
             for (index, ancestor) in known.iter().copied().enumerate() {
                 for descendant in known[index + 1..].iter().copied() {
-                    if let Some(compatible) = self.descends_from(descendant, ancestor) {
+                    if let Some(compatible) = self.compatible_tips(ancestor, descendant) {
                         assert!(
                             compatible,
                             "honest nodes finalized incompatible producer histories on chain \
@@ -644,13 +708,13 @@ impl Agreement {
         }
     }
 
-    fn producer_histories_complete(&self) -> bool {
+    pub(in crate::multimmit) fn producer_histories_complete(&self) -> bool {
         self.blocks.values().all(|chain| {
             let finalized = chain.values().copied().collect::<Vec<_>>();
             finalized.iter().enumerate().all(|(index, &ancestor)| {
                 finalized[index + 1..]
                     .iter()
-                    .all(|&descendant| self.descends_from(descendant, ancestor) == Some(true))
+                    .all(|&descendant| self.compatible_tips(ancestor, descendant) == Some(true))
             })
         })
     }
@@ -672,7 +736,7 @@ impl Agreement {
         }
     }
 
-    fn record_leader_block(&mut self, node: usize, leader: &LeaderBlock<Bls<MinPk>, Sha256Digest>) {
+    fn record_leader_block(&mut self, node: usize, leader: &LeaderBlock<S, Sha256Digest>) {
         let digest = leader.digest::<Sha256>();
         self.record_leader(leader.view(), digest, leader.parent());
         if let Some(previous) = self.leader_blocks.insert(digest, leader.clone()) {
@@ -699,10 +763,10 @@ impl Agreement {
         }
     }
 
-    fn record_vqc(
+    pub(in crate::multimmit) fn record_vqc(
         &mut self,
         node: usize,
-        certificate: &Vqc<Bls<MinPk>, Sha256Digest>,
+        certificate: &Vqc<S, Sha256Digest>,
         codec: CodecConfig,
     ) {
         let digested = DigestedLeader::new::<Sha256>(certificate.leader());
@@ -732,7 +796,7 @@ impl Agreement {
         epoch: Epoch,
         codec: CodecConfig,
     ) {
-        let Some(bounds) = codec.encoded_bounds::<Bls<MinPk>, Sha256Digest>() else {
+        let Some(bounds) = codec.encoded_bounds::<S, Sha256Digest>() else {
             return;
         };
         // Structurally decoded paths are digest-addressed hints. Agreement checks traverse them
@@ -744,10 +808,9 @@ impl Agreement {
                     epoch,
                     payload: codec,
                 };
-                let Ok(message) = Envelope::<DataMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
-                    Copying(bytes),
-                    &config,
-                ) else {
+                let Ok(message) =
+                    Envelope::<DataMessage<S, Sha256Digest>>::decode_cfg(Copying(bytes), &config)
+                else {
                     return;
                 };
                 match message.into_payload() {
@@ -764,12 +827,10 @@ impl Agreement {
                     epoch,
                     payload: codec,
                 };
-                let Ok(message) =
-                    Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
-                        Copying(bytes),
-                        &config,
-                    )
-                else {
+                let Ok(message) = Envelope::<ConsensusMessage<S, Sha256Digest>>::decode_cfg(
+                    Copying(bytes),
+                    &config,
+                ) else {
                     return;
                 };
                 match message.into_payload() {
@@ -789,12 +850,10 @@ impl Agreement {
                     epoch,
                     payload: codec,
                 };
-                let Ok(message) =
-                    Envelope::<CertificateMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
-                        Copying(bytes),
-                        &config,
-                    )
-                else {
+                let Ok(message) = Envelope::<CertificateMessage<S, Sha256Digest>>::decode_cfg(
+                    Copying(bytes),
+                    &config,
+                ) else {
                     return;
                 };
                 match message.into_payload() {
@@ -901,7 +960,11 @@ impl Agreement {
         self.validate_leader_histories(node);
     }
 
-    fn record_fact(&mut self, node: usize, fact: &FinalityFact<Sha256Digest>) {
+    pub(in crate::multimmit) fn record_fact(
+        &mut self,
+        node: usize,
+        fact: &FinalityFact<Sha256Digest>,
+    ) {
         if let Some(previous) = self.facts.insert(fact.id(), fact.clone()) {
             assert_eq!(
                 previous, *fact,
@@ -1583,7 +1646,7 @@ fn reporter_oracle_distinguishes_incomplete_ancestry_from_conflict() {
     let first = Sha256::hash(&[b"first"]);
     let second = Sha256::hash(&[b"second"]);
     let missing = CertificateId::new(Sha256::hash(&[b"missing"]));
-    let mut agreement = Agreement::default();
+    let mut agreement = Agreement::<Bls<MinPk>>::default();
     agreement.record_leader(View::new(1), first, missing);
     agreement.record(0, View::new(1), first, &[]);
     agreement.record_leader(View::new(2), second, missing);
@@ -1598,9 +1661,20 @@ fn reporter_oracle_distinguishes_incomplete_ancestry_from_conflict() {
 #[test]
 #[should_panic(expected = "honest nodes finalized different leaders")]
 fn reporter_oracle_rejects_conflicting_finality() {
-    let mut agreement = Agreement::default();
+    let mut agreement = Agreement::<Bls<MinPk>>::default();
     agreement.record(0, View::new(7), Sha256::hash(&[b"left"]), &[]);
     agreement.record(1, View::new(7), Sha256::hash(&[b"right"]), &[]);
+}
+
+#[test]
+#[should_panic(expected = "honest nodes finalized different producer blocks")]
+fn reporter_oracle_rejects_distinct_blocks_at_the_same_height() {
+    let mut agreement = Agreement::<Bls<MinPk>>::default();
+    for node in 0..2 {
+        let digest = Sha256::hash(&[&[node as u8]]);
+        let tip = BlockRef::new(ChainId::new(0), Height::new(1), digest);
+        agreement.record(node, View::new(node as u64 + 1), digest, &[tip]);
+    }
 }
 
 #[test]
@@ -1626,7 +1700,7 @@ fn reporter_oracle_rejects_cross_height_forks() {
     .unwrap();
     let first_ref = first.block_ref::<Sha256>();
     let fork_ref = fork.block_ref::<Sha256>();
-    let mut agreement = Agreement::default();
+    let mut agreement = Agreement::<Bls<MinPk>>::default();
     agreement.record_header(0, &first);
     agreement.record_header(1, &fork);
     agreement.record(0, View::new(1), Sha256::hash(&[b"leader 1"]), &[first_ref]);
@@ -1641,7 +1715,7 @@ fn reporter_oracle_rejects_cross_view_leader_forks() {
     let child = Sha256::hash(&[b"child"]);
     let genesis = CertificateId::new(Sha256::hash(&[b"genesis"]));
     let right_certificate = CertificateId::new(Sha256::hash(&[b"right certificate"]));
-    let mut agreement = Agreement::default();
+    let mut agreement = Agreement::<Bls<MinPk>>::default();
     agreement.record_leader(View::new(1), left, genesis);
     agreement.record(0, View::new(1), left, &[]);
     agreement.record_leader(View::new(1), right, genesis);
@@ -1669,7 +1743,7 @@ fn reporter_oracle_rejects_conflicting_exact_evidence() {
             Vec::new(),
         )
     };
-    let mut agreement = Agreement::default();
+    let mut agreement = Agreement::<Bls<MinPk>>::default();
     agreement.record_fact(0, &fact(5));
     agreement.record_fact(1, &fact(6));
 }
