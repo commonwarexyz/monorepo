@@ -310,12 +310,14 @@ impl<S: Scheme<D>, D: Digest> Collector<S, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aggregation::scheme::ed25519::{Scheme, fixture};
+    use crate::aggregation::scheme::ed25519;
     use commonware_cryptography::{
-        Hasher as _, Sha256, certificate::mocks::Fixture, sha256::Digest,
+        Hasher as _, Sha256, certificate::mocks::Fixture, ed25519::PublicKey, sha256::Digest,
     };
     use commonware_parallel::Sequential;
     use commonware_utils::test_rng;
+
+    type TestScheme = ed25519::Scheme<PublicKey>;
 
     const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_AGGREGATION_COLLECTOR_TEST";
 
@@ -327,16 +329,16 @@ mod tests {
         }
     }
 
-    fn collector(scheme: &Scheme) -> Collector<Scheme, Digest> {
+    fn collector(scheme: &TestScheme) -> Collector<TestScheme, Digest> {
         Collector::new(item(0).epoch, item(0).height, scheme)
     }
 
     fn vote(
-        collector: &mut Collector<Scheme, Digest>,
-        fixture: &Fixture<Scheme>,
+        collector: &mut Collector<TestScheme, Digest>,
+        fixture: &Fixture<TestScheme>,
         index: usize,
         value: u8,
-    ) -> Option<Activity<Scheme, Digest>> {
+    ) -> Option<Activity<TestScheme, Digest>> {
         let ack = Ack::sign(&fixture.schemes[index], item(value)).unwrap();
         collector
             .ack(
@@ -351,7 +353,7 @@ mod tests {
     #[test]
     fn only_authenticated_distinct_votes_form_a_quorum() {
         let mut rng = test_rng();
-        let f = fixture(&mut rng, NAMESPACE, 4);
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
         let scheme = &f.schemes[0];
         let mut c = collector(scheme);
         let ack = Ack::sign(&f.schemes[1], item(0)).unwrap();
@@ -389,7 +391,7 @@ mod tests {
 
     #[test]
     fn observer_requires_local_execution_even_after_a_quorum() {
-        let f = fixture(&mut test_rng(), NAMESPACE, 4);
+        let f = ed25519::fixture(&mut test_rng(), NAMESPACE, 4);
         let mut c = collector(&f.verifier);
         let guard = c.guard();
         for i in 0..3 {
@@ -407,7 +409,7 @@ mod tests {
 
     #[test]
     fn dissent_counts_each_signer_once_across_digests_in_either_order() {
-        let f = fixture(&mut test_rng(), NAMESPACE, 4);
+        let f = ed25519::fixture(&mut test_rng(), NAMESPACE, 4);
         for local_first in [false, true] {
             let mut c = collector(&f.schemes[0]);
             let guard = c.guard();
@@ -434,7 +436,7 @@ mod tests {
 
     #[test]
     fn changing_the_local_digest_never_signs_a_second_vote() {
-        let f = fixture(&mut test_rng(), NAMESPACE, 4);
+        let f = ed25519::fixture(&mut test_rng(), NAMESPACE, 4);
         let scheme = &f.schemes[0];
         let mut c = collector(scheme);
         assert!(c.local(item(0).digest, &Sequential).is_none());
@@ -448,7 +450,7 @@ mod tests {
     #[test]
     fn verified_conflicts_survive_until_local_execution() {
         let mut rng = test_rng();
-        let f = fixture(&mut rng, NAMESPACE, 4);
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
         let scheme = &f.verifier;
         let proof = |value| {
             let acks = f
