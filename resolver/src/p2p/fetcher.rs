@@ -22,10 +22,10 @@ use std::{
 };
 use tracing::debug;
 
-/// Retry delay for a failed submission when the configured delay is zero. Without it, the fetcher
-/// would poll a sender that rejects every submission, or that has closed, without a pause, because
-/// such a submission spends no quota.
-const ZERO_DELAY_FALLBACK: Duration = Duration::from_millis(1);
+/// Minimum retry delay after a failed submission. A rejected or closed submission spends no quota,
+/// so a shorter delay would let the fetcher poll a failing sender almost continuously. Another
+/// wake time can still start a scan sooner.
+const MIN_FAILED_SUBMISSION_DELAY: Duration = Duration::from_millis(1);
 
 /// When a fetcher with pending keys may next scan for peers.
 #[derive(Clone, Copy)]
@@ -389,10 +389,10 @@ where
     /// redirects by message content can keep later keys from reaching that peer.
     ///
     /// If no request is submitted to its selected peer, schedules the next scan for the earliest
-    /// future key deadline, peer quota refill, or retry after a failed submission (using 1ms when
-    /// `retry_delay` is zero, because rejected submissions spend no quota). Without a wake time, or
-    /// when the scan starts at the clock limit and its next wake time equals that limit, the queue
-    /// waits for an external change.
+    /// future key deadline, peer quota refill, or retry after a failed submission (the longer of
+    /// `retry_delay` and 1ms, because rejected submissions spend no quota). Without a wake time,
+    /// or when the scan starts at the clock limit and its next wake time equals that limit, the
+    /// queue waits for an external change.
     pub fn fetch<NetS: Sender<Name = N>>(
         &mut self,
         sender: &mut WrappedSender<NetS, wire::Message<Key>>,
@@ -511,14 +511,10 @@ where
             return;
         }
 
-        // A failed submission adds a retry deadline. A zero delay uses the fallback because a
-        // rejection spends no quota.
+        // A failed submission adds a retry deadline. The delay has a minimum because a rejection
+        // spends no quota.
         if failed_submission {
-            let delay = if self.retry_delay.is_zero() {
-                ZERO_DELAY_FALLBACK
-            } else {
-                self.retry_delay
-            };
+            let delay = self.retry_delay.max(MIN_FAILED_SUBMISSION_DELAY);
             let retry = self.context.current().saturating_add_ext(delay);
             next_deadline = Some(next_deadline.map_or(retry, |next| next.min(retry)));
         }
@@ -2119,10 +2115,11 @@ mod tests {
         });
     }
 
-    /// A zero-delay fallback saturates at the clock ceiling instead of overflowing. It still
-    /// wakes from an earlier time, but cannot spin once the clock has reached the ceiling.
+    /// The retry deadline after a failed submission saturates at the clock ceiling instead of
+    /// overflowing. A scan before the ceiling still gets a wake time, and a scan at the ceiling
+    /// parks, so the fetcher cannot spin there.
     #[test]
-    fn test_zero_delay_fallback_saturates_at_clock_ceiling() {
+    fn test_failed_submission_delay_saturates_at_clock_ceiling() {
         for (offset, expected) in [
             (Duration::from_nanos(1), Some(SystemTime::limit())),
             (Duration::ZERO, None),
@@ -2175,8 +2172,8 @@ mod tests {
     }
 
     /// Rejected submissions do not spend quota, so with no retry delay a failed scan waits for the
-    /// zero-delay fallback instead of polling at once. An accepted send does spend quota, and the
-    /// next request waits for the refill.
+    /// minimum delay instead of polling at once. An accepted send does spend quota, and the next
+    /// request waits for the refill.
     #[test]
     fn test_zero_retry_delay_charges_quota_only_for_accepted_sends() {
         Runner::timed(Duration::from_secs(3)).start(|context| async move {
@@ -2193,7 +2190,7 @@ mod tests {
             ));
             assert_eq!(fetcher.request_id, None);
 
-            // Each failed scan leaves the key pending and wakes after the fallback, not immediately.
+            // Each failed scan leaves the key pending and wakes after 1 ms, not at once
             fetcher.add_ready(MockKey(1));
             fetcher.fetch(&mut sender);
             assert_eq!(fetcher.len_pending(), 1);
@@ -2241,6 +2238,7 @@ mod tests {
         for (retry_delay, wake) in [
             (Duration::from_millis(100), Duration::from_millis(100)),
             (Duration::ZERO, Duration::from_millis(1)),
+            (Duration::from_micros(1), Duration::from_millis(1)),
             (Duration::from_secs(2), Duration::from_secs(1)),
         ] {
             Runner::default().start(|context| async move {
