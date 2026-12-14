@@ -4,7 +4,6 @@ use super::{Mailbox, handler, mailbox, metrics::Metrics as ResolverMetrics};
 use crate::stateful::db::Subscriber as SnapshotSubscriber;
 use commonware_actor::mailbox as actor_mailbox;
 use commonware_codec::{Codec, Decode, Encode, Read};
-use commonware_cryptography::PublicKey;
 use commonware_macros::{select, select_loop};
 use commonware_p2p::{Blocker, Provider, Receiver, Sender};
 use commonware_resolver::{Delivery, Fetch, Resolver, p2p};
@@ -16,7 +15,7 @@ use commonware_storage::{
     qmdb::sync::{Request, Response, Source},
 };
 use commonware_utils::{
-    NonZeroDuration,
+    Array, NonZeroDuration,
     channel::{fallible::OneshotExt, oneshot},
     futures::Pool as FuturesPool,
 };
@@ -35,11 +34,11 @@ type SyncMessage<F, M> = mailbox::Message<F, Op<M>, SnapshotRoot<M>>;
 type Subscriber<F, M> = handler::Subscriber<Response<F, Op<M>, SnapshotRoot<M>>>;
 
 /// Configuration for [`Actor`].
-pub struct Config<P, D, B, M>
+pub struct Config<N, D, B, M>
 where
-    P: PublicKey,
-    D: Provider<PublicKey = P>,
-    B: Blocker<PublicKey = P>,
+    N: Array,
+    D: Provider<Name = N>,
+    B: Blocker<Name = N>,
     M: Source,
     Op<M>: Read,
 {
@@ -62,7 +61,7 @@ where
     pub mailbox_size: NonZeroUsize,
 
     /// Local node identity if available.
-    pub me: Option<P>,
+    pub me: Option<N>,
 
     /// Request timeout.
     pub fetch_timeout: NonZeroDuration,
@@ -96,19 +95,19 @@ where
 /// A QMDB state sync resolver that fetches from peers and serves them from published snapshots.
 ///
 /// See the [module docs](super) for the fetch and serve contract.
-pub struct Actor<E, P, D, B, F, S, M>
+pub struct Actor<E, N, D, B, F, S, M>
 where
     E: Clock + Spawner + Rng + Metrics,
-    P: PublicKey,
-    D: Provider<PublicKey = P>,
-    B: Blocker<PublicKey = P>,
+    N: Array,
+    D: Provider<Name = N>,
+    B: Blocker<Name = N>,
     F: Family,
     S: Send + Sync + 'static,
     M: Source<Family = F> + Clone + 'static,
     Op<M>: Codec + Send + Clone + 'static,
 {
     context: ContextCell<E>,
-    config: Config<P, D, B, M>,
+    config: Config<N, D, B, M>,
     subscriber: SnapshotSubscriber<S, M>,
     mailbox_rx: actor_mailbox::Receiver<SyncMessage<F, M>>,
     metrics: ResolverMetrics,
@@ -119,12 +118,12 @@ where
     work: FuturesPool<'static, ()>,
 }
 
-impl<E, P, D, B, F, S, M> Actor<E, P, D, B, F, S, M>
+impl<E, N, D, B, F, S, M> Actor<E, N, D, B, F, S, M>
 where
     E: Clock + Spawner + Rng + Metrics,
-    P: PublicKey,
-    D: Provider<PublicKey = P>,
-    B: Blocker<PublicKey = P>,
+    N: Array,
+    D: Provider<Name = N>,
+    B: Blocker<Name = N>,
     F: Family,
     S: Send + Sync + 'static,
     M: Source<Family = F> + Clone + 'static,
@@ -133,7 +132,7 @@ where
     /// Creates the actor and its mailbox.
     pub fn new(
         context: E,
-        cfg: Config<P, D, B, M>,
+        cfg: Config<N, D, B, M>,
         subscriber: SnapshotSubscriber<S, M>,
     ) -> (Self, SyncMailbox<F, M>) {
         let metrics = ResolverMetrics::new(&context);
@@ -154,18 +153,12 @@ where
     }
 
     /// Starts the actor, fetching and serving over `net`.
-    pub fn start(
-        mut self,
-        net: (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
-    ) -> Handle<()> {
+    pub fn start(mut self, net: (impl Sender<Name = N>, impl Receiver<Name = N>)) -> Handle<()> {
         spawn_cell!(self.context, self.run(net))
     }
 
     /// Multiplexes mailbox messages and resolver engine callbacks.
-    async fn run(
-        mut self,
-        (sender, receiver): (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
-    ) {
+    async fn run(mut self, (sender, receiver): (impl Sender<Name = N>, impl Receiver<Name = N>)) {
         // Every handler entry is one message the network admitted on the channel, and peer
         // requests are dropped once the ready queue is full, so hold as many as the channel.
         let (handler_tx, mut handler_rx) =
@@ -419,6 +412,7 @@ mod tests {
     use commonware_utils::{
         NZDuration, NZU16, NZU32, NZU64, NZUsize,
         channel::{mpsc, oneshot},
+        ordered::Set,
         probability,
         sequence::FixedBytes,
         sync::Mutex,
@@ -430,13 +424,13 @@ mod tests {
     struct DummyProvider;
 
     impl Provider for DummyProvider {
-        type PublicKey = ed25519::PublicKey;
+        type Name = ed25519::PublicKey;
 
-        async fn peer_set(&mut self, _id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
+        async fn peer_set(&mut self, _id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
             None
         }
 
-        async fn subscribe(&mut self) -> commonware_p2p::PeerSetSubscription<Self::PublicKey> {
+        async fn subscribe(&mut self) -> commonware_p2p::PeerSetSubscription<Self::Name> {
             let (_tx, rx) = commonware_utils::channel::mpsc::unbounded_channel();
             rx
         }

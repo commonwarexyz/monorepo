@@ -9,24 +9,28 @@ use crate::stateful::{
     db::{Anchor, DatabaseSet, StateSyncSet, SyncEngineConfig},
 };
 use commonware_actor::mailbox::{self as actor_mailbox, Receiver};
-use commonware_consensus::{
+use commonware_consensus::simplex::{
     marshal::core::{Floor, Mailbox as MarshalMailbox, Variant},
-    simplex::types::Finalization,
+    types::Finalization,
 };
+use commonware_cryptography::certificate::Roster;
 use commonware_macros::select_loop;
 use commonware_runtime::{ContextCell, Handle, Metrics, Spawner, spawn_cell};
 use commonware_utils::{
-    NZUsize,
+    Array, NZUsize,
     channel::{fallible::OneshotExt, oneshot, ring},
     futures::OptionFuture,
 };
 use tracing::debug;
 
 /// Configuration for [`Syncer`].
-pub struct Config<E, A, R, V>
+///
+/// `N` is the peer type of the marshal mailbox in [`Config::marshal`].
+pub struct Config<E, A, R, V, N = <<A as Application<E>>::Verifier as Roster>::Name>
 where
     A: Application<E>,
     V: Variant,
+    N: Array,
 {
     /// Runtime context.
     pub context: E,
@@ -41,10 +45,10 @@ where
     pub resolvers: R,
 
     /// Selected state sync floor.
-    pub finalization: Finalization<A::SigningScheme, V::Commitment>,
+    pub finalization: Finalization<A::Verifier, V::Commitment>,
 
     /// Marshal mailbox and the durable floor returned with it during initialization.
-    pub marshal: (MarshalMailbox<A::SigningScheme, V>, Floor),
+    pub marshal: (MarshalMailbox<A::Verifier, V, N>, Floor),
 
     /// Delivers the converged [`Artifact`] to [`Stateful`](crate::stateful::Stateful).
     pub completion: oneshot::Sender<Artifact<E, A>>,
@@ -52,10 +56,11 @@ where
 
 /// Runs state sync from the block returned by [`resolve`], accepts target updates, and publishes
 /// the converged [`Artifact`] to [`Stateful`](crate::stateful::Stateful).
-pub struct Syncer<E, A, R, V>
+pub struct Syncer<E, A, R, V, N = <<A as Application<E>>::Verifier as Roster>::Name>
 where
     A: Application<E>,
     V: Variant,
+    N: Array,
 {
     /// Runtime context.
     context: ContextCell<E>,
@@ -70,21 +75,22 @@ where
     /// Per-database resolvers used to fetch state from peers.
     resolvers: R,
     /// Requested state sync floor used to select the starting block.
-    finalization: Finalization<A::SigningScheme, V::Commitment>,
+    finalization: Finalization<A::Verifier, V::Commitment>,
     /// Marshal mailbox and the durable floor returned during initialization.
-    marshal: (MarshalMailbox<A::SigningScheme, V>, Floor),
+    marshal: (MarshalMailbox<A::Verifier, V, N>, Floor),
     completion: Option<oneshot::Sender<Artifact<E, A>>>,
 }
 
-impl<E, A, R, V> Syncer<E, A, R, V>
+impl<E, A, R, V, N> Syncer<E, A, R, V, N>
 where
     E: Spawner + Metrics,
     A: Application<E>,
     A::Databases: StateSyncSet<E, R>,
     R: Send + Sync + 'static,
     V: Variant<ApplicationBlock = A::Block>,
+    N: Array,
 {
-    pub fn new(config: Config<E, A, R, V>) -> (Self, Mailbox<E, A>) {
+    pub fn new(config: Config<E, A, R, V, N>) -> (Self, Mailbox<E, A>) {
         let (sender, receiver) = actor_mailbox::new(config.context.child("mailbox"), NZUsize!(1));
         let mailbox = Mailbox::new(sender);
         (
@@ -217,11 +223,11 @@ mod tests {
     };
     use commonware_consensus::{
         Heightable as _, Reporter as _,
-        marshal::{
-            ancestry::Ancestry,
-            core::{Cutoff, Processed},
-        },
         simplex::{
+            marshal::{
+                ancestry::Ancestry,
+                core::{Cutoff, Processed},
+            },
             mocks::scheme as scheme_mocks,
             types::{Activity, Context as SimplexContext},
         },
@@ -330,7 +336,7 @@ mod tests {
     struct WedgeApp;
 
     impl Application<deterministic::Context> for WedgeApp {
-        type SigningScheme = TestScheme;
+        type Verifier = TestScheme;
         type Context = SimplexContext<Sha256Digest, ed25519::PublicKey>;
         type Block = TestBlock;
         type Databases = WedgeSet;
@@ -388,31 +394,41 @@ mod tests {
         }
     }
 
+    /// State sync starts from the block marshal already processed when that block is above the
+    /// selected finalization, even though the block has no finalization of its own.
     #[test]
     fn resolve_covers_durable_marshal_progress() {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // Seed block one without a finalization of its own and the finalization of its
+            // successor, so marshal delivers block one under the higher finalization.
             let fixture = scheme_mocks::fixture(&mut context, b"syncer-floor", 1);
             let selected = fixtures::finalization(&fixture, 0, Sha256::fill(0));
             let processed_block = TestBlock::new(1, 1);
+            let successor = TestBlock::child(&processed_block, 2);
+            let covering = fixtures::finalization(&fixture, 2, successor.digest());
             let MarshalFixture {
                 mailbox: marshal,
                 floor,
                 guards: _guards,
-            } = fixtures::marshal_fixture_with_finalized_block(
+            } = fixtures::marshal_fixture_with_covered_block(
                 context.child("marshal"),
                 "syncer-floor",
                 fixture.schemes[0].clone(),
                 &processed_block,
+                (&successor, covering),
                 NZUsize!(1),
-                true,
             )
             .await;
 
+            // Wait until marshal has processed block one. The block still has no finalization of
+            // its own.
             while marshal.get_processed().await.map(Processed::height) != Some(Height::new(1)) {
                 context.sleep(Duration::from_millis(1)).await;
             }
             assert!(marshal.get_finalization(Height::new(1)).await.is_none());
 
+            // The selected finalization is below the processed height, so state sync starts from
+            // block one.
             let resolved = resolve(&marshal, floor, &selected).await;
             assert_eq!(
                 Anchor::from_block(&resolved),
@@ -520,15 +536,19 @@ mod tests {
                 let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                     context.child("select"),
                     &partition,
+                    (),
                 )
                 .await
                 .set_floor(selected)
                 .await;
                 drop(plan);
 
-                let plan =
-                    SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), &partition)
-                        .await;
+                let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
+                    context.child("plan"),
+                    &partition,
+                    (),
+                )
+                .await;
                 assert!(plan.floor().is_some());
                 plan.floor().expect("persisted selected floor").clone()
             } else {
@@ -696,9 +716,10 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 "syncer-floor-install",
+                (),
             )
             .await;
-            let startup = open::<deterministic::Context, WedgeApp, TestVariant>(
+            let startup = open::<deterministic::Context, WedgeApp, TestVariant, _>(
                 context.child("databases"),
                 &marshal,
                 2,
@@ -722,10 +743,11 @@ mod tests {
             let selected = fixtures::finalization(&fixture, 2, block.digest());
 
             // Select the floor, let marshal durably install it, and stop before Stateful starts.
-            let plan = SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix)
-                .await
-                .set_floor(selected)
-                .await;
+            let plan =
+                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
+                    .await
+                    .set_floor(selected)
+                    .await;
             let marshal = fixtures::prunable_marshal_fixture(
                 context.child("marshal"),
                 prefix,
@@ -745,7 +767,8 @@ mod tests {
             // Restart without a request. The empty database matches only the genesis target, so
             // recovering from marshal's installed floor would fail startup.
             let plan =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix).await;
+                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
+                    .await;
             let marshal = fixtures::prunable_marshal_fixture(
                 context.child("marshal"),
                 prefix,
@@ -784,7 +807,8 @@ mod tests {
             actor.abort();
             let _ = actor.await;
             let plan =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix).await;
+                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
+                    .await;
             assert_eq!(plan.completed(), Some(block.height()));
             marshal.abort().await;
         });

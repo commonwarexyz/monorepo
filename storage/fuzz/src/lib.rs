@@ -8,9 +8,16 @@ use commonware_runtime::{
 };
 use commonware_storage::journal::authenticated::ResidentHeight;
 use commonware_utils::{Probability, probability};
-use futures::future::poll_immediate;
 use rand::{Rng, RngExt as _};
-use std::{fmt::Debug, future::Future};
+use std::{
+    fmt::Debug,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
+};
 
 pub mod floor;
 
@@ -53,21 +60,44 @@ pub fn release_oldest_pending_sync(pending: &PendingSyncs) {
     }
 }
 
-/// Poll `fut` up to `polls` times, completing the oldest parked durability barrier between
-/// unfinished polls.
+/// Waker flag used by [poll_interrupted] to distinguish self-waking deferred mutations from a
+/// durability barrier parked on [PendingSyncs].
+struct FlagWaker(AtomicBool);
+
+impl Wake for FlagWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Advance `fut` across up to `polls` parked durability barriers, releasing the oldest parked
+/// barrier after each stall.
 ///
+/// Self-waking yields (such as deferred storage writes under mutation reordering) are re-polled
+/// within the same barrier step so `polls` counts durability barriers rather than deferred writes.
 /// Returns the output when the future completes within the budget. Otherwise returns `None`
-/// and drops the abandoned future, so the crash lands between its internal barriers. The caller
-/// arms the pending gate and updates its durability expectations from the returned output.
+/// and drops the abandoned future, so the crash lands between its internal barriers.
 pub async fn poll_interrupted<F: Future>(
     pending: &PendingSyncs,
     fut: F,
     polls: usize,
 ) -> Option<F::Output> {
     let mut fut = std::pin::pin!(fut);
+    let woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = Waker::from(woken.clone());
+    let mut cx = Context::from_waker(&waker);
     for _ in 0..polls {
-        if let Some(output) = poll_immediate(fut.as_mut()).await {
-            return Some(output);
+        loop {
+            woken.0.store(false, Ordering::Release);
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(output) => return Some(output),
+                Poll::Pending if woken.0.load(Ordering::Acquire) => continue,
+                Poll::Pending => break,
+            }
         }
         release_oldest_pending_sync(pending);
     }
@@ -77,10 +107,12 @@ pub async fn poll_interrupted<F: Future>(
 /// Draw one faulted recovery attempt's fault config from `rng`.
 ///
 /// Separate draws select the mutation (write, sync, resize, or remove failures), its
-/// failure rate, the crash retention rate, the resize partial rate, and the partial-write
-/// mode, so each knob stays independently steerable by the fuzzer. Crash retention and
-/// mode stay live for every mutation so the crash after the attempt can still tear
-/// whatever the attempt wrote.
+/// failure rate, the crash retention rate, the resize partial rate, the partial-write
+/// mode, and the rate at which pending mutations are reordered, so each knob stays
+/// independently steerable by the fuzzer. Crash retention and mode stay live for every
+/// mutation so the crash after the attempt can still tear whatever the attempt wrote.
+/// Reordering lets the recovery's truncations, rewrites, and syncs land in any order the
+/// [`commonware_runtime::Blob`] contract allows, including after their futures drop.
 fn recovery_fault_config(rng: &mut impl Rng) -> deterministic::FaultConfig {
     fn rate(rng: &mut impl Rng, from: u64) -> Probability {
         Probability::new(rng.random_range(from..=100), 100)
@@ -117,6 +149,11 @@ fn recovery_fault_config(rng: &mut impl Rng) -> deterministic::FaultConfig {
         3 => config.remove_rate = Some(failure_rate),
         _ => unreachable!("the draw range spans four mutations"),
     }
+
+    // Drawn last so the earlier knobs keep their draws. Zero keeps call order, and the 0.75 cap
+    // bounds the expected deferral delay per pending mutation.
+    config.reorder_rate =
+        Probability::new(rng.random_range(0..=75), 100).expect("a percentage in 0..=75 is valid");
     config
 }
 

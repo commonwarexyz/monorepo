@@ -8,17 +8,18 @@
 use super::{Application, Execution, ExecutionStep, PrepareBatchesError, ReplayPath};
 use commonware_consensus::{
     Block, CertifiableBlock, Heightable, Roundable,
-    marshal::{
+    simplex::marshal::{
         Identifier,
         ancestry::{self as marshal_ancestry, Ancestry, BlockProvider, BoxedAncestry},
         core::{Mailbox as MarshalMailbox, Variant as MarshalVariant},
     },
 };
-use commonware_cryptography::{Digestible, certificate::Scheme};
+use commonware_cryptography::{Digestible, certificate::Verifier as CertificateVerifier};
 use commonware_runtime::{
     Clock, Supervisor,
     telemetry::{metrics::histogram::Timer, traces::TracedExt as _},
 };
+use commonware_utils::Array;
 use futures::StreamExt;
 use std::future::{Future, pending};
 use tracing::{Instrument as _, debug, info_span, warn};
@@ -71,17 +72,18 @@ where
     /// needs no execution and is answered from the cache or the canonical block at that height.
     /// Ancestry that ends before known state leaves a verification pending, so it abstains, and
     /// makes recovery return [`PrepareBatchesError::Incomplete`].
-    pub(in crate::stateful::actor) fn prepare<S, V>(
+    pub(in crate::stateful::actor) fn prepare<S, V, N>(
         &self,
         context: E,
-        marshal: MarshalMailbox<S, V>,
+        marshal: MarshalMailbox<S, V, N>,
         mut ancestry: BoxedAncestry<A::Block>,
         verify: bool,
-    ) -> impl Future<Output = Result<Prepared<A::Block>, PrepareBatchesError>> + Send + use<E, A, S, V>
+    ) -> impl Future<Output = Result<Prepared<A::Block>, PrepareBatchesError>> + Send + use<E, A, S, V, N>
     where
-        S: Scheme,
+        S: CertificateVerifier,
         V: MarshalVariant<ApplicationBlock = A::Block>,
-        MarshalMailbox<S, V>: BlockProvider<Block = A::Block>,
+        N: Array,
+        MarshalMailbox<S, V, N>: BlockProvider<Block = A::Block>,
     {
         let execution = self.execution.clone();
         async move {

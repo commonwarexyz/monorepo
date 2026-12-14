@@ -28,23 +28,22 @@ use crate::{
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Application as _, CertifiableAutomaton as _, Reporter,
-    marshal::{
-        self,
-        ancestry::{self, Ancestry},
-        core::Actor as MarshalActor,
-        resolver::handler,
-        standard::{Deferred, Standard},
-    },
     simplex::{
         elector::RoundRobin,
+        marshal::{
+            self,
+            ancestry::{self, Ancestry},
+            core::Actor as MarshalActor,
+            resolver::handler,
+            standard::{Deferred, Standard},
+        },
         mocks::scheme as scheme_mocks,
         types::{Activity, Context},
     },
     types::{Epoch, FixedEpocher, Height, Round, View, ViewDelta},
 };
 use commonware_cryptography::{
-    Digested, Digestible as _, PublicKey, Signer as _, certificate::ConstantProvider, ed25519,
-    sha256,
+    Digested, Digestible as _, Signer as _, certificate::ConstantProvider, ed25519, sha256,
 };
 use commonware_macros::{select, test_group, test_traced};
 use commonware_p2p::simulated::Link;
@@ -65,7 +64,7 @@ use commonware_storage::{
     },
 };
 use commonware_utils::{
-    Acknowledgement as _, NZU64, NZUsize,
+    Acknowledgement as _, Array, NZU64, NZUsize,
     acknowledgement::Exact,
     channel::{mpsc, oneshot},
     non_empty_range, probability,
@@ -98,7 +97,7 @@ mod single_db_app;
 
 const NUM_VALIDATORS: u32 = 5;
 
-fn delay_first<P: PublicKey>(participants: &[P], view: u64) -> Crash<P> {
+fn delay_first<N: Array>(participants: &[N], view: u64) -> Crash<N> {
     Crash::DelayRound {
         participants: vec![participants[0].clone()],
         round: Round::new(Epoch::zero(), View::new(view)),
@@ -400,7 +399,7 @@ fn network_partition_and_rejoin(
 
 fn run_finalize<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -409,7 +408,7 @@ where
 
 fn run_finalize_with_storage_faults<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -425,7 +424,7 @@ where
 
 fn finalize_plan<D>(engine: D) -> PlanBuilder<D>
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -439,9 +438,9 @@ fn storage_fault_config() -> deterministic::FaultConfig {
     deterministic::FaultConfig::default().sync(probability!(0.01))
 }
 
-fn default_storage_fault_schedule<P>(restart_order: impl IntoIterator<Item = P>) -> Schedule<P>
+fn default_storage_fault_schedule<N>(restart_order: impl IntoIterator<Item = N>) -> Schedule<N>
 where
-    P: PublicKey,
+    N: Array,
 {
     storage_fault_schedule(
         restart_order,
@@ -451,14 +450,14 @@ where
     )
 }
 
-fn storage_fault_schedule<P>(
-    restart_order: impl IntoIterator<Item = P>,
+fn storage_fault_schedule<N>(
+    restart_order: impl IntoIterator<Item = N>,
     fault_at: Duration,
     clear_at: Duration,
     restart_at: Duration,
-) -> Schedule<P>
+) -> Schedule<N>
 where
-    P: PublicKey,
+    N: Array,
 {
     let mut schedule = Schedule::new()
         .at(fault_at, Action::SetStorageFault(storage_fault_config()))
@@ -479,7 +478,7 @@ where
 
 fn run_determinism<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     D::State: PartialEq,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
@@ -507,7 +506,7 @@ where
 
 fn run_crash_restart<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -544,7 +543,7 @@ where
 /// location can only be produced by the deferred `Step::Prune` path running.
 fn run_pruning<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     MarshalPrunedBelow: Property<ed25519::PublicKey, D::State>,
     QmdbPruned: Property<ed25519::PublicKey, D::State>,
@@ -562,7 +561,7 @@ where
 
 fn run_delayed_start<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -578,7 +577,7 @@ where
 
 fn run_state_sync<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
@@ -588,7 +587,7 @@ where
 
 fn run_state_sync_with_storage_faults<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
@@ -605,7 +604,7 @@ where
 
 fn state_sync_plan<D>(engine: D) -> PlanBuilder<D>
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
@@ -619,9 +618,9 @@ where
         .property(BlockAgreementAtHeight::new(150))
 }
 
-fn state_sync_partitioned_restart_schedule<P>(participants: &[P], late_joiner: P) -> Schedule<P>
+fn state_sync_partitioned_restart_schedule<N>(participants: &[N], late_joiner: N) -> Schedule<N>
 where
-    P: PublicKey,
+    N: Array,
 {
     let dead_link = Link {
         latency: Duration::from_secs(1),
@@ -661,7 +660,7 @@ where
 
 fn run_lossy<D>(engine: D, link: Link)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -676,7 +675,7 @@ where
 
 fn run_random_crashes<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -696,7 +695,7 @@ where
 
 fn run_many_crashes<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -715,7 +714,7 @@ where
 
 fn run_total_shutdown<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -750,7 +749,7 @@ where
 
 fn run_state_sync_deterministic<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     D::State: PartialEq,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
@@ -784,7 +783,7 @@ where
 
 fn run_state_sync_random_crashes<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
@@ -808,7 +807,7 @@ where
 
 fn run_state_sync_lossy<D>(engine: D, link: Link)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
@@ -829,7 +828,7 @@ where
 /// partitions. The restarted node should resume state sync from a compatible floor.
 fn run_state_sync_crash_during_sync<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     CrashDuringStateSyncRecovery: Property<ed25519::PublicKey, D::State>,
     LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
@@ -867,7 +866,7 @@ where
 /// recover until the network partition heals.
 fn run_state_sync_partitioned_restart_stays_stuck_until_network_heals<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     LateJoinerStateSyncHandoff: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
@@ -896,7 +895,7 @@ where
 /// processor's lazy recovery path being interrupted by cancellation.
 fn run_rapid_crashes<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -917,7 +916,7 @@ where
 /// testing lazy recovery without a full restart.
 fn run_network_partition<D>(engine: D)
 where
-    D: EngineDefinition<PublicKey = ed25519::PublicKey>,
+    D: EngineDefinition<Name = ed25519::PublicKey>,
     BlockAgreementAtHeight: Property<ed25519::PublicKey, D::State>,
     ProcessedHeightAtLeast: ExitCondition<ed25519::PublicKey, D::State>,
 {
@@ -1075,7 +1074,7 @@ struct GatedMultiApp {
 }
 
 impl Application<deterministic::Context> for GatedMultiApp {
-    type SigningScheme = <MultiApp as Application<deterministic::Context>>::SigningScheme;
+    type Verifier = <MultiApp as Application<deterministic::Context>>::Verifier;
     type Context = <MultiApp as Application<deterministic::Context>>::Context;
     type Block = MultiBlock;
     type Databases = MultiDatabaseSet<deterministic::Context>;
@@ -1362,7 +1361,12 @@ fn out_of_order_certifications_complete_on_qmdb() {
             (resolver_receiver, fixtures::IgnoreResolver),
         );
 
-        let plan = SyncPlan::init(context.child("plan"), "certify-qmdb-stateful".to_string()).await;
+        let plan = SyncPlan::init(
+            context.child("plan"),
+            "certify-qmdb-stateful".to_string(),
+            (),
+        )
+        .await;
         let publication_context = context.child("publication");
         let (snapshot_publisher, _snapshot_subscriber) = Publisher::new(&publication_context);
         let (stateful, stateful_mailbox) = StatefulActor::new(
@@ -1484,8 +1488,12 @@ fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qm
             (resolver_receiver, fixtures::IgnoreResolver),
         );
 
-        let plan =
-            SyncPlan::init(context.child("plan"), "deferred-qmdb-stateful".to_string()).await;
+        let plan = SyncPlan::init(
+            context.child("plan"),
+            "deferred-qmdb-stateful".to_string(),
+            (),
+        )
+        .await;
         let publication_context = context.child("publication");
         let (snapshot_publisher, _snapshot_subscriber) = Publisher::new(&publication_context);
         let (stateful, stateful_mailbox) = StatefulActor::new(
@@ -1690,7 +1698,7 @@ fn stable_leader_finalizations_outpace_slow_qmdb_sync() {
                 DelayedContext,
                 scheme_mocks::Scheme<ed25519::PublicKey>,
                 Standard<Block>,
-            >::init(delayed.child("metadata"), "stable-leader-qmdb-stateful"),
+            >::init(delayed.child("metadata"), "stable-leader-qmdb-stateful", ()),
         )
         .await;
         let mut db_config = qmdb_config("stable-leader-qmdb-stateful", page_cache);
@@ -1874,6 +1882,7 @@ fn overlapping_finalizations_complete_on_multi_qmdb() {
         let plan = SyncPlan::init(
             context.child("plan"),
             "certify-multi-qmdb-stateful".to_string(),
+            (),
         )
         .await;
         let publication_context = context.child("publication");
@@ -2114,6 +2123,7 @@ fn deferred_finalizations_keep_verifications_on_multi_qmdb() {
         let plan = SyncPlan::init(
             context.child("plan"),
             "deferred-multi-qmdb-stateful".to_string(),
+            (),
         )
         .await;
         let publication_context = context.child("publication");
@@ -2351,6 +2361,7 @@ fn pruning_joins_verification_on_real_qmdbs() {
         let plan = SyncPlan::init(
             context.child("plan"),
             "prune-overlap-multi-qmdb-stateful".to_string(),
+            (),
         )
         .await;
         let publication_context = context.child("publication");

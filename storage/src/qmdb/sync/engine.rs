@@ -263,7 +263,7 @@ where
     pub async fn new(config: Config<DB, S>) -> Result<Self, Error<DB, S>> {
         if !config.target.range.end().is_valid() {
             return Err(SyncError::Engine(EngineError::InvalidTarget {
-                bounds: config.target.range.clone(),
+                bounds: config.target.range,
             }));
         }
         DB::validate_target(&config.target).map_err(SyncError::Engine)?;
@@ -310,7 +310,7 @@ where
             outstanding_requests: Requests::new(),
             fetched_operations: BTreeMap::new(),
             pinned_nodes,
-            target: config.target.clone(),
+            target: config.target,
             max_outstanding_requests: config.max_outstanding_requests,
             fetch_batch_size: config.fetch_batch_size,
             apply_batch_size: config.apply_batch_size,
@@ -742,7 +742,7 @@ where
             self.config,
             self.journal,
             self.pinned_nodes,
-            self.target.range.clone(),
+            self.target.range,
             self.apply_batch_size,
         )
         .await?;
