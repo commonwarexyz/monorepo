@@ -270,8 +270,10 @@ jobs:
       matrix:
         os: *os
         shard:
-          - { suite: fast, profile: default, partition: 1, partitions: 2 }
-          - { suite: fast, profile: default, partition: 2, partitions: 2 }
+          - { suite: fast, profile: default, partition: 1, partitions: 4 }
+          - { suite: fast, profile: default, partition: 2, partitions: 4 }
+          - { suite: fast, profile: default, partition: 3, partitions: 4 }
+          - { suite: fast, profile: default, partition: 4, partitions: 4 }
           - { suite: slow, profile: slow, partition: 1, partitions: 20 }
           - { suite: slow, profile: slow, partition: 2, partitions: 20 }
           - { suite: slow, profile: slow, partition: 3, partitions: 20 }
@@ -1034,32 +1036,38 @@ jobs:
       matrix:
         # Floating nightly is informational and runs on main, merge_group, schedule, and dispatch.
         toolchain: ${{ fromJSON(github.event_name == 'pull_request' && '["msrv", "stable"]' || '["msrv", "stable", "nightly"]') }}
-        # commonware-runtime has the largest feature powerset of any crate,
-        # so it is checked apart from `rest` (every other crate), in two
-        # partitions that fix the tokio-console feature on or off and
-        # enumerate the powerset of the remaining features. tokio-console
-        # changes tokio's features, so each partition builds one tokio
-        # variant. commonware-allocator's mimalloc and bcmalloc features
-        # configure separate modules, so it is also checked apart, in one
-        # partition per module with the other module's features off. The union
-        # of the partitions is the full workspace powerset (`just hack check`)
-        # less combinations of the two allocator modules. The `Allocator`
-        # trait behind bcmalloc-allocator-api needs Rust 1.100, above the
-        # workspace minimum, so the msrv build skips that feature.
+        # commonware-runtime has the largest feature powerset of any crate, so it is checked apart
+        # from `rest` (every other crate), split by whether tokio-console is on or off (each
+        # changes tokio's features) and partitioned in two per variant. commonware-allocator's
+        # mimalloc and bcmalloc features configure separate modules, so it is checked apart, one
+        # partition per module with the other module's features off. commonware-storage has the
+        # next largest feature powerset and sits high in the workspace DAG, so it is checked in its
+        # own partition while the remaining crates are split into three partitions. The union of
+        # the partitions is the full workspace powerset (`just hack check`) less combinations of
+        # the two allocator modules. The `Allocator` trait behind bcmalloc-allocator-api needs Rust
+        # 1.100, above the workspace minimum, so the msrv build skips that feature.
         partition:
-          - name: runtime-0
-            args: -p commonware-runtime --features tokio-console
-          - name: runtime-1
-            args: -p commonware-runtime --exclude-features tokio-console
+          - name: runtime-0-1
+            args: -p commonware-runtime --features tokio-console --partition 1/2
+          - name: runtime-0-2
+            args: -p commonware-runtime --features tokio-console --partition 2/2
+          - name: runtime-1-1
+            args: -p commonware-runtime --exclude-features tokio-console --partition 1/2
+          - name: runtime-1-2
+            args: -p commonware-runtime --exclude-features tokio-console --partition 2/2
           - name: allocator-mimalloc
             args: -p commonware-allocator --exclude-features bcmalloc,bcmalloc-allocator-api,bcmalloc-metrics,fuzz,loom
           - name: allocator-bcmalloc
             args: -p commonware-allocator --exclude-features default,mimalloc,large-objects-1mb,large-objects-2mb,large-objects-4mb,local-dynamic-tls
             msrv-args: ",bcmalloc-allocator-api"
+          - name: storage
+            args: -p commonware-storage
           - name: rest-1
-            args: --workspace --exclude commonware-runtime --exclude commonware-allocator --partition 1/2
+            args: --workspace --exclude commonware-runtime --exclude commonware-allocator --exclude commonware-storage --partition 1/3
           - name: rest-2
-            args: --workspace --exclude commonware-runtime --exclude commonware-allocator --partition 2/2
+            args: --workspace --exclude commonware-runtime --exclude commonware-allocator --exclude commonware-storage --partition 2/3
+          - name: rest-3
+            args: --workspace --exclude commonware-runtime --exclude commonware-allocator --exclude commonware-storage --partition 3/3
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
