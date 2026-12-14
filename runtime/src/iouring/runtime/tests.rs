@@ -260,12 +260,17 @@ impl Drop for DropCount {
     }
 }
 
-/// Record whether the thread was unwinding when the value was destroyed.
+/// Record whether the thread was unwinding when the value was destroyed, and
+/// fail the destruction unless it was.
 struct UnwindObserver(Arc<Mutex<Option<bool>>>);
 
 impl Drop for UnwindObserver {
     fn drop(&mut self) {
-        *self.0.lock() = Some(thread::panicking());
+        let panicking = thread::panicking();
+        *self.0.lock() = Some(panicking);
+        if !panicking {
+            panic!("root builder destructor failed");
+        }
     }
 }
 
@@ -2462,25 +2467,49 @@ fn test_startup_failure_survives_rejected_payload_destructor_panic() {
 
 #[test]
 fn test_startup_failure_drops_the_root_builder_outside_any_unwind() {
-    // Record the thread's unwind state when the unbuilt root is destroyed.
-    let state = Arc::new(Mutex::new(None));
-    let observer = UnwindObserver(state.clone());
+    let cases = [
+        // The configuration is invalid, so no worker starts.
+        (
+            config().with_worker_threads(NZUsize!(MAX_WORKERS + 1)),
+            false,
+            None,
+            "worker threads",
+        ),
+        // Worker zero fails on this thread.
+        (
+            config(),
+            true,
+            None,
+            "injected native worker initialization failure",
+        ),
+        // The second pool worker fails on its own thread.
+        (
+            config().with_worker_threads(NZUsize!(2)),
+            false,
+            Some((1, false)),
+            "injected native worker initialization failure",
+        ),
+    ];
+    for (cfg, fail_startup, pool_fail_at, message) in cases {
+        // Record the thread's unwind state when the unbuilt root is destroyed.
+        let state = Arc::new(Mutex::new(None));
+        let observer = UnwindObserver(state.clone());
+        FAIL_STARTUP.set(fail_startup);
+        POOL_FAIL_AT.set(pool_fail_at);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            Runner::new(cfg).start(move |_| async move {
+                drop(observer);
+            });
+        }));
 
-    // Fail worker zero before the root builder runs.
-    FAIL_STARTUP.set(true);
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        Runner::new(config()).start(move |_| async move {
-            drop(observer);
-        });
-    }));
-
-    // The startup failure fails the runner, and the builder was destroyed
-    // outside any unwind.
-    let panic = result.expect_err("native startup failure must fail the runner");
-    assert!(
-        extract_panic_message(&*panic).contains("injected native worker initialization failure")
-    );
-    assert_eq!(*state.lock(), Some(false));
+        // The startup failure fails the runner. The builder was destroyed
+        // outside any unwind, and the failure of its destruction did not
+        // replace the startup failure.
+        let panic = result.expect_err("a startup failure must fail the runner");
+        assert!(extract_panic_message(&*panic).contains(message));
+        assert_eq!(*state.lock(), Some(false));
+        POOL_KEPT.with(RefCell::take);
+    }
 }
 
 /// A native worker that fails to start is reported through the panic hook

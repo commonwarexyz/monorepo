@@ -2132,13 +2132,6 @@ pub struct Runner {
     cfg: Config,
 }
 
-impl Runner {
-    /// Construct a runner without acquiring storage or creating an io_uring ring.
-    pub const fn new(cfg: Config) -> Self {
-        Self { cfg }
-    }
-}
-
 impl Default for Runner {
     fn default() -> Self {
         Self::new(Config::default())
@@ -2148,7 +2141,36 @@ impl Default for Runner {
 impl crate::Runner for Runner {
     type Context = Context;
 
-    fn start<F, Fut>(mut self, f: F) -> Fut::Output
+    fn start<F, Fut>(self, f: F) -> Fut::Output
+    where
+        F: FnOnce(Context) -> Fut,
+        Fut: Future,
+    {
+        // A startup failure leaves the root factory unbuilt. Destroy it outside
+        // that failure's unwind, since its destructor may panic, and keep the
+        // startup failure rather than a panic of that destructor.
+        let mut factory = Some(f);
+        let result = catch_unwind(AssertUnwindSafe(|| self.run(&mut factory)));
+        if let Some(factory) = factory {
+            Panics::contain(|| drop(factory));
+        }
+
+        match result {
+            Ok(output) => output,
+            Err(panic) => resume_unwind(panic),
+        }
+    }
+}
+
+impl Runner {
+    /// Construct a runner without acquiring storage or creating an io_uring ring.
+    pub const fn new(cfg: Config) -> Self {
+        Self { cfg }
+    }
+
+    /// Start the runner and drive the root that `factory`, taken once every
+    /// pool worker has started, builds (see [`crate::Runner::start`]).
+    fn run<F, Fut>(mut self, factory: &mut Option<F>) -> Fut::Output
     where
         F: FnOnce(Context) -> Fut,
         Fut: Future,
@@ -2274,6 +2296,8 @@ impl crate::Runner for Runner {
                 for (index, parker) in (1..).zip(parkers) {
                     threads.start(&shared, &pool_panicker, index, parker);
                 }
+
+                let f = factory.take().expect("the root factory must run once");
                 let root = tasks.interrupt(f(Context {
                     name: label.name().to_string(),
                     attributes: Vec::new(),
