@@ -773,6 +773,35 @@ where
         Ok(self)
     }
 
+    /// Pins for a new durable frontier and, if it advances, the live boundary.
+    async fn prune_pins(
+        &self,
+        frontier: Location<F>,
+        boundary: Location<F>,
+    ) -> Result<(Vec<H::Digest>, Option<Vec<H::Digest>>), merkle::Error<F>> {
+        // An aligned prune uses one set. A newly sealed blob can also be released
+        // without moving the live boundary.
+        if frontier >= boundary {
+            let pins = self.pinned_nodes_at(frontier).await?;
+            let live = (boundary > self.merkle.bounds().start).then(|| pins.clone());
+            return Ok((pins, live));
+        }
+
+        // Fetch both sets in request order so each shared region is rebuilt once.
+        //
+        // positions   [ frontier pins | live pins ]
+        //                             ^ split
+        let mut positions: Vec<_> = F::nodes_to_pin(frontier).collect();
+        let split = positions.len();
+        positions.extend(F::nodes_to_pin(boundary));
+        let mut pins = self
+            .merkle
+            .get_nodes(&self.journal, &self.hasher, &positions)
+            .await?;
+        let live = pins.split_off(split);
+        Ok((pins, Some(live)))
+    }
+
     /// Prune items before `prune_loc`, capped at the journal's end. They stop being readable and
     /// provable, though the backing journal may keep some of them for blob alignment.
     ///
@@ -804,21 +833,20 @@ where
         // Recovery needs every operation from the frontier onward. The tree can no longer
         // rebuild pins below its live boundary, even if storage still holds those operations.
         let old = self.merkle.bounds().start;
-        if retained > recorded {
-            let frontier = retained.max(old);
-            let pins = self.pinned_nodes_at(frontier).await?;
-            self.frontier = self.frontier.set(frontier, pins).await?;
-        }
-
-        // Derive live pins before hiding their source operations. An aligned advance already
-        // recorded the same pins in the frontier.
         let boundary = prune_loc.min(self.size()).max(old);
-        if boundary > old {
-            let pins = if boundary == retained {
-                self.frontier.boundary().1
-            } else {
-                self.pinned_nodes_at(boundary).await?
-            };
+        let live_pins = if retained > recorded {
+            let frontier = retained.max(old);
+            let (pins, live) = self.prune_pins(frontier, boundary).await?;
+            self.frontier = self.frontier.set(frontier, pins).await?;
+            live
+        } else if boundary > old {
+            Some(self.pinned_nodes_at(boundary).await?)
+        } else {
+            None
+        };
+
+        // Install the live pins before hiding their source operations.
+        if let Some(pins) = live_pins {
             self.merkle.prune(boundary, pins);
             debug!(size = ?self.journal.bounds().end, ?prune_loc, ?boundary, "pruned inactive ops");
         }
@@ -3878,6 +3906,41 @@ mod tests {
                 prune_raises_boundary_in_memory::<mmb::Family>(context, resident_height)
             });
         }
+    }
+
+    #[rstest]
+    #[case::mmr(PhantomData::<mmr::Family>)]
+    #[case::mmb(PhantomData::<mmb::Family>)]
+    #[test_traced]
+    fn test_prune_fills_shared_region_once<F: Family + PartialEq>(#[case] _family: PhantomData<F>) {
+        deterministic::Runner::default().start(|context| async move {
+            // With seven operations per blob, pruning to 9 leaves the frontier at 7.
+            // Both sets of pins need nonresident nodes from the first 32 leaves.
+            let journal = create_journal_with_ops::<F>(context.child("prune"), "shared", 64).await;
+            let (journal, snapshot) = journal.snapshot().await.unwrap();
+
+            // Count only the prune's work, before the snapshot rebuilds either set of pins.
+            let (journal, boundary) = journal.prune(Location::new(9)).await.unwrap();
+            let metrics = context.encode();
+            assert!(
+                metrics.contains("\nprune_merkle_region_fills_total 1\n"),
+                "{metrics}"
+            );
+            assert!(
+                metrics.contains("\nprune_merkle_filled_leaves_total 32\n"),
+                "{metrics}"
+            );
+
+            // Each set must preserve the family's pin order at its own location.
+            let (frontier, pins) = journal.frontier.boundary();
+            assert_eq!(frontier, Location::new(7));
+            assert_eq!(boundary, Location::new(9));
+            assert_eq!(pins, snapshot.pinned_nodes_at(frontier).await.unwrap());
+            assert_eq!(
+                journal.pinned_nodes_at(boundary).await.unwrap(),
+                snapshot.pinned_nodes_at(boundary).await.unwrap()
+            );
+        });
     }
 
     /// A prune inside a blob and a later prune to the next blob's start each leave the Merkle
