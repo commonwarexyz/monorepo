@@ -109,15 +109,44 @@ where
         proof: LqcProof<S, H::Digest>,
         fact: Arc<SweepFact<H::Digest>>,
     ) {
-        // An L-QC no newer than the floor proves nothing marshal still orders, and its history
-        // can never connect above the base.
+        // Distinct quorums for the same leader can prove different prefix lengths.
+        // At the floor only a strict extension of the acknowledged cut can help.
         let durable = self.meta.durable();
         let floor_view = durable
             .floor
             .and_then(|floor| self.proofs.index().lqc(&floor))
             .map(|entry| entry.view);
-        if floor_view.is_some_and(|floor| proof.lqc().view() <= floor) {
-            return;
+        if let Some(floor) = floor_view {
+            let view = proof.lqc().view();
+            if view < floor || durable.floor == Some(proof.id()) {
+                return;
+            }
+            if view == floor {
+                let ack = &durable.ack;
+                if proof.lqc().leader().history() != durable.base || ack.history != durable.base {
+                    return;
+                }
+                let Ok(placed) = FinalSweep::placed(
+                    &ack.ordered,
+                    fact.tips(),
+                    fact.proposed(),
+                    fact.settled(),
+                    self.order.lanes(),
+                ) else {
+                    return;
+                };
+                let mut extends = false;
+                for ((height, prior), tip) in placed.iter().zip(&ack.emitted).zip(fact.tips()) {
+                    if *height < prior.height() || (tip.height() == prior.height() && tip != prior)
+                    {
+                        return;
+                    }
+                    extends |= *height > prior.height();
+                }
+                if !extends {
+                    return;
+                }
+            }
         }
         let id = proof.id();
         if self.proofs.insert_lqc(&proof) {

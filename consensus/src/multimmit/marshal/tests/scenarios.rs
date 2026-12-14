@@ -6,13 +6,14 @@ use crate::{
     multimmit::{
         marshal::{Error, OutputIndex},
         testing::metric_total,
-        types::{Activity, BlockRef},
+        types::{Activity, BlockRef, DigestedLeader, Extension, Position, VoteBody},
     },
     types::Height,
 };
 use commonware_cryptography::Sha256;
+use commonware_parallel::Sequential;
 use commonware_runtime::{Metrics as _, Runner as _, Spawner as _, Supervisor as _};
-use commonware_utils::NZU64;
+use commonware_utils::{NZU64, test_rng};
 use std::{
     sync::{
         Arc,
@@ -615,17 +616,6 @@ fn pruning_drops_old_blocks_but_keeps_the_floor_servable() {
                 progress.acknowledged.get() == expected.len() as u64
             })
             .await;
-        // The engine no longer verifies anything below the newest tips.
-        let mut reporter = mailbox.clone();
-        for tip in harness.script.tips.last().unwrap() {
-            let _ = crate::Reporter::report(
-                &mut reporter,
-                crate::multimmit::types::Activity::CertificateRecorded {
-                    certified: *tip,
-                    released: tip.height(),
-                },
-            );
-        }
         let second = (harness.script.views[0].ordered().len()
             + harness.script.views[1].ordered().len()) as u64;
         // Wait until the second view's cut entry is durable, then prune to it.
@@ -636,6 +626,21 @@ fn pruning_drops_old_blocks_but_keeps_the_floor_servable() {
                 break;
             }
             harness.settle(Duration::from_millis(10)).await;
+        }
+        // Publish the floor before custody releases authorize deletion.
+        mailbox.prune(OutputIndex::new(second)).await.unwrap();
+        let old = harness.script.views[0].blocks[0][0].reference();
+        assert!(mailbox.get_block(old).await.unwrap().is_some());
+        // The engine no longer verifies anything below the newest tips.
+        let mut reporter = mailbox.clone();
+        for tip in harness.script.tips.last().unwrap() {
+            let _ = crate::Reporter::report(
+                &mut reporter,
+                crate::multimmit::types::Activity::CertificateRecorded {
+                    certified: *tip,
+                    released: tip.height(),
+                },
+            );
         }
         // Wait for a missing block at a height that the prune will make unreachable.
         let mut other = Script::new(123);
@@ -705,6 +710,88 @@ fn pruning_drops_old_blocks_but_keeps_the_floor_servable() {
             numbered(expected.len() as u64, &expected[expected.len() - 1..])
         );
     });
+}
+
+#[test]
+fn a_stronger_same_view_certificate_extends_the_installed_prefix() {
+    for install in [false, true] {
+        runner(903).start(move |context| async move {
+            let mut harness = Harness::new(context, 903, 1).await;
+            harness.start(0).await;
+            harness.script.certify([2, 0]);
+            let node = harness.mailbox(0);
+            harness.script.stage(&node, 0).await;
+            let certified = &harness.script.views[0];
+            let leader = certified.lqc.leader().clone();
+            // Both L-QCs draw from the same six signatures. Only the stronger
+            // quorum includes four endorsements of the second position.
+            let votes = (0..6)
+                .map(|i| {
+                    let body = VoteBody::for_leader(
+                        DigestedLeader::new::<Sha256>(&leader),
+                        vec![Position::new(if i < 4 { 2 } else { 1 }), Position::new(0)],
+                        vec![Extension::empty(); CHAINS],
+                        harness.script.codec(),
+                    )
+                    .unwrap();
+                    harness.script.committee.signers[i].sign_vote(body).unwrap()
+                })
+                .collect::<Vec<_>>();
+            let make = |ids: [usize; 5]| {
+                let selected = ids.map(|i| votes[i].clone());
+                let proof = harness
+                    .script
+                    .committee
+                    .verifier
+                    .assemble_lqc::<_, Sha256, _>(
+                        &mut test_rng(),
+                        leader.clone(),
+                        &selected,
+                        &Sequential,
+                    )
+                    .unwrap();
+                assert!(
+                    harness
+                        .script
+                        .committee
+                        .verifier
+                        .verify_lqc::<_, Sha256, _>(&mut test_rng(), &proof, &Sequential)
+                        .is_some()
+                );
+                Certified {
+                    lqc: Arc::new(proof),
+                    history: certified.history.clone(),
+                    blocks: certified.blocks.clone(),
+                    payment: certified.payment.clone(),
+                }
+            };
+            let weak = make([0, 1, 2, 4, 5]);
+            let strong = make([0, 1, 2, 3, 4]);
+            if install {
+                let mut boundary = harness.script.tips[0].clone();
+                boundary[0] = certified.blocks[0][0].reference();
+                node.install_floor(weak.floor(boundary)).await.unwrap();
+            } else {
+                harness.script.prove_certified(&node, &weak);
+            }
+            harness
+                .wait_progress(0, |p| p.acknowledged.get() == 1)
+                .await;
+            harness.script.prove_certified(&node, &strong);
+            harness
+                .wait_progress(0, |p| p.acknowledged.get() == 2)
+                .await;
+            harness.script.prove_certified(&node, &weak);
+            harness.script.prove_certified(&node, &strong);
+            harness.settle(Duration::from_millis(100)).await;
+            let expected = harness.script.ordered();
+            let first = usize::from(install);
+            assert_eq!(
+                stream(&harness.applications[0].delivered()),
+                numbered(1 + first as u64, &expected[first..])
+            );
+        });
+    }
 }
 
 #[test]
