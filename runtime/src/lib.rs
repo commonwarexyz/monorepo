@@ -41,6 +41,7 @@ stability_scope!(ALPHA {
     pub mod conformance;
     pub mod deterministic;
     pub mod mocks;
+    pub mod simulated;
 });
 stability_scope!(ALPHA, cfg(not(target_arch = "wasm32")) {
     pub mod benchmarks;

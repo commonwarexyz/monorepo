@@ -2,7 +2,9 @@ use commonware_macros::stability_scope;
 
 stability_scope!(ALPHA {
     pub(crate) mod audited;
+    pub(crate) mod bandwidth;
     pub(crate) mod deterministic;
+    pub(crate) mod scheduler;
 });
 stability_scope!(BETA {
     pub(crate) mod metered;
