@@ -86,6 +86,7 @@ fn fuzz(input: FuzzInput) {
         };
         let mut store = Some(Ordinal::<_, FixedBytes<32>>::init(context.child("storage"), cfg.clone(), None).await.expect("failed to init ordinal"));
         let mut restarts = 0usize;
+        let mut boundary = 0u64;
 
         // Run operations
         let mut expected_data: HashMap<u64, FixedBytes<32>> = HashMap::new();
@@ -105,7 +106,9 @@ fn fuzz(input: FuzzInput) {
                                 .await
                                 .expect("failed to put value into store"),
                         );
-                        expected_data.entry(*index).or_insert(value);
+                        if *index >= boundary {
+                            expected_data.entry(*index).or_insert(value);
+                        }
                     }
                 }
 
@@ -184,11 +187,11 @@ fn fuzz(input: FuzzInput) {
 
                 OrdinalOperation::Prune { min } => {
                     if let Some(ordinal) = store.take() {
-                        let min_blob = *min / items_per_blob;
+                        boundary = boundary.max(*min);
                         store = Some(ordinal.prune(*min).await.expect("failed to prune store"));
-                        // Remove all data in pruned blobs from expected state
-                        expected_data.retain(|&index, _| index / items_per_blob >= min_blob);
-                        synced_data.retain(|&index, _| index / items_per_blob >= min_blob);
+                        // The caller commits only the live indices to its recovery bitmap.
+                        expected_data.retain(|&index, _| index >= boundary);
+                        synced_data.retain(|&index, _| index >= boundary);
                     }
                 }
 
@@ -212,7 +215,9 @@ fn fuzz(input: FuzzInput) {
                                 .put(index, value.clone())
                                 .await
                                 .expect("failed to put value into store");
-                            expected_data.entry(index).or_insert(value);
+                            if index >= boundary {
+                                expected_data.entry(index).or_insert(value);
+                            }
                         }
 
                         // Sync after batch operation to test persistence
@@ -240,7 +245,9 @@ fn fuzz(input: FuzzInput) {
                                 .put(index, value.clone())
                                 .await
                                 .expect("failed to put value into store");
-                            expected_data.entry(index).or_insert(value);
+                            if index >= boundary {
+                                expected_data.entry(index).or_insert(value);
+                            }
                         }
 
                         // Sync after large batch to test buffer flushing
@@ -269,6 +276,7 @@ fn fuzz(input: FuzzInput) {
                         match Ordinal::<_, FixedBytes<32>>::init(context.child("ordinal").with_attribute("instance", restarts), cfg.clone(), Some(bits)).await
                         {
                             Ok(new_ordinal) => {
+                                boundary = 0;
                                 restarts += 1;
                                 // Verify all synced data is still accessible
                                 for (&index, expected_value) in synced_data.iter() {

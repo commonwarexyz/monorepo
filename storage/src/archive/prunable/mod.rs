@@ -92,11 +92,10 @@
 //!
 //! # Pruning
 //!
-//! [Archive] supports pruning up to a minimum `index` using the `prune` method. After `prune` is
-//! called on a `section`, entries below the pruned `section` are gone: `get` returns `None`,
-//! and a `put` below the floor is satisfied without storing. The floor is not persisted. After a
-//! restart, a `put` below a previously pruned `section` is stored and readable until a later
-//! `prune` covers it.
+//! [Archive::prune] hides indices below the requested boundary from index, key and range
+//! queries. Puts below the boundary do nothing. The boundary never decreases and resets on
+//! restart. Only whole sections are deleted, so earlier entries in the first retained section
+//! can reappear. Complete index pages before its first surviving record leave the page cache.
 //!
 //! ## Index Cleanup
 //!
@@ -199,7 +198,7 @@ pub struct Config<T: Translator, C> {
     /// The [commonware_codec::Codec] configuration to use for the value stored in the archive.
     pub codec_config: C,
 
-    /// The number of items per section (the granularity of pruning).
+    /// The number of indices per section. Only complete sections are deleted.
     ///
     /// Fixed for the life of the archive's data. Records live in the section their index
     /// selects, and [Archive::init] fails with [crate::archive::Error::RecordCorrupted] when a
@@ -257,7 +256,7 @@ mod tests {
         },
     };
 
-    fn test_key(key: &str) -> FixedBytes<64> {
+    pub(super) fn test_key(key: &str) -> FixedBytes<64> {
         let mut buf = [0u8; 64];
         let key = key.as_bytes();
         assert!(key.len() <= buf.len());
@@ -271,7 +270,7 @@ mod tests {
     const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
     const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(10);
 
-    fn test_config<T: Translator>(
+    pub(super) fn test_config<T: Translator>(
         partition_prefix: &str,
         items_per_section: NonZeroU64,
         translator: T,
@@ -2561,7 +2560,6 @@ mod tests {
             archive = archive.prune(min).await.expect("Failed to prune");
 
             // Ensure all keys can be retrieved that haven't been pruned
-            let min = (min / items_per_section) * items_per_section;
             let mut removed = 0;
             for (key, (index, data)) in keys {
                 if index >= min {
@@ -2799,9 +2797,7 @@ mod tests {
             archive = archive.put(2, collision.clone(), &20).await.unwrap();
             assert!(archive.has(Identifier::Key(&collision)).await.unwrap());
 
-            // Pruned keys report absent. Pruning is section-granular
-            // (items_per_section = 2), so prune at a section boundary that
-            // drops indices 1 and 2 while retaining index 4.
+            // Drop both colliding keys and retain index 4.
             archive = archive.put(4, test_key("cccc"), &30).await.unwrap();
             let archive = archive.prune(4).await.unwrap();
             assert!(!archive.has(Identifier::Key(&key)).await.unwrap());
@@ -2945,9 +2941,9 @@ mod tests {
                     );
                 }
 
-                // Pruning within the retained section changes nothing.
+                // A partial prune immediately retires the hidden key.
                 archive = archive.prune(first + 1).await.expect("Failed to prune");
-                assert!(has_metric_value(&context.encode(), "keys_tracked", 16));
+                assert!(has_metric_value(&context.encode(), "keys_tracked", 15));
             }
 
             // Restart rebuilds the retained window, and pruning everything empties it.
@@ -2989,7 +2985,7 @@ mod tests {
             archive = archive.put(2, test_key("tail-pruned"), &20).await.unwrap();
             archive = archive.put_multi(1, test_key("same"), &60).await.unwrap();
             archive = archive.put_multi(5, test_key("same"), &61).await.unwrap();
-            archive = archive.prune(7).await.expect("Failed to prune");
+            archive = archive.prune(5).await.expect("Failed to prune");
 
             let expected = [
                 ("head-kept", Some(50)),

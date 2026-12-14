@@ -157,6 +157,7 @@ fn fuzz(data: FuzzInput) {
 
         // Keep a map of inserted items for verification
         let mut items = Vec::new();
+        let mut retained = Vec::new();
 
         // Track the oldest allowed index for pruning
         let mut oldest_allowed: Option<u64> = None;
@@ -183,6 +184,7 @@ fn fuzz(data: FuzzInput) {
 
                     // Only add if not already written (Archive doesn't allow overwrites)
                     if !below_floor && !written_indices.contains(index) {
+                        retained.push((*index, key_data, *value_data));
                         items.push((*index, key_data, *value_data));
                         written_indices.insert(*index);
                     }
@@ -209,6 +211,7 @@ fn fuzz(data: FuzzInput) {
                         .expect("put_multi failed");
                     let below_floor = oldest_allowed.is_some_and(|min| index < min);
                     if !below_floor {
+                        retained.push((index, key_data, value_data));
                         items.push((index, key_data, value_data));
                         written_indices.insert(index);
                     }
@@ -242,22 +245,12 @@ fn fuzz(data: FuzzInput) {
                 }
 
                 ArchiveOperation::Prune(min) => {
-                    let min = min - min % cfg.items_per_section.get();
-                    archive = archive.prune(min).await.expect("prune failed");
-                    match oldest_allowed {
-                        None => {
-                            oldest_allowed = Some(min);
-                            items.retain(|(i, _, _)| *i >= min);
-                            written_indices.retain(|i| *i >= min);
-                        }
-                        Some(already_pruned) => {
-                            if min > already_pruned {
-                                oldest_allowed = Some(min);
-                                items.retain(|(i, _, _)| *i >= min);
-                                written_indices.retain(|i| *i >= min);
-                            }
-                        }
-                    }
+                    archive = archive.prune(*min).await.expect("prune failed");
+                    oldest_allowed = Some(oldest_allowed.unwrap_or(0).max(*min));
+                    items.retain(|(i, _, _)| i >= min);
+                    written_indices.retain(|i| i >= min);
+                    let section = min - min % items_per_section;
+                    retained.retain(|(i, _, _)| *i >= section);
                 }
 
                 ArchiveOperation::Sync => {
@@ -292,6 +285,8 @@ fn fuzz(data: FuzzInput) {
             items.iter().map(|(index, _, _)| *index).collect();
         assert_eq!(modeled_indices, written_indices, "written-index model drifted");
 
+        // Reopen restores the physical section, including its hidden prefix.
+        let items = retained;
         drop(archive);
         let archive = Archive::<_, _, Key, Value>::init(context.child("storage"), cfg)
             .await

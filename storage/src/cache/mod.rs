@@ -1,30 +1,15 @@
 //! A prunable cache for ordered data with index-based lookups.
 //!
-//! Data is stored in [crate::journal::segmented::variable::Journal] (an append-only log) and the location of
-//! written data is tracked in-memory by index to enable **single-read lookups** for cached data.
-//!
-//! Unlike [crate::archive::Archive], the [Cache] is optimized for simplicity and does
-//! not support key-based lookups (only index-based access is provided). This makes it ideal for
-//! caching sequential data where you know the exact index of the item you want to retrieve.
-//!
-//! # Memory Overhead
-//!
-//! [Cache] maintains a single in-memory map to track the location of each index item. The memory
-//! used to track each item is `8 + 4 + 4` bytes (where `8` is the index, `4` is the offset, and
-//! `4` is the length). This results in approximately `16` bytes of memory overhead per cached item.
+//! A [crate::journal::segmented::variable::Journal] stores frames in append order. The in-memory
+//! index maps each logical index to its frame's byte range in the section. Each map entry
+//! holds three 64-bit integers (index, start and end) plus the map's bookkeeping.
 //!
 //! # Pruning
 //!
-//! [Cache] supports pruning up to a minimum `index` using the `prune` method. After pruning,
-//! `get` on a pruned index returns `None`, `prune` below the floor is a no-op, and `put` below
-//! the floor is satisfied without storing. The pruning granularity is determined by
-//! `items_per_blob` in the configuration.
-//!
-//! # Single Operation Reads
-//!
-//! To enable single operation reads (i.e. reading all of an item in a single call to
-//! [commonware_runtime::Blob]), [Cache] stores the length of each item in its in-memory index.
-//! This ensures that reading a cached item requires only one disk operation.
+//! [Cache::prune] hides indices below the requested boundary and ignores subsequent puts there.
+//! The boundary never decreases. Only whole sections are deleted, so reopening can expose earlier
+//! items in the first retained section. Within that section, complete pages before the first
+//! surviving frame leave the page cache even when indices arrived out of order.
 //!
 //! # Compression
 //!
@@ -96,7 +81,7 @@ pub struct Config<C> {
     /// The [commonware_codec::Codec] configuration to use for the value stored in the cache.
     pub codec_config: C,
 
-    /// The number of items per section (the granularity of pruning).
+    /// The number of indices per section. Only complete sections are deleted.
     pub items_per_blob: NonZeroU64,
 
     /// The amount of bytes that can be buffered in a section before being written to a
@@ -323,7 +308,6 @@ mod tests {
             cache = cache.prune(min).await.expect("Failed to prune");
 
             // Ensure all items can be retrieved that haven't been pruned
-            let min = (min / items_per_blob) * items_per_blob;
             let mut removed = 0;
             for (index, data) in items {
                 if index >= min {

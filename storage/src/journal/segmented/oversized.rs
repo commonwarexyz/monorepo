@@ -860,7 +860,8 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         Ok(journal)
     }
 
-    /// Prune both journals. Returns true if any sections were pruned.
+    /// Reject sections below `min` in both journals until restart, even if none exist yet.
+    /// The floor never decreases. Returns true only when a section was removed.
     ///
     /// Prunes index first, then glob. This order ensures crash safety:
     /// - If crash after index prune but before glob: orphan data in glob (acceptable)
@@ -888,6 +889,11 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         let value_pruned;
         (self.values, value_pruned) = self.values.prune(min).await?;
         Ok((self, index_pruned || value_pruned))
+    }
+
+    /// Only index records use the page cache. Values live in an uncached glob.
+    pub(crate) fn prune_prefix(&self, section: u64, position: u64) -> Result<(), Error> {
+        self.index.prune_prefix(section, position)
     }
 
     /// Get index size for checkpoint.
@@ -1047,27 +1053,18 @@ impl<E: Context, I: Record, V: CodecShared> Recovery<E, I, V> {
         if self.in_progress || self.interrupted || self.validation.failed {
             return Err(Error::ReplayFailed);
         }
-        let mut journal = Pending {
-            index: self.index.finish().await?,
-            values: self.values,
-        };
-
-        // Apply each section's first invalid position to the index only after replay releases the
-        // index journal. Each truncation is durable before the alignment truncates the values past
-        // it, and the exact retained lengths are then published as the next marker generation.
-        let chunk_size = FixedJournal::<E, I>::CHUNK_SIZE as u64;
-        for (section, items) in self.validation.truncations {
-            let index_size = items.checked_mul(chunk_size).ok_or(Error::OffsetOverflow)?;
-            journal.index = journal
+        // Publish the index only after every invalid value's index suffix is durably gone.
+        Pending {
+            index: self
                 .index
-                .truncate_pending_section(section, index_size)
-                .await?;
+                .finish_with_truncations(self.validation.truncations)
+                .await?,
+            values: self.values,
         }
-        journal
-            .align_values_to_index()
-            .await?
-            .reconcile_markers(self.tracking)
-            .await
+        .align_values_to_index()
+        .await?
+        .reconcile_markers(self.tracking)
+        .await
     }
 }
 
