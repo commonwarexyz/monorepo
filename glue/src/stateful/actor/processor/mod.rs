@@ -35,14 +35,14 @@ use commonware_consensus::{
     },
     types::{Height, Round},
 };
-use commonware_cryptography::{Digested, Digestible, certificate::Scheme};
+use commonware_cryptography::{Digested, Digestible, certificate::Verifier as CertificateVerifier};
 use commonware_macros::select;
 use commonware_parallel::Strategy;
 use commonware_runtime::{
     Clock, Supervisor,
     telemetry::metrics::{GaugeExt, histogram::Timer},
 };
-use commonware_utils::{Widen, channel::fallible::OneshotExt, sync::Mutex};
+use commonware_utils::{Array, Widen, channel::fallible::OneshotExt, sync::Mutex};
 use futures::{
     FutureExt as _,
     future::{BoxFuture, Shared, WeakShared},
@@ -272,11 +272,15 @@ impl<T> Prune<T> {
     ///
     /// The caller must ensure a completed database barrier covers `barrier_height` and that no
     /// database barrier is active.
-    pub(super) async fn run<E, DBs, S, V>(self, databases: &DBs, marshal: &MarshalMailbox<S, V>)
-    where
+    pub(super) async fn run<E, DBs, S, V, N>(
+        self,
+        databases: &DBs,
+        marshal: &MarshalMailbox<S, V, N>,
+    ) where
         DBs: DatabaseSet<E, SyncTargets = T>,
-        S: Scheme,
+        S: CertificateVerifier,
         V: MarshalVariant,
+        N: Array,
     {
         databases.prune(&self.qmdb_target).await;
         marshal.prune(self.marshal_height);
@@ -1514,7 +1518,7 @@ mod tests {
     }
 
     impl Application<deterministic::Context> for ExecutionApp {
-        type SigningScheme = MockScheme<ed25519::PublicKey>;
+        type Verifier = MockScheme<ed25519::PublicKey>;
         type Context = TestContext;
         type Block = Block;
         type Databases = DbSet<deterministic::Context>;

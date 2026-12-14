@@ -964,6 +964,17 @@ impl<K: Ord + Clone, V: Clone + Eq + Hash, const N: usize> TryFrom<&[(K, V); N]>
     }
 }
 
+impl<K: Clone> From<Set<K>> for BiMap<K, K> {
+    /// Pairs each element of `set` with a clone of itself, reusing the set's sorted unique
+    /// order without sorting or hashing.
+    fn from(set: Set<K>) -> Self {
+        let values = set.0.clone();
+        Self {
+            inner: Map { keys: set, values },
+        }
+    }
+}
+
 impl<K, V> From<BiMap<K, V>> for Vec<(K, V)> {
     fn from(wrapped: BiMap<K, V>) -> Self {
         wrapped.inner.into()
@@ -1469,6 +1480,19 @@ mod test {
         let map = result.unwrap();
         assert_eq!(map.keys().iter().copied().collect::<Vec<_>>(), keys);
         assert_eq!(map.values(), values.as_slice());
+    }
+
+    #[test]
+    fn test_bimap_from_set() {
+        let empty: BiMap<u8, u8> = BiMap::from(Set::default());
+        assert!(empty.is_empty());
+
+        let set = Set::try_from([3u8, 1, 2]).unwrap();
+        let bimap = BiMap::from(set.clone());
+        assert_eq!(bimap.keys(), &set);
+        assert_eq!(bimap.values(), &[1, 2, 3]);
+        assert_eq!(bimap.get_value(&2), Some(&2));
+        assert_eq!(bimap.get_key(&3), Some(&3));
     }
 
     #[cfg(feature = "arbitrary")]

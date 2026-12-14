@@ -62,19 +62,24 @@ runs:
         echo "CARGO_NET_RETRY=30" >> "$GITHUB_ENV"
         echo "CARGO_HTTP_MULTIPLEXING=false" >> "$GITHUB_ENV"
 
-    # Use lld to avoid branch relocation overflows in large ARM64 test binaries. The runner image
-    # ships lld with each clang, so the lld package is installed only when clang cannot find the
-    # linker.
-    - name: Configure ARM64 linker
-      if: runner.os == 'Linux' && runner.arch == 'ARM64'
+    # Compress DWARF debug sections with zlib on Linux to shrink test binaries and reduce kache
+    # and archive I/O while keeping file:line in std::backtrace. On ARM64, also use lld to avoid
+    # branch relocation overflows in large test binaries (x86_64 rustc already defaults to
+    # rust-lld).
+    - name: Configure Linux linker
+      if: runner.os == 'Linux' && (runner.arch == 'ARM64' || inputs.rust-cache-enabled == 'true')
       shell: bash
       run: |
-        if ! clang -fuse-ld=lld -Wl,--version; then
-          sudo apt-get update
-          sudo apt-get install -y lld
+        if [ "${{ runner.arch }}" = "ARM64" ]; then
+          if ! clang -fuse-ld=lld -Wl,--version; then
+            sudo apt-get update
+            sudo apt-get install -y lld
+          fi
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--compress-debug-sections=zlib --cfg commonware_stability_WIP" >> "$GITHUB_ENV"
+        else
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-Wl,--compress-debug-sections=zlib --cfg commonware_stability_WIP" >> "$GITHUB_ENV"
         fi
-        echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
-        echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld --cfg commonware_stability_WIP" >> "$GITHUB_ENV"
 
     # Use /mnt for Cargo builds on Linux (has ~70GB vs ~14GB on /)
     - name: Relocate Cargo directories to /mnt on Linux
@@ -229,11 +234,12 @@ runs:
         # key in the remote first, which takes over a minute, so the shim skips it.
         printf '#!/bin/sh\nif [ "$1" = sync ] && [ "$2" = --push ]; then exit 0; fi\nexec env -u GITHUB_ACTIONS "%s" "$@"\n' "$real" >"$shim/kache"
         chmod +x "$shim/kache"
-        "$shim/kache" daemon stop >/dev/null
-        "$shim/kache" daemon start >/dev/null
-        # Later steps, and the action's post step, run kache through the shim.
+        # Register the shim before restarting the daemon so the action's post step still skips
+        # `kache sync --push` if the restart fails under continue-on-error.
         echo "$shim" >> "$GITHUB_PATH"
         echo "RUSTC_WRAPPER=$shim/kache" >> "$GITHUB_ENV"
+        "$shim/kache" daemon stop >/dev/null
+        "$shim/kache" daemon start >/dev/null
         mode="$("$shim/kache" doctor --json 2>/dev/null | jq -r '.checks[]? | select(.label == "Remote writes") | .detail')"
         echo "Remote writes: $mode"
         if [ "$mode" != "read-write" ]; then

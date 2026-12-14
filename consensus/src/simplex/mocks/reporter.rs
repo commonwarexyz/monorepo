@@ -16,7 +16,7 @@ use commonware_actor::Feedback;
 use commonware_codec::{Decode, DecodeExt, Encode};
 use commonware_cryptography::{
     Digest,
-    certificate::{Scheme, Verifier},
+    certificate::{Roster, Scheme},
 };
 use commonware_parallel::Sequential;
 use commonware_utils::{
@@ -33,31 +33,31 @@ use std::{
 
 // Records which validators have participated in a given view/payload pair.
 type Participation<P, D> = HashMap<View, HashMap<D, HashSet<P>>>;
-type Faults<S, D> = HashMap<<S as Verifier>::PublicKey, HashMap<View, HashSet<Activity<S, D>>>>;
+type Faults<S, D> = HashMap<<S as Roster>::Name, HashMap<View, HashSet<Activity<S, D>>>>;
 type Finalizations<S, D> = HashMap<View, (Finalization<S, D>, usize)>;
 
 /// Reporter configuration used in tests.
 #[derive(Clone, Debug)]
 pub struct Config<S: Scheme, L: elector::Config<S>> {
-    pub participants: Set<S::PublicKey>,
+    pub participants: Set<S::Name>,
     pub scheme: S,
     pub elector: L,
 }
 
 pub struct Reporter<E: CryptoRng, S: Scheme, L: elector::Config<S>, D: Digest> {
     context: Arc<Mutex<E>>,
-    pub participants: Set<S::PublicKey>,
+    pub participants: Set<S::Name>,
     scheme: S,
     elector: L::Elector,
 
-    pub leaders: Arc<Mutex<HashMap<View, S::PublicKey>>>,
+    pub leaders: Arc<Mutex<HashMap<View, S::Name>>>,
     pub certified: Arc<Mutex<HashSet<View>>>,
-    pub notarizes: Arc<Mutex<Participation<S::PublicKey, D>>>,
+    pub notarizes: Arc<Mutex<Participation<S::Name, D>>>,
     pub notarizations: Arc<Mutex<HashMap<View, Notarization<S, D>>>>,
     pub certifications: Arc<Mutex<HashMap<View, Notarization<S, D>>>>,
-    pub nullifies: Arc<Mutex<HashMap<View, HashSet<S::PublicKey>>>>,
+    pub nullifies: Arc<Mutex<HashMap<View, HashSet<S::Name>>>>,
     pub nullifications: Arc<Mutex<HashMap<View, Nullification<S>>>>,
-    pub finalizes: Arc<Mutex<Participation<S::PublicKey, D>>>,
+    pub finalizes: Arc<Mutex<Participation<S::Name, D>>>,
     pub finalizations: Arc<Mutex<Finalizations<S, D>>>,
     pub faults: Arc<Mutex<Faults<S, D>>>,
     pub invalid_votes: Arc<Mutex<usize>>,
@@ -178,14 +178,14 @@ where
                 }
                 let encoded = notarize.encode();
                 Notarize::<S, D>::decode(encoded).unwrap();
-                let public_key = self.participants.key(notarize.signer()).unwrap().clone();
+                let name = self.participants.key(notarize.signer()).unwrap().clone();
                 self.notarizes
                     .lock()
                     .entry(notarize.view())
                     .or_default()
                     .entry(notarize.proposal.payload)
                     .or_default()
-                    .insert(public_key);
+                    .insert(name);
             }
             Activity::Notarization(notarization) | Activity::Certification(notarization) => {
                 // Verify notarization
@@ -223,12 +223,12 @@ where
                 }
                 let encoded = nullify.encode();
                 Nullify::<S>::decode(encoded).unwrap();
-                let public_key = self.participants.key(nullify.signer()).unwrap().clone();
+                let name = self.participants.key(nullify.signer()).unwrap().clone();
                 self.nullifies
                     .lock()
                     .entry(nullify.view())
                     .or_default()
-                    .insert(public_key);
+                    .insert(name);
             }
             Activity::Nullification(nullification) => {
                 // Verify nullification
@@ -265,14 +265,14 @@ where
                 }
                 let encoded = finalize.encode();
                 Finalize::<S, D>::decode(encoded).unwrap();
-                let public_key = self.participants.key(finalize.signer()).unwrap().clone();
+                let name = self.participants.key(finalize.signer()).unwrap().clone();
                 self.finalizes
                     .lock()
                     .entry(finalize.view())
                     .or_default()
                     .entry(finalize.proposal.payload)
                     .or_default()
-                    .insert(public_key);
+                    .insert(name);
             }
             Activity::Finalization(finalization) => {
                 // Verify finalization
@@ -316,10 +316,10 @@ where
                 }
                 let encoded = conflicting.encode();
                 ConflictingNotarize::<S, D>::decode(encoded).unwrap();
-                let public_key = self.participants.key(conflicting.signer()).unwrap().clone();
+                let name = self.participants.key(conflicting.signer()).unwrap().clone();
                 self.faults
                     .lock()
-                    .entry(public_key)
+                    .entry(name)
                     .or_default()
                     .entry(view)
                     .or_default()
@@ -333,10 +333,10 @@ where
                 }
                 let encoded = conflicting.encode();
                 ConflictingFinalize::<S, D>::decode(encoded).unwrap();
-                let public_key = self.participants.key(conflicting.signer()).unwrap().clone();
+                let name = self.participants.key(conflicting.signer()).unwrap().clone();
                 self.faults
                     .lock()
-                    .entry(public_key)
+                    .entry(name)
                     .or_default()
                     .entry(view)
                     .or_default()
@@ -350,10 +350,10 @@ where
                 }
                 let encoded = conflicting.encode();
                 NullifyFinalize::<S, D>::decode(encoded).unwrap();
-                let public_key = self.participants.key(conflicting.signer()).unwrap().clone();
+                let name = self.participants.key(conflicting.signer()).unwrap().clone();
                 self.faults
                     .lock()
-                    .entry(public_key)
+                    .entry(name)
                     .or_default()
                     .entry(view)
                     .or_default()

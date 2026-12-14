@@ -1,4 +1,4 @@
-//! Emulation of the AArch64 NEON and SHA2 instruction profile.
+//! Emulation of the AArch64 NEON instruction profile.
 
 use crate::Neon;
 
@@ -9,6 +9,7 @@ use crate::Neon;
 pub struct EmulatedNeon;
 
 super::common::impl_common!(EmulatedNeon, 16, 8, 4, 2, neon);
+super::common::impl_clmul!(EmulatedNeon);
 
 impl Neon for EmulatedNeon {
     #[inline]

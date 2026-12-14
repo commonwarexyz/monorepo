@@ -4,8 +4,8 @@
 //!
 //! [`UnmerkleizedBatch`] accumulates mutations (appends and overwrites) against a parent
 //! [`MerkleizedBatch`]. Calling [`UnmerkleizedBatch::merkleize`] computes dirty Merkle nodes and
-//! produces a new [`MerkleizedBatch`]. Batches can be stacked to arbitrary depth
-//! via `Arc`-backed parent pointers, so multiple forks can coexist on the same parent.
+//! produces a new [`MerkleizedBatch`]. Multiple forks can share the same parent's records
+//! through `Arc`s.
 //!
 //! # Lifecycle
 //!
@@ -46,18 +46,20 @@
 //! Each retained record carries the size and peaks before its changes, which are also those
 //! after the record before it. [`Mem::apply_batch`] compares the structure with them to replay
 //! only the records that follow its state, and merkleize compares the base with them to find the
-//! records it has committed. A chain whose overwrites return it to an earlier state reaches the
-//! same size and peaks twice. Both then take the earliest state that matches, so a batch never
-//! leaves out a record its base has not committed.
+//! records it has committed. Both use the earliest matching state so the batch can still be
+//! applied after any intervening prefix of the chain.
 //!
 //! An [`UnmerkleizedBatch`] holds its parent as a strong `Arc`. A [`MerkleizedBatch`] holds
 //! the retained records and no reference to its parent.
 //!
-//! In a pipelining pattern (build next batch from prev, apply prev, repeat), each batch
-//! holds at most one ancestor batch (its immediate parent's data, as an `Arc` ref).
-//! When that batch is applied and dropped, the ancestor data is freed. Memory per
-//! batch is O(batch size), never growing with chain depth. A chain that is never applied
-//! retains one record per ancestor.
+//! In an append-only pipeline that builds each child and then applies its parent, each
+//! batch retains at most its immediate parent's record. A chain that is never applied
+//! retains one record per nonempty ancestor.
+//!
+//! Overwrites can return the tree to an earlier size and set of peaks, for example when a
+//! batch rewrites a leaf with its existing value. Matching the earliest occurrence can then
+//! make memory and replay work per batch grow linearly with chain depth, even when every
+//! batch is applied and its handle dropped.
 //!
 //! [`MerkleizedBatch::get_node`] resolves positions stored in the batch chain only.
 //! For positions in the committed structure, callers fall through to [`Mem::get_node`]

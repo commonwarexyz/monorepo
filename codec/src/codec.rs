@@ -106,18 +106,12 @@ impl<T: FixedSize> EncodeSize for T {
     }
 
     #[inline]
-    fn encode_size_slice(values: &[Self]) -> usize
-    where
-        Self: Sized,
-    {
+    fn encode_size_slice(values: &[Self]) -> usize {
         Self::SIZE * values.len()
     }
 
     #[inline]
-    fn encode_inline_size_slice(values: &[Self]) -> usize
-    where
-        Self: Sized,
-    {
+    fn encode_inline_size_slice(values: &[Self]) -> usize {
         Self::encode_size_slice(values)
     }
 }

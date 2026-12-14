@@ -7,33 +7,32 @@ use super::{
 use crate::{Operation, Simd};
 use core::arch::x86_64::*;
 
-/// Native x86-64-v3 execution token with 32 byte, 16 u16, eight u32, and four u64 lanes.
+/// Native x86-64-v3 execution token for 256-bit AVX2 vectors.
 ///
-/// Implements only the common [`Simd`] instructions, with 256-bit AVX2 vectors, and has
-/// no instruction profile. [`Simd::execute`] runs [`Operation::portable`] within an AVX2
-/// target-feature scope.
-///
-/// Construction checks AVX2 alone among the x86-64-v3 features. AVX2 implies the SSE
-/// levels the fixed four-word instructions use. Copies preserve the feature guarantee.
-/// No CPU vendor or model is required.
+/// This backend implements only the common [`Simd`] instructions. [`Simd::execute`]
+/// runs [`Operation::portable`] with 32 byte lanes, 16 `u16` lanes, eight `u32` lanes,
+/// or four `u64` lanes.
 #[derive(Clone, Copy, Debug)]
 pub struct NativeX86V3(());
 
 impl NativeX86V3 {
-    /// Returns a token if AVX2 is available.
+    /// Returns a token if AVX2, SSE4.2, and PCLMULQDQ are available.
     ///
     /// With `std`, checks the current CPU and operating system's vector support.
-    /// Without `std`, requires AVX2 to be enabled at compile time.
+    /// Without `std`, requires AVX2 and PCLMULQDQ at compile time. Rust enables
+    /// SSE4.2 with AVX2.
     pub fn new() -> Option<Self> {
         #[cfg(feature = "std")]
-        let supported = std::arch::is_x86_feature_detected!("avx2");
+        let supported = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("sse4.2")
+            && std::arch::is_x86_feature_detected!("pclmulqdq");
         #[cfg(not(feature = "std"))]
-        let supported = cfg!(target_feature = "avx2");
+        let supported = cfg!(target_feature = "avx2") && cfg!(target_feature = "pclmulqdq");
         supported.then_some(Self(()))
     }
 
     #[inline]
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,pclmulqdq")]
     unsafe fn execute_x86_v3<O: Operation<Self>>(self, operation: O) -> O::Output {
         operation.portable(self)
     }
@@ -42,6 +41,8 @@ impl NativeX86V3 {
 const _: () = crate::core::assert_lane_relation::<NativeX86V3>();
 
 impl Simd for NativeX86V3 {
+    impl_polynomial!();
+
     type U32x4 = __m128i;
 
     #[inline]
