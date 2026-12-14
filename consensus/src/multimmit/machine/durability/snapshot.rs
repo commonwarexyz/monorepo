@@ -5,15 +5,13 @@ use super::SignEffect;
 use super::{
     Cursor, DurableState, EffectId, OutboxEntry, ReplayError, SignRequest, TransitionReason,
 };
-#[cfg(test)]
-use crate::multimmit::types::ArtifactId;
 use crate::{
     Epochable, Viewable,
     multimmit::{
         config::{Profile, Role},
         machine::view::{ViewSlotSnapshot, ViewStance, ViewTransition},
         scheme::Scheme,
-        types::{Artifact, ArtifactKind, BlockRef},
+        types::{Artifact, ArtifactId, ArtifactKind, BlockRef},
     },
     types::{Epoch, Height, View},
 };
@@ -76,7 +74,6 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
     }
 
     /// Returns locally created artifacts retained independently of publication lifetime.
-    #[cfg(test)]
     pub(crate) const fn local_artifacts(&self) -> &BTreeMap<ArtifactId<D>, Arc<Artifact<S, D>>> {
         &self.state.local
     }

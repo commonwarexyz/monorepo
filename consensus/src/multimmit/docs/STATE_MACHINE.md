@@ -133,7 +133,11 @@ vote signs the ordered reports themselves. The tally retains them in signer orde
    view slots. The local preference determines a proposal only in the absence of an
    in-epoch anchor. A continuing leader copies its parent's choice. Unknown candidates
    fail admission before the normal and V-QC-triggered routes. Acquire missing data
-   outside the engine and reopen the same partition with the expanded set.
+   outside the engine on an authenticated `Activity::CandidateRequired` and reopen the
+   same partition. Prioritize quorum references. Keep at most one committee's worth
+   of candidates in memory. Verify a candidate before expanding the set.
+   Closing reports sign the leader's predecessor ID, so a nonempty suffix is checked
+   against that candidate even at a validator that preferred a different log.
 3. A successor L-QC selects the log. Marshal finishes the frozen prefix, then
    `marshal::handoff::Handoff` stores the two native proofs before delivering the tail.
    The application acknowledges each exact item after durable application, including an end
@@ -152,14 +156,18 @@ vote signs the ordered reports themselves. The tally retains them in signer orde
    native segment using the selected bases. Its public index adds the historical
    contribution of departed chains to the local height sum. An epoch index routes reads of
    old proofs to the original verifier, including after two switches back to the same suite.
-   Before that segment opens, successor consensus can finalize empty views. Marshal can
-   reconstruct their records from the inherited tips up to its record backlog limit.
-   It inserts the run only if the last hash matches the missing history commitment.
-   Longer gaps and records that change tips follow the ordinary peer retrieval path.
+   The successor segment seeds its one opening record from the authenticated genesis.
+   A V-QC that still has the inherited tips and opening commitment contributes no
+   further link. This remains true even if a leader proposed unsupported payloads.
+   Likewise all closing descendants keep the same history commitment. Different
+   sets of closing proofs therefore produce the same application boundaries.
 
 A continuing producer re-offers retained ordinary headers before building new payloads.
 The signed availability envelope names the voting epoch, active slot and original header.
-Application custody checks the original producer signature and chain identity. The voter
+The producer transfers `Sealed::signed_blocks` alongside the application bodies.
+Before acknowledging custody the application looks up the original envelope by
+block digest and calls `Epochs::verify_carried` to check its signature and lineage.
+The active Marshal stores the original body under the current epoch and slot. The voter
 can reaffirm only its prior choice at each height and must establish a current path for
 each higher choice. Carried blocks enter proposals by current DA certificate so the
 hash-only portions of proposals and extensions reconstruct only native headers.

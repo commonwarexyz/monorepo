@@ -657,7 +657,9 @@ where
     match parent {
         ProposalParent::Genesis => block.predecessor().map_or_else(
             || !protocol.codec_config().successor && block.parent() == protocol.genesis().vqc(),
-            |id| block.parent() == id && protocol.candidate(id).is_some(),
+            // Old opening proposals can outlive a losing candidate. The
+            // live proposal path separately requires its acquired parent.
+            |id| protocol.codec_config().successor && block.parent() == id,
         ),
         ProposalParent::Exact(parent) => {
             block.parent() != protocol.genesis().vqc()

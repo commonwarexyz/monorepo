@@ -20,7 +20,7 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_codec::{Decode, DecodeExt, Encode, ReadExt};
-use commonware_cryptography::{Digest, Hasher, certificate::indexed::Index};
+use commonware_cryptography::{Digest, Hasher};
 use commonware_parallel::Strategy;
 use commonware_storage::Context;
 use futures::future::BoxFuture;
@@ -83,23 +83,32 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Source<H::Digest> for Mailbox<H, S, B> {
 
 /// Archive operations dispatch once per historical read. Keep all cryptographic
 /// operations, including nested evidence verification, on the native type.
-trait Reader<H: Hasher, R, T>: Send + Sync {
+trait Reader<H: Hasher, T>: Send + Sync {
     fn protocol(&self) -> &Protocol<H::Digest>;
     fn activate(&mut self, active: Protocol<H::Digest>);
-    fn read(&self, bytes: Bytes, rng: &mut R, strategy: &T) -> Result<Proof<H::Digest>, Error>;
+    fn read(
+        &self,
+        bytes: Bytes,
+        rng: &mut dyn CryptoRng,
+        strategy: &T,
+    ) -> Result<Proof<H::Digest>, Error>;
     fn close(
         &self,
         bytes: Bytes,
         ancestors: &BTreeMap<BlockRef<H::Digest>, TransactionBlockHeader<H::Digest>>,
-        rng: &mut R,
+        rng: &mut dyn CryptoRng,
         strategy: &T,
     ) -> Result<Arc<Candidate<H::Digest>>, Error>;
-    fn select(&self, bytes: Bytes, rng: &mut R, strategy: &T)
-    -> Result<Selected<H::Digest>, Error>;
+    fn select(
+        &self,
+        bytes: Bytes,
+        rng: &mut dyn CryptoRng,
+        strategy: &T,
+    ) -> Result<Selected<H::Digest>, Error>;
     fn producer(
         &self,
         bytes: Bytes,
-        rng: &mut R,
+        rng: &mut dyn CryptoRng,
         strategy: &T,
     ) -> Result<TransactionBlockHeader<H::Digest>, Error>;
 }
@@ -115,7 +124,7 @@ impl<S: Scheme, D: Digest> Native<S, D> {
     }
 }
 
-impl<H: Hasher, R: CryptoRng, T: Strategy, S: Scheme> Reader<H, R, T> for Native<S, H::Digest> {
+impl<H: Hasher, T: Strategy, S: Scheme> Reader<H, T> for Native<S, H::Digest> {
     fn protocol(&self) -> &Protocol<H::Digest> {
         &self.protocol
     }
@@ -128,11 +137,16 @@ impl<H: Hasher, R: CryptoRng, T: Strategy, S: Scheme> Reader<H, R, T> for Native
         self.protocol = active;
     }
 
-    fn read(&self, bytes: Bytes, rng: &mut R, strategy: &T) -> Result<Proof<H::Digest>, Error> {
+    fn read(
+        &self,
+        bytes: Bytes,
+        mut rng: &mut dyn CryptoRng,
+        strategy: &T,
+    ) -> Result<Proof<H::Digest>, Error> {
         let proof = self.decode(bytes.clone())?;
         let id = self
             .scheme
-            .verify_standalone_lqc::<H>(rng, &proof, strategy)
+            .verify_standalone_lqc::<H>(&mut rng, &proof, strategy)
             .ok_or(Error::Proof)?;
         if proof.leader().predecessor() != self.protocol.predecessor() {
             return Err(Error::Conflict);
@@ -148,7 +162,7 @@ impl<H: Hasher, R: CryptoRng, T: Strategy, S: Scheme> Reader<H, R, T> for Native
         &self,
         bytes: Bytes,
         ancestors: &BTreeMap<BlockRef<H::Digest>, TransactionBlockHeader<H::Digest>>,
-        rng: &mut R,
+        mut rng: &mut dyn CryptoRng,
         strategy: &T,
     ) -> Result<Arc<Candidate<H::Digest>>, Error> {
         Candidate::verify::<H, S>(
@@ -156,7 +170,7 @@ impl<H: Hasher, R: CryptoRng, T: Strategy, S: Scheme> Reader<H, R, T> for Native
             &self.scheme,
             &self.decode(bytes)?,
             ancestors,
-            rng,
+            &mut rng,
             strategy,
         )
     }
@@ -164,14 +178,14 @@ impl<H: Hasher, R: CryptoRng, T: Strategy, S: Scheme> Reader<H, R, T> for Native
     fn select(
         &self,
         bytes: Bytes,
-        rng: &mut R,
+        mut rng: &mut dyn CryptoRng,
         strategy: &T,
     ) -> Result<Selected<H::Digest>, Error> {
         Selected::verify::<H, S>(
             &self.protocol,
             &self.scheme,
             &self.decode(bytes)?,
-            rng,
+            &mut rng,
             strategy,
         )
     }
@@ -179,14 +193,16 @@ impl<H: Hasher, R: CryptoRng, T: Strategy, S: Scheme> Reader<H, R, T> for Native
     fn producer(
         &self,
         bytes: Bytes,
-        rng: &mut R,
+        mut rng: &mut dyn CryptoRng,
         strategy: &T,
     ) -> Result<TransactionBlockHeader<H::Digest>, Error> {
         let block =
             SignedTransactionBlock::<S, H::Digest>::decode(bytes).map_err(|_| Error::Proof)?;
         if block.header().context().origin().is_some()
             || self.protocol.payment_chain(block.header().chain())
-            || !self.scheme.verify_transaction_block(rng, &block, strategy)
+            || !self
+                .scheme
+                .verify_transaction_block(&mut rng, &block, strategy)
         {
             return Err(Error::Proof);
         }
@@ -194,29 +210,27 @@ impl<H: Hasher, R: CryptoRng, T: Strategy, S: Scheme> Reader<H, R, T> for Native
     }
 }
 
-struct Route<H: Hasher, R, T> {
-    reader: Box<dyn Reader<H, R, T>>,
+struct Route<H: Hasher, T> {
+    reader: Box<dyn Reader<H, T>>,
     source: Option<Box<dyn Source<H::Digest>>>,
 }
 
 /// A write-once epoch index for historical proofs. Rebuild it from authenticated
 /// committee descriptors before reopening a stream. Any number of epochs may
 /// share one suite, each with its own keys and limits.
-pub struct Epochs<H: Hasher, R, T> {
-    index: Index<Epoch, usize>,
-    routes: Vec<Route<H, R, T>>,
+pub struct Epochs<H: Hasher, T = commonware_parallel::Sequential> {
+    routes: BTreeMap<Epoch, Route<H, T>>,
 }
 
-impl<H: Hasher, R: CryptoRng, T: Strategy> Default for Epochs<H, R, T> {
+impl<H: Hasher, T: Strategy> Default for Epochs<H, T> {
     fn default() -> Self {
         Self {
-            index: Index::new(),
-            routes: Vec::new(),
+            routes: BTreeMap::new(),
         }
     }
 }
 
-impl<H: Hasher, R: CryptoRng, T: Strategy> Epochs<H, R, T> {
+impl<H: Hasher, T: Strategy> Epochs<H, T> {
     /// Register a trusted verifier. Reject duplicate assignments, even for a
     /// second instance of the same suite.
     pub fn register<S: Scheme>(
@@ -224,21 +238,24 @@ impl<H: Hasher, R: CryptoRng, T: Strategy> Epochs<H, R, T> {
         protocol: Protocol<H::Digest>,
         scheme: Generic<S>,
     ) -> Result<(), Error> {
-        if self.index.get(protocol.epoch()).is_some() || !protocol.matches_committee(&scheme) {
+        if !protocol.matches_committee(&scheme) {
             return Err(Error::Configuration);
         }
-        self.index.set(protocol.epoch(), self.routes.len());
-        self.routes.push(Route {
+        let std::collections::btree_map::Entry::Vacant(entry) = self.routes.entry(protocol.epoch())
+        else {
+            return Err(Error::Configuration);
+        };
+        entry.insert(Route {
             reader: Box::new(Native { protocol, scheme }),
             source: None,
         });
         Ok(())
     }
 
-    fn reader(&self, epoch: Epoch) -> Result<&dyn Reader<H, R, T>, Error> {
-        self.index
-            .get(epoch)
-            .map(|i| &*self.routes[i].reader)
+    fn reader(&self, epoch: Epoch) -> Result<&dyn Reader<H, T>, Error> {
+        self.routes
+            .get(&epoch)
+            .map(|route| route.reader.as_ref())
             .ok_or(Error::Missing)
     }
 
@@ -249,8 +266,7 @@ impl<H: Hasher, R: CryptoRng, T: Strategy> Epochs<H, R, T> {
         epoch: Epoch,
         handoff: &Handoff<E, H::Digest>,
     ) -> Result<Protocol<H::Digest>, Error> {
-        let i = self.index.get(epoch).ok_or(Error::Missing)?;
-        let reader = &mut self.routes[i].reader;
+        let reader = &mut self.routes.get_mut(&epoch).ok_or(Error::Missing)?.reader;
         let active = handoff.activate(reader.protocol().clone())?;
         reader.activate(active.clone());
         Ok(active)
@@ -264,8 +280,7 @@ impl<H: Hasher, R: CryptoRng, T: Strategy> Epochs<H, R, T> {
         epoch: Epoch,
         mailbox: Mailbox<H, S, B>,
     ) -> Result<(), Error> {
-        let i = self.index.get(epoch).ok_or(Error::Missing)?;
-        let route = &mut self.routes[i];
+        let route = self.routes.get_mut(&epoch).ok_or(Error::Missing)?;
         let protocol = route.reader.protocol();
         if protocol.opening()
             || ordering_commitment::<H>(protocol, genesis_history::<H>(protocol.genesis()))
@@ -278,9 +293,9 @@ impl<H: Hasher, R: CryptoRng, T: Strategy> Epochs<H, R, T> {
     }
 
     fn source(&self, epoch: Epoch) -> Result<&dyn Source<H::Digest>, super::Error> {
-        self.index
-            .get(epoch)
-            .and_then(|i| self.routes[i].source.as_deref())
+        self.routes
+            .get(&epoch)
+            .and_then(|route| route.source.as_deref())
             .ok_or(super::Error::Rejected("no Marshal segment for epoch"))
     }
 
@@ -313,7 +328,7 @@ impl<H: Hasher, R: CryptoRng, T: Strategy> Epochs<H, R, T> {
         epoch: Epoch,
         id: CertificateId<H::Digest>,
         bytes: Bytes,
-        rng: &mut R,
+        rng: &mut impl CryptoRng,
         strategy: &T,
     ) -> Result<Proof<H::Digest>, Error> {
         let round = Round::read(&mut bytes.clone()).map_err(|_| Error::Proof)?;
@@ -332,7 +347,7 @@ impl<H: Hasher, R: CryptoRng, T: Strategy> Epochs<H, R, T> {
         &self,
         bytes: Bytes,
         ancestors: &BTreeMap<BlockRef<H::Digest>, TransactionBlockHeader<H::Digest>>,
-        rng: &mut R,
+        rng: &mut impl CryptoRng,
         strategy: &T,
     ) -> Result<Arc<Candidate<H::Digest>>, Error> {
         let round = Round::read(&mut bytes.clone()).map_err(|_| Error::Proof)?;
@@ -344,7 +359,7 @@ impl<H: Hasher, R: CryptoRng, T: Strategy> Epochs<H, R, T> {
     pub fn select(
         &self,
         bytes: Bytes,
-        rng: &mut R,
+        rng: &mut impl CryptoRng,
         strategy: &T,
     ) -> Result<Selected<H::Digest>, Error> {
         let round = Round::read(&mut bytes.clone()).map_err(|_| Error::Proof)?;
@@ -358,7 +373,7 @@ impl<H: Hasher, R: CryptoRng, T: Strategy> Epochs<H, R, T> {
         &self,
         header: &TransactionBlockHeader<H::Digest>,
         bytes: Bytes,
-        rng: &mut R,
+        rng: &mut impl CryptoRng,
         strategy: &T,
     ) -> Result<Proof<H::Digest>, Error> {
         let protocol = self.reader(header.epoch())?.protocol();
@@ -383,7 +398,7 @@ impl<H: Hasher, R: CryptoRng, T: Strategy> Epochs<H, R, T> {
         &self,
         header: &TransactionBlockHeader<H::Digest>,
         original: Bytes,
-        rng: &mut R,
+        rng: &mut impl CryptoRng,
         strategy: &T,
     ) -> Result<(), Error> {
         let protocol = self.reader(header.epoch())?.protocol();
@@ -406,7 +421,7 @@ impl<H: Hasher, R: CryptoRng, T: Strategy> Epochs<H, R, T> {
     pub fn ordinary(
         &self,
         bytes: Bytes,
-        rng: &mut R,
+        rng: &mut impl CryptoRng,
         strategy: &T,
     ) -> Result<TransactionBlockHeader<H::Digest>, Error> {
         let epoch = Epoch::read(&mut bytes.clone()).map_err(|_| Error::Proof)?;

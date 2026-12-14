@@ -338,6 +338,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
         let mut processed = 0;
         let mut applied = 0;
+        let mut requests = Vec::new();
         let mut valid = 0;
         let mut invalid = 0;
         while processed < budget && pass.phase != VerificationPassPhase::Complete {
@@ -393,9 +394,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                         .take_validated_lqc(position)
                         .map(ValidatedCertificate::Lqc);
                     let da_equivocator = pass.completion.take_da_equivocator(position);
-                    if let Some(verdict_valid) =
-                        self.apply_verification_verdict(verdict, vqc.or(lqc), da_equivocator)?
-                    {
+                    if let Some(verdict_valid) = self.apply_verification_verdict(
+                        verdict,
+                        vqc.or(lqc),
+                        da_equivocator,
+                        &mut requests,
+                    )? {
                         valid += usize::from(verdict_valid);
                         invalid += usize::from(!verdict_valid);
                     }
@@ -421,6 +425,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             })
         };
         let (activities, halts) = self.drain_activities();
+        step.activities = requests;
         step.activities.extend(activities);
         step.placement_halts.merge(halts);
         step.capabilities

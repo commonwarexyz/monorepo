@@ -1,7 +1,7 @@
 //! Raw vote and view-message protocol objects.
 
 use super::{
-    Attestation, DigestedLeader, Error, LeaderBlock, NullifyAttestation, Position,
+    Attestation, CertificateId, DigestedLeader, Error, LeaderBlock, NullifyAttestation, Position,
     bounds::{
         MAX_U64_VARINT_SIZE, checked_product, checked_sum, encoded_len, encoded_vec,
         max_index_width,
@@ -15,7 +15,7 @@ use crate::{
     },
     types::{Attributable, Epoch, Participant, Round, View},
 };
-use bytes::{BufMut, Bytes};
+use bytes::{BufMut, Bytes, BytesMut};
 use commonware_codec::{
     Buf, EncodeSize, Error as CodecError, FixedSize as _, RangeCfg, Read, ReadExt, Write,
 };
@@ -25,6 +25,26 @@ use std::sync::{Arc, LazyLock};
 
 // Ordinary rounds in a finite epoch share one empty transcript.
 static EMPTY_REPORT: LazyLock<Arc<Bytes>> = LazyLock::new(Arc::default);
+
+/// Canonical prefix of the signed closing reports. A successor names the
+/// same predecessor as its leader even when its local preference differs.
+pub(crate) fn report_buffer<D: Digest>(predecessor: Option<CertificateId<D>>) -> BytesMut {
+    let mut bytes = BytesMut::new();
+    REPORT_VERSION.write(&mut bytes);
+    if let Some(id) = predecessor {
+        id.write(&mut bytes);
+    }
+    bytes
+}
+
+pub(crate) const REPORT_VERSION: u8 = 1;
+
+pub(super) fn report_matches<D: Digest>(
+    bytes: &[u8],
+    predecessor: Option<CertificateId<D>>,
+) -> bool {
+    predecessor.is_none_or(|id| bytes.get(1..1 + D::SIZE) == Some(id.get().as_ref()))
+}
 
 /// A bounded sequence of application commitments extending one voted position.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -321,6 +341,9 @@ impl<D: Digest> VoteBody<D> {
         self.round == leader.block().round()
             && self.ballot.leader == leader.digest()
             && self.ballot.fits(leader.block())
+            && self
+                .reports()
+                .is_none_or(|bytes| report_matches(bytes, leader.block().predecessor()))
     }
 
     /// Returns the vote's round.

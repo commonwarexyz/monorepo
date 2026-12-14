@@ -277,6 +277,16 @@ fn remote_da_certificate_retires_vote_without_rebroadcast_and_replays() {
         Err(StepError::UnauthorizedEffect)
     ));
 
+    // A checkpoint must restore the evidence, even before any peer can
+    // resend it. Closing votes and proposal anchors both need the certificate.
+    let snapshot = machine.live_snapshot_for_test();
+    let recovered = Machine::<Sha256, Bls<MinPk>>::restore(profile.clone(), snapshot).unwrap();
+    let (_, tip) = recovered.chain.da.chains[1]
+        .certified
+        .last_key_value()
+        .unwrap();
+    assert!(tip.certificate.is_some());
+
     let mut restored = Machine::<Sha256, Bls<MinPk>>::restore(profile, checkpoint).unwrap();
     for event in replacement_job.events() {
         restored.replay(event.clone()).unwrap();

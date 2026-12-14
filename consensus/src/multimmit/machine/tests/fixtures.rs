@@ -1013,6 +1013,7 @@ pub(super) fn record_protocol_acceptances(
         | Activity::CertificateRecorded { .. }
         | Activity::Placed { .. }
         | Activity::Proven { .. }
+        | Activity::CandidateRequired { .. }
         | Activity::Receipt { .. } => None,
         Activity::LeaderFinalized { .. } | Activity::LeaderFinalityUpdated { .. } => None,
     }));

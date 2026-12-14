@@ -418,6 +418,19 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             tips,
             child_history,
         } = validated.into_parts();
+        // All closing descendants freeze the same ordered prefix. Likewise,
+        // before the first successor advance there is just one opening of
+        // the inherited tips, regardless of how many views select it.
+        let leader = certificate.leader();
+        let at_start = leader
+            .predecessor()
+            .and_then(|id| self.parents.get(&id))
+            .is_some_and(|base| base.child_history == Some(leader.history()) && base.tips == tips);
+        let child_history = if self.config.closing(certificate.view()) || at_start {
+            Some(leader.history())
+        } else {
+            child_history
+        };
         let record = ParentRecord {
             id,
             view: certificate.view(),

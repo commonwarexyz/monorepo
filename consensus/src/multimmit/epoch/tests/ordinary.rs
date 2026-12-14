@@ -33,7 +33,7 @@ fn carried_header_preserves_identity_and_rejects_foreign_availability() {
         .clone()
         .open_successor(&[None, Some(old_slot)], &[ending], |_| true)
         .unwrap();
-    let mut index = Epochs::<Sha256, _, Sequential>::default();
+    let mut index = Epochs::<Sha256>::default();
     index
         .register(prior.config.clone(), prior.verifier.clone())
         .unwrap();
@@ -194,7 +194,7 @@ fn isolated_ordinary_producer_resumes_its_sealed_tail() {
             .next()
             .expect("the unplaced block")
             .clone();
-        let mut index = Epochs::<Sha256, _, Sequential>::default();
+        let mut index = Epochs::<Sha256>::default();
         index.register(c.config, c.verifier).unwrap();
         let header = index
             .ordinary(original.clone(), &mut test_rng(), &Sequential)
@@ -247,18 +247,44 @@ fn isolated_ordinary_producer_resumes_its_sealed_tail() {
         let other = carried.context().header(digest(b"substitution", 1));
         assert!(
             index
-                .verify_carried(&other, original, &mut test_rng(), &Sequential)
+                .verify_carried(&other, original.clone(), &mut test_rng(), &Sequential)
                 .is_err()
         );
         let mut new =
             Cluster::from_committee(&context.child("new"), ClusterOptions::new(9, 6), next).await;
         let events = RecordingReporter::default();
+        // Transfer the original signed envelope with the application body.
+        // Every new validator checks it under the source epoch's keys.
+        let archive = Arc::new(index);
         for (i, seal) in seals.into_iter().enumerate() {
+            assert_eq!(new.reserve_slot(""), i);
+            let old = original.clone();
+            let archive = Arc::clone(&archive);
+            new.app(i).log().lock().validate = Some(Arc::new(move |ctx, payload| {
+                archive
+                    .verify_carried(
+                        &ctx.header(payload),
+                        old.clone(),
+                        &mut test_rng(),
+                        &Sequential,
+                    )
+                    .is_ok()
+            }));
             new.launch(LaunchSpec::new(i).transfer(seal).reporter(events.clone()))
                 .await;
         }
         new.await_ready(&new.all_nodes()).await;
         new.wait_finalized_all(1, Duration::from_secs(15)).await;
+        for i in 0..6 {
+            assert!(
+                new.app(i)
+                    .log()
+                    .lock()
+                    .verifications
+                    .iter()
+                    .any(|(ctx, payload)| ctx.header(*payload) == carried)
+            );
+        }
         let certificates = events
             .activities()
             .into_iter()
@@ -358,4 +384,41 @@ fn a_rejoining_voter_keeps_its_ordinary_lock_across_an_absence() {
     let bad = good.context().header(digest(b"conflict", 1));
     assert!(state.permits_vote::<Sha256>(&good));
     assert!(!state.permits_vote::<Sha256>(&bad));
+}
+
+#[test]
+fn an_offline_signer_can_seal_once_even_without_a_journal_entry() {
+    deterministic::Runner::default().start(|context| async move {
+        let c = ordinary(8, 6);
+        let ending = close_ordinary(&c);
+        let signer = &c.signers[5];
+        for (prefix, bound) in [("offline", false), ("interrupted", true)] {
+            let bind =
+                || seal::bind::<_, Sha256, _>(context.child("open"), prefix, &c.config, signer);
+            if bound {
+                bind().await.unwrap();
+            }
+            let finish = || {
+                seal::<_, Sha256, _>(
+                    context.child("seal"),
+                    SealConfig {
+                        prefix,
+                        protocol: &c.config,
+                        scheme: signer,
+                        tuning: Tuning::default(),
+                        page_cache: CacheRef::new(paged::page_size(4096), NZUsize!(8)),
+                        max_choices: NZUsize!(4),
+                    },
+                    &ending,
+                )
+            };
+            let sealed = finish().await.unwrap();
+            assert!(sealed.choices.is_empty());
+            assert_eq!(sealed, finish().await.unwrap());
+            assert!(matches!(
+                bind().await,
+                Err(crate::multimmit::OpenError::Sealed)
+            ));
+        }
+    });
 }

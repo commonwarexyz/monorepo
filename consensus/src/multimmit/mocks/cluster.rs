@@ -663,6 +663,14 @@ impl<S: Fixture> Cluster<S> {
         self.identities[index].clone()
     }
 
+    /// Configure subsequent launches while already running validators keep
+    /// their own held sets and private signing journals.
+    #[cfg(test)]
+    pub(crate) fn use_committee(&mut self, committee: Committee<S>) {
+        assert_eq!(committee.identities, self.committee.identities);
+        self.committee = committee;
+    }
+
     /// Returns the deterministic committee fixture for artifact crafting.
     pub fn fixture(&self) -> Committee<S> {
         self.committee.clone()

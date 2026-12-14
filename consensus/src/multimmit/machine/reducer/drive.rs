@@ -230,12 +230,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .enqueue(WorkKey::Drive(ProtocolComponent::View));
         }
 
-        if self.profile.protocol().opening()
-            || self.profile.codec().closing(self.durable.state.view)
-        {
+        if self.profile.protocol().opening() {
             return Ok((WorkStatus::Complete, Capabilities::new()));
         }
-        if let Some(request) = self.chain.pending_build_sign_request() {
+        let closing = self.profile.codec().closing(self.durable.state.view);
+        if !closing && let Some(request) = self.chain.pending_build_sign_request() {
             let effect = DurableEffect::sign(request);
             if self.effect_fits(&effect, 1, &[])? {
                 // Consume the volatile build slot before staging: application observes the
@@ -252,7 +251,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
 
         capabilities.extend(self.chain.take_capabilities());
-        let production_credit = self.can_reserve_build_credit();
+        let production_credit = !closing && self.can_reserve_build_credit();
         self.chain.set_production_credit(production_credit);
         self.chain.drive::<H>(
             self.durable.state.generation,
