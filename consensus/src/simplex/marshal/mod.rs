@@ -167,6 +167,12 @@
 //! unverified blocks or notarizations. External storage (archive backends) is used to persist
 //! finalized blocks and certificates.
 //!
+//! The finalized block and certificate storage sit behind a fair read/write lock shared with a
+//! queued backfill server, which answers peer requests for a finalized height. The server is
+//! polled concurrently with the actor loop, so those reads do not stall unrelated mailbox work.
+//! Other peer requests are still answered on the loop. Both futures share the actor's
+//! cancellation lifetime.
+//!
 //! Marshal stores finalized blocks from a configurable starting height (or, floor) onward.
 //! This allows for state sync from a specific height rather than from genesis. The floor
 //! is supplied as a finalization. Marshal obtains the corresponding block asynchronously,
