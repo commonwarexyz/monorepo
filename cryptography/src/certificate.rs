@@ -1064,7 +1064,7 @@ mod tests {
         },
     };
     use crate::{
-        Signer as _,
+        Signer,
         ed25519::{PrivateKey, Signature},
         sha256::Digest as Sha256Digest,
     };
@@ -1242,7 +1242,7 @@ mod tests {
         let participants = BiMap::from(
             private_keys
                 .iter()
-                .map(crate::Signer::public_key)
+                .map(Signer::public_key)
                 .try_collect::<Set<_>>()
                 .unwrap(),
         );
