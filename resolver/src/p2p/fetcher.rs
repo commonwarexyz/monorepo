@@ -171,7 +171,8 @@ pub struct Config<N: Array> {
     /// Maximum wait for a response.
     pub fetch_timeout: NonZeroDuration,
 
-    /// Delay before retrying an unresolved fetch or failed submission.
+    /// Delay before retrying an unresolved fetch. The retry deadline after a failed submission
+    /// uses the longer of this delay and [`MIN_FAILED_SUBMISSION_DELAY`].
     pub retry_delay: Duration,
 
     /// Whether requests are sent with priority over other network messages.
@@ -249,7 +250,8 @@ where
     /// the targets or the peers resets it to [Waiter::Ready].
     waiter: Waiter,
 
-    /// Delay before retrying an unresolved fetch or a failed send.
+    /// Delay before retrying an unresolved fetch. The retry deadline after a failed submission
+    /// uses the longer of this delay and [`MIN_FAILED_SUBMISSION_DELAY`].
     retry_delay: Duration,
 
     /// Whether requests are sent with priority over other network messages
@@ -511,8 +513,9 @@ where
             return;
         }
 
-        // A failed submission adds a retry deadline. The delay has a minimum because a rejection
-        // spends no quota.
+        // A failed submission adds a retry deadline. The delay has a minimum because a rejected or
+        // closed submission spends no quota. A closed sender is retried in the same way: the engine
+        // stops when its receiver closes.
         if failed_submission {
             let delay = self.retry_delay.max(MIN_FAILED_SUBMISSION_DELAY);
             let retry = self.context.current().saturating_add_ext(delay);
@@ -592,6 +595,10 @@ where
 
     /// Returns the time at which the next scan of the pending queue is due. Returns `None` if
     /// the queue is empty or the fetcher is parked.
+    ///
+    /// When no scan has set a wake time, this is the deadline of the first pending key. Fresh
+    /// keys come first, so after the clock steps back, a fresh key that is not yet due delays a
+    /// due retry until that key is due.
     pub fn get_pending_deadline(&self) -> Option<SystemTime> {
         // Pending may be emptied by cancel/retain
         if self.pending.is_empty() {
