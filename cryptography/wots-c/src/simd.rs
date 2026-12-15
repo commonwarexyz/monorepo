@@ -3038,11 +3038,11 @@ impl<S: Simd> Operation<S> for Sha3GrindOp<'_> {
             for (lane, slot) in block.0[ctr_word][..lanes].iter_mut().enumerate() {
                 *slot = low | (u64::from(ctr_base.wrapping_add(lane as u32)) << 32);
             }
-            let ow = simd.execute(&block);
+            let words = simd.execute(&block);
             for lane in 0..lanes {
                 let mut digest = [0u8; MAX_N];
-                for w in 0..out_words {
-                    digest[w * 8..w * 8 + 8].copy_from_slice(&ow[w][lane].to_le_bytes());
+                for (row, bytes) in words[..out_words].iter().zip(digest.as_chunks_mut::<8>().0) {
+                    *bytes = row[lane].to_le_bytes();
                 }
                 if digits_sum_matches(&digest, self.n, self.w, self.target_sum) {
                     return (ctr_base.wrapping_add(lane as u32), digest);
