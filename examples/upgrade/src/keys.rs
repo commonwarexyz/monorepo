@@ -119,17 +119,13 @@ impl Keys {
     ///   FN-DSA-512'   ML-KEM-768, ML-KEM-1024   SAKE V2 (1), SAKE V2 (2)
     /// ```
     pub fn handshake(&self) -> Handshake {
-        let handshake = Sake::new(
-            self.identity.public_key(),
-            SYNCHRONY_BOUND,
-            MAX_HANDSHAKE_AGE,
-        )
-        .with(self.identity.clone(), sake::X25519)
-        .with(self.ml_dsa.clone(), KEM)
-        .with(self.fn_dsa.clone(), KEM)
-        .with(self.rekeyed.clone(), KEM)
-        .with(self.rekeyed.clone(), MlKem1024);
-        Cups::new(handshake)
+        let identity = sake::Identity::new(self.identity.public_key())
+            .with(self.identity.clone(), sake::X25519)
+            .with(self.ml_dsa.clone(), KEM)
+            .with(self.fn_dsa.clone(), KEM)
+            .with(self.rekeyed.clone(), KEM)
+            .with(self.rekeyed.clone(), MlKem1024);
+        Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))
     }
 }
 

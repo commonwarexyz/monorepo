@@ -95,6 +95,7 @@ macro_rules! impl_certificate_ed25519 {
 
 #[cfg(test)]
 mod tests {
+    use crate::certificate::Scoped;
     use commonware_parallel::{
         Rayon,
         mocks::{Explorer, inline},
@@ -277,6 +278,50 @@ mod tests {
             &Sequential,
         ));
         assert_eq!(actual_rng.next_u64(), expected_rng.next_u64());
+    }
+
+    /// All three verification paths take their quorum from a non-signing verifier.
+    #[test]
+    fn test_verify_certificate_quorum_with_scoped_verifier() {
+        type V = Scoped<TestScheme>;
+
+        // Keep each signature paired with its signer when dropping below three of four.
+        let mut rng = test_rng();
+        let (schemes, verifier) = setup_signers(&mut rng, 4);
+        let [(subject, valid)] = certify_messages(&schemes, [MESSAGE]);
+        let short = Certificate::new(
+            Signers::new(4, valid.signers().iter().take(2)).unwrap(),
+            valid.signatures()[..2].to_vec(),
+        );
+
+        // A batch fails if even one certificate lacks a quorum.
+        let generic = Generic::<_, PrivateKey, Vec<u8>>::verifier(
+            NAMESPACE,
+            BiMap::from(verifier.participants().clone()),
+        );
+        for (cert, expected) in [(&valid, true), (&short, false)] {
+            assert_eq!(
+                generic.verify_certificate::<V, _>(&mut rng, subject.clone(), cert),
+                expected
+            );
+            assert_eq!(
+                generic.verify_certificate_batch::<V, _>(
+                    &mut rng,
+                    subject.clone(),
+                    cert,
+                    &Sequential,
+                ),
+                expected
+            );
+            assert_eq!(
+                generic.verify_certificates_batch::<V, _, _, _>(
+                    &mut rng,
+                    non_empty![(subject.clone(), &valid), (subject.clone(), cert)],
+                    &Sequential,
+                ),
+                expected
+            );
+        }
     }
 
     #[test]

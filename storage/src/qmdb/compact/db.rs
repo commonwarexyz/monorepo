@@ -545,12 +545,12 @@ where
         Ok(self)
     }
 
-    /// Drop witnesses for commits with fewer than `prune_loc` operations. Some witness below the
-    /// boundary may survive.
+    /// Hide witnesses for commits with fewer than `prune_loc` operations from compact sync.
+    /// The current commit's witness always survives.
     ///
-    /// Bounded initialization and compact sync can only use witnesses that survive. The current
-    /// commit's witness always survives. A pending compact-sync import is journaled first. The
-    /// prune is made durable before this method returns.
+    /// A pending compact-sync import is journaled first. Appended witnesses and whole-section
+    /// removals are durable on return. A reopen can use earlier witnesses in the oldest retained
+    /// section for bounded initialization and compact sync.
     #[tracing::instrument(
         name = "qmdb.compact.db.prune",
         level = "info",
@@ -3832,8 +3832,7 @@ pub(crate) mod tests {
 
     pub(crate) fn test_compact_prune_then_bounded_initialization<O: TestOperation>() {
         deterministic::Runner::default().start(|context| async move {
-            // One entry per section so pruning takes effect at entry granularity (pruning is
-            // section-aligned and never drops a partial section).
+            // One entry per section makes each pruned witness unavailable after a reopen.
             let mut witness_cfg = witness_config::<O>("compact-prune-bounded");
             witness_cfg.items_per_section = NZU64!(1);
             let cfg = Config {

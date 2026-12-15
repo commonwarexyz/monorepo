@@ -275,7 +275,7 @@ mod tests {
     use commonware_stream::{
         Entry as _, SakeCupsSuite,
         cups::{self, Cups},
-        sake::{self, Sake},
+        sake::{self, Identity, Sake},
     };
     use commonware_utils::{
         NZDuration, NZU32, NZUsize,
@@ -5079,14 +5079,11 @@ mod tests {
     {
         let context = context.child(label);
         let public_key = signer.public_key();
-        let upgrader = Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                signer.public_key(),
-                Duration::from_secs(5),
-                Duration::from_secs(10),
-            )
-            .with(signer, sake::X25519),
-        );
+        let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+            Identity::new(signer.public_key()).with(signer, sake::X25519),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        ));
         let legacy: Legacy = upgrader.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
         let (mut network, mut oracle) = lookup::Network::new(
             context.child("network"),

@@ -50,8 +50,8 @@
 //!
 //! # Configuration
 //!
-//! [Sake] holds one or more configurations under one local name. A configuration is a public key
-//! type and a KEM, and holds every signer added to it with [Sake::with]. The signers are fixed
+//! An [Identity] holds the local name and its keys. A configuration is a public key
+//! type and a KEM, and holds every signer added to it with [Identity::with]. The signers are fixed
 //! once the handshake is built. A caller names the key of a handshake with an own [Suite], and
 //! each handshake returns the own suite it used. Peers must agree on an application-specific
 //! namespace, signature scheme, KEM, and SAKE [Version]. These are not negotiated.
@@ -66,7 +66,7 @@
 
 mod protocol;
 pub use commonware_cryptography::handshake::sake::{Version, X25519};
-pub use protocol::{Error, Keyed, Legacy, Named, Sake, Suite};
+pub use protocol::{Error, Identity, Keyed, Legacy, Named, Sake, Suite};
 
 #[cfg(all(test, feature = "arbitrary"))]
 mod conformance;

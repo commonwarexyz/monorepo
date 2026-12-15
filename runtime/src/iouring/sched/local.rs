@@ -329,8 +329,13 @@ impl Local {
     }
 
     /// Detach observation without running callbacks under the local borrow.
+    /// Once cleanup has taken the driver, closing has already detached every
+    /// observer, so this does nothing. A subscriber to a warning of the
+    /// driver's destruction can still release an operation of this worker then.
     fn orphan(&mut self, id: WaiterId) {
-        self.driver.as_mut().unwrap().orphan(id, &mut self.deferred);
+        if let Some(driver) = &mut self.driver {
+            driver.orphan(id, &mut self.deferred);
+        }
     }
 
     /// Requests the driver still tracks, including queued ones, for the
