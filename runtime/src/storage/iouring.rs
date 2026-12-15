@@ -258,20 +258,23 @@ impl crate::Storage for Storage {
                 .parent()
                 .ok_or_else(|| Error::PartitionMissing(partition.into()))?;
 
-            // Create the partition directory if it does not exist
-            fs::create_dir_all(parent)
-                .map_err(|_| Error::PartitionCreationFailed(partition.into()))?;
-            #[cfg(test)]
-            storage.pending.checkpoint("mkdir");
-
-            // Open the file, creating it if it doesn't exist
-            let mut file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)
-                .map_err(|e| Error::BlobOpenFailed(partition.into(), hex(name), e.into()))?;
+            // Opening with O_CREAT also handles a new blob in an existing partition.
+            let mut options = File::options();
+            options.read(true).write(true).create(true).truncate(false);
+            let mut file = match options.open(&path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    fs::create_dir_all(parent)
+                        .map_err(|_| Error::PartitionCreationFailed(partition.into()))?;
+                    #[cfg(test)]
+                    storage.pending.checkpoint("mkdir");
+                    options.open(&path)
+                }
+                Err(_) if !parent.is_dir() => {
+                    return Err(Error::PartitionCreationFailed(partition.into()));
+                }
+                result => result,
+            }
+            .map_err(|e| Error::BlobOpenFailed(partition.into(), hex(name), e.into()))?;
             #[cfg(test)]
             storage.pending.checkpoint("open");
 
@@ -1869,6 +1872,26 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&storage_directory);
             }
         });
+    }
+
+    #[test]
+    fn test_open_only_creates_missing_partitions() {
+        let (storage, directory) = create_test_storage();
+        iouring::Runner::default().start(|_| async {
+            drop(storage.open("existing", b"first").await.unwrap());
+
+            // Observe the next mkdir without holding up its blocking thread.
+            let (mut mkdir, release) = storage.pending.pause_at("mkdir");
+            drop(release);
+            drop(storage.open("existing", b"first").await.unwrap());
+            drop(storage.open("existing", b"second").await.unwrap());
+            assert!(futures::poll!(&mut mkdir).is_pending());
+
+            drop(storage.open("missing", b"first").await.unwrap());
+            mkdir.try_recv().unwrap();
+        });
+        drop(storage);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
