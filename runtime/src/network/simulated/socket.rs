@@ -1,7 +1,7 @@
 //! In-memory sockets with simulated delays, outages, and bandwidth limits.
 //!
 //! [Network::default] creates an isolated, zero-delay network. Clones share the same listeners
-//! and connections. For multiple hosts, use [crate::deterministic::Runner::simulate]. Each host
+//! and connections. For multiple hosts, use [crate::deterministic::Runner::orchestrate]. Each host
 //! gets its own sockets and [crate::deterministic::World::network] controls their links.
 //!
 //! ```text

@@ -6,7 +6,7 @@
 //!
 //! # Hosts
 //!
-//! [Runner::simulate] runs a controller without an address. Create each participant
+//! [Runner::orchestrate] runs a controller without an address. Create each participant
 //! with [World::host] and give the application its [Host::context]. A crash revokes that
 //! incarnation's handles. [Host::restart] returns a fresh context with its durable state.
 //!
@@ -870,7 +870,7 @@ impl Runner {
     ///
     /// # Panics
     ///
-    /// Panics on a checkpoint with hosts other than loopback. Use [Self::simulate_and_recover]
+    /// Panics on a checkpoint with hosts other than loopback. Use [Self::orchestrate_and_recover]
     /// to restore those hosts.
     pub fn start_and_recover<F, Fut>(self, f: F) -> (Fut::Output, Checkpoint)
     where
@@ -881,7 +881,7 @@ impl Runner {
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         assert!(
             self.checkpoint.hosts.keys().all(|addr| *addr == ip),
-            "use simulate to recover a multi-host checkpoint"
+            "use orchestrate to recover a multi-host checkpoint"
         );
         let (executor, panicked) = self.into_executor(true);
         let host = executor.activate(ip);
@@ -903,7 +903,7 @@ impl Runner {
     /// use commonware_runtime::{Clock, deterministic::Runner};
     /// use std::{net::Ipv4Addr, time::Duration};
     ///
-    /// Runner::seeded(42).simulate(|world| async move {
+    /// Runner::seeded(42).orchestrate(|world| async move {
     ///     let node = world.host(Ipv4Addr::LOCALHOST.into());
     ///     node.crash();
     ///     world.sleep(Duration::from_secs(1)).await;
@@ -911,17 +911,17 @@ impl Runner {
     ///     assert_eq!(context.ip(), Ipv4Addr::LOCALHOST);
     /// });
     /// ```
-    pub fn simulate<F, Fut>(self, f: F) -> Fut::Output
+    pub fn orchestrate<F, Fut>(self, f: F) -> Fut::Output
     where
         F: FnOnce(World) -> Fut,
         Fut: Future,
     {
-        self.simulate_and_recover(f).0
+        self.orchestrate_and_recover(f).0
     }
 
-    /// Like [Self::simulate], with a checkpoint of every host and the network configuration.
+    /// Like [Self::orchestrate], with a checkpoint of every host and the network configuration.
     /// On recovery, [World::host] activates each saved host on demand.
-    pub fn simulate_and_recover<F, Fut>(self, f: F) -> (Fut::Output, Checkpoint)
+    pub fn orchestrate_and_recover<F, Fut>(self, f: F) -> (Fut::Output, Checkpoint)
     where
         F: FnOnce(World) -> Fut,
         Fut: Future,
@@ -2866,7 +2866,7 @@ mod tests {
 
     #[test]
     fn test_sleep_expires_during_waker_replacement() {
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             // Arm the alarm under the first task's waker.
             let mut sleep = world.sleep(Duration::from_millis(1)).boxed();
             assert!(futures::poll!(&mut sleep).is_pending());
@@ -4051,7 +4051,7 @@ mod tests {
 
     #[test]
     fn test_storage_oracle_tracks_one_incarnation() {
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             // Clones edit the same policy without changing a previous snapshot.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let ctx = host.context();
@@ -4319,13 +4319,13 @@ mod tests {
         let peer = IpAddr::from([10, 0, 0, 1]);
 
         // A fresh world has no implicit host, even after checkpointing.
-        let ((), empty) = Runner::default().simulate_and_recover(|world| async move {
+        let ((), empty) = Runner::default().orchestrate_and_recover(|world| async move {
             assert!(world.hosts().is_empty());
         });
         assert!(empty.hosts().is_empty());
 
         // Stop every participant while the controller advances time and changes topology.
-        let ((), saved) = Runner::from(empty).simulate_and_recover(|world| async move {
+        let ((), saved) = Runner::from(empty).orchestrate_and_recover(|world| async move {
             let a = world.host(local);
             let b = world.host(peer);
             let ctx = a.context();
@@ -4353,7 +4353,7 @@ mod tests {
         assert_eq!(saved.hosts(), vec![peer, local]);
 
         // Activate loopback first after recovery and crash it again.
-        Runner::from(saved).simulate(|world| async move {
+        Runner::from(saved).orchestrate(|world| async move {
             let a = world.host(local);
             assert_eq!(a.logical_blob("state", b"key").unwrap(), b"saved");
             a.crash();
@@ -4493,7 +4493,7 @@ mod tests {
 
     #[test]
     fn test_multihead_crash_excludes_queued_open() {
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let first = host.context();
             let second = host.context();
@@ -4546,7 +4546,7 @@ mod tests {
 
         // A worker can pass the open handle's check and pause just before
         // the fault layer receives its request. Keep that inner handle.
-        let (blob, checkpoint) = Runner::new(config).simulate_and_recover(|world| async move {
+        let (blob, checkpoint) = Runner::new(config).orchestrate_and_recover(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let ctx = host.context();
             let (blob, _) = ctx
@@ -4566,7 +4566,7 @@ mod tests {
         assert!(matches!(result, Some(Err(Error::Closed))));
 
         // Neither admission nor reordering may consume the recovered RNG.
-        Runner::from(checkpoint).simulate(|mut world| async move {
+        Runner::from(checkpoint).orchestrate(|mut world| async move {
             assert_eq!(world.next_u64(), 0);
         });
     }
@@ -4593,7 +4593,7 @@ mod tests {
 
         // The span can revoke the blob before the fault model accepts the resize.
         let runner = Runner::new(Config::default().with_rng(ScriptedRng::new([0, 17])));
-        let (_, checkpoint) = runner.simulate_and_recover(|world| async move {
+        let (_, checkpoint) = runner.orchestrate_and_recover(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let (blob, _) = host.context().open("partition", b"key").await.unwrap();
             let subscriber =
@@ -4604,7 +4604,7 @@ mod tests {
         });
 
         // A deferred resize on the dead host would have consumed the first draw.
-        Runner::from(checkpoint).simulate(|mut world| async move {
+        Runner::from(checkpoint).orchestrate(|mut world| async move {
             assert_eq!(world.next_u64(), 0);
         });
     }
@@ -4623,7 +4623,7 @@ mod tests {
             mode: PartialWriteMode::Prefix,
         });
         let runner = Runner::new(Config::default().with_storage_fault_config(faults));
-        let (sync, saved) = runner.simulate(|world| async move {
+        let (sync, saved) = runner.orchestrate(|world| async move {
             // Only the first write leaves evidence eligible for crash replay.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let ctx = host.context();
@@ -4651,7 +4651,7 @@ mod tests {
     #[tokio::test]
     async fn test_multihead_shutdown_after_publication_without_budget() {
         // Finish notification before the listener has ever been polled.
-        let mut signal = Runner::default().simulate(|world| {
+        let mut signal = Runner::default().orchestrate(|world| {
             let ctx = world.host(Ipv4Addr::LOCALHOST.into()).context();
             let signal = ctx.stopped();
             assert!(ctx.stop(7, None).now_or_never().is_none());
@@ -4686,7 +4686,7 @@ mod tests {
     #[test]
     fn test_multihead_restart_excludes_queued_draw() {
         let config = Config::default().with_rng(ScriptedRng::new([17, 29, 41]));
-        Runner::new(config).simulate(|world| async move {
+        Runner::new(config).orchestrate(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let mut old = host.context();
 
@@ -4739,7 +4739,7 @@ mod tests {
             }
         }
 
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             // A listener can repeat the request or crash the host from its wake callback.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let observer = Arc::new(Observer {
@@ -4780,7 +4780,7 @@ mod tests {
 
     #[test]
     fn test_multihead_stop_observer_can_crash_host() {
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let ctx = host.context();
             let mut observer = ctx.stopped();
@@ -4810,7 +4810,7 @@ mod tests {
 
     #[test]
     fn test_multihead_last_signal_can_crash_host() {
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let last = host.context().stopped();
             let wake = waker(Arc::new(CrashOnWake(host.clone())));
@@ -4838,7 +4838,7 @@ mod tests {
 
     #[test]
     fn test_multihead_iteration_counter_is_read_only() {
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             let a = world.host(Ipv4Addr::LOCALHOST.into());
             let b = world.host(IpAddr::from([10, 0, 0, 1]));
             let before = b.context().encode();
@@ -4862,7 +4862,7 @@ mod tests {
     #[cfg(not(feature = "external"))]
     #[test]
     fn test_multihead_crash_ignores_wakes_from_task_destruction() {
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let (ready, parked) = oneshot::channel();
 
@@ -4890,7 +4890,7 @@ mod tests {
     fn test_multihead_fault_settings_freeze_at_revocation() {
         let a = IpAddr::from([10, 0, 0, 1]);
         let b = IpAddr::from([10, 0, 0, 2]);
-        let (worker, checkpoint) = Runner::default().simulate_and_recover(|world| async move {
+        let (worker, checkpoint) = Runner::default().orchestrate_and_recover(|world| async move {
             // A removal on the first host must fail, leaving the synced file intact.
             let first = world.host(a).context();
             let second = world.host(b).context();
@@ -4934,7 +4934,7 @@ mod tests {
         let result = worker.join().unwrap();
 
         // Neither the admitted removal nor a new open may use the stale edits.
-        Runner::from(checkpoint).simulate(|world| async move {
+        Runner::from(checkpoint).orchestrate(|world| async move {
             assert_eq!(
                 world.host(a).logical_blob("p", b"key").as_deref(),
                 Some(b"saved".as_slice())
@@ -4958,7 +4958,7 @@ mod tests {
             }
         }
 
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             // Install a controller callback between revocation and DNS transfer.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let stale = host.context();
@@ -5017,7 +5017,7 @@ mod tests {
     fn test_multihead_clock_dispatches_due_socket_wakes(#[case] millis: u64) {
         let timeout = Duration::from_millis(millis);
         let config = Config::default().with_connect_timeout(Some(NZDuration!(timeout)));
-        Runner::new(config).simulate(|world| async move {
+        Runner::new(config).orchestrate(|world| async move {
             // Register a dial whose only source of progress is its deadline.
             let a = world.host(Ipv4Addr::LOCALHOST.into()).context();
             let target = IpAddr::from([10, 0, 0, 2]);
@@ -5056,7 +5056,7 @@ mod tests {
     #[case::woken(Duration::ZERO)]
     #[case::scheduled(Duration::from_millis(1))]
     fn test_multihead_idle_jump_respects_worker_send(#[case] latency: Duration) {
-        Runner::timed(Duration::from_millis(10)).simulate(|world| async move {
+        Runner::timed(Duration::from_millis(10)).orchestrate(|world| async move {
             // The only scheduled event before the write is the reader's 60 s deadline.
             let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
             let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
@@ -5092,7 +5092,7 @@ mod tests {
 
     #[test]
     fn test_multihead_first_stop_survives_crash() {
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             // Publish a value and keep the first subscription alive.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let held = host.context().stopped();
@@ -5141,7 +5141,7 @@ mod tests {
             }
         }
 
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             // Cancellation drops the captured context before polling the task.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let queued = Queued(host.context());
@@ -5162,7 +5162,7 @@ mod tests {
 
     #[test]
     fn test_multihead_crash_closes_shutdown_waiters() {
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             let host = world.host(IpAddr::from([10, 0, 0, 1]));
             let old = host.context();
             let stopped = old.stopped();
@@ -5183,7 +5183,7 @@ mod tests {
 
     #[test]
     fn test_multihead_crash_during_spawn_releases_captures() {
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             let target = world.host(IpAddr::from([10, 0, 0, 1]));
             let peer = world.host(IpAddr::from([10, 0, 0, 2])).context();
             let addr = SocketAddr::new(peer.ip(), 8080);
@@ -5207,7 +5207,7 @@ mod tests {
     /// A restart preserves the storage digest while old handles stay outside the run's audit.
     #[test]
     fn test_multihead_restart_rejects_stale_blob_operations() {
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             // The same durable bytes back the live, crashed and restarted host.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let (old, _) = host.context().open("p", b"key").await.unwrap();
@@ -5247,7 +5247,7 @@ mod tests {
             }
         }
 
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             let host = world.host(IpAddr::from([10, 0, 0, 1]));
             let (blob, _) = host.context().open("partition", b"key").await.unwrap();
 
@@ -5270,7 +5270,7 @@ mod tests {
         }
 
         let ip = IpAddr::from([10, 0, 0, 1]);
-        let ((), checkpoint) = Runner::default().simulate_and_recover(|world| async move {
+        let ((), checkpoint) = Runner::default().orchestrate_and_recover(|world| async move {
             let host = world.host(ip);
             let config = SetFault(host.context().storage());
 
@@ -5286,7 +5286,7 @@ mod tests {
         });
 
         // Recovery uses the configuration in effect at the crash.
-        Runner::from(checkpoint).simulate(|world| async move {
+        Runner::from(checkpoint).orchestrate(|world| async move {
             world
                 .host(ip)
                 .context()
@@ -5301,7 +5301,7 @@ mod tests {
     fn test_multihead_crashed_alarm_does_not_advance_a_cycle() {
         let runner =
             Runner::new(Config::default().with_cycle(NZDuration!(Duration::from_millis(1))));
-        runner.simulate(|world| async move {
+        runner.orchestrate(|world| async move {
             let host = world.host(IpAddr::from([10, 0, 0, 1]));
             let start = world.current();
             let (ready, registered) = oneshot::channel();
@@ -5393,7 +5393,7 @@ mod tests {
         let ip = IpAddr::from([10, 0, 0, 1]);
         let result = catch_unwind(|| {
             let runner = Runner::new(Config::default().with_catch_panics(caught));
-            runner.simulate_and_recover(|world| async move {
+            runner.orchestrate_and_recover(|world| async move {
                 let host = world.host(ip);
                 host.resolver_register("peer", Some(vec![ip]));
                 let guard = PanicOnDrop;
@@ -5433,7 +5433,7 @@ mod tests {
         // A caught task panic permits recovery. A root panic must retain its original payload.
         if caught {
             let ((), checkpoint) = result.unwrap();
-            Runner::from(checkpoint).simulate(|world| async move {
+            Runner::from(checkpoint).orchestrate(|world| async move {
                 let saved = world.host(ip);
                 assert_eq!(saved.context().resolve("peer").await.unwrap(), vec![ip]);
                 if replay {
@@ -5450,7 +5450,7 @@ mod tests {
 
     #[test]
     fn test_worker_crash_revokes_selected_task() {
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             // Cancel the first task before the selected one, in registration order.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let (entered, entering) = std::sync::mpsc::channel();
@@ -5487,7 +5487,7 @@ mod tests {
 
     #[test]
     fn test_worker_crashes_host_during_poll() {
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let (send, receive) = oneshot::channel();
 
@@ -5525,7 +5525,7 @@ mod tests {
     #[test]
     fn test_teardown_closes_admission_before_revocation() {
         let (send, receive) = std::sync::mpsc::channel();
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             // The controller can still inspect running hosts during retirement.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             BEFORE_LOCK.set(Some(Box::new(move || {
@@ -5542,7 +5542,7 @@ mod tests {
     #[test]
     fn test_teardown_preserves_settings_after_worker_crash() {
         let ip = IpAddr::from([10, 0, 0, 2]);
-        let ((), checkpoint) = Runner::default().simulate_and_recover(|world| async move {
+        let ((), checkpoint) = Runner::default().orchestrate_and_recover(|world| async move {
             // Teardown collects both hosts before revoking the first.
             world.host(IpAddr::from([10, 0, 0, 1]));
             let other = world.host(ip);
@@ -5555,7 +5555,7 @@ mod tests {
         });
 
         // The worker owns the saved image, including the last live fault policy.
-        Runner::from(checkpoint).simulate(|world| async move {
+        Runner::from(checkpoint).orchestrate(|world| async move {
             let ctx = world.host(ip).context();
             assert!(matches!(ctx.open("p", b"key").await, Err(Error::Io(_))));
         });
@@ -5564,7 +5564,7 @@ mod tests {
     #[test]
     fn test_worker_crash_owns_cancellation_during_teardown() {
         let (observed, closed) = std::sync::mpsc::channel();
-        Runner::default().simulate(|world| async move {
+        Runner::default().orchestrate(|world| async move {
             // Hold an admitted open so crash waits between revocation and replay.
             let owner = world.host(IpAddr::from([10, 0, 0, 1])).context();
             let host = world.host(IpAddr::from([10, 0, 0, 2]));
@@ -5611,7 +5611,7 @@ mod tests {
     #[case::restart(true)]
     fn test_worker_crash_overlaps_teardown(#[case] restart: bool) {
         let ip = IpAddr::from([10, 0, 0, 1]);
-        let ((), checkpoint) = Runner::default().simulate_and_recover(|world| async move {
+        let ((), checkpoint) = Runner::default().orchestrate_and_recover(|world| async move {
             // Both the worker and the runner see this incarnation before its image is saved.
             let host = world.host(ip);
             let (blob, _) = host.context().open("p", b"k").await.unwrap();
@@ -5636,7 +5636,7 @@ mod tests {
         });
 
         // Taking a second snapshot would replace the synced blob with an empty image.
-        Runner::from(checkpoint).simulate(|world| async move {
+        Runner::from(checkpoint).orchestrate(|world| async move {
             assert_eq!(world.host(ip).logical_blob("p", b"k").unwrap(), b"saved");
         });
     }
@@ -5668,7 +5668,7 @@ mod tests {
 
         // Conversion does not admit a write to the host's DNS table.
         let ip = IpAddr::from([10, 0, 0, 1]);
-        let ((), checkpoint) = Runner::default().simulate_and_recover(|world| async move {
+        let ((), checkpoint) = Runner::default().orchestrate_and_recover(|world| async move {
             let host = world.host(ip);
             finish_during_teardown(host.context(), move |pause| {
                 host.resolver_register(Name(pause), Some(vec![ip]));
@@ -5676,7 +5676,7 @@ mod tests {
         });
 
         // Only updates admitted before teardown belong to the recovered image.
-        Runner::from(checkpoint).simulate(|world| async move {
+        Runner::from(checkpoint).orchestrate(|world| async move {
             assert!(world.host(ip).context().resolve("late").await.is_err());
         });
     }
@@ -5686,7 +5686,7 @@ mod tests {
     #[case::sleep(true)]
     fn test_multihead_worker_finishes_during_teardown(#[case] sleep: bool) {
         let ip = IpAddr::from([10, 0, 0, 1]);
-        let (audit, checkpoint) = Runner::default().simulate_and_recover(|world| async move {
+        let (audit, checkpoint) = Runner::default().orchestrate_and_recover(|world| async move {
             // Pause an admitted DNS write or an alarm about to enter the heap.
             let host = world.host(ip);
             let owner = host.context();
@@ -5721,7 +5721,7 @@ mod tests {
         // The saved DNS table and audit history must include the same admitted update.
         assert_eq!(checkpoint.auditor().state(), audit.state());
         if !sleep {
-            Runner::from(checkpoint).simulate(|world| async move {
+            Runner::from(checkpoint).orchestrate(|world| async move {
                 assert_eq!(
                     world.host(ip).context().resolve("peer").await.unwrap(),
                     vec![ip]
@@ -5787,7 +5787,8 @@ mod tests {
     #[test]
     fn test_multihead_isolated_storage_metrics_dns_and_networking() {
         let run = || {
-            let (audit, checkpoint) = Runner::seeded(42).simulate_and_recover(|world| async move {
+            let runner = Runner::seeded(42);
+            let (audit, checkpoint) = runner.orchestrate_and_recover(|world| async move {
                 let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
                 let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
                 let ip3 = IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 3));
@@ -5866,7 +5867,7 @@ mod tests {
             });
 
             // Checkpoint preserves every host's durable storage and DNS across restart.
-            Runner::from(checkpoint).simulate(|world| async move {
+            Runner::from(checkpoint).orchestrate(|world| async move {
                 let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
                 let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
                 let h1 = world.host(ip1);
@@ -5903,7 +5904,7 @@ mod tests {
 
     #[test]
     fn test_multihead_crash_restart_and_independent_stop() {
-        Runner::seeded(7).simulate(|world| async move {
+        Runner::seeded(7).orchestrate(|world| async move {
             let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
             let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
             let h1 = world.host(ip1);
@@ -5994,7 +5995,7 @@ mod tests {
 
         // 1. Re-entrant crash() from Bytes::from_owner Drop must not overwrite durable snapshot,
         //    and a stale context cannot bind, dial or open storage after restart.
-        Runner::seeded(11).simulate(|world| async move {
+        Runner::seeded(11).orchestrate(|world| async move {
             let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 2, 1));
             let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2));
             let host_a = world.host(ip_a);
@@ -6077,7 +6078,7 @@ mod tests {
 
         // A scan or a later write can settle a mutation whose buffer owner crashes the host.
         for scan in [false, true] {
-            Runner::seeded(17).simulate(|world| async move {
+            Runner::seeded(17).orchestrate(|world| async move {
                 let host = world.host(IpAddr::from([10, 0, 2, 7]));
                 let ctx = host.context();
                 let (blob, _) = ctx.open("p", b"key").await.unwrap();
@@ -6108,7 +6109,7 @@ mod tests {
         }
 
         // 2. A pending reordered write held by the controller terminates with Error::Closed on host crash.
-        Runner::timed(Duration::from_secs(5)).simulate(|world| async move {
+        Runner::timed(Duration::from_secs(5)).orchestrate(|world| async move {
             let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 2, 9));
             let host_a = world.host(ip_a);
             host_a.context().storage().set_config(FaultConfig {
@@ -6128,7 +6129,7 @@ mod tests {
     fn test_multihead_audit_scope_and_checkpoint_default_fault_isolation() {
         // Identical operations on distinct hosts produce distinct audit digests.
         let run_on = |use_first: bool| {
-            Runner::seeded(5).simulate(|world| async move {
+            Runner::seeded(5).orchestrate(|world| async move {
                 let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 3, 1));
                 let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 3, 2));
                 let a = world.host(ip_a);
@@ -6144,7 +6145,7 @@ mod tests {
         assert_ne!(run_on(true), run_on(false));
 
         // Faults on one host leave defaults for other hosts intact across recovery.
-        let (_, checkpoint) = Runner::seeded(5).simulate_and_recover(|world| async move {
+        let (_, checkpoint) = Runner::seeded(5).orchestrate_and_recover(|world| async move {
             world
                 .host(IpAddr::V4(Ipv4Addr::LOCALHOST))
                 .context()
@@ -6154,7 +6155,7 @@ mod tests {
             let a = world.host(ip_a);
             a.context().open("p", b"ok").await.unwrap();
         });
-        Runner::from(checkpoint).simulate(|world| async move {
+        Runner::from(checkpoint).orchestrate(|world| async move {
             let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 3, 11));
             let b = world.host(ip_b);
             b.context().open("p", b"ok").await.unwrap();
@@ -6187,7 +6188,7 @@ mod tests {
             }
         }
 
-        Runner::seeded(17).simulate(|world| async move {
+        Runner::seeded(17).orchestrate(|world| async move {
             let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 4, 1));
             let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 4, 2));
             let host_a = world.host(ip_a);
@@ -6265,7 +6266,7 @@ mod tests {
                 self.host.crash();
             }
         }
-        Runner::seeded(19).simulate(|world| async move {
+        Runner::seeded(19).orchestrate(|world| async move {
             let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 4, 10));
             let host_a = world.host(ip_a);
             let ctx_a = host_a.context();
@@ -6290,7 +6291,7 @@ mod tests {
         // 3. Stale handles cannot change the checkpoint audit. A storage fork keeps
         //    durable bytes and resets the fault configuration and DNS.
         let ((stale_sink, stale_blob), checkpoint) =
-            Runner::seeded(23).simulate_and_recover(|world| async move {
+            Runner::seeded(23).orchestrate_and_recover(|world| async move {
                 let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 4, 20));
                 let host_a = world.host(ip_a);
                 host_a.context().storage().set_config(FaultConfig {
@@ -6325,7 +6326,7 @@ mod tests {
             .now_or_never();
         assert_eq!(checkpoint.auditor().state(), digest_before);
 
-        checkpoint.fork_storage().simulate(|world| async move {
+        checkpoint.fork_storage().orchestrate(|world| async move {
             let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 4, 20));
             let host_a = world.host(ip_a);
             let ctx_a = host_a.context();
@@ -6347,7 +6348,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "cannot crash host from within its own task")]
     fn test_multihead_self_crash_panics_cleanly_without_teardown_double_panic() {
-        Runner::seeded(31).simulate(|world| async move {
+        Runner::seeded(31).orchestrate(|world| async move {
             let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 5, 1));
             let host = world.host(ip);
             let ctx = host.context();
@@ -6379,7 +6380,7 @@ mod tests {
             }
         }
         let closed = Arc::new(AtomicBool::new(false));
-        let (_, cp) = Runner::seeded(37).simulate_and_recover({
+        let (_, cp) = Runner::seeded(37).orchestrate_and_recover({
             let closed = closed.clone();
             move |world| async move {
                 let host_a = world.host(ip_a);
@@ -6436,7 +6437,7 @@ mod tests {
             }
         }
         let sleep_drop_ran = Arc::new(AtomicBool::new(false));
-        let (_, cp_alarm) = Runner::seeded(39).simulate_and_recover({
+        let (_, cp_alarm) = Runner::seeded(39).orchestrate_and_recover({
             let sleep_drop_ran = sleep_drop_ran.clone();
             move |world| async move {
                 let host_a = world.host(ip_a);
@@ -6459,7 +6460,7 @@ mod tests {
             }
         });
         assert!(sleep_drop_ran.load(Ordering::SeqCst));
-        Runner::from(cp_alarm).simulate(|world| async move {
+        Runner::from(cp_alarm).orchestrate(|world| async move {
             let host_a = world.host(ip_a);
             let host_b = world.host(ip_b);
             let mut lb = host_b
@@ -6478,7 +6479,7 @@ mod tests {
         });
 
         // 3. Only the owner can bind its address, even before it reactivates.
-        Runner::from(cp).simulate(|world| async move {
+        Runner::from(cp).orchestrate(|world| async move {
             assert_eq!(world.hosts(), vec![ip_a, ip_b]);
             assert!(matches!(
                 world

@@ -346,7 +346,7 @@ mod tests {
     #[case::address_in_use(false)]
     fn bind_failure_during_startup(#[case] crash: bool) {
         let config = deterministic::Config::default().with_catch_panics(true);
-        deterministic::Runner::new(config).simulate(|world| async move {
+        deterministic::Runner::new(config).orchestrate(|world| async move {
             // Only the live host has an address conflict.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let context = host.context();

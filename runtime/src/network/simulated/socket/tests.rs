@@ -219,7 +219,7 @@ fn test_host_ip_isolation_revocation_and_port_release() {
 
 #[test]
 fn test_simulated_pipelined_latency_and_bandwidth() {
-    DeterministicRunner::seeded(11).simulate(|world| async move {
+    DeterministicRunner::seeded(11).orchestrate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         let h_a = world.host(ip_a);
@@ -273,7 +273,7 @@ fn test_simulated_pipelined_latency_and_bandwidth() {
 
 #[test]
 fn test_simulated_update_remove_partition_blackhole_and_clean_eof() {
-    DeterministicRunner::seeded(22).simulate(|world| async move {
+    DeterministicRunner::seeded(22).orchestrate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2));
         let h_a = world.host(ip_a);
@@ -392,7 +392,7 @@ fn test_simulated_update_remove_partition_blackhole_and_clean_eof() {
 
 #[test]
 fn test_stream_order_preserved_on_equal_arrival_after_link_update() {
-    DeterministicRunner::seeded(33).simulate(|world| async move {
+    DeterministicRunner::seeded(33).orchestrate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 2, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2));
         let h_a = world.host(ip_a);
@@ -423,7 +423,7 @@ fn test_stream_order_preserved_on_equal_arrival_after_link_update() {
 
 #[test]
 fn test_ready_sleeper_not_skipped_past_by_future_network_event() {
-    DeterministicRunner::timed(Duration::from_millis(100)).simulate(|world| async move {
+    DeterministicRunner::timed(Duration::from_millis(100)).orchestrate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 3, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 3, 2));
         let h_a = world.host(ip_a);
@@ -453,7 +453,7 @@ fn test_ready_sleeper_not_skipped_past_by_future_network_event() {
 
 #[test]
 fn test_blackholed_dials_do_not_multiply_wakeups_or_leak() {
-    DeterministicRunner::timed(Duration::from_secs(5)).simulate(|world| async move {
+    DeterministicRunner::timed(Duration::from_secs(5)).orchestrate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 4, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 4, 2));
         let ip_c = IpAddr::V4(Ipv4Addr::new(10, 0, 4, 3));
@@ -523,7 +523,7 @@ fn test_reentrant_bytes_owner_drop_does_not_deadlock_fabric() {
         }
     }
 
-    DeterministicRunner::timed(Duration::from_secs(5)).simulate(|world| async move {
+    DeterministicRunner::timed(Duration::from_secs(5)).orchestrate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 5, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 5, 2));
         let h_a = world.host(ip_a);
@@ -551,7 +551,7 @@ fn test_reentrant_bytes_owner_drop_does_not_deadlock_fabric() {
 
 #[test]
 fn test_default_link_resumes_only_inherited_directions() {
-    DeterministicRunner::default().simulate(|world| async move {
+    DeterministicRunner::default().orchestrate(|world| async move {
         // Two dialers share a listener. One direction has an explicit override.
         let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
         let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
@@ -585,7 +585,7 @@ fn test_default_link_resumes_only_inherited_directions() {
 
 #[test]
 fn test_set_default_link_none_clears_orphan_deliveries_and_fifo_history() {
-    DeterministicRunner::timed(Duration::from_secs(30)).simulate(|world| async move {
+    DeterministicRunner::timed(Duration::from_secs(30)).orchestrate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 6, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 6, 2));
         let h_a = world.host(ip_a);
@@ -623,7 +623,7 @@ fn test_retired_oracle_does_not_mutate_checkpoint_and_bandwidth_audit_distinct()
     //    checkpoint RNG or auditor compared with a control recovery.
     let run_and_recover = |poll_stale: bool| {
         let ((stale_oracle, mut stale_sink), checkpoint) = DeterministicRunner::seeded(9)
-            .simulate_and_recover(|world| async move {
+            .orchestrate_and_recover(|world| async move {
                 let oracle = world.network();
                 let addr = SocketAddr::from(([127, 0, 0, 1], 8099));
                 oracle
@@ -648,7 +648,7 @@ fn test_retired_oracle_does_not_mutate_checkpoint_and_bandwidth_audit_distinct()
         }
         let audit_before = checkpoint.auditor().state();
         let draw = DeterministicRunner::from(checkpoint)
-            .simulate(|mut world| async move { world.next_u64() });
+            .orchestrate(|mut world| async move { world.next_u64() });
         (audit_before, draw)
     };
     assert_eq!(run_and_recover(false), run_and_recover(true));
@@ -656,7 +656,7 @@ fn test_retired_oracle_does_not_mutate_checkpoint_and_bandwidth_audit_distinct()
     // 2. limit_bandwidth(None) vs limit_bandwidth(Some(usize::MAX)) have distinct audit digests.
     let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 7, 1));
     let run = |egress: Option<usize>| {
-        DeterministicRunner::seeded(9).simulate(|world| async move {
+        DeterministicRunner::seeded(9).orchestrate(|world| async move {
             world.network().limit_bandwidth(ip_a, egress, None);
             world.auditor().state()
         })
@@ -666,7 +666,7 @@ fn test_retired_oracle_does_not_mutate_checkpoint_and_bandwidth_audit_distinct()
 
 #[test]
 fn test_remove_link_preserves_arrived_prefix_and_partition_releases_ephemeral_ports() {
-    DeterministicRunner::timed(Duration::from_secs(10)).simulate(|world| async move {
+    DeterministicRunner::timed(Duration::from_secs(10)).orchestrate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 8, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 8, 2));
         let h_a = world.host(ip_a);
@@ -731,7 +731,7 @@ fn test_remove_link_preserves_arrived_prefix_and_partition_releases_ephemeral_po
 fn test_fail_behavior_jitter_ingress_cap_backpressure_and_set_online() {
     // 1. Seeded jitter preserves byte ordering and deterministic auditor state.
     let run_jitter = || {
-        DeterministicRunner::seeded(41).simulate(|world| async move {
+        DeterministicRunner::seeded(41).orchestrate(|world| async move {
             let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 9, 1));
             let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 9, 2));
             let h_a = world.host(ip_a);
@@ -765,7 +765,7 @@ fn test_fail_behavior_jitter_ingress_cap_backpressure_and_set_online() {
 
     // 2. Behavior::Fail, set_online(false/true), ingress bandwidth cap, and >64 KiB
     //    backpressure over a latency link.
-    DeterministicRunner::timed(Duration::from_secs(30)).simulate(|world| async move {
+    DeterministicRunner::timed(Duration::from_secs(30)).orchestrate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 9, 10));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 9, 11));
         let h_a = world.host(ip_a);
@@ -839,7 +839,7 @@ fn test_dial_rtt_connect_timeout_and_fail_then_deliver_during_blackhole() {
         .with_seed(51)
         .with_connect_timeout(Some(NZDuration!(Duration::from_millis(500))))
         .with_read_write_timeout(Some(NZDuration!(Duration::from_secs(5))));
-    DeterministicRunner::new(cfg).simulate(|world| async move {
+    DeterministicRunner::new(cfg).orchestrate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 10, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 10, 2));
         let h_a = world.host(ip_a);
@@ -927,7 +927,7 @@ fn test_send_deadline_during_buffer_copy(
 
     let cfg = DeterministicConfig::default()
         .with_read_write_timeout(Some(NZDuration!(Duration::from_millis(2))));
-    DeterministicRunner::new(cfg).simulate(|world| async move {
+    DeterministicRunner::new(cfg).orchestrate(|world| async move {
         let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
         let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
         let addr = SocketAddr::new(b.ip(), 8080);
@@ -987,7 +987,7 @@ fn test_read_write_timeout_on_stalled_send_and_recv() {
     let cfg = DeterministicConfig::default()
         .with_seed(52)
         .with_read_write_timeout(Some(NZDuration!(Duration::from_millis(300))));
-    DeterministicRunner::new(cfg).simulate(|world| async move {
+    DeterministicRunner::new(cfg).orchestrate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 11, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 11, 2));
         let h_a = world.host(ip_a);
@@ -1040,7 +1040,7 @@ fn test_checkpoint_preserves_network_topology_and_revokes_streams() {
     let ip_c = IpAddr::V4(Ipv4Addr::new(10, 0, 12, 3));
 
     let (stale_stream, checkpoint) =
-        DeterministicRunner::seeded(53).simulate_and_recover(|world| async move {
+        DeterministicRunner::seeded(53).orchestrate_and_recover(|world| async move {
             let _h_a = world.host(ip_a);
             let _h_b = world.host(ip_b);
             let h_c = world.host(ip_c);
@@ -1085,7 +1085,7 @@ fn test_checkpoint_preserves_network_topology_and_revokes_streams() {
     ));
 
     // Recovered run inherits links, latency, bandwidth cap, partition, and offline state.
-    DeterministicRunner::from(checkpoint).simulate(|world| async move {
+    DeterministicRunner::from(checkpoint).orchestrate(|world| async move {
         let h_a = world.host(ip_a);
         let h_b = world.host(ip_b);
         let h_c = world.host(ip_c);
@@ -1148,7 +1148,7 @@ fn test_cancel_releases_socket_waiters(#[case] config: DeterministicConfig) {
         fn wake_by_ref(_: &Arc<Self>) {}
     }
 
-    DeterministicRunner::new(config).simulate(|world| async move {
+    DeterministicRunner::new(config).orchestrate(|world| async move {
         // Keep both sockets alive after canceling a blocked write and an idle read.
         let a = world.host(IpAddr::from([10, 0, 0, 1]));
         let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
@@ -1192,7 +1192,7 @@ fn test_stream_drop_and_custom_waker_drop_and_blackhole_inflight() {
         }
     }
 
-    DeterministicRunner::seeded(54).simulate(|world| async move {
+    DeterministicRunner::seeded(54).orchestrate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 13, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 13, 2));
         let h_a = world.host(ip_a);
@@ -1305,7 +1305,7 @@ fn test_jitter_preserves_a_deadline_below_the_mean() {
     // Even the largest jitter sample here is smaller than 40 ns.
     let deadline = Duration::from_secs(1 << 32);
     let config = DeterministicConfig::default().with_connect_timeout(Some(NZDuration!(deadline)));
-    DeterministicRunner::new(config).simulate(|world| async move {
+    DeterministicRunner::new(config).orchestrate(|world| async move {
         let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
         let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
         let addr = SocketAddr::new(b.ip(), 8080);
@@ -1326,7 +1326,7 @@ fn test_deadlines_survive_the_clock_limit() {
     let cfg = DeterministicConfig::default()
         .with_cycle(NZDuration!(tick))
         .with_start_time(end - tick);
-    DeterministicRunner::new(cfg).simulate(|world| async move {
+    DeterministicRunner::new(cfg).orchestrate(|world| async move {
         let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
         let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
         let addr = SocketAddr::new(b.ip(), 8080);
@@ -1378,7 +1378,7 @@ fn test_deadlines_survive_the_clock_limit() {
 #[case::first_bind(false)]
 #[case::rebind(true)]
 fn test_dial_cannot_reach_a_late_listener(#[case] rebind: bool) {
-    coarse_runner().simulate(|world| async move {
+    coarse_runner().orchestrate(|world| async move {
         let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
         let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
         let addr = SocketAddr::new(b.ip(), 8080);
@@ -1411,7 +1411,7 @@ fn test_dial_cannot_reach_a_late_listener(#[case] rebind: bool) {
 
 #[test]
 fn test_dial_starts_round_trip_when_blackhole_clears() {
-    coarse_runner().simulate(|world| async move {
+    coarse_runner().orchestrate(|world| async move {
         let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
         let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
         let addr = SocketAddr::new(b.ip(), 8080);
@@ -1443,7 +1443,7 @@ fn test_dial_starts_round_trip_when_blackhole_clears() {
 #[case::dial(true)]
 #[case::write(false)]
 fn test_timeout_precedes_later_cut(#[case] connecting: bool) {
-    coarse_runner().simulate(|world| async move {
+    coarse_runner().orchestrate(|world| async move {
         let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
         let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
         let addr = SocketAddr::new(b.ip(), 8080);
@@ -1480,7 +1480,7 @@ fn test_timeout_precedes_later_cut(#[case] connecting: bool) {
 
 #[test]
 fn test_cancel_releases_already_transmitted_sibling() {
-    DeterministicRunner::default().simulate(|world| async move {
+    DeterministicRunner::default().orchestrate(|world| async move {
         let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
         let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
         let addr = SocketAddr::new(b.ip(), 8080);
@@ -1538,7 +1538,7 @@ impl ArcWake for PauseWake {
 
 #[test]
 fn test_crash_wakes_accept_during_an_earlier_dial() {
-    DeterministicRunner::default().simulate(|world| async move {
+    DeterministicRunner::default().orchestrate(|world| async move {
         // Stop the dialer in the first accept's wake after it queues the connection.
         let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
         let b = world.host(IpAddr::from([10, 0, 0, 2]));
@@ -1607,7 +1607,7 @@ fn test_send_deadline_wakes_during_peer_cancellation(#[case] cancel_ms: u64) {
     let config = DeterministicConfig::default()
         .with_connect_timeout(Some(NZDuration!(ms(cancel_ms))))
         .with_read_write_timeout(Some(NZDuration!(ms(2))));
-    DeterministicRunner::new(config).simulate(|world| async move {
+    DeterministicRunner::new(config).orchestrate(|world| async move {
         // The dial callback cancels the read before or during dispatch of the send deadline.
         //
         //                    0 ms            1 ms           2 ms
@@ -1684,7 +1684,7 @@ fn test_send_deadline_wakes_during_peer_cancellation(#[case] cancel_ms: u64) {
 fn test_writer_deadline_after_pipe_removal(#[case] crash: bool) {
     let timeout = Duration::from_millis(2);
     let config = DeterministicConfig::default().with_read_write_timeout(Some(NZDuration!(timeout)));
-    DeterministicRunner::new(config).simulate(|world| async move {
+    DeterministicRunner::new(config).orchestrate(|world| async move {
         // Park a read on the first connection and fill the second connection's window.
         let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
         let victim = world.host(IpAddr::from([10, 0, 0, 2]));
@@ -1740,7 +1740,7 @@ fn test_sibling_wakes_during_cancel(#[case] second_byte: bool, #[case] close: bo
     let ms = Duration::from_millis;
     let config = DeterministicConfig::default()
         .with_read_write_timeout((!close).then(|| NZDuration!(ms(2))));
-    DeterministicRunner::new(config).simulate(|world| async move {
+    DeterministicRunner::new(config).orchestrate(|world| async move {
         // A full window on X delays Y's bytes on the same link.
         //
         //              0 ms            1 ms          2 ms          20 ms
@@ -1806,7 +1806,7 @@ fn test_sibling_wakes_during_cancel(#[case] second_byte: bool, #[case] close: bo
 #[case::redial(false)]
 #[case::live_sibling(true)]
 fn test_discarded_chunk_does_not_delay_another_stream(#[case] sibling: bool) {
-    DeterministicRunner::default().simulate(|world| async move {
+    DeterministicRunner::default().orchestrate(|world| async move {
         let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
         let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
         let addr = SocketAddr::new(b.ip(), 8080);
@@ -1849,7 +1849,7 @@ fn test_coarse_cycle_deadlines_and_poisoned_peek() {
         .with_connect_timeout(Some(NZDuration!(Duration::from_millis(2))))
         .with_read_write_timeout(Some(NZDuration!(Duration::from_millis(2))));
 
-    DeterministicRunner::new(cfg).simulate(|world| async move {
+    DeterministicRunner::new(cfg).orchestrate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 14, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 14, 2));
         let h_a = world.host(ip_a);
@@ -1910,7 +1910,7 @@ fn test_coarse_cycle_deadlines_and_poisoned_peek() {
 #[test]
 fn test_untimed_dial_wakes_when_blackhole_clears() {
     let config = DeterministicConfig::default().with_connect_timeout(None);
-    DeterministicRunner::new(config).simulate(|world| async move {
+    DeterministicRunner::new(config).orchestrate(|world| async move {
         // Interrupt the round trip and advance past its original arrival time.
         let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
         let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
@@ -1946,7 +1946,7 @@ fn test_untimed_dial_wakes_when_blackhole_clears() {
 /// A peer crash clears the pipe but leaves the local reader's prefetched bytes intact.
 #[test]
 fn test_peer_crash_preserves_read_ahead() {
-    DeterministicRunner::default().simulate(|world| async move {
+    DeterministicRunner::default().orchestrate(|world| async move {
         // Leave one byte of room in the reader's buffer.
         let a = world.host(IpAddr::from([10, 0, 0, 1]));
         let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
