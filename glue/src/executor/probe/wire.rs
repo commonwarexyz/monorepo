@@ -1,0 +1,179 @@
+//! Messages exchanged over the probe's channel.
+
+use super::Checkpoint;
+pub(super) use crate::stateful::probe::Tag;
+use bytes::BufMut;
+use commonware_codec::{Buf, Codec, EncodeSize, Error, FixedSize, Read, ReadExt as _, Write};
+use commonware_consensus::{
+    Block,
+    aggregation::{scheme::Scheme, types::Certificate},
+    types::OutputIndex,
+};
+use std::sync::Arc;
+
+/// Executor probes extend the shared request and response tags with a bounded floor request.
+const REQUEST_AT: u8 = 2;
+/// An ordinary cached reply must not consume a pending floor request.
+pub(super) const RESPONSE_AT: u8 = 3;
+
+/// A checkpoint as it travels between peers. Its block is unbound until the receiver computes
+/// the block's digest and checks it against the certificate.
+pub(super) struct Response<S, B, F>
+where
+    S: Scheme<B::Digest>,
+    B: Block,
+{
+    pub(super) certificate: Certificate<S, B::Digest>,
+    pub(super) block: Arc<B>,
+    pub(super) floor: Option<F>,
+}
+
+impl<S, B, F> Response<S, B, F>
+where
+    S: Scheme<B::Digest>,
+    B: Block,
+{
+    /// Returns the response that serves `checkpoint`.
+    pub(super) fn new(checkpoint: Checkpoint<S, B, F>) -> Self {
+        Self {
+            certificate: checkpoint.certificate,
+            block: checkpoint.block.inner_shared(),
+            floor: checkpoint.floor,
+        }
+    }
+}
+
+/// A message exchanged with peers over the probe's channel.
+pub(super) enum Message<S, B, F>
+where
+    S: Scheme<B::Digest>,
+    B: Block,
+{
+    /// Asks for the receiver's newest checkpoint.
+    Request,
+    /// Asks for the newest checkpoint with a floor at or below this input index.
+    RequestAt(OutputIndex),
+    /// The sender's newest checkpoint.
+    Response(Response<S, B, F>),
+    /// A checkpoint with the result of a bounded floor lookup.
+    ResponseAt(Response<S, B, F>),
+}
+
+impl<S, B, F> Write for Message<S, B, F>
+where
+    S: Scheme<B::Digest>,
+    B: Block,
+    F: Codec,
+{
+    fn write(&self, writer: &mut impl BufMut) {
+        match self {
+            Self::Request => Tag::Request.write(writer),
+            Self::RequestAt(index) => {
+                REQUEST_AT.write(writer);
+                index.write(writer);
+            }
+            Self::Response(checkpoint) | Self::ResponseAt(checkpoint) => {
+                if matches!(self, Self::ResponseAt(_)) {
+                    RESPONSE_AT.write(writer);
+                } else {
+                    Tag::Response.write(writer);
+                }
+                checkpoint.certificate.write(writer);
+                checkpoint.block.write(writer);
+                checkpoint.floor.write(writer);
+            }
+        }
+    }
+}
+
+impl<S, B, F> EncodeSize for Message<S, B, F>
+where
+    S: Scheme<B::Digest>,
+    B: Block,
+    F: Codec,
+{
+    fn encode_size(&self) -> usize {
+        Tag::SIZE
+            + match self {
+                Self::Request => 0,
+                Self::RequestAt(_) => OutputIndex::SIZE,
+                Self::Response(checkpoint) | Self::ResponseAt(checkpoint) => {
+                    checkpoint.certificate.encode_size()
+                        + checkpoint.block.encode_size()
+                        + checkpoint.floor.encode_size()
+                }
+            }
+    }
+}
+
+impl<S, B, F> Read for Message<S, B, F>
+where
+    S: Scheme<B::Digest>,
+    B: Block + Codec,
+    F: Codec,
+{
+    /// The codec configurations of the certificate, the block, and the floor.
+    type Cfg = (<S::Certificate as Read>::Cfg, B::Cfg, F::Cfg);
+
+    fn read_cfg(
+        reader: &mut impl Buf,
+        (certificate, block, floor): &Self::Cfg,
+    ) -> Result<Self, Error> {
+        let bounded = match reader.chunk().first() {
+            Some(&REQUEST_AT) => {
+                u8::read(reader)?;
+                return Ok(Self::RequestAt(OutputIndex::read(reader)?));
+            }
+            Some(&RESPONSE_AT) => {
+                u8::read(reader)?;
+                true
+            }
+            _ => match Tag::read(reader)? {
+                Tag::Request => return Ok(Self::Request),
+                Tag::Response => false,
+            },
+        };
+        let response = Response {
+            certificate: Certificate::read_cfg(reader, certificate)?,
+            block: Arc::new(B::read_cfg(reader, block)?),
+            floor: Option::<F>::read_cfg(reader, floor)?,
+        };
+        Ok(if bounded {
+            Self::ResponseAt(response)
+        } else {
+            Self::Response(response)
+        })
+    }
+}
+
+impl<S, B, F> Message<S, B, F>
+where
+    S: Scheme<B::Digest>,
+    B: Block + Codec,
+    F: Codec,
+{
+    /// Returns the codec configuration of a message whose certificates `scheme` verifies.
+    pub(super) fn codec(scheme: &S, block: B::Cfg, floor: F::Cfg) -> <Self as Read>::Cfg {
+        (scheme.certificate_codec_config(), block, floor)
+    }
+}
+
+#[cfg(feature = "arbitrary")]
+impl<S, B, F> arbitrary::Arbitrary<'_> for Message<S, B, F>
+where
+    S: Scheme<B::Digest>,
+    B: Block + for<'a> arbitrary::Arbitrary<'a>,
+    F: for<'a> arbitrary::Arbitrary<'a>,
+    Certificate<S, B::Digest>: for<'a> arbitrary::Arbitrary<'a>,
+{
+    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        if u.arbitrary()? {
+            return Ok(Self::Request);
+        }
+        Ok(Self::Response(Response {
+            certificate: u.arbitrary()?,
+            block: Arc::new(u.arbitrary()?),
+            floor: u.arbitrary()?,
+        }))
+    }
+}

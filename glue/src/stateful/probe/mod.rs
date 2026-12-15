@@ -176,6 +176,8 @@ pub use mailbox::Mailbox;
 mod sample;
 
 mod wire;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use wire::Tag;
 
 #[cfg(test)]
 mod test {

@@ -83,10 +83,61 @@ pub mod da_aggregate {
 
 /// `2f+1` threshold nullification keys.
 pub mod nullify {
-    use crate::multimmit::scheme::{Namespace, NullifyFaults, NullifySubject};
-    use commonware_cryptography::impl_certificate_bls12381_threshold;
+    use crate::multimmit::{
+        checkpoint,
+        scheme::{Namespace, NullifyFaults, NullifySubject},
+    };
+    use commonware_cryptography::{
+        bls12381::{certificate::threshold::Generic, primitives::variant::Variant},
+        certificate::{Membership, Roster as _},
+        impl_certificate_bls12381_threshold,
+    };
+    use commonware_utils::Array;
 
     impl_certificate_bls12381_threshold!(&'a NullifySubject, Namespace, NullifyFaults);
+
+    impl<P: Array, V: Variant> Scheme<P, V> {
+        /// Rebinds the validated sharing to the checkpoint signing namespace.
+        pub(in crate::multimmit::scheme) fn checkpoint(
+            &self,
+            namespace: &[u8],
+        ) -> checkpoint::Scheme<P, V> {
+            match &self.generic {
+                Generic::Signer {
+                    participants,
+                    polynomial,
+                    share,
+                    ..
+                } => checkpoint::Scheme::signer(
+                    namespace,
+                    participants.clone(),
+                    polynomial.clone(),
+                    share.clone(),
+                )
+                .expect("validated nullification share belongs to its sharing"),
+                Generic::Verifier {
+                    participants,
+                    polynomial,
+                    ..
+                } => {
+                    if let Some(Membership::Member(index)) = self.me() {
+                        return checkpoint::Scheme::member(
+                            namespace,
+                            participants.clone(),
+                            polynomial.clone(),
+                            &participants[usize::from(index)],
+                        )
+                        .expect("member belongs to its roster");
+                    }
+                    checkpoint::Scheme::verifier(
+                        namespace,
+                        participants.clone(),
+                        polynomial.clone(),
+                    )
+                }
+            }
+        }
+    }
 }
 
 /// Data-availability certificates from an `n-2f` threshold sharing (the default).

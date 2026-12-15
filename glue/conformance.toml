@@ -1,3 +1,7 @@
+["commonware_glue::executor::probe::tests::conformance::CodecConformance<wire::Message<TestScheme,Executed,Floor>>"]
+n_cases = 128
+hash = "1898ab3815306e602fd047d81fcc4b12bb328af176643fb37c8449f5e4650a98"
+
 ["commonware_glue::stateful::actor::syncer::tests::conformance::CodecConformance<SyncState<TestScheme,Sha256Digest>>"]
 n_cases = 65536
 hash = "334bc977cfa11a849de1b135da67dd6b2103608838a8a5fa2093b401ea161a78"
