@@ -206,7 +206,9 @@ jobs:
     - name: Test all targets
       env:
         COMMONWARE_SIMD_EXPECT_BACKEND: ${{ matrix.platform.simd-backend }}
-      run: just partition=${{ matrix.partition || '1/1' }} fuzz ${{ matrix.fuzz_dir }}
+      # Linux runners have 4 vCPUs and 16 GB RAM, enough for 2 concurrent targets at 4 GB RSS each.
+      # macOS runners have 7 GB RAM, so keep them sequential.
+      run: just partition=${{ matrix.partition || '1/1' }} fuzz_jobs=${{ matrix.platform.os && '1' || '2' }} fuzz ${{ matrix.fuzz_dir }}
     - name: Save fuzz corpus
       if: success() && github.ref == 'refs/heads/main'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
