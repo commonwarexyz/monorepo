@@ -30,33 +30,44 @@ use tracing::trace;
 /// Queue priority among items waiting for a busy directed link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Priority {
+    /// Wait behind all high-priority items.
     Low,
+    /// Go first when the current transmission finishes.
     High,
 }
 
 /// Whether a scheduled item succeeds on the link or is lost after transmission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delivery {
+    /// Charge both endpoints and queue the payload for arrival.
     Deliver,
+    /// Charge only the sender and discard the payload after transmission.
     Drop,
 }
 
 /// An item submitted to [`Scheduler::enqueue`].
 #[derive(Clone, Debug)]
 pub struct Item<M> {
-    /// Identifies a channel or a pipe independently of the data it carries.
+    /// Caller-supplied identifier carried through transmission and arrival.
     pub tag: u64,
+    /// The remaining bytes determine the transmission size.
     pub payload: M,
+    /// Propagation time after transmission.
     pub latency: Duration,
+    /// Whether the payload reaches the receiver.
     pub delivery: Delivery,
+    /// Queue to use if the link is busy.
     pub priority: Priority,
 }
 
 /// Accounting information available when transmission finishes, before propagation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Completion<P> {
+    /// Sending endpoint.
     pub origin: P,
+    /// Intended receiving endpoint, even for a lost item.
     pub recipient: P,
+    /// The submitted [Item::tag].
     pub tag: u64,
 }
 
@@ -112,8 +123,9 @@ type Wave<P, M> = Vec<((P, P), Status<M>)>;
 ///                                  +----> lost
 /// ```
 ///
-/// The clock owner must settle transmissions due by the time of each command.
-/// Arrivals can stay queued until the caller consumes them.
+/// Use nondecreasing timestamps. Call [Self::advance] before issuing commands
+/// at a new time. Drain due arrivals with [Self::pop_arrival] before jumping
+/// to [Self::next], which includes the earliest unread arrival.
 ///
 /// Only the head of each arrival queue needs a timer. Followers keep their own propagation
 /// times until they reach the head, so canceling a pipe removes the delay due to its bytes.
@@ -137,6 +149,12 @@ pub struct Scheduler<P, M> {
     next_bandwidth_event: Option<SystemTime>,
 }
 
+impl<P: Clone + Ord + Debug, M: Buf> Default for Scheduler<P, M> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<P: Clone + Ord + Debug, M: Buf> Scheduler<P, M> {
     /// Creates an empty scheduler with no bandwidth or backlog limits.
     pub const fn new() -> Self {
@@ -158,7 +176,8 @@ impl<P: Clone + Ord + Debug, M: Buf> Scheduler<P, M> {
         debug_assert!(self.next_bandwidth_event.is_none_or(|at| at > now));
     }
 
-    /// Set an endpoint's bandwidth limits and finish any transfers that become unlimited.
+    /// Set outbound and inbound limits in bytes per second. Use `None` to
+    /// remove a limit. Returns transfers that finish immediately as a result.
     pub fn limit(
         &mut self,
         now: SystemTime,
@@ -349,7 +368,8 @@ impl<P: Clone + Ord + Debug, M: Buf> Scheduler<P, M> {
         completions
     }
 
-    /// Return a transmission report only if this item finishes immediately.
+    /// Submit an item and report it only if transmission finishes immediately.
+    /// A full waiting queue discards the item without a report.
     pub fn enqueue(
         &mut self,
         now: SystemTime,

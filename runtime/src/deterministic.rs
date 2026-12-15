@@ -77,7 +77,7 @@ pub mod storage;
 
 /// Controls and statistics for sockets in a multi-host simulation.
 pub mod network {
-    pub use crate::network::faulty::{Behavior, Link, NetworkError, Oracle, Statistics};
+    pub use crate::network::simulated::socket::{Behavior, Link, NetworkError, Oracle, Statistics};
 }
 pub use crate::storage::faulty::{
     Config as FaultConfig, PartialWriteMode, ResizeConfig, WriteConfig,
@@ -87,8 +87,8 @@ use crate::{
     Panicked, child_label,
     network::{
         audited::Network as AuditedNetwork,
-        faulty::{Fabric, Network as FaultyNetwork, NetworkCheckpoint},
         metered::Network as MeteredNetwork,
+        simulated::socket::{Fabric, Network as SimulatedNetwork, NetworkCheckpoint},
     },
     prefixed_name,
     storage::{
@@ -493,7 +493,7 @@ impl HostState {
             ),
         };
         let revoked = Arc::new(Revocation::default());
-        let base_network = FaultyNetwork::new(
+        let base_network = SimulatedNetwork::new(
             executor.fabric.clone(),
             ip,
             revoked.clone(),
@@ -1347,7 +1347,7 @@ impl Tasks {
     }
 }
 
-type Network = MeteredNetwork<AuditedNetwork<FaultyNetwork>>;
+type Network = MeteredNetwork<AuditedNetwork<SimulatedNetwork>>;
 type Storage = MeteredStorage<AuditedStorage<FaultyStorage<MemStorage>>>;
 
 /// A blob handle whose open stays exclusive until its final owner drops or the blob is removed.

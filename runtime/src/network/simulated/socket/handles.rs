@@ -7,7 +7,7 @@ use super::{
 use crate::{
     Error, IoBufs,
     deterministic::Revocation,
-    network::scheduler::{Delivery, Item, Priority},
+    network::simulated::scheduler::{Delivery, Item, Priority},
 };
 use bytes::{Buf as _, BufMut as _, Bytes, BytesMut};
 use commonware_utils::SystemTimeExt as _;

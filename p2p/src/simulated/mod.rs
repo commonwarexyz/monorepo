@@ -1,6 +1,6 @@
 //! Test peer membership, blocking and channel routing over simulated links.
 //!
-//! [commonware_runtime::network::simulated] schedules loss, latency, priority and bandwidth.
+//! [commonware_runtime::network::simulated::delivery] models latency, loss, priority and bandwidth.
 //! The network uses the caller's clock and random source and needs no socket implementation.
 //! With [commonware_runtime::deterministic], the same seed reproduces the delivery sequence.
 //!

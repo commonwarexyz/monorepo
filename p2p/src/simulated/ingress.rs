@@ -166,7 +166,7 @@ where
     sender.request(make_msg).await
 }
 
-pub use commonware_runtime::network::simulated::Link;
+pub use commonware_runtime::network::simulated::delivery::Link;
 
 /// Interface for modifying the simulated network.
 ///

@@ -169,7 +169,10 @@ mod tests {
     use crate::{
         Clock, Listener as _, Network as _, Runner, Sink as _, Spawner, Stream as _,
         Supervisor as _,
-        network::{faulty::Network as FaultyNetwork, metered::Network as MeteredNetwork, tests},
+        network::{
+            metered::Network as MeteredNetwork, simulated::socket::Network as SimulatedNetwork,
+            tests,
+        },
     };
     use commonware_macros::test_group;
     use rstest::rstest;
@@ -185,7 +188,7 @@ mod tests {
         runner.start(|context| async move {
             tests::test_network_trait(context, || {
                 let mut registry = crate::telemetry::metrics::Registry::default();
-                MeteredNetwork::new(FaultyNetwork::default(), &mut registry)
+                MeteredNetwork::new(SimulatedNetwork::default(), &mut registry)
             })
             .await;
         });
@@ -202,7 +205,7 @@ mod tests {
         runner.start(|context| async move {
             tests::stress_test_network_trait(context, || {
                 let mut registry = crate::telemetry::metrics::Registry::default();
-                MeteredNetwork::new(FaultyNetwork::default(), &mut registry)
+                MeteredNetwork::new(SimulatedNetwork::default(), &mut registry)
             })
             .await;
         });
@@ -220,7 +223,7 @@ mod tests {
 
             // Create a registry and network
             let mut registry = crate::telemetry::metrics::Registry::default();
-            let network = MeteredNetwork::new(FaultyNetwork::default(), &mut registry);
+            let network = MeteredNetwork::new(SimulatedNetwork::default(), &mut registry);
 
             // Set up server.
             // Note this is a deterministic network, so we can use any address

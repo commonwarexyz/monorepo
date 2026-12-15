@@ -191,7 +191,10 @@ mod tests {
         Clock, Error, IoBuf, IoBufs, Listener as _, Network as _, Runner, Sink as _, Spawner,
         Stream as _,
         deterministic::Auditor,
-        network::{audited::Network as AuditedNetwork, faulty::Network as FaultyNetwork, tests},
+        network::{
+            audited::Network as AuditedNetwork, simulated::socket::Network as SimulatedNetwork,
+            tests,
+        },
     };
     use commonware_macros::test_group;
     use commonware_utils::{iter::zip_eq, sync::Mutex};
@@ -234,7 +237,7 @@ mod tests {
     {
         runner.start(|context| async move {
             tests::test_network_trait(context, || {
-                AuditedNetwork::new(FaultyNetwork::default(), Arc::new(Auditor::default()))
+                AuditedNetwork::new(SimulatedNetwork::default(), Arc::new(Auditor::default()))
             })
             .await;
         });
@@ -250,7 +253,7 @@ mod tests {
     {
         runner.start(|context| async move {
             tests::stress_test_network_trait(context, || {
-                AuditedNetwork::new(FaultyNetwork::default(), Arc::new(Auditor::default()))
+                AuditedNetwork::new(SimulatedNetwork::default(), Arc::new(Auditor::default()))
             })
             .await;
         });
@@ -266,8 +269,8 @@ mod tests {
         // Create two identical deterministic networks with separate auditors
         let auditors = [Arc::new(Auditor::default()), Arc::new(Auditor::default())];
         let networks = [
-            AuditedNetwork::new(FaultyNetwork::default(), auditors[0].clone()),
-            AuditedNetwork::new(FaultyNetwork::default(), auditors[1].clone()),
+            AuditedNetwork::new(SimulatedNetwork::default(), auditors[0].clone()),
+            AuditedNetwork::new(SimulatedNetwork::default(), auditors[1].clone()),
         ];
 
         // Helper function to verify auditor states match
