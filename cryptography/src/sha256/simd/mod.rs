@@ -287,18 +287,8 @@ pub(super) fn hash_strided(
                     let start = if lane < count { lane * stride } else { 0 };
                     &slots[start..start + padded]
                 });
-                if let Ok(digests) = <&mut [Digest; X16_LANES]>::try_from(&mut *digests) {
-                    // SAFETY: `minimum_x16_batch_len` established every
-                    // required target feature.
-                    unsafe { x86_64::hash_x16_padded(messages, digests) };
-                } else {
-                    let mut lanes = [Digest([0; DIGEST_LENGTH]); X16_LANES];
-
-                    // SAFETY: `minimum_x16_batch_len` established every
-                    // required target feature.
-                    unsafe { x86_64::hash_x16_padded(messages, &mut lanes) };
-                    digests.copy_from_slice(&lanes[..count]);
-                }
+                // SAFETY: `minimum_x16_batch_len` established every required target feature.
+                unsafe { x86_64::hash_x16_padded(messages, digests) };
                 hashed += count;
             }
             hashed

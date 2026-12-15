@@ -380,25 +380,18 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
             &mut heap_buf
         };
 
-        let mut offset = 0;
-        while offset < nodes.len() {
-            let rem = nodes.len() - offset;
-            if rem < min_width {
-                node_digest_pairs(self, &nodes[offset..], &mut out[offset..]);
+        for (node_chunk, out_chunk) in nodes.chunks(width).zip(out.chunks_mut(width)) {
+            if node_chunk.len() < min_width {
+                node_digest_pairs(self, node_chunk, out_chunk);
                 break;
             }
-            let take = rem.min(width);
-            let active = &mut buf[..take * stride];
-            for (slot, (pos, left, right)) in active
-                .chunks_exact_mut(stride)
-                .zip(&nodes[offset..offset + take])
-            {
+            let active = &mut buf[..node_chunk.len() * stride];
+            for (slot, (pos, left, right)) in active.chunks_exact_mut(stride).zip(node_chunk) {
                 slot[..POSITION_LEN].copy_from_slice(&(*pos).to_be_bytes());
-                slot[POSITION_LEN..POSITION_LEN + digest_len].copy_from_slice(left.as_ref());
-                slot[POSITION_LEN + digest_len..message_len].copy_from_slice(right.as_ref());
+                slot[POSITION_LEN..POSITION_LEN + digest_len].copy_from_slice(left);
+                slot[POSITION_LEN + digest_len..message_len].copy_from_slice(right);
             }
-            H::hash_strided(active, stride, message_len, &mut out[offset..offset + take]);
-            offset += take;
+            H::hash_strided(active, stride, message_len, out_chunk);
         }
     }
 

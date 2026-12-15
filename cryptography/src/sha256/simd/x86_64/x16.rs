@@ -86,16 +86,18 @@ pub(in crate::sha256::simd) unsafe fn hash_x16_equal(inputs: [&[u8]; LANES]) -> 
 /// Hash 16 messages that already end in their SHA-256 padding, so each is a
 /// whole number of blocks, in one pass over their blocks.
 ///
-/// Input lane `i` maps to `out[i]`.
+/// Writes digests for the first `out.len()` lanes (`out.len() <= LANES`),
+/// mapping input lane `i` to `out[i]`.
 ///
 /// # Safety
 ///
 /// The caller must establish AVX512F, AVX512BW, and AVX512VL availability.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-pub(in crate::sha256::simd) unsafe fn hash_x16_padded(
-    inputs: [&[u8]; LANES],
-    out: &mut [Digest; LANES],
-) {
+pub(in crate::sha256::simd) unsafe fn hash_x16_padded(inputs: [&[u8]; LANES], out: &mut [Digest]) {
+    assert!(
+        out.len() <= LANES,
+        "SHA-256 x16 output length exceeds {LANES} lanes"
+    );
     let len = inputs[0].len();
     assert!(
         len.is_multiple_of(BLOCK_LENGTH) && inputs[1..].iter().all(|input| input.len() == len),
