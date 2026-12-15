@@ -69,6 +69,12 @@
 //!
 //! # Storage
 //!
+//! Pool workers submit namespace operations, predecessor flushes, direct
+//! opens and descriptor closes to the blocking thread pool. Blocking and
+//! dedicated tasks run these filesystem calls inline, so a blocking task
+//! never needs a second thread for them. Shutdown drains submitted work,
+//! including closes triggered by retiring the last I/O requests.
+//!
 //! Failures while synchronizing blob contents, including during
 //! [SYNC](crate::WriteOptions::SYNC) writes, are retained across opens of the
 //! blob, even after every handle is dropped. Creation failures are retained
@@ -119,10 +125,10 @@
 //! spawns whose factories return after shutdown begins, and the I/O of pool
 //! tasks, aborts supervised tasks, and drains registered I/O before returning.
 //! Dedicated and blocking tasks still running can register I/O until they end.
-//! The first poll registers an I/O request with its worker. Registered storage
-//! writes, syncs, and resizes run to completion even if their futures are
-//! dropped while still queued. For pending reads and network operations,
-//! dropping the future or closing the worker requests cancellation.
+//! A first uncached read can await a direct descriptor before registering
+//! its reads. Registered storage writes, syncs, and resizes run to completion
+//! even if dropped while queued. Dropping a pending read or network operation
+//! or closing its worker requests cancellation.
 //!
 //! Shutdown waits for all workers to finish runtime cleanup and failure
 //! publication, including the blocking I/O worker, with no timeout. The runner
@@ -155,5 +161,6 @@ mod slab;
 mod spinner;
 mod wheel;
 
+pub(crate) use runtime::blocking::{offload, offload_guarded, storage_pool};
 pub use runtime::{Config, Context, Runner};
 pub use spinner::Config as SpinnerConfig;

@@ -18,6 +18,11 @@
 //! task ends, and takes a new mailbox and new timers before the thread waits
 //! for the next task. A worker that fails is replaced by a new one.
 //!
+//! Storage jobs share the FIFO with task launches. Only ring workers submit
+//! jobs. A blocking task runs its own storage syscalls so it can never wait
+//! for another slot. Jobs need no worker scope or task registration. The
+//! thread count covers their lifetime, even during worker cleanup.
+//!
 //! # Blocking I/O
 //!
 //! A blocking worker has no ring, since the kernel resources of a ring (a file
@@ -34,6 +39,7 @@
 
 use super::{Config, Launch, Resident, Shared, TaskRoot, Worker};
 use crate::{
+    Error,
     iouring::{
         engine::{
             mailbox::{Mailbox, Message},
@@ -47,6 +53,7 @@ use crate::{
 };
 use commonware_utils::{
     bitmap::BitMap,
+    channel::oneshot,
     sync::{Condvar, Mutex, MutexGuard},
 };
 use std::{
@@ -54,16 +61,93 @@ use std::{
     collections::VecDeque,
     future::Future,
     mem,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
     thread::{self, JoinHandle},
     time::Instant,
 };
+
+/// One unit of work on a ringless thread.
+pub(super) enum Work {
+    Task(Launch<Reservation>),
+    Job(Box<dyn FnOnce() + Send>),
+    /// Cleanup has no observer to receive a thread creation error.
+    Close(Box<dyn FnOnce() + Send>),
+}
+
+thread_local! {
+    // Separate from Local so retiring a descriptor never borrows the driver.
+    static POOL: RefCell<Weak<Shared>> = const { RefCell::new(Weak::new()) };
+}
+
+/// Installed on pool workers and the blocking I/O worker through cleanup.
+pub(super) struct StorageScope;
+
+impl StorageScope {
+    pub(super) fn install(shared: &Arc<Shared>) -> Self {
+        POOL.with(|pool| pool.replace(Arc::downgrade(shared)));
+        Self
+    }
+}
+
+impl Drop for StorageScope {
+    fn drop(&mut self) {
+        POOL.with(|pool| pool.take());
+    }
+}
+
+/// The current worker's pool. Dedicated tasks, blocking tasks and foreign
+/// threads can do synchronous work themselves.
+pub(crate) fn storage_pool() -> Option<Arc<Shared>> {
+    POOL.try_with(|pool| pool.borrow().upgrade()).ok().flatten()
+}
+
+impl Shared {
+    /// Queue descriptor cleanup even after task registration closes.
+    /// A first thread that cannot start leaves the job in the FIFO for
+    /// the next thread or, failing that, the runner after it stops polling.
+    pub(crate) fn retire(self: &Arc<Self>, job: impl FnOnce() + Send + 'static) {
+        self.blocking
+            .submit(self, Work::Close(Box::new(job)))
+            .unwrap_or_else(|_| unreachable!("cleanup cannot be rejected"));
+    }
+}
+
+/// Run a filesystem sequence to completion even if its observer disappears.
+pub(crate) async fn offload<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    offload_guarded((), job).await
+}
+
+/// Keep the namespace turn through delivery. A cancelled open must drop
+/// its unsent blob before a retry can observe its generation.
+pub(crate) async fn offload_guarded<T: Send + 'static>(
+    guard: impl Send + 'static,
+    job: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    let Some(pool) = storage_pool() else {
+        return job();
+    };
+    let (send, receive) = oneshot::channel();
+    let work = Work::Job(Box::new(move || {
+        let _ = send.send(catch_unwind(AssertUnwindSafe(job)));
+        drop(guard);
+    }));
+    pool.blocking
+        .submit(&pool, work)
+        .map_err(|(_, error)| error)?;
+    match receive.await.expect("blocking job lost its sender") {
+        Ok(value) => value,
+        Err(panic) => resume_unwind(panic),
+    }
+}
 
 /// Registration, dispatch, and cleanup barrier for blocking tasks and the
 /// threads that run them.
@@ -72,7 +156,9 @@ use std::{
 /// spawn wakes the most recently idle blocking thread, or starts a new thread
 /// while fewer than the configured maximum hold slots. Every blocking thread
 /// checks the queue under the lock before it waits idle or gives up its slot,
-/// so each queued task has a thread that will take it.
+/// so each queued task has a thread that will take it. If starting the
+/// first thread fails, only a close can wait without a thread. Shutdown
+/// runs it after every pool worker has destroyed its driver.
 #[derive(Default)]
 pub(super) struct Pool {
     /// Registration gate, counts, idle blocking threads, and queued blocking
@@ -101,8 +187,8 @@ pub(super) struct State {
     /// Unparkers of the blocking threads waiting idle, the most recently idle
     /// last.
     pub(super) idle: Vec<Unparker>,
-    /// Blocking tasks that no thread has taken yet, oldest first.
-    pub(super) queue: VecDeque<Launch<Reservation>>,
+    /// Blocking tasks and storage jobs waiting for a thread, oldest first.
+    pub(super) queue: VecDeque<Work>,
     /// Which numbers the blocking threads holding a slot use in their names, so
     /// a new thread takes the lowest free one and every number stays below the
     /// configured maximum.
@@ -184,7 +270,8 @@ impl Pool {
 
     /// Wait until every reserved blocking task has finished its cleanup and
     /// every blocking thread has exited. Call after [`Self::close`] so no new
-    /// reservation can extend the count.
+    /// reservation can extend the count. Wait again after joining the blocking
+    /// I/O worker, which can retire more files.
     pub(super) fn wait(&self) {
         let mut state = self.state.lock();
         while !state.is_done() {
@@ -193,30 +280,33 @@ impl Pool {
 
             self.done.wait(&mut state);
         }
+
+        // Only closes can be queued without a thread. This caller has
+        // already destroyed its driver. Never run cleanup under the lock.
+        let remaining = mem::take(&mut state.queue);
+        drop(state);
+        for job in remaining {
+            let Work::Close(close) = job else {
+                unreachable!("work stranded at shutdown")
+            };
+            close();
+        }
     }
 
-    /// Queue a reserved blocking task unless the pool has closed, and wake the
-    /// most recently idle blocking thread. Without one, start a thread while
-    /// fewer than the configured maximum hold slots. The task goes to whichever
-    /// blocking thread takes the oldest queued task next, which may be one that
-    /// finishes its task first. The caller submits once the task's factory has
-    /// returned, so tasks queue in the order of these calls rather than of
-    /// their reservations.
-    ///
-    /// Returns `Err(launch)` after unlocking if the pool has closed, without
-    /// waking or starting a thread, so the caller can abort its subtree and
-    /// destroy it unpolled outside any lock.
+    /// Queue a task or storage job and wake the most recently idle blocking
+    /// thread. Without one, start a thread while fewer than the configured
+    /// maximum hold slots. The next available thread takes the oldest item.
+    /// A task joins the queue once its factory has returned.
     ///
     /// A new thread is created under the lock and before the task is queued, so
     /// it can take the task only once the lock is released, and a failure
-    /// leaves the task with the caller. Panics in the caller if thread creation
-    /// fails, after destroying the task outside the lock. It does so even
-    /// while other threads hold slots, rather than queue the task behind them,
-    /// since their tasks may never end or may wait for this one.
-    pub(super) fn submit(&self, launch: Launch<Reservation>) -> Result<(), Launch<Reservation>> {
+    /// leaves a launch or an observed job with the caller. Even if other
+    /// threads hold slots, their tasks may never end or may wait for this
+    /// one. A close always joins the queue, even if only shutdown can run it.
+    pub(super) fn submit(&self, shared: &Arc<Shared>, launch: Work) -> Result<(), (Work, Error)> {
         let mut state = self.state.lock();
-        if state.closed {
-            return Err(launch);
+        if state.closed && !matches!(launch, Work::Close(_)) {
+            return Err((launch, Error::Closed));
         }
 
         if let Some(unparker) = state.idle.pop() {
@@ -226,13 +316,12 @@ impl Pool {
             return Ok(());
         }
 
-        let max = launch.shared.cfg.max_blocking_threads.get() as usize;
+        let max = shared.cfg.max_blocking_threads.get() as usize;
         if state.slots < max
-            && let Err(error) = Self::start_thread(&mut state, &launch.shared, Parker::new(), false)
+            && let Err(error) = Self::start_thread(&mut state, shared, Parker::new(), false)
+            && !matches!(launch, Work::Close(_))
         {
-            drop(state);
-            drop(launch);
-            panic!("failed to spawn thread: {error}");
+            return Err((launch, Error::Io(error.into())));
         }
 
         state.queue.push_back(launch);
@@ -293,15 +382,9 @@ impl Pool {
     /// waits for at most `cfg`'s keep-alive in all.
     ///
     /// Returns `None`, after giving up the thread's slot and its number, once
-    /// the pool has closed or the keep-alive has passed. The thread must then
-    /// exit.
-    fn next(
-        &self,
-        parker: &Parker,
-        number: u64,
-        listed_idle: bool,
-        cfg: &Config,
-    ) -> Option<Launch<Reservation>> {
+    /// the pool has closed or the keep-alive has passed. The thread must
+    /// then exit.
+    fn next(&self, parker: &Parker, number: u64, listed_idle: bool, cfg: &Config) -> Option<Work> {
         let mut state = self.state.lock();
         let mut expiry = None;
 
@@ -437,6 +520,14 @@ fn run_thread(shared: Arc<Shared>, number: u64, parker: Parker, mut listed_idle:
         mem::take(&mut listed_idle),
         &shared.cfg,
     ) {
+        let launch = match launch {
+            Work::Task(task) => task,
+            Work::Job(job) | Work::Close(job) => {
+                Panics::contain(job);
+                continue;
+            }
+        };
+
         // The thread survives a panic that escapes the task's own boundaries,
         // such as one of a payload destructor while its failure is reported.
         // The worker runs the next task only if it ended this one without a
@@ -1314,7 +1405,16 @@ mod tests {
                 });
             }
 
-            assert_eq!(context.shared.blocking.state().queue.len(), 64);
+            // Retiring a write can also queue a descriptor close.
+            let queued = context
+                .shared
+                .blocking
+                .state()
+                .queue
+                .iter()
+                .filter(|work| matches!(work, blocking::Work::Task(_)))
+                .count();
+            assert_eq!(queued, 64);
             services(&context)
         });
 
@@ -1741,7 +1841,7 @@ mod tests {
 
     #[test]
     fn test_blocking_io_worker_finishes_writes_of_ended_tasks() {
-        let cfg = config();
+        let cfg = config().with_max_blocking_threads(NZU32!(1));
         let directory = cfg.storage_directory().clone();
         Runner::new(cfg).start(|context| async move {
             let mut threads = HashSet::new();
@@ -1783,6 +1883,33 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    /// A failed first thread start must not run a namespace operation or
+    /// destroy a retired file on the ring worker. Shutdown owns the last retry.
+    #[test]
+    fn test_storage_thread_start_failure() {
+        let closed = Arc::new(AtomicBool::new(false));
+        let observed = closed.clone();
+        Runner::new(config().with_min_blocking_threads(0)).start(|context| async move {
+            {
+                let _fault = inject_worker_fault(
+                    FaultKey::Blocking(Arc::downgrade(&context.shared.blocking)),
+                    WorkerFault::Launch,
+                );
+                assert!(matches!(context.scan("missing").await, Err(Error::Io(_))));
+            }
+            let _fault = inject_worker_fault(
+                FaultKey::Blocking(Arc::downgrade(&context.shared.blocking)),
+                WorkerFault::Launch,
+            );
+            let worker = closed.clone();
+            context
+                .shared
+                .retire(move || worker.store(true, Ordering::Release));
+            assert!(!closed.load(Ordering::Acquire));
+        });
+        assert!(observed.load(Ordering::Acquire));
+    }
+
     #[test]
     fn test_blocking_thread_that_takes_a_task_while_listed_withdraws() {
         Runner::new(config()).start(|context| async move {
@@ -1806,7 +1933,7 @@ mod tests {
             {
                 let mut state = pool.state();
                 assert_eq!(state.idle.len(), 1);
-                state.queue.push_back(launch);
+                state.queue.push_back(blocking::Work::Task(launch));
                 state.idle[0].unpark();
             }
 

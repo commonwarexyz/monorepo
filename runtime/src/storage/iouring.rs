@@ -3,16 +3,18 @@
 //!
 //! ## Architecture
 //!
-//! Reads, writes, syncs, and resizes register requests with the worker that first polls them,
-//! except that a blocking worker has no ring and hands them to the runtime's blocking I/O worker. A
-//! request stays on the worker whose ring performs it. That worker forwards completion through a
-//! channel when the operation is polled on another thread, and the blocking I/O worker always does.
-//! Storage and blob handles retain no ring identity and can move between workers. Moving a future
-//! does not keep its original worker alive. Empty reads and writes return without touching the
-//! ring. Metadata and flushing a dirty predecessor during reopen run synchronously on the calling
-//! worker. The kernel runs every resize on an io-wq thread. A later operation on the same open can
-//! complete before a pending resize. On XFS, for example, a write issued while a truncation is
-//! pending, or after its future was dropped, lands first and is then truncated.
+//! Reads, writes, syncs, and resizes register requests with the worker that first polls them. A
+//! blocking task's worker has no ring and hands them to the runtime's blocking I/O worker
+//! instead. Requests stay on that worker, which forwards completion through a channel when their
+//! futures are polled on another thread. The blocking I/O worker always forwards it. Storage and
+//! blob handles retain no ring identity and can move between workers. Moving a future does not keep
+//! its original worker alive. Empty reads and writes return without touching the ring. Pool workers
+//! dispatch namespace sequences, direct opens, predecessor flushes and closes to the blocking
+//! pool. Dedicated, blocking and foreign callers run them inline. Submitted jobs finish even
+//! when their callers stop waiting. The kernel runs every resize on an io-wq thread. A later
+//! operation on the same open can complete before a pending resize. On XFS, for example, a
+//! write issued while a truncation is pending, or after its future was dropped, lands first
+//! and is then truncated.
 //!
 //! Registered requests retain the open they were issued through, with its file, directory hold, and
 //! durability debt. Dropping a caller never releases them while the kernel can still access the
@@ -20,8 +22,9 @@
 //! including requests still queued for staging capacity or another durability operation on the same
 //! open.
 //!
-//! Dropping the last handle of an open performs no I/O. It records what the open left unflushed,
-//! and the next open of the blob establishes that durability before it returns.
+//! Dropping the last handle records what the open left unflushed. The next open establishes
+//! that durability before returning. The descriptors can close later, retaining directory
+//! exclusion through close. Shutdown drains these jobs. Foreign threads close inline.
 //!
 //! ## Durable Writes
 //!
@@ -40,9 +43,10 @@
 //! Reads with [crate::ReadOptions::DONT_CACHE] use direct I/O where they can, and other reads are
 //! buffered. The first uncached read of a nonempty range opens a second, read-only `O_DIRECT`
 //! descriptor on the open's file. The open keeps the descriptor until it is dropped, so every open
-//! that served an uncached read holds two descriptors. Opening the descriptor blocks the worker
-//! that registers the read. A batch registers all of its reads together, on the first poll of a
-//! [crate::Blob::read_many] stream or before [crate::Blob::start_read_many] returns its handle.
+//! that served an uncached read holds two descriptors. The first such read waits for the open.
+//! A [crate::Blob::read_many] stream starts preparation on first poll. Once the descriptor
+//! decision is ready the batch registers every read together, before yielding any range or
+//! returning a [crate::Blob::start_read_many] handle.
 //!
 //! A direct read covers its range's superset aligned to 4096 bytes in an exact-size aligned
 //! buffer. [crate::Blob::read_at], [crate::Blob::read_many] and [crate::Blob::start_read_many]
@@ -61,7 +65,7 @@
 //! ends short of the range at an unaligned length. Once the filesystem rejects `O_DIRECT` for an
 //! open, every uncached read of that open is buffered. While opening the descriptor fails for
 //! another reason, such as a permission change or the descriptor limit, every uncached read repeats
-//! the blocking open before it reads buffered.
+//! the open before it reads buffered.
 //!
 //! ## Memory Safety
 //!
@@ -84,11 +88,16 @@ use crate::{
             Cache, ReadAtRequest, Request, RequestOutput, ResizeRequest, SyncRequest,
             WriteAtRequest, WriteIntent,
         },
+        offload, offload_guarded,
         operation::{self, Operation},
+        storage_pool,
     },
 };
 use commonware_formatting::{from_hex, hex};
-use commonware_utils::{Widen, sync::Mutex};
+use commonware_utils::{
+    Widen,
+    sync::{AsyncMutex, Mutex, OwnedAsyncMutexGuard},
+};
 use futures::{
     FutureExt as _, Stream, StreamExt as _,
     stream::{self, FuturesUnordered},
@@ -119,8 +128,8 @@ pub struct Config {
 /// Filesystem storage with one logical open per blob. Each request executes on the worker that
 /// registers it, or on the blocking I/O worker when a blocking worker registers it.
 ///
-/// Namespace operations (open, scan, and removal) run synchronously on the calling worker, so
-/// [crate::Storage::start_remove_many] removes its whole batch before it returns.
+/// Namespace operations are serialized. [crate::Storage::start_remove_many] awaits each
+/// durable removal in order before it returns. Dropping the call can leave a removed prefix.
 ///
 /// A blob removal holds the blob open across its unlink and closes that descriptor after
 /// releasing the namespace lock, so namespace operations on other workers do not wait for the
@@ -135,6 +144,9 @@ pub struct Config {
 pub struct Storage {
     /// Serialize metadata operations across cloned contexts and workers.
     lock: Arc<Mutex<()>>,
+    /// Let only one ring caller queue a namespace job. Inline callers bypass
+    /// this gate so all pool seats can never wait behind a queued job.
+    turns: Arc<AsyncMutex<()>>,
     /// Root directory containing blob partitions.
     storage_directory: PathBuf,
     /// Accepted on-disk layouts and creation policy.
@@ -160,10 +172,19 @@ impl Storage {
         });
         Self {
             lock: Arc::new(Mutex::new(())),
+            turns: Arc::new(AsyncMutex::new(())),
             storage_directory,
             blob_layouts,
             hold,
             pending: Arc::new(Pending::default()),
+        }
+    }
+
+    async fn turn(&self) -> Option<OwnedAsyncMutexGuard<()>> {
+        if storage_pool().is_some() {
+            Some(self.turns.clone().lock_owned().await)
+        } else {
+            None
         }
     }
 
@@ -215,12 +236,18 @@ impl crate::Storage for Storage {
     ) -> Result<(Blob, u64, BlobVersion), Error> {
         super::validate_names(partition, Some(name))?;
 
-        let (blob, mut logical_len, blob_version, wait, owed) = {
+        let turn = self.turn().await;
+        let storage = self.clone();
+        let partition = partition.to_owned();
+        let name = name.to_vec();
+        let (blob, logical_len, blob_version, wait, owed) = offload_guarded(turn, move || {
+            let partition = partition.as_str();
+            let name = name.as_slice();
             // Acquire the filesystem lock
-            let _guard = self.lock.lock();
+            let _guard = storage.lock.lock();
 
             // Construct the full path
-            let path = self.storage_directory.join(partition).join(hex(name));
+            let path = storage.storage_directory.join(partition).join(hex(name));
             let parent = path
                 .parent()
                 .ok_or_else(|| Error::PartitionMissing(partition.into()))?;
@@ -245,7 +272,7 @@ impl crate::Storage for Storage {
             let existing = resolve_header(
                 &mut file,
                 raw_len,
-                &self.blob_layouts,
+                &storage.blob_layouts,
                 &versions,
                 partition,
                 name,
@@ -253,7 +280,7 @@ impl crate::Storage for Storage {
 
             // Claim the name for this open. A fresh header starts a new incarnation.
             let (generation, wait, owed) =
-                self.pending.admit(partition, name, existing.is_some())?;
+                storage.pending.admit(partition, name, existing.is_some())?;
 
             // Existing headers retain their layout. New headers become visible only after
             // their namespace entries are durable.
@@ -266,90 +293,114 @@ impl crate::Storage for Storage {
                     // the partition directory existing in the namespace does not imply its
                     // entry is durable.
                     sync_dir(parent)?;
-                    sync_dir(&self.storage_directory)?;
+                    sync_dir(&storage.storage_directory)?;
 
                     // Retain a creation failure until the blob is removed or recreated.
-                    create_header(&mut file, &self.blob_layouts, &versions, &generation)
-                        .inspect_err(|error| self.pending.fail(&generation, error.clone()))?
+                    create_header(&mut file, &storage.blob_layouts, &versions, &generation)
+                        .inspect_err(|error| storage.pending.fail(&generation, error.clone()))?
                 }
             };
 
             // With no predecessor work or debt, the captured file's length is final. Otherwise,
             // it is read below once outstanding work settles and any debt is flushed.
             if !owed {
-                logical_len = file.metadata()?.len() - data_offset;
+                logical_len = file
+                    .metadata()?
+                    .len()
+                    .checked_sub(data_offset)
+                    .ok_or(Error::ReadFailed)?;
             }
 
-            let blob = Blob::new(file, self.hold.clone(), data_offset, generation);
-            (blob, logical_len, blob_version, wait, owed)
-        };
+            let blob = Blob::new(file, storage.hold.clone(), data_offset, generation);
+            Ok::<_, Error>((blob, logical_len, blob_version, wait, owed))
+        })
+        .await?;
 
-        // Outside the namespace lock, wait for any outstanding work, then flush any debt and read
-        // the final file length.
-        if owed {
-            Pending::wait(wait).await?;
-            logical_len = blob.complete()?;
+        // Waiting for a registered write must occupy neither the namespace
+        // nor a pool thread. Do the flush and final stat in one job.
+        if !owed {
+            return Ok((blob, logical_len, blob_version));
         }
-        Ok((blob, logical_len, blob_version))
+        Pending::wait(wait).await?;
+        let len = blob.complete().await?;
+        Ok((blob, len, blob_version))
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
         super::validate_names(partition, name)?;
 
-        // Remove under the filesystem lock. A removed blob stays open past it.
-        let guard = self.lock.lock();
-        let mut unlinked = None;
-        let result = self.remove_locked(partition, name, &mut unlinked);
-        drop(guard);
+        let turn = self.turn().await;
+        let storage = self.clone();
+        let partition = partition.to_owned();
+        let name = name.map(<[u8]>::to_vec);
+        offload(move || {
+            let partition = partition.as_str();
+            let name = name.as_deref();
+            // Remove under the filesystem lock. A removed blob stays open past it.
+            let guard = storage.lock.lock();
+            let mut unlinked = None;
+            let result = storage.remove_locked(partition, name, &mut unlinked);
+            drop(guard);
+            drop(turn);
 
-        #[cfg(test)]
-        if unlinked.is_some() {
-            self.pending.before_close();
-        }
-
-        // Closing the removed blob can free its blocks, which takes time. The close runs with the
-        // lock released, so namespace operations on other workers do not wait for it.
-        drop(unlinked);
-        result
+            // Closing the removed blob can free its blocks, which takes time. The close runs with
+            // the lock released, so namespace operations on other workers do not wait for it.
+            #[cfg(test)]
+            if unlinked.is_some() {
+                storage.pending.before_close();
+            }
+            drop(unlinked);
+            result
+        })
+        .await
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
         super::validate_names(partition, None)?;
 
-        // Acquire the filesystem lock
-        let _guard = self.lock.lock();
+        let turn = self.turn().await;
+        let storage = self.clone();
+        let partition = partition.to_owned();
+        offload(move || {
+            let _turn = turn;
+            let partition = partition.as_str();
+            // Acquire the filesystem lock
+            let _guard = storage.lock.lock();
 
-        let path = self.storage_directory.join(partition);
+            let path = storage.storage_directory.join(partition);
 
-        // Distinguish missing partitions from other filesystem failures.
-        let entries = fs::read_dir(&path).map_err(|error| match error.kind() {
-            ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
-            _ => error.into(),
-        })?;
+            // Distinguish missing partitions from other filesystem failures.
+            let entries = fs::read_dir(&path).map_err(|error| match error.kind() {
+                ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
+                _ => error.into(),
+            })?;
 
-        let mut blobs = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            let file_type = entry.file_type()?;
+            let mut blobs = Vec::new();
+            for entry in entries {
+                let entry = entry?;
+                let file_type = entry.file_type()?;
 
-            if !file_type.is_file() {
-                return Err(Error::PartitionCorrupt(partition.into()));
-            }
-
-            if let Some(name) = entry.file_name().to_str() {
-                // Reject anything that isn't canonical lowercase hex (no `0x`
-                // prefix, no whitespace) since `from_hex` is lenient and
-                // storage only ever writes the canonical form via `hex()`.
-                let decoded = from_hex(name).ok_or(Error::PartitionCorrupt(partition.into()))?;
-                if hex(&decoded) != name {
+                if !file_type.is_file() {
                     return Err(Error::PartitionCorrupt(partition.into()));
                 }
 
-                blobs.push(decoded);
-            }
-        }
+                if let Some(name) = entry.file_name().to_str() {
+                    // Reject anything that isn't canonical lowercase hex (no `0x`
+                    // prefix, no whitespace) since `from_hex` is lenient and
+                    // storage only ever writes the canonical form via `hex()`.
+                    let decoded =
+                        from_hex(name).ok_or(Error::PartitionCorrupt(partition.into()))?;
+                    if hex(&decoded) != name {
+                        return Err(Error::PartitionCorrupt(partition.into()));
+                    }
 
-        Ok(blobs)
+                    blobs.push(decoded);
+                }
+            }
+
+            Ok(blobs)
+        })
+        .await
     }
 }
 
@@ -383,13 +434,22 @@ impl Blob {
         }
     }
 
-    /// Establish what the settled predecessor left unflushed, then read the captured file's
-    /// length. A failed flush is retained until the name is removed or recreated.
-    fn complete(&self) -> Result<u64, Error> {
-        let shared = &self.shared;
+    /// Establish the debt without keeping a cancelled open's generation
+    /// alive. The shared file carries any flush failure through settlement,
+    /// even when a successor is already waiting under a new identity.
+    async fn complete(&self) -> Result<u64, Error> {
+        let shared = self.shared.clone();
         let identity = Arc::downgrade(&self.generation);
-        shared.settle_predecessor(&identity)?;
-        Ok(shared.metadata()?.len() - self.data_offset)
+        let offset = self.data_offset;
+        offload(move || {
+            shared.settle_predecessor(&identity)?;
+            shared
+                .metadata()?
+                .len()
+                .checked_sub(offset)
+                .ok_or(Error::ReadFailed)
+        })
+        .await
     }
 
     /// Build the ring barrier that covers this open's mutations, returning `None` when clean.
@@ -445,10 +505,17 @@ impl Blob {
     ///
     /// Returns whether this read can use the descriptor. Filesystem rejection or any other failure
     /// to open the descriptor selects buffered I/O for this read.
-    fn prepare_direct_read(&self, options: ReadOptions, reads_bytes: bool) -> bool {
-        reads_bytes
-            && options.contains(ReadOptions::DONT_CACHE)
-            && self.shared.open_direct().is_some()
+    async fn prepare_direct_read(&self, options: ReadOptions, reads_bytes: bool) -> bool {
+        if !reads_bytes || !options.contains(ReadOptions::DONT_CACHE) {
+            return false;
+        }
+        if let Some(ready) = self.shared.direct_status() {
+            return ready;
+        }
+        let shared = self.shared.clone();
+        offload(move || Ok(shared.open_direct().is_some()))
+            .await
+            .unwrap_or(false)
     }
 
     /// Register a read of the `len` bytes at physical `offset` on the current worker.
@@ -481,10 +548,12 @@ impl Blob {
     /// reads in range order.
     ///
     /// Every read is registered before this returns, so none waits for its handle to be polled.
-    fn register_all(&self, ranges: &[(u64, usize)], options: ReadOptions) -> Vec<RangeRead> {
+    async fn register_all(&self, ranges: &[(u64, usize)], options: ReadOptions) -> Vec<RangeRead> {
         // An uncached batch opens the direct descriptor at most once, and only when it has a
         // range to read.
-        let direct = self.prepare_direct_read(options, ranges.iter().any(|&(_, len)| len > 0));
+        let direct = self
+            .prepare_direct_read(options, ranges.iter().any(|&(_, len)| len > 0))
+            .await;
         ranges
             .iter()
             .map(|&(offset, len)| self.register(direct, offset, len, options))
@@ -528,7 +597,7 @@ impl crate::Blob for Blob {
         // The registered read's own buffer is returned, so an uncached direct read hands out its
         // aligned buffer narrowed to the range without a copy.
         let offset = self.physical_offset(offset, len)?;
-        let direct = self.prepare_direct_read(options, len > 0);
+        let direct = self.prepare_direct_read(options, len > 0).await;
         self.register(direct, offset, len, options).await
     }
 
@@ -556,6 +625,7 @@ impl crate::Blob for Blob {
         // file, with the RWF_DONTCACHE hint when uncached.
         let direct = self
             .prepare_direct_read(options, true)
+            .await
             .then(|| ReadAtRequest::direct(self.shared.clone(), offset, len))
             .flatten();
         let (request, original_bufs) = match direct {
@@ -598,11 +668,11 @@ impl crate::Blob for Blob {
         // behind and the stream yields only its error.
         let ranges = self.physical_ranges(ranges);
 
-        // Constructing the stream needs no worker. Its first poll registers every read on the
-        // polling worker at once.
+        // Constructing the stream needs no worker. After direct descriptor preparation,
+        // register every read on the polling worker at once.
         stream::once(async move {
             match ranges {
-                Ok(ranges) => self.register_all(&ranges, options),
+                Ok(ranges) => self.register_all(&ranges, options).await,
                 Err(error) => vec![RangeRead::Ready(Some(Err(error)))],
             }
             .into_iter()
@@ -626,7 +696,7 @@ impl crate::Blob for Blob {
         };
 
         // Every read is registered before the handle is returned.
-        crate::join_reads(self.register_all(&ranges, options))
+        crate::join_reads(self.register_all(&ranges, options).await)
     }
 
     async fn write_at(
@@ -1138,7 +1208,7 @@ mod tests {
     #[test]
     fn test_direct_descriptor_reads_the_held_inode() {
         let (storage, directory) = create_test_storage();
-        iouring::Runner::default().start(|_| async {
+        let (link, removed) = iouring::Runner::default().start(|_| async {
             // Write a page, then replace the name with a successor holding different bytes.
             let (blob, _) = storage.open("partition", b"blob").await.unwrap();
             let data = vec![0x5A; BLOB_PAGE_SIZE as usize];
@@ -1179,20 +1249,19 @@ mod tests {
             );
             assert_eq!(fs::read_link(&link).unwrap().to_string_lossy(), removed);
             drop(blob);
-            assert!(
-                fs::read_link(&link).map_or(true, |target| target.to_string_lossy() != removed)
-            );
-
             drop(successor);
+            (link, removed)
         });
 
+        // Shutdown drains both descriptor closes, even without a waiter.
+        assert!(fs::read_link(&link).map_or(true, |target| target.to_string_lossy() != removed));
         drop(storage);
         fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn test_hold_retained_by_open_blob() {
-        iouring::Runner::default().start(|_| async {
+        let (contender, storage_directory) = iouring::Runner::default().start(|_| async {
             let (storage, storage_directory) = create_test_storage();
 
             // The blob alone retains directory exclusion after its storage is gone.
@@ -1207,13 +1276,13 @@ mod tests {
                 Err(std::fs::TryLockError::WouldBlock)
             ));
             drop(blob);
-            contender
-                .try_lock()
-                .expect("blob drop must release the directory hold");
-            drop(contender);
-
-            let _ = std::fs::remove_dir_all(&storage_directory);
+            (contender, storage_directory)
         });
+        contender
+            .try_lock()
+            .expect("shutdown must drain the close and release the hold");
+        drop(contender);
+        fs::remove_dir_all(storage_directory).unwrap();
     }
 
     #[test]
@@ -2844,8 +2913,15 @@ mod tests {
                 let mut write = Box::pin(blob.write_at(0, b"orphaned", WriteOptions::default()));
                 assert!(futures::poll!(write.as_mut()).is_pending());
                 drop(write);
+                // Keep settlement pending while the asynchronous open captures its inode.
+                let predecessor = blob.shared.clone();
                 drop(blob);
                 let mut open = Box::pin(storage.open("partition", &name));
+                assert!(futures::poll!(open.as_mut()).is_pending());
+                commonware_macros::select! {
+                    result = storage.scan("partition") => { result.unwrap(); },
+                    _ = &mut open => panic!("the predecessor is still settling"),
+                }
                 assert!(futures::poll!(open.as_mut()).is_pending());
                 let completions = storage.pending.completions();
 
@@ -2857,6 +2933,7 @@ mod tests {
                     assert_eq!(storage.pending.outstanding(), 0);
                     let (current, len) = storage.open("partition", &name).await.unwrap();
                     assert_eq!(len, 0);
+                    drop(predecessor);
                     let (removed, len) = open.await.unwrap();
                     assert_eq!(len, 8);
                     let read = removed
@@ -2875,6 +2952,7 @@ mod tests {
                 } else {
                     // The retry waits for the same predecessor and flushes its debt once.
                     drop(open);
+                    drop(predecessor);
                     let (retry, len) = storage.open("partition", &name).await.unwrap();
                     assert_eq!(len, 8);
                     assert_eq!(storage.pending.completions(), completions + 1);
@@ -3543,8 +3621,8 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    /// Every nonempty range of a batch is admitted to the worker on the first poll of a
-    /// read_many stream, before any range is yielded, and before start_read_many returns its
+    /// Once the direct open completes, every nonempty range is admitted together before
+    /// any range is yielded and before start_read_many returns its
     /// handle.
     #[test]
     fn test_batches_register_every_read_together() {
@@ -3558,14 +3636,13 @@ mod tests {
                 .unwrap();
             let idle = admitted();
 
-            // Constructing the stream admits nothing. Its first poll admits the three nonempty
-            // reads, each retaining the open, and yields the empty first range.
+            // Construction admits nothing. The first poll starts descriptor preparation.
+            // Even the empty first range waits for all three reads to be registered.
             let ranges = [(5, 0), (0, 4096), (100, 5000), (8192, 4096)];
             let mut reads = pin!(blob.read_many(&ranges, ReadOptions::DONT_CACHE));
             assert_eq!(admitted(), idle);
-            let Poll::Ready(Some(Ok((0, empty)))) = futures::poll!(reads.next()) else {
-                panic!("the empty range must be ready");
-            };
+            let (index, empty) = reads.next().await.unwrap().unwrap();
+            assert_eq!(index, 0);
             assert_eq!(empty.len(), 0);
             assert_eq!(admitted(), idle + 3);
             assert_eq!(Arc::strong_count(&blob.shared), 4);

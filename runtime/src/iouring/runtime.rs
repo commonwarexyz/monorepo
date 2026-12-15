@@ -258,6 +258,9 @@
 //!                                  and destroys itself, and join it
 //!                                                    |
 //!                                                    v
+//!                                  drain closes from the last I/O completions
+//!                                                    |
+//!                                                    v
 //!                                  take a worker failure sent meanwhile
 //!                                                    |
 //!                                                    v
@@ -505,6 +508,10 @@ impl Config {
     /// this many such waits at once deadlock. Dedicated tasks, and the blocking
     /// I/O worker that performs the ring-backed I/O of blocking tasks (see
     /// [`Config`]), run on threads of their own outside this limit.
+    ///
+    /// Storage jobs share this FIFO. If a thread cannot start, the caller
+    /// receives the I/O error. Descriptor closes stay queued for another
+    /// thread or for shutdown to finish.
     ///
     /// A spawn panics in its caller if the thread it needs cannot be created,
     /// as a dedicated spawn does. It does so even while other blocking threads
@@ -1069,19 +1076,23 @@ impl crate::Spawner for Context {
                 }
             }
             Reserved::Blocking(reservation) => {
-                // Keep a handle to the blocking pool, since `shared` moves into
-                // the launch that the pool receives.
-                let blocking = shared.blocking.clone();
                 let launch = Launch {
                     task: Box::pin(future),
-                    shared,
+                    shared: shared.clone(),
                     reservation,
                 };
-                if let Err(launch) = blocking.submit(launch) {
-                    // A refusal after closure follows the caller's panic
-                    // boundary. The unpolled task cancels descendants and
-                    // finishes metrics before it destroys its captures.
-                    drop(launch);
+                let result = shared
+                    .blocking
+                    .submit(&shared, blocking::Work::Task(launch));
+                drop(shared);
+
+                // Refusal after closure drops the unpolled task on its caller.
+                // Thread creation failure also reports the error to the caller.
+                if let Err((work, error)) = result {
+                    drop(work);
+                    if let Error::Io(error) = error {
+                        panic!("failed to spawn thread: {error}");
+                    }
                 }
             }
             Reserved::Ordinary => {
@@ -1305,6 +1316,8 @@ pub struct Worker {
     /// Installed when a root starts, and cleared only after local cleanup,
     /// including during an unexpected unwind.
     scope: Option<Scope>,
+    /// Storage dispatch remains available through the last request's drop.
+    storage_scope: Option<blocking::StorageScope>,
     /// Runner configuration, metrics, and shared adapters, released after the
     /// worker's TLS is cleared.
     shared: Arc<Shared>,
@@ -1357,6 +1370,7 @@ impl Worker {
         Self {
             local: Rc::new(RefCell::new(local)),
             scope: None,
+            storage_scope: None,
             shared,
             deferred: Deferred::default(),
             panics: Panics::default(),
@@ -1406,6 +1420,7 @@ impl Worker {
             }
         }
 
+        let offload = role.is_pool() || mailbox.is_some();
         let seat = match role {
             Role::Pool(index) => Some((index, shared.pool.clone(), shared.tasks.id())),
             Role::Solo => None,
@@ -1436,6 +1451,9 @@ impl Worker {
                 .expect_err("a startup error must panic")
             })?;
         let mut worker = Self::new(shared, local, parker);
+        if offload {
+            worker.storage_scope = Some(blocking::StorageScope::install(&worker.shared));
+        }
         let output = worker.run_root(build, service);
         Ok((worker, output))
     }
@@ -1681,6 +1699,7 @@ impl Worker {
         self.panics.run(|| drop(driver));
         self.finished = true;
         self.scope.take();
+        self.storage_scope.take();
     }
 
     /// Select the root result after cleanup.
@@ -2414,6 +2433,9 @@ impl crate::Runner for Runner {
             // exits.
             if let Some(io) = io.take() {
                 worker.panics.run(|| io.stop());
+                // Retiring its last requests may have queued descriptor closes.
+                // No ring worker remains to submit jobs after this join.
+                shared.blocking.wait();
             }
 
             // Every pool worker and the blocking I/O worker have been joined,
@@ -2433,7 +2455,7 @@ impl crate::Runner for Runner {
     }
 }
 
-mod blocking;
+pub(super) mod blocking;
 mod dedicated;
 pub(super) mod pool;
 
