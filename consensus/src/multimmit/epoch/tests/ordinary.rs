@@ -1,4 +1,5 @@
 use super::*;
+use crate::multimmit::machine::{Change, Cursor, DurableEffect, EffectId, SignRequest};
 
 #[test]
 fn carried_header_preserves_identity_and_rejects_foreign_availability() {
@@ -361,54 +362,79 @@ fn open_ordinary(c: &mut Committee<Old>, prior: PriorParticipation, ending: Arc<
 
 #[test]
 fn a_rejoining_voter_keeps_its_ordinary_lock_across_an_absence() {
-    let old = ordinary(8, 7);
-    let mut middle = ordinary(9, 6);
-    let mut last = ordinary(10, 7);
-    middle.network_keys = old.network_keys[..6].to_vec();
-    last.network_keys.clone_from(&old.network_keys);
-    open_ordinary(
-        &mut middle,
-        PriorParticipation::ImmediatePredecessor,
-        close_empty_ordinary(&old),
-    );
-    let returning = PriorParticipation::with_returning(
-        7,
-        middle.config.epoch(),
-        [(Participant::new(6), Some(old.config.epoch()))],
-    )
-    .unwrap();
-    open_ordinary(&mut last, returning, close_empty_ordinary(&middle));
+    deterministic::Runner::default().start(|context| async move {
+        let old = ordinary(8, 7);
+        let mut middle = ordinary(9, 6);
+        let mut last = ordinary(10, 7);
+        middle.network_keys = old.network_keys[..6].to_vec();
+        last.network_keys.clone_from(&old.network_keys);
+        open_ordinary(
+            &mut middle,
+            PriorParticipation::ImmediatePredecessor,
+            close_empty_ordinary(&old),
+        );
+        let returning = PriorParticipation::with_returning(
+            7,
+            middle.config.epoch(),
+            [(Participant::new(6), Some(old.config.epoch()))],
+        )
+        .unwrap();
+        open_ordinary(&mut last, returning, close_empty_ordinary(&middle));
 
-    let name = old.identities.last().unwrap().as_ref();
-    let slot = ChainId::new(0);
-    let block = old.transaction_header(slot, digest(b"retained", 1));
-    let key = (slot, block.height());
-    let seal = Sealed {
-        producers: vec![Bytes::copy_from_slice(old.identities[0].as_ref())],
-        transfer: seal::Transfer {
-            epoch: old.config.epoch(),
-            signer: Bytes::copy_from_slice(name),
-            choices: BTreeMap::from([(key, block.digest::<Sha256>())]),
-            produced: BTreeMap::new(),
-        },
-    };
-    assert!(last.config.transfer_for(name).is_err());
-    let mut wrong = seal.clone();
-    wrong.transfer.epoch = middle.config.epoch();
-    assert!(last.config.clone().import(&wrong).is_err());
-    let locked = last.config.import(&seal).unwrap();
-    assert!(locked.transfer_for(name).unwrap().is_some());
-    let profile = Profile::new::<Old>(
-        locked,
-        Role::Validator(Participant::new(6)),
-        Tuning::default(),
-    )
-    .unwrap();
-    let state = ChainState::<Old, D>::new(&profile);
-    let good = block.carry(profile.protocol().epoch(), slot).unwrap();
-    let bad = good.context().header(digest(b"conflict", 1));
-    assert!(state.permits_vote::<Sha256>(&good));
-    assert!(!state.permits_vote::<Sha256>(&bad));
+        let name = old.identities.last().unwrap().as_ref();
+        let slot = ChainId::new(0);
+        let block = old.transaction_header(slot, digest(b"retained", 1));
+        let signer = &old.signers[6];
+        let prefix = "absent_voter";
+        seal::bind::<_, Sha256, _>(
+            context.child("bind"),
+            prefix,
+            old.config.clone(),
+            signer,
+            bind_limits(&old.config, signer),
+        )
+        .await
+        .unwrap();
+        let envelope = old.signers[0]
+            .sign_transaction_block(block.clone())
+            .unwrap();
+        authority::write_journal_changes(
+            &context,
+            prefix,
+            &old,
+            6,
+            vec![Change::OutboxQueued {
+                id: EffectId::from_cursor(Cursor::new(1)),
+                effect: Box::new(DurableEffect::sign(SignRequest::DaVote(Arc::new(envelope)))),
+            }],
+        )
+        .await;
+        let seal = seal_for(
+            context.child("seal"),
+            authority::seal_config(prefix, &old.config, &old.verifier),
+            &close_empty_ordinary(&old),
+            Participant::new(6),
+        )
+        .await
+        .unwrap();
+        assert!(last.config.transfer_for(name).is_err());
+        let mut wrong = seal.clone();
+        wrong.transfer.epoch = middle.config.epoch();
+        assert!(last.config.clone().import(&wrong).is_err());
+        let locked = last.config.import(&seal).unwrap();
+        assert!(locked.transfer_for(name).unwrap().is_some());
+        let profile = Profile::new::<Old>(
+            locked,
+            Role::Validator(Participant::new(6)),
+            Tuning::default(),
+        )
+        .unwrap();
+        let state = ChainState::<Old, D>::new(&profile);
+        let good = block.carry(profile.protocol().epoch(), slot).unwrap();
+        let bad = good.context().header(digest(b"conflict", 1));
+        assert!(state.permits_vote::<Sha256>(&good));
+        assert!(!state.permits_vote::<Sha256>(&bad));
+    });
 }
 
 #[test]
@@ -431,18 +457,19 @@ fn an_offline_signer_can_seal_once_even_without_a_journal_entry() {
                 bind().await.unwrap();
             }
             let finish = || {
-                seal::<_, Sha256, _>(
+                seal_for::<_, Sha256, _>(
                     context.child("seal"),
                     SealConfig {
                         prefix,
                         protocol: &c.config,
-                        scheme: signer,
+                        scheme: &c.verifier,
                         tuning: Tuning::default(),
                         page_cache: CacheRef::new(paged::page_size(4096), NZUsize!(8)),
                         max_choices: NZUsize!(4),
                         max_bytes: NZUsize!(65536),
                     },
                     &ending,
+                    Participant::new(5),
                 )
             };
             let sealed = finish().await.unwrap();

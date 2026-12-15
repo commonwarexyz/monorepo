@@ -330,6 +330,14 @@ impl<S: Scheme> Generic<S> {
         Ok(())
     }
 
+    /// The successor wire layout and producer continuity are known before selection.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn successor_verifier(&self, since: &[Epoch]) -> Self {
+        let mut verifier = self.clone();
+        Arc::make_mut(&mut verifier.parameters).set_checkpoint_state(true, since);
+        verifier
+    }
+
     /// Rebind after changing a test leader schedule.
     #[cfg(any(test, feature = "mocks"))]
     pub(crate) fn with_parameters(mut self, parameters: Arc<Parameters>) -> Self {

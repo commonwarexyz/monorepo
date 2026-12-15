@@ -644,7 +644,7 @@ fn certify(
 /// Marshals over a simulated network.
 pub(super) struct Harness {
     pub(super) context: deterministic::Context,
-    oracle: simulated::Oracle<ed25519::PublicKey, deterministic::Context>,
+    pub(super) oracle: simulated::Oracle<ed25519::PublicKey, deterministic::Context>,
     pub(super) script: Script,
     pub(super) applications: Vec<Application>,
     pub(super) nodes: Vec<Option<Node>>,
@@ -745,7 +745,7 @@ impl Harness {
         }
         let config = Config::new(
             &protocol,
-            format!("marshal_{index}"),
+            format!("marshal_{}_{index}", protocol.epoch().get()),
             CacheRef::new(NZU16!(1024), NZUsize!(8)),
             (),
         )
