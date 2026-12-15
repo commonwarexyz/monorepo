@@ -401,19 +401,40 @@ impl CertifiableBlock for TestBlock {
     }
 }
 
+/// Run the hook only when the clone that called `propose` is dropped.
+#[derive(Clone, Default)]
+struct BuildCleanup {
+    hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    called: bool,
+}
+
+impl Drop for BuildCleanup {
+    fn drop(&mut self) {
+        if self.called
+            && let Some(hook) = &self.hook
+        {
+            hook();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct TestApp {
+    cleanup: BuildCleanup,
     finalization_hooks: Option<Arc<AtomicUsize>>,
     handoff: Handoff<()>,
     proposal: Option<TestBlock>,
+    build_hook: Option<Arc<dyn Fn() -> Result<(), ExecutionError> + Send + Sync>>,
 }
 
 impl Default for TestApp {
     fn default() -> Self {
         Self {
+            cleanup: BuildCleanup::default(),
             finalization_hooks: None,
             handoff: Handoff::Wait,
             proposal: None,
+            build_hook: None,
         }
     }
 }
@@ -440,6 +461,21 @@ impl TestApp {
     /// Makes `propose` build `proposal` instead of declining.
     pub(crate) fn with_proposal(mut self, proposal: TestBlock) -> Self {
         self.proposal = Some(proposal);
+        self
+    }
+
+    /// Holds cleanup after the application call has returned.
+    pub(crate) fn with_build_cleanup(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.cleanup.hook = Some(Arc::new(hook));
+        self
+    }
+
+    /// Makes `propose` call `hook` first, without yielding, on whichever thread polls it.
+    pub(crate) fn with_build_hook(
+        mut self,
+        hook: impl Fn() -> Result<(), ExecutionError> + Send + Sync + 'static,
+    ) -> Self {
+        self.build_hook = Some(Arc::new(hook));
         self
     }
 }
@@ -485,6 +521,10 @@ impl<E: Send + Sync> Application<E> for TestApp {
         _batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         _input: Input<Self::Input, Self::Provider>,
     ) -> Result<Option<Proposed<Self, E>>, ExecutionError> {
+        self.cleanup.called = true;
+        if let Some(hook) = &self.build_hook {
+            hook()?;
+        }
         Ok(self.proposal.clone().map(|block| Proposed {
             block,
             merkleized: TestMerkleized,

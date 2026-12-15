@@ -238,9 +238,12 @@ where
 
     /// Spawns the actor and returns its handle.
     ///
-    /// With a persisted floor, the actor runs state sync first: proposals decline and
-    /// verifications wait until it completes. Otherwise it recovers from marshal before handling
-    /// any message. See [Startup](crate::stateful#startup).
+    /// With a persisted floor, the actor declines proposals and defers verifications until state
+    /// sync completes. Otherwise it recovers from marshal before handling messages. See
+    /// [Startup](crate::stateful#startup).
+    ///
+    /// Before reopening the databases, finish outstanding reads and release all snapshots and read
+    /// guards, including any held by proposal tasks that outlive the actor.
     pub fn start(mut self) -> Handle<()> {
         spawn_cell!(self.context, self.run())
     }
@@ -330,7 +333,6 @@ where
             metrics,
             self.pruning,
             self.snapshot_publisher,
-            self.strategy,
         );
 
         // The recovered state alone must publish before the loop starts, so
@@ -345,6 +347,7 @@ where
             context: self.context,
             mailbox: self.mailbox,
             provider: self.provider,
+            strategy: self.strategy,
             marshal,
             processor,
             deferred_verifications: Vec::new(),

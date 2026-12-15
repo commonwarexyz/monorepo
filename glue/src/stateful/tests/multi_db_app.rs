@@ -274,6 +274,33 @@ impl App {
         ),
         ExecutionError,
     > {
+        Self::execute_with(
+            height,
+            batches,
+            std::future::ready(()),
+            std::future::ready(()),
+        )
+        .await
+    }
+
+    /// Like [`Self::execute`], awaiting `before_keyed` after the last batch read and write and
+    /// before the keyed database merkleizes, and `before_compact` between that merkleization
+    /// and the compact database's.
+    pub(super) async fn execute_with<E: Spawner + StorageContext>(
+        height: Height,
+        batches: (
+            <DbA<E> as DatabaseSet<E>>::Unmerkleized,
+            <DbB<E> as DatabaseSet<E>>::Unmerkleized,
+        ),
+        before_keyed: impl Future<Output = ()> + Send,
+        before_compact: impl Future<Output = ()> + Send,
+    ) -> Result<
+        (
+            <DbA<E> as DatabaseSet<E>>::Merkleized,
+            <DbB<E> as DatabaseSet<E>>::Merkleized,
+        ),
+        ExecutionError,
+    > {
         let (mut batch_a, batch_b) = batches;
 
         // DB-A: increment counter and write a height marker, mirroring the single-db app's
@@ -295,7 +322,9 @@ impl App {
             u64_to_digest(height.get()),
         );
 
+        before_keyed.await;
         let merkleized_a = batch_a.merkleize().await?;
+        before_compact.await;
         let merkleized_b = batch_b.merkleize().await?;
         Ok((merkleized_a, merkleized_b))
     }

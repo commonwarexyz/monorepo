@@ -141,7 +141,7 @@ where
             } => match message {
                 Message::Propose(ProposalRequest {
                     span,
-                    context: (_, context),
+                    context,
                     proposal,
                     ..
                 }, _) => {
@@ -286,7 +286,6 @@ where
             self.metrics.clone(),
             self.pruning,
             self.snapshot_publisher,
-            self.strategy.clone(),
         );
 
         // Serving must not wait for the next finalization, so the synced state
@@ -370,6 +369,7 @@ where
             context: self.context,
             mailbox: self.mailbox,
             provider: self.provider,
+            strategy: self.strategy,
             marshal: self.marshal,
             processor,
             deferred_verifications: self.deferred_verifications,

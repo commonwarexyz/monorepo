@@ -22,7 +22,10 @@ use commonware_cryptography::{
 };
 use commonware_parallel::Sequential;
 use commonware_resolver::{Fetch, Resolver, TargetedResolver};
-use commonware_runtime::{Handle, Supervisor as _, buffer::paged::CacheRef, deterministic};
+use commonware_runtime::{
+    Clock, Handle, Metrics, Spawner, Storage, Supervisor as _, buffer::paged::CacheRef,
+    deterministic,
+};
 use commonware_storage::{
     archive::{Archive as _, immutable, prunable},
     translator::TwoCap,
@@ -34,6 +37,7 @@ use commonware_utils::{
     sync::Mutex,
     vec::NonEmptyVec,
 };
+use rand_core::CryptoRng;
 use std::{collections::VecDeque, num::NonZeroUsize, sync::Arc};
 
 /// Acknowledges reports immediately or retains their receipts for ordered release.
@@ -232,14 +236,17 @@ impl MarshalFixture {
 /// block and a resolver that ignores every fetch, so `get_finalization` serves the seeded
 /// finalization without any peer fetching. Otherwise the actor is returned unstarted
 /// inside [`MarshalFixture::guards`].
-pub(crate) async fn marshal_fixture(
-    context: deterministic::Context,
+pub(crate) async fn marshal_fixture<E>(
+    context: E,
     prefix: &str,
     scheme: TestScheme,
     seed: Option<(&TestBlock, Finalization<TestScheme, Sha256Digest>)>,
     max_pending_acks: NonZeroUsize,
     start: bool,
-) -> MarshalFixture {
+) -> MarshalFixture
+where
+    E: CryptoRng + Spawner + Metrics + Clock + Storage,
+{
     marshal_fixture_inner(
         context,
         prefix,
@@ -446,13 +453,14 @@ async fn prunable_fixture(
     .await
 }
 
-async fn marshal_fixture_inner<R>(
-    context: deterministic::Context,
+async fn marshal_fixture_inner<E, R>(
+    context: E,
     prefix: &str,
     scheme: TestScheme,
     mut options: Options<'_, R>,
 ) -> MarshalFixture
 where
+    E: CryptoRng + Spawner + Metrics + Clock + Storage,
     R: Reporter<Activity = Update<TestBlock>>,
 {
     let page_cache = CacheRef::new(NZU16!(1024), NZUsize!(8));
@@ -503,8 +511,8 @@ where
     .await
 }
 
-async fn start_marshal_fixture<FC, FB, R>(
-    context: deterministic::Context,
+async fn start_marshal_fixture<E, FC, FB, R>(
+    context: E,
     prefix: &str,
     scheme: TestScheme,
     options: Options<'_, R>,
@@ -513,6 +521,7 @@ async fn start_marshal_fixture<FC, FB, R>(
     finalized_blocks: FB,
 ) -> MarshalFixture
 where
+    E: CryptoRng + Spawner + Metrics + Clock + Storage,
     FC: marshal::store::Certificates<
             BlockDigest = Sha256Digest,
             Commitment = Sha256Digest,
