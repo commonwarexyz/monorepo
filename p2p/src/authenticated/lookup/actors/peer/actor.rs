@@ -164,11 +164,9 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
                 match msg {
                     types::Message::Data(data) => inbox.deliver(data).await?,
                     types::Message::Ping => {
-                        // We ignore ping messages, they are only used to keep
-                        // the connection alive. The throttle counts a ping over quota as rate
-                        // limited. The loop yields after such a ping. A read that the buffer of
-                        // the stream can serve does not yield, so a flood of pings over quota
-                        // would otherwise hold a worker thread.
+                        // Pings keep the connection alive. The throttle counts excess pings.
+                        // Buffered reads can complete without yielding, so yield after each
+                        // drop to let the worker run other tasks.
                         if !ping_throttle.try_receive(true) {
                             reschedule().await;
                         }

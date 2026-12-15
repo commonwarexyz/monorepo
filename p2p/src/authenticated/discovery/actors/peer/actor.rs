@@ -304,9 +304,8 @@ where
                         // (we send BitVec right after our greeting, and they may respond with Peers
                         // or NamedPeers).
                         //
-                        // The loop yields after each dropped message. A read that the buffer of
-                        // the stream can serve does not yield, so a flood of messages over quota
-                        // would otherwise hold a worker thread.
+                        // Buffered reads can complete without yielding. Yield after each drop so a
+                        // flood cannot keep this loop on a worker for the whole batch.
                         types::Payload::BitVec(bit_vec) => {
                             // Drop a BitVec message that is over quota
                             if !bit_vec_throttle.try_receive(first_bit_vec_received) {
