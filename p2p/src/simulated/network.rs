@@ -11,7 +11,7 @@ use crate::{
     sizing::{max_retained_peers, peer_set_size},
     utils::{
         PeerSetsAtIndex as PeerSetsAtIndexBase,
-        limited::{CheckedSender as LimitedCheckedSender, Connected, LimitedSender},
+        limited::{CheckedSender as LimitedCheckedSender, LimitedSender},
     },
 };
 use commonware_actor::{Feedback, Unreliable};
@@ -311,10 +311,10 @@ pub struct Network<E: Spawner + Rng + Clock + Metrics, N: Array> {
     // to keep peers connected, allowing byzantine actors the ability to continue sending messages.
     disconnect_on_block: bool,
 
-    // Channel to receive messages from the oracle and peer sources.
+    // Control commands and peer messages share one queue.
     ingress: mpsc::UnboundedReceiver<ingress::Message<N, E>>,
 
-    // Sender for peer sources to subscribe through the main ingress path.
+    // Each registered channel sends through this queue.
     ingress_sender: mpsc::UnboundedSender<ingress::Message<N, E>>,
 
     // The runtime owns links and all messages in flight.
@@ -335,7 +335,7 @@ pub struct Network<E: Spawner + Rng + Clock + Metrics, N: Array> {
     // A map of peers blocking each other
     blocks: BTreeSet<(N, N)>,
 
-    // Subscribers to the connectable peer list (used by PeerSource for LimitedSender)
+    // Membership updates for each channel sender, excluding its own identity.
     peer_subscribers: Vec<(N, ring::Sender<Vec<N>>)>,
 
     // Subscribers to the set of peers a given peer blocks (used by `Blocker::blocked`).
@@ -513,15 +513,13 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
                 self.send(channel, origin, recipients, message, priority);
             }
             ingress::Message::Track { owner, id, peers } => {
-                // Broadcast updated tracked membership to SubscribePeers subscribers.
                 if self.register_tracked_peer_set(owner.as_ref(), id, peers) {
                     self.disconnect_untracked(owner.as_ref());
                     self.broadcast_peer_list();
                 }
             }
             ingress::Message::ResetPeerSets { owner } => {
-                // Dropping the peer's tracker ends its subscriptions. Broadcast updated tracked
-                // membership to SubscribePeers subscribers.
+                // Dropping the tracker closes its peer-set subscriptions.
                 *self.tracker_mut(Some(&owner)) = Tracker::new();
                 self.disconnect_untracked(Some(&owner));
                 self.broadcast_peer_list();
@@ -550,8 +548,8 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
                     .with_attribute("channel", channel)
                     .with_attribute("peer", &name);
 
-                // Create a sender that allows sending messages to the network for a certain channel
-                let (sender, guard) = Sender::new(
+                // The initial snapshot is available even to a caller woken by the reply.
+                let (sender, guard, updates) = Sender::new(
                     name.clone(),
                     channel,
                     self.max_size,
@@ -568,7 +566,13 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
                     warn!(?name, ?channel, "overwriting existing channel");
                 }
                 let receiver = Receiver { receiver, capacity };
-                send_result(result, (sender, receiver))
+                send_result(result, (sender, receiver));
+
+                // A canceled reply drops the sender. Subscribe surviving senders before
+                // the next command can change membership.
+                if !updates.is_closed() {
+                    self.peer_subscribers.push((name, updates));
+                }
             }
             ingress::Message::PeerSet {
                 owner,
@@ -579,9 +583,6 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
             }
             ingress::Message::Subscribe { owner, response } => {
                 let _ = response.send(self.tracker_mut(owner.as_ref()).subscribe());
-            }
-            ingress::Message::SubscribePeers { exclude, sender } => {
-                self.subscribe_connected(exclude, sender);
             }
             ingress::Message::LimitBandwidth {
                 name,
@@ -669,13 +670,6 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
             tracker: self.network_tracker.fork(),
             mailboxes: BTreeMap::new(),
         });
-    }
-
-    fn subscribe_connected(&mut self, exclude: N, sender: ring::Sender<Vec<N>>) {
-        let peers = self.connected_peers_for(&exclude);
-        if sender.send_lossy(peers) {
-            self.peer_subscribers.push((exclude, sender));
-        }
     }
 
     /// Returns the peers that `from` currently blocks.
@@ -871,52 +865,6 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
     }
 }
 
-/// Provides known peers from the simulated network.
-///
-/// This is derived from tracked peer sets and is not a liveness signal.
-pub struct ConnectedPeerProvider<N: Array, E: Clock> {
-    me: N,
-    ingress: mpsc::UnboundedSender<ingress::Message<N, E>>,
-    peers: Vec<N>,
-}
-
-impl<N: Array, E: Clock> Clone for ConnectedPeerProvider<N, E> {
-    fn clone(&self) -> Self {
-        Self {
-            me: self.me.clone(),
-            ingress: self.ingress.clone(),
-            peers: self.peers.clone(),
-        }
-    }
-}
-
-impl<N: Array, E: Clock> ConnectedPeerProvider<N, E> {
-    const fn new(
-        me: N,
-        ingress: mpsc::UnboundedSender<ingress::Message<N, E>>,
-        peers: Vec<N>,
-    ) -> Self {
-        Self { me, ingress, peers }
-    }
-}
-
-impl<N: Array, E: Clock> Connected for ConnectedPeerProvider<N, E> {
-    type Name = N;
-
-    fn peers(&self) -> Vec<Self::Name> {
-        self.peers.clone()
-    }
-
-    fn subscribe(&self) -> ring::Receiver<Vec<Self::Name>> {
-        let (sender, receiver) = ring::channel(NZUsize!(1));
-        let _ = self.ingress.send_lossy(ingress::Message::SubscribePeers {
-            exclude: self.me.clone(),
-            sender,
-        });
-        receiver
-    }
-}
-
 /// Implementation of a [crate::Sender] for the simulated network without rate limiting.
 ///
 /// This is the inner sender used by [`Sender`] which wraps it with rate limiting.
@@ -983,7 +931,7 @@ impl<N: Array, E: Clock> crate::UnlimitedSender for UnlimitedSender<N, E> {
 /// Also implements [crate::LimitedSender] to support rate-limit checking
 /// before sending messages.
 pub struct Sender<N: Array, E: Clock> {
-    limited_sender: LimitedSender<E, UnlimitedSender<N, E>, ConnectedPeerProvider<N, E>>,
+    limited_sender: LimitedSender<E, UnlimitedSender<N, E>, ()>,
 }
 
 impl<N: Array, E: Clock> Clone for Sender<N, E> {
@@ -1009,19 +957,30 @@ impl<N: Array, E: Clock> Sender<N, E> {
         connected_peers: Vec<N>,
         clock: E,
         quota: Quota,
-    ) -> (Self, RegistrationGuard) {
+    ) -> (Self, RegistrationGuard, ring::Sender<Vec<N>>) {
         let active = Arc::new(AtomicBool::new(true));
         let unlimited_sender = UnlimitedSender {
-            me: me.clone(),
+            me,
             channel,
             max_size,
-            sender: ingress.clone(),
+            sender: ingress,
             active: active.clone(),
         };
-        let peer_source = ConnectedPeerProvider::new(me, ingress, connected_peers);
-        let limited_sender = LimitedSender::new(unlimited_sender, quota, clock, peer_source);
+        let (updates, subscription) = ring::channel(NZUsize!(1));
+        let limited_sender = LimitedSender::with_subscription(
+            unlimited_sender,
+            quota,
+            clock,
+            (),
+            connected_peers,
+            subscription,
+        );
 
-        (Self { limited_sender }, RegistrationGuard { active })
+        (
+            Self { limited_sender },
+            RegistrationGuard { active },
+            updates,
+        )
     }
 
     /// Split this [Sender] into a [SplitOrigin::Primary] and [SplitOrigin::Secondary] sender.
@@ -1315,6 +1274,72 @@ mod tests {
                 oracle.add_link(pk1, pk2, link).await,
                 Err(Error::LinkExists)
             ));
+        });
+    }
+
+    #[test]
+    fn test_canceled_registration_releases_peer_subscription() {
+        deterministic::Runner::default().start(|ctx| async move {
+            let (mut network, oracle) = Network::new(
+                ctx.child("network"),
+                Config {
+                    max_size: MAX_MESSAGE_SIZE,
+                    max_peers_per_set: NZUsize!(2),
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                },
+            );
+            let name = ed25519::PrivateKey::from_seed(1).public_key();
+            let control = oracle.control(name.clone());
+
+            // Cancel after submission, before the actor handles either request.
+            for _ in 0..2 {
+                assert!(control.register(0, TEST_QUOTA).now_or_never().is_none());
+            }
+            while let Ok(message) = network.ingress.try_recv() {
+                network.handle_ingress(message);
+            }
+
+            // Replacement still takes effect, but neither sender can receive updates.
+            assert_eq!(network.peers[&name].mailboxes.len(), 1);
+            assert!(network.peer_subscribers.is_empty());
+        });
+    }
+
+    #[test]
+    fn test_registration_tracks_the_next_command_in_the_same_batch() {
+        deterministic::Runner::default().start(|ctx| async move {
+            let (network, oracle) = Network::new(
+                ctx.child("network"),
+                Config {
+                    max_size: 1024,
+                    max_peers_per_set: NZUsize!(2),
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                },
+            );
+            let a = ed25519::PrivateKey::from_seed(1).public_key();
+            let b = ed25519::PrivateKey::from_seed(2).public_key();
+            let control = oracle.control(a.clone());
+            let mut manager = oracle.manager();
+            let mut run = pin!(network.run());
+
+            // Register both channels before changing membership in the same actor turn.
+            let peer = oracle.control(b.clone());
+            let mut first = pin!(peer.register(0, TEST_QUOTA));
+            let mut second = pin!(control.register(0, TEST_QUOTA));
+            assert!(first.as_mut().now_or_never().is_none());
+            assert!(second.as_mut().now_or_never().is_none());
+            manager.track(1, Set::try_from([a, b.clone()]).unwrap());
+            let mut query = pin!(manager.peer_set(1));
+            assert!(query.as_mut().now_or_never().is_none());
+
+            // After the reply, a broadcast must include the tracked peer without another turn.
+            assert!(run.as_mut().now_or_never().is_none());
+            let _peer = first.now_or_never().unwrap().unwrap();
+            let (mut sender, _) = second.now_or_never().unwrap().unwrap();
+            assert!(query.now_or_never().unwrap().is_some());
+            assert_eq!(sender.check(Recipients::All).unwrap().recipients(), vec![b]);
         });
     }
 

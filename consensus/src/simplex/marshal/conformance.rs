@@ -18,169 +18,75 @@ use commonware_conformance::{Conformance, conformance_tests};
 use commonware_cryptography::certificate::{ConstantProvider, mocks::Fixture};
 use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
 use commonware_utils::NZUsize;
+use rand::{Rng as _, SeedableRng as _};
+use rand_chacha::ChaCha12Rng;
 use std::time::Duration;
 
-// The network and task scheduler draw from the runtime RNG. Pin the block timestamps
-// independently so scheduling decisions cannot change the data written to storage.
-struct Workload {
-    standard: &'static [u64],
-    coding: &'static [u64],
-}
+const CASES: usize = 32;
 
-const fn shared(timestamps: &'static [u64]) -> Workload {
-    Workload {
-        standard: timestamps,
-        coding: timestamps,
-    }
-}
-
-const WORKLOADS: [Workload; 32] = [
-    shared(&[
-        4866586054261033474,
-        1792382613889995765,
-        11703901243574474657,
-        3570480779374616615,
-    ]),
-    shared(&[3684546456337077810, 2516504390529686139]),
-    Workload {
-        standard: &[
-            9568973623483703728,
-            2223450216172123252,
-            16017181646275658288,
-            5000637491026707054,
-        ],
-        coding: &[
-            9568973623483703728,
-            12403435367441319984,
-            16017181646275658288,
-            5000637491026707054,
-        ],
-    },
-    shared(&[
-        16025861896371424792,
-        17896582960421631593,
-        6672566174904137224,
-        17430874730650160209,
-    ]),
-    shared(&[
-        18025741081365226854,
-        18387976567611269066,
-        11770660520065503121,
-        4344081998815309582,
-    ]),
-    shared(&[
-        2028747088201933355,
-        14411220658620924201,
-        16696612733923751434,
-    ]),
-    shared(&[3523343316260003476]),
-    shared(&[14934684127871756454]),
-    shared(&[7996786807033338279]),
-    shared(&[11460252363632370267]),
-    shared(&[1779530926052699552, 9902454153785978949]),
-    shared(&[
-        7565365902967179446,
-        3330446828866382543,
-        14891303292382151914,
-    ]),
-    shared(&[4816349068821925369, 12839026793322296943]),
-    shared(&[
-        15017585938986429160,
-        12349800859220605935,
-        1982918978303041584,
-        6592123813947871920,
-    ]),
-    Workload {
-        standard: &[
-            7990134390917687330,
-            2950824688744004915,
-            16965757652309910600,
-        ],
-        coding: &[
-            7990134390917687330,
-            17854197862115798891,
-            16965757652309910600,
-        ],
-    },
-    shared(&[
-        893369310186624910,
-        8580187694601561956,
-        10910595901322377745,
-        12233780653145576856,
-    ]),
-    shared(&[10408866684167998776]),
-    shared(&[13550324620076878466, 17495161336408279646]),
-    shared(&[
-        17965467483025900110,
-        8936676961175405490,
-        16337210356254456170,
-    ]),
-    shared(&[10088447220966305615, 7276994287221870803]),
-    shared(&[9265587588357127634]),
-    Workload {
-        standard: &[
-            12764494672382279885,
-            17878734048305361569,
-            17059803971059632986,
-            8719567269451819786,
-        ],
-        coding: &[
-            12764494672382279885,
-            3381133087647773925,
-            17059803971059632986,
-            8719567269451819786,
-        ],
-    },
-    shared(&[
-        7671482423119108312,
-        6282123115720965560,
-        5184044320437153481,
-        1478717926521864846,
-    ]),
-    shared(&[
-        7906164991271061676,
-        7167120803707311119,
-        12921242741780241542,
-    ]),
-    shared(&[
-        14366555677135703646,
-        1484475386659445836,
-        9953749097068767962,
-    ]),
-    shared(&[15437780132826586556, 8653735211714002082]),
-    shared(&[18041372147574190520]),
-    shared(&[16836538591646083384]),
-    shared(&[12701412678134575529]),
-    Workload {
-        standard: &[8791202732271251807, 6420550966937601079],
-        coding: &[8791202732271251807, 4511274457452484216],
-    },
-    shared(&[3808989251762106760]),
-    shared(&[
-        2413336541885301574,
-        18255247771327173566,
-        1279737676081645914,
-        4584046499185396174,
-    ]),
+// Each storage fixture fixes the block count and the timestamp of each block.
+// A row lists the starting 32-bit word of each timestamp in that seed's ChaCha12
+// stream. Seeking directly keeps the fixture independent of scheduler draws.
+const STANDARD: [&[u8]; CASES] = [
+    &[100, 107, 114, 120],
+    &[101, 111],
+    &[101, 107, 114, 121],
+    &[102, 109, 117, 123],
+    &[102, 108, 115, 121],
+    &[102, 109, 117],
+    &[105],
+    &[101],
+    &[100],
+    &[101],
+    &[102, 109],
+    &[100, 110, 117],
+    &[102, 110],
+    &[101, 109, 116, 124],
+    &[101, 108, 116],
+    &[102, 109, 115, 122],
+    &[105],
+    &[100, 106],
+    &[103, 112, 119],
+    &[101, 109],
+    &[100],
+    &[103, 110, 116, 123],
+    &[101, 110, 116, 125],
+    &[102, 108, 114],
+    &[102, 110, 117],
+    &[103, 109],
+    &[102],
+    &[101],
+    &[102],
+    &[100, 106],
+    &[102],
+    &[101, 107, 114, 121],
 ];
-const CASES: usize = WORKLOADS.len();
+
+const CODING: [&[u8]; CASES] = {
+    let mut words = STANDARD;
+    words[2] = &[101, 108, 114, 121];
+    words[14] = &[101, 109, 116];
+    words[21] = &[103, 109, 116, 123];
+    words[29] = &[100, 105];
+    words
+};
 
 struct StandardStorageConformance;
 struct CodingStorageConformance;
 
 impl Conformance for StandardStorageConformance {
     async fn commit(seed: u64) -> Vec<u8> {
-        marshal_commit::<StandardHarness>(seed, WORKLOADS[seed as usize].standard)
+        marshal_commit::<StandardHarness>(seed, STANDARD[seed as usize])
     }
 }
 
 impl Conformance for CodingStorageConformance {
     async fn commit(seed: u64) -> Vec<u8> {
-        marshal_commit::<CodingHarness>(seed, WORKLOADS[seed as usize].coding)
+        marshal_commit::<CodingHarness>(seed, CODING[seed as usize])
     }
 }
 
-fn marshal_commit<H: TestHarness>(seed: u64, timestamps: &[u64]) -> Vec<u8> {
+fn marshal_commit<H: TestHarness>(seed: u64, timestamp_words: &[u8]) -> Vec<u8> {
     // Storage mutations take effect in call order, so the audit pins the storage format rather
     // than one of the orders in which pending mutations may land.
     let runner = deterministic::Runner::new(
@@ -225,7 +131,12 @@ fn marshal_commit<H: TestHarness>(seed: u64, timestamps: &[u64]) -> Vec<u8> {
         };
         let mut peers = Vec::<ValidatorHandle<H>>::new();
         let mut parent = H::genesis_block(NUM_VALIDATORS as u16);
-        for (i, &timestamp) in timestamps.iter().enumerate() {
+
+        // Generate the fixture's blocks without consuming the runtime RNG.
+        let mut rng = ChaCha12Rng::seed_from_u64(seed);
+        for (i, &word) in timestamp_words.iter().enumerate() {
+            rng.set_word_pos(word.into());
+            let timestamp = rng.next_u64();
             let height = Height::new(i as u64 + 1);
             let round = Round::new(Epoch::zero(), View::new(height.get()));
             let parent_view = height

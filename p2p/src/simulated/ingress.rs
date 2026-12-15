@@ -43,10 +43,6 @@ pub enum Message<N: Array, E: Clock> {
         owner: Option<N>,
         response: oneshot::Sender<PeerSetSubscription<N>>,
     },
-    SubscribePeers {
-        exclude: N,
-        sender: ring::Sender<Vec<N>>,
-    },
     LimitBandwidth {
         name: N,
         egress_cap: Option<usize>,
@@ -121,10 +117,6 @@ impl<N: Array, E: Clock> std::fmt::Debug for Message<N, E> {
             Self::Subscribe { owner, .. } => f
                 .debug_struct("Subscribe")
                 .field("owner", owner)
-                .finish_non_exhaustive(),
-            Self::SubscribePeers { exclude, .. } => f
-                .debug_struct("SubscribePeers")
-                .field("exclude", exclude)
                 .finish_non_exhaustive(),
             Self::LimitBandwidth { .. } => f.debug_struct("LimitBandwidth").finish_non_exhaustive(),
             Self::LimitBacklog { .. } => f.debug_struct("LimitBacklog").finish_non_exhaustive(),

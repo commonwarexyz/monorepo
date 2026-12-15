@@ -162,8 +162,8 @@ pub enum Error {
 
 pub use ingress::{Control, Link, Manager, Oracle, SocketManager};
 pub use network::{
-    Config, ConnectedPeerProvider, MAX_SIZE, Network, Receiver, Sender, SplitForwarder,
-    SplitOrigin, SplitRouter, SplitSender, SplitTarget, UnlimitedSender,
+    Config, MAX_SIZE, Network, Receiver, Sender, SplitForwarder, SplitOrigin, SplitRouter,
+    SplitSender, SplitTarget, UnlimitedSender,
 };
 
 #[cfg(test)]

@@ -1431,6 +1431,7 @@ mod tests {
             let notarized = requested.next();
             let notarization = build_notarization(&schemes, &verifier, EPOCH, notarized);
             first_responder_mailbox.updated(Certificate::Notarization(notarization.clone()));
+
             // Certifying the notarization makes it the responder's floor, so
             // the responder answers a lower-view request with it.
             first_responder_mailbox.certified(notarization.clone(), true);
