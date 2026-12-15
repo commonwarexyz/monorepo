@@ -1,15 +1,17 @@
 //! In-memory sockets with simulated delays, outages, and bandwidth limits.
 //!
-//! [Network::default] creates an isolated, zero-delay network. Clones share the same listeners
-//! and connections. For multiple hosts, use [crate::deterministic::Runner::orchestrate]. Each host
-//! gets its own sockets and [crate::deterministic::World::network] controls their links.
+//! [Network::new] creates an isolated, zero-delay network with the given [Config].
+//! Clones share listeners and connections. For multiple hosts, set the buffer sizes
+//! on [crate::deterministic::Config] and use [crate::deterministic::Runner::orchestrate].
+//! Each host gets its own sockets and [crate::deterministic::World::network] controls their links.
+//!
+//! Each direction has its own send window. Pulling bytes into the local read buffer
+//! frees space in the window, even when the reader fetches more than the caller requested.
 //!
 //! ```text
-//!   World -> Oracle -> Fabric
-//!                        |
-//!   send -> bandwidth -> propagation -> receive buffer -> recv
-//!             ^                               |
-//!             +------- free capacity <--------+
+//!   send -> [ queued -> transmitting -> in transit -> arrived ] --pull--> reader -> recv
+//!           |<--------------- send_window_size -------------->|             |
+//!                                                                           +-> peek
 //! ```
 //!
 //! At each timestamp, transmissions and arrivals settle before deadlines. A topology cut
@@ -27,7 +29,7 @@ use crate::{
     deterministic::{AuditHasher, Auditor, BoxDynRng, Revocation},
 };
 use bytes::Bytes;
-use commonware_utils::{DurationExt as _, SystemTimeExt as _, sync::Mutex};
+use commonware_utils::{DurationExt as _, NZUsize, SystemTimeExt as _, sync::Mutex};
 pub use handles::{Listener, Network, Sink, Stream};
 pub use oracle::{Behavior, Link, NetworkError, Oracle, Statistics};
 use rand::Rng as _;
@@ -35,6 +37,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     mem,
     net::{IpAddr, SocketAddr},
+    num::NonZeroUsize,
     ops::Range,
     sync::{Arc, Weak},
     task::{Wake, Waker},
@@ -50,8 +53,26 @@ const EPHEMERAL_PORT_RANGE: Range<u16> = 32768..61000;
 /// (`32768..61000`) so auto-bound listeners do not collide with sequential explicit binds.
 const AUTO_BIND_PORT_RANGE: Range<u16> = EPHEMERAL_PORT_RANGE.end..u16::MAX;
 
-/// Default per-direction stream buffer size (64 KiB).
-const DEFAULT_BUFFER_SIZE: usize = 64 * 1024;
+const DEFAULT_SEND_WINDOW_SIZE: usize = 64 * 1024;
+
+/// Buffer sizes for each direction of every connection. Both default to 64 KiB.
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    /// Target size of the local read buffer in bytes, including the requested bytes.
+    /// Larger reads still return the full request. One byte disables read-ahead on nonempty reads.
+    pub read_buffer_size: NonZeroUsize,
+    /// Maximum bytes accepted from a writer before the reader must pull more data.
+    pub send_window_size: NonZeroUsize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            read_buffer_size: NZUsize!(64 * 1024),
+            send_window_size: NZUsize!(DEFAULT_SEND_WINDOW_SIZE),
+        }
+    }
+}
 
 /// Checkpoint snapshot of configured network topology, limits, and timeouts.
 ///
@@ -59,6 +80,7 @@ const DEFAULT_BUFFER_SIZE: usize = 64 * 1024;
 /// bytes) so recovering from a `Checkpoint` preserves reachability, partitions, and shaping.
 #[derive(Debug)]
 pub(crate) struct NetworkCheckpoint {
+    config: Config,
     default_link: Option<Link>,
     links: BTreeMap<(IpAddr, IpAddr), Link>,
     partitions: BTreeSet<(IpAddr, IpAddr)>,
@@ -70,10 +92,12 @@ pub(crate) struct NetworkCheckpoint {
 
 impl NetworkCheckpoint {
     pub(crate) const fn new(
+        config: Config,
         connect_timeout: Option<Duration>,
         read_write_timeout: Option<Duration>,
     ) -> Self {
         Self {
+            config,
             default_link: Some(Link::ZERO),
             links: BTreeMap::new(),
             partitions: BTreeSet::new(),
@@ -192,13 +216,13 @@ enum IoWaitTarget {
 }
 
 impl IoWaitTarget {
-    const fn blocked(self, pipe: &Pipe) -> bool {
+    const fn blocked(self, pipe: &Pipe, window: NonZeroUsize) -> bool {
         if pipe.failed {
             return false;
         }
         match self {
             Self::Recv(needed) => !pipe.no_more_arrivals() && pipe.recv_buf_len < needed,
-            Self::Send(needed) => needed > (DEFAULT_BUFFER_SIZE - pipe.in_flight_bytes) as u128,
+            Self::Send(needed) => needed > pipe.send_capacity(window) as u128,
         }
     }
 }
@@ -309,6 +333,10 @@ impl Pipe {
         }
     }
 
+    const fn send_capacity(&self, window: NonZeroUsize) -> usize {
+        window.get() - self.in_flight_bytes
+    }
+
     fn deliver(&mut self, bytes: Bytes, stats: &mut Statistics, wakers: &mut Vec<Waker>) {
         stats.deliveries += 1;
         stats.bytes += bytes.len() as u64;
@@ -363,6 +391,7 @@ struct FabricRuntime {
 
 /// Mutable state shared across all hosts and `Oracle` handles in one runtime run.
 struct FabricInner {
+    config: Config,
     /// Monotonic counter for listener, connection, pipe, and timer waiter IDs.
     next_id: u64,
     /// Optional connect timeout for `Network::dial`.
@@ -405,6 +434,7 @@ struct FabricInner {
 impl Default for FabricInner {
     fn default() -> Self {
         Self {
+            config: Config::default(),
             next_id: 0,
             connect_timeout: None,
             read_write_timeout: None,
@@ -501,10 +531,9 @@ impl FabricInner {
                 }
                 self.deadlines.pop_first();
                 if let Some(waiter) = self.io_deadlines.get_mut(&id) {
-                    waiter.timed_out = self
-                        .pipes
-                        .get(&waiter.pipe_id)
-                        .is_some_and(|pipe| waiter.target.blocked(pipe));
+                    waiter.timed_out = self.pipes.get(&waiter.pipe_id).is_some_and(|pipe| {
+                        waiter.target.blocked(pipe, self.config.send_window_size)
+                    });
                     if let Some(slot) = waiter.notification.upgrade() {
                         wakers.push(slot.into());
                     }
@@ -823,6 +852,7 @@ impl Fabric {
     ) -> Self {
         let now = *time.lock();
         let mut inner = FabricInner {
+            config: cp.config,
             runtime: Some(FabricRuntime { time, rng, auditor }),
             default_link: cp.default_link,
             links: cp.links,
@@ -904,6 +934,7 @@ impl Fabric {
             .map(|(&ip, egress, ingress)| (ip, (egress, ingress)))
             .collect();
         NetworkCheckpoint {
+            config: retired.config,
             default_link: retired.default_link,
             links: retired.links,
             partitions: retired.partitions,
