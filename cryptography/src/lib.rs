@@ -532,6 +532,16 @@ commonware_macros::stability_scope!(BETA {
             None
         }
 
+        /// The grouping of `len`-byte messages that [`Hasher::hash_strided`] is efficient with
+        /// when the caller would otherwise hash them in pairs with [`Hasher::hash_pair`], or `None`
+        /// when pairs are at least as fast.
+        ///
+        /// Follows the rules of [`Hasher::strided_layout`], with `min_width` the smallest group
+        /// that hashes faster together than in pairs.
+        fn strided_pair_layout(len: usize) -> Option<StridedLayout> {
+            Self::strided_layout(len)
+        }
+
         /// Hash equal-length messages that the caller wrote in place, one per slot of `buffer`.
         ///
         /// ```text

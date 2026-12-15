@@ -238,6 +238,12 @@ impl Hasher for Sha256 {
     }
 
     #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn strided_pair_layout(len: usize) -> Option<StridedLayout> {
+        simd::strided_pair_layout(len)
+    }
+
+    #[cfg(target_arch = "x86_64")]
     fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Self::Digest]) {
         crate::check_strided(buffer.len(), stride, len, out.len());
         let wide = simd::hash_strided(buffer, stride, len, out);
@@ -848,6 +854,24 @@ mod tests {
         }
         assert_eq!(Sha256::strided_layout(longest + 1), None);
         assert_eq!(Sha256::strided_layout(usize::MAX - 8), None);
+    }
+
+    /// [`Sha256::strided_pair_layout`] groups messages as [`Sha256::strided_layout`] does, and
+    /// only lengths with a pair kernel may need larger groups or none.
+    #[test]
+    fn test_strided_pair_layout() {
+        for len in [0, 40, 63, 64, 65, 71, 72, 73, 105, 200] {
+            let single = Sha256::strided_layout(len);
+            let pair = Sha256::strided_pair_layout(len);
+            if len != 64 && len != 72 {
+                assert_eq!(pair, single, "len={len}");
+            }
+            if let Some(pair) = pair {
+                let single = single.expect("a pair layout implies a single layout");
+                assert_eq!((pair.stride, pair.width), (single.stride, single.width));
+                assert!(single.min_width <= pair.min_width && pair.min_width <= pair.width);
+            }
+        }
     }
 
     #[test]
