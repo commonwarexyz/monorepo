@@ -1,9 +1,8 @@
 //! Socket handles and the guards that release ports, timers and waiters on cancellation.
 
 use super::{
-    Behavior, DEFAULT_BUFFER_SIZE, DialOutcome, EPHEMERAL_PORT_RANGE, Fabric, FabricInner,
-    IoDeadlineWaiter, IoWaitTarget, ListenerEntry, PendingDial, Pipe, Reservation, Waiter,
-    sample_latency,
+    Behavior, Config, DialOutcome, EPHEMERAL_PORT_RANGE, Fabric, FabricInner, IoDeadlineWaiter,
+    IoWaitTarget, ListenerEntry, PendingDial, Pipe, Reservation, Waiter, sample_latency,
 };
 use crate::{
     Error, IoBufs,
@@ -11,7 +10,7 @@ use crate::{
     network::simulated::scheduler::{Delivery, Item, Priority},
 };
 use bytes::{Buf as _, BufMut as _, Bytes, BytesMut};
-use commonware_utils::SystemTimeExt as _;
+use commonware_utils::{SystemTimeExt as _, sync::Mutex};
 use std::{
     collections::VecDeque,
     future::poll_fn,
@@ -20,6 +19,9 @@ use std::{
     task::{Poll, Waker},
     time::SystemTime,
 };
+
+// Bound each allocation even when a large window admits many chunks in one poll.
+const MAX_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Only the dialer's two halves share this lease. A terminal pair frees the port sooner.
 struct PortLease {
@@ -44,9 +46,10 @@ impl<'a> DeadlineGuard<'a> {
     // caller can consume its half's bytes or credit, so a ready call needs no timer.
     fn start(fabric: &'a Fabric, pipe_id: u64, target: IoWaitTarget) -> Self {
         let mut inner = fabric.inner.lock();
+        let window = inner.config.send_window_size;
         let armed = if let Some(timeout) = inner.read_write_timeout
             && let Some(pipe) = inner.pipes.get_mut(&pipe_id)
-            && target.blocked(pipe)
+            && target.blocked(pipe, window)
         {
             // Share the pipe's registration without keeping a canceled operation alive.
             let ready = match target {
@@ -185,8 +188,8 @@ impl Writer {
         let deadline = DeadlineGuard::start(&self.fabric, self.pipe_id, IoWaitTarget::Send(unsent));
         let mut staged = Bytes::new();
         while unsent != 0 {
-            // Stage only the available credit, or one window when blocked. Advancing
-            // the caller's buffers can run a destructor that reenters the fabric.
+            // Stage one chunk outside the lock. Advancing the caller's buffers can
+            // run a destructor that reenters the fabric.
             if staged.is_empty() {
                 let avail = {
                     let inner = self.fabric.inner.lock();
@@ -198,10 +201,11 @@ impl Writer {
                         .get(&self.pipe_id)
                         .filter(|p| !p.failed)
                         .ok_or(Error::SendFailed)?;
-                    let free = DEFAULT_BUFFER_SIZE - pipe.in_flight_bytes;
-                    if free > 0 { free } else { DEFAULT_BUFFER_SIZE }
+                    let window = inner.config.send_window_size;
+                    let free = pipe.send_capacity(window);
+                    if free > 0 { free } else { window.get() }
                 };
-                let copy_len = unsent.min(avail as u128) as usize;
+                let copy_len = unsent.min(avail.min(MAX_CHUNK_SIZE) as u128) as usize;
                 let mut owned = BytesMut::with_capacity(copy_len);
                 let mut left = copy_len;
                 while left > 0 {
@@ -231,21 +235,20 @@ impl Writer {
                             Some(pipe) => {
                                 let from = pipe.from;
                                 let to = pipe.to;
-                                let in_flight = pipe.in_flight_bytes;
+                                let free = pipe.send_capacity(inner.config.send_window_size);
                                 let link = inner.effective_link(from, to).expect(
                                     "live pipe must have an active Deliver or Blackhole link",
                                 );
                                 debug_assert_ne!(link.behavior, Behavior::Fail);
 
                                 // A full window needs a pull, a cut or the call deadline to wake it.
-                                if in_flight >= DEFAULT_BUFFER_SIZE {
+                                if free == 0 {
                                     let pipe = inner.pipes.get_mut(&self.pipe_id).unwrap();
                                     retired = pipe.send_waker.replace(cx_waker);
                                     Poll::Pending
                                 } else {
                                     retired = pipe.send_waker.retire();
-                                    let take_len =
-                                        staged.len().min(DEFAULT_BUFFER_SIZE - in_flight);
+                                    let take_len = staged.len().min(free);
                                     let chunk_bytes = staged.split_to(take_len);
                                     inner.pipes.get_mut(&self.pipe_id).unwrap().in_flight_bytes +=
                                         take_len;
@@ -360,6 +363,8 @@ impl Reader {
             let mut retired = None;
             let mut inner = self.fabric.inner.lock();
             let poll = {
+                let target = len.max(inner.config.read_buffer_size.get());
+
                 // A later delivery cannot undo an expired deadline.
                 if self.owner_revoked.is_set() {
                     Poll::Ready(Err(Error::RecvFailed))
@@ -367,7 +372,6 @@ impl Reader {
                     Poll::Ready(Err(Error::Timeout))
                 } else if let Some(pipe) = inner.pipes.get_mut(&self.pipe_id) {
                     // Pull arrived bytes into the local read buffer and release sender backpressure
-                    let target = len.max(DEFAULT_BUFFER_SIZE);
                     let mut need = target.saturating_sub(self.buffer.len());
                     let mut pulled_total = 0usize;
                     while need > 0 {
@@ -497,17 +501,27 @@ pub struct Network {
 
 impl Default for Network {
     fn default() -> Self {
-        Self::new(
-            Arc::new(Fabric::default()),
+        Self::new(Config::default())
+    }
+}
+
+impl Network {
+    /// Creates an isolated network with zero propagation delay and no bandwidth caps.
+    pub fn new(config: Config) -> Self {
+        Self::for_host(
+            Arc::new(Fabric {
+                inner: Mutex::new(FabricInner {
+                    config,
+                    ..FabricInner::default()
+                }),
+            }),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             Arc::new(Revocation::default()),
             true,
         )
     }
-}
 
-impl Network {
-    pub(crate) const fn new(
+    pub(crate) const fn for_host(
         fabric: Arc<Fabric>,
         ip: IpAddr,
         revoked: Arc<Revocation>,

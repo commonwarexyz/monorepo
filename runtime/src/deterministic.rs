@@ -93,7 +93,9 @@ use crate::{
     network::{
         audited::Network as AuditedNetwork,
         metered::Network as MeteredNetwork,
-        simulated::socket::{Fabric, Network as SimulatedNetwork, NetworkCheckpoint},
+        simulated::socket::{
+            Config as SocketConfig, Fabric, Network as SimulatedNetwork, NetworkCheckpoint,
+        },
     },
     prefixed_name,
     storage::{
@@ -316,6 +318,9 @@ pub struct Config {
     /// Defaults to [FaultConfig::default] (no injected faults, reordering and reopen flushing on).
     storage_fault_cfg: FaultConfig,
 
+    /// Buffer sizes shared by all simulated sockets in the run.
+    socket: SocketConfig,
+
     /// Timeout for establishing deterministic network connections via `Network::dial`.
     ///
     /// Defaults to `Some(10 seconds)`, matching the `tokio` and `io_uring` runtimes.
@@ -339,6 +344,7 @@ impl Config {
             timeout: None,
             catch_panics: false,
             storage_fault_cfg: FaultConfig::default(),
+            socket: SocketConfig::default(),
             connect_timeout: Some(NZDuration!(Duration::from_secs(10))),
             read_write_timeout: Some(NZDuration!(Duration::from_secs(60))),
         }
@@ -397,6 +403,20 @@ impl Config {
         self
     }
 
+    /// Sets the local read buffer target in bytes. A larger read can span multiple
+    /// send windows. One byte disables read-ahead for nonempty reads. Defaults to 64 KiB.
+    pub const fn with_read_buffer_size(mut self, size: NonZeroUsize) -> Self {
+        self.socket.read_buffer_size = size;
+        self
+    }
+
+    /// Sets the outstanding byte limit per socket direction. Bytes in transit and
+    /// bytes waiting for the reader share this limit. Defaults to 64 KiB.
+    pub const fn with_send_window_size(mut self, size: NonZeroUsize) -> Self {
+        self.socket.send_window_size = size;
+        self
+    }
+
     /// Configure the connect timeout for deterministic `Network::dial` calls.
     pub const fn with_connect_timeout(mut self, timeout: Option<NonZeroDuration>) -> Self {
         self.connect_timeout = timeout;
@@ -410,6 +430,14 @@ impl Config {
     }
 
     // Getters
+    /// The local read buffer target in bytes.
+    pub const fn read_buffer_size(&self) -> NonZeroUsize {
+        self.socket.read_buffer_size
+    }
+    /// The outstanding byte limit per socket direction.
+    pub const fn send_window_size(&self) -> NonZeroUsize {
+        self.socket.send_window_size
+    }
     /// See [Config]
     pub const fn connect_timeout(&self) -> Option<NonZeroDuration> {
         self.connect_timeout
@@ -505,7 +533,7 @@ impl HostState {
             ),
         };
         let revoked = Arc::new(Revocation::default());
-        let base_network = SimulatedNetwork::new(
+        let base_network = SimulatedNetwork::for_host(
             executor.fabric.clone(),
             ip,
             revoked.clone(),
@@ -854,6 +882,7 @@ impl Runner {
             default_storage_fault_cfg: cfg.storage_fault_cfg,
             hosts: BTreeMap::new(),
             network: NetworkCheckpoint::new(
+                cfg.socket,
                 cfg.connect_timeout.map(|d| d.get()),
                 cfg.read_write_timeout.map(|d| d.get()),
             ),

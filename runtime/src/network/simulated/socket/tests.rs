@@ -1,4 +1,7 @@
-use super::{Behavior, Fabric, Link, Network, NetworkError, Oracle, Revocation};
+use super::{
+    Behavior, Config, DEFAULT_SEND_WINDOW_SIZE, Fabric, Link, Network, NetworkError, Oracle,
+    Revocation,
+};
 use crate::{
     Clock, Error, Handle, IoBuf, IoBufs, Listener as _, Network as _, Runner, Sink as _, Spawner,
     Stream, Supervisor as _,
@@ -7,7 +10,7 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_macros::{select, test_group};
-use commonware_utils::{NZDuration, SystemTimeExt as _, channel::oneshot};
+use commonware_utils::{NZDuration, NZUsize, SystemTimeExt as _, channel::oneshot};
 use futures::{
     FutureExt as _, StreamExt as _,
     future::join,
@@ -147,9 +150,9 @@ fn test_host_ip_isolation_revocation_and_port_release() {
         let rev_a1 = Arc::new(Revocation::default());
         let rev_b = Arc::new(Revocation::default());
         let rev_v6 = Arc::new(Revocation::default());
-        let host_a = Network::new(fabric.clone(), ip_a, rev_a1.clone(), false);
-        let host_b = Network::new(fabric.clone(), ip_b, rev_b, false);
-        let host_v6 = Network::new(fabric.clone(), ip_v6, rev_v6, false);
+        let host_a = Network::for_host(fabric.clone(), ip_a, rev_a1.clone(), false);
+        let host_b = Network::for_host(fabric.clone(), ip_b, rev_b, false);
+        let host_v6 = Network::for_host(fabric.clone(), ip_v6, rev_v6, false);
 
         assert!(matches!(
             host_a.bind(SocketAddr::new(ip_b, 9000)).await,
@@ -943,7 +946,7 @@ fn test_send_deadline_during_buffer_copy(
 
         // Start with an empty window or force one pending poll. In both
         // cases the sender can submit a full window at time zero.
-        let window = super::DEFAULT_BUFFER_SIZE;
+        let window = DEFAULT_SEND_WINDOW_SIZE;
         if parked {
             tx.send(vec![0u8; window]).await.unwrap();
         }
@@ -989,9 +992,75 @@ fn test_send_deadline_during_buffer_copy(
 }
 
 #[test]
+fn test_standalone_socket_buffer_sizes() {
+    DeterministicRunner::default().start(|_| async {
+        // Fill a three-byte window before the peer reads anything.
+        let network = Network::new(Config {
+            read_buffer_size: NZUsize!(1),
+            send_window_size: NZUsize!(3),
+        });
+        let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
+        let mut listener = network.bind(addr).await.unwrap();
+        let (mut tx, _) = network.dial(addr).await.unwrap();
+        let (_, _, mut rx) = listener.accept().await.unwrap();
+        tx.send(b"abc").await.unwrap();
+        let mut send = Box::pin(tx.send(b"d"));
+        assert!(send.as_mut().now_or_never().is_none());
+
+        // A one-byte read frees one slot without reading ahead.
+        assert_eq!(rx.recv(1).await.unwrap().coalesce(), b"a");
+        assert!(rx.peek(2).is_empty());
+        assert!(matches!(send.now_or_never(), Some(Ok(()))));
+        assert_eq!(rx.recv(3).await.unwrap().coalesce(), b"bcd");
+    });
+}
+
+#[test]
+fn test_socket_buffer_sizes_survive_recovery() {
+    // Restore a window twice the default and a two-byte read buffer.
+    const WINDOW: usize = 128 * 1024;
+    let config = DeterministicConfig::default()
+        .with_send_window_size(NZUsize!(WINDOW))
+        .with_read_buffer_size(NZUsize!(2));
+    let ((), checkpoint) = DeterministicRunner::new(config).orchestrate_and_recover(|_| async {});
+    DeterministicRunner::from(checkpoint).orchestrate(|world| async move {
+        let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
+        let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
+        let addr = SocketAddr::new(b.ip(), 8080);
+        let mut listener = b.bind(addr).await.unwrap();
+        let (mut tx, _) = a.dial(addr).await.unwrap();
+        let (_, _, mut rx) = listener.accept().await.unwrap();
+        let delay = Duration::from_millis(100);
+        world
+            .network()
+            .add_link(a.ip(), b.ip(), Link::new(delay))
+            .unwrap();
+
+        // The whole window enters the link at once. Arrival alone frees no space.
+        assert!(matches!(
+            tx.send(vec![7; WINDOW]).now_or_never(),
+            Some(Ok(()))
+        ));
+        let mut send = Box::pin(tx.send(b"xy"));
+        assert!(send.as_mut().now_or_never().is_none());
+        world.sleep(delay).await;
+        assert_eq!(world.network().statistics().bytes, WINDOW as u64);
+        assert!(send.as_mut().now_or_never().is_none());
+
+        // One requested byte and one prefetched byte release the two-byte write.
+        assert_eq!(rx.recv(1).await.unwrap().coalesce(), &[7]);
+        assert_eq!(rx.peek(2), &[7]);
+        assert!(matches!(send.now_or_never(), Some(Ok(()))));
+        assert_eq!(rx.recv(WINDOW - 1).await.unwrap().len(), WINDOW - 1);
+        assert_eq!(rx.recv(2).await.unwrap().coalesce(), b"xy");
+    });
+}
+
+#[test]
 fn test_read_write_timeout_on_stalled_send_and_recv() {
     let cfg = DeterministicConfig::default()
         .with_seed(52)
+        .with_send_window_size(NZUsize!(3))
         .with_read_write_timeout(Some(NZDuration!(Duration::from_millis(300))));
     DeterministicRunner::new(cfg).orchestrate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 11, 1));
@@ -1005,8 +1074,7 @@ fn test_read_write_timeout_on_stalled_send_and_recv() {
         let (mut a_sink, mut a_stream) = c_a.dial(SocketAddr::new(ip_b, 8021)).await.unwrap();
         let (_, mut b_sink, mut b_stream) = l.accept().await.unwrap();
 
-        // 1. Stalled recv on a partial prefix times out at 300ms and poisons the stream,
-        //    while the opposite direction stays open.
+        // A stalled read times out on a partial prefix and poisons the stream.
         a_sink.send(IoBuf::from(b"hi")).await.unwrap();
         let t0 = world.current();
         assert!(matches!(b_stream.recv(4).await, Err(Error::Timeout)));
@@ -1015,19 +1083,17 @@ fn test_read_write_timeout_on_stalled_send_and_recv() {
             Duration::from_millis(300)
         );
         assert!(matches!(b_stream.recv(1).await, Err(Error::Closed)));
-        b_sink.send(IoBuf::from(b"ok")).await.unwrap();
-        assert_eq!(a_stream.recv(2).await.unwrap().coalesce(), b"ok");
 
-        // 2. Stalled send exceeding the 64 KiB backpressure window times out at 300ms and
-        //    closes the sink.
+        // The opposite direction can still read more than one window in a single call.
+        let (sent, received) = join(b_sink.send(b"reply"), a_stream.recv(5)).await;
+        sent.unwrap();
+        assert_eq!(received.unwrap().coalesce(), b"reply");
+
+        // One byte beyond the configured window must arm the send deadline.
         let (mut a_sink2, _) = c_a.dial(SocketAddr::new(ip_b, 8021)).await.unwrap();
         let (_, _, _b_stream2) = l.accept().await.unwrap();
         let t1 = world.current();
-        let oversized = vec![0x42u8; super::DEFAULT_BUFFER_SIZE + 1];
-        assert!(matches!(
-            a_sink2.send(IoBuf::from(oversized)).await,
-            Err(Error::Timeout)
-        ));
+        assert!(matches!(a_sink2.send(b"abcd").await, Err(Error::Timeout)));
         assert_eq!(
             world.current().duration_since(t1).unwrap(),
             Duration::from_millis(300)
@@ -1167,7 +1233,7 @@ fn test_cancel_releases_socket_waiters(#[case] config: DeterministicConfig) {
                 _signal: a.context().stopped(),
             }));
             let mut cx = TaskContext::from_waker(&wake);
-            let mut send = Box::pin(tx.send(vec![0; super::DEFAULT_BUFFER_SIZE + 1]));
+            let mut send = Box::pin(tx.send(vec![0; DEFAULT_SEND_WINDOW_SIZE + 1]));
             assert!(send.as_mut().poll(&mut cx).is_pending());
             let mut recv = Box::pin(rx.recv(1));
             assert!(recv.as_mut().poll(&mut cx).is_pending());
@@ -1349,7 +1415,7 @@ fn test_deadlines_survive_the_clock_limit() {
                 Link::ZERO.with_behavior(Behavior::Blackhole),
             )
             .unwrap();
-        let send = tx.send(vec![0u8; super::DEFAULT_BUFFER_SIZE + 1]);
+        let send = tx.send(vec![0u8; DEFAULT_SEND_WINDOW_SIZE + 1]);
         let (dial, (sent, received)) = join(a.dial(addr), join(send, rx.recv(1))).await;
         assert!(matches!(dial, Err(Error::Timeout)));
         assert!(matches!(sent, Err(Error::Timeout)));
@@ -1367,7 +1433,7 @@ fn test_deadlines_survive_the_clock_limit() {
         let (mut tx, mut rx) = ready.unwrap().unwrap();
 
         // The same instant is the whole budget for a new blocked read or write.
-        let oversized = tx.send(vec![0u8; super::DEFAULT_BUFFER_SIZE + 1]);
+        let oversized = tx.send(vec![0u8; DEFAULT_SEND_WINDOW_SIZE + 1]);
         assert!(matches!(
             oversized.now_or_never(),
             Some(Err(Error::Timeout))
@@ -1470,7 +1536,7 @@ fn test_timeout_precedes_later_cut(#[case] connecting: bool) {
             if connecting {
                 a.dial(addr).await.map(drop)
             } else {
-                sink.send(IoBuf::from(vec![0; super::DEFAULT_BUFFER_SIZE + 1]))
+                sink.send(IoBuf::from(vec![0; DEFAULT_SEND_WINDOW_SIZE + 1]))
                     .await
             }
         });
@@ -1748,7 +1814,7 @@ fn test_send_deadline_wakes_during_peer_cancellation(#[case] cancel_ms: u64) {
         );
         let count = Arc::new(WakeCount(AtomicUsize::new(0)));
         let wake = waker(count.clone());
-        let mut send = Box::pin(tx.send(vec![0; super::DEFAULT_BUFFER_SIZE + 1]));
+        let mut send = Box::pin(tx.send(vec![0; DEFAULT_SEND_WINDOW_SIZE + 1]));
         assert!(
             send.as_mut()
                 .poll(&mut TaskContext::from_waker(&wake))
@@ -1813,7 +1879,7 @@ fn test_writer_deadline_after_pipe_removal(#[case] crash: bool) {
                 .is_pending()
         );
         let count = Arc::new(WakeCount(AtomicUsize::new(0)));
-        let mut send = Box::pin(writer.send(vec![0; super::DEFAULT_BUFFER_SIZE + 1]));
+        let mut send = Box::pin(writer.send(vec![0; DEFAULT_SEND_WINDOW_SIZE + 1]));
         assert!(
             send.as_mut()
                 .poll(&mut TaskContext::from_waker(&waker(count.clone())))
@@ -1875,7 +1941,7 @@ fn test_sibling_wakes_during_cancel(
         net.add_link(a.ip(), b.ip(), Link::new(ms(20))).unwrap();
         let (entered, entering) = std::sync::mpsc::channel();
         let pause = Arc::new(PauseWake(entered, std::sync::Barrier::new(2)));
-        let mut send = Box::pin(first.send(vec![0; super::DEFAULT_BUFFER_SIZE + 1]));
+        let mut send = Box::pin(first.send(vec![0; DEFAULT_SEND_WINDOW_SIZE + 1]));
         assert!(
             send.as_mut()
                 .poll(&mut TaskContext::from_waker(&waker(pause.clone())))
@@ -2061,7 +2127,8 @@ fn test_untimed_dial_wakes_when_blackhole_clears() {
 /// A peer crash clears the pipe but leaves the local reader's prefetched bytes intact.
 #[test]
 fn test_peer_crash_preserves_read_ahead() {
-    DeterministicRunner::default().orchestrate(|world| async move {
+    let config = DeterministicConfig::default().with_read_buffer_size(NZUsize!(4));
+    DeterministicRunner::new(config).orchestrate(|world| async move {
         // Leave one byte of room in the reader's buffer.
         let a = world.host(IpAddr::from([10, 0, 0, 1]));
         let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
@@ -2069,16 +2136,12 @@ fn test_peer_crash_preserves_read_ahead() {
         let mut listener = b.bind(addr).await.unwrap();
         let (mut tx, _) = a.context().dial(addr).await.unwrap();
         let (_, _, mut rx) = listener.accept().await.unwrap();
-        let window = Bytes::from(vec![0; super::DEFAULT_BUFFER_SIZE]);
-        tx.send(window.clone()).await.unwrap();
-        assert_eq!(rx.recv(1).await.unwrap().coalesce(), &[0]);
+        tx.send(b"abcd").await.unwrap();
+        assert_eq!(rx.recv(1).await.unwrap().coalesce(), b"a");
 
-        // Reading the rest of the window pulls x into the last slot, leaving y in the pipe.
+        // Reading the buffered prefix pulls x into the last slot, leaving y in the pipe.
         tx.send(b"xy").await.unwrap();
-        assert_eq!(
-            rx.recv(window.len() - 1).await.unwrap().coalesce(),
-            &window[1..]
-        );
+        assert_eq!(rx.recv(3).await.unwrap().coalesce(), b"bcd");
         assert_eq!(rx.peek(2), b"x");
 
         // The reader can still consume exactly what it saw before the crash.
