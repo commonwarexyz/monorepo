@@ -274,7 +274,8 @@ impl Simd for NativeNeon {
     #[inline]
     fn prefetch_read(self, data: &[u8]) {
         if !data.is_empty() {
-            // SAFETY: PRFM is a pure architectural hint that cannot fault or mutate memory.
+            // SAFETY: PRFM hints at a readable byte in a nonempty slice. It writes no memory and
+            // preserves the stack and flags.
             unsafe {
                 core::arch::asm!(
                     "prfm pldl1keep, [{ptr}]",
@@ -765,7 +766,8 @@ impl Simd for NativeNeon {
 
     #[inline]
     fn u64_shl_var(self, value: uint64x2_t, shift: uint64x2_t) -> uint64x2_t {
-        // USHL reads the low signed byte of each lane; mask off lanes with shift >= 64.
+        // USHL takes a signed count from the low byte. Check the full lane so every shift of 64 or
+        // more yields zero.
         // SAFETY: Construction of this token established NEON support.
         unsafe {
             let shifted = vshlq_u64(value, vreinterpretq_s64_u64(shift));
@@ -776,7 +778,8 @@ impl Simd for NativeNeon {
 
     #[inline]
     fn u64_shr_var(self, value: uint64x2_t, shift: uint64x2_t) -> uint64x2_t {
-        // USHL shifts right on negative counts; mask off lanes with shift >= 64.
+        // Negate the count for a right shift. Check the original full lane before keeping the
+        // result because USHL reads only the low byte.
         // SAFETY: Construction of this token established NEON support.
         unsafe {
             let shifted = vshlq_u64(value, vnegq_s64(vreinterpretq_s64_u64(shift)));
@@ -1462,6 +1465,8 @@ mod sha_tests {
             return;
         };
         let emulated = EmulatedNeon;
+
+        // Compare AESE and AESMC separately so an error in one cannot mask the other.
         for step in 0..64u8 {
             let s: [u8; 16] =
                 core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(step));

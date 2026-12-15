@@ -40,6 +40,8 @@ const NOISE_WORDS: usize = SHAKE256 / 8;
 /// [ half 1   ][      half 2       ]
 /// ```
 const HALF_WORDS: usize = 3 * N / 64;
+
+/// Words retained from the first SHAKE block to start the second half.
 const CARRY_WORDS: usize = NOISE_WORDS - HALF_WORDS;
 
 /// Reads two candidates of 12 bits from every three bytes of a block of SHAKE128 and writes the
@@ -104,10 +106,9 @@ impl RejectUniform<'_> {
     /// vector. The second half reads a lane that [Self::NARROW] cleared.
     const PACK: [u32; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 2, 2, 2, 2, 2, 2, 2, 2];
 
-    /// Byte indices that copy the two bytes of each of eight candidates to a lane of 16 bits, for
-    /// NEON. The candidates are the first twelve bytes of the indexed vector, or with
-    /// [Self::NEON_SECOND] its last twelve bytes. The first candidate of a pair is in the first and
-    /// second of three bytes, and the second candidate is in the second and third.
+    /// NEON indices for the first eight 12-bit candidates in a 16-byte load. Each pair shares the
+    /// middle byte of its three-byte encoding. [Self::NEON_SECOND] selects the last twelve bytes of
+    /// the load.
     const NEON_FIRST: [u8; 16] = Self::neon_spread(0);
 
     /// [Self::NEON_FIRST] for the candidates in the last twelve bytes of a vector.
@@ -200,9 +201,8 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
         accepted
     }
 
-    /// Tests sixteen candidates at a time, from three words, in two vectors of eight. A table
-    /// lookup spreads the candidates of a vector to lanes of 16 bits, and another packs the lanes
-    /// to keep, with indices from [NEON_COMPACT].
+    /// Decodes sixteen candidates from three 64-bit words. One lookup expands each group of eight
+    /// into 16-bit lanes. A second uses [NEON_COMPACT] to pack the accepted candidates.
     #[inline(always)]
     fn neon(self, simd: S) -> usize
     where
@@ -222,8 +222,7 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
             let (low, low_below) = neon_candidates(simd, &words[..2], first);
             let (high, high_below) = neon_candidates(simd, &words[1..], second);
 
-            // The high bytes of the differences, in the order of the candidates, give a mask with
-            // bit `i` set if candidate `i` is one to keep.
+            // The high byte of each difference supplies its acceptance bit in candidate order.
             let top = simd.u8_unzip_odd(simd.u16_as_u8(low_below), simd.u16_as_u8(high_below));
             let bits = simd.u8_movemask(top) as usize;
             accepted += neon_keep(simd, low, bits & 0xff, &mut self.coefficients[accepted..]);
@@ -233,8 +232,8 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
     }
 }
 
-/// Returns the eight candidates in the bytes of `words` that `spread` selects, in lanes of 16 bits,
-/// and each candidate minus `q`. The difference has its top bit set if the candidate is below `q`.
+/// Returns eight 12-bit candidates and their differences from `q`. The high bit of each difference
+/// marks a candidate below `q`.
 #[inline(always)]
 fn neon_candidates<S: Neon>(simd: S, words: &[u64], spread: S::U8) -> (S::U16, S::U16) {
     // Even lanes hold a candidate in their low 12 bits, and odd lanes in their high 12 bits.
@@ -249,8 +248,8 @@ fn neon_candidates<S: Neon>(simd: S, words: &[u64], spread: S::U8) -> (S::U16, S
     (candidates, simd.u16_sub(candidates, simd.u16_splat(Q)))
 }
 
-/// Writes the lanes of `candidates` whose bits are set in `lanes` to `coefficients`, in order, or
-/// as many as fit, and returns how many it wrote. It may overwrite coefficients after them.
+/// Writes the selected candidates in order up to the output capacity. Returns the number kept. A
+/// vector store may change the unused tail.
 #[inline(always)]
 fn neon_keep<S: Neon>(
     simd: S,
@@ -282,9 +281,8 @@ static NEON_COUNT: [u8; 256] = {
     counts
 };
 
-/// Byte indices that move the lanes of 16 bits whose bits are set in the index of the entry to
-/// the first lanes of a vector, in order, for the NEON path of [RejectUniform]. The other lanes
-/// become zero. A static, since the kernel indexes it at run time.
+/// NEON shuffle indices for each public acceptance mask in [RejectUniform]. Selected 16-bit lanes
+/// retain their order and the remaining lanes become zero.
 static NEON_COMPACT: [[u8; 16]; 256] = {
     let mut compact = [[16; 16]; 256];
     let mut mask = 0;
@@ -556,10 +554,8 @@ impl<S: Simd> Operation<S> for Binomial3<'_> {
 /// Each lane holds four pairs of three-bit samples in its low 24 bits.
 #[inline(always)]
 fn expand_groups<S: Simd>(simd: S, bits: S::U32, coefficients: &mut [u16]) {
-    // Add the three bits of each triple, which leaves eight sums in a group. A
-    // coefficient is one sum minus the next. Adding 3 to each first sum keeps
-    // every difference from going below zero, so no difference borrows from the
-    // next.
+    // Sum each three-bit group to obtain eight counts per lane. Subtract adjacent counts to form
+    // four coefficients. Bias each minuend by three so no subtraction borrows from its neighbor.
     let ones = simd.u32_splat(0x24_9249);
     let sums = simd.u32_add(
         simd.u32_add(
@@ -646,8 +642,8 @@ impl<'a> Noise<'a> {
     /// Reads a block of the stream from state `state`, sets the coefficients that the block
     /// gives, and returns whether the polynomial is full.
     ///
-    /// With eta = 2 the whole polynomial fits in one block. With eta = 3,
-    /// save the first block's tail to complete the second half (see [HALF_WORDS]).
+    /// For eta = 2, one block supplies the whole polynomial. For eta = 3, the tail of the first
+    /// block starts the second half (see [HALF_WORDS]).
     #[inline(always)]
     pub fn step<S: Simd>(&mut self, simd: S, states: &States, state: usize) -> bool {
         // Eta selects one whole polynomial or two successive halves.

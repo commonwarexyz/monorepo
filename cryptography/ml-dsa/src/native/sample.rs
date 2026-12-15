@@ -83,12 +83,11 @@ impl RejectUniform<'_> {
         spread
     };
 
-    /// Byte indices that widen each of four candidates of twelve bytes from three bytes to a lane of
-    /// 32 bits. An index of 16 or more gives a zero byte.
+    /// NEON byte indices for four three-byte candidates. An index of 16 supplies the zero high byte
+    /// of each 32-bit lane.
     const WIDEN: [u8; 16] = [0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16];
 
-    /// [Self::WIDEN] for a load that starts four bytes before its candidates. NEON loads the last
-    /// candidates of a block so, since the sixteen bytes after them end past the block.
+    /// [Self::WIDEN] shifted by four bytes so the final 16-byte load ends at the block boundary.
     const WIDEN_LAST: [u8; 16] = [4, 5, 6, 16, 7, 8, 9, 16, 10, 11, 12, 16, 13, 14, 15, 16];
 
     /// Continues at candidate `start` after keeping `accepted` values from the prefix.
@@ -159,8 +158,8 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
         accepted
     }
 
-    /// Almost all 23-bit candidates are below `q`. Write whole vectors in order
-    /// and check their maximum once. Only the public matrix seed determines rejection.
+    /// Store the candidates in order and check their maximum once. Only the public matrix input
+    /// determines whether the prefix needs compaction.
     #[inline(always)]
     fn neon(self, simd: S) -> usize
     where
@@ -180,10 +179,14 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
             simd.u32_store(candidates, output);
         };
 
-        // Four full blocks leave at least 32 coefficients for the fifth. Keep
-        // both common prefix lengths fixed so the loads need no per-vector tail check.
+        /// Number of three-byte candidates in one SHAKE128 block.
         const FULL: usize = SHAKE128 / 3;
+
+        /// Coefficients still needed if all candidates in the first four blocks were accepted.
         const LAST: usize = N % FULL;
+
+        // Both prefix lengths fill complete groups of four lanes. A shorter output needs the scalar
+        // path.
         let n = if let Some(out) = self.coefficients.first_chunk_mut::<FULL>() {
             let (last, rest) = out.as_chunks_mut::<4>().0.split_last_mut().unwrap();
             for (i, output) in rest.iter_mut().enumerate() {
@@ -220,8 +223,8 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
     }
 }
 
-/// Writes the first `count` lanes of `kept` to `coefficients`, or as many as fit, and returns how
-/// many it wrote. The function may overwrite coefficients after the ones it wrote.
+/// Writes as many of the first `count` lanes as fit and returns that number. A full vector store
+/// can also modify the unused tail.
 #[inline(always)]
 fn write<S: Simd>(simd: S, kept: S::U32, count: usize, coefficients: &mut [u32]) -> usize {
     // Store the whole vector where there is room for it.
@@ -244,8 +247,8 @@ fn reject_bounded<P: Parameters>(mut bytes: &[u8], coefficients: &mut [u32]) -> 
     let limit = if P::ETA == 2 { 15 } else { 9 };
     let mut accepted = 0;
 
-    // Reserve space for all eight candidates so each write needs no bounds check.
-    // A rejection leaves the cursor in place.
+    // Allow room for all eight candidates. Each rejection leaves the next output position available
+    // for the following candidate.
     while coefficients.len() - accepted >= 8 {
         let Some((chunk, rest)) = bytes.split_first_chunk::<4>() else {
             break;
@@ -297,8 +300,7 @@ impl<S: Simd> Operation<S> for BatchWidth {
     }
 }
 
-/// A SHAKE256 computation, and the rest of its input, that absorbs its input in the permutations of
-/// an expansion.
+/// A SHAKE256 state and the input left to absorb alongside matrix expansion.
 pub type Alongside<'a, 'b> = (&'a mut Shake<SHAKE256>, &'a mut &'b [u8]);
 
 /// Fills each of at most [STREAMS] polynomials from its own stream of `batch`, with the candidates
@@ -358,6 +360,8 @@ impl<S: Simd, const L: usize> Operation<S> for Matrix<'_, '_, '_, L> {
     #[inline(always)]
     fn portable(self, simd: S) {
         let mut blocks = [[0; SHAKE128]; STREAMS];
+
+        // Each group shares the matrix seed. The column and row identify an independent stream.
         for (group, polys) in self.rows.as_flattened_mut().chunks_mut(STREAMS).enumerate() {
             let suffixes: [_; STREAMS] =
                 core::array::from_fn(|i| Self::suffix(group * STREAMS + i));
@@ -462,7 +466,7 @@ impl<S: Simd, const L: usize> Operation<S> for Matrix<'_, '_, '_, L> {
                     }
                 }
 
-                // Rejection in each public stream advances its own cursor.
+                // Advance each output position by the number of accepted public candidates.
                 for ((poly, block), n) in polys.iter_mut().zip(&blocks).zip(&mut filled) {
                     *n += simd.execute(RejectUniform {
                         block,
@@ -714,20 +718,19 @@ pub mod fuzz {
         c
     }
 
-    /// Runs every expansion for the parameter set `P`, whose matrix has `K` rows of `L`
-    /// polynomials.
+    /// Inputs for expanding the matrix, secrets, mask and challenge. Hash the extra input with
+    /// SHAKE256 alongside the matrix expansion.
     #[derive(Debug)]
     struct Expand<P, const K: usize, const L: usize> {
         rho: [u8; 32],
         seed: [u8; 64],
         kappa: u16,
         challenge: Vec<u8>,
-        /// The input of the hash that absorbs alongside the matrix.
         alongside: Vec<u8>,
         parameters: PhantomData<P>,
     }
 
-    /// The output of each expansion, in the order of this module.
+    /// Expanded polynomials and the SHAKE256 digest of the extra input.
     #[derive(Debug, PartialEq)]
     struct Expanded {
         a: Vec<Vec<Poly>>,
@@ -735,7 +738,6 @@ pub mod fuzz {
         s2: Vec<Poly>,
         y: Vec<Poly>,
         c: Poly,
-        /// SHAKE256 of the input that absorbs alongside the matrix.
         hash: Vec<u8>,
     }
 
@@ -743,6 +745,7 @@ pub mod fuzz {
         type Output = Expanded;
 
         fn portable(self, simd: S) -> Expanded {
+            // Complete the side hash even if the matrix streams finish before its last block.
             let mut a = vec![[Poly::ZERO; L]; K];
             let mut shake = Shake::<SHAKE256>::new();
             let mut unhashed = self.alongside.as_slice();
@@ -750,6 +753,8 @@ pub mod fuzz {
             shake.absorb(simd, unhashed);
             let mut hash = vec![0; 64];
             shake.finish().squeeze(simd, &mut hash);
+
+            // Compare all polynomial expansions from the same seeds and challenge.
             let mut s1 = vec![Poly::ZERO; L + K];
             expand_s::<S, P>(simd, &self.seed, &mut s1);
             let s2 = s1.split_off(L);
@@ -777,8 +782,8 @@ pub mod fuzz {
                 seed: u.arbitrary()?,
                 kappa: u.int_in_range(0..=u16::MAX - L as u16)?,
                 challenge: u.bytes(P::CHALLENGE)?.to_vec(),
-                // An input longer than the permutations of the matrix, or ending in any block of
-                // them. Its bytes come from one drawn byte, so that a short draw still gives it.
+                // Repeat one byte to cover input lengths that end during matrix expansion or extend
+                // beyond it, even with a short fuzz input.
                 alongside: {
                     let len = u.int_in_range(0..=40 * SHAKE256 + 1)?;
                     let byte: u8 = u.arbitrary()?;
@@ -883,8 +888,8 @@ pub mod fuzz {
                 .filter(|&candidate| candidate < Q)
                 .collect();
 
-            // Room for every candidate kept, for none, and for counts that end inside each vector
-            // of the x86v4c path and of the NEON path.
+            // Vary the available output space from an empty slice through partial vectors to a full
+            // block.
             for room in [
                 SHAKE128 / 3,
                 0,
@@ -932,7 +937,7 @@ pub mod fuzz {
                     assert_eq!(
                         backends::run!(&Reject(block, room)),
                         &expected[..room.min(expected.len())],
-                        "room {room}, rejection at {reject}"
+                        "accepted coefficients must match the reference with room {room} and rejection at {reject}"
                     );
                 }
             }

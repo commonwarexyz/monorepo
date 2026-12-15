@@ -385,10 +385,13 @@ impl<S: Simd> Operation<S> for Dot<'_> {
                 even = simd.u64_add(even, simd.u32_mul_even(x, y));
                 odd = simd.u64_add(odd, simd.u32_mul_odd(x, y));
             }
-            // Montgomery reduction clears the low word of each sum and leaves its result in the
-            // high word. The shift moves the result of an even lane down to that lane. The
-            // result of an odd lane already sits in that lane, above a zero word, so an OR
-            // joins the two.
+
+            // Montgomery reduction puts each result above a zero low word. Shift the even results
+            // down before combining them with the odd results.
+            //
+            //   even >> 32    [e0  0 e2  0]
+            //   odd           [ 0 o1  0 o3]
+            //   OR            [e0 o1 e2 o3]
             let reduced = simd.u64_or(
                 simd.u64_shr::<32>(montgomery(simd, even)),
                 montgomery(simd, odd),
@@ -420,11 +423,11 @@ impl<S: Simd> Operation<S> for Dot<'_> {
                 hi = simd.u32_widen_madd_hi(hi, x, y);
             }
 
-            // Reduce all four sums together. Their low words determine the
-            // multiples that clear them, leaving the results in the high words.
+            // Use the low words to cancel the low halves of all four sums. The reduced values then
+            // occupy the high words.
             //
-            //   lo = [L0 H0 L1 H1]    hi = [L2 H2 L3 H3]
-            //   UZP1 -> [L0 L1 L2 L3]   UZP2 -> [H0 H1 H2 H3]
+            //   lo   = [L0 H0 L1 H1]    hi   = [L2 H2 L3 H3]
+            //   UZP1 = [L0 L1 L2 L3]    UZP2 = [H0 H1 H2 H3]
             let low = simd.u32_permute2(simd.u64_as_u32(lo), simd.u64_as_u32(hi), low_words);
             let multiple = simd.u32_mul(low, inverse);
             lo = simd.u32_widen_madd_lo(lo, multiple, q);

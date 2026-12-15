@@ -1,4 +1,4 @@
-//! `Keccak-f[1600]` and the states of the SHA-3 and SHAKE functions built on it (FIPS 202).
+//! Batched SHA-3 and SHAKE states for ML-KEM (FIPS 202).
 //!
 //! Each of these functions keeps a state of 25 words of 64 bits, which FIPS 202 calls lanes. It
 //! adds its input to the first bytes of the state, as many as its rate, and permutes the state
@@ -15,10 +15,10 @@
 //!   SHAKE256             136   1111
 //! ```
 //!
-//! [States] holds eight states. Vector `i` holds word `i` of several of them, one state in each of
-//! its lanes, so a backend whose vectors have `n` lanes of 64 bits permutes `n` states in the time
-//! of one. The permutation is the same for every function, so the eight states can belong to
-//! different functions. [super::stream] gives a state to each computation of ML-KEM.
+//! [States] holds up to eight independent computations. Vector `i` holds word `i` of each state in
+//! a group. All four functions use the same permutation, so [super::stream] can mix them in a
+//! batch.
+
 use commonware_cryptography_keccak::{self as keccak, WORDS};
 pub use commonware_cryptography_keccak::{SHAKE128, SHAKE256};
 use commonware_simd::{ArmV9, Operation, Simd, X86V4C};
@@ -38,8 +38,8 @@ pub const SHA3: u8 = 0x06;
 /// Number of states of a [States]: the most lanes of 64 bits that a vector has on any backend.
 pub const STATES: usize = 8;
 
-/// Applies `Keccak-f[1600]` to the states of `words` whose bit is set in `active`, and to any
-/// other state that shares a vector with one of them.
+/// Advances the states marked in `active`. A vector operation can also overwrite inactive states in
+/// the same group.
 struct Permute<'a> {
     words: &'a mut [[u64; STATES]; WORDS],
     active: u8,
@@ -90,9 +90,8 @@ impl Permute<'_> {
 impl<S: Simd> Operation<S> for Permute<'_> {
     type Output = ();
 
-    /// Permutes each vector of states that holds an active state. The kernel permutes a state
-    /// that is active alone in its vector in 64-bit registers. Measured with 256-bit vectors,
-    /// the registers take less time than a vector whose other lanes hold nothing.
+    /// Permutes a lone active state in scalar registers. Use the vector kernel when two or more
+    /// lanes in the group are active.
     #[inline(always)]
     fn portable(mut self, simd: S) {
         for first in (0..STATES).step_by(S::U64_LANES) {
@@ -105,9 +104,9 @@ impl<S: Simd> Operation<S> for Permute<'_> {
         }
     }
 
-    /// Permutes the active states in groups of a vector and one state in registers, with
-    /// [keccak::permute_hybrid]. The last states take a vector alone if more than one is left, or
-    /// registers alone if one is. A vector need not hold adjacent states.
+    /// Processes triples with two vector lanes and one scalar state. The first three slots can use
+    /// [keccak::permute_three] directly. For sparse masks, gather active pairs and use
+    /// [keccak::permute_hybrid] when a third state is available.
     #[inline(always)]
     fn arm_v9(mut self, simd: S)
     where
@@ -115,7 +114,7 @@ impl<S: Simd> Operation<S> for Permute<'_> {
     {
         const { assert!(S::U64_LANES == 2) };
 
-        // The stream scheduler reuses the first three states until its queue empties.
+        // A full scheduler batch occupies slots 0 through 2 and needs no gather or scatter.
         if self.active == 0b111 {
             keccak::permute_three::<0, _, _>(simd, self.words);
             return;
@@ -137,7 +136,7 @@ impl<S: Simd> Operation<S> for Permute<'_> {
                 simd.u64_load(&[self.words[i][first], self.words[i][second]])
             });
 
-            // The third state advances in integer registers alongside the pair.
+            // If a third state is available, advance it alongside the vector pair.
             if active == 0 {
                 keccak::permute_many(simd, &mut vectors);
             } else {
@@ -156,8 +155,8 @@ impl<S: Simd> Operation<S> for Permute<'_> {
         }
     }
 
-    /// Permutes all eight states as one vector, however many of them are active. With AVX-512
-    /// that takes less time than 64-bit registers take for one state.
+    /// Each AVX-512 vector holds one word from each of the eight states. If any state is active,
+    /// the permutation advances all eight.
     #[inline(always)]
     fn x86_v4c(mut self, simd: S)
     where
@@ -170,9 +169,10 @@ impl<S: Simd> Operation<S> for Permute<'_> {
     }
 }
 
-/// Eight Keccak states, which [States::permute] permutes side by side.
+/// Storage for eight Keccak states. The backend determines how many states [States::permute] can
+/// advance at once.
 ///
-/// The states are zeroized on drop, since some inputs and outputs are secret.
+/// The states are zeroized on drop because some inputs and outputs are secret.
 pub struct States {
     /// `words[i][j]` is word `i` of state `j`.
     words: [[u64; STATES]; WORDS],
@@ -272,12 +272,8 @@ impl States {
         }
     }
 
-    /// Applies `Keccak-f[1600]` to every state whose bit is set in `active`, where bit `j`
-    /// stands for state `j`.
-    ///
-    /// The kernel permutes whole vectors, so it may also permute the states that share a vector
-    /// with an active state. A state that `active` does not name must hold nothing that the
-    /// caller needs.
+    /// Applies `Keccak-f[1600]` to state `j` if bit `j` of `active` is set. Inactive states can
+    /// share a vector with an active state, so their contents must be disposable.
     pub fn permute<S: Simd>(&mut self, simd: S, active: u8) {
         const { assert!(STATES.is_multiple_of(S::U64_LANES)) };
         simd.execute(Permute {

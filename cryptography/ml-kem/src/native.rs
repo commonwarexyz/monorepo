@@ -43,20 +43,18 @@
 // `#[inline(always)]`, so the compiler builds them with the same instructions. `encode` packs
 // and unpacks bytes in 64-bit words on every backend.
 //
-// An `Operation` can carry a second method for one backend beside the portable one, for a kernel
-// that an instruction of that backend speeds up. `sample` packs the candidates it keeps with one
-// instruction of AVX-512, and `field` takes the high half of a product with one instruction of
-// NEON. `keccak` permutes a state that is alone in its vector in 64-bit registers, except on
-// AVX-512, where a vector of eight states takes less time. On Armv9, `keccak` rotates with XAR
-// and permutes one more state in 64-bit registers alongside each vector, and `sample` keeps
-// candidates with NEON table lookups.
+// Backend-specific operations can replace the portable kernel. Matrix sampling packs accepted
+// candidates with AVX-512 compression or NEON table lookups. The field kernel uses NEON to take the
+// upper half of a product.
+//
+// The portable Keccak kernel handles a lone active state in integer registers. AVX-512 can use
+// ternary logic and vector rotations even for a single state. Armv9 can overlap a pair of vector
+// lanes with a third state in integer registers.
 //
 // # Hashes
 //
-// Most of the time of an operation goes to Keccak, and many of the hashes of an operation take
-// inputs that no other hash of it produces. `stream` runs such hashes together, eight states to
-// a permutation. `kem` decides which hashes run together. A hash whose input comes from the
-// output of another runs after it.
+// `kem` groups independent hashes and starts each dependent hash once its input is ready. The
+// `stream` scheduler reuses up to three state slots on Armv9 and eight on other backends.
 //
 // # Tests
 //

@@ -360,8 +360,8 @@ pub fn verify<S: Simd, P: Parameters, const K: usize, const L: usize>(
         }
     }
 
-    // Hash the public key into `tr` in the permutations that expand the matrix, which leave
-    // room for one more state on some backends.
+    // On Armv9 the public key hash can share permutations with matrix expansion. Finish any
+    // remaining input on every backend.
     let mut a = matrix::<K, L>();
     let mut hash = Shake::<SHAKE256>::new();
     let mut unhashed = public_key;

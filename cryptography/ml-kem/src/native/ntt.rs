@@ -545,8 +545,8 @@ impl<S: Simd> Operation<S> for Dot<'_> {
         let inverse = simd.u16_splat(Q_INV);
 
         for (index, out) in output.0.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            // Accumulate each product in its own lane. The bounds for the
-            // pair sums also bound these partial sums, since all terms are unsigned.
+            // Accumulate each product in its own lane. With unsigned terms, no partial sum can
+            // exceed the corresponding pair sum.
             let mut even_lo = simd.u32_splat(0);
             let mut even_hi = simd.u32_splat(0);
             let mut odd_lo = simd.u32_splat(0);
@@ -562,8 +562,8 @@ impl<S: Simd> Operation<S> for Dot<'_> {
                 odd_hi = simd.u16_widen_madd_hi(odd_hi, x, swapped);
             }
 
-            // Add adjacent products once per output pair. Interleave the low
-            // and high halves separately for one eight-lane Montgomery reduction.
+            // Sum adjacent products, then interleave the low and high halves separately for one
+            // eight-lane Montgomery reduction.
             //
             //   even = [e0 E0 e1 E1 ...]    odd = [o0 O0 o1 O1 ...]
             //   low  = [e0 o0 e1 o1 ...]   high = [E0 O0 E1 O1 ...]

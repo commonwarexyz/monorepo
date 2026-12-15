@@ -3,7 +3,7 @@ use commonware_simd::{ArmV9, Operation, Simd};
 /// Number of 64-bit words of a Keccak state.
 pub const WORDS: usize = 25;
 
-/// The constants that the iota step adds in each round (`RC` of FIPS 202, Algorithm 6).
+/// Round constants for the iota step of `Keccak-f[1600]` (FIPS 202, Algorithm 6).
 const ROUND_CONSTANTS: [u64; 24] = [
     0x0000_0000_0000_0001,
     0x0000_0000_0000_8082,
@@ -31,10 +31,8 @@ const ROUND_CONSTANTS: [u64; 24] = [
     0x8000_0000_8000_8008,
 ];
 
-/// The operations on words that a round is made of.
-///
-/// [Vectors] applies each to the same word of several states at once, and [Registers] to a word
-/// of one state.
+/// Word operations shared by all 24 rounds. [Registers] represents one state, and [Vectors]
+/// represents one independent state per SIMD lane.
 trait Words: Copy {
     /// The same word of every state that a round permutes.
     type Word: Copy;
@@ -71,7 +69,7 @@ trait Words: Copy {
     }
 }
 
-/// Words of as many states as a vector of the backend `S` has lanes.
+/// The same word from each state in a SIMD group.
 #[derive(Clone, Copy)]
 struct Vectors<S>(S);
 
@@ -147,11 +145,10 @@ impl Words for Registers {
     }
 }
 
-/// Words of as many states as a vector of an Armv9 backend `S` has lanes, rotated by XAR.
+/// Armv9 vector words with a combined XOR and rotation for most rho steps.
 ///
-/// XAR, BCAX, and EOR3 each replace several instructions, but Neoverse V2 issues them to one
-/// pipeline only, where it issues the plain logical instructions to four. Only the rotations of rho
-/// use XAR. Plain logic and shifts spread the rest of the work across all four pipelines.
+/// XAR, BCAX and EOR3 can compete for one execution pipeline. Two-input logic and ordinary shifts
+/// let other pipelines share the work.
 #[derive(Clone, Copy)]
 struct Xar<S>(S);
 
@@ -199,11 +196,8 @@ impl<S: ArmV9> Words for Xar<S> {
     }
 }
 
-/// Pairs each vector word with the corresponding word of one scalar state.
-///
-/// A round on these words interleaves the vector instructions of one with the integer instructions
-/// of the other. The two kinds run on separate pipelines, so the extra state costs less than a
-/// permutation of its own.
+/// Pairs each vector word with the corresponding word of one scalar state. Each round can overlap
+/// independent work on the vector and integer pipelines.
 #[derive(Clone, Copy)]
 struct Hybrid<W>(W);
 
@@ -303,8 +297,8 @@ fn round<W: Words>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
         c[x] = words.xor3(low, column(x + 15), column(x + 20));
     }
 
-    // Align each theta correction with the preceding column. After its second use,
-    // each parity frees a register so the sums still fit in 32 AVX-512 registers.
+    // Align each theta correction with the preceding column. Reuse each parity register after its
+    // second use to limit register pressure.
     let mut d = c;
     for x in [0, 2, 4, 1, 3] {
         let prev = (x + 4) % 5;
@@ -341,7 +335,7 @@ fn round<W: Words>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
         }
     }
 
-    // Iota adds the round constant to word `(0, 0)`.
+    // Iota XORs the round constant into word `(0, 0)`.
     a[0] = words.xor(a[0], words.constant(constant));
 }
 
@@ -388,8 +382,8 @@ impl<S: Simd> Operation<S> for PermuteMany<'_, S> {
         rounds(Vectors(simd), self.0);
     }
 
-    // Keep the Armv9 rounds outside the SVE2 feature scope. Otherwise LLVM can
-    // fuse the plain logical operations into EOR3 and BCAX, which compete with XAR.
+    // Keep the rounds outside the SVE2 dispatch function. Inlining can let LLVM combine plain logic
+    // into EOR3 and BCAX operations that compete with XAR.
     #[inline(never)]
     fn arm_v9(self, simd: S)
     where
@@ -399,10 +393,8 @@ impl<S: Simd> Operation<S> for PermuteMany<'_, S> {
     }
 }
 
-/// Permutes columns `FIRST..FIRST + 3` in place, leaving all other columns intact.
-///
-/// Each row holds one word of every state. The starting column is fixed at
-/// compile time so the kernel can load the vector pair and scalar directly.
+/// Permutes three adjacent states in columns `FIRST..FIRST + 3`. Each row holds the same word of
+/// every state. All other columns are unchanged.
 #[inline(never)]
 pub fn permute_three<const FIRST: usize, S: ArmV9, const N: usize>(
     simd: S,
@@ -484,6 +476,7 @@ mod tests {
         );
     }
 
+    /// Number of states in the cross-profile test matrix.
     const STATES: usize = 8;
 
     #[derive(Clone, Copy, Debug, PartialEq)]

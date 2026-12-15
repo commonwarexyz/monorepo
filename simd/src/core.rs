@@ -197,7 +197,7 @@ pub trait Simd: Copy + Send + Sync + 'static {
     /// `[a[1], a[3], b[1], b[3]]`.
     fn u32x4_unzip_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
 
-    /// Hints to the processor that `data` will be read soon.
+    /// Hints that the start of `data` will be read soon. An empty slice has no effect.
     #[inline]
     fn prefetch_read(self, _data: &[u8]) {}
 
@@ -844,14 +844,13 @@ pub trait X86V4C: ClMul {
     /// `r[i] = value[i mod 4]` for `0 <= i < 16`.
     fn u32_broadcast_u32x4(self, value: Self::U32x4) -> Self::U32;
 
-    /// One AES encryption round (`ShiftRows`, `SubBytes`, `MixColumns`, `AddRoundKey`)
-    /// independently on each of the four 128-bit groups `16*g..16*g+16` (VAESENC).
-    /// Within each 16-byte group, byte `4*c + r` holds row `r`, column `c` of the FIPS 197 state.
+    /// Applies VAESENC independently to four 16-byte AES states. Each round performs `ShiftRows`,
+    /// `SubBytes`, `MixColumns` and `AddRoundKey`. In each state, byte `4*c + r` holds row `r` of
+    /// column `c`.
     fn aes_enc_round(self, state: Self::U8, round_key: Self::U8) -> Self::U8;
 
-    /// Final AES encryption round (`ShiftRows`, `SubBytes`, `AddRoundKey`, without
-    /// `MixColumns`) independently on each of the four 128-bit groups `16*g..16*g+16` (VAESENCLAST).
-    /// Within each 16-byte group, byte `4*c + r` holds row `r`, column `c` of the FIPS 197 state.
+    /// Applies VAESENCLAST independently to four 16-byte AES states in the same column order as
+    /// `aes_enc_round`. The final round omits `MixColumns`.
     fn aes_enc_last(self, state: Self::U8, round_key: Self::U8) -> Self::U8;
 
     /// `r[i] = leading_zeros_64(value[i])` in `0..=64` (VPLZCNTQ).
@@ -996,8 +995,8 @@ pub trait Neon: ClMul {
     /// For `a[i], b[i] < 2^31`, `r[i] = floor(a[i] * b[i] / 2^31)`.
     fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32;
 
-    /// Single-round AES encryption step without MixColumns: `SubBytes(ShiftRows(state ^ round_key))`
-    /// (AESE). Byte `4*c + r` holds row `r`, column `c` of the FIPS 197 state.
+    /// Applies `SubBytes(ShiftRows(state ^ round_key))` to one AES state (AESE). Byte `4*c + r`
+    /// holds row `r` of column `c`.
     fn aes_enc(self, state: Self::U8, round_key: Self::U8) -> Self::U8;
 
     /// Applies AES MixColumns to the four columns of a 128-bit state (AESMC).

@@ -74,16 +74,16 @@ impl<S: Simd> Operation<S> for Permute<'_> {
     }
 }
 
-/// Adds `bytes` to the bytes of `state` that start at `offset`, one byte at a time.
+/// XORs an unaligned byte range into the state starting at `offset`.
 fn add_few_bytes(state: &mut [u64; WORDS], offset: usize, bytes: &[u8]) {
     for (position, &byte) in (offset..).zip(bytes) {
         state[position / 8] ^= u64::from(byte) << (8 * (position % 8));
     }
 }
 
-/// Adds `bytes` to the bytes of `state` that start at `offset`.
+/// XORs the input into the state starting at byte `offset`.
 fn add_bytes(state: &mut [u64; WORDS], offset: usize, bytes: &[u8]) {
-    // Split off the bytes that complete the word at `offset`, then add whole words.
+    // Finish the word at `offset` before absorbing whole words.
     let (head, bytes) = bytes.split_at(bytes.len().min(offset.wrapping_neg() % 8));
     let (words, tail) = bytes.as_chunks::<8>();
     add_few_bytes(state, offset, head);
@@ -94,14 +94,14 @@ fn add_bytes(state: &mut [u64; WORDS], offset: usize, bytes: &[u8]) {
     add_few_bytes(state, offset + 8 * words.len(), tail);
 }
 
-/// Copies the bytes of `state` that start at `offset` to `bytes`, one byte at a time.
+/// Copies a byte range from the state one byte at a time.
 fn copy_few_bytes(state: &[u64; WORDS], offset: usize, bytes: &mut [u8]) {
     for (position, byte) in (offset..).zip(bytes) {
         *byte = (state[position / 8] >> (8 * (position % 8))) as u8;
     }
 }
 
-/// Copies the bytes of `state` that start at `offset` to `bytes`.
+/// Copies state bytes starting at `offset` into `bytes`.
 fn copy_bytes(state: &[u64; WORDS], offset: usize, bytes: &mut [u8]) {
     // Split off the bytes that complete the word at `offset`, then copy whole words.
     let (head, bytes) = bytes.split_at_mut(bytes.len().min(offset.wrapping_neg() % 8));
@@ -114,10 +114,9 @@ fn copy_bytes(state: &[u64; WORDS], offset: usize, bytes: &mut [u8]) {
     copy_few_bytes(state, offset + 8 * words.len(), tail);
 }
 
-/// Absorbs a SHAKE128 or SHAKE256 input. Use [SHAKE128] or [SHAKE256] for `RATE`.
-///
-/// The state is zeroized on drop, since some inputs are secret.
+/// Absorbs a message at rate [SHAKE128] or [SHAKE256] and clears the state on drop.
 pub struct Shake<const RATE: usize> {
+    /// Keccak state after XORing the buffered input into the rate portion.
     state: [u64; WORDS],
 
     /// Number of bytes absorbed since the last permutation, below `RATE`.
@@ -222,10 +221,9 @@ impl<const RATE: usize> Default for Shake<RATE> {
     }
 }
 
-/// The output of a SHAKE computation with a rate of `RATE` bytes.
-///
-/// The state is zeroized on drop, since some outputs are secret.
+/// Reads SHAKE output in blocks of `RATE` bytes and clears the state on drop.
 pub struct Squeeze<const RATE: usize> {
+    /// Keccak state whose rate portion contains the current output block.
     state: [u64; WORDS],
 
     /// Number of bytes returned since the last permutation. When it is `RATE`, [Squeeze::squeeze]
@@ -242,7 +240,7 @@ impl<const RATE: usize> Drop for Squeeze<RATE> {
 impl<const RATE: usize> ZeroizeOnDrop for Squeeze<RATE> {}
 
 impl<const RATE: usize> Squeeze<RATE> {
-    /// Fills `output` with the next bytes of the output.
+    /// Fills `output` from the current position in the SHAKE stream.
     pub fn read(&mut self, output: &mut [u8]) {
         self.read_with(output, |state| dispatch(Permute(state)));
     }

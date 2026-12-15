@@ -1,13 +1,11 @@
 //! SHA-3 and SHAKE computations that share permutations.
 //!
-//! Most of the time of ML-KEM goes to Keccak, and many of its hashes do not depend on one
-//! another: the polynomials of the matrix and of the noise each expand from a seed and their own
-//! indices, and encapsulation hashes the key whose seed the matrix expands from. A [Stream] is one
-//! such computation. [run] starts another stream whenever a state is free.
+//! A [Stream] advances one hash at a time. Matrix and noise polynomials have independent inputs, so
+//! [run] can start another stream as soon as a state becomes free.
 //!
-//! On Armv9, each pass permutes two states in a vector and one in integer registers.
-//! Refilling these three slots together lets a long digest share more passes with
-//! short matrix streams. Other backends use all eight slots of [States].
+//! On Armv9, [run] fills three slots. A full group advances two states in a vector and one in
+//! integer registers. A long digest can share successive permutations with different short streams.
+//! Other backends can use all eight slots of [States].
 use super::{
     keccak::{SHA3, SHA3_256, SHAKE, SHAKE256, STATES, States},
     poly::Poly,

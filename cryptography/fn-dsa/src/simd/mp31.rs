@@ -1,6 +1,5 @@
-//! Vectorized 31-bit prime arithmetic and NTT over `commonware-simd` 32-bit integer lanes.
-//!
-//! Matches `crate::fn_dsa::kgen::mp31` and `poly::{mp_NTT, mp_iNTT}` bit-for-bit on every backend.
+//! Arithmetic and number-theoretic transforms over 31-bit primes. Each lane uses the same
+//! Montgomery representation and bit-reversed roots as scalar key generation.
 
 use crate::fn_dsa::kgen::mp31::{REV10, mp_add, mp_half, mp_mmul, mp_sub};
 use commonware_simd::{Neon, Operation, Simd};
@@ -14,8 +13,8 @@ pub(crate) fn tbmask_vec<S: Simd>(simd: S, x: S::U32) -> S::U32 {
     simd.u32_sub(simd.u32_splat(0), simd.u32_shr::<31>(x))
 }
 
-// Since 2p fits in a word, a wrapped negative difference is larger than
-// its representative in [0, p). Taking the unsigned minimum selects the latter.
+// Because 2p fits in a word, a wrapped negative difference exceeds its representative in [0, p).
+// The unsigned minimum selects the representative.
 #[inline(always)]
 pub(crate) fn mp_add_vec<S: Simd>(simd: S, a: S::U32, b: S::U32, p: S::U32) -> S::U32 {
     let sum = simd.u32_add(a, b);
@@ -48,8 +47,8 @@ pub(crate) fn mp_mmul_vec<S: Simd>(
     simd.u32_min(hi, simd.u32_sub(hi, p))
 }
 
-/// Upper words of the Montgomery sums before the final subtraction.
-/// Each lane uses the same 31-bit prime `p` and its negative inverse `p0i` modulo 2^32.
+/// Returns the high words of the Montgomery sums before the final subtraction. All lanes share the
+/// 31-bit prime `p` and its negative inverse `p0i` modulo 2^32.
 struct Montgomery<S: Simd> {
     a: S::U32,
     b: S::U32,
@@ -108,9 +107,8 @@ impl<S: Simd> Operation<S> for Montgomery<S> {
     }
 }
 
-/// `mp_div` across all `U32` lanes: `x / y mod p`, or zero where `y` is not invertible.
-///
-/// Runs the same 60 constant-time binary GCD iterations as the scalar function.
+/// Computes `x / y mod p` in each lane using 60 binary GCD iterations. A lane with a noninvertible
+/// denominator returns zero.
 #[inline(always)]
 pub(crate) fn mp_div_vec<S: Simd>(simd: S, x: S::U32, y: S::U32, p: S::U32) -> S::U32 {
     let zero = simd.u32_splat(0);
@@ -133,11 +131,13 @@ pub(crate) fn mp_div_vec<S: Simd>(simd: S, x: S::U32, y: S::U32, p: S::U32) -> S
     simd.u32_and(v, tbmask_vec(simd, simd.u32_sub(b, simd.u32_splat(2))))
 }
 
-/// Writes `out[REV10[i << (10 - logn)]] = x0 * (w / R)^i mod p` for `i < 2^logn`, the
-/// Montgomery power chain of `poly::mp_mkgm` and `poly::mp_mkigm`.
+/// Writes Montgomery powers in bit-reversed order. For `i < 2^logn`,
 ///
-/// The first vector comes from the scalar chain, and each later vector is the previous one
-/// times `(w / R)^U32_LANES`. Every value is canonical, so the results match the chain.
+/// ```text
+///     out[REV10[i << (10 - logn)]] = x0 * (w / R)^i mod p
+/// ```
+///
+/// Each vector advances by `U32_LANES` powers from the previous one.
 #[inline(always)]
 pub(crate) fn mp_rev_powers<S: Simd>(
     simd: S,
@@ -346,6 +346,7 @@ mod tests {
         }
     }
 
+    /// The forward and inverse power tables must agree with the scalar root generator.
     #[test]
     fn mp_rev_powers_matches_scalar_across_profiles() {
         for logn in 0..=10u32 {
@@ -365,12 +366,19 @@ mod tests {
                     &mut want_gm[..n],
                     &mut want_igm[..n],
                 );
-                assert_eq!(gm, want_gm, "gm logn={logn} prime={prime}");
-                assert_eq!(igm, want_igm, "igm logn={logn} prime={prime}");
+                assert_eq!(
+                    gm, want_gm,
+                    "forward roots must agree for logn={logn}, prime {prime}"
+                );
+                assert_eq!(
+                    igm, want_igm,
+                    "inverse roots must agree for logn={logn}, prime {prime}"
+                );
             }
         }
     }
 
+    /// Compare both transform directions with their scalar results.
     #[test]
     fn mp_ntt_matches_scalar_across_profiles() {
         let pr = PRIMES[0];

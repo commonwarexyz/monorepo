@@ -1,18 +1,16 @@
-//! `Keccak-f[1600]` and the SHAKE functions built on it (FIPS 202).
+//! Batched SHAKE expansion for ML-DSA (FIPS 202).
 //!
 //! A SHAKE function keeps a state of 25 words of 64 bits, which FIPS 202 calls lanes. It adds its
 //! input to the first `RATE` bytes of the state and permutes the state after every block of input.
 //! It then reads its output from the same bytes, and permutes the state again before every further
 //! block of output.
 //!
-//! Vector `i` holds word `i` of several states, one state in each of its lanes. A backend whose
-//! vectors have `n` lanes of 64 bits therefore permutes `n` states in the time of one. ML-DSA
-//! expands each polynomial from a short input. [Batch] hashes several such inputs side by side.
-//! [Shake] handles a single input of any length.
+//! [Batch] hashes several short inputs together. Vector `i` holds word `i` of each state, one state
+//! per SIMD lane. [Shake] handles a single input of any length.
 //!
-//! On Armv9, a vector of two states and a third state in 64-bit registers permute in the same
-//! rounds, in about the time that the vector alone takes. [Batch] permutes its streams in such
-//! groups of three. Matrix expansion can use the third state to hash the public key.
+//! On Armv9 a group of three uses a vector pair and one scalar state. Matrix expansion can use that
+//! scalar state to absorb a block of the public key.
+
 use commonware_cryptography_keccak::{self as keccak, WORDS};
 pub use commonware_cryptography_keccak::{SHAKE128, SHAKE256, Shake};
 use commonware_simd::{ArmV9, Operation, Simd};
@@ -21,11 +19,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 /// Number of streams of a [Batch]: the most lanes of 64 bits that a vector has on any backend.
 pub const STREAMS: usize = 8;
 
-/// Applies `Keccak-f[1600]` to the first `streams` states of `state`, where `state[i][j]` is word
-/// `i` of state `j`.
-///
-/// A vector permutes every one of its lanes, so the kernel may also permute states past `streams`
-/// that share a vector with an earlier state.
+/// Permutes the first `streams` states. Each row holds one word across all states. The last vector
+/// may also overwrite unused columns.
 struct PermuteStreams<'a> {
     state: &'a mut [[u64; STREAMS]; WORDS],
     streams: usize,
