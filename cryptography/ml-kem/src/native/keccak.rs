@@ -114,6 +114,14 @@ impl<S: Simd> Operation<S> for Permute<'_> {
         S: ArmV9,
     {
         const { assert!(S::U64_LANES == 2) };
+
+        // The stream scheduler reuses the first three states until its queue empties.
+        if self.active == 0b111 {
+            keccak::permute_three::<0, _, _>(simd, self.words);
+            return;
+        }
+
+        // Gather the remaining active states even when there are gaps.
         let mut active = self.active;
         while active != 0 {
             // Take the first two active states, or finish the last one alone.
@@ -188,6 +196,23 @@ impl States {
         Self {
             words: [[0; STATES]; WORDS],
         }
+    }
+
+    /// Replaces one state with a SHAKE input that fits in the first five words.
+    /// `suffix` includes the domain byte and the first padding bit.
+    #[inline(always)]
+    pub fn seed(&mut self, state: usize, prefix: &[u8; 32], suffix: u64, rate: usize) {
+        // Overwrite the seed and suffix in the occupied words.
+        for (row, bytes) in self.words.iter_mut().zip(prefix.as_chunks::<8>().0) {
+            row[state] = u64::from_le_bytes(*bytes);
+        }
+        self.words[4][state] = suffix;
+
+        // Clear the rest of the previous stream and close the padding.
+        for word in &mut self.words[5..] {
+            word[state] = 0;
+        }
+        self.words[rate / 8 - 1][state] = 1 << 63;
     }
 
     /// Sets state `state` to zeros, the state of a function before any input.

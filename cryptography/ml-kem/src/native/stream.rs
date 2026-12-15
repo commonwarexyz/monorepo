@@ -114,12 +114,13 @@ impl<'a> Stream<'a> {
         Self::Noise(Noise::new(seed, nonce, eta, poly))
     }
 
-    /// Starts the stream in state `state`: clears the state and adds the first block of the
-    /// input.
+    /// Replaces the old state with the first input block of this stream.
     fn start(&mut self, states: &mut States, state: usize) {
-        states.clear(state);
         match self {
-            Self::Digest(digest) => digest.absorb(states, state),
+            Self::Digest(digest) => {
+                states.clear(state);
+                digest.absorb(states, state)
+            }
             Self::Matrix(matrix) => matrix.start(states, state),
             Self::Noise(noise) => noise.start(states, state),
         }

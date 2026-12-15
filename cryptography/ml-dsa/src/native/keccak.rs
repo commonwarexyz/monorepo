@@ -7,31 +7,28 @@
 //!
 //! Vector `i` holds word `i` of several states, one state in each of its lanes. A backend whose
 //! vectors have `n` lanes of 64 bits therefore permutes `n` states in the time of one. ML-DSA
-//! expands its matrix and its vectors from many short inputs, which [Batch] hashes side by side.
-//! [Shake] hashes a single input of any length, and permutes its state alone: in 64-bit registers
-//! with 256-bit vectors and on Armv9, and in every lane of a vector on the other backends.
+//! expands each polynomial from a short input. [Batch] hashes several such inputs side by side.
+//! [Shake] handles a single input of any length.
 //!
 //! On Armv9, a vector of two states and a third state in 64-bit registers permute in the same
 //! rounds, in about the time that the vector alone takes. [Batch] permutes its streams in such
-//! groups of three. [Batch::squeeze_alongside] lets a [Shake] absorb a long input in the same
-//! permutations, which on Armv9 fills the registers that a group of two streams leaves free.
-use commonware_cryptography_keccak::{self as keccak, Permute, WORDS};
+//! groups of three. Matrix expansion can use the third state to hash the public key.
+use commonware_cryptography_keccak::{self as keccak, WORDS};
 pub use commonware_cryptography_keccak::{SHAKE128, SHAKE256, Shake};
 use commonware_simd::{ArmV9, Operation, Simd};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Number of streams of a [Batch]: the most lanes of 64 bits that a vector has on any backend.
 pub const STREAMS: usize = 8;
 
 /// Applies `Keccak-f[1600]` to the first `streams` states of `state`, where `state[i][j]` is word
-/// `i` of state `j`, and to the state `alongside` if there is one.
+/// `i` of state `j`.
 ///
 /// A vector permutes every one of its lanes, so the kernel may also permute states past `streams`
 /// that share a vector with an earlier state.
 struct PermuteStreams<'a> {
     state: &'a mut [[u64; STREAMS]; WORDS],
     streams: usize,
-    alongside: Option<&'a mut [u64; WORDS]>,
 }
 
 impl PermuteStreams<'_> {
@@ -71,7 +68,7 @@ impl PermuteStreams<'_> {
 impl<S: Simd> Operation<S> for PermuteStreams<'_> {
     type Output = ();
 
-    /// Permutes the streams a vector at a time, and the state alongside them as [Shake] would.
+    /// Permutes the streams a vector at a time.
     #[inline(always)]
     fn portable(mut self, simd: S) {
         for first in (0..self.streams).step_by(S::U64_LANES) {
@@ -79,67 +76,39 @@ impl<S: Simd> Operation<S> for PermuteStreams<'_> {
             keccak::permute_many(simd, &mut a);
             self.store(simd, first, a);
         }
-        if let Some(alongside) = self.alongside {
-            simd.execute(Permute(alongside));
-        }
     }
 
-    /// Permutes the states in groups of a vector and one state in registers, with
-    /// [keccak::permute_hybrid]. The state alongside the streams, if there is one, takes the registers of
-    /// the first group. The last streams take a vector alone if more than one is left, or registers
-    /// alone if one is.
     #[inline(always)]
     fn arm_v9(mut self, simd: S)
     where
         S: ArmV9,
     {
-        let mut alongside = self.alongside.take();
-        let mut first = 0;
-        while first < self.streams || alongside.is_some() {
-            let left = self.streams - first;
-            if left == 0 {
-                keccak::permute(alongside.take().expect("a state must be left"));
-            } else if let Some(alongside) = alongside.take() {
-                let mut a = self.load(simd, first);
-                keccak::permute_hybrid(simd, &mut a, alongside);
-                self.store(simd, first, a);
-                first += left.min(S::U64_LANES);
-            } else if left == 1 {
+        const { assert!(S::U64_LANES == 2 && STREAMS == 8) };
+
+        // At most two triples fit in a batch. Both start at fixed columns.
+        if self.streams >= 3 {
+            keccak::permute_three::<0, _, _>(simd, self.state);
+        }
+        if self.streams >= 6 {
+            keccak::permute_three::<3, _, _>(simd, self.state);
+        }
+
+        // A tail of one or two states needs only the registers or the vector.
+        let first = self.streams / 3 * 3;
+        match self.streams - first {
+            1 => {
                 let mut words = self.words(first);
                 keccak::permute(&mut words);
                 self.set_words(first, words);
-                first += 1;
-            } else if left <= S::U64_LANES {
-                let mut a = self.load(simd, first);
-                keccak::permute_many(simd, &mut a);
-                self.store(simd, first, a);
-                first += left;
-            } else {
-                let mut a = self.load(simd, first);
-                let mut words = self.words(first + S::U64_LANES);
-                keccak::permute_hybrid(simd, &mut a, &mut words);
-                self.store(simd, first, a);
-                self.set_words(first + S::U64_LANES, words);
-                first += S::U64_LANES + 1;
             }
+            2 => {
+                let mut pair = self.load(simd, first);
+                keccak::permute_many(simd, &mut pair);
+                self.store(simd, first, pair);
+            }
+            _ => {}
         }
     }
-}
-
-/// Applies `Keccak-f[1600]` to the first `streams` states of `state`, and to `alongside` if it
-/// is a state.
-fn permute_streams<S: Simd>(
-    simd: S,
-    state: &mut [[u64; STREAMS]; WORDS],
-    streams: usize,
-    alongside: Option<&mut [u64; WORDS]>,
-) {
-    const { assert!(STREAMS.is_multiple_of(S::U64_LANES)) };
-    simd.execute(PermuteStreams {
-        state,
-        streams,
-        alongside,
-    })
 }
 
 /// Up to [STREAMS] SHAKE computations with a rate of `RATE` bytes that squeeze side by side.
@@ -172,25 +141,39 @@ impl<const RATE: usize> Batch<RATE> {
     /// with its padding.
     pub fn new(prefix: &[u8], suffixes: &[[u8; 2]]) -> Self {
         assert!(suffixes.len() <= STREAMS);
+        const { assert!(RATE == SHAKE128 || RATE == SHAKE256) };
         assert!(prefix.len() + 2 < RATE);
-        // Build once the part of the block that every stream shares, the prefix and the padding.
-        // Each stream copies it and adds its suffix.
+
+        // Broadcast the shared prefix directly into the batch. The private
+        // seeds and matrix seed all occupy whole words.
         let mut batch = Self {
             state: [[0; STREAMS]; WORDS],
             streams: suffixes.len(),
         };
-        let mut shared = Zeroizing::new([0u8; RATE]);
-        shared[..prefix.len()].copy_from_slice(prefix);
-        shared[prefix.len() + 2] = 0x1f;
-        shared[RATE - 1] |= 0x80;
+        let state = &mut batch.state;
+        let (words, tail) = prefix.as_chunks::<8>();
+        for (row, bytes) in state.iter_mut().zip(words) {
+            row.fill(u64::from_le_bytes(*bytes));
+        }
+        for (i, byte) in tail.iter().enumerate() {
+            for word in &mut state[words.len()] {
+                *word |= u64::from(*byte) << (8 * i);
+            }
+        }
 
+        // Append each two-byte index and the SHAKE padding. The suffix can
+        // straddle a word boundary and both padding bits can share one byte.
         for (stream, suffix) in suffixes.iter().enumerate() {
-            for (lanes, word) in batch.state.iter_mut().zip(shared.as_chunks::<8>().0) {
-                lanes[stream] = u64::from_le_bytes(*word);
+            for (pos, byte) in (prefix.len()..).zip(suffix) {
+                state[pos / 8][stream] |= u64::from(*byte) << (8 * (pos % 8));
             }
-            for (position, byte) in (prefix.len()..).zip(suffix) {
-                batch.state[position / 8][stream] ^= u64::from(*byte) << (8 * (position % 8));
-            }
+        }
+        let end = prefix.len() + 2;
+        for word in &mut state[end / 8] {
+            *word |= 0x1f << (8 * (end % 8));
+        }
+        for word in &mut state[RATE / 8 - 1] {
+            *word |= 1 << 63;
         }
         batch
     }
@@ -208,23 +191,14 @@ impl<const RATE: usize> Batch<RATE> {
         outputs: &mut [[u8; LEN]],
         offset: usize,
     ) {
-        self.squeeze_alongside(simd, outputs, offset, None);
-    }
+        // Advance every active state by one permutation.
+        const { assert!(STREAMS.is_multiple_of(S::U64_LANES)) };
+        simd.execute(PermuteStreams {
+            state: &mut self.state,
+            streams: self.streams,
+        });
 
-    /// Does what [Self::squeeze] does, and permutes `alongside`, if it is a state, in the same
-    /// kernel. Where the streams leave a vector or registers idle, that permutation costs little.
-    ///
-    /// # Panics
-    ///
-    /// Panics as [Self::squeeze] does.
-    pub fn squeeze_alongside<S: Simd, const LEN: usize>(
-        &mut self,
-        simd: S,
-        outputs: &mut [[u8; LEN]],
-        offset: usize,
-        alongside: Option<&mut [u64; WORDS]>,
-    ) {
-        permute_streams(simd, &mut self.state, self.streams, alongside);
+        // Each stream receives a full block at the same offset.
         for (stream, output) in outputs[..self.streams].iter_mut().enumerate() {
             let block = &mut output[offset..offset + RATE];
             for (bytes, lanes) in block.as_chunks_mut::<8>().0.iter_mut().zip(&self.state) {
