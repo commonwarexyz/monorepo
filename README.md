@@ -124,7 +124,7 @@ All work is coordinated via the [tracker](https://github.com/orgs/commonwarexyz/
 
 ## MCP Support (for LLMs)
 
-Make your LLM more effective by connecting to the [Commonware Library MCP server](https://mcp.commonware.xyz). See [the MCP README](./mcp/README.md) or [commonware.xyz/mcp](https://commonware.xyz/mcp) for setup instructions.
+To connect an LLM client to the [Commonware Library MCP server](https://mcp.commonware.xyz), follow the [setup instructions](./mcp/README.md#connecting) or visit [commonware.xyz/mcp](https://commonware.xyz/mcp).
 
 ## Support
 

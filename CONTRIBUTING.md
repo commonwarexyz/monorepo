@@ -19,16 +19,17 @@ The Commonware Library provides robust, high-performance primitives and contribu
 > [Just's installation guide](https://github.com/casey/just?tab=readme-ov-file#installation), or run
 > `cargo install just` on any platform.
 
-This repository checks Rust formatting (`rustfmt.toml`), `Cargo.toml` formatting, Clippy lints (`clippy.toml`, treating warnings as errors), docs, feature propagation, custom Dylint lints, publish order, and stability annotations. Run all lints with:
+`just lint` checks Rust formatting (`rustfmt.toml`), `Cargo.toml` formatting, Clippy lints (`clippy.toml`), rustdoc, feature propagation, custom Dylint lints, publish order, and stability annotations. Clippy and rustdoc treat warnings as errors. Run it with:
 
 ```bash
 $ just lint
 ```
 
-To fix formatting automatically, run:
+To fix Rust and `Cargo.toml` formatting automatically, run:
 
 ```bash
 $ just fix-fmt
+$ just fix-toml-fmt
 ```
 
 Before making a PR, run all lints, doctests, and the default test suite with:
@@ -37,7 +38,7 @@ Before making a PR, run all lints, doctests, and the default test suite with:
 $ just pre-pr
 ```
 
-Lint recipes use the pinned rustup toolchains. Clippy, rustfmt, required nightly tools, and Dylint read their pins from [`.github/toolchains.toml`](.github/toolchains.toml). Run `just install-lint-toolchains` to install the pinned Clippy and rustfmt toolchains locally. The Dylint `rust-toolchain` file is a symlink to this shared configuration so rustup discovers its compiler automatically. Set `NIGHTLY_VERSION` to override the tooling nightly, or to an empty value to use `cargo` from `PATH`.
+Lint recipes use the pinned rustup toolchains. Clippy, rustfmt, required nightly tools, and Dylint read their pins from [`.github/toolchains.toml`](.github/toolchains.toml). The Dylint `rust-toolchain` file is a symlink to this shared configuration so rustup discovers its compiler automatically. Run `just install-lint-toolchains` to install the pinned Clippy and rustfmt toolchains. Set `NIGHTLY_VERSION` to override the tooling nightly, or to an empty value to use `cargo` from `PATH`.
 
 Without rustup (for example, Nix), set `COMMONWARE_NO_RUSTUP=1` to use tools from `PATH` without toolchain selectors or installs. `RUSTFMT` can select a standalone formatter. Match the documented pins when running checks for CI, including Dylint's compiler.
 
