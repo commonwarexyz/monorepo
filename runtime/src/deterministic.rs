@@ -5231,6 +5231,38 @@ mod tests {
         });
     }
 
+    /// A restart preserves the storage digest while old handles stay outside the run's audit.
+    #[test]
+    fn test_multihead_restart_rejects_stale_blob_operations() {
+        Runner::default().simulate(|world| async move {
+            // The same durable bytes back the live, crashed and restarted host.
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            let (old, _) = host.context().open("p", b"key").await.unwrap();
+            old.write_at(0, b"saved", WriteOptions::SYNC).await.unwrap();
+            let digest = host.storage_audit();
+            host.crash();
+            assert_eq!(host.storage_audit(), digest);
+            let fresh = host.restart();
+            assert_eq!(fresh.storage_audit(), digest);
+
+            // Even empty reads and sync requests must stop before auditing the old blob.
+            let before = world.auditor().state();
+            let options = ReadOptions::default();
+            assert!(matches!(
+                old.read_at(0, 0, options).await,
+                Err(Error::Closed)
+            ));
+            let buf = crate::IoBufMut::with_capacity(1);
+            assert!(matches!(
+                old.read_at_buf(0, 0, buf, options).await,
+                Err(Error::Closed)
+            ));
+            assert!(matches!(old.sync().await, Err(Error::Closed)));
+            assert!(matches!(old.start_sync().await.await, Err(Error::Closed)));
+            assert_eq!(world.auditor().state(), before);
+        });
+    }
+
     #[test]
     fn test_multihead_crash_during_buffer_conversion() {
         struct Payload(Host);

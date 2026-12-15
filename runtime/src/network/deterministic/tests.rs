@@ -334,6 +334,10 @@ fn test_simulated_update_remove_partition_blackhole_and_clean_eof() {
             oracle.remove_link(ip_a, ip_b),
             Err(NetworkError::LinkMissing)
         );
+        assert_eq!(
+            oracle.update_link(ip_a, ip_b, Link::ZERO),
+            Err(NetworkError::LinkMissing)
+        );
         assert!(matches!(b_stream2.recv(3).await, Err(Error::RecvFailed)));
         assert!(matches!(
             a_sink2.send(IoBuf::from(b"x")).await,
@@ -343,19 +347,31 @@ fn test_simulated_update_remove_partition_blackhole_and_clean_eof() {
         // Drop earlier connection halves so only the fresh connection below is active.
         drop((b_stream, a_sink2, b_stream2));
 
-        // Partition disconnects active connections without erasing link configs, and
-        // repeating partition does not recount already-failed pipes.
+        // Open a fresh connection with both directions live.
         oracle
             .add_link(ip_a, ip_b, Link::new(Duration::from_millis(10)))
             .unwrap();
         let (mut a_sink3, _a_stream3) = c_a.dial(SocketAddr::new(ip_b, 8001)).await.unwrap();
-        let (_, _b_sink3, mut b_stream3) = listener.accept().await.unwrap();
-        let failures_before = oracle.statistics().failures;
+        let (_, mut b_sink3, mut b_stream3) = listener.accept().await.unwrap();
+
+        // A zero-delay reverse link exposes any empty chunk before the partition.
+        oracle.update_link(ip_b, ip_a, Link::ZERO).unwrap();
+        let before = oracle.statistics();
+        b_sink3.send(b"").await.unwrap();
+        assert_eq!(oracle.statistics(), before);
+
+        // Only the first partition fails the two directions.
         oracle.partition(ip_a, ip_b);
         let failures_after_one = oracle.statistics().failures;
-        assert_eq!(failures_after_one, failures_before + 2);
+        assert_eq!(failures_after_one, before.failures + 2);
         oracle.partition(ip_a, ip_b);
         assert_eq!(oracle.statistics().failures, failures_after_one);
+
+        // An empty send on the cut reverse link fails and poisons its sink.
+        assert!(matches!(b_sink3.send(b"").await, Err(Error::SendFailed)));
+        assert!(matches!(b_sink3.send(b"x").await, Err(Error::Closed)));
+
+        // The forward reader sees the cut while the forward writer is still open.
         assert!(matches!(b_stream3.recv(1).await, Err(Error::RecvFailed)));
         assert!(matches!(
             a_sink3.send(IoBuf::from(b"x")).await,
@@ -365,6 +381,8 @@ fn test_simulated_update_remove_partition_blackhole_and_clean_eof() {
             c_a.dial(SocketAddr::new(ip_b, 8001)).await,
             Err(Error::ConnectionFailed)
         ));
+
+        // Healing restores the configured links for a new connection.
         oracle.heal(ip_a, ip_b);
         let (mut a_sink4, _) = c_a.dial(SocketAddr::new(ip_b, 8001)).await.unwrap();
         let (_, _, mut b_stream4) = listener.accept().await.unwrap();
@@ -840,7 +858,13 @@ fn test_dial_rtt_connect_timeout_and_fail_then_deliver_during_blackhole() {
             .unwrap();
         let mut l = c_b.bind(SocketAddr::new(ip_b, 8020)).await.unwrap();
         let t0 = world.current();
-        let (_s, _r) = c_a.dial(SocketAddr::new(ip_b, 8020)).await.unwrap();
+        let mut dial = Box::pin(c_a.dial(SocketAddr::new(ip_b, 8020)));
+        assert!(dial.as_mut().now_or_never().is_none());
+
+        // A default link change must not restart the explicit links' round trip.
+        world.sleep(Duration::from_millis(50)).await;
+        oracle.set_default_link(Some(Link::ZERO.with_behavior(Behavior::Blackhole)));
+        let (_s, _r) = dial.await.unwrap();
         let _ = l.accept().await.unwrap();
         assert_eq!(
             world.current().duration_since(t0).unwrap(),
@@ -1350,8 +1374,11 @@ fn test_deadlines_survive_the_clock_limit() {
     });
 }
 
-#[test]
-fn test_dial_cannot_reach_a_late_listener() {
+/// A dial can reach only the binding present at the end of its round trip.
+#[rstest]
+#[case::first_bind(false)]
+#[case::rebind(true)]
+fn test_dial_cannot_reach_a_late_listener(#[case] rebind: bool) {
     coarse_runner().simulate(|world| async move {
         let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
         let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
@@ -1361,10 +1388,18 @@ fn test_dial_cannot_reach_a_late_listener() {
             .add_link(a.ip(), b.ip(), Link::new(Duration::from_millis(1)))
             .unwrap();
 
-        // The round trip ends at 1 ms. Bind at 10 ms before polling the dial again.
+        // The round trip ends at 1 ms, with or without a listener.
+        let original = if rebind {
+            Some(b.bind(addr).await.unwrap())
+        } else {
+            None
+        };
         let mut dial = Box::pin(a.dial(addr));
         assert!(dial.as_mut().now_or_never().is_none());
         world.sleep(Duration::from_millis(10)).await;
+
+        // Bind at 10 ms before collecting the result of the earlier dial.
+        drop(original);
         let mut listener = b.bind(addr).await.unwrap();
         assert!(matches!(dial.await, Err(Error::ConnectionFailed)));
         assert!(listener.accept().now_or_never().is_none());
@@ -1869,5 +1904,72 @@ fn test_coarse_cycle_deadlines_and_poisoned_peek() {
         s_can.send(IoBuf::from(b"part")).await.unwrap();
         assert!(r_can.recv(8).now_or_never().is_none());
         assert!(r_can.peek(8).is_empty());
+    });
+}
+
+/// A blackhole cancels the handshake timer. Restoring a zero-delay link wakes the dialer.
+#[test]
+fn test_untimed_dial_wakes_when_blackhole_clears() {
+    let config = DeterministicConfig::default().with_connect_timeout(None);
+    DeterministicRunner::new(config).simulate(|world| async move {
+        // Interrupt the round trip and advance past its original arrival time.
+        let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
+        let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
+        let addr = SocketAddr::new(b.ip(), 8080);
+        let mut listener = b.bind(addr).await.unwrap();
+        let net = world.network();
+        let link = Link::new(Duration::from_millis(5));
+        net.add_link(a.ip(), b.ip(), link).unwrap();
+        let mut dial = Box::pin(a.dial(addr));
+        assert!(dial.as_mut().now_or_never().is_none());
+        net.update_link(a.ip(), b.ip(), link.with_behavior(Behavior::Blackhole))
+            .unwrap();
+        world.sleep(Duration::from_millis(10)).await;
+
+        // Polling again registers the latest waiter without waking it.
+        let count = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let wake = waker(count.clone());
+        assert!(
+            dial.as_mut()
+                .poll(&mut TaskContext::from_waker(&wake))
+                .is_pending()
+        );
+        assert_eq!(count.0.load(Ordering::Relaxed), 0);
+
+        // The zero-delay link completes the dial before the next poll.
+        net.update_link(a.ip(), b.ip(), Link::default()).unwrap();
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+        let _client = dial.now_or_never().unwrap().unwrap();
+        listener.accept().await.unwrap();
+    });
+}
+
+/// A peer crash clears the pipe but leaves the local reader's prefetched bytes intact.
+#[test]
+fn test_peer_crash_preserves_read_ahead() {
+    DeterministicRunner::default().simulate(|world| async move {
+        // Leave one byte of room in the reader's buffer.
+        let a = world.host(IpAddr::from([10, 0, 0, 1]));
+        let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
+        let addr = SocketAddr::new(b.ip(), 8080);
+        let mut listener = b.bind(addr).await.unwrap();
+        let (mut tx, _) = a.context().dial(addr).await.unwrap();
+        let (_, _, mut rx) = listener.accept().await.unwrap();
+        let window = Bytes::from(vec![0; super::DEFAULT_BUFFER_SIZE]);
+        tx.send(window.clone()).await.unwrap();
+        assert_eq!(rx.recv(1).await.unwrap().coalesce(), &[0]);
+
+        // Reading the rest of the window pulls x into the last slot, leaving y in the pipe.
+        tx.send(b"xy").await.unwrap();
+        assert_eq!(
+            rx.recv(window.len() - 1).await.unwrap().coalesce(),
+            &window[1..]
+        );
+        assert_eq!(rx.peek(2), b"x");
+
+        // The reader can still consume exactly what it saw before the crash.
+        a.crash();
+        assert_eq!(rx.recv(1).await.unwrap().coalesce(), b"x");
+        assert!(matches!(rx.recv(1).await, Err(Error::RecvFailed)));
     });
 }
