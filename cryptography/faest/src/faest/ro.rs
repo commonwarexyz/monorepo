@@ -151,7 +151,7 @@ pub(crate) enum ShakeCtx {
 
 impl ShakeCtx {
     #[inline]
-    pub(crate) fn new(lambda: usize) -> Self {
+    pub(crate) const fn new(lambda: usize) -> Self {
         if lambda == 128 {
             Self::S128(Shake::new())
         } else {
