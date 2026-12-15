@@ -370,6 +370,9 @@ struct SectionView<E: Context, K: Array, V: CodecShared> {
     records: SectionReader<E::Blob, Record<K>, V>,
 }
 
+/// A read can retain this section after the enclosing view drops.
+type SharedSection<E, K, V> = Arc<SectionView<E, K, V>>;
+
 /// What readers see of the archive.
 struct View<E: Context, K: Array, V: CodecShared> {
     /// First index a prune left readable. The first retained section can hold flushed
@@ -377,7 +380,7 @@ struct View<E: Context, K: Array, V: CodecShared> {
     oldest_allowed: u64,
     /// Flushed state of every retained section, by its start index divided by the section
     /// size.
-    sections: Map<Arc<SectionView<E, K, V>>>,
+    sections: Map<SharedSection<E, K, V>>,
 }
 
 impl<E: Context, K: Array, V: CodecShared> Clone for View<E, K, V> {
@@ -578,7 +581,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
     fn view_of(
         oversized: &Oversized<E, Record<K>, V>,
         section: &Section<T::Key>,
-    ) -> Arc<SectionView<E, K, V>> {
+    ) -> SharedSection<E, K, V> {
         Arc::new(SectionView {
             positions: section.positions.clone(),
             records: oversized
@@ -1030,8 +1033,8 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
 ///   before the value is durable, so a reader can return a value that a crash loses.
 /// - A read that began before a prune may still return a value the prune removed. A read that
 ///   begins after the prune returned misses it.
-/// - After the archive drops, new reads miss. Reads in flight can finish on their loaded
-///   views. Finish or cancel them before reopening the archive so their blobs can close.
+/// - After the archive drops, new reads miss. Each read in flight keeps only its own
+///   section open. Finish or cancel those reads before reopening the archive.
 ///
 /// Reads release the view lock before I/O. An archive lookup and a reader that need the
 /// same cold index page can share its fetch. Clone a reader to share it.
@@ -1050,17 +1053,16 @@ impl<E: Context, K: Array, V: CodecShared> Clone for Reader<E, K, V> {
 }
 
 impl<E: Context, K: Array, V: CodecShared> Reader<E, K, V> {
-    /// Returns the section of `view` that holds `index` with the first journal position of
-    /// `index`, if the view holds it.
+    /// Locate the section and first journal position in the same publication.
     fn locate<'a>(
         &self,
         view: &'a View<E, K, V>,
         index: u64,
-    ) -> Option<(&'a SectionView<E, K, V>, u64)> {
+    ) -> Option<(&'a SharedSection<E, K, V>, u64)> {
         if index < view.oldest_allowed {
             return None;
         }
-        let section = view.sections.get(index / self.items_per_section)?.as_ref();
+        let section = view.sections.get(index / self.items_per_section)?;
         let position = section.positions.get(index % self.items_per_section)?;
         Some((section, position))
     }
@@ -1069,13 +1071,17 @@ impl<E: Context, K: Array, V: CodecShared> Reader<E, K, V> {
     ///
     /// If several values are stored at `index`, the first stored is returned.
     pub async fn get(&self, index: u64) -> Result<Option<V>, Error> {
-        // Hold the loaded view until the read ends.
+        // Check the prune floor and locate the record in one published view.
         let Some(view) = self.latest.load() else {
             return Ok(None);
         };
         let Some((section, position)) = self.locate(&view, index) else {
             return Ok(None);
         };
+
+        // A slow read must not keep unrelated pruned sections open.
+        let section = Arc::clone(section);
+        drop(view);
         Ok(Some(section.records.get(position).await?))
     }
 

@@ -8,9 +8,9 @@
 //! archive                             cell                 reader
 //! -------                             ----                 ------
 //! put, put, ...
-//! start_sync: flush, build view -->  [view 1]  <-- load -- get(7): reads through view 1
+//! start_sync: flush, build view -->  [view 1]  <-- load -- get(7) selects a section
 //! put, ...
-//! prune: build view             -->  [view 2]              (view 1 lives until get(7) ends)
+//! prune: build view             -->  [view 2]              get(7) finishes on that section
 //! drop                          -->  [      ]  <-- load -- get(8): miss
 //! ```
 //!
@@ -19,12 +19,12 @@
 //!
 //! Consecutive views share everything that did not change between them. A view is built on
 //! [Map](crate::radix::Map) so the archive can publish by cloning its maps. The next write
-//! copies only the path to the entry it changes.
+//! copies only the path to the entry it changes. Loading a view increments one reference
+//! count. Dropping its last reference releases the nodes and sections only that view held.
 //!
-//! A reader holds the view it loaded until its read ends. While it reads it counts itself only
-//! on that view's allocation. Releasing the last reference to a replaced view also releases
-//! what the view shares with the archive's maps, which touches the reference counts of the
-//! nodes on the paths the archive copied since.
+//! A prunable read can pin one section before I/O. An immutable read needs the view
+//! while it follows a cursor from the index to a separate value section. Both reads
+//! use a single publication even if the archive publishes again or drops.
 
 use commonware_utils::sync::Mutex;
 use std::sync::Arc;
@@ -36,9 +36,6 @@ type Cell<V> = Arc<Mutex<Option<Arc<V>>>>;
 ///
 /// The publisher keeps the view under construction. Readers see it only once it is published,
 /// and see nothing once the publisher drops.
-///
-/// Each published view sits in an allocation of its own, and a reader counts itself on that
-/// allocation while it reads.
 pub(crate) struct Publisher<V: Clone> {
     /// The view the next publish hands to readers.
     view: V,
@@ -101,8 +98,7 @@ impl<V> Clone for Latest<V> {
 impl<V> Latest<V> {
     /// Returns the latest published view, or `None` once the archive is gone.
     ///
-    /// A held view keeps the storage it reads open, even across later prunes, so drop it when
-    /// the read ends.
+    /// A held view keeps every section open. Release it once the read has the handles it needs.
     pub(crate) fn load(&self) -> Option<Arc<V>> {
         self.cell.lock().clone()
     }

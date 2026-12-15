@@ -52,8 +52,8 @@
 //!
 //! A full chunk amortizes its `512` bytes over `64` records. Sparse indices can each need a
 //! chunk. Each section also keeps a writable tail, which can duplicate a parked chunk. A
-//! published view copies the tail and shares parked chunks until they change. Older views can
-//! keep replaced or pruned chunks alive until the last read finishes.
+//! published view copies the tail and shares parked chunks until they change. A read keeps
+//! its section's chunks and blobs alive across a prune.
 //!
 //! Lookups by key go through a [commonware_utils::handles::Table] from the hash of a translated
 //! key to a handle naming the record's section and position. The table stores no keys, so a lookup
@@ -3855,7 +3855,13 @@ mod tests {
                 assert!(!reader.has(index));
             }
 
-            // The parked read keeps its section open, so the archive cannot be reopened yet.
+            // The parked read has no use for the second section. Its blobs can reopen.
+            for partition in [&cfg.key_partition, &cfg.value_partition] {
+                let (_, size) = context.open(partition, &4u64.to_be_bytes()).await.unwrap();
+                assert!(size > 0);
+            }
+
+            // The parked read keeps its own section open, so the archive cannot reopen yet.
             let reopened =
                 Archive::<_, _, FixedBytes<64>, i32>::init(context.child("early"), cfg.clone())
                     .await;

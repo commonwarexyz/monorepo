@@ -1,5 +1,5 @@
 //! Per-call cost of a prunable archive's start_sync as retained sections, section size, and the
-//! number of views that readers still hold grow.
+//! number of section views that readers still hold grow.
 
 use super::utils::{Key, PREFIX, Val, prunable_config, report_calls, typical_total};
 use commonware_bench::Inputs;
@@ -141,7 +141,7 @@ struct Workload {
     value: Val,
     calls: Vec<Duration>,
 
-    /// Unfinished reads, each keeping alive the view it loaded, with the gate it is parked at.
+    /// Each parked read holds one section view until its gate opens.
     held: Vec<(BoxFuture<'static, Option<Val>>, Gated)>,
 }
 
@@ -188,9 +188,8 @@ impl Workload {
         }
         archive = archive.sync().await.unwrap();
 
-        // Start one read after each of `views` flushes and park it at a gate that is never
-        // released. The read loaded its view before its first blob read, so each keeps the view
-        // its flush published.
+        // Each flush publishes a new version of the same section. Park a read of each
+        // version at its first blob read to keep that version alive.
         for _ in 0..views {
             let index = workload.next;
             archive = workload.put(archive).await;
