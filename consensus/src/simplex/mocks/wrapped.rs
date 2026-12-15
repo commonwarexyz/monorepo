@@ -179,7 +179,6 @@ where
     where
         R: rand_core::CryptoRng,
         D: Digest,
-        Self::Subject<'a, D>: Copy,
     {
         self.inner.verify_certificates(rng, certificates, strategy)
     }

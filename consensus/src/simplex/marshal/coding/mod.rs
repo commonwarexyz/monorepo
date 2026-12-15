@@ -123,7 +123,9 @@ mod tests {
     use commonware_coding::{Config as CodingConfig, ReedSolomon, Scheme as _};
     use commonware_cryptography::{
         Committable, Digested, Digestible, Hasher,
-        certificate::{ConstantProvider, Membership, Roster as _, mocks::Fixture},
+        certificate::{
+            ConstantProvider, Membership, Provider, Roster as _, Scoped, mocks::Fixture,
+        },
         sha256::Sha256,
     };
     use commonware_macros::{select, test_group, test_traced};
@@ -423,17 +425,10 @@ mod tests {
     >;
 
     /// Builds a marshal actor configuration for tests.
-    fn test_config(
+    fn test_config<P: Provider<Scope = Epoch, Verifier = S>>(
         partition_prefix: &str,
-        provider: ConstantProvider<S, Epoch>,
-    ) -> Config<
-        ConstantProvider<S, Epoch>,
-        FixedEpocher,
-        Sequential,
-        CodingB,
-        Arc<TestCodedBlock>,
-        TestCommitment,
-    > {
+        provider: P,
+    ) -> Config<P, FixedEpocher, Sequential, CodingB, Arc<TestCodedBlock>, TestCommitment> {
         Config {
             provider,
             epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
@@ -458,7 +453,7 @@ mod tests {
         context: &deterministic::Context,
         partition_prefix: &str,
         config: &Config<
-            ConstantProvider<S, Epoch>,
+            impl Provider<Scope = Epoch, Verifier = S>,
             FixedEpocher,
             Sequential,
             CodingB,
@@ -531,7 +526,7 @@ mod tests {
     async fn start_coding_actor_with_recording(
         context: deterministic::Context,
         partition_prefix: &str,
-        provider: ConstantProvider<S, Epoch>,
+        provider: impl Provider<Scope = Epoch, Verifier = S>,
         buffer: RecordingCodingBuffer,
     ) -> (
         core::Mailbox<S, TestCodingVariant>,
@@ -670,8 +665,35 @@ mod tests {
         chain
     }
 
+    /// The group key verifies every epoch. Only epoch zero still has a roster.
+    #[derive(Clone)]
+    struct Reshared(Arc<S>);
+
+    impl Provider for Reshared {
+        type Scope = Epoch;
+        type Verifier = S;
+
+        fn scoped(&self, _: Epoch) -> Option<Scoped<S>> {
+            Some(Scoped::verifier(self.0.clone()))
+        }
+
+        fn verifier(&self, epoch: Epoch) -> Option<Arc<S>> {
+            (epoch == Epoch::zero()).then(|| self.0.clone())
+        }
+
+        fn certificate_codec_config_unbounded(&self) {
+            S::certificate_codec_config_unbounded()
+        }
+    }
+
+    #[rstest]
+    #[case::known_roster(Epoch::zero(), Outcome::Invalid)]
+    #[case::missing_roster(Epoch::new(1), Outcome::Ignored)]
     #[test_traced("WARN")]
-    fn test_coding_notarized_delivery_rejects_dishonest_payload_config() {
+    fn test_coding_notarized_delivery_rejects_dishonest_payload_config(
+        #[case] epoch: Epoch,
+        #[case] expected: Outcome,
+    ) {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
             let Fixture {
@@ -679,7 +701,7 @@ mod tests {
                 schemes,
                 ..
             } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
-            let provider = ConstantProvider::new(schemes[0].clone());
+            let provider = Reshared(Arc::new(schemes[0].clone()));
             let honest_config = coding_config_for_participants(NUM_VALIDATORS as u16);
             let dishonest_config = coding_config_for_participants((NUM_VALIDATORS + 3) as u16);
             assert_ne!(honest_config, dishonest_config);
@@ -698,7 +720,7 @@ mod tests {
                 .expect("recording resolver should keep its sender");
 
             let genesis = genesis_block();
-            let round = Round::new(Epoch::zero(), View::new(1));
+            let round = Round::new(epoch, View::new(1));
             let height = Height::new(1);
             let candidate_ctx = CodingCtx {
                 round,
@@ -730,11 +752,7 @@ mod tests {
                     })
                     .accepted()
             );
-            assert_eq!(
-                response_rx.await.unwrap(),
-                Outcome::Invalid,
-                "notarized delivery should reject a dishonest coding config"
-            );
+            assert_eq!(response_rx.await.unwrap(), expected);
 
             context.sleep(Duration::from_millis(100)).await;
             assert!(

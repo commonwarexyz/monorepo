@@ -27,7 +27,7 @@ pub enum TimeoutError<E> {
 /// use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519::PrivateKey};
 /// use commonware_stream::{
 ///     cups::Cups,
-///     sake::{self, Sake},
+///     sake::{self, Identity, Sake},
 ///     utils::Timeout,
 /// };
 /// use commonware_utils::NZDuration;
@@ -37,11 +37,10 @@ pub enum TimeoutError<E> {
 /// let upgrader = Timeout::new(
 ///     Cups::<_, ChaCha20Poly1305>::new(
 ///         Sake::new(
-///             signer.public_key(),
+///             Identity::new(signer.public_key()).with(signer, sake::X25519),
 ///             Duration::from_secs(5),
 ///             Duration::from_secs(10),
-///         )
-///         .with(signer, sake::X25519),
+///         ),
 ///     ),
 ///     NZDuration!(Duration::from_secs(5)),
 /// );

@@ -1,13 +1,18 @@
 //! Connection upgrades shared by the dialer and listener actors.
 
 #[cfg(test)]
-use commonware_cryptography::Signer;
+use commonware_cryptography::{ChaCha20Poly1305, Signer};
 use commonware_runtime::{Clock, Sink, Stream};
-#[cfg(test)]
-use commonware_stream::SakeCups;
 use commonware_stream::{Admission, Upgrader};
+#[cfg(test)]
+use commonware_stream::{
+    SakeCups,
+    sake::{self, Identity, Sake},
+};
 use rand_core::CryptoRng;
 use std::future::Future;
+#[cfg(test)]
+use std::time::Duration;
 
 /// Reuses an [Upgrader] with a fixed namespace and plaintext message limit.
 ///
@@ -110,28 +115,32 @@ impl<U: Upgrader> Config<U> {
     }
 }
 
+/// Builds the single-key transport used by the discovery and lookup tests.
+#[cfg(test)]
+pub(super) fn test_upgrader<S: Signer>(
+    signer: S,
+    synchrony_bound: Duration,
+    max_handshake_age: Duration,
+) -> SakeCups<S::PublicKey, ChaCha20Poly1305> {
+    let identity = Identity::new(signer.public_key()).with(signer, sake::X25519);
+    SakeCups::new(Sake::new(identity, synchrony_bound, max_handshake_age))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_cryptography::{
-        ChaCha20Poly1305,
-        ed25519::{PrivateKey, PublicKey},
-    };
+    use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
-    use commonware_stream::{SakeCupsSuite, cups, cups::Cups, sake, sake::Sake};
-    use std::time::Duration;
+    use commonware_stream::{SakeCupsSuite, cups};
 
     const NAMESPACE: &[u8] = b"test_namespace";
     const LIMIT: u32 = 1024;
 
     fn upgrader(seed: u64) -> SakeCups<PublicKey, ChaCha20Poly1305> {
-        Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                PrivateKey::from_seed(seed).public_key(),
-                Duration::from_secs(5),
-                Duration::from_secs(10),
-            )
-            .with(PrivateKey::from_seed(seed), sake::X25519),
+        test_upgrader(
+            PrivateKey::from_seed(seed),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
         )
     }
 

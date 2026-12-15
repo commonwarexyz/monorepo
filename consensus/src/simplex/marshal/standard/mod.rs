@@ -126,7 +126,9 @@ mod tests {
     use commonware_codec::{Buf, DecodeExt as _, Encode, FixedSize, Read, Write};
     use commonware_cryptography::{
         Digested, Digestible, Hasher as _,
-        certificate::{ConstantProvider, Provider, Scoped, Verifier, mocks::Fixture},
+        certificate::{
+            ConstantProvider, Provider, ScopeCfg, Scoped, UnboundedCodec, Verifier, mocks::Fixture,
+        },
         ed25519::PublicKey,
         sha256::Sha256,
     };
@@ -325,30 +327,30 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct VerifierProvider {
-        scheme: Arc<S>,
+    struct VerifierProvider<T> {
+        verifier: Arc<T>,
     }
 
-    impl VerifierProvider {
-        fn new(scheme: S) -> Self {
+    impl<T> VerifierProvider<T> {
+        fn new(verifier: T) -> Self {
             Self {
-                scheme: Arc::new(scheme),
+                verifier: Arc::new(verifier),
             }
         }
     }
 
-    impl Provider for VerifierProvider {
+    impl<T: UnboundedCodec> Provider for VerifierProvider<T> {
         type Scope = Epoch;
-        type Verifier = S;
+        type Verifier = T;
 
-        fn scoped(&self, _: Epoch) -> Option<Scoped<S>> {
-            Some(Scoped::verifier(self.scheme.clone()))
+        fn scoped(&self, _: Epoch) -> Option<Scoped<T>> {
+            Some(Scoped::verifier(self.verifier.clone()))
         }
 
         fn certificate_codec_config_unbounded(
             &self,
         ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
-            S::certificate_codec_config_unbounded()
+            T::certificate_codec_config_unbounded()
         }
     }
 
@@ -4736,7 +4738,7 @@ mod tests {
                 let (marshal, buffer, resolver, _actor_handle) = start_standard_actor(
                     context.child("validator"),
                     &format!("missing-certify-candidate-{kind:?}"),
-                    ConstantProvider::new(schemes[0].clone()),
+                    VerifierProvider::new(schemes[0].clone()),
                     Application::<B>::manual_ack(),
                     Some(RecordingBuffer::default()),
                     Start::Genesis(StandardHarness::genesis_block(NUM_VALIDATORS as u16)),
@@ -7181,7 +7183,13 @@ mod tests {
     )
     where
         R: Reporter<Activity = Update<B>>,
-        P: Provider<Scope = Epoch, Verifier: simplex::scheme::CertificateVerifier<D>>,
+        P: Provider<
+                Scope = Epoch,
+                Verifier: simplex::scheme::CertificateVerifier<
+                    D,
+                    Certificate: Read<Cfg: ScopeCfg<Epoch>>,
+                >,
+            >,
         Buf: crate::simplex::marshal::core::Buffer<Standard<B>, Name = PublicKey>,
     {
         let config = Config {
@@ -9220,7 +9228,7 @@ mod tests {
     }
 
     #[test_traced("WARN")]
-    fn test_standard_notarized_delivery_wakes_fetch_by_round_subscriber() {
+    fn test_standard_notarized_delivery_wakes_subscriber_with_group_key_only() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
             let Fixture { schemes, .. } =
@@ -9234,7 +9242,10 @@ mod tests {
             let (mailbox, _buffer, resolver, _actor_handle) = start_standard_actor(
                 context.child("validator"),
                 "notarized-delivery-wakes-subscriber",
-                ConstantProvider::new(schemes[0].clone()),
+                VerifierProvider::new(bls12381_threshold_vrf::CertificateVerifier::<V>::new(
+                    NAMESPACE,
+                    *schemes[0].identity(),
+                )),
                 Application::<B>::manual_ack(),
                 Some(RecordingBuffer::default()),
                 Start::Genesis(StandardHarness::genesis_block(NUM_VALIDATORS as u16)),
@@ -9349,10 +9360,9 @@ mod tests {
         });
     }
 
-    /// A notarized delivery for an epoch whose full scheme is unavailable cannot be validated, so
-    /// marshal retires the key without decoding and without crediting or blaming the peer.
+    /// A verify-only scope suffices to distinguish malformed data from missing local state.
     #[test_traced("WARN")]
-    fn test_standard_notarized_delivery_ignored_without_full_scheme() {
+    fn test_standard_notarized_delivery_rejects_malformed_bytes_with_verify_only_scope() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
             let Fixture { schemes, .. } =
@@ -9361,7 +9371,7 @@ mod tests {
             let round = Round::new(Epoch::zero(), View::new(1));
             let (_mailbox, _buffer, resolver, _actor_handle) = start_standard_actor(
                 context.child("validator"),
-                "notarized-delivery-stale-certificate-only",
+                "notarized-delivery-malformed",
                 VerifierProvider::new(schemes[0].clone()),
                 Application::<B>::manual_ack(),
                 Some(RecordingBuffer::default()),
@@ -9369,7 +9379,7 @@ mod tests {
             )
             .await;
 
-            // Undecodable bytes are not attributed to the peer either: nothing can be checked.
+            // The epoch is known, so the peer is responsible for undecodable bytes.
             let (response, response_rx) = oneshot::channel();
             assert!(
                 resolver
@@ -9388,8 +9398,7 @@ mod tests {
             );
             assert_eq!(
                 response_rx.await.expect("delivery response missing"),
-                Outcome::Ignored,
-                "a delivery without a full scheme must be ignored, not credited or blamed"
+                Outcome::Invalid
             );
         });
     }

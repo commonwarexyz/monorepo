@@ -47,7 +47,9 @@ use commonware_coding::ReedSolomon;
 use commonware_cryptography::{
     Committable, Digest as DigestTrait, Digested, Digestible, Hasher, Signer,
     bls12381::primitives::variant::MinPk,
-    certificate::{ConstantProvider, Provider, Roster, Scoped, Verifier, indexed, mocks::Fixture},
+    certificate::{
+        ConstantProvider, Provider, Roster, ScopeCfg, Scoped, Verifier, indexed, mocks::Fixture,
+    },
     ed25519::{PrivateKey, PublicKey},
     sha256::{Digest as Sha256Digest, Sha256},
 };
@@ -379,12 +381,20 @@ pub async fn setup_network_links(
 
 /// A provider a harness can run marshal on.
 pub trait TestProvider<C: DigestTrait>:
-    Provider<Scope = Epoch, Verifier: CertificateVerifier<C> + Roster<Name = K>>
+    Provider<
+        Scope = Epoch,
+        Verifier: CertificateVerifier<C, Certificate: Read<Cfg: ScopeCfg<Epoch>>>
+                      + Roster<Name = K>,
+    >
 {
 }
 
 impl<C: DigestTrait, Pr> TestProvider<C> for Pr where
-    Pr: Provider<Scope = Epoch, Verifier: CertificateVerifier<C> + Roster<Name = K>>
+    Pr: Provider<
+            Scope = Epoch,
+            Verifier: CertificateVerifier<C, Certificate: Read<Cfg: ScopeCfg<Epoch>>>
+                          + Roster<Name = K>,
+        >
 {
 }
 

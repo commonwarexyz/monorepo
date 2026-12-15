@@ -33,7 +33,7 @@ use commonware_runtime::{
 use commonware_stream::{
     Admission, Entry as _, SakeCups, SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Identity, Sake},
 };
 use commonware_utils::{
     NZDuration, NZU32, NZUsize, ordered::Map, sequence::FixedBytes, sync::Mutex,
@@ -255,11 +255,12 @@ impl Net {
     /// every delivery.
     fn start(&mut self, index: usize) {
         // Build the handshake with every key the node holds. The key added last is its default.
-        let mut handshake = Sake::new(name(index), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
+        let mut identity = Identity::new(name(index));
         for held in &self.held[index] {
-            handshake = handshake.with(key(index, *held), sake::X25519);
+            identity = identity.with(key(index, *held), sake::X25519);
         }
-        let handshake: Handshake = Cups::new(handshake);
+        let handshake: Handshake =
+            Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE));
 
         // Start the network.
         let context = self.context.child("node").with_attribute("index", index);
