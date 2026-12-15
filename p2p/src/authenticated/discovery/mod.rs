@@ -3198,6 +3198,14 @@ mod tests {
     const GOSSIP_NAMESPACE: &[u8] = b"gossip";
     const GOSSIP_MESSAGE: &[u8] = b"message";
 
+    #[test]
+    #[should_panic(expected = "namespace must not be empty")]
+    fn record_signing_requires_a_namespace() {
+        let signer = ed25519::PrivateKey::from_seed(0);
+        let identity = Identity::new(signer.public_key()).with(signer, sake::X25519);
+        let _ = Records::sign(&identity, &keyed_suite(), b"", GOSSIP_MESSAGE);
+    }
+
     /// A keyed suite verifies under the name itself. A named suite verifies under the key
     /// it assigns to that name.
     #[test]
@@ -3240,13 +3248,12 @@ mod tests {
         assert!(verify(&label, &labeled));
         assert!(!verify(&label, &other));
 
-        // A record signer cannot use the namespace reserved for handshake summaries.
+        // A handshake signature cannot verify as an address record signature.
         let summary = Transcript::new(GOSSIP_NAMESPACE, Framing::V1).summarize();
         let signature = summary.sign(&signer);
         assert!(summary.verify(&key, &signature));
         let signature = signature.encode();
         for suite in [&keyed, &labeled] {
-            assert!(Records::sign(&identity, suite, b"", summary.as_ref()).is_none());
             assert!(!Records::verify(
                 &identity,
                 &key,

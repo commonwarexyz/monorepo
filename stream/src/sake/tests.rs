@@ -1877,14 +1877,21 @@ const NAMESPACE: &[u8] = b"multi_signatures";
 const MESSAGE: &[u8] = b"message";
 
 #[test]
+#[should_panic(expected = "namespace must not be empty")]
+fn application_signing_requires_a_namespace() {
+    let identity = held_identity(key(0), &[0]);
+    let summary = Transcript::new(NAMESPACE, Framing::V1).summarize();
+    let _ = identity.sign(&labeled(0, 7), b"", summary.as_ref());
+}
+
+#[test]
 fn application_signatures_exclude_transcript_summaries() {
     let namespace = &[0];
     let signer = multi_identity(key(0), 0, &[TestKind::Ed25519]);
     let suite = named_suite(0, TestKind::Ed25519);
     let summary = Transcript::new(NAMESPACE, Framing::V1).summarize();
 
-    // The identity reserves the empty namespace for transcript signatures.
-    assert!(signer.sign(&suite, b"", summary.as_ref()).is_none());
+    // A transcript signature cannot verify as an application signature.
     let transcript = summary.sign(&ed25519::PrivateKey::from_seed(0)).encode();
     assert!(!signer.verify(&key(0), &suite, b"", summary.as_ref(), &transcript));
     assert!(!signer.verify_keyed(&key(0), b"", summary.as_ref(), &transcript));

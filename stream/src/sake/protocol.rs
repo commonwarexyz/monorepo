@@ -1019,12 +1019,14 @@ impl<N: Array> Identity<N> {
     /// Signs `message` in `namespace` with the signer whose public key `own` names for the
     /// local name, returning the encoded signature bytes.
     ///
-    /// Returns `None` for the empty namespace reserved for transcript signatures, an
-    /// unheld key, or a legacy suite whose public key type differs from `N`.
+    /// Returns `None` for an unheld key or a legacy suite whose public key type differs from `N`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `namespace` is empty. SAKE reserves that namespace so a caller cannot
+    /// obtain a handshake signature by passing a transcript summary as `message`.
     pub fn sign(&self, own: &Suite, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
-        if namespace.is_empty() {
-            return None;
-        }
+        assert!(!namespace.is_empty(), "namespace must not be empty");
         let signer = self.holding(&own.id, own.key(&self.name.encode()))?;
         if own.scheme().is_none() && signer.key_type() != TypeId::of::<N>() {
             return None;
