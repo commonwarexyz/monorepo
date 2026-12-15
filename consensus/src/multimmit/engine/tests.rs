@@ -290,21 +290,26 @@ fn inflight_application_does_not_exceed_retained_artifact_capacity() {
         .producers(producers)
         .limits(PathLimits::new(800, 1))
         .build();
-    let profile: Profile<Sha256Digest> = Profile::new::<Bls<MinPk>>(
-        committee.config,
-        Role::Observer,
-        Tuning {
-            max_artifact_bytes: NonZeroUsize::new(4 * 1024 * 1024),
-            ..Tuning::default()
-        },
-    )
-    .unwrap();
-    let uncapped = profile
+    let tuning = Tuning {
+        max_artifact_bytes: NonZeroUsize::new(4 * 1024 * 1024),
+        ..Tuning::default()
+    };
+    let derived: Profile<Sha256Digest> =
+        Profile::new::<Bls<MinPk>>(committee.config.clone(), Role::Observer, tuning).unwrap();
+    let uncapped = derived
         .codec()
         .chains()
-        .checked_mul(validation_parallelism(&profile))
+        .checked_mul(validation_parallelism(&derived))
         .unwrap();
 
+    // A derived cache holds every chain's block window, so only explicit limits fall below the
+    // chains' combined validation width.
+    assert!(uncapped <= derived.resources().max_cached_artifacts());
+    let resources = derived
+        .resources()
+        .with_max_cached_artifacts(NonZeroUsize::new(uncapped / 2).unwrap());
+    let profile =
+        Profile::with_limits(committee.config, Role::Observer, tuning, resources).unwrap();
     assert!(uncapped > profile.resources().max_cached_artifacts());
     assert_eq!(
         inflight_application(&profile).get(),
