@@ -146,9 +146,9 @@ impl<S: Scheme<D>, D: Digest> Slot<S, D> {
 ///
 /// # Progress and repair
 ///
-/// The driver collects the next [`window`](Config::window) checkpoints above the newest
-/// durable checkpoint, starting at zero on a new chain. Only a durable match advances
-/// the window. This keeps validators with different execution speeds voting on a common
+/// The driver collects a [`window`](Config::window) of checkpoints starting at
+/// [`Checkpoints::first`]. Each new durable match moves the window past that checkpoint.
+/// This keeps validators with different execution speeds voting on a common
 /// set of checkpoints. Progress requires enough validators to execute and sign at least
 /// one common checkpoint in the window.
 ///

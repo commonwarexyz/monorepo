@@ -534,7 +534,8 @@ impl<E: Context, D: Digest> Handoff<E, D> {
         Ok(link.get()?.cloned())
     }
 
-    /// Returns the verified selection persisted with this boundary.
+    /// Returns the verified selection supplied to [Self::open]. A different
+    /// witness can select the same candidate. Read the original with [Self::proofs].
     pub const fn selected(&self) -> &Selected<D> {
         &self.selected
     }
