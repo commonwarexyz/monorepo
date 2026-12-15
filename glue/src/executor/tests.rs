@@ -5,7 +5,7 @@ use super::{mailbox::JoinProgress, *};
 use bytes::BufMut;
 use commonware_actor::{Feedback, mailbox::new as channel};
 use commonware_codec::{
-    Buf, Encode as _, EncodeSize, Error as CodecError, Read, ReadExt as _, Write,
+    Buf, Decode as _, Encode as _, EncodeSize, Error as CodecError, Read, ReadExt as _, Write,
 };
 use commonware_consensus::{
     Heightable, Reporter,
@@ -17,7 +17,9 @@ use commonware_consensus::{
     types::{Epoch, OutputIndex},
 };
 use commonware_cryptography::{
-    Digest as _, Hasher as _, Sha256, certificate::mocks::Fixture, ed25519::PublicKey,
+    Digest as _, Hasher as _, Sha256,
+    certificate::{Verifier as _, mocks::Fixture},
+    ed25519::PublicKey,
     sha256::Digest,
 };
 use commonware_p2p::{
@@ -1339,6 +1341,137 @@ fn checkpoint_start_executes_after_the_synced_block() {
         // A checkpoint below the base can no longer be answered, and the base answers its own.
         assert_eq!(below.await.unwrap(), None);
         assert_eq!(at.await.unwrap(), Some(base.digest()));
+    });
+}
+
+#[test]
+fn checkpoint_driver_votes_above_a_proofless_sync_base() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+        let Fixture {
+            participants,
+            schemes,
+            ..
+        } = ed25519::fixture(
+            &mut context,
+            b"_COMMONWARE_GLUE_EXECUTOR_PROOFLESS_SYNC_TEST",
+            4,
+        );
+        let parts = Parts {
+            checkpoint: true,
+            ..Parts::default()
+        };
+        let (executor, mut inbox, mailbox) = parts.start(&context).await;
+        let base = certified(9, 1, 100);
+        assert!(mailbox.sync_to(base.clone()).await);
+        let checkpoints = TestCheckpoints::new(mailbox, NZU64!(4));
+
+        // The one-slot window starts at checkpoint 0 (block 3), below the base at block 9.
+        let first = checkpoints.first();
+        assert_eq!(checkpoints.height(first), Some(Height::new(3)));
+        assert_eq!(checkpoints.subscribe(first, |_| false).await.unwrap(), None);
+
+        let (network, oracle) = Network::new_with_peers(
+            context.child("network"),
+            simulated::Config {
+                max_size: 4096,
+                max_peers_per_set: NZUsize!(4),
+                disconnect_on_block: true,
+                tracked_peer_sets: NZUsize!(1),
+            },
+            participants.clone(),
+        )
+        .await;
+        network.start();
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let local = &participants[0];
+        let control = oracle.control(local.clone());
+        let channel = control.register(0, quota).await.unwrap();
+        let link = Link {
+            latency: Duration::from_millis(1),
+            jitter: Duration::ZERO,
+            success_rate: probability!(1.0),
+        };
+        let mut peers = Vec::new();
+        for peer in &participants[1..=2] {
+            for (from, to) in [(peer, local), (local, peer)] {
+                oracle
+                    .add_link(from.clone(), to.clone(), link.clone())
+                    .await
+                    .unwrap();
+            }
+            peers.push(
+                oracle
+                    .control(peer.clone())
+                    .register(0, quota)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let driver = CheckpointDriver::new(
+            context.child("driver"),
+            CheckpointConfig {
+                checkpoints: checkpoints.clone(),
+                scheme: schemes[0].clone(),
+                blocker: control,
+                strategy: Sequential,
+                window: NZU64!(1),
+                retry_timeout: NZDuration!(Duration::from_secs(1)),
+            },
+        )
+        .start(channel);
+
+        let mut waiters = report(&mut inbox, &[(10, 2), (11, 3)]);
+        let tip = child(&child(&base, 2), 3);
+        let item = Item {
+            epoch: Epoch::zero(),
+            height: Height::new(2),
+            digest: tip.digest(),
+        };
+        type Wire = driver::Message<TestScheme, Digest>;
+        let codec = schemes[0].certificate_codec_config();
+        loop {
+            let (peer, message) = peers[0].1.recv().await.unwrap();
+            assert_eq!(&peer, local);
+            if let Wire::Ack(ack) = Wire::decode_cfg(message, &codec).unwrap() {
+                assert_eq!(ack.item, item);
+                assert!(ack.verify(&mut context, &schemes[0], &Sequential));
+                break;
+            }
+        }
+        assert!(checkpoints.latest().is_none());
+
+        // The peers supply only the two votes needed to form a quorum with the driver.
+        for ((sender, _), scheme) in peers.iter_mut().zip(&schemes[1..=2]) {
+            let vote = Wire::Ack(Ack::sign(scheme, item.clone()).unwrap()).encode();
+            assert_eq!(
+                sender.send(Recipients::One(local.clone()), vote, false),
+                vec![local.clone()]
+            );
+        }
+        until(&context, || checkpoints.latest().is_some()).await;
+        let (proof, block) = checkpoints.latest_retained().unwrap();
+        assert_eq!(proof.item, item);
+        assert_eq!(block.height(), Height::new(11));
+        assert_eq!(block.digest(), tip.digest());
+
+        parts.consumer.apply(10);
+        parts.consumer.apply(11);
+        until_acknowledged(&context, &mut waiters[1]).await;
+        driver.abort();
+        let _ = driver.await;
+        executor.abort();
+        let _ = executor.await;
+
+        let restarted = context.child("restarted");
+        let (_executor, _inbox, mailbox) = parts.start(&restarted).await;
+        let mut checkpoints = TestCheckpoints::new(mailbox, NZU64!(4));
+        checkpoints
+            .restore(&mut context, &schemes[0], &Sequential)
+            .await
+            .unwrap();
+        let (restored, block) = checkpoints.latest_retained().unwrap();
+        assert_eq!(restored.encode(), proof.encode());
+        assert_eq!(block.digest(), tip.digest());
     });
 }
 

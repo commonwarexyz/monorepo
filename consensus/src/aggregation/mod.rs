@@ -10,6 +10,6 @@
 //! Use a distinct signing namespace for each chain and checkpoint schedule.
 
 mod aggregator;
-pub use aggregator::{Aggregator, Error};
+pub use aggregator::{Aggregator, BatchResult, Error};
 pub mod scheme;
 pub mod types;

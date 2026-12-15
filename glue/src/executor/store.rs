@@ -197,6 +197,18 @@ where
         self.applied
     }
 
+    /// Returns the first block of the continuous range containing the applied block.
+    /// Earlier sync targets can be separated from this range by gaps.
+    pub(super) fn retained_from(&self) -> Height {
+        let (start, _) = self
+            .archive()
+            .ranges_from(self.applied.get())
+            .next()
+            .expect("the applied block is retained");
+        assert!(start <= self.applied.get(), "the applied block is retained");
+        Height::new(start)
+    }
+
     /// Returns the archived block at `height`, if retained.
     pub(super) async fn get(&self, height: Height) -> Option<Arc<B>> {
         self.entry(height).await.map(|(block, _)| block)

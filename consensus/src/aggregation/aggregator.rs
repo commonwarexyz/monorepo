@@ -5,7 +5,7 @@ use super::{
     types::{Ack, Activity, Certificate, Item},
 };
 use crate::types::{Epoch, Height, Participant};
-use commonware_cryptography::Digest;
+use commonware_cryptography::{Digest, certificate::Attestation};
 use commonware_parallel::Strategy;
 use commonware_utils::{Widen, non_empty, ordered::Quorum, sync::Mutex};
 use rand_core::CryptoRng;
@@ -29,6 +29,9 @@ pub enum Error {
     InvalidCertificate,
 }
 
+/// The checkpoint outcome and the signers whose pending votes failed verification.
+pub type BatchResult<S, D> = (Option<Activity<S, D>>, Vec<Participant>);
+
 /// Collects acknowledgments and certificates for one epoch and height.
 ///
 /// Discard the aggregator after it returns an [Activity]. The caller owns retries and persistence.
@@ -47,6 +50,7 @@ enum State<S: Scheme<D>, D: Digest> {
         digest: D,
         own: Option<Participant>,
         acks: BTreeMap<Participant, Ack<S, D>>,
+        pending: BTreeMap<Participant, Attestation<S>>,
         dissent: BTreeSet<Participant>,
     },
 }
@@ -181,6 +185,7 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
             digest,
             own,
             acks,
+            pending: BTreeMap::new(),
             dissent,
         };
         outcome.or_else(|| self.certify(strategy))
@@ -194,6 +199,37 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
         sender: &S::Name,
         ack: Ack<S, D>,
         strategy: &impl Strategy,
+    ) -> Result<Option<Activity<S, D>>, Error> {
+        self.collect_ack(rng, sender, ack, strategy, None)
+    }
+
+    /// Collects a direct vote from an authenticated sender.
+    ///
+    /// After local execution, batchable schemes defer verification of matching votes
+    /// until enough distinct signers can form a quorum. Returns the activity, if any,
+    /// and the signer indices rejected by batch verification, including votes collected
+    /// by earlier calls. Votes received before local execution and dissenting votes are
+    /// verified immediately, as in [Self::ack]. An immediate matching vote verified by
+    /// [Self::ack] replaces a pending vote from the same signer.
+    pub fn optimistic_ack(
+        &mut self,
+        rng: &mut impl CryptoRng,
+        sender: &S::Name,
+        ack: Ack<S, D>,
+        strategy: &impl Strategy,
+    ) -> Result<BatchResult<S, D>, Error> {
+        let mut invalid = Vec::new();
+        let activity = self.collect_ack(rng, sender, ack, strategy, Some(&mut invalid))?;
+        Ok((activity, invalid))
+    }
+
+    fn collect_ack(
+        &mut self,
+        rng: &mut impl CryptoRng,
+        sender: &S::Name,
+        ack: Ack<S, D>,
+        strategy: &impl Strategy,
+        invalid: Option<&mut Vec<Participant>>,
     ) -> Result<Option<Activity<S, D>>, Error> {
         if ack.item.epoch != self.epoch || ack.item.height != self.height {
             return Ok(None);
@@ -228,6 +264,7 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
             State::Local {
                 digest,
                 acks,
+                pending,
                 dissent,
                 ..
             } => {
@@ -235,6 +272,40 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
                 if (agrees && acks.contains_key(&signer)) || (!agrees && dissent.contains(&signer))
                 {
                     return Ok(None);
+                }
+                if agrees
+                    && S::is_batchable()
+                    && let Some(invalid) = invalid
+                {
+                    pending.entry(signer).or_insert(ack.attestation);
+                    if acks.len() + pending.len() < self.quorum {
+                        return Ok(None);
+                    }
+                    let item = ack.item;
+                    return match self.scheme.optimistic_assemble::<_, D, _, _>(
+                        rng,
+                        &item,
+                        mem::take(pending).into_values(),
+                        acks.values().map(|vote| &vote.attestation),
+                        strategy,
+                    ) {
+                        Ok(certificate) => {
+                            Ok(Some(Activity::Certified(Certificate { item, certificate })))
+                        }
+                        Err(result) => {
+                            *invalid = result.invalid;
+                            for attestation in result.verified {
+                                acks.insert(
+                                    attestation.signer,
+                                    Ack {
+                                        item: item.clone(),
+                                        attestation,
+                                    },
+                                );
+                            }
+                            Ok(self.certify(strategy))
+                        }
+                    };
                 }
                 if !ack.verify(rng, &self.scheme, strategy) {
                     return Err(Error::InvalidAck);
@@ -248,6 +319,7 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
                         })),
                     );
                 }
+                pending.remove(&signer);
                 acks.insert(signer, ack);
                 Ok(self.certify(strategy))
             }
@@ -412,6 +484,72 @@ mod tests {
             vote(&mut c, &f, 2, 1),
             Some(Activity::Diverged(local)) if local == item(0)
         ));
+    }
+
+    #[test]
+    fn optimistic_ack_reports_earlier_invalid_signers_and_retains_valid_votes() {
+        let mut rng = test_rng();
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let scheme = &f.schemes[0];
+        let mut c = aggregator(scheme);
+        assert!(c.local(item(0).digest, &Sequential).is_none());
+
+        let mut submit = |index: usize, ack| {
+            c.optimistic_ack(&mut rng, &f.participants[index], ack, &Sequential)
+                .unwrap()
+        };
+        let mut forged = Ack::sign(&f.schemes[1], item(1)).unwrap();
+        forged.item = item(0);
+        for ack in [forged.clone(), forged] {
+            let (activity, invalid) = submit(1, ack);
+            assert!(activity.is_none());
+            assert!(invalid.is_empty());
+        }
+
+        let valid = Ack::sign(&f.schemes[2], item(0)).unwrap();
+        let (activity, invalid) = submit(2, valid);
+        assert!(activity.is_none());
+        assert_eq!(invalid, [Participant::from_usize(1)]);
+
+        // The corrected vote completes the quorum with the retained vote and our own.
+        let corrected = Ack::sign(&f.schemes[1], item(0)).unwrap();
+        let (activity, invalid) = submit(1, corrected);
+        assert!(invalid.is_empty());
+        let Some(Activity::Certified(proof)) = activity else {
+            panic!("the corrected vote completes the quorum");
+        };
+        assert_eq!(proof.item, item(0));
+        assert!(proof.verify(&mut rng, scheme, &Sequential));
+    }
+
+    #[test]
+    fn optimistic_ack_verifies_dissent_even_with_a_matching_vote_pending() {
+        let mut rng = test_rng();
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let mut c = aggregator(&f.schemes[0]);
+        assert!(c.local(item(0).digest, &Sequential).is_none());
+
+        let mut submit = |index: usize, ack| {
+            c.optimistic_ack(&mut rng, &f.participants[index], ack, &Sequential)
+        };
+        let matching = Ack::sign(&f.schemes[1], item(0)).unwrap();
+        let (activity, invalid) = submit(1, matching).unwrap();
+        assert!(activity.is_none());
+        assert!(invalid.is_empty());
+
+        let dissent = Ack::sign(&f.schemes[1], item(1)).unwrap();
+        let (activity, invalid) = submit(1, dissent).unwrap();
+        assert!(activity.is_none());
+        assert!(invalid.is_empty());
+
+        let mut forged = Ack::sign(&f.schemes[2], item(0)).unwrap();
+        forged.item = item(2);
+        assert!(matches!(submit(2, forged), Err(Error::InvalidAck)));
+
+        let dissent = Ack::sign(&f.schemes[2], item(2)).unwrap();
+        let (activity, invalid) = submit(2, dissent).unwrap();
+        assert!(invalid.is_empty());
+        assert!(matches!(activity, Some(Activity::Diverged(local)) if local == item(0)));
     }
 
     #[test]

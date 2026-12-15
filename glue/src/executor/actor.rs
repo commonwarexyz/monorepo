@@ -754,7 +754,7 @@ where
             recover(&block, proof);
         }
         self.recover = Some(recover);
-        request.response.send_lossy(());
+        request.response.send_lossy(self.store.retained_from());
     }
 
     /// The matched block can be ahead of the applied cursor after a crash. Read it directly

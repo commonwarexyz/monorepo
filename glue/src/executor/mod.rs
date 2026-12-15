@@ -55,13 +55,22 @@
 //!
 //! # Checkpoints
 //!
-//! [`CheckpointDriver`] collects votes for a bounded window of checkpoints. The first
-//! checkpoint covers the first `interval` blocks. Each subsequent checkpoint covers another
-//! `interval` blocks and commits to the earlier blocks through the parent digest.
+//! To enable checkpoints, pass a nonzero block interval to [`Checkpoints::new`]
+//! and start a [`CheckpointDriver`]. For an optional interval, use
+//! `checkpoint_interval.map(|n| Checkpoints::new(chain, n))` and start the
+//! driver only when the result is `Some`.
+//! Use the same interval and signing namespace on every validator. Interval 1
+//! schedules every block. Interval 4 schedules heights 3, 7, 11 and so on,
+//! counting genesis as block 0. The block digest commits to the parent and must
+//! include the state root if the certificate is to authenticate that root.
+//!
+//! The driver collects votes for several scheduled blocks at once. A later
+//! certificate can advance state sync even if an earlier vote missed quorum.
+//! Applications that need historical proofs must arrange their own collection
+//! and retention. A later checkpoint cannot supply a missing signature.
 //!
 //! The executor checks a certificate against the block it executed or installed through state
 //! sync. It syncs the block and proof before [`Checkpoints`] publishes the new checkpoint.
-//! Peers can use a newer proof to catch up even if an earlier checkpoint never certified.
 //! The executor prunes only below both the applied block and the newest matched checkpoint.
 //! For a checkpoint under collection, it halts if a certificate conflicts with local execution
 //! or more than `f` distinct signers disagree with the executed digest. Run one driver per
