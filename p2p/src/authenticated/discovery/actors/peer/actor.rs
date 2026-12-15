@@ -236,8 +236,42 @@ where
                 let mut first_bit_vec_received = false;
                 let mut first_peers_received = false;
                 loop {
-                    // Receive and decode a message from the peer.
+                    // Receive a message from the peer.
                     let msg = conn_receiver.recv().await.map_err(Error::ReceiveFailed)?;
+
+                    // After the greeting, check the quota of a gossip message on its tag, so a
+                    // message over quota is dropped before its body is decoded. Peers and
+                    // NamedPeers share one quota. We skip the quota for the first BitVec and the
+                    // first Peers or NamedPeers message because they are expected immediately
+                    // after the greeting exchange (we send BitVec right after our greeting, and
+                    // they may respond with Peers or NamedPeers).
+                    if pending_greeting.is_none()
+                        && let Some(kind) = types::gossip_kind(&msg, &cfg)
+                    {
+                        let (throttle, counters, first_received) = match kind {
+                            types::GossipKind::BitVec => (
+                                &mut bit_vec_throttle,
+                                &bit_vec_counters,
+                                &mut first_bit_vec_received,
+                            ),
+                            types::GossipKind::Peers => (
+                                &mut peers_throttle,
+                                &peers_counters,
+                                &mut first_peers_received,
+                            ),
+                            types::GossipKind::NamedPeers => (
+                                &mut peers_throttle,
+                                &named_peers_counters,
+                                &mut first_peers_received,
+                            ),
+                        };
+                        if *first_received && !throttle.admit(counters).await {
+                            continue;
+                        }
+                        *first_received = true;
+                    }
+
+                    // Decode the message.
                     let msg = match types::Payload::decode_cfg(msg, &cfg) {
                         Ok(msg) => msg,
                         Err(err) => {
@@ -297,31 +331,14 @@ where
                             return Err(Error::MissingGreeting);
                         }
                         types::Payload::Data(data) => inbox.deliver(data).await?,
-                        // We skip rate limiting for the first BitVec and first Peers or NamedPeers
-                        // message because they are expected immediately after the greeting exchange
-                        // (we send BitVec right after our greeting, and they may respond with Peers
-                        // or NamedPeers).
+                        // The loop checks the quota of the gossip messages below before the decode
                         types::Payload::BitVec(bit_vec) => {
-                            // Drop a BitVec message that is over quota
-                            if first_bit_vec_received
-                                && !bit_vec_throttle.admit(&bit_vec_counters).await
-                            {
-                                continue;
-                            }
-                            first_bit_vec_received = true;
                             bit_vec_counters.received.inc();
 
                             // Gather useful peers
                             tracker.bit_vec(peer.clone(), id, bit_vec);
                         }
                         types::Payload::Peers(peers) => {
-                            // Drop a message that is over the quota that Peers and NamedPeers
-                            // share, before its records are verified
-                            if first_peers_received && !peers_throttle.admit(&peers_counters).await
-                            {
-                                continue;
-                            }
-                            first_peers_received = true;
                             peers_counters.received.inc();
 
                             // Verify each info under the key its name is
@@ -333,14 +350,6 @@ where
                             tracker.keyed(peers);
                         }
                         types::Payload::NamedPeers(peers) => {
-                            // Drop a message that is over the quota that Peers and NamedPeers
-                            // share, before its records are verified
-                            if first_peers_received
-                                && !peers_throttle.admit(&named_peers_counters).await
-                            {
-                                continue;
-                            }
-                            first_peers_received = true;
                             named_peers_counters.received.inc();
 
                             // Verify each record under the suite the set of the message
@@ -1970,6 +1979,72 @@ mod tests {
             let label = metrics::Message::new_named_peers(&remote_pk);
             assert_eq!(received.get(&label).map(|c| c.get()), Some(3));
             assert_eq!(rate_limited.get(&label).map(|c| c.get()), Some(2));
+        });
+    }
+
+    /// Checks that a `NamedPeers` frame with a valid tag and a malformed body is dropped without
+    /// a decode when it is over quota, and closes the connection when it is within quota. Only a
+    /// frame that decodes is counted as received.
+    #[rstest]
+    #[case::within_quota(false)]
+    #[case::over_quota(true)]
+    fn test_malformed_named_peers(#[case] over_quota: bool) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            let local = PrivateKey::from_seed(2);
+            let cfg = default_peer_config(context.child("config"), local.clone(), 10);
+            let received = cfg.received_messages.clone();
+            let rate_limited = cfg.rate_limited.clone();
+            let mut channels = create_channels(context.child("channels"));
+            let (_sender, mut receiver) =
+                channels.register(0, Quota::per_second(NZU32!(1)), context.child("channel"));
+            let (mut remote, (_actor, _known, _tracker, handle)) =
+                greeted_with(&context, cfg, channels, local).await;
+
+            // Set 0 is not tracked, so a valid message for it is skipped. The first message is
+            // not limited and the second takes the only cell of the period.
+            let named_peers = types::Payload::NamedPeers(types::NamedPeers {
+                index: 0,
+                named: Vec::new(),
+            });
+            let admitted = if over_quota { 2 } else { 0 };
+            for _ in 0..admitted {
+                send(&mut remote, named_peers.clone()).await;
+            }
+
+            // The tag of the frame is valid and its body is missing.
+            let malformed = named_peers.encode().slice(..1);
+            remote.0.send(malformed).await.expect("send failed");
+            let remote_pk = PrivateKey::from_seed(1).public_key();
+            let label = metrics::Message::new_named_peers(&remote_pk);
+            let invalid = metrics::Message::new_invalid(&remote_pk);
+            if !over_quota {
+                let result = handle.await.unwrap();
+                assert!(
+                    matches!(result, Err(Error::DecodeFailed(_))),
+                    "Expected DecodeFailed error, got: {result:?}"
+                );
+                assert_eq!(received.get(&label).map(|c| c.get()), Some(0));
+                assert_eq!(received.get(&invalid).map(|c| c.get()), Some(1));
+                return;
+            }
+
+            // The connection stays open and delivers the data behind the frame.
+            let data = Data {
+                channel: 0,
+                message: IoBuf::from(b"data"),
+            };
+            send(&mut remote, types::Payload::Data(data)).await;
+            select! {
+                result = receiver.recv() => {
+                    result.unwrap();
+                },
+                _ = context.sleep(Duration::from_secs(1)) => {
+                    panic!("the data was not delivered at once");
+                },
+            }
+            assert_eq!(received.get(&label).map(|c| c.get()), Some(3));
+            assert_eq!(rate_limited.get(&label).map(|c| c.get()), Some(1));
+            assert_eq!(received.get(&invalid).map(|c| c.get()), Some(0));
         });
     }
 

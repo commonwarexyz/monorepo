@@ -56,6 +56,31 @@ const NAMED_PEERS_PREFIX: u8 = 4;
 /// Prefix byte used to identify a [Payload] with variant NamedGreeting.
 const NAMED_GREETING_PREFIX: u8 = 5;
 
+/// Kind of a gossip [Payload] that the receiver rate limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GossipKind {
+    /// [Payload::BitVec].
+    BitVec,
+    /// [Payload::Peers].
+    Peers,
+    /// [Payload::NamedPeers].
+    NamedPeers,
+}
+
+/// Returns the kind of the gossip [Payload] that `frame` encodes, read from its tag. Does not
+/// consume `frame` or check its body.
+///
+/// Returns `None` for an empty frame, for a tag of any other variant or of no variant, and for
+/// `Peers` when `cfg` has no `keyed` configuration, as [Payload::read_cfg] rejects it then.
+pub(crate) fn gossip_kind<R>(frame: &impl Buf, cfg: &PayloadConfig<R>) -> Option<GossipKind> {
+    match *frame.chunk().first()? {
+        BIT_VEC_PREFIX => Some(GossipKind::BitVec),
+        PEERS_PREFIX if cfg.keyed.is_some() => Some(GossipKind::Peers),
+        NAMED_PEERS_PREFIX => Some(GossipKind::NamedPeers),
+        _ => None,
+    }
+}
+
 // Use chunk size of 1 to minimize encoded size.
 type BitMap = commonware_utils::bitmap::BitMap<1>;
 
@@ -1152,7 +1177,7 @@ mod tests {
     };
     use commonware_cryptography_ml_dsa as ml_dsa;
     use commonware_math::algebra::Random;
-    use commonware_runtime::{Clock, IoBuf, Runner, deterministic};
+    use commonware_runtime::{Clock, IoBuf, IoBufs, Runner, deterministic};
     use commonware_stream::{
         SakeCups, SakeCupsSuite, Upgrader as _,
         cups::{self, Cups},
@@ -1374,6 +1399,63 @@ mod tests {
         let invalid_payload = [6, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
         let result = Payload::<PublicKey, Signature>::decode_cfg(Copying(&invalid_payload), &cfg);
         assert!(result.is_err());
+    }
+
+    /// Checks that [gossip_kind] agrees with the decoder on every variant, with and without a
+    /// `keyed` configuration, and finds no kind in an empty frame or an unknown tag.
+    #[test]
+    fn test_gossip_kind_agrees_with_decode() {
+        let mut rng = test_rng();
+        let keyed = PayloadConfig {
+            max_bit_vec: 1024,
+            max_peers: 10,
+            max_data_length: 100,
+            max_signature_size: Signature::SIZE,
+            keyed: Some(()),
+        };
+        let unkeyed = PayloadConfig {
+            keyed: None,
+            ..keyed
+        };
+        let payloads = [
+            Payload::<PublicKey, Signature>::Data(Data {
+                channel: 0,
+                message: IoBuf::from(b"data"),
+            }),
+            Payload::Greeting(signed_peer_info(&mut rng)),
+            Payload::BitVec(BitVec {
+                index: 0,
+                bits: BitMap::ones(10),
+            }),
+            Payload::Peers(vec![signed_peer_info(&mut rng)]),
+            Payload::NamedPeers(NamedPeers {
+                index: 0,
+                named: vec![signed_named_peer_info(&mut rng, 1)],
+            }),
+            Payload::NamedGreeting(signed_named_peer_info(&mut rng, 1)),
+        ];
+        for payload in payloads {
+            // The tag is alone in the first chunk of the frame.
+            let encoded = payload.encode();
+            let frame = IoBufs::from([
+                IoBuf::from(encoded.slice(..1)),
+                IoBuf::from(encoded.slice(1..)),
+            ]);
+            for cfg in [&keyed, &unkeyed] {
+                let decoded = Payload::<PublicKey, Signature>::decode_cfg(frame.clone(), cfg);
+                let expected = match decoded {
+                    Ok(Payload::BitVec(_)) => Some(GossipKind::BitVec),
+                    Ok(Payload::Peers(_)) => Some(GossipKind::Peers),
+                    Ok(Payload::NamedPeers(_)) => Some(GossipKind::NamedPeers),
+                    _ => None,
+                };
+                assert_eq!(gossip_kind(&frame, cfg), expected);
+            }
+        }
+
+        // An empty frame and an unknown tag have no kind.
+        assert_eq!(gossip_kind(&IoBufs::default(), &keyed), None);
+        assert_eq!(gossip_kind(&IoBufs::from(vec![6u8]), &keyed), None);
     }
 
     #[test]
