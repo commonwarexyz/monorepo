@@ -648,12 +648,6 @@ impl<S: Signer, K: Kem> Mode for Pair<S, K> {
 
 /// A namespace for application signatures made with [Sake]. The empty namespace is
 /// reserved for handshake transcript summaries.
-///
-/// ```
-/// use commonware_stream::sake::Namespace;
-///
-/// const GOSSIP: Namespace<'_> = Namespace::new(b"gossip").unwrap();
-/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct Namespace<'a>(&'a [u8]);
 

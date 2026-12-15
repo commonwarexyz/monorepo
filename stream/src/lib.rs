@@ -9,6 +9,35 @@
     html_favicon_url = "https://commonware.xyz/favicon.ico"
 )]
 
+/// Creates a [SAKE signing namespace](struct@crate::sake::Namespace) from a constant byte slice.
+/// An empty slice fails to compile. For runtime input, use [`sake::Namespace::new`].
+///
+/// ```
+/// use commonware_stream::sake::Namespace;
+///
+/// const GOSSIP: Namespace<'_> = Namespace!(b"gossip");
+/// assert_eq!(GOSSIP.get(), b"gossip");
+/// ```
+///
+/// ```compile_fail,E0080
+/// use commonware_stream::sake::Namespace;
+///
+/// let _ = Namespace!(b"");
+/// ```
+#[cfg(not(any(
+    commonware_stability_BETA,
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON,
+    commonware_stability_RESERVED
+)))] // ALPHA
+#[macro_export]
+macro_rules! Namespace {
+    ($bytes:expr) => {
+        const { $crate::sake::Namespace::new($bytes).expect("namespace must not be empty") }
+    };
+}
+
 commonware_macros::stability_scope!(BETA {
     use commonware_cryptography::{Cipher, Kem, PublicKey, transcript::Transcript};
     use commonware_utils::Array;
