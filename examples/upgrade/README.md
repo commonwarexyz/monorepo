@@ -39,11 +39,14 @@ configured for every entry it will use (`Keys` and `Entries` in `src/keys.rs`).
 
 ## Certificates
 
-Two `marshal` actors (`standard` and `coding`), each backed by `impl_certificate_indexed!`, hold
-the certificates of all eras. At `A`, the node waits for the standard marshal to record the last
-standard block as processed. It starts the coding marshal with `Start::Anchor` derived from
-that block, then names epoch `A`. On restart it derives the same anchor from standard storage
-and resumes at the coding marshal's durable position.
+The standard and coding marshals share one indexed verifier type. Each has its own
+epoch schedule and certificate archive. If standard has only a threshold BLS group key,
+[separate verifier types](src/types.rs) let coding keep access to its committees' rosters.
+
+At `A`, the node waits for the standard marshal to record the last standard block as processed.
+It starts the coding marshal with `Start::Anchor` derived from that block, then names epoch `A`.
+On restart it derives the same anchor from standard storage and resumes at the coding marshal's
+durable position.
 
 The hash of a block changes with the marshal. The standard marshal's blocks are hashed with
 SHA-256 and the coding marshal's with BLAKE3. The anchor at `A` carries the SHA-256 digest of the
