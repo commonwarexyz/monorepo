@@ -1345,6 +1345,15 @@ where
         self.journal.prefetch(&positions[first..])
     }
 
+    fn prefetch_dense(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, H, S> {
+        let start = self.bounds().start;
+        let first = positions.partition_point(|&position| position < start);
+        self.journal.prefetch_dense(&positions[first..])
+    }
+
     async fn replay(
         &self,
         range: Range<u64>,

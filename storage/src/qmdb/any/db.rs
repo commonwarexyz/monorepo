@@ -436,8 +436,9 @@ where
     }
 
     /// Return a future that reads the first `candidates` operations at or above `floor` that this
-    /// database counts as active into the page cache, so a later batch can raise the floor without
-    /// storage I/O. A `floor` below the inactivity floor reads from the inactivity floor.
+    /// database counts as active, and possibly the inactive operations between them, into the page
+    /// cache, so a later batch can raise the floor without storage I/O. A `floor` below the
+    /// inactivity floor reads from the inactivity floor.
     ///
     /// A batch raises the floor by reading active operations in location order from the floor of
     /// the state it builds on, which `floor` should be, up to the `entries` of its policy's
@@ -460,7 +461,7 @@ where
             &mut locations,
         );
         let positions: Vec<u64> = locations.iter().map(|loc| **loc).collect();
-        self.log.prefetch(&positions)
+        self.log.prefetch_dense(&positions)
     }
 
     /// Like [`Self::get_many`] but maps each matched update through `map`, which takes the
