@@ -600,6 +600,7 @@ commonware_macros::stability_scope!(BETA {
         /// # Panics
         ///
         /// Panics if `min_width > width` or `width * stride > isize::MAX`.
+        #[inline]
         pub const fn new(stride: usize, width: NonZeroUsize, min_width: NonZeroUsize) -> Self {
             assert!(min_width.get() <= width.get(), "min_width exceeds width");
             assert!(

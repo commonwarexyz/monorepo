@@ -202,6 +202,7 @@ pub(super) fn hash_x16(messages: [&[u8]; X16_LANES]) -> Option<[Digest; X16_LANE
 /// 0x80 byte, and its length in bits as a big-endian `u64`, rounded up to whole
 /// blocks. `None` if that length is not representable.
 #[cfg(target_arch = "x86_64")]
+#[inline]
 fn padded_len(len: usize) -> Option<usize> {
     len.checked_add(9)?
         .div_ceil(BLOCK_LENGTH)
@@ -254,6 +255,7 @@ pub(super) fn strided_pair_layout(len: usize) -> Option<StridedLayout> {
 /// Return whether this is an AMD family 19h processor (Zen 3 and Zen 4). Those
 /// with AVX-512 execute 512-bit instructions as two 256-bit halves.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[inline]
 fn splits_512_bit_ops() -> bool {
     static SPLITS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SPLITS.get_or_init(|| {
