@@ -72,6 +72,18 @@ pub fn fuzz_marshal_live(input: &[u8]) {
     super::marshal::live::exercise(input);
 }
 
+/// Follow competing signed payment cuts through successor selection and crash recovery.
+#[cfg(feature = "fuzz")]
+pub fn fuzz_epochs(input: &[u8]) {
+    super::epoch::fuzz::payments::exercise(input);
+}
+
+/// Carry unplaced ordinary blocks through live committee and signature suite changes.
+#[cfg(feature = "fuzz")]
+pub fn fuzz_epochs_live(input: &[u8]) {
+    super::epoch::fuzz::live::exercise(input);
+}
+
 /// Checks indexed delivery from honest engines under a split validator and restart.
 #[cfg(feature = "fuzz")]
 pub fn fuzz_delivery(input: &[u8]) {
