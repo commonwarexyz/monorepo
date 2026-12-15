@@ -14,6 +14,7 @@ use thiserror::Error;
 
 pub mod immutable;
 pub mod prunable;
+mod view;
 
 #[cfg(all(test, feature = "arbitrary"))]
 mod conformance;

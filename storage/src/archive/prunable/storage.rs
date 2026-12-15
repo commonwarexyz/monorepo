@@ -1,16 +1,21 @@
 use super::{Config, Translator};
 use crate::{
     Context, SyncCompletion,
-    archive::{Error, Identifier},
+    archive::{
+        Error, Identifier,
+        view::{Latest, Publisher},
+    },
     journal::{
         durability::join_syncs,
         segmented::{
             PrunedPrefix,
             oversized::{
-                Config as OversizedConfig, Oversized, Record as OversizedRecord, wait_for_batch,
+                Config as OversizedConfig, Oversized, Record as OversizedRecord, SectionReader,
+                wait_for_batch,
             },
         },
     },
+    radix::Map,
     rmap::RMap,
 };
 use commonware_codec::{Buf, CodecShared, FixedSize, Read, ReadExt, Write};
@@ -19,7 +24,10 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, Gauge, GaugeExt, MetricsExt as _},
 };
 use commonware_utils::{Array, handles::Table};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tracing::debug;
 
 /// Index entry for the archive.
@@ -107,33 +115,65 @@ where
 
 /// First journal position of each live index, by offset from the section's start.
 ///
-/// The vector spans every offset up to the highest one stored, so a section costs `8` bytes
-/// per index from its start to its highest stored index whether or not the indices between are
-/// stored. Records arrive in order in the common case, which keeps that proportional to the
-/// records themselves.
+/// Positions are held in chunks of [CHUNK] consecutive offsets. A chunk exists once the first
+/// of its offsets is stored. The chunk that received the latest position is the tail, which is
+/// written in place. The other chunks are parked.
+///
+/// ```text
+/// offset:   0 ........ 63   64 ....... 127   128 ...... 191   192 ...... 255
+/// chunk:   [ 0 parked    ] [ 1 parked     ]   (none stored)  [ 3 tail       ]
+/// ```
+///
+/// A section costs `8` bytes per offset of every chunk it holds, whether or not each of those
+/// offsets is stored. Records arrive in order in the common case, which keeps that proportional
+/// to the records themselves and makes storing a position a write into the tail.
+///
+/// A clone copies the tail and shares every parked chunk, so its cost does not depend on the
+/// number of positions held. Neither copy observes what the other stores or removes afterwards.
+#[derive(Clone)]
 pub(super) struct Positions {
-    positions: Vec<u64>,
+    /// Parked chunks by offset divided by [CHUNK]. The entry for `tail_chunk`, if any, is stale.
+    parked: Map<Arc<Chunk>>,
+    /// The chunk that received the latest position. Boxed so that moving a section does not
+    /// move its positions.
+    tail: Box<Chunk>,
+    /// Offset of the tail's first position divided by [CHUNK].
+    tail_chunk: u64,
     present: u64,
 }
+
+/// Offsets covered by one chunk of [Positions].
+const CHUNK: u64 = 64;
+
+/// Positions of [CHUNK] consecutive offsets.
+type Chunk = [u64; CHUNK as usize];
 
 /// Marks an absent offset in [Positions].
 const NONE: u64 = u64::MAX;
 
 impl Positions {
-    pub(super) const fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
-            positions: Vec::new(),
+            parked: Map::new(),
+            tail: Box::new([NONE; CHUNK as usize]),
+            tail_chunk: 0,
             present: 0,
+        }
+    }
+
+    /// The tail is authoritative even if the map still holds an older copy.
+    fn chunk(&self, chunk: u64) -> Option<&Chunk> {
+        if chunk == self.tail_chunk {
+            Some(&self.tail)
+        } else {
+            self.parked.get(chunk).map(Arc::as_ref)
         }
     }
 
     /// Returns the first position of `offset`, if present.
     pub(super) fn get(&self, offset: u64) -> Option<u64> {
-        usize::try_from(offset)
-            .ok()
-            .and_then(|offset| self.positions.get(offset))
-            .copied()
-            .filter(|position| *position != NONE)
+        let position = self.chunk(offset / CHUNK)?[(offset % CHUNK) as usize];
+        (position != NONE).then_some(position)
     }
 
     /// Returns the number of offsets present.
@@ -141,25 +181,49 @@ impl Positions {
         self.present
     }
 
-    fn remove(&mut self, offset: u64) -> u64 {
-        let position = std::mem::replace(&mut self.positions[offset as usize], NONE);
+    /// Clears the position of `offset`, which must be present, and returns it.
+    pub(super) fn remove(&mut self, offset: u64) -> u64 {
+        let (chunk, slot) = (offset / CHUNK, (offset % CHUNK) as usize);
+        let position = if chunk == self.tail_chunk {
+            std::mem::replace(&mut self.tail[slot], NONE)
+        } else {
+            let parked = self
+                .parked
+                .get_or_insert_with(chunk, || panic!("every live index has a chunk"));
+            std::mem::replace(&mut Arc::make_mut(parked)[slot], NONE)
+        };
         assert_ne!(position, NONE, "each live index must have a position");
         self.present -= 1;
+
+        // A parked copy of the tail can predate a removal. Discard all such copies
+        // before an empty section starts accepting positions again.
+        if self.present == 0 {
+            self.parked = Map::new();
+        }
         position
     }
 
     /// Records `position` as the first for `offset`, returning false if `offset` already has one.
     pub(super) fn insert(&mut self, offset: u64, position: u64) -> bool {
-        let offset =
-            usize::try_from(offset).expect("section offset must not exceed the address space");
-        if offset >= self.positions.len() {
-            self.positions.resize(offset + 1, NONE);
-        }
-        let slot = &mut self.positions[offset];
-        if *slot != NONE {
+        // A duplicate must leave the current tail in place.
+        let (chunk, slot) = (offset / CHUNK, (offset % CHUNK) as usize);
+        let incoming = self.chunk(chunk);
+        if incoming.is_some_and(|positions| positions[slot] != NONE) {
             return false;
         }
-        *slot = position;
+
+        // Load the incoming chunk before changing the map. Even an empty outgoing
+        // tail can replace a stale copy left behind by a partial prune.
+        if chunk != self.tail_chunk {
+            let outgoing = (self.present != 0).then(|| Arc::new(*self.tail));
+            *self.tail = incoming.map_or([NONE; CHUNK as usize], |positions| *positions);
+            if let Some(outgoing) = outgoing {
+                self.parked.insert(self.tail_chunk, outgoing);
+            }
+            self.tail_chunk = chunk;
+        }
+
+        self.tail[slot] = position;
         self.present += 1;
         true
     }
@@ -298,6 +362,33 @@ fn rehash<'a, T: Translator>(
     }
 }
 
+/// Flushed state of one retained section, as readers see it.
+struct SectionView<E: Context, K: Array, V: CodecShared> {
+    /// First journal position of each index flushed when the view was built.
+    positions: Positions,
+    /// Index entries and values flushed when the view was built.
+    records: SectionReader<E::Blob, Record<K>, V>,
+}
+
+/// What readers see of the archive.
+struct View<E: Context, K: Array, V: CodecShared> {
+    /// First index a prune left readable. The first retained section can hold flushed
+    /// records below it.
+    oldest_allowed: u64,
+    /// Flushed state of every retained section, by its start index divided by the section
+    /// size.
+    sections: Map<Arc<SectionView<E, K, V>>>,
+}
+
+impl<E: Context, K: Array, V: CodecShared> Clone for View<E, K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            oldest_allowed: self.oldest_allowed,
+            sections: self.sections.clone(),
+        }
+    }
+}
+
 /// The archive's state, boxed so the public [Archive] handle stays pointer-sized.
 struct Inner<T: Translator, E: Context, K: Array, V: CodecShared> {
     items_per_section: u64,
@@ -311,9 +402,7 @@ struct Inner<T: Translator, E: Context, K: Array, V: CodecShared> {
     /// Data batches that a later sync must still cover.
     outstanding: Vec<SyncCompletion>,
 
-    /// First allowed index, including when its section still contains older records.
-    oldest_allowed: u64,
-    /// Retired journal positions in the section containing `oldest_allowed`.
+    /// Retired journal positions in the section containing the view's prune floor.
     pruned: PrunedPrefix,
 
     /// Translates keys and hashes their translated form for `keys`.
@@ -334,6 +423,9 @@ struct Inner<T: Translator, E: Context, K: Array, V: CodecShared> {
 
     /// Number of indices with at least one live record.
     items: u64,
+
+    /// The view readers load, rebuilt at each flush and prune.
+    publisher: Publisher<View<E, K, V>>,
 
     // Metrics
     items_tracked: Gauge,
@@ -421,8 +513,10 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
         }
         let oversized = replay.finish().await?;
 
-        // Index every record by key in a table sized once for all of them.
+        // Index each record by key and capture each recovered section for readers.
+        // The final record count lets us size the key table once.
         let mut keys = Table::with_capacity(records);
+        let mut view = Map::new();
         for (slot, section) in sections.iter() {
             for (position, translated) in section.keys.iter().enumerate() {
                 keys.insert(
@@ -431,7 +525,15 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
                     rehash(&translator, &sections),
                 );
             }
+            view.insert(
+                section.start / items_per_section,
+                Self::view_of(&oversized, section),
+            );
         }
+        let publisher = Publisher::new(View {
+            oldest_allowed: 0,
+            sections: view,
+        });
         debug!("archive initialized");
 
         // Initialize metrics
@@ -454,7 +556,6 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
             oversized,
             pending: BTreeSet::new(),
             outstanding: Vec::new(),
-            oldest_allowed: 0,
             pruned: PrunedPrefix::default(),
             translator,
             keys,
@@ -462,6 +563,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
             extra_indices,
             intervals,
             items,
+            publisher,
             items_tracked,
             keys_tracked,
             indices_pruned,
@@ -470,6 +572,36 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
             has,
             syncs,
         })
+    }
+
+    /// Returns what readers see of `section`, which must hold nothing unflushed.
+    fn view_of(
+        oversized: &Oversized<E, Record<K>, V>,
+        section: &Section<T::Key>,
+    ) -> Arc<SectionView<E, K, V>> {
+        Arc::new(SectionView {
+            positions: section.positions.clone(),
+            records: oversized
+                .capture(section.start)
+                .expect("a retained section with nothing unflushed must be capturable"),
+        })
+    }
+
+    /// Rebuild what readers see of each of `sections`, which must hold nothing unflushed, and
+    /// hand the result to readers.
+    fn publish(&mut self, sections: &BTreeSet<u64>) {
+        for &start in sections {
+            let section = self
+                .sections
+                .get(start)
+                .expect("a written section must be retained");
+            let view = Self::view_of(&self.oversized, section);
+            self.publisher
+                .view()
+                .sections
+                .insert(start / self.items_per_section, view);
+        }
+        self.publisher.publish();
     }
 
     async fn get_index(&self, index: u64) -> Result<Option<V>, Error> {
@@ -550,7 +682,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
         skip_if_index_exists: bool,
     ) -> Result<Box<Self>, Error> {
         // A put below the prune floor is satisfied without storing
-        let oldest_allowed = self.oldest_allowed;
+        let oldest_allowed = self.publisher.view().oldest_allowed;
         if index < oldest_allowed {
             debug!(index, oldest_allowed, "ignoring put below prune floor");
             return Ok(self);
@@ -599,13 +731,14 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
     /// See [Archive::prune].
     async fn prune(mut self: Box<Self>, min: u64) -> Result<Box<Self>, Error> {
         // Compare indices before rounding so the boundary can advance within a section.
-        if min <= self.oldest_allowed {
+        let oldest_allowed = self.publisher.view().oldest_allowed;
+        if min <= oldest_allowed {
             return Ok(self);
         }
 
         // Only crossing a section boundary releases index records, values and recovery markers.
         let start = self.section(min);
-        let previous = self.section(self.oldest_allowed);
+        let previous = self.section(oldest_allowed);
         debug!(min, "pruning archive");
         let mut removed = 0;
         if start > previous {
@@ -638,6 +771,10 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
                 removed += section.positions.len();
             }
             self.pruned = PrunedPrefix::default();
+            self.publisher
+                .view()
+                .sections
+                .remove_below(start / self.items_per_section);
         }
 
         // Visit only newly hidden indices. Each index can own several journal positions.
@@ -671,9 +808,10 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
             self.oversized.prune_prefix(start, self.pruned.end())?;
         }
 
-        // Publish the same boundary to range queries and subsequent puts.
+        // Advance the logical floor even when the section is still live.
         self.intervals.remove(0, min - 1);
-        self.oldest_allowed = min;
+        self.publisher.view().oldest_allowed = min;
+        self.publisher.publish();
 
         // Count each hidden index once, even when it had several key handles.
         self.items -= removed;
@@ -724,12 +862,14 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
             return Ok((self, Err(err)));
         }
 
-        // An ended marker leaves later writes buffered until shutdown.
+        // An ended marker leaves the pending writes buffered. Publish only sections
+        // for which the journal submitted a data batch.
         let submitted;
         (self.oversized, submitted) = self.oversized.start_sync_tracked(&self.pending).await?;
         if let Some(batch) = submitted {
-            self.syncs.inc_by(self.pending.len() as u64);
-            self.pending.clear();
+            let dirty = std::mem::take(&mut self.pending);
+            self.syncs.inc_by(dirty.len() as u64);
+            self.publish(&dirty);
             self.outstanding.push(batch);
         }
 
@@ -861,6 +1001,90 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
         self.0 = self.0.prune(min).await?;
         Ok(self)
     }
+
+    /// Returns a handle that reads the archive by index while its owner keeps writing.
+    ///
+    /// The handle is `Send + Sync + 'static`, so any task can hold it.
+    pub fn reader(&self) -> Reader<E, K, V>
+    where
+        V: 'static,
+    {
+        Reader {
+            latest: self.0.publisher.latest(),
+            items_per_section: self.0.items_per_section,
+        }
+    }
+}
+
+/// Reads an [Archive] by index while its owner keeps writing.
+///
+/// A reader sees the most recent flush, subject to subsequent prunes.
+///
+/// ```text
+/// archive:  put(7) ........ start_sync ........ prune(past 7) ........ drop
+/// reader:      get(7): miss      get(7): value          get(7): miss     get(7): miss
+/// ```
+///
+/// - A value is readable once the [start_sync](crate::archive::Archive::start_sync) or
+///   [sync](crate::archive::Archive::sync) that flushed it returns. A `start_sync` can return
+///   before the value is durable, so a reader can return a value that a crash loses.
+/// - A read that began before a prune may still return a value the prune removed. A read that
+///   begins after the prune returned misses it.
+/// - After the archive drops, new reads miss. Reads in flight can finish on their loaded
+///   views. Finish or cancel them before reopening the archive so their blobs can close.
+///
+/// Reads release the view lock before I/O. An archive lookup and a reader that need the
+/// same cold index page can share its fetch. Clone a reader to share it.
+pub struct Reader<E: Context, K: Array, V: CodecShared> {
+    latest: Latest<View<E, K, V>>,
+    items_per_section: u64,
+}
+
+impl<E: Context, K: Array, V: CodecShared> Clone for Reader<E, K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            latest: self.latest.clone(),
+            items_per_section: self.items_per_section,
+        }
+    }
+}
+
+impl<E: Context, K: Array, V: CodecShared> Reader<E, K, V> {
+    /// Returns the section of `view` that holds `index` with the first journal position of
+    /// `index`, if the view holds it.
+    fn locate<'a>(
+        &self,
+        view: &'a View<E, K, V>,
+        index: u64,
+    ) -> Option<(&'a SectionView<E, K, V>, u64)> {
+        if index < view.oldest_allowed {
+            return None;
+        }
+        let section = view.sections.get(index / self.items_per_section)?.as_ref();
+        let position = section.positions.get(index % self.items_per_section)?;
+        Some((section, position))
+    }
+
+    /// Retrieve the value stored at `index`, or `None` if the reader does not see one.
+    ///
+    /// If several values are stored at `index`, the first stored is returned.
+    pub async fn get(&self, index: u64) -> Result<Option<V>, Error> {
+        // Hold the loaded view until the read ends.
+        let Some(view) = self.latest.load() else {
+            return Ok(None);
+        };
+        let Some((section, position)) = self.locate(&view, index) else {
+            return Ok(None);
+        };
+        Ok(Some(section.records.get(position).await?))
+    }
+
+    /// Check whether the reader sees a value stored at `index`.
+    pub fn has(&self, index: u64) -> bool {
+        self.latest
+            .load()
+            .is_some_and(|view| self.locate(&view, index).is_some())
+    }
 }
 
 impl<T: Translator, E: Context, K: Array, V: CodecShared> crate::archive::Archive
@@ -971,7 +1195,7 @@ mod conformance {
 
 #[cfg(test)]
 mod tests {
-    use super::{Archive, Identifier, Record};
+    use super::{Archive, CHUNK, Identifier, Positions, Record};
     use crate::{
         archive::{
             Archive as _, MultiArchive as _,
@@ -985,6 +1209,32 @@ mod tests {
         Runner, Supervisor as _, buffer::paged::CacheRef, deterministic, mocks::RecordingContext,
     };
     use commonware_utils::{NZU16, NZU64, NZUsize, sequence::FixedBytes};
+    use std::sync::Arc;
+
+    /// A partial prune copies a shared chunk only on its first change.
+    #[test]
+    fn partial_prune_detaches_a_parked_chunk_once() {
+        // Move the tail to a second chunk and publish the first.
+        let mut positions = Positions::new();
+        for offset in 0..=CHUNK {
+            assert!(positions.insert(offset, offset));
+        }
+        let published = positions.clone();
+        let chunk = |p: &Positions| Arc::as_ptr(p.parked.get(0).unwrap());
+        assert_eq!(chunk(&published), chunk(&positions));
+
+        // The first removal detaches the chunk. Later removals can reuse it.
+        assert_eq!(positions.remove(0), 0);
+        let private = chunk(&positions);
+        assert_ne!(private, chunk(&published));
+        for offset in 1..CHUNK {
+            assert_eq!(positions.remove(offset), offset);
+            assert_eq!(chunk(&positions), private);
+            assert_eq!(published.get(offset), Some(offset));
+        }
+        assert_eq!(published.get(0), Some(0));
+        assert_eq!(positions.get(CHUNK), Some(CHUNK));
+    }
 
     #[test_traced]
     fn test_prune_out_of_order_index_pages() {

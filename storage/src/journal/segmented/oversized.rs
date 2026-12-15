@@ -49,11 +49,12 @@
 //! value-verified in order, and the first invalid value truncates the section's remainder. Markers
 //! trail proven syncs, publishing once a section is durable and idle (or on an empty flush).
 
-#[commonware_macros::stability(ALPHA)]
-use super::glob::Reader;
 use super::{
-    fixed::{Config as FixedConfig, Journal as FixedJournal, Recovery as FixedRecovery},
-    glob::{Config as GlobConfig, Glob, Recovery as GlobRecovery},
+    fixed::{
+        Config as FixedConfig, Journal as FixedJournal, Reader as FixedReader,
+        Recovery as FixedRecovery,
+    },
+    glob::{Config as GlobConfig, Glob, Reader, Recovery as GlobRecovery},
 };
 use crate::{
     Context, SyncCompletion,
@@ -64,7 +65,7 @@ use crate::{
     metadata::{Config as MetadataConfig, Error as MetadataError, Metadata},
 };
 use commonware_codec::{Codec, CodecFixedShared, CodecShared};
-use commonware_runtime::{Error as RError, Handle, ReadOptions, poll_once};
+use commonware_runtime::{Blob, Error as RError, Handle, ReadOptions, poll_once};
 use commonware_utils::sequence::U64 as SectionKey;
 use futures::{FutureExt as _, future::try_join};
 use std::{
@@ -246,6 +247,24 @@ impl Validation {
             truncations: Vec::new(),
             failed: false,
         }
+    }
+}
+
+/// An owned view of a fixed prefix of a section's index entries and the values they locate.
+///
+/// Appends do not extend the view. Dropping the journal or pruning the section does not
+/// invalidate it, so the section's blobs stay open until the view drops.
+pub(crate) struct SectionReader<B: Blob, I, V: Codec> {
+    index: FixedReader<B, I>,
+    values: Reader<B, V>,
+}
+
+impl<B: Blob, I: Record, V: CodecShared> SectionReader<B, I, V> {
+    /// Read the value of the entry at `position`, or fail with [Error::ItemOutOfRange] past
+    /// the view.
+    pub(crate) async fn get(&self, position: u64) -> Result<V, Error> {
+        let (offset, size) = self.index.get(position).await?.value_location();
+        self.values.get(offset, size).await
     }
 }
 
@@ -737,6 +756,30 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         Ok((journal, handle, reader?))
     }
 
+    /// Capture an owned reader of the entries and values currently appended to `section`
+    /// without I/O.
+    ///
+    /// Returns [Error::SectionNotFlushed] if any values or complete index pages
+    /// are still buffered. The reader copies any partial index page.
+    /// See [SectionReader] for the captured bounds and lifetime.
+    pub(crate) fn capture(&self, section: u64) -> Result<SectionReader<E::Blob, I, V>, Error> {
+        Ok(SectionReader {
+            index: self.index.capture(section)?,
+            values: self.values.capture(section)?,
+        })
+    }
+
+    /// Capture an owned reader of the values currently appended to `section` without I/O, as
+    /// [Self::capture] does for the whole section.
+    pub(crate) fn capture_values(&self, section: u64) -> Result<Reader<E::Blob, V>, Error> {
+        self.values.capture(section)
+    }
+
+    /// Returns the sections that hold values.
+    pub(crate) fn value_sections(&self) -> impl Iterator<Item = u64> + '_ {
+        self.values.sections()
+    }
+
     /// Surface a completed marker failure when a data error prevents submission.
     /// If shutdown interrupted the marker, report the data error.
     pub(crate) fn check_marker_on_data_error(&mut self) -> Result<(), Error> {
@@ -1158,8 +1201,8 @@ mod tests {
     use commonware_cryptography::Crc32;
     use commonware_macros::test_traced;
     use commonware_runtime::{
-        Blob as _, BufMut, Clock as _, Error as RError, ReadOptions, Runner, Spawner as _,
-        Storage as _, Supervisor as _, WriteOptions,
+        BufMut, Clock as _, Error as RError, ReadOptions, Runner, Spawner as _, Storage as _,
+        Supervisor as _, WriteOptions,
         buffer::paged::{CHECKSUM_SIZE, CacheRef, corrupt_page},
         deterministic::{self, FaultConfig, PartialWriteMode, WriteConfig},
         mocks::{
