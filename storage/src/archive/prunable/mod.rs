@@ -1736,7 +1736,7 @@ mod tests {
                 return;
             }
 
-            // A stopped data batch can consume the last unit on the next submission.
+            // Spend the last unit before the archive checks either completion.
             drop(receipt);
             let (archive, data) = archive.put_start_sync(1, U64::new(1), &20).await.unwrap();
             drop(data);
@@ -1744,7 +1744,10 @@ mod tests {
             for op in pending.lock().drain(..) {
                 op.release.send(Err(RError::Closed)).unwrap();
             }
-            let result = with_last_budget_unit(archive.sync());
+            let result = with_last_budget_unit(async {
+                Handle::ready(Ok(())).await.unwrap();
+                archive.sync().await
+            });
             assert!(matches!(
                 result,
                 Err(Error::Metadata(metadata::Error::Runtime(
