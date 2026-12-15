@@ -225,6 +225,57 @@ pub(super) fn strided_layout(len: usize) -> Option<StridedLayout> {
     ))
 }
 
+/// The [`strided_layout`] of `len`-byte messages when the alternative is
+/// hashing them in pairs, or `None` when the SHA-NI pair kernel is at least as
+/// fast.
+///
+/// A 16-lane call costs about as much as hashing 10 to 13 messages in pairs,
+/// so a group needs twice the single-message minimum. Processors that execute
+/// 512-bit instructions as two 256-bit halves hash pairs faster than full
+/// groups.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn strided_pair_layout(len: usize) -> Option<StridedLayout> {
+    let layout = strided_layout(len)?;
+    if !supports_sha_ni() || (len != MMR_NODE_LEN && len != BMT_NODE_LEN) {
+        return Some(layout);
+    }
+    if splits_512_bit_ops() {
+        return None;
+    }
+    let min_width = (2 * layout.min_width.get()).min(layout.width.get());
+    Some(StridedLayout::new(
+        layout.stride,
+        layout.width,
+        NonZeroUsize::new(min_width).expect("minimum batch length is nonzero"),
+    ))
+}
+
+/// Return whether this is an AMD family 19h processor (Zen 3 and Zen 4). Those
+/// with AVX-512 execute 512-bit instructions as two 256-bit halves.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+fn splits_512_bit_ops() -> bool {
+    static SPLITS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SPLITS.get_or_init(|| {
+        let vendor = core::arch::x86_64::__cpuid(0);
+        let signature = core::arch::x86_64::__cpuid(1).eax;
+        let amd = [vendor.ebx, vendor.edx, vendor.ecx]
+            == [
+                u32::from_le_bytes(*b"Auth"),
+                u32::from_le_bytes(*b"enti"),
+                u32::from_le_bytes(*b"cAMD"),
+            ];
+        let family = ((signature >> 8) & 0xF) + ((signature >> 20) & 0xFF);
+        amd && family == 0x19
+    })
+}
+
+/// Without runtime detection, assume full-width 512-bit execution.
+#[cfg(all(target_arch = "x86_64", not(feature = "std")))]
+const fn splits_512_bit_ops() -> bool {
+    false
+}
+
 /// Hash the messages from the start of `buffer` with the AVX-512 kernel, 16
 /// slots at a time, and return how many messages it hashed. Message `i` is the
 /// first `len` bytes of the `stride`-byte slot `i`, and its digest goes to

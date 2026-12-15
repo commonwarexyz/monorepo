@@ -340,7 +340,7 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
         let message = POSITION_LEN
             .checked_add(<H::Digest as FixedSize>::SIZE)?
             .checked_add(<H::Digest as FixedSize>::SIZE)?;
-        H::strided_layout(message)
+        H::strided_pair_layout(message)
     }
 
     /// Nodes hash together through [`CHasher::hash_strided`] in chunks of `layout.width` when
