@@ -1,31 +1,35 @@
 //! Exercise two progress policies with the same vote exchange and durable archive.
 //! Each partition and pair of channels belongs to one committee and signing domain.
 
+mod adversarial;
+mod archive;
 mod driver;
-mod repair;
+mod notices;
+mod quota;
+mod rotation;
+mod streaming;
 
-use commonware_codec::Encode as _;
+use archive::Archive;
 use commonware_consensus::{
     aggregation::{
         History,
         scheme::bls12381_threshold,
-        types::{Ack, Certificate},
+        types::{Ack, Certificate, Item},
     },
     types::{Epoch, Height},
 };
 use commonware_cryptography::{
-    Hasher as _, Sha256, bls12381::primitives::variant::MinSig, ed25519::PublicKey, sha256::Digest,
+    Hasher as _, Sha256, bls12381::primitives::variant::MinSig, certificate::mocks::Fixture,
+    ed25519::PublicKey, sha256::Digest,
 };
 use commonware_macros::select;
 use commonware_p2p::simulated::{Config, Link, Network, Oracle};
 use commonware_parallel::Sequential;
-use commonware_resolver::Outcome;
 use commonware_runtime::{
     Quota, Runner as _, Supervisor as _,
     deterministic::{self, Context, Runner},
 };
-use commonware_storage::metadata::{self, Metadata};
-use commonware_utils::{NZU32, NZUsize, probability, sequence::U64};
+use commonware_utils::{NZU32, NZUsize, non_empty, probability, sequence::U64};
 use driver::Driver;
 use futures::future::join_all;
 use std::{pin::pin, time::Duration};
@@ -33,7 +37,7 @@ use std::{pin::pin, time::Duration};
 type Scheme = bls12381_threshold::Scheme<PublicKey, MinSig>;
 type Vote = Ack<Scheme, Digest>;
 type Proof = Certificate<Scheme, Digest>;
-type Archive = Metadata<Context, U64, Proof>;
+
 type Peers = Oracle<PublicKey, Context>;
 
 const EPOCH: Epoch = Epoch::new(7);
@@ -49,11 +53,24 @@ fn digest(height: u64) -> Digest {
     Sha256::hash(&[&height.to_be_bytes()])
 }
 
+fn proof(committee: &Fixture<Scheme>, height: u64) -> Proof {
+    let item = Item {
+        epoch: EPOCH,
+        height: Height::new(height),
+        digest: digest(height),
+    };
+    let votes = committee.schemes[..3]
+        .iter()
+        .map(|scheme| Vote::sign(scheme, item.clone()).unwrap())
+        .collect::<Vec<_>>();
+    Proof::from_acks(&committee.verifier, non_empty![@&votes], &Sequential).unwrap()
+}
+
 async fn network(context: &Context, peers: &[PublicKey]) -> Peers {
     let (network, oracle) = Network::new_with_peers(
         context.child("network"),
         Config {
-            max_size: 1024,
+            max_size: 32 * 1024,
             max_peers_per_set: NZUsize!(4),
             disconnect_on_block: true,
             tracked_peer_sets: NZUsize!(1),
@@ -84,15 +101,7 @@ async fn connect(oracle: &Peers, from: &[PublicKey], to: &[PublicKey]) {
 }
 
 async fn archive(context: &Context, node: usize) -> Archive {
-    Metadata::init(
-        context.child("archive").with_attribute("node", node),
-        metadata::Config {
-            partition: format!("proofs-{node}"),
-            codec_config: (),
-        },
-    )
-    .await
-    .unwrap()
+    Archive::open(context.child("archive").with_attribute("node", node), node).await
 }
 
 // Best effort replaces the entire one-position window on local progress.
@@ -225,12 +234,11 @@ fn exact_history_repairs_the_gap_after_restart() {
             NZUsize!(1),
             &verifier,
         );
-        // A genuine signature for 2 cannot satisfy the resolver's request for 1.
-        let later = client.archive.get(&U64::new(2)).unwrap().encode();
-        assert_eq!(
-            client.receive(&mut history, U64::new(1), later),
-            Outcome::Invalid
-        );
+        // The valid proof for 2 is outside the active window.
+        let later = client.archive.get(&U64::new(2)).unwrap().clone();
+        history
+            .certificate(&mut client.driver.context, later, &Sequential)
+            .unwrap();
         assert!(history.missing().eq([Height::new(1)]));
         let mut served = History::new(
             EPOCH,

@@ -1,0 +1,154 @@
+//! Keep one epoch's proofs in an append-only journal. Proofs arrive in any height
+//! order, so an index of height to proof is rebuilt from the journal at open.
+
+use super::{Context, Proof};
+use commonware_runtime::buffer::paged::CacheRef;
+use commonware_storage::journal::contiguous::{
+    Contiguous as _, Many,
+    variable::{Config, Journal},
+};
+use commonware_utils::{NZU16, NZU64, NZUsize, sequence::U64};
+use futures::StreamExt as _;
+use std::{collections::BTreeMap, num::NonZeroUsize, pin::pin};
+
+const BUFFER: NonZeroUsize = NZUsize!(1024);
+
+pub(super) struct Archive {
+    journal: Journal<Context, Proof>,
+    proofs: BTreeMap<U64, Proof>,
+}
+
+impl Archive {
+    pub(super) async fn open(context: Context, node: usize) -> Self {
+        let journal: Journal<Context, Proof> = Journal::init(
+            context,
+            Config {
+                partition: format!("proofs-{node}"),
+                items_per_section: NZU64!(4096),
+                compression: None,
+                codec_config: (),
+                page_cache: CacheRef::new(NZU16!(1024), NZUsize!(16)),
+                write_buffer: BUFFER,
+                replay_buffer: BUFFER,
+            },
+        )
+        .await
+        .unwrap();
+        let mut proofs = BTreeMap::new();
+        {
+            let replay = journal
+                .replay(journal.bounds(), BUFFER, Default::default())
+                .await
+                .unwrap();
+            let mut replay = pin!(replay);
+            while let Some(batch) = replay.next().await {
+                for proof in batch.unwrap().items {
+                    proofs.insert(U64::new(proof.item.height.get()), proof);
+                }
+            }
+        }
+        Self { journal, proofs }
+    }
+
+    pub(super) fn get(&self, height: &U64) -> Option<&Proof> {
+        self.proofs.get(height)
+    }
+
+    // Append the batch and sync once. A proof is visible only after the sync.
+    // A crash before the sync can keep a prefix of the batch.
+    pub(super) async fn commit(mut self, proofs: Vec<Proof>) -> Self {
+        if proofs.is_empty() {
+            return self;
+        }
+        (self.journal, _) = self.journal.append_many(Many::Flat(&proofs)).await.unwrap();
+        self.journal = self.journal.sync().await.unwrap();
+        for proof in proofs {
+            self.proofs.insert(U64::new(proof.item.height.get()), proof);
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EPOCH, Runner, Vote, digest};
+    use commonware_consensus::{
+        aggregation::{scheme::bls12381_threshold, types::Item},
+        types::Height,
+    };
+    use commonware_cryptography::bls12381::primitives::variant::MinSig;
+    use commonware_parallel::Sequential;
+    use commonware_runtime::{Runner as _, Supervisor as _};
+    use commonware_utils::non_empty;
+
+    const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_AGGREGATION_ARCHIVE_TEST";
+    const SYNCED: usize = 2;
+
+    async fn open(context: &Context) -> Archive {
+        Archive::open(context.child("archive"), 0).await
+    }
+
+    fn assert_holds(archive: &Archive, proofs: &[Proof]) {
+        assert_eq!(archive.proofs.len(), proofs.len());
+        for proof in proofs {
+            let key = U64::new(proof.item.height.get());
+            let stored = archive.get(&key).unwrap();
+            assert_eq!(stored.item, proof.item);
+            assert_eq!(stored.certificate, proof.certificate);
+        }
+    }
+
+    #[test]
+    fn a_crash_keeps_every_synced_batch_and_a_prefix_of_the_next() {
+        // Each seed draws its own fate for the writes that were not synced.
+        for seed in 0..8 {
+            let (proofs, state) =
+                Runner::seeded(seed).start_and_recover(|mut context| async move {
+                    let committee =
+                        bls12381_threshold::fixture::<MinSig, _>(&mut context, NAMESPACE, 4);
+                    // The second batch is larger than the write buffer.
+                    let heights = (1..=20u64).rev();
+                    let proofs = heights
+                        .map(|height| {
+                            let item = Item {
+                                epoch: EPOCH,
+                                height: Height::new(height),
+                                digest: digest(height),
+                            };
+                            let votes = committee.schemes[..3]
+                                .iter()
+                                .map(|scheme| Vote::sign(scheme, item.clone()).unwrap())
+                                .collect::<Vec<_>>();
+                            Proof::from_acks(&committee.verifier, non_empty![@&votes], &Sequential)
+                                .unwrap()
+                        })
+                        .collect::<Vec<_>>();
+                    let archive = open(&context).await;
+                    let archive = archive.commit(proofs[..SYNCED].to_vec()).await;
+                    // Stop after the append of the second batch and before its sync.
+                    archive
+                        .journal
+                        .append_many(Many::Flat(&proofs[SYNCED..]))
+                        .await
+                        .unwrap();
+                    proofs
+                });
+
+            let (proofs, state) = Runner::from(state).start_and_recover(|context| async move {
+                let archive = open(&context).await;
+                let kept = archive.proofs.len();
+                assert!(kept >= SYNCED);
+                assert_holds(&archive, &proofs[..kept]);
+                // Stop after the sync of the remaining proofs.
+                let archive = archive.commit(proofs[kept..].to_vec()).await;
+                assert_holds(&archive, &proofs);
+                proofs
+            });
+
+            Runner::from(state).start(|context| async move {
+                assert_holds(&open(&context).await, &proofs);
+            });
+        }
+    }
+}

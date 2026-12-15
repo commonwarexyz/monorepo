@@ -15,6 +15,8 @@
 
 mod aggregator;
 pub use aggregator::{Aggregator, Error};
+#[cfg(not(target_arch = "wasm32"))]
+pub mod driver;
 mod history;
 pub use history::History;
 pub mod scheme;
