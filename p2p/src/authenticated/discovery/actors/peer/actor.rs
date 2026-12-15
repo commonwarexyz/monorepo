@@ -22,7 +22,7 @@ use commonware_runtime::{
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use commonware_stream::{Receiver, Sender};
-use commonware_utils::{Array, Widen, time::SYSTEM_TIME_PRECISION};
+use commonware_utils::{Array, NZU32, Widen, time::SYSTEM_TIME_PRECISION};
 use rand_core::CryptoRng;
 use std::{
     future::Future,
@@ -153,10 +153,11 @@ where
             self.send_batch_size,
         );
 
-        // Use half the gossip frequency for rate limiting to allow for timing
-        // jitter at message boundaries.
+        // Admit one message per half the gossip frequency to allow for timing jitter at message
+        // boundaries. A burst of two admits two messages that arrive close together, as at the
+        // start of a connection or after a delay at the sender.
         let half = (self.gossip_bit_vec_frequency / 2).max(SYSTEM_TIME_PRECISION);
-        let rate = Quota::with_period(half).unwrap();
+        let rate = Quota::with_period(half).unwrap().allow_burst(NZU32!(2));
         let limiter = RateLimiter::new(rate, self.context.child("bit_vec_rate_limiter"));
         let mut bit_vec_throttle = Throttle::new(limiter);
         let limiter = RateLimiter::new(rate, self.context.child("peers_rate_limiter"));
@@ -233,42 +234,26 @@ where
                 // Taking this handle on the first greeting keeps the per-frame
                 // greeting check local to the receiver.
                 let mut pending_greeting = Some(peer_start);
-                let mut first_bit_vec_received = false;
-                let mut first_peers_received = false;
                 loop {
                     // Receive a message from the peer.
                     let msg = conn_receiver.recv().await.map_err(Error::ReceiveFailed)?;
 
                     // After the greeting, check the quota of a gossip message on its tag, so a
                     // message over quota is dropped before its body is decoded. Peers and
-                    // NamedPeers share one quota. We skip the quota for the first BitVec and the
-                    // first Peers or NamedPeers message because they are expected immediately
-                    // after the greeting exchange (we send BitVec right after our greeting, and
-                    // they may respond with Peers or NamedPeers).
+                    // NamedPeers share one quota.
                     if pending_greeting.is_none()
                         && let Some(kind) = types::gossip_kind(&msg, &cfg)
                     {
-                        let (throttle, counters, first_received) = match kind {
-                            types::GossipKind::BitVec => (
-                                &mut bit_vec_throttle,
-                                &bit_vec_counters,
-                                &mut first_bit_vec_received,
-                            ),
-                            types::GossipKind::Peers => (
-                                &mut peers_throttle,
-                                &peers_counters,
-                                &mut first_peers_received,
-                            ),
-                            types::GossipKind::NamedPeers => (
-                                &mut peers_throttle,
-                                &named_peers_counters,
-                                &mut first_peers_received,
-                            ),
+                        let (throttle, counters) = match kind {
+                            types::GossipKind::BitVec => (&mut bit_vec_throttle, &bit_vec_counters),
+                            types::GossipKind::Peers => (&mut peers_throttle, &peers_counters),
+                            types::GossipKind::NamedPeers => {
+                                (&mut peers_throttle, &named_peers_counters)
+                            }
                         };
-                        if *first_received && !throttle.admit(counters).await {
+                        if !throttle.admit(counters).await {
                             continue;
                         }
-                        *first_received = true;
                     }
 
                     // Decode the message.
@@ -1862,8 +1847,7 @@ mod tests {
             let (mut remote, (_actor, _known, mut tracker, _handle)) =
                 greeted_with(&context, cfg, channels, local).await;
 
-            // The first message is not limited and the second takes the only cell of the
-            // period, so the third is over quota.
+            // The burst of two admits the first two messages, so the third is over quota.
             for _ in 0..3 {
                 send(&mut remote, types::Payload::BitVec(bit_vec(0))).await;
             }
@@ -1897,9 +1881,50 @@ mod tests {
         });
     }
 
-    /// Checks that `Peers` and `NamedPeers` messages share one quota and one first-message
-    /// exemption and are counted under their own labels, and that a message over quota is
-    /// dropped before its records are verified.
+    /// Checks that the `BitVec` quota has a burst of two. With one cell per 15 seconds, messages
+    /// at 0, 12 and 16 seconds are all admitted.
+    #[test]
+    fn test_bit_vec_quota_admits_a_burst_of_two() {
+        deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
+            let local = PrivateKey::from_seed(2);
+            let cfg = default_peer_config(context.child("config"), local.clone(), 10);
+            let received = cfg.received_messages.clone();
+            let rate_limited = cfg.rate_limited.clone();
+            let mut channels = create_channels(context.child("channels"));
+            let (_sender, mut receiver) =
+                channels.register(0, Quota::per_second(NZU32!(1)), context.child("channel"));
+            let (mut remote, (_actor, _known, mut tracker, _handle)) =
+                greeted_with(&context, cfg, channels, local).await;
+
+            // Half the gossip frequency of 30 seconds is 15 seconds.
+            send(&mut remote, types::Payload::BitVec(bit_vec(0))).await;
+            context.sleep(Duration::from_secs(12)).await;
+            send(&mut remote, types::Payload::BitVec(bit_vec(0))).await;
+            context.sleep(Duration::from_secs(4)).await;
+            send(&mut remote, types::Payload::BitVec(bit_vec(0))).await;
+            let data = Data {
+                channel: 0,
+                message: IoBuf::from(b"data"),
+            };
+            send(&mut remote, types::Payload::Data(data)).await;
+            receiver.recv().await.unwrap();
+
+            // All three messages reach the tracker.
+            let mut bit_vecs = 0;
+            while let Ok(message) = tracker.try_recv() {
+                if matches!(message, tracker::Message::BitVec { .. }) {
+                    bit_vecs += 1;
+                }
+            }
+            assert_eq!(bit_vecs, 3);
+            let label = metrics::Message::new_bit_vec(&PrivateKey::from_seed(1).public_key());
+            assert_eq!(received.get(&label).map(|c| c.get()), Some(3));
+            assert_eq!(rate_limited.get(&label).map(|c| c.get()), Some(0));
+        });
+    }
+
+    /// Checks that `Peers` and `NamedPeers` messages share one quota and are counted under their
+    /// own labels, and that a message over quota is dropped before its records are verified.
     #[rstest]
     #[case::peers_first(false)]
     #[case::named_peers_first(true)]
@@ -1926,9 +1951,8 @@ mod tests {
                 })
             };
 
-            // The first message is not limited, whichever kind it is, and the second takes the
-            // only cell of the period. The record of the `Peers` message reaches the tracker in
-            // both orders.
+            // The burst of two admits the first two messages in both orders. The record of the
+            // `Peers` message reaches the tracker.
             let info = record(&context, third.public_key(), &third);
             let mut first = [types::Payload::Peers(vec![info.clone()]), named_peers(0)];
             if named_first {
@@ -2000,8 +2024,8 @@ mod tests {
             let (mut remote, (_actor, _known, _tracker, handle)) =
                 greeted_with(&context, cfg, channels, local).await;
 
-            // Set 0 is not tracked, so a valid message for it is skipped. The first message is
-            // not limited and the second takes the only cell of the period.
+            // Set 0 is not tracked, so a valid message for it is skipped. The burst of two admits
+            // two valid messages.
             let named_peers = types::Payload::NamedPeers(types::NamedPeers {
                 index: 0,
                 named: Vec::new(),

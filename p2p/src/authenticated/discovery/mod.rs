@@ -219,7 +219,9 @@
 //! `NamedGreeting` with its scheme byte. The self-delimited gossip encoding lets a receiver decode
 //! named entries without consulting peer sets. After the greeting, the receiver reads the tag of a
 //! `BitVec`, `Peers` or `NamedPeers` message and drops the message if it is over quota, without
-//! decoding its body. A malformed body over quota does not close the connection. The receiver
+//! decoding its body. `BitVec` messages have one quota, and `Peers` and `NamedPeers` messages
+//! share another. Each admits at most one message per half of `gossip_bit_vec_frequency`, with a
+//! burst of two. A malformed body over quota does not close the connection. The receiver
 //! decodes and checks only messages that pass the quota. A `NamedPeers` message carries the index
 //! of the peer set it answers and named records only, and the receiver verifies each one under the
 //! suite that set registers for the record's peer. A message for a set the receiver does not track
