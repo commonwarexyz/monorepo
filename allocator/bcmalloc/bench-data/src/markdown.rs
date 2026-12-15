@@ -85,10 +85,13 @@ fn metric_table(run: &Run, members: &[&Workload], metric: &dyn Fn(&Workload) -> 
         let bold = leaders(&cells, workload.lower_is_better(&metric));
         let mut row = vec![format!("{} ({})", workload.name, workload.unit(&metric))];
         for (cell, bold) in cells.iter().zip(bold) {
-            row.push(cell.map_or("-".to_string(), |(median, ..)| {
-                let text = fmt_value(median);
-                if bold { format!("**{text}**") } else { text }
-            }));
+            row.push(cell.map_or_else(
+                || "-".to_string(),
+                |(median, ..)| {
+                    let text = fmt_value(median);
+                    if bold { format!("**{text}**") } else { text }
+                },
+            ));
         }
         rows.push(row);
     }
@@ -121,7 +124,7 @@ pub fn groups_report(run: &Run) -> String {
                         .map(|metric| {
                             workload
                                 .stat(metric, allocator)
-                                .map_or("-".to_string(), |stat| fmt_value(stat.median))
+                                .map_or_else(|| "-".to_string(), |stat| fmt_value(stat.median))
                         })
                         .collect();
                     row.push(cells.join(" / "));
@@ -203,7 +206,7 @@ pub fn summary(run: &Run) -> String {
         row.extend(
             run.allocators
                 .iter()
-                .map(|a| mean(a, pick).map_or("-".to_string(), |g| format!("{g:.2}"))),
+                .map(|a| mean(a, pick).map_or_else(|| "-".to_string(), |g| format!("{g:.2}"))),
         );
         row
     };
@@ -242,7 +245,7 @@ pub fn summary(run: &Run) -> String {
     if multiple {
         let mut mean_row = vec!["speed, mean of groups".to_string()];
         mean_row.extend(per_group.iter().map(|means| {
-            geomean(means.iter().copied()).map_or("-".to_string(), |g| format!("{g:.2}"))
+            geomean(means.iter().copied()).map_or_else(|| "-".to_string(), |g| format!("{g:.2}"))
         }));
         rows.push(mean_row);
     }
@@ -293,15 +296,18 @@ pub fn mimalloc_bench(run: &Run) -> String {
             .fold(f64::INFINITY, f64::min);
         let mut row = vec![workload.name.clone()];
         for stat in stats {
-            row.push(stat.map_or("-".to_string(), |stat| {
-                let bold =
-                    |text: String, best: bool| if best { format!("**{text}**") } else { text };
-                format!(
-                    "{} / {}",
-                    bold(format!("{:.3}", stat.median), stat.median <= best_time),
-                    bold(format!("{:.1}", stat.peak_mib), stat.peak_mib <= best_peak)
-                )
-            }));
+            row.push(stat.map_or_else(
+                || "-".to_string(),
+                |stat| {
+                    let bold =
+                        |text: String, best: bool| if best { format!("**{text}**") } else { text };
+                    format!(
+                        "{} / {}",
+                        bold(format!("{:.3}", stat.median), stat.median <= best_time),
+                        bold(format!("{:.1}", stat.peak_mib), stat.peak_mib <= best_peak)
+                    )
+                },
+            ));
         }
         rows.push(row);
     }
@@ -309,7 +315,7 @@ pub fn mimalloc_bench(run: &Run) -> String {
         &format!("Compared with {}", run.baseline),
         &run.allocators,
     )];
-    let cell = |value: Option<f64>| value.map_or("-".to_string(), |v| format!("{v:.2}"));
+    let cell = |value: Option<f64>| value.map_or_else(|| "-".to_string(), |v| format!("{v:.2}"));
     let speed_row = run.allocators.iter().map(|a| cell(speed(run, a)));
     means.push(
         std::iter::once("speed".to_string())
@@ -359,7 +365,7 @@ pub fn overview(data: &Data) -> String {
         .first()
         .map_or("mimalloc", |run| run.baseline.as_str());
     let mut rows = vec![header(&format!("Compared with {baseline}"), &columns)];
-    let cell = |value: Option<f64>| value.map_or("-".to_string(), |v| format!("{v:.2}"));
+    let cell = |value: Option<f64>| value.map_or_else(|| "-".to_string(), |v| format!("{v:.2}"));
     for run in &data.runs {
         let label = format!("{}, {}", suite_name(&run.suite), machine_name(&run.machine));
         let speeds = columns.iter().map(|a| cell(speed(run, a)));

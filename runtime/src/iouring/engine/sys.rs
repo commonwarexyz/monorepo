@@ -1984,8 +1984,9 @@ pub mod tests {
             // SAFETY: The fake ring's memory outlives the calls, and no queue
             // is used.
             let result = unsafe {
-                SubmissionQueueInner::new(&params, ring.rings, RINGS_LEN, ring.sqes)
-                    .and(CompletionQueueInner::new(&params, ring.rings, RINGS_LEN).map(drop))
+                SubmissionQueueInner::new(&params, ring.rings, RINGS_LEN, ring.sqes).and_then(
+                    |_| CompletionQueueInner::new(&params, ring.rings, RINGS_LEN).map(drop),
+                )
             };
             assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
         };

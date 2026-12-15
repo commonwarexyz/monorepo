@@ -216,7 +216,7 @@ impl<F: Additive> IndexMut<(usize, usize)> for SparseMatrix<F> {
         self.width = self
             .width
             .max(idx.1.checked_add(1).expect("column index overflow"));
-        self.weights.entry(idx).or_insert(F::zero())
+        self.weights.entry(idx).or_insert_with(F::zero)
     }
 }
 

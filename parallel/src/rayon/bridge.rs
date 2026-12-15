@@ -2334,8 +2334,8 @@ mod tests {
 
             assert_eq!(inserts.len(), drops.len(), "Incorrect number of drops");
             // sort to normalize order
-            inserts.sort();
-            drops.sort();
+            inserts.sort_unstable();
+            drops.sort_unstable();
             assert_eq!(inserts, drops, "Incorrect elements were dropped");
         };
 

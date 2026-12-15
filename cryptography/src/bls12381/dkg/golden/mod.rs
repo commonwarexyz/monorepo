@@ -399,7 +399,7 @@ impl Info {
     fn dealer_index(&self, dealer: &PublicKey) -> Result<Participant, Error> {
         self.dealers
             .index(dealer)
-            .ok_or(Error::UnknownDealer(format!("{dealer:?}")))
+            .ok_or_else(|| Error::UnknownDealer(format!("{dealer:?}")))
     }
 
     /// Figure out what the dealer share should be.

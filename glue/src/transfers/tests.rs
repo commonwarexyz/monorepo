@@ -221,10 +221,10 @@ fn expected_flat<A: Account>(
         let remaining = start
             .balance()
             .checked_sub(debits.get(key).copied().unwrap_or(A::Amount::ZERO))
-            .ok_or(Rejection::Insufficient(key.clone()))?;
+            .ok_or_else(|| Rejection::Insufficient(key.clone()))?;
         let balance = remaining
             .checked_add(credits.get(key).copied().unwrap_or(A::Amount::ZERO))
-            .ok_or(Rejection::Overflow(key.clone()))?;
+            .ok_or_else(|| Rejection::Overflow(key.clone()))?;
         account.set_balance(balance);
         if account == start {
             continue;

@@ -575,7 +575,7 @@ mod tests {
                 assert_eq!(from, pk1);
                 received.push(value);
             }
-            received.sort();
+            received.sort_unstable();
             assert_eq!(received, (0..count).collect::<Vec<u32>>());
         });
     }
@@ -617,7 +617,7 @@ mod tests {
                 assert_eq!(from, pk1);
                 received.push(value);
             }
-            received.sort();
+            received.sort_unstable();
             assert_eq!(received, (0..count).collect::<Vec<u32>>());
         });
     }
@@ -667,7 +667,7 @@ mod tests {
                 assert_eq!(from, pk3);
                 values.push(value);
             }
-            values.sort();
+            values.sort_unstable();
             assert_eq!(values, vec![10u32, 20]);
 
             // Only pk1 should be blocked.

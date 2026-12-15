@@ -46,7 +46,7 @@ fn in_pool<R: Send>(op: impl FnOnce() -> R + Send) -> R {
 fn sort() {
     let mut data = random_data(6 * 1024);
     let mut sorted_data = data.clone();
-    sorted_data.sort();
+    sorted_data.sort_unstable();
     in_pool(|| quick_sort(&mut data));
     assert_eq!(data, sorted_data);
 }
@@ -57,7 +57,7 @@ fn sort_in_pool() {
 
     let pool = ThreadPoolBuilder::new(NZUsize!(4)).build().unwrap();
     let mut sorted_data = data.clone();
-    sorted_data.sort();
+    sorted_data.sort_unstable();
     pool.install(|| quick_sort(&mut data));
     assert_eq!(data, sorted_data);
 }
