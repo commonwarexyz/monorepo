@@ -344,7 +344,11 @@ impl Pending {
             .take_if(|hook| hook.step == step);
         if let Some(hook) = hook {
             let _ = hook.entered.send(());
-            let _ = hook.resume.recv_timeout(std::time::Duration::from_secs(10));
+            if let Err(mpsc::RecvTimeoutError::Timeout) =
+                hook.resume.recv_timeout(std::time::Duration::from_secs(10))
+            {
+                panic!("storage checkpoint timed out at {step}");
+            }
         }
     }
 

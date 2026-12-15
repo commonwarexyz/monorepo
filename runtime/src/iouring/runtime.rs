@@ -278,10 +278,13 @@
 //! blocking spawns whose factories return afterwards, dropping them unpolled
 //! on their callers without starting a thread, and wakes the idle blocking
 //! threads, which exit. A blocking thread still running a task, or started for
-//! a task queued before the blocking pool closed, takes queued tasks until
-//! none remain, then exits. Each blocking thread releases its reference to
-//! [`Shared`] before the runner stops waiting for it. Its native thread-local
-//! destructors may still run after the runner returns.
+//! a task queued before the blocking pool closed, takes queued tasks and storage
+//! jobs until none remain, then exits. Each blocking thread releases its
+//! reference to [`Shared`] before the runner stops waiting for it. Its native
+//! thread-local destructors may still run after the runner returns.
+//!
+//! The runner drains descriptor closes while it waits for both kinds of
+//! reservations, then again after the blocking I/O worker stops.
 //!
 //! The blocking I/O worker keeps running while blocking tasks run, the pool's
 //! shutdown included. Once every blocking thread has exited, nothing can hand
@@ -509,7 +512,11 @@ impl Config {
     /// I/O worker that performs the ring-backed I/O of blocking tasks (see
     /// [`Config`]), run on threads of their own outside this limit.
     ///
-    /// Storage jobs share this FIFO. If a thread cannot start, the caller
+    /// Storage jobs share this FIFO. When launches would occupy every slot,
+    /// a storage submission can grow the pool by one ringless thread. While
+    /// this many tasks are running, a free thread skips queued launches to
+    /// serve storage. The extra capacity expires on the usual keep-alive.
+    /// If a thread cannot start, the caller
     /// receives the I/O error. Descriptor closes stay queued for another
     /// thread or for shutdown to finish.
     ///
@@ -2348,6 +2355,8 @@ impl crate::Runner for Runner {
             spinner,
         });
 
+        shared.storage.inner().bind(&shared);
+
         let label = Label::root();
         shared.metrics.tasks_spawned.get_or_create(&label).inc();
 
@@ -2425,7 +2434,7 @@ impl crate::Runner for Runner {
             // released by pool task disposal or I/O retirement, so drain the
             // pool first. Wait for both dedicated tasks and blocking tasks and
             // threads before stopping the blocking I/O worker.
-            shared.dedicated.wait();
+            shared.dedicated.wait(&shared.blocking);
             shared.blocking.wait();
 
             // No blocking thread remains to hand the blocking I/O worker a

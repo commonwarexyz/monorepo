@@ -10,9 +10,9 @@
 //! refused by [`launch`] without starting a thread and dropped unpolled on its
 //! caller.
 
-use super::{Launch, Worker};
-use crate::iouring::{engine::park::Parker, sched::local::Role};
-use commonware_utils::sync::{Condvar, Mutex};
+use super::{Launch, Worker, blocking};
+use crate::iouring::{engine::park::Parker, panics::Panics, sched::local::Role};
+use commonware_utils::sync::{Condvar, Mutex, MutexGuard};
 use std::{sync::Arc, thread};
 
 /// Registration and cleanup barrier for dedicated tasks.
@@ -60,11 +60,24 @@ impl Gate {
         self.state.lock().closed = true;
     }
 
+    /// Wake the runner for a close queued during shutdown. Taking the gate
+    /// lock orders this notification after the runner's last queue check.
+    pub(super) fn notify_close(&self) {
+        let _state = self.state.lock();
+        self.done.notify_one();
+    }
+
     /// Wait until every reserved dedicated task has finished its cleanup. Call
     /// after [`Self::close`] so no new reservation can extend the count.
-    pub(super) fn wait(&self) {
+    pub(super) fn wait(&self, blocking: &blocking::Pool) {
         let mut state = self.state.lock();
         while state.live > 0 {
+            // A reserved factory can be waiting for a file's directory hold.
+            if let Some(close) = blocking.take_close() {
+                MutexGuard::unlocked(&mut state, || Panics::contain(|| close(Ok(()))));
+                continue;
+            }
+
             #[cfg(test)]
             super::tests::before_reservation_wait();
 
@@ -197,7 +210,7 @@ mod tests {
         let waiting_gate = gate.clone();
         let (finished, completion) = mpsc::channel();
         let (waiter, waiting) = spawn_waiter(move || {
-            waiting_gate.wait();
+            waiting_gate.wait(&blocking::Pool::default());
             assert_eq!(waiting_gate.state().live, 0);
             finished.send(()).unwrap();
         });
@@ -230,7 +243,28 @@ mod tests {
 
         // Nothing was counted, so the wait cannot block.
         assert_eq!(gate.state().live, 0);
-        gate.wait();
+        gate.wait(&blocking::Pool::default());
+    }
+
+    /// A dedicated factory can be waiting for a hold released by a close
+    /// queued after the runner has started waiting for the factory.
+    #[test]
+    fn test_close_wakes_dedicated_reservation_wait() {
+        let waiter = Runner::new(config()).start(|context| async move {
+            let reservation = context.shared.dedicated.reserve().unwrap();
+            let waiting = arm_waiter();
+            thread::spawn(move || {
+                waiting.recv_timeout(TEST_TIMEOUT).unwrap();
+                let (send, receive) = mpsc::channel();
+                context.shared.retire(move || {
+                    let _ = send.send(());
+                });
+                let result = receive.recv_timeout(TEST_TIMEOUT);
+                drop(reservation);
+                result.unwrap();
+            })
+        });
+        waiter.join().unwrap();
     }
 
     /// A dedicated spawn whose factory returns after the gate closes but before

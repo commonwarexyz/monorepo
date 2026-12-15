@@ -35,8 +35,8 @@
 //! do not grow with blocking concurrency. The runner starts one blocking I/O
 //! worker with its pool, a thread with a ring of its own outside the blocking
 //! thread limit, which performs the ring-backed I/O of every blocking task
-//! until the runner shuts down. Storage namespace operations (open, scan, and
-//! removal), binds, and accepts that find a connection waiting run
+//! until the runner shuts down. Uncontended directory operations, binds,
+//! and accepts that find a connection waiting run
 //! synchronously on the blocking thread itself. Like a pool worker's failure, a
 //! failure of the blocking I/O worker fails the runner, and so does a panic in
 //! a waker or buffer destructor that it runs for a blocking task's I/O.
@@ -71,8 +71,10 @@
 //!
 //! Pool workers submit namespace operations, predecessor flushes, direct
 //! opens and descriptor closes to the blocking thread pool. Blocking and
-//! dedicated tasks run these filesystem calls inline, so a blocking task
-//! never needs a second thread for them. Shutdown drains submitted work,
+//! dedicated tasks can run uncontended calls inline. Waiting for a turn
+//! continues independently of the caller. When all blocking tasks are
+//! occupied, the pool can use one more ringless thread for storage (see
+//! [Config::with_max_blocking_threads]). Shutdown drains submitted work,
 //! including closes triggered by retiring the last I/O requests.
 //!
 //! Failures while synchronizing blob contents, including during
@@ -161,6 +163,9 @@ mod slab;
 mod spinner;
 mod wheel;
 
-pub(crate) use runtime::blocking::{offload, offload_guarded, storage_pool};
 pub use runtime::{Config, Context, Runner};
+pub(crate) use runtime::{
+    Shared as Runtime,
+    blocking::{offload, storage_pool},
+};
 pub use spinner::Config as SpinnerConfig;
