@@ -44,7 +44,9 @@ impl NativeX86V4C {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512cd,avx512bw,gfni,avx512ifma,sha,pclmulqdq,vaes,vpclmulqdq")]
+    #[target_feature(
+        enable = "avx512f,avx512cd,avx512bw,gfni,avx512ifma,sha,pclmulqdq,vaes,vpclmulqdq"
+    )]
     unsafe fn execute_x86_v4c<O: Operation<Self>>(self, operation: O) -> O::Output {
         operation.x86_v4c(self)
     }
