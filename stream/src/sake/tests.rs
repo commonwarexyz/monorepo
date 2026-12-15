@@ -1839,13 +1839,13 @@ fn test_signer_is_added_once() {
     let _ = multi(key(0), 0, &[TestKind::Ed25519, TestKind::Ed25519]);
 }
 
-const NAMESPACE: SigningNamespace<'_> = SigningNamespace::new(b"multi_signatures").unwrap();
+const NAMESPACE: Namespace<'_> = Namespace::new(b"multi_signatures").unwrap();
 const MESSAGE: &[u8] = b"message";
 
 #[test]
 fn application_signatures_exclude_transcript_summaries() {
-    assert!(SigningNamespace::new(b"").is_none());
-    let namespace = SigningNamespace::new(&[0]).unwrap();
+    assert!(Namespace::new(b"").is_none());
+    let namespace = Namespace::new(&[0]).unwrap();
     let signer = multi(key(0), 0, &[TestKind::Ed25519]);
     let suite = named_suite(0, TestKind::Ed25519);
     let summary = Transcript::new(NAMESPACE.get(), Framing::V1).summarize();

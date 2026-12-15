@@ -66,7 +66,7 @@
 
 mod protocol;
 pub use commonware_cryptography::handshake::sake::{Version, X25519};
-pub use protocol::{Error, Keyed, Legacy, Named, Sake, SigningNamespace, Suite};
+pub use protocol::{Error, Keyed, Legacy, Named, Namespace, Sake, Suite};
 
 #[cfg(all(test, feature = "arbitrary"))]
 mod conformance;

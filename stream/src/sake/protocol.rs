@@ -650,14 +650,14 @@ impl<S: Signer, K: Kem> Mode for Pair<S, K> {
 /// reserved for handshake transcript summaries.
 ///
 /// ```
-/// use commonware_stream::sake::SigningNamespace;
+/// use commonware_stream::sake::Namespace;
 ///
-/// const GOSSIP: SigningNamespace<'_> = SigningNamespace::new(b"gossip").unwrap();
+/// const GOSSIP: Namespace<'_> = Namespace::new(b"gossip").unwrap();
 /// ```
 #[derive(Clone, Copy, Debug)]
-pub struct SigningNamespace<'a>(&'a [u8]);
+pub struct Namespace<'a>(&'a [u8]);
 
-impl<'a> SigningNamespace<'a> {
+impl<'a> Namespace<'a> {
     /// Returns `None` for the empty namespace.
     pub const fn new(bytes: &'a [u8]) -> Option<Self> {
         if bytes.is_empty() {
@@ -1041,12 +1041,7 @@ impl<N: Array> Sake<N> {
     /// encodes, and a named suite names its own key. Returns `None` if no signer of the
     /// configuration `own` selects holds that key, or if `own` is a keyed suite and the public
     /// key type of its configuration is not `N`.
-    pub fn sign(
-        &self,
-        own: &Suite,
-        namespace: SigningNamespace<'_>,
-        message: &[u8],
-    ) -> Option<IoBuf> {
+    pub fn sign(&self, own: &Suite, namespace: Namespace<'_>, message: &[u8]) -> Option<IoBuf> {
         let signer = self
             .signers
             .holding(&own.id, own.key(&self.name.encode()))?;
@@ -1067,7 +1062,7 @@ impl<N: Array> Sake<N> {
         &self,
         name: &N,
         suite: &Suite,
-        namespace: SigningNamespace<'_>,
+        namespace: Namespace<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
@@ -1106,7 +1101,7 @@ impl<N: Array> Sake<N> {
     pub fn verify_keyed(
         &self,
         name: &N,
-        namespace: SigningNamespace<'_>,
+        namespace: Namespace<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
@@ -2341,7 +2336,7 @@ mod test {
             let dialer_sake = sake_handshake(key_name(&dialer), dialer.clone());
             assert!(
                 dialer_sake
-                    .sign(&keyed, SigningNamespace::new(NAMESPACE).unwrap(), b"msg")
+                    .sign(&keyed, Namespace::new(NAMESPACE).unwrap(), b"msg")
                     .is_none()
             );
             let (dialed, listened) = handshake(

@@ -658,7 +658,7 @@ impl<N: Array> Records<N, sake::Suite> for Sake<N> {
     }
 
     fn sign(&self, own: &sake::Suite, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
-        Self::sign(self, own, sake::SigningNamespace::new(namespace)?, message)
+        Self::sign(self, own, sake::Namespace::new(namespace)?, message)
     }
 
     fn verify(
@@ -669,7 +669,7 @@ impl<N: Array> Records<N, sake::Suite> for Sake<N> {
         message: &[u8],
         signature: &[u8],
     ) -> bool {
-        sake::SigningNamespace::new(namespace)
+        sake::Namespace::new(namespace)
             .is_some_and(|namespace| Self::verify(self, name, suite, namespace, message, signature))
     }
 
@@ -682,7 +682,7 @@ impl<N: Array> Records<N, sake::Suite> for Sake<N> {
     }
 
     fn verify_keyed(&self, name: &N, namespace: &[u8], message: &[u8], signature: &[u8]) -> bool {
-        sake::SigningNamespace::new(namespace)
+        sake::Namespace::new(namespace)
             .is_some_and(|namespace| Self::verify_keyed(self, name, namespace, message, signature))
     }
 }
