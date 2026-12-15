@@ -85,6 +85,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "multimmit_epochs"
+path = "fuzz_targets/multimmit_epochs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multimmit_epochs_live"
+path = "fuzz_targets/multimmit_epochs_live.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "multimmit_artifacts"
 path = "fuzz_targets/multimmit_artifacts.rs"
 test = false

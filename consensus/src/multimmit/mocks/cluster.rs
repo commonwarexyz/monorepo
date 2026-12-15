@@ -64,6 +64,11 @@ const PROGRESS_POLL: Duration = Duration::from_millis(100);
 /// How often [`Cluster::wait_view`] polls view progress.
 const VIEW_POLL: Duration = Duration::from_millis(10);
 
+/// Use the same logical page size when opening and sealing a cluster journal.
+pub(crate) fn page_cache() -> CacheRef {
+    CacheRef::new(paged::page_size(4_096), NZUsize!(8))
+}
+
 /// Simulated-network channel of the transaction-block data plane.
 pub const DATA_CHANNEL: u64 = 0;
 
@@ -678,7 +683,7 @@ impl<S: Fixture> Cluster<S> {
 
     /// Configure subsequent launches while already running validators keep
     /// their own held sets and private signing journals.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzz"))]
     pub(crate) fn use_committee(&mut self, committee: Committee<S>) {
         assert_eq!(committee.identities, self.committee.identities);
         self.committee = committee;
@@ -891,7 +896,7 @@ impl<S: Fixture> Cluster<S> {
                 callback: self.block_callback.clone(),
             },
             partition_prefix: self.partition_prefix(slot),
-            page_cache: CacheRef::new(paged::page_size(4_096), NZUsize!(8)),
+            page_cache: page_cache(),
             mailbox_size: NonZeroUsize::new(128).unwrap(),
         };
         let mut storage_sync_task: Option<Handle<()>> = None;
@@ -1033,9 +1038,10 @@ impl<S: Fixture> Cluster<S> {
         }
         engine.join().await;
 
+        // Let cancelled children release their storage handles before a restart or seal.
+        self.context.sleep(Duration::from_millis(1)).await;
         #[cfg(test)]
         {
-            self.context.sleep(Duration::from_millis(1)).await;
             let remaining = count_running_tasks(&self.context, &task_prefix);
             assert_eq!(
                 remaining, 0,

@@ -6,6 +6,8 @@
 
 pub(crate) mod checkpoint;
 pub(crate) mod cut;
+#[cfg(all(any(test, feature = "fuzz"), not(target_arch = "wasm32")))]
+pub(crate) mod fixtures;
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) mod fuzz;
 #[cfg(not(target_arch = "wasm32"))]
