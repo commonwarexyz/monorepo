@@ -975,12 +975,10 @@ impl Runner {
                 };
 
                 // Only host tasks contribute to a host's registry.
-                let auditor = if let Some(host) = &task.host {
+                let auditor = task.host.as_ref().map_or(&executor.auditor, |host| {
                     host.metrics.task_polls.get_or_create(&task.label).inc();
                     &host.auditor
-                } else {
-                    &executor.auditor
-                };
+                });
                 auditor.event(b"process_task", |hasher| {
                     hasher.update(task.id.to_be_bytes());
                     hasher.update(task.label.name());

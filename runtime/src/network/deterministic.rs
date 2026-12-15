@@ -268,7 +268,7 @@ enum IoWaitTarget {
 }
 
 impl IoWaitTarget {
-    fn blocked(self, pipe: &Pipe) -> bool {
+    const fn blocked(self, pipe: &Pipe) -> bool {
         if pipe.failed {
             return false;
         }
@@ -603,10 +603,11 @@ impl FabricInner {
     }
 
     fn listener_outcome(&self, addr: SocketAddr) -> DialOutcome {
-        match self.listeners.get(&addr) {
-            Some(listener) => DialOutcome::Ready(listener.id),
-            None => DialOutcome::Failed,
-        }
+        self.listeners
+            .get(&addr)
+            .map_or(DialOutcome::Failed, |listener| {
+                DialOutcome::Ready(listener.id)
+            })
     }
 
     /// Start a round trip as soon as both directions deliver. A live change in latency
@@ -1907,10 +1908,10 @@ impl crate::Network for Network {
 
                 // The first poll starts the dial. Later polls reuse its recorded state.
                 let now = inner.now();
-                let outcome = match guard.waiter_id {
-                    Some(id) => inner.pending_dials[&id].outcome,
-                    None => inner.handshake(now, self.ip, socket, None),
-                };
+                let outcome = guard.waiter_id.map_or_else(
+                    || inner.handshake(now, self.ip, socket, None),
+                    |id| inner.pending_dials[&id].outcome,
+                );
                 match outcome {
                     DialOutcome::Ready(listener_id) => {
                         Poll::Ready(self.establish_connection(&mut inner, socket, listener_id))
