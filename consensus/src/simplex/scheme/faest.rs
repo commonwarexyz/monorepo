@@ -1,15 +1,10 @@
 //! FAEST v3.0 implementation of the [`Scheme`] trait for `simplex`.
 //!
-//! [`Scheme`] is **attributable**. Individual signatures can be safely presented to a third party
-//! as evidence of liveness or of committing a fault. Certificates contain signer indices alongside
-//! individual signatures, enabling secure per-validator activity tracking and fault detection.
+//! Votes are attributable. The batcher checks each signature on arrival. A certificate carries one
+//! signature per set bit in the signer bitmap. A `FaestEm128s` signature occupies 3,466 bytes.
 //!
-//! FAEST does not benefit from batch verification, so the batcher verifies signatures as they
-//! arrive. A certificate carries one signature per signer, 3,466 bytes each with `FaestEm128s`.
-//!
-//! FAEST signs deterministically by passing a fixed variant-specific `rho` to `H3`, so
-//! re-signing the same subject produces identical bytes across releases (see
-//! `commonware_cryptography_faest`).
+//! Signing is deterministic. Each variant uses a distinct fixed `rho` in `H3` to separate signing
+//! randomness even if two variants share key bytes.
 
 use crate::simplex::{scheme::Namespace, types::Subject};
 use commonware_cryptography_faest::impl_certificate_faest;

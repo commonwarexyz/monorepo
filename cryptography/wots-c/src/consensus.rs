@@ -1,7 +1,7 @@
-//! Epoch-registered Merkle-tree WOTS+C consensus signatures.
+//! WOTS+C consensus votes authenticated by Merkle roots registered for one epoch.
 //!
-//! Each validator commits once per epoch to `E::SLOTS` one-time WOTS+C keys partitioned across
-//! `E::NUM_ROOTS` binary Merkle subtrees (`EpochRoots<V, E>`):
+//! A full tree divides `E::SLOTS` one-time keys among `E::NUM_ROOTS` subtrees. The validator
+//! publishes a label and one root per subtree.
 //!
 //! ```text
 //!   EpochRoots<V, E> = (label, [R_0, R_1, ..., R_{NUM_ROOTS - 1}])
@@ -14,72 +14,61 @@
 //!     K(s0) K(s1) ... K(s_{B-1})       B = SLOTS / NUM_ROOTS one-time WOTS+C keys
 //! ```
 //!
-//! Each vote (`Notarize`, `Nullify`, or `Finalize`) allocates the next monotonic `slot: u32`,
-//! signs the subject's domain-separated digest under `K(slot)`, and attaches the
-//! `E::SUBTREE_HEIGHT`-hash path to `R_{slot / B}`.
+//! Each new vote signs the subject digest under `K(slot)` and carries the `E::SUBTREE_HEIGHT`
+//! siblings on the path to `R_{slot / B}`. Slots follow signing order. Skipped views consume no
+//! keys.
 //!
-//! - **Decoupled from view numbers**: Stable-leader view jumps do not waste signing slots.
-//! - **Top-Bottom sliding memory**: With the `std` feature enabled, signers retain only the
-//!   `E::NUM_ROOTS` published roots, the active subtree, and an incrementally built next-subtree
-//!   leaf buffer (under 300 KiB RAM for 16-byte nodes on `Epoch2p23Roots16384`, vs ~256 MiB
-//!   packed for a full tree of 16-byte nodes). Without `std`, signers keep no subtree cache and
-//!   rebuild the active subtree on every `sign` call.
-//! - **Monotonic and crash-safe**: Every `sign` call consumes a fresh monotonic slot. Callers
-//!   own retry idempotence by retaining and retransmitting the signed vote (as Simplex `Round`
-//!   does for nullify retries), and must map each epoch signing tree 1:1 to one durable partition
-//!   and preserve the signature with the highest slot for recovery.
+//! # Recovery
+//!
+//! Use one durable partition per signing tree. Persist each vote before releasing it and retain the
+//! vote with the highest slot, even if a later view has finalized. After a restart, recover that
+//! slot before signing. Retransmit the original vote on retry. Signing the subject again spends
+//! another key.
+//!
+//! With `std` the signer caches the active subtree and prepares leaves for the next one. Without
+//! `std` it rebuilds the active subtree for each signature.
 //!
 //! # Light Clients
 //!
-//! Each [VoteSignature] deterministically recovers its subtree root `R_r` from
-//! `(slot, WOTS+C sig, SUBTREE_HEIGHT path)`. Full validators store every participant's
-//! [EpochRoots] and stop at `R_r`. Light clients instead store one 32-byte [EpochSuperRoot]
-//! (plus the participant count) and verify unmodified [Certificate]s paired with an on-demand
-//! [CertificateProof] produced by any full node's [EpochSuperTree]:
+//! Full validators recover a one-time key from the signed subject and [VoteSignature], then check
+//! its path against the signer's [EpochRoots]. Light clients keep a trusted 32-byte
+//! [EpochSuperRoot] and participant count for the epoch. A full node with an [EpochSuperTree] can
+//! supply a [CertificateProof] for an ordinary [Certificate].
 //!
 //! ```text
-//!   LightClientVerifier stores ONLY:  EpochSuperRoot (32 B) + n
-//!                                              |
-//!                          deduplicated validator multiproof (at most half the padded leaf count)
-//!                                              |
-//!                        +---------------------+---------------------+
-//!                        v                                           v
-//!              Validator 0 leaf                            Validator k leaf
-//!         (idx, id, label, roots_root)                (idx, id, label, roots_root)
-//!                        |                                           |
-//!              log2(NUM_ROOTS) hashes                      log2(NUM_ROOTS) hashes
-//!                        v                                           v
-//!                   R_r (N bytes)                               R_r (N bytes)  <-- Full validators stop here
-//!                        |                                           |
-//!             SUBTREE_HEIGHT hashes                       SUBTREE_HEIGHT hashes
-//!                        v                                           v
-//!                    K(slot)                                     K(slot)       <-- Recovered from VoteSignature
+//!   subject + signer identity + label + VoteSignature
+//!                        |
+//!                        v
+//!                     K(slot)
+//!                        |  SUBTREE_HEIGHT siblings from the vote
+//!                        v
+//!                       R_r  <- full validators compare with registered root r
+//!                        |  hash with r, then log2(NUM_ROOTS) siblings per signer
+//!                        v
+//!              root of the signer's roots
+//!                        |  bind participant index, identity and label
+//!                        v
+//!                 validator leaf
+//!                        |  shared multiproof for the signing validators
+//!                        v
+//!                validator tree root
+//!                        |  bind suite, tree dimensions and participant count
+//!                        v
+//!                 EpochSuperRoot
 //! ```
 //!
-//! To catch up across epochs from a single trusted `(epoch e, EpochSuperRoot_e, n_e)`, the
-//! final boundary header of each epoch commits the next epoch's `(EpochSuperRoot_{e+1}, n_{e+1})`
-//! under a quorum [LightCertificate]. A light client walks one boundary header per skipped epoch
-//! without downloading intermediate blocks, then verifies any block header in the latest epoch:
+//! An application can use [LightCertificate]s to authenticate epoch transitions if each boundary
+//! header commits to the next epoch, its super-root and its participant count. Starting at a
+//! trusted checkpoint, the client needs one certified boundary header per transition.
 //!
 //! ```text
-//!   Trusted checkpoint: (epoch e, EpochSuperRoot_e, n_e)
-//!         |
-//!         |  verify LightCertificate_e on epoch e's final boundary header
-//!         |  header commits: (epoch e+1, EpochSuperRoot_{e+1}, n_{e+1})
-//!         v
-//!   (epoch e+1, EpochSuperRoot_{e+1}, n_{e+1})
-//!         |
-//!         |  verify LightCertificate_{e+1} on epoch e+1's final boundary header
-//!         |  header commits: (epoch e+2, EpochSuperRoot_{e+2}, n_{e+2})
-//!         v
-//!         ...  (1 boundary header + LightCertificate per skipped epoch)
-//!         |
-//!         v
-//!   (epoch E, EpochSuperRoot_E, n_E)        <-- latest epoch
-//!         |
-//!         |  verify LightCertificate_E on the latest header (or walk headers)
-//!         v
-//!   Verified latest block header (state root, height)
+//!   trusted (epoch e, root_e, count_e)
+//!        |  verify the boundary header under epoch e
+//!        v
+//!   committed (epoch e+1, root_{e+1}, count_{e+1})
+//!        |  repeat for each intervening boundary
+//!        v
+//!   latest trusted epoch -> verify a certified header in that epoch
 //! ```
 
 use crate::{
@@ -118,17 +107,37 @@ use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 
+/// Binds each subtree parent to its position and the epoch label.
 const DOMAIN_NODE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_NODE";
+
+/// Separates signed root registrations from signed votes.
 const DOMAIN_REGISTRATION: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_REGISTRATION";
+
+/// Binds a subject to the signing identity and the epoch tree dimensions.
 const DOMAIN_VOTE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_VOTE";
+
+/// Marks a subtree with no signing keys in a partial tree.
 const DOMAIN_EMPTY_ROOT: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_EMPTY_ROOT";
+
+/// Commits a registered root at its subtree index.
 const DOMAIN_LC_ROOT_LEAF: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_ROOT_LEAF";
+
+/// Combines siblings within one validator's tree of roots.
 const DOMAIN_LC_ROOT_NODE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_ROOT_NODE";
+
+/// Commits the identity, index, label and roots of one validator.
 const DOMAIN_LC_VALIDATOR_LEAF: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_VALIDATOR_LEAF";
+
+/// Pads the validator tree without inventing signing identities.
 const DOMAIN_LC_EMPTY_LEAF: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_EMPTY_LEAF";
+
+/// Combines siblings in the committee tree.
 const DOMAIN_LC_SUPER_NODE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_SUPER_NODE";
+
+/// Commits the suite and unpadded committee size with the validator tree root.
 const DOMAIN_LC_SUPER_ROOT: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_SUPER_ROOT";
 
+/// Encodes the hash family, chain parameters and tree dimensions in a fixed order.
 const fn consensus_suite_id<V: Variant, E: EpochConfig>() -> [u8; 17] {
     assert!(V::N <= u8::MAX as usize);
     assert!(V::W <= u16::MAX as usize);
@@ -160,8 +169,8 @@ const fn consensus_suite_id<V: Variant, E: EpochConfig>() -> [u8; 17] {
     ]
 }
 
-/// Computes the per-signer domain-separated vote digest binding the WOTS+C variant, epoch
-/// geometry, signer identity, length-prefixed subject namespace, and subject message.
+/// Binds the suite, signer identity and subject to the vote. Prefixing the namespace length
+/// separates it from the message even when either is empty.
 fn vote_message_digest<P: IdentityPublicKey, V: Variant, E: EpochConfig>(
     namespace: &[u8],
     msg: &[u8],
@@ -185,17 +194,16 @@ fn vote_message_digest<P: IdentityPublicKey, V: Variant, E: EpochConfig>(
     ])
 }
 
-/// Maximum batch size for leaf keygen so temporary per-thread memory stays bounded.
+/// Limit temporary chain storage per worker while deriving leaves.
 const KEYGEN_LEAF_CHUNK: usize = 512;
 
-/// Leaves built per incremental next-subtree step (8 * 14 = 112 = 7 full 16-lane SIMD waves
-/// for W512, keeping inline signing free of subtree work on 7 out of 8 votes).
+/// Leaves prepared in one step. Eight W512 keys supply 112 chains, enough to fill seven groups of
+/// 16 lanes.
 #[cfg(feature = "std")]
 const NEXT_SUBTREE_STEP_BATCH: usize = 8;
 
-/// Epoch Merkle-tree geometry configuration.
-///
-/// Sealed to the workspace's power-of-two epoch profiles.
+/// Dimensions of a complete epoch tree. Both the slot count and the number of roots are powers of
+/// two.
 pub trait EpochConfig:
     Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + sealed::SealedEpoch
 {
@@ -250,51 +258,49 @@ macro_rules! impl_epoch_config {
     };
 }
 
-/// 7-day multi-root production profile: `2^23` (8,388,608) slots across 16,384 roots
-/// (256 KiB/validator for `N = 16`, `SUBTREE_HEIGHT = 9` -> 144 B path, 388 B `W512` vote).
-///
-/// At 7 blocks/s (2 votes/block = 14 slots/s), covers 6.93 days of continuous consensus.
+/// 8,388,608 slots across 16,384 roots. With 16-byte nodes the roots occupy 256 KiB, excluding the
+/// label. A W512 vote carries a 144-byte path and occupies 388 bytes.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Epoch2p23Roots16384;
 impl_epoch_config!(Epoch2p23Roots16384, 1 << 23, 16_384, 9);
 
-/// 7-day compact-root profile: `2^23` (8,388,608) slots across 4,096 roots
-/// (64 KiB/validator for `N = 16`, `SUBTREE_HEIGHT = 11` -> 176 B path, 420 B `W512` vote).
+/// 8,388,608 slots across 4,096 roots. With 16-byte nodes the roots occupy 64 KiB, excluding the
+/// label. A W512 vote carries a 176-byte path and occupies 420 bytes.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Epoch2p23Roots4096;
 impl_epoch_config!(Epoch2p23Roots4096, 1 << 23, 4_096, 11);
 
-/// 65,536-slot multi-root profile across 64 roots (1 KiB/validator, `SUBTREE_HEIGHT = 10`).
+/// 65,536 slots across 64 roots with 10 hashes per path.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Epoch2p16Roots64;
 impl_epoch_config!(Epoch2p16Roots64, 65_536, 64, 10);
 
-/// Single-root 65,536-slot profile (`SUBTREE_HEIGHT = 16`).
+/// 65,536 slots under one root with 16 hashes per path.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Epoch2p16Root1;
 impl_epoch_config!(Epoch2p16Root1, 65_536, 1, 16);
 
-/// Single-root 16,384-slot profile (`SUBTREE_HEIGHT = 14`).
+/// 16,384 slots under one root with 14 hashes per path.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Epoch2p14Root1;
 impl_epoch_config!(Epoch2p14Root1, 16_384, 1, 14);
 
-/// Medium multi-root test profile: 1,024 slots across 4 roots (`SUBTREE_HEIGHT = 8`).
+/// 1,024 slots across four roots with eight hashes per path.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Epoch2p10Roots4;
 impl_epoch_config!(Epoch2p10Roots4, 1_024, 4, 8);
 
-/// Compact 256-slot single-root profile (`SUBTREE_HEIGHT = 8`).
+/// 256 slots under one root with eight hashes per path.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Epoch2p8Root1;
 impl_epoch_config!(Epoch2p8Root1, 256, 1, 8);
 
-/// Small multi-root profile: 64 slots across 4 roots (`SUBTREE_HEIGHT = 4`).
+/// 64 slots across four roots with four hashes per path.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Epoch2p6Roots4;
 impl_epoch_config!(Epoch2p6Roots4, 64, 4, 4);
 
-/// Minimal multi-root profile: 16 slots across 2 roots (`SUBTREE_HEIGHT = 3`).
+/// 16 slots across two roots with three hashes per path.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Epoch2p4Roots2;
 impl_epoch_config!(Epoch2p4Roots2, 16, 2, 3);
@@ -303,10 +309,6 @@ impl_epoch_config!(Epoch2p4Roots2, 16, 2, 3);
 const fn slots_per_root<E: EpochConfig>() -> usize {
     E::SLOTS / E::NUM_ROOTS
 }
-
-// ============================================================================
-// Merkle Helpers
-// ============================================================================
 
 #[inline]
 fn hash_merkle_node<V: Variant>(
@@ -335,7 +337,7 @@ fn hash_merkle_node<V: Variant>(
 fn empty_subtree_root<V: Variant>(label: &Label, root_idx: u32) -> PublicKey<V> {
     let raw =
         <V::Suite as HashSuite>::hash_n(&[DOMAIN_EMPTY_ROOT, label, &root_idx.to_le_bytes()], V::N);
-    PublicKey::decode(Copying(&raw[..V::N])).expect("hash output matches PublicKey size")
+    PublicKey::decode(Copying(&raw[..V::N])).expect("an empty root must have the public key width")
 }
 
 #[inline]
@@ -345,6 +347,7 @@ fn compute_merkle_root_from_path<V: Variant, E: EpochConfig>(
     leaf: &[u8],
     path: &[PublicKey<V>],
 ) -> Option<(usize, [u8; MAX_N])> {
+    // Reject slots and paths outside the registered tree before deriving any indices.
     let slot_usize = slot as usize;
     if slot_usize >= E::SLOTS || path.len() != E::SUBTREE_HEIGHT {
         return None;
@@ -353,6 +356,7 @@ fn compute_merkle_root_from_path<V: Variant, E: EpochConfig>(
     let root_idx = slot_usize / per_root;
     let mut idx = (slot_usize % per_root) as u32;
 
+    // The low bit selects the sibling side. Each step shifts the index to its parent.
     let mut cur = [0u8; MAX_N];
     cur[..V::N].copy_from_slice(&leaf[..V::N]);
     for (h, sib) in path.iter().enumerate() {
@@ -392,10 +396,12 @@ fn verify_merkle_path<V: Variant, E: EpochConfig>(
         .is_some_and(|(root_idx, cur)| cur[..V::N] == *roots.roots[root_idx].as_ref())
 }
 
-/// Packed flat binary Merkle subtree holding `2 * B - 1` nodes of `V::N` bytes each.
+/// Packed subtree of `2 * B - 1` nodes, each `V::N` bytes. Here `B = SLOTS / NUM_ROOTS`.
 ///
-/// Level 0 (the `B = SLOTS / NUM_ROOTS` leaves) occupies indices `0..B`, level 1 occupies
-/// `B..B + B/2`, and the root occupies index `2 * B - 2`.
+/// ```text
+///   leaves      first parents             root
+///   0 .. B   |  B .. B + B/2  |  ...  |  2*B - 2
+/// ```
 #[derive(Clone)]
 struct FlatSubtree<V: Variant, E: EpochConfig> {
     #[cfg(feature = "std")]
@@ -407,6 +413,7 @@ struct FlatSubtree<V: Variant, E: EpochConfig> {
 impl<V: Variant, E: EpochConfig> FlatSubtree<V, E> {
     /// Builds all internal nodes above `leaves` (length `slots_per_root::<E>() * V::N`).
     fn from_leaves(label: &Label, root_idx: usize, leaves: Vec<u8>) -> Self {
+        // The first level holds the one-time public keys in slot order.
         let n = V::N;
         let per_root = slots_per_root::<E>();
         debug_assert_eq!(leaves.len(), per_root * n);
@@ -414,6 +421,7 @@ impl<V: Variant, E: EpochConfig> FlatSubtree<V, E> {
         let mut nodes = vec![0u8; total_nodes * n];
         nodes[..per_root * n].copy_from_slice(&leaves);
 
+        // Append each parent level directly after its children.
         let mut prev_off = 0usize;
         let mut prev_len = per_root;
         for h in 1..=E::SUBTREE_HEIGHT {
@@ -446,11 +454,14 @@ impl<V: Variant, E: EpochConfig> FlatSubtree<V, E> {
 
     /// Computes every leaf of subtree `root_idx` in bounded SIMD chunks and folds the tree.
     fn build(seed: &[u8; SEED_LEN], label: Label, root_idx: usize) -> Self {
+        // The subtree index selects a contiguous range of one-time keys.
         let n = V::N;
         let per_root = slots_per_root::<E>();
         let base_slot = (root_idx * per_root) as u64;
         let mut leaves = vec![0u8; per_root * n];
         let mut done = 0usize;
+
+        // Derive leaves in bounded batches before retaining all levels for proofs.
         while done < per_root {
             let chunk = (per_root - done).min(KEYGEN_LEAF_CHUNK);
             let pks =
@@ -467,7 +478,8 @@ impl<V: Variant, E: EpochConfig> FlatSubtree<V, E> {
     fn root(&self) -> PublicKey<V> {
         let n = V::N;
         let start = self.nodes.len() - n;
-        PublicKey::decode(Copying(&self.nodes[start..])).expect("root matches PublicKey size")
+        PublicKey::decode(Copying(&self.nodes[start..]))
+            .expect("the final node must have the public key width")
     }
 
     fn merkle_path(&self, leaf_idx: usize) -> E::Path<PublicKey<V>> {
@@ -475,11 +487,13 @@ impl<V: Variant, E: EpochConfig> FlatSubtree<V, E> {
         let mut idx = leaf_idx;
         let mut level_off = 0usize;
         let mut level_len = slots_per_root::<E>();
+
+        // Read the sibling at each level, starting next to the selected leaf.
         E::build_path(|_| {
             let sib = idx ^ 1;
             let off = (level_off + sib) * n;
             let node = PublicKey::decode(Copying(&self.nodes[off..off + n]))
-                .expect("node matches PublicKey size");
+                .expect("a sibling must have the public key width");
             level_off += level_len;
             level_len >>= 1;
             idx >>= 1;
@@ -494,6 +508,7 @@ fn compute_subtree_root<V: Variant, E: EpochConfig>(
     label: Label,
     root_idx: usize,
 ) -> PublicKey<V> {
+    // Derive the leaves in slot order using a single level of storage.
     let n = V::N;
     let per_root = slots_per_root::<E>();
     let base_slot = (root_idx * per_root) as u64;
@@ -509,6 +524,7 @@ fn compute_subtree_root<V: Variant, E: EpochConfig>(
         done += chunk;
     }
 
+    // Each pair can be overwritten once its parent has been computed.
     let mut cur_len = per_root;
     for h in 1..=E::SUBTREE_HEIGHT {
         let next_len = cur_len >> 1;
@@ -525,12 +541,8 @@ fn compute_subtree_root<V: Variant, E: EpochConfig>(
         }
         cur_len = next_len;
     }
-    PublicKey::decode(Copying(&level[..n])).expect("root matches PublicKey size")
+    PublicKey::decode(Copying(&level[..n])).expect("the root must have the public key width")
 }
-
-// ============================================================================
-// EpochRoots, EpochRegistration, EpochTree
-// ============================================================================
 
 /// Published per-validator epoch Merkle roots (`label` + `E::NUM_ROOTS` roots).
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -539,6 +551,8 @@ pub struct EpochRoots<V: Variant, E: EpochConfig> {
     pub label: Label,
     /// `E::NUM_ROOTS` Merkle subtree roots.
     roots: Vec<PublicKey<V>>,
+
+    /// Fixes the number of roots through the epoch configuration.
     _epoch: PhantomData<E>,
 }
 
@@ -604,20 +618,21 @@ impl<V: Variant, E: EpochConfig> arbitrary::Arbitrary<'_> for EpochRoots<V, E> {
     }
 }
 
-/// Identity-signed epoch registration binding a validator's long-term identity key to its
-/// [EpochRoots] for a specific `epoch_id`.
+/// A validator's identity signature binds its [EpochRoots] to an epoch and a WOTS+C suite.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct EpochRegistration<P: IdentityPublicKey, V: Variant, E: EpochConfig> {
     /// Epoch identifier.
     pub epoch_id: u64,
     /// Validator's published epoch roots.
     pub roots: EpochRoots<V, E>,
-    /// Signature over `(epoch_id, roots)` under the validator's identity key (e.g., SLH-DSA-B-128f).
+    /// Identity signature over the registration payload.
     pub signature: P::Signature,
 }
 
 impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochRegistration<P, V, E> {
     fn registration_payload(epoch_id: u64, roots: &EpochRoots<V, E>) -> Vec<u8> {
+        // The signed epoch uses little-endian bytes. The wire encoding of the registration is
+        // separate.
         let suite = const { consensus_suite_id::<V, E>() };
         let mut payload = Vec::with_capacity(
             DOMAIN_REGISTRATION.len() + suite.len() + 8 + EpochRoots::<V, E>::SIZE,
@@ -629,7 +644,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochRegistration<P, V, E
         payload
     }
 
-    /// Signs `(epoch_id, roots)` using `signer` under `namespace`.
+    /// Signs the suite, epoch and roots under `namespace`.
     pub fn sign<S: IdentitySigner<PublicKey = P, Signature = P::Signature>>(
         signer: &S,
         namespace: &[u8],
@@ -645,7 +660,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochRegistration<P, V, E
         }
     }
 
-    /// Verifies that `identity` signed `(self.epoch_id, self.roots)` under `namespace`.
+    /// Checks the registration under `identity` and `namespace`.
     pub fn verify(&self, identity: &P, namespace: &[u8]) -> bool {
         let payload = Self::registration_payload(self.epoch_id, &self.roots);
         identity.verify(namespace, &payload, &self.signature)
@@ -694,11 +709,8 @@ where
     }
 }
 
-/// Top-Bottom sliding epoch tree for one validator.
-///
-/// Retains only the secret seed, the `E::NUM_ROOTS` published roots, and the active subtree
-/// (subtree 0 is built upfront and subsequent subtrees are built incrementally in `std` builds).
-/// For 16-byte variants at `Epoch2p23Roots16384`, this keeps validator memory under 300 KiB.
+/// One validator's secret seed and public commitments for an epoch. With `std` the tree also
+/// retains the first subtree for the signer.
 pub struct EpochTree<V: Variant, E: EpochConfig> {
     seed: Secret<[u8; SEED_LEN]>,
     label: Label,
@@ -715,17 +727,14 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
         Self::build_parallel(seed, label, &commonware_parallel::Sequential)
     }
 
-    /// Builds all `E::NUM_ROOTS` subtrees in parallel using `strategy`.
+    /// Builds all subtrees with `strategy` scheduling the roots after the first.
     pub fn build_parallel(seed: [u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
         Self::build_prefix(seed, label, E::NUM_ROOTS, strategy)
     }
 
-    /// Builds the first `active_roots` subtrees genuinely in parallel and fills the remaining
-    /// `active_roots..E::NUM_ROOTS` slots with domain-separated empty commitments.
-    ///
-    /// Useful for devnets and benchmarks that exercise the full `EpochRoots<V, E>` wire geometry
-    /// without computing all `E::SLOTS` leaves upfront. Signing beyond
-    /// `active_roots * (E::SLOTS / E::NUM_ROOTS)` slots fails closed (`None`).
+    /// Builds `active_roots` subtrees and fills unused entries with distinct empty commitments. The
+    /// registration keeps its full encoded size. Only the first
+    /// `active_roots * (E::SLOTS / E::NUM_ROOTS)` slots can sign.
     ///
     /// # Panics
     ///
@@ -740,16 +749,21 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
             active_roots >= 1 && active_roots <= E::NUM_ROOTS,
             "active_roots must be in 1..=E::NUM_ROOTS"
         );
+
+        // Keep the first subtree ready for signing when caching is enabled.
         let initial_subtree = FlatSubtree::<V, E>::build(&seed, label, 0);
         let mut roots = Vec::with_capacity(E::NUM_ROOTS);
         roots.push(initial_subtree.root());
 
+        // Only the roots of the other active subtrees need to survive construction.
         if active_roots > 1 {
             let rest: Vec<usize> = (1..active_roots).collect();
             let tail_roots =
                 strategy.map_collect_vec(&rest, |&r| compute_subtree_root::<V, E>(&seed, label, r));
             roots.extend(tail_roots);
         }
+
+        // Inactive entries still commit to the label and their own position.
         for r in active_roots..E::NUM_ROOTS {
             roots.push(empty_subtree_root::<V>(&label, r as u32));
         }
@@ -765,25 +779,22 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
         }
     }
 
-    /// Reconstructs an `EpochTree` immediately from its `seed` and previously published
-    /// `EpochRoots` without recomputing all `E::NUM_ROOTS` subtrees.
-    ///
-    /// Recomputes subtree `0` and verifies that its root matches `roots.roots[0]`, returning
-    /// `None` on mismatch.
+    /// Restores a full tree from its seed and registered roots. Returns `None` for an empty
+    /// commitment or a mismatch in the first subtree. The signer checks each later subtree before
+    /// using it.
     pub fn from_roots(seed: [u8; SEED_LEN], roots: EpochRoots<V, E>) -> Option<Self> {
         Self::from_roots_prefix(seed, roots, E::NUM_ROOTS)
     }
 
-    /// Reconstructs a prefix-built `EpochTree` from `seed` and `roots`, capping signing at
-    /// `active_roots` subtrees.
-    ///
-    /// Rejects `active_roots` outside `1..=E::NUM_ROOTS`, a mismatch on subtree `0`, or any
-    /// empty-subtree sentinel inside `0..active_roots`.
+    /// Restores a tree with signing limited to the first `active_roots` subtrees. Returns `None` if
+    /// the count falls outside `1..=E::NUM_ROOTS`, any active root is an empty commitment or the
+    /// first subtree disagrees with its registration.
     pub fn from_roots_prefix(
         seed: [u8; SEED_LEN],
         roots: EpochRoots<V, E>,
         active_roots: usize,
     ) -> Option<Self> {
+        // A shorter prefix may exclude published roots, but cannot activate an empty one.
         debug_assert_eq!(roots.roots.len(), E::NUM_ROOTS);
         if active_roots == 0 || active_roots > E::NUM_ROOTS {
             return None;
@@ -793,6 +804,8 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
         {
             return None;
         }
+
+        // Check the seed against the first root before handing the tree to a signer.
         let initial_subtree = FlatSubtree::<V, E>::build(&seed, roots.label, 0);
         if initial_subtree.root() != roots.roots[0] {
             return None;
@@ -828,14 +841,8 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
     }
 }
 
-// ============================================================================
-// Wire Payloads: VoteSignature (CodecFixed) & Certificate
-// ============================================================================
-
-/// Fixed-size individual vote signature (`slot || wots_c_sig || merkle_path`).
-///
-/// With `WotsCBlake3W512` (240 B) and `Epoch2p23Roots16384` (`SUBTREE_HEIGHT = 9`, 144 B path),
-/// every vote is `4 + 240 + 144 = 388 B` with zero padding.
+/// A vote signature encodes as `slot || signature || path` without padding. For W512 and
+/// `Epoch2p23Roots16384` the fields occupy 4, 240 and 144 bytes respectively.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct VoteSignature<V: Variant, E: EpochConfig> {
     /// Monotonic one-time key slot in `0..E::SLOTS`.
@@ -844,6 +851,8 @@ pub struct VoteSignature<V: Variant, E: EpochConfig> {
     pub signature: Signature<V>,
     /// Inline Merkle authentication path of length `E::SUBTREE_HEIGHT`.
     pub path: E::Path<PublicKey<V>>,
+
+    /// Binds the path to its epoch tree dimensions.
     _epoch: PhantomData<E>,
 }
 
@@ -861,6 +870,7 @@ impl<V: Variant, E: EpochConfig> Read for VoteSignature<V, E> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        // An out-of-range slot cannot name a registered one-time key.
         let slot = u32::read(buf)?;
         if (slot as usize) >= E::SLOTS {
             return Err(CodecError::Invalid(
@@ -929,8 +939,7 @@ impl<V: Variant, E: EpochConfig> arbitrary::Arbitrary<'_> for VoteSignature<V, E
     }
 }
 
-/// Self-contained consensus certificate pairing a signer bitmap with each signer's
-/// [VoteSignature].
+/// A signer bitmap followed by one [VoteSignature] per set bit.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Certificate<V: Variant, E: EpochConfig> {
     /// Bitmap of participants who signed this certificate.
@@ -958,6 +967,7 @@ impl<V: Variant, E: EpochConfig> Read for Certificate<V, E> {
     type Cfg = usize;
 
     fn read_cfg(buf: &mut impl Buf, max_participants: &usize) -> Result<Self, CodecError> {
+        // The bitmap determines how many signatures must follow.
         let signers = Signers::read_cfg(buf, max_participants)?;
         let count = signers.count();
         if count == 0 {
@@ -966,6 +976,8 @@ impl<V: Variant, E: EpochConfig> Read for Certificate<V, E> {
                 "empty signers",
             ));
         }
+
+        // Check that all fixed-size signatures fit before allocating their vector.
         let signatures = commonware_codec::util::read_fixed_vec(buf, count, &())?;
         Ok(Self {
             signers,
@@ -979,7 +991,7 @@ impl<V: Variant, E: EpochConfig> arbitrary::Arbitrary<'_> for Certificate<V, E> 
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         let count = u.int_in_range(1usize..=8usize)?;
         let signers = Signers::new(count as u32, (0..count as u32).map(Participant::new))
-            .expect("valid signers");
+            .expect("consecutive indices must form a valid signer set");
         let mut signatures = Vec::with_capacity(count);
         for _ in 0..count {
             signatures.push(u.arbitrary()?);
@@ -991,17 +1003,18 @@ impl<V: Variant, E: EpochConfig> arbitrary::Arbitrary<'_> for Certificate<V, E> 
     }
 }
 
-// ============================================================================
-// Signer State (Sliding Subtrees + Batched Next-Subtree Builder)
-// ============================================================================
-
+/// Signing position and cached subtree data shared by every clone of a signer.
 #[cfg(feature = "std")]
 struct SlidingState<V: Variant, E: EpochConfig> {
+    /// First unspent slot. Recovery may move it beyond the cached subtree.
     next_slot: u64,
+    /// Complete subtree for the most recent signing position.
     current: FlatSubtree<V, E>,
-    /// Incrementally computed leaves for `current.root_idx + 1` (empty when none in flight).
+    /// Index of the subtree immediately after `current`.
     next_root_idx: usize,
+    /// Space for the next subtree's leaves, empty past the last active root.
     next_leaves: Vec<u8>,
+    /// Number of initialized leaves at the start of `next_leaves`.
     next_built: usize,
 }
 
@@ -1038,7 +1051,7 @@ impl<V: Variant, E: EpochConfig> SlidingState<V, E> {
         let n = V::N;
 
         let new_subtree = if target_root == self.next_root_idx && !self.next_leaves.is_empty() {
-            // Finish any unbuilt leaves of the prefetched subtree (usually 0 in steady state).
+            // Finish any leaves still missing when signing crosses the subtree boundary.
             if self.next_built < per_root {
                 let base_slot = (target_root * per_root) as u64;
                 let mut done = self.next_built;
@@ -1063,10 +1076,12 @@ impl<V: Variant, E: EpochConfig> SlidingState<V, E> {
             FlatSubtree::<V, E>::build(seed, label, target_root)
         };
 
+        // Never sign from a rebuilt subtree that disagrees with its registered root.
         if new_subtree.root() != roots[target_root] {
             return false;
         }
 
+        // Only the verified subtree can become the source of authentication paths.
         self.current = new_subtree;
         self.next_root_idx = target_root + 1;
         self.next_built = 0;
@@ -1080,8 +1095,7 @@ impl<V: Variant, E: EpochConfig> SlidingState<V, E> {
         true
     }
 
-    /// Advances the incremental build of `current.root_idx + 1` by up to `max_leaves` leaves
-    /// using cross-key SIMD waves, returning the number of leaves built.
+    /// Builds up to `max_leaves` more leaves for the next subtree and returns the number built.
     fn step_next_subtree_batch(
         &mut self,
         seed: &[u8; SEED_LEN],
@@ -1097,6 +1111,8 @@ impl<V: Variant, E: EpochConfig> SlidingState<V, E> {
         {
             return 0;
         }
+
+        // Fill a consecutive run after the leaves already prepared.
         let count = (per_root - self.next_built).min(max_leaves);
         let start_slot = (self.next_root_idx * per_root + self.next_built) as u64;
         let pks = PreparedKey::<V>::public_keys_batch(seed, label, start_slot, count);
@@ -1136,7 +1152,7 @@ impl<V: Variant, E: EpochConfig> Debug for SignerState<V, E> {
 
 impl<V: Variant, E: EpochConfig> SignerState<V, E> {
     fn new(index: Participant, tree: EpochTree<V, E>) -> Self {
-        let max_slots = u32::try_from(tree.max_slots()).expect("epoch slots fit in u32");
+        let max_slots = u32::try_from(tree.max_slots()).expect("the slot count must fit in u32");
         let active_roots = tree.active_roots;
         #[cfg(feature = "std")]
         let sliding = Mutex::new(SlidingState::new(tree.initial_subtree, active_roots));
@@ -1173,8 +1189,8 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
     fn sign_digest(&self, msg_digest: &[u8; 32]) -> Option<VoteSignature<V, E>> {
         #[cfg(feature = "std")]
         {
-            // Claim the next monotonic slot and copy its inline Merkle path under the lock,
-            // then drop the lock before salt grinding and WOTS+C chain signing.
+            // Reserve the slot and copy its authentication path under the lock. Signing can then
+            // proceed independently of later reservations.
             let (slot, path) = {
                 let mut guard = self.sliding.lock();
                 if guard.next_slot >= u64::from(self.max_slots) {
@@ -1185,6 +1201,7 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
                 let root_idx = (slot as usize) / per_root;
                 let leaf_idx = (slot as usize) % per_root;
 
+                // A failed root check disables further signing with this tree.
                 let ok = self.seed.expose(|s| {
                     guard.ensure_subtree(s, self.label, &self.roots, self.active_roots, root_idx)
                 });
@@ -1195,8 +1212,8 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
                 guard.next_slot += 1;
                 let path = guard.current.merkle_path(leaf_idx);
 
-                // If background preparation has not stayed ahead of `leaf_idx`, advance in a
-                // full cross-key SIMD batch (leaving 7 of 8 votes free of subtree work).
+                // If preparation has fallen behind the current leaf, build a batch so later votes
+                // can skip this work.
                 if guard.next_built <= leaf_idx {
                     self.seed.expose(|s| {
                         guard.step_next_subtree_batch(
@@ -1210,6 +1227,7 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
                 (slot, path)
             };
 
+            // The reserved slot and its path are private to this signing attempt.
             let signature = self.seed.expose(|s| {
                 PreparedKey::<V>::sign_stateless_digest(s, self.label, u64::from(slot), msg_digest)
             });
@@ -1222,6 +1240,7 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
         }
         #[cfg(not(feature = "std"))]
         {
+            // Without a cache, only the slot reservation has to be shared between clones.
             let slot = loop {
                 let cur = self.next_slot.load(AtomicOrdering::SeqCst);
                 if cur >= self.max_slots {
@@ -1240,6 +1259,8 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
                     break cur;
                 }
             };
+
+            // Rebuild and check the reserved slot's subtree before signing.
             let per_root = slots_per_root::<E>();
             let root_idx = (slot as usize) / per_root;
             let leaf_idx = (slot as usize) % per_root;
@@ -1264,6 +1285,7 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
     }
 
     fn recover_slot(&self, slot: u64) {
+        // Replay can encounter the same vote twice or visit a lower slot later.
         let next = slot.saturating_add(1);
         #[cfg(feature = "std")]
         {
@@ -1291,12 +1313,8 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
     }
 }
 
-// ============================================================================
-// Generic Consensus Scheme
-// ============================================================================
-
-/// Generic consensus WOTS+C certificate scheme parameterized over identity key `P`,
-/// WOTS+C variant `V`, epoch geometry `E`, and subject namespace `N`.
+/// A WOTS+C committee with identity keys `P`, variant `V`, epoch tree `E` and subject namespace
+/// `N`.
 #[derive(Clone, Debug)]
 pub struct Generic<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> {
     participants: Arc<BiMap<P, EpochRoots<V, E>>>,
@@ -1305,12 +1323,13 @@ pub struct Generic<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespac
 }
 
 impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, V, E, N> {
-    /// Creates a signing instance if `tree`'s roots match one of `participants`.
+    /// Creates a signer for the participant whose label and full root list match `tree`.
     pub fn signer(
         namespace: &[u8],
         participants: BiMap<P, EpochRoots<V, E>>,
         tree: EpochTree<V, E>,
     ) -> Option<Self> {
+        // The entire registration identifies the signer. Two validators can share one subtree root.
         let roots = tree.roots();
         let index = participants
             .values()
@@ -1343,16 +1362,14 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         self.signer.as_ref().map(|s| s.index)
     }
 
-    /// Returns the next monotonic slot index that will be used by this signer, if any.
+    /// Returns the signer's slot counter, including after exhaustion, or `None` for a verifier.
     pub fn next_slot(&self) -> Option<u64> {
         self.signer.as_ref().map(|s| s.next_slot())
     }
 
-    /// Pre-computes up to `max_leaves` leaves of the next Merkle subtree off the signing path.
-    ///
-    /// With `std`, callers can invoke this from a background task to keep `sign()` free of
-    /// subtree-building work. Without `std`, this is a no-op returning 0. Returns the number of
-    /// leaves built (0 if already complete, not a signer, or built without `std`).
+    /// Builds up to `max_leaves` leaves of the next subtree and returns the number built. A
+    /// background task can call this to reduce work during signing. A verifier or a build without
+    /// `std` returns zero.
     pub fn prepare_next_subtree(&self, max_leaves: usize) -> usize {
         self.signer
             .as_ref()
@@ -1364,14 +1381,14 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         self.signer.is_some()
     }
 
-    /// Advances the local signer's slot counter past `slot` during startup recovery.
+    /// Advances the signer past `slot` if it has not already passed it.
     pub fn recover_slot(&self, slot: u64) {
         if let Some(signer) = &self.signer {
             signer.recover_slot(slot);
         }
     }
 
-    /// Advances the local signer's slot counter past `signature.slot` and returns that slot.
+    /// Recovers the slot of a local signature without moving backwards. A verifier returns `None`.
     pub fn recover_signature(&self, signature: &VoteSignature<V, E>) -> Option<u64> {
         let signer = self.signer.as_ref()?;
         let slot = u64::from(signature.slot);
@@ -1379,15 +1396,15 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         Some(slot)
     }
 
-    /// Signs `subject` using the next monotonic slot. Each call consumes a new slot. Callers
-    /// that retry a vote must cache and retransmit the returned attestation.
+    /// Spends the next slot to sign `subject`. Retransmit the returned attestation on retry. A
+    /// verifier, an exhausted signer or a signer that detects a root mismatch returns `None`.
     ///
-    /// Without `std`, each call rebuilds the active `E::SLOTS / E::NUM_ROOTS`-leaf subtree to
-    /// compute the authentication path.
+    /// Without `std`, signing rebuilds the active subtree to obtain the authentication path.
     pub fn sign<S>(&self, subject: impl Subject<Namespace = N>) -> Option<Attestation<S>>
     where
         S: CertificateScheme<Signature = VoteSignature<V, E>>,
     {
+        // Include the registered identity even if another validator copied this subtree.
         let signer = self.signer.as_ref()?;
         let signer_pk = self.participants.get(signer.index.into())?;
         let ns = subject.namespace(&self.namespace);
@@ -1409,6 +1426,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
     where
         S: CertificateScheme<Signature = VoteSignature<V, E>>,
     {
+        // Resolve the claimed signer before recovering its one-time key.
         let idx: usize = attestation.signer.into();
         let (Some(signer_pk), Some(roots)) =
             (self.participants.get(idx), self.participants.value(idx))
@@ -1418,6 +1436,8 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         let Some(vote) = attestation.signature.get() else {
             return false;
         };
+
+        // The recovered key must lead to the root at the signed slot.
         let ns = subject.namespace(&self.namespace);
         let msg = subject.message();
         let msg_digest = vote_message_digest::<P, V, E>(ns, &msg, signer_pk);
@@ -1431,7 +1451,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         verify_merkle_path(roots, vote.slot, pk.as_ref(), vote.path.as_ref())
     }
 
-    /// Batch-verifies attestations in parallel cross-signature SIMD waves.
+    /// Checks attestations in batches and reports valid votes and invalid signers.
     pub fn verify_attestations<S, R, I>(
         &self,
         _rng: &mut R,
@@ -1452,6 +1472,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         let ns = subject.namespace(&self.namespace);
         let msg = subject.message();
 
+        // Remember the original positions of votes that can enter the batch.
         let mut batch_indices = Vec::with_capacity(items.len());
         let mut batch_inputs = Vec::with_capacity(items.len());
         for (i, att) in items.iter().enumerate() {
@@ -1472,12 +1493,14 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
             batch_inputs.push((roots, msg_digest, vote));
         }
 
+        // Scatter verdicts back into input order. Skipped entries remain invalid.
         let batch_ok = map_vote_batches::<V, _, _>(&batch_inputs, verify_votes_chunk, strategy);
         let mut ok_flags = vec![false; items.len()];
         for (item_idx, ok) in batch_indices.into_iter().zip(batch_ok) {
             ok_flags[item_idx] = ok;
         }
 
+        // Preserve valid attestations and report each invalid signer once.
         let mut verified = Vec::with_capacity(items.len());
         let mut invalid = BTreeSet::new();
         for (att, ok) in items.into_iter().zip(ok_flags) {
@@ -1500,6 +1523,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         F: Faults,
         I: Iterator<Item = Attestation<S>>,
     {
+        // Count each registered signer once and reject malformed signatures before assembly.
         let mut entries: Vec<(Participant, VoteSignature<V, E>)> = Vec::new();
         let mut seen = BTreeSet::new();
 
@@ -1524,6 +1548,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
             ));
         }
 
+        // The bitmap enumerates signers in index order, so the signatures must follow that order.
         entries.sort_by_key(|(signer, _)| *signer);
         let signers = Signers::new(
             self.participants.len() as u32,
@@ -1537,7 +1562,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         })
     }
 
-    /// Verifies pending attestations in a parallel SIMD batch and assembles a certificate.
+    /// Verifies pending votes and combines them with the verified votes to form a certificate.
     pub fn optimistic_assemble<'a, S, F, R, I, J>(
         &self,
         rng: &mut R,
@@ -1553,10 +1578,13 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         I: IntoIterator<Item = Attestation<S>>,
         J: IntoIterator<Item = &'a Attestation<S>>,
     {
+        // Return the individual verification results on any failure.
         let result = self.verify_attestations(rng, subject, pending, strategy);
         if !result.invalid.is_empty() {
             return Err(result);
         }
+
+        // Only a fully valid batch can contribute to this assembly attempt.
         let Some(all) = NonEmpty::try_new(
             result
                 .verified
@@ -1569,7 +1597,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         self.assemble::<S, F, _>(all).map_err(|_| result)
     }
 
-    /// Verifies a recovered certificate in parallel cross-signature SIMD waves.
+    /// Verifies a quorum of distinct registered signers and their vote signatures.
     pub fn verify_certificate<F: Faults>(
         &self,
         subject: impl Subject<Namespace = N>,
@@ -1621,6 +1649,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         certificate: &'a Certificate<V, E>,
         out: &mut Vec<VoteCheckItem<'a, V, E>>,
     ) -> bool {
+        // Check the roster size, quorum and signature count before pairing votes with signers.
         if certificate.signers.len() != self.participants.len() {
             return false;
         }
@@ -1630,6 +1659,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
             return false;
         }
 
+        // The bitmap fixes the identity and registered roots for each signature.
         let ns = subject.namespace(&self.namespace);
         let msg = subject.message();
 
@@ -1654,12 +1684,12 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         true
     }
 
-    /// Consensus WOTS+C benefits from cross-signature SIMD batch verification.
+    /// Votes can share a batch of WOTS+C chain evaluations.
     pub const fn is_batchable() -> bool {
         true
     }
 
-    /// Individual WOTS+C votes are attributable to their signer.
+    /// Each vote binds the signer's identity to the signed subject.
     pub const fn is_attributable() -> bool {
         true
     }
@@ -1706,8 +1736,8 @@ fn map_vote_batches<V: Variant, T: Sync, R: Clone + Send>(
     process: impl Fn(&[T]) -> Vec<R> + Sync,
     strategy: &impl Strategy,
 ) -> Vec<R> {
-    // The signer advances the chains by TARGET_SUM steps in total.
-    // Verification takes each chain the rest of the way to W - 1.
+    // Every valid signature accounts for `TARGET_SUM` steps. Give the strategy the remaining chain
+    // work per vote.
     let remaining = V::L * (V::W - 1) - V::TARGET_SUM as usize;
     strategy.run_batches(items.len(), NonZeroUsize::MIN, remaining, |batches| {
         if batches.is_whole() {
@@ -1723,6 +1753,7 @@ type VoteCheckItem<'a, V, E> = (&'a EpochRoots<V, E>, [u8; 32], &'a VoteSignatur
 
 /// Runs WOTS+C public-key recovery and Merkle path checks for one chunk of votes.
 fn verify_votes_chunk<V: Variant, E: EpochConfig>(chunk: &[VoteCheckItem<'_, V, E>]) -> Vec<bool> {
+    // Recover the one-time keys together, keeping a verdict position for every vote.
     let mut rec_inputs = Vec::with_capacity(chunk.len());
     for &(roots, msg_digest, vote) in chunk {
         rec_inputs.push((
@@ -1733,6 +1764,8 @@ fn verify_votes_chunk<V: Variant, E: EpochConfig>(chunk: &[VoteCheckItem<'_, V, 
         ));
     }
     let recovered = recover_public_keys_batch_digests::<V>(&rec_inputs);
+
+    // Each signer supplies its own slot and authentication path.
     chunk
         .iter()
         .zip(recovered)
@@ -1743,10 +1776,6 @@ fn verify_votes_chunk<V: Variant, E: EpochConfig>(chunk: &[VoteCheckItem<'_, V, 
         })
         .collect()
 }
-
-// ============================================================================
-// Light-Client Super-Root Commitment & Verifier
-// ============================================================================
 
 #[inline(always)]
 const fn roots_tree_depth<E: EpochConfig>() -> usize {
@@ -1768,8 +1797,14 @@ fn max_validator_proof_hashes(max_participants: usize, signers: usize) -> usize 
     if max_participants <= 1 || signers == 0 {
         return 0;
     }
+
+    // Each signer contributes at most one sibling per level. Each proof node also covers at least
+    // one distinct leaf outside the signing set.
     let depth = (max_participants - 1).ilog2() as usize + 1;
     let by_depth = signers.saturating_mul(depth);
+
+    // Each sibling pair contributes at most one proof hash. If neither leaf signs, a single
+    // ancestor can cover the pair.
     max_participants
         .checked_next_power_of_two()
         .map_or(by_depth, |padded| {
@@ -1802,6 +1837,7 @@ fn hash_validator_leaf<P: IdentityPublicKey, V: Variant>(
     label: &Label,
     roots_root: &[u8; 32],
 ) -> [u8; 32] {
+    // Length-prefix the identity separately from its label and root commitment.
     let id_bytes = identity.encode();
     let mut prefix = [0u8; 10];
     let prefix_len = {
@@ -1838,15 +1874,21 @@ fn hash_super_root<V: Variant, E: EpochConfig>(
     ]))
 }
 
-/// Builds a 1-based flat binary Merkle tree over a power-of-two slice of 32-byte leaves.
+/// Builds a binary Merkle tree over `m` leaves of 32 bytes each. A single leaf is its own root.
 ///
-/// Leaves live at `nodes[m..2*m]`, internal nodes at `nodes[1..m]`, and the root at `nodes[1]`.
+/// ```text
+///   index     0       1 .. m      m .. 2*m
+///            unused   parents      leaves
+///   root = nodes[1]
+/// ```
 fn build_binary_tree<V: Variant>(domain: &[u8], leaves: &[[u8; 32]]) -> Vec<[u8; 32]> {
     let m = leaves.len();
     debug_assert!(m.is_power_of_two());
     let mut nodes = vec![[0u8; 32]; 2 * m];
     nodes[m..].copy_from_slice(leaves);
     let depth = m.trailing_zeros() as usize;
+
+    // A node at index k has children 2*k and 2*k + 1, so each level can be built in place.
     for h in 1..=depth {
         let count = m >> h;
         let start = count;
@@ -1897,12 +1939,17 @@ fn prove_validator_multiproof(tree: &[[u8; 32]], indices: &[u32]) -> Vec<[u8; 32
     let mut cur: Vec<u32> = indices.to_vec();
     let mut next = Vec::with_capacity(cur.len());
     let mut proof = Vec::new();
+
+    // Visit siblings from left to right at each level so the verifier can consume the proof in the
+    // same order.
     for h in 0..depth {
         let level_start = m >> h;
         next.clear();
         let mut i = 0;
         while i < cur.len() {
             let idx = cur[i];
+
+            // Two known siblings need no proof hash. Otherwise supply the missing sibling.
             if (idx & 1) == 0 && i + 1 < cur.len() && cur[i + 1] == idx + 1 {
                 next.push(idx >> 1);
                 i += 2;
@@ -1917,19 +1964,22 @@ fn prove_validator_multiproof(tree: &[[u8; 32]], indices: &[u32]) -> Vec<[u8; 32
     proof
 }
 
-/// Folds strictly ascending `(idx, leaf)` pairs with a canonical deduplicated multiproof to the
-/// root, returning `None` if the proof is malformed or has trailing nodes.
+/// Reconstructs the root from leaves in strictly increasing index order. Returns `None` if a leaf
+/// is missing, the paths do not converge or the proof has too few or too many siblings.
 fn verify_validator_multiproof<V: Variant>(
     depth: usize,
     leaves: &[Option<(u32, [u8; 32])>],
     proof: &[[u8; 32]],
 ) -> Option<[u8; 32]> {
+    // An empty set or a failed vote cannot authenticate the committee root.
     if leaves.is_empty() {
         return None;
     }
     let mut cur = leaves.iter().copied().collect::<Option<Vec<_>>>()?;
     let mut next = Vec::with_capacity(cur.len());
     let mut proof_iter = proof.iter();
+
+    // Combine adjacent siblings before taking any missing hash from the proof.
     for h in 0..depth {
         let height = (h + 1) as u8;
         next.clear();
@@ -1959,6 +2009,8 @@ fn verify_validator_multiproof<V: Variant>(
         }
         core::mem::swap(&mut cur, &mut next);
     }
+
+    // All indices must converge on the root and consume the proof exactly.
     if proof_iter.next().is_some() || cur.len() != 1 || cur[0].0 != 0 {
         return None;
     }
@@ -2014,20 +2066,23 @@ impl arbitrary::Arbitrary<'_> for EpochSuperRoot {
     }
 }
 
-/// Per-signer upper proof opening a recovered subtree root `R_r` into the signer's validator leaf.
+/// Opens one subtree root against the commitment to a signer's registered roots.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct SignerProof<P: IdentityPublicKey, E: EpochConfig> {
     /// Signer's identity public key.
     pub identity: P,
     /// Per-epoch WOTS+C domain-separation label.
     pub label: Label,
+
+    /// Sibling hashes from the indexed subtree root to the commitment to all registered roots.
     roots_path: Vec<[u8; 32]>,
+
+    /// Fixes the expected depth of the path between registered roots.
     _epoch: PhantomData<E>,
 }
 
 impl<P: IdentityPublicKey, E: EpochConfig> SignerProof<P, E> {
-    /// Constructs a [SignerProof] after validating that `roots_path` has length
-    /// `E::NUM_ROOTS.trailing_zeros()`.
+    /// Returns a proof if `roots_path` has one sibling per level of the signer's root tree.
     pub fn new(identity: P, label: Label, roots_path: Vec<[u8; 32]>) -> Option<Self> {
         if roots_path.len() != roots_tree_depth::<E>() {
             return None;
@@ -2098,13 +2153,12 @@ where
     }
 }
 
-/// Upper Merkle proof pairing per-signer root openings with a deduplicated validator-tree
-/// multiproof for an unmodified consensus [Certificate].
+/// Opens each signer's subtree root and shares one validator multiproof across the [Certificate].
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CertificateProof<P: IdentityPublicKey, E: EpochConfig> {
     /// Per-signer openings in ascending participant order matching `certificate.signers`.
     pub signers: Vec<SignerProof<P, E>>,
-    /// Deduplicated sibling hashes folding the signer validator leaves to the validator tree root.
+    /// Siblings needed to reconstruct the validator tree from all signing leaves.
     pub validator_proof: Vec<[u8; 32]>,
 }
 
@@ -2127,6 +2181,7 @@ impl<P: IdentityPublicKey, E: EpochConfig> CertificateProof<P, E> {
         max_participants: usize,
         expected_signers: Option<usize>,
     ) -> Result<Self, CodecError> {
+        // A bundled certificate fixes the number of openings before the decoder allocates them.
         let signers_len = usize::read_cfg(buf, &RangeCfg::from(1..=max_participants))?;
         if let Some(expected) = expected_signers
             && signers_len != expected
@@ -2137,6 +2192,8 @@ impl<P: IdentityPublicKey, E: EpochConfig> CertificateProof<P, E> {
             ));
         }
         let signers = commonware_codec::util::read_fixed_vec(buf, signers_len, &())?;
+
+        // Bound the shared siblings by both committee size and signer count.
         let max_hashes = max_validator_proof_hashes(max_participants, signers.len());
         let proof_len = usize::read_cfg(buf, &RangeCfg::from(0..=max_hashes))?;
         let validator_proof = commonware_codec::util::read_fixed_vec(buf, proof_len, &())?;
@@ -2245,8 +2302,8 @@ where
     }
 }
 
-/// Full-node commitment tree over an epoch's validator set, used to compute [EpochSuperRoot] and
-/// generate [CertificateProof]s for light clients.
+/// A full node's commitment to the committee. Retains the trees needed to produce
+/// [CertificateProof]s against the [EpochSuperRoot].
 #[derive(Clone, Debug)]
 pub struct EpochSuperTree<P: IdentityPublicKey, V: Variant, E: EpochConfig> {
     participants: u32,
@@ -2259,14 +2316,13 @@ pub struct EpochSuperTree<P: IdentityPublicKey, V: Variant, E: EpochConfig> {
 }
 
 impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
-    /// Builds the epoch super-tree over `participants`.
-    ///
-    /// Returns `None` if `participants` is empty or exceeds `u32::MAX` (or cannot be padded to a
-    /// power-of-two leaf array on the current target).
+    /// Builds a commitment to the ordered committee. Returns `None` if the committee is empty, its
+    /// size exceeds `u32::MAX` or the padded tree's node count overflows `usize`.
     pub fn build(
         participants: &BiMap<P, EpochRoots<V, E>>,
         strategy: &impl Strategy,
     ) -> Option<Self> {
+        // The padded tree needs room for both the leaves and the internal nodes.
         let n = participants.len();
         if n == 0 {
             return None;
@@ -2283,6 +2339,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
             .map(|(i, (id, roots))| (i as u32, id, roots))
             .collect();
 
+        // Commit each validator's roots in subtree order, then bind the result to its identity.
         let built = strategy.map_collect_vec(&entries, |&(idx, id, roots)| {
             let root_leaves: Vec<[u8; 32]> = roots
                 .roots()
@@ -2295,6 +2352,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
             (r_tree, val_leaf)
         });
 
+        // Keep the per-validator trees in participant order for proof generation.
         let mut identities = Vec::with_capacity(n);
         let mut labels = Vec::with_capacity(n);
         let mut root_trees = Vec::with_capacity(n);
@@ -2305,6 +2363,9 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
             root_trees.push(r_tree);
             val_leaves.push(val_leaf);
         }
+
+        // Padding leaves have their own domain and index. Commit the actual participant count at
+        // the root.
         for pad_idx in n..padded {
             val_leaves.push(hash_empty_validator_leaf::<V>(pad_idx as u32));
         }
@@ -2332,11 +2393,12 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
         self.participants
     }
 
-    /// Generates an upper [CertificateProof] for an unmodified consensus [Certificate].
+    /// Constructs a [CertificateProof] for a [Certificate] without verifying signatures or quorum.
     ///
-    /// Returns `None` if `certificate` does not match this epoch's participant count, has no
-    /// signers, has a mismatched signature count, or contains an out-of-range slot.
+    /// Returns `None` for the wrong committee size, an empty signer set, a mismatched signature
+    /// count or an out-of-range slot.
     pub fn prove(&self, certificate: &Certificate<V, E>) -> Option<CertificateProof<P, E>> {
+        // Require one vote per set bit in a bitmap for this committee.
         if certificate.signers.len() != self.participants as usize {
             return None;
         }
@@ -2345,6 +2407,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
             return None;
         }
 
+        // Each vote selects a subtree of its signer by slot number.
         let per_root = slots_per_root::<E>();
         let mut indices = Vec::with_capacity(count);
         let mut signers = Vec::with_capacity(count);
@@ -2366,6 +2429,8 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
                 _epoch: PhantomData,
             });
         }
+
+        // Combine the validator paths so shared siblings appear only once.
         let validator_proof = prove_validator_multiproof(&self.validator_tree, &indices);
         Some(CertificateProof {
             signers,
@@ -2384,8 +2449,8 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochSuperTree<P, V, E> {
     }
 }
 
-/// Constant-memory light-client verifier holding only the 32-byte [EpochSuperRoot], participant
-/// count, and derived protocol namespace.
+/// Verifies light certificates using a trusted [EpochSuperRoot], participant count and protocol
+/// namespace. Only temporary verification buffers grow with the signer count.
 #[derive(Clone, Debug)]
 pub struct LightClientVerifier<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> {
     namespace: N,
@@ -2401,11 +2466,12 @@ type LightVoteCheckItem<'a, P, V, E> = (
     &'a VoteSignature<V, E>,
 );
 
-/// Recovers WOTS+C keys, folds lower subtree paths to `R_r`, folds per-validator root paths to
-/// `roots_root`, and computes each signer's validator leaf hash in one SIMD batch.
+/// Recovers a validator leaf per vote. A failed key recovery or invalid path shape leaves its
+/// position empty.
 fn recover_validator_leaves_chunk<P: IdentityPublicKey, V: Variant, E: EpochConfig>(
     chunk: &[LightVoteCheckItem<'_, P, V, E>],
 ) -> Vec<Option<(u32, [u8; 32])>> {
+    // Recover one-time keys together and retain the signer order from the bitmap.
     let mut rec_inputs = Vec::with_capacity(chunk.len());
     for &(_, signer_proof, msg_digest, vote) in chunk {
         rec_inputs.push((
@@ -2416,6 +2482,8 @@ fn recover_validator_leaves_chunk<P: IdentityPublicKey, V: Variant, E: EpochConf
         ));
     }
     let recovered = recover_public_keys_batch_digests::<V>(&rec_inputs);
+
+    // Each valid key authenticates a subtree root and then the corresponding validator leaf.
     chunk
         .iter()
         .zip(recovered)
@@ -2447,9 +2515,8 @@ fn recover_validator_leaves_chunk<P: IdentityPublicKey, V: Variant, E: EpochConf
 impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
     LightClientVerifier<P, V, E, N>
 {
-    /// Creates a light-client verifier anchored at `super_root` for `participants` validators.
-    ///
-    /// Returns `None` if `participants == 0`.
+    /// Uses `super_root` and the corresponding committee size as the trusted checkpoint. Returns
+    /// `None` for an empty committee.
     pub fn new(namespace: &[u8], super_root: EpochSuperRoot, participants: u32) -> Option<Self> {
         if participants == 0 {
             return None;
@@ -2509,10 +2576,13 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
         proof: &CertificateProof<P, E>,
         strategy: &impl Strategy,
     ) -> bool {
+        // Match the vote and proof counts to the signer bitmap before recovering keys.
         let mut items = Vec::with_capacity(certificate.signatures.len());
         if !self.collect_light_votes::<F>(subject, certificate, proof, &mut items) {
             return false;
         }
+
+        // Only a complete set of signer leaves can reconstruct the trusted root.
         let recovered =
             map_vote_batches::<V, _, _>(&items, recover_validator_leaves_chunk, strategy);
         self.verify_leaves(&recovered, &proof.validator_proof)
@@ -2567,6 +2637,8 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
         proof: &'a CertificateProof<P, E>,
         out: &mut Vec<LightVoteCheckItem<'a, P, V, E>>,
     ) -> bool {
+        // The bitmap must cover the committee and identify at least a quorum. Each set bit needs
+        // one vote and one proof.
         if certificate.signers.len() != self.participants as usize {
             return false;
         }
@@ -2580,6 +2652,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
         let ns = subject.namespace(&self.namespace);
         let msg = subject.message();
 
+        // Pair each vote with its own identity opening in ascending participant order.
         out.reserve(count);
         for ((signer, vote), signer_proof) in certificate
             .signers
@@ -2612,10 +2685,6 @@ pub mod __private {
     #[cfg(feature = "std")]
     pub use std::vec::Vec;
 }
-
-// ============================================================================
-// Macro to Generate Protocol-Specific Consensus WOTS+C Schemes
-// ============================================================================
 
 /// Generates a consensus WOTS+C [commonware_cryptography::certificate::Scheme] wrapper for a
 /// protocol's `Subject`, `Namespace`, and `Faults`.
@@ -2665,17 +2734,18 @@ macro_rules! impl_certificate_wots_c {
                 }
             }
 
-            /// Returns the next monotonic slot index that will be used by this signer, if any.
+            /// Returns the signer's slot counter, including after exhaustion, or `None` for a
+            /// verifier.
             pub fn next_slot(&self) -> Option<u64> {
                 self.generic.next_slot()
             }
 
-            /// Advances the signer past a previously spent slot without ever moving backwards.
+            /// Advances the signer past `slot` if it has not already passed it.
             pub fn recover_slot(&self, slot: u64) {
                 self.generic.recover_slot(slot);
             }
 
-            /// Pre-computes up to `max_leaves` leaves of the next Merkle subtree off the signing path.
+            /// Builds up to `max_leaves` leaves for the next subtree. Returns zero without `std`.
             pub fn prepare_next_subtree(&self, max_leaves: usize) -> usize {
                 self.generic.prepare_next_subtree(max_leaves)
             }
@@ -2912,12 +2982,14 @@ macro_rules! impl_certificate_wots_c {
                 self.generic.participants()
             }
 
-            /// Bounded codec config for decoding [CertificateProof]($crate::consensus::CertificateProof)s.
+            /// Returns the decoding limit for
+            /// [CertificateProof]($crate::consensus::CertificateProof).
             pub const fn proof_codec_config(&self) -> usize {
                 self.generic.proof_codec_config()
             }
 
-            /// Upper bound on the encoded size of a [CertificateProof]($crate::consensus::CertificateProof).
+            /// Bounds the encoded size of a
+            /// [CertificateProof]($crate::consensus::CertificateProof).
             pub fn max_proof_size(participants: u32) -> usize {
                 $crate::consensus::LightClientVerifier::<P, V, E, $namespace>::max_proof_size(
                     participants,
@@ -3092,6 +3164,8 @@ mod tests {
         let mut pks = Vec::with_capacity(n);
         let mut trees = Vec::with_capacity(n);
         let mut seeds_roots = Vec::with_capacity(n);
+
+        // Retain the seed and registration for each tree so a restart can rebuild the same signer.
         for _ in 0..n {
             let sk = ed25519::PrivateKey::random(&mut rng);
             let pk = sk.public_key();
@@ -3104,6 +3178,8 @@ mod tests {
             pks.push((pk, tree.roots()));
             trees.push(tree);
         }
+
+        // Resolve each local tree against the same ordered committee.
         let participants = BiMap::try_from(pks).unwrap();
         let mut schemes = Vec::with_capacity(n);
         for tree in trees {
@@ -3133,8 +3209,8 @@ mod tests {
         let payload = Sha256Digest::from([0xAAu8; 32]);
         let wrong_payload = Sha256Digest::from([0xBBu8; 32]);
 
-        // Exercise signing across all 4 subtrees (64 slots total: 21 views * 3 votes = 63 slots)
-        // including large non-contiguous view jumps (stable-leader style).
+        // Three vote types across 21 widely spaced views spend 63 slots per signer. Skipped views
+        // must not consume the remaining slot.
         for step in 0..21u64 {
             let view = step * 1_000_000 + 7;
             let not_sub = TestSubject::Notarize {
@@ -3157,6 +3233,9 @@ mod tests {
                     &Sequential,
                 ));
             }
+
+            // The certificate must fit the advertised bound and remain bound to the signed view
+            // after decoding.
             let cert = verifier
                 .optimistic_assemble(&mut rng, not_sub, not_atts, &[], &Sequential)
                 .ok()
@@ -3182,7 +3261,7 @@ mod tests {
                 &Sequential,
             ));
 
-            // Nullify + Finalize also consume sequential slots and verify cleanly.
+            // Nullify and finalize each spend another slot, even with the same view number.
             let nul_sub = TestSubject::<Sha256Digest>::Nullify { view };
             let nul_atts: Vec<_> = schemes[..3]
                 .iter()
@@ -3209,7 +3288,7 @@ mod tests {
             assert!(verifier.verify_certificate(&mut rng, fin_sub, &fin_cert, &Sequential));
         }
 
-        // 63 slots used; slot 63 succeeds, slot 64 fails closed (None).
+        // Slot 63 is the final one-time key. The next signing attempt must fail.
         let last_sub = TestSubject::<Sha256Digest>::Nullify { view: 99_999_999 };
         let att = schemes[0].sign(last_sub).unwrap();
         assert_eq!(att.signature.get().unwrap().slot, 63);
@@ -3231,20 +3310,20 @@ mod tests {
             participants,
         } = setup::<WotsCBlake3W512, Epoch2p6Roots4>(4);
 
-        // Pre-building the next subtree off the signing path completes cleanly (std only).
+        // Only a signer with a subtree cache can prepare leaves ahead of time.
         #[cfg(feature = "std")]
         assert_eq!(schemes[0].prepare_next_subtree(16), 16);
         #[cfg(not(feature = "std"))]
         assert_eq!(schemes[0].prepare_next_subtree(16), 0);
         assert_eq!(schemes[0].prepare_next_subtree(16), 0);
 
-        // Every sign call advances the monotonic slot counter by one.
+        // The first signature spends slot 0.
         let nul = TestSubject::<Sha256Digest>::Nullify { view: 42 };
         let a1 = schemes[0].sign(nul).unwrap();
         assert_eq!(a1.signature.get().unwrap().slot, 0);
         assert_eq!(schemes[0].next_slot(), Some(1));
 
-        // Sign through slot 20 (crossing into subtree 1).
+        // Cross into subtree 1 and save the signature at slot 21 for recovery.
         for v in 1..=20u64 {
             let _ = schemes[0]
                 .sign(TestSubject::<Sha256Digest>::Nullify { view: v })
@@ -3255,22 +3334,22 @@ mod tests {
             .unwrap();
         assert_eq!(att20.signature.get().unwrap().slot, 21);
 
-        // Simulate restart from seed + published EpochRoots via from_roots and recover_signature.
+        // Restore the tree from its seed and roots, then recover the last spent slot.
         let (seed0, roots0) = &seeds_roots[0];
         let tree_restarted =
             EpochTree::<WotsCBlake3W512, Epoch2p6Roots4>::from_roots(*seed0, roots0.clone())
-                .expect("from_roots matches");
+                .expect("the seed must match the registered first root");
         let restarted = Scheme::signer(ns, participants, tree_restarted).unwrap();
         restarted.recover_signature(att20.signature.get().unwrap());
         assert_eq!(restarted.next_slot(), Some(22));
 
-        // Next signature jumps straight to subtree 1, slot 22, and verifies cleanly.
+        // The first vote after recovery must use slot 22 in subtree 1.
         let post_restart = TestSubject::<Sha256Digest>::Nullify { view: 101 };
         let att22 = restarted.sign(post_restart).unwrap();
         assert_eq!(att22.signature.get().unwrap().slot, 22);
         assert!(verifier.verify_attestation(&mut rng, post_restart, &att22, &Sequential));
 
-        // Direct slot recovery advances monotonically and ignores stale watermarks.
+        // Recovering an older slot must not make a spent key available again.
         restarted.recover_slot(30);
         assert_eq!(restarted.next_slot(), Some(31));
         restarted.recover_slot(10);
@@ -3285,14 +3364,14 @@ mod tests {
         rng.fill_bytes(&mut seed);
         rng.fill_bytes(&mut label);
 
-        // Prefix build with 2 of 4 active roots (32 active slots out of 64).
+        // Two active roots provide 32 of the 64 slots in the full tree.
         let tree =
             EpochTree::<WotsCBlake3W512, Epoch2p6Roots4>::build_prefix(seed, label, 2, &Sequential);
         let roots = tree.roots();
         assert_eq!(roots.roots.len(), 4);
         assert_eq!(tree.max_slots(), 32);
 
-        // Wrong seed rejected by from_roots.
+        // A different seed fails the initial root check.
         let mut bad_seed = seed;
         bad_seed[0] ^= 1;
         assert!(
@@ -3300,7 +3379,7 @@ mod tests {
                 .is_none()
         );
 
-        // Matching seed reconstructs cleanly and fails closed at slot 32.
+        // The matching seed restores all 32 active slots. The next slot is outside the prefix.
         let sk = ed25519::PrivateKey::random(&mut rng);
         let participants = BiMap::try_from(vec![(sk.public_key(), roots.clone())]).unwrap();
         let rebuilt =
@@ -3327,10 +3406,13 @@ mod tests {
 
     #[test]
     fn wire_sizes_match_w512_256kib_spec() {
+        // The label is separate from the 256 KiB of published roots.
         assert_eq!(
             EpochRoots::<WotsCBlake3W512, Epoch2p23Roots16384>::SIZE,
             16 + 16_384 * 16
         );
+
+        // A slot number and nine siblings accompany each W512 signature.
         assert_eq!(
             VoteSignature::<WotsCBlake3W512, Epoch2p23Roots16384>::SIZE,
             4 + 240 + 9 * 16
@@ -3343,6 +3425,7 @@ mod tests {
 
     #[test]
     fn slh_dsa_epoch_registration_roundtrip() {
+        // Register the tree under a long-term SLH-DSA identity.
         let mut rng = TestRng::new(55);
         let id_sk = SlhKey::<SlhDsaBlake3_128f>::random(&mut rng);
         let id_pk = id_sk.public_key();
@@ -3353,6 +3436,8 @@ mod tests {
             7,
             tree.roots(),
         );
+
+        // The fixed-size encoding must preserve the signed epoch and roots.
         let encoded = reg.encode();
         assert_eq!(
             encoded.len(),
@@ -3369,6 +3454,8 @@ mod tests {
         >::decode(encoded)
         .unwrap();
         assert_eq!(decoded.epoch_id, 7);
+
+        // Changing the identity or registration namespace invalidates the signature.
         assert!(decoded.verify(&id_pk, b"reg-ns"));
         assert!(!decoded.verify(&id_pk, b"wrong-ns"));
 
@@ -3425,7 +3512,7 @@ mod tests {
             vec![true; 5]
         );
 
-        // The light verifier knows only the committee commitment and size.
+        // Use the committee commitment and size as the light verifier's checkpoint.
         let tree = verifier.epoch_super_tree(&Sequential).unwrap();
         let light = LightVerifier::<ed25519::PublicKey, WotsCBlake3W512, Epoch2p6Roots4>::new(
             b"test-wots-c-consensus",
@@ -3438,7 +3525,8 @@ mod tests {
             .map(|(_, cert)| tree.prove_certificate(cert.clone()).unwrap())
             .collect();
 
-        // An invalid last slot fails after two votes have already entered the pool.
+        // An out-of-range final slot must discard the two votes already collected for this
+        // certificate.
         certs[1].1.signatures[2].slot = Epoch2p6Roots4::SLOTS as u32;
         certs[2].1.signatures[0].path[0] = PublicKey::zero();
         let full_items: Vec<_> = certs
@@ -3458,7 +3546,7 @@ mod tests {
             [true, false, false, true, true]
         );
 
-        // Fail during collection, key recovery and upper proof verification respectively.
+        // Isolate failures in collection, key recovery and proof verification.
         proofs[1].certificate.signatures[2].slot = Epoch2p6Roots4::SLOTS as u32;
         proofs[3].proof.validator_proof.push([0; 32]);
         let light_items: Vec<_> = proofs
@@ -3496,7 +3584,7 @@ mod tests {
         let mut rng = TestRng::new(91);
         let ns = b"wots-c-attribution-test";
 
-        // Build four identities. Validator B copies A's label and root 0 with a distinct root 1.
+        // Sort four identities so the participant indices are fixed.
         let mut ids: Vec<ed25519::PrivateKey> = (0..4)
             .map(|_| ed25519::PrivateKey::random(&mut rng))
             .collect();
@@ -3514,7 +3602,7 @@ mod tests {
             trees.push(tree);
         }
 
-        // Rogue validator 1 registers validator 0's label and root 0 alongside its own root 1.
+        // Validator 1 copies validator 0's label and first root but retains a distinct second root.
         let rogue_roots = EpochRoots::<WotsCBlake3W512, Epoch2p4Roots2>::new(
             roots_list[0].label,
             vec![
@@ -3535,7 +3623,8 @@ mod tests {
                 (k.public_key(), r)
             })
             .collect();
-        let participants = BiMap::try_from(pairs).expect("distinct whole EpochRoots accepted");
+        let participants = BiMap::try_from(pairs)
+            .expect("registrations sharing only one root must remain distinct");
 
         let participants_for_c = participants.clone();
         let signer_a = Scheme::signer(ns, participants.clone(), trees.remove(0)).unwrap();
@@ -3545,7 +3634,7 @@ mod tests {
         assert_eq!(att_a.signer, Participant::new(0));
         assert!(verifier.verify_attestation(&mut rng, sub, &att_a, &Sequential));
 
-        // Relabeling A's slot-0 vote to B must fail single, batch, and certificate verification.
+        // Changing signer 0 to signer 1 must fail for a single vote, a batch and a certificate.
         let forged_b = Attestation {
             signer: Participant::new(1),
             signature: att_a.signature.clone(),
@@ -3570,8 +3659,8 @@ mod tests {
 
     #[test]
     fn truncated_certificate_bitmap_fails_without_speculative_allocation() {
-        // Large bitmap claiming 65,536 signers with no signature bytes must fail fast with
-        // EndOfBuffer before allocating for signatures.
+        // A bitmap alone must fail the byte-count check before the decoder allocates 65,536
+        // signatures.
         let signers = Signers::new(65_536, (0..65_536).map(Participant::new)).unwrap();
         let encoded = signers.encode();
         let res = Certificate::<WotsCBlake3W512, Epoch2p6Roots4>::decode_cfg(encoded, &65_536);
@@ -3580,8 +3669,8 @@ mod tests {
 
     #[test]
     fn truncated_certificate_proof_fails_without_speculative_allocation() {
-        // Large signer count with no signer proof bytes must fail fast with EndOfBuffer before
-        // allocating for SignerProof entries.
+        // A length prefix alone must fail the byte-count check before the decoder allocates 65,536
+        // signer proofs.
         let encoded = UInt(65_536u32).encode();
         let res =
             CertificateProof::<ed25519::PublicKey, Epoch2p6Roots4>::decode_cfg(encoded, &65_536);
@@ -3593,10 +3682,13 @@ mod tests {
         type V = WotsCBlake3W16;
         type E = Epoch2p6Roots4;
 
+        /// Committee size for the multiproof and bitmap checks.
         const N_VALIDATORS: usize = 64;
-        const QUORUM: usize = 43; // N3f1 quorum for 64 validators (2f + 1 = 43).
 
-        // Build 64 validators and commit all EpochRoots into a single 32-byte EpochSuperRoot.
+        /// With 64 validators, `f = 21` and a quorum needs `2f + 1` votes.
+        const QUORUM: usize = 43;
+
+        // Commit the committee under one root.
         let mut rng = TestRng::new(6401);
         let ns = b"test-wots-c-consensus";
         let TestSetup {
@@ -3606,11 +3698,11 @@ mod tests {
         } = setup::<V, E>(N_VALIDATORS);
         let super_tree = full_verifier
             .epoch_super_tree(&Sequential)
-            .expect("non-empty participant set");
+            .expect("a nonempty committee must have a commitment");
         let super_root = super_tree.root();
         assert_eq!(super_tree.participants(), N_VALIDATORS as u32);
 
-        // Assemble two unmodified consensus certificates from 43 signers spanning all 4 subtrees.
+        // Collect two quorums with votes spread across all four subtrees.
         let payload_a = Sha256Digest::from([0x42u8; 32]);
         let payload_b = Sha256Digest::from([0x43u8; 32]);
         let subject_a = TestSubject::Notarize {
@@ -3625,7 +3717,7 @@ mod tests {
         let mut atts_a = Vec::with_capacity(QUORUM);
         let mut atts_b = Vec::with_capacity(QUORUM);
         for (i, scheme) in schemes.iter().take(QUORUM).enumerate() {
-            // Advance signers into different subtrees (0..4) before signing.
+            // Stagger the first signing slot across the four subtrees.
             let skip = (i * 17) % (E::SLOTS - 2);
             if skip > 0 {
                 scheme.recover_slot((skip - 1) as u64);
@@ -3635,13 +3727,13 @@ mod tests {
         }
         let cert_a = full_verifier
             .assemble(NonEmpty::try_new(atts_a.into_iter()).unwrap(), &Sequential)
-            .expect("43 of 64 validators meet quorum");
+            .expect("43 of 64 validators must meet quorum");
         let cert_b = full_verifier
             .assemble(NonEmpty::try_new(atts_b.into_iter()).unwrap(), &Sequential)
-            .expect("43 of 64 validators meet quorum");
+            .expect("43 of 64 validators must meet quorum");
         assert!(full_verifier.verify_certificate(&mut rng, subject_a, &cert_a, &Sequential));
 
-        // Confirm votes span all 4 subtrees of Epoch2p6Roots4.
+        // All four subtrees must contribute a path.
         let per_root = slots_per_root::<E>();
         let mut used_subtrees = [false; E::NUM_ROOTS];
         for sig in &cert_a.signatures {
@@ -3649,17 +3741,19 @@ mod tests {
         }
         assert_eq!(used_subtrees, [true; E::NUM_ROOTS]);
 
-        // Full node generates upper proofs. Verify deduplication and codec round-trips.
-        let proof_a = super_tree.prove(&cert_a).expect("valid certificate proof");
+        // A shared proof needs at most one sibling per validator outside the quorum.
+        let proof_a = super_tree
+            .prove(&cert_a)
+            .expect("the registered signers must have a proof");
         let light_cert_a = super_tree
             .prove_certificate(cert_a.clone())
-            .expect("valid light certificate");
+            .expect("the first quorum must admit a proof");
         let light_cert_b = super_tree
             .prove_certificate(cert_b)
-            .expect("valid light certificate");
+            .expect("the second quorum must admit a proof");
         assert!(proof_a.validator_proof.len() <= N_VALIDATORS - QUORUM);
 
-        // Light client holds ONLY the 32-byte EpochSuperRoot and participant count.
+        // Build the verifier from the encoded checkpoint and the protocol namespace.
         let decoded_root = EpochSuperRoot::decode(super_root.encode()).unwrap();
         let lc =
             LightVerifier::<ed25519::PublicKey, V, E>::new(ns, decoded_root, N_VALIDATORS as u32)
@@ -3693,7 +3787,7 @@ mod tests {
         .unwrap();
         assert_eq!(decoded_light, light_cert_a);
 
-        // Verify via borrowed proof, certificate::Verifier single, and pooled batch.
+        // Check borrowed proofs, individual certificates and a pooled batch.
         assert!(lc.verify_proof(subject_a, &cert_a, &decoded_proof, &Sequential));
         assert!(lc.verify_certificate(&mut rng, subject_a, &decoded_light, &Sequential));
         assert_eq!(
@@ -3783,7 +3877,7 @@ mod tests {
             payload: &payload,
         };
 
-        // Zero participants must be rejected.
+        // A checkpoint must name at least one participant.
         let empty =
             BiMap::<ed25519::PublicKey, EpochRoots<WotsCBlake3W16, Epoch2p8Root1>>::default();
         assert!(EpochSuperTree::build(&empty, &Sequential).is_none());
@@ -3796,7 +3890,8 @@ mod tests {
             .is_none()
         );
 
-        // Single-root profile (roots_depth = 0) with n = 1, 3, 5, 7 (including non-contiguous signers).
+        // Exercise a single leaf and padded committees. With one registered root, the signer path
+        // above it is empty.
         for n in [1usize, 3, 5, 7] {
             let TestSetup {
                 schemes,
@@ -3812,7 +3907,7 @@ mod tests {
             )
             .unwrap();
 
-            // Select every signer modulo stride so non-adjacent leaf combinations are exercised.
+            // Take a quorum in reverse fixture order. Assembly sorts votes by participant index.
             let atts: Vec<_> = schemes
                 .iter()
                 .rev()
@@ -3826,7 +3921,7 @@ mod tests {
             assert!(light_cert.proof.signers[0].roots_path().is_empty());
             assert!(lc.verify_certificate(&mut rng, subject, &light_cert, &Sequential));
 
-            // Full participation (all n signers) must also verify and round-trip codec cleanly.
+            // With every participant signing, the proof still needs to account for padding leaves.
             let all_atts: Vec<_> = schemes.iter().map(|s| s.sign(subject).unwrap()).collect();
             let all_cert = full_verifier
                 .assemble(
@@ -3851,8 +3946,8 @@ mod tests {
         let seed = [0x5Au8; SEED_LEN];
         let label: Label = [0xA5u8; 16];
 
-        // Prefix-built roots carry empty sentinels past active_roots: from_roots must reject them,
-        // while from_roots_prefix with the matching active_roots succeeds.
+        // An empty commitment can occupy an inactive position. Restoring the full tree would enable
+        // that slot range and must fail.
         let prefix_tree =
             EpochTree::<WotsCBlake3W16, Epoch2p4Roots2>::build_prefix(seed, label, 1, &Sequential);
         let prefix_roots = prefix_tree.roots();
@@ -3865,27 +3960,29 @@ mod tests {
                 .is_some()
         );
 
-        // Corrupt subtree 1's root while keeping subtree 0 intact.
+        // Change the second root without changing the first.
         let full = EpochTree::<WotsCBlake3W16, Epoch2p4Roots2>::build(seed, label);
         let mut corrupted_roots = full.roots();
         let mut bad_root_bytes = corrupted_roots.roots[1].as_ref().to_vec();
         bad_root_bytes[0] ^= 0xFF;
-        corrupted_roots.roots[1] =
-            PublicKey::decode(Copying(bad_root_bytes.as_slice())).expect("valid key length");
+        corrupted_roots.roots[1] = PublicKey::decode(Copying(bad_root_bytes.as_slice()))
+            .expect("changing one byte must preserve the key width");
 
         let corrupted_tree =
             EpochTree::<WotsCBlake3W16, Epoch2p4Roots2>::from_roots(seed, corrupted_roots)
-                .expect("subtree 0 still matches");
+                .expect("the first subtree must still match");
         let signer = SignerState::new(Participant::new(0), corrupted_tree);
         let digest = [0x11u8; 32];
 
-        // Subtree 0 signs normally (8 slots for Epoch2p4Roots2).
+        // All eight slots in subtree 0 remain usable.
         for expected_slot in 0..8u32 {
-            let sig = signer.sign_digest(&digest).expect("subtree 0 signs");
+            let sig = signer
+                .sign_digest(&digest)
+                .expect("each slot in the first subtree must sign");
             assert_eq!(sig.slot, expected_slot);
         }
 
-        // Entering mismatched subtree 1 fails closed and exhausts next_slot on both std and no_std.
+        // The first attempt in subtree 1 detects the mismatch and disables further signing.
         assert!(signer.sign_digest(&digest).is_none());
         assert_eq!(signer.next_slot(), 16);
         assert!(signer.sign_digest(&digest).is_none());

@@ -400,8 +400,8 @@ pub trait Scheme: Roster {
     /// Signature emitted by individual participants.
     type Signature: Clone + Debug + Eq + Hash + Send + Sync + CodecFixed<Cfg = ()>;
 
-    /// Signs a subject, or returns `None` if the scheme cannot sign (a verifier, member
-    /// instance, or exhausted stateful signer).
+    /// Signs a subject. Returns `None` for a verifier, a member without signing material or a
+    /// stateful signer that has exhausted its slots.
     fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>>;
 
     /// Verifies a single attestation against the participant material managed by the scheme.
@@ -492,18 +492,17 @@ pub trait Scheme: Roster {
     where
         I: Iterator<Item = Attestation<Self>> + Send;
 
-    /// Returns whether this scheme instance maintains monotonic signing state (such as one-time
-    /// signature slots) that callers must persist across restarts and storage pruning.
+    /// Returns whether this instance has signing state that must survive restarts and pruning.
     ///
-    /// Clones of a stateful scheme must share the same underlying signing state so concurrent
-    /// or cached clones never reuse a one-time slot. Wrappers around a potentially stateful
-    /// scheme must forward `is_stateful` and `recover_signature`.
+    /// Clones must share the same state so they cannot spend a slot twice. Wrappers must forward
+    /// both `is_stateful` and `recover_signature` to the underlying scheme.
     fn is_stateful(&self) -> bool {
         false
     }
 
-    /// Returns the slot of a local signature and advances a stateful signer past it.
-    /// Signatures may arrive repeatedly or out of order. Stateless schemes return `None`.
+    /// Returns the slot of a local signature and advances the signer past it. Repeated or
+    /// out-of-order signatures must never move the signer backwards. Stateless instances return
+    /// `None`.
     fn recover_signature(&self, _signature: &Self::Signature) -> Option<u64> {
         None
     }

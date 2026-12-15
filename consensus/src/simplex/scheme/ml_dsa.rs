@@ -8,8 +8,7 @@
 //! signatures as they arrive. A certificate carries one signature per signer, 3309 bytes each with
 //! ML-DSA-65.
 //!
-//! ML-DSA signs deterministically using the deterministic variant of FIPS 204, so re-signing
-//! the same subject produces identical bytes across runs.
+//! The deterministic mode of FIPS 204 produces the same signature for a given key and subject.
 
 use crate::simplex::{scheme::Namespace, types::Subject};
 use commonware_cryptography_ml_dsa::impl_certificate_ml_dsa;

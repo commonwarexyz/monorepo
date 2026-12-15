@@ -14970,7 +14970,9 @@ mod tests {
         #[case] pinned: &[u64],
         #[case] released: &[u64],
     ) {
+        // All restarts must open the same voter journal.
         const PARTITION: &str = "wots_c_prune_recovery";
+
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
             // Recreate the same tree with a fresh signer on each start.
@@ -15020,7 +15022,7 @@ mod tests {
                 TimeoutReason::LeaderNullify,
             );
             let Vote::Nullify(nullify) = next_wots_vote(&mut batcher).await else {
-                panic!("expected a timeout vote");
+                panic!("the view 2 timeout must produce a nullify vote");
             };
             assert_eq!(nullify.view(), View::new(2));
             assert_eq!(nullify.attestation.signature.get().unwrap().slot, 0);
@@ -15028,15 +15030,15 @@ mod tests {
             // Certification still completes for view 1 after the voter signs in view 2.
             mailbox.recovered(Certificate::Notarization(notarization));
             let Vote::Finalize(finalize) = next_wots_vote(&mut batcher).await else {
-                panic!("expected a late finalize vote");
+                panic!("late certification must produce a finalize vote for view 1");
             };
             assert_eq!(finalize.view(), View::new(1));
             assert_eq!(finalize.attestation.signature.get().unwrap().slot, 1);
             handle.abort();
             let _ = handle.await;
 
-            // Peers advance the floor without us. Whether the votes share a section
-            // or arrive in reverse slot order, the journal must retain the vote in view 1.
+            // Peers advance the floor without us. View 1 holds slot 1, so its section must survive
+            // both journal scan orders.
             let (schemes, (mut mailbox, mut batcher, _resolver, _, reporter, handle)) =
                 start(context.child("catch_up"), genesis).await;
             let floor_view = View::new(20);
@@ -15050,7 +15052,7 @@ mod tests {
             let _ = handle.await;
             assert_eq!(journal_sections(&context, PARTITION).await, pinned);
 
-            // A configured floor suppresses old activity but must still recover the signing slot.
+            // The floor suppresses old activity reports but still permits recovery of slot 1.
             let (schemes, (mut mailbox, mut batcher, mut resolver, _, reporter, handle)) =
                 start(context.child("restart"), Floor::Finalized(floor)).await;
             expect_restarted_voter_at_floor(&mut context, &mut batcher, &mut resolver, floor_view)
@@ -15059,12 +15061,12 @@ mod tests {
             assert_eq!(schemes[0].next_slot(), Some(2));
             mailbox.timeout(Round::new(epoch, vote_view), TimeoutReason::LeaderNullify);
             let Vote::Nullify(nullify) = next_wots_vote(&mut batcher).await else {
-                panic!("expected a timeout vote after restart");
+                panic!("the restarted voter must sign the next nullify vote");
             };
             assert_eq!(nullify.view(), vote_view);
             assert_eq!(nullify.attestation.signature.get().unwrap().slot, 2);
 
-            // The next iteration releases the prefix even though the finalized view stays put.
+            // Once slot 2 is durable, pruning can advance without another finalization.
             let (_, certificate) = build_nullification(&others, nullify.round(), 3);
             mailbox.recovered(Certificate::Nullification(certificate));
             assert!(matches!(
@@ -15122,7 +15124,7 @@ mod tests {
             context.sleep(Duration::from_secs(1)).await;
             assert!(batcher.try_recv().is_err());
 
-            // A peer certificate cannot hold back the listener's floor.
+            // Peer certificates leave the listener free to prune to the activity floor.
             advance_to_view(&mut mailbox, &mut batcher, &schemes, 3, View::new(2)).await;
             assert_eq!(journal_sections(&context, &partition).await, initial);
             advance_to_view(&mut mailbox, &mut batcher, &schemes, 3, View::new(21)).await;
@@ -15226,7 +15228,7 @@ mod tests {
             )
             .await;
             let Vote::Nullify(vote) = next_wots_vote(&mut batcher).await else {
-                panic!("expected a timeout vote after the crash");
+                panic!("the voter must sign a nullify vote after the interrupted prune");
             };
             assert_eq!(vote.view(), View::new(21));
             assert_eq!(vote.attestation.signature.get().unwrap().slot, 1);

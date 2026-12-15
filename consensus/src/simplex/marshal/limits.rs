@@ -200,8 +200,8 @@ mod tests {
 
     #[test]
     fn variable_certificate_overhead() {
-        // These certificates carry a signer bitmap sized by the committee, and ed25519,
-        // secp256r1, ML-DSA-65, FN-DSA-512, and FAEST-EM-128f add one signature per signer.
+        // The signer bitmap grows with the committee. Individual signatures also grow the
+        // certificate with each signer. BLS multisignatures share one aggregate signature.
         let mut rng = test_rng();
         for participants in [4, 128] {
             check_encoding::<StandardVariant, _>(

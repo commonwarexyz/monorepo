@@ -1,8 +1,8 @@
-//! Multi-lane BLAKE3, SHA-256, and SHA3-256 kernels for WOTS+C built on `commonware-simd`.
+//! WOTS+C chain evaluation and salt search with `commonware-simd`.
 //!
-//! All kernels are generic over `commonware_simd::Simd`, automatically dispatching
-//! to 16-lane AVX-512, 8-lane AVX2, 4-lane SVE2/NEON (or 8/4/2-lane `u64` for SHA3-256), and
-//! scalar fallbacks. Short SHA-256 batches use SHA-NI on x86v4c. Arm uses SHA2 instructions.
+//! BLAKE3 and SHA-256 process 32-bit words. SHA-256 can also interleave independent streams with
+//! SHA-NI on x86v4c or SHA2 instructions on Arm. SHA3-256 uses 64-bit Keccak lanes. On Armv9 an
+//! extra state runs in integer registers alongside the two vector lanes.
 
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
@@ -15,7 +15,7 @@ use sha3::{Digest as _, Sha3_256};
 use std::vec::Vec;
 use zeroize::Zeroize as _;
 
-/// Maximum digest/node byte width `n` across all WOTS+C parameter sets (256-bit = 32 B).
+/// Largest node in bytes across the supported profiles.
 pub(crate) const MAX_N: usize = 32;
 
 /// Maximum `u32` lane count across all `commonware-simd` backends.
@@ -27,18 +27,17 @@ const MAX_U64_LANES: usize = 8;
 /// One chain advancement job for cross-chain or cross-signature SIMD batching.
 #[derive(Clone, Copy, Debug)]
 pub struct ChainJob {
-    /// Per-chain 32-byte tweak key `K_chain[i]`.
+    /// Public tweak shared by all chains of one one-time key.
     pub(crate) key: [u8; 32],
-    /// Current chain node value (first `n` bytes active); updated in place.
+    /// The first `n` bytes hold the node that this job advances in place.
     pub(crate) val: [u8; MAX_N],
-    /// Starting chain position `pos` (advances `pos, pos+1, ..., pos+steps-1`).
+    /// Packed chain index and starting position. Each step increments the position by one.
     pub(crate) start_pos: u32,
     /// Number of chain steps to execute.
     pub(crate) steps: u32,
 }
 
-/// Evaluates whether the `n`-byte digest (encoding `l` digits of width `w`, plus any forced
-/// trailing zero bits) satisfies the target sum.
+/// Checks the digit sum and any required zero bits without storing the digits.
 #[inline(always)]
 pub(crate) fn digits_sum_matches(digest: &[u8], n: usize, w: usize, target_sum: u32) -> bool {
     let mut sum = 0u32;
@@ -77,10 +76,8 @@ pub(crate) fn digits_sum_matches(digest: &[u8], n: usize, w: usize, target_sum: 
     sum == target_sum
 }
 
-/// Extracts the `l` WOTS+C digits from an `n`-byte digest into `out[..l]`.
-///
-/// Returns `None` when `w == 512` and the two forced trailing zero bits (bits 126..128) are
-/// nonzero.
+/// Writes the digits from low to high and returns their sum. W512 rejects a digest if either of its
+/// two high bits is set.
 #[inline]
 pub(crate) fn extract_digits(digest: &[u8], n: usize, w: usize, out: &mut [u16]) -> Option<u32> {
     let mut sum = 0u32;
@@ -131,10 +128,7 @@ pub(crate) fn extract_digits(digest: &[u8], n: usize, w: usize, out: &mut [u16])
     Some(sum)
 }
 
-// ============================================================================
-// BLAKE3 multi-lane kernels (keyed zero-prefix single-block + hoisted-R0 grind)
-// ============================================================================
-
+/// BLAKE3 initialization words in compression order.
 const BLAKE3_IV: [u32; 8] = [
     0x6A09_E667,
     0xBB67_AE85,
@@ -146,11 +140,19 @@ const BLAKE3_IV: [u32; 8] = [
     0x5BE0_CD19,
 ];
 
+/// Marks the first block in a BLAKE3 chunk.
 const B3_FLAG_CHUNK_START: u32 = 1;
+
+/// Marks the final block in a BLAKE3 chunk.
 const B3_FLAG_CHUNK_END: u32 = 2;
+
+/// Requests root output bytes from the compression function.
 const B3_FLAG_ROOT: u32 = 8;
+
+/// Uses the key as the initial chaining value.
 const B3_FLAG_KEYED_HASH: u32 = 16;
 
+/// Message word indices for the seven compression rounds.
 const B3_SCHED: [[usize; 16]; 7] = [
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8],
@@ -291,11 +293,12 @@ fn b3_compress_arm_v9<S: ArmV9>(
     }
 }
 
-/// Scalar BLAKE3 keyed zero-prefix chain step:
-/// `blake3::keyed_hash(key, [0u8; 60 - n] || val[..n] || pos_le[4])[..n]` (exact 64-byte block).
+/// Computes the first `n` bytes of a keyed BLAKE3 hash over one full block.
 ///
-/// Putting the zero prefix at words `0..(15 - n/4)` keeps Round 0 column mixing independent of
-/// `val` and `pos` in the multi-lane SIMD path while matching `blake3::keyed_hash` bit-for-bit.
+/// ```text
+///   zero prefix  |  node  |  position (LE)
+///   60 - n bytes |  n B   |  4 B
+/// ```
 #[cfg(test)]
 #[inline]
 pub(crate) fn blake3_chain_step_scalar(
@@ -313,13 +316,7 @@ pub(crate) fn blake3_chain_step_scalar(
     out[..n].copy_from_slice(&h.as_bytes()[..n]);
 }
 
-/// Scalar BLAKE3 keyed zero-prefix wide-XOF salt hash.
-///
-/// One 64-byte root XOF compression of `[0u8; 64 - n] || salt[..n - 4] || block_ctr_le`
-/// produces 4 disjoint 16-byte candidates when `n == 16` (`block_ctr = ctr >> 2`,
-/// `offset = (ctr & 3) * 16`) or 2 disjoint `n`-byte candidates when `n > 16`
-/// (`block_ctr = ctr >> 1`, `offset = (ctr & 1) * 32`). The mapping is bijective on `u32`
-/// and verification still performs a single BLAKE3 root compression.
+/// Mixes two message words into one BLAKE3 column or diagonal.
 #[inline(always)]
 const fn b3_g_scalar(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
     v[a] = v[a].wrapping_add(v[b]).wrapping_add(mx);
@@ -360,6 +357,14 @@ const fn b3_hoisted_r0_columns_scalar(key: &[u32; 8]) -> [u32; 16] {
     v
 }
 
+/// Recomputes a salt candidate with one keyed BLAKE3 root compression. The low counter bits select
+/// a slice of the 64-byte output. The remaining bits encode the block counter.
+///
+/// ```text
+///   n       block counter   candidate offset in bytes
+///   16      ctr >> 2        (ctr & 3) * 16
+///   24, 32  ctr >> 1        (ctr & 1) * 32
+/// ```
 #[inline]
 pub(crate) fn blake3_salt_hash_scalar(base_key: &[u8; 32], salt: &[u8], n: usize, out: &mut [u8]) {
     let ctr = u32::from_le_bytes(salt[n - 4..n].try_into().unwrap());
@@ -368,6 +373,9 @@ pub(crate) fn blake3_salt_hash_scalar(base_key: &[u8; 32], salt: &[u8], n: usize
     } else {
         (ctr >> 1, ((ctr & 1) as usize) * 32)
     };
+
+    // Right-align the salt in a zero-filled block and replace its final word with the block
+    // counter.
     let mut key = [0u32; 8];
     for w in 0..8 {
         key[w] = u32::from_le_bytes(base_key[w * 4..w * 4 + 4].try_into().unwrap());
@@ -381,6 +389,8 @@ pub(crate) fn blake3_salt_hash_scalar(base_key: &[u8; 32], salt: &[u8], n: usize
     }
     m[15] = block_ctr;
 
+    // The first eight words are zero, so the precomputed state starts at the diagonals of round
+    // zero.
     let mut v = b3_hoisted_r0_columns_scalar(&key);
     b3_g_scalar(&mut v, 0, 5, 10, 15, m[8], m[9]);
     b3_g_scalar(&mut v, 1, 6, 11, 12, m[10], m[11]);
@@ -397,6 +407,7 @@ pub(crate) fn blake3_salt_hash_scalar(base_key: &[u8; 32], salt: &[u8], n: usize
         b3_g_scalar(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
     }
 
+    // The selected slice may lie in either half of the root output.
     let mut xof = [0u8; 64];
     for i in 0..8 {
         xof[i * 4..i * 4 + 4].copy_from_slice(&(v[i] ^ v[i + 8]).to_le_bytes());
@@ -450,7 +461,7 @@ macro_rules! b3_g4_half {
     }};
 }
 
-/// 4-column lockstep full BLAKE3 round exposing 4-way vector pipe parallelism.
+/// Interleaves four independent G functions in each half of the round.
 macro_rules! b3_g4_full {
     ($simd:expr, $v:expr, $m:expr, $s:expr, $rot:ident) => {{
         b3_g4_half!(
@@ -474,9 +485,7 @@ fn xor_ror_arm_v9<S: ArmV9, const N: u32>(simd: S, a: S::U32, b: S::U32) -> S::U
     simd.u32_xor_rotate_right::<N>(a, b)
 }
 
-/// Multi-lane SIMD XOF expansion for BLAKE3 chain starts.
-///
-/// Expands all required 64-byte root XOF blocks in parallel across SIMD lanes for 2-block inputs.
+/// Expands consecutive root output blocks for a two-block chain seed input.
 struct Blake3DeriveStartsOp<'a> {
     cv: &'a [u32; 8],
     block: &'a [u32; 16],
@@ -509,6 +518,8 @@ macro_rules! impl_blake3_derive_starts_body {
             *slot = i as u32;
         }
         let lane_v = $simd.u32_load(&lane_ids);
+
+        // Each lane expands a consecutive output block from the same final input block.
         let mut blk = 0usize;
         while blk < $self.blocks {
             let take = lanes.min($self.blocks - blk);
@@ -569,7 +580,7 @@ impl<S: Simd> Operation<S> for Blake3DeriveStartsOp<'_> {
     }
 }
 
-/// Expands all `l` initial BLAKE3 chain seeds of width `n` in one SIMD XOF pass.
+/// Divides the BLAKE3 output stream into `l` chain starts of `n` bytes each.
 pub(crate) fn blake3_derive_chain_starts(
     domain: &[u8],
     seed: &[u8; 32],
@@ -579,6 +590,7 @@ pub(crate) fn blake3_derive_chain_starts(
     n: usize,
     out: &mut [[u8; MAX_N]],
 ) {
+    // Two input blocks share the same first chaining value across all output lanes.
     let total_in = domain.len() + 32 + 16 + 8;
     if total_in > 64 && total_in <= 128 {
         let mut input = [0u8; 128];
@@ -656,6 +668,7 @@ pub(crate) fn blake3_derive_chain_starts(
         return;
     }
 
+    // Other input lengths use the streaming hasher with the same field order.
     let mut h = commonware_cryptography_blake3::Hasher::new();
     h.update(domain);
     h.update(seed);
@@ -672,11 +685,9 @@ pub(crate) fn blake3_derive_chain_starts(
     buf.zeroize();
 }
 
-/// Precomputes the BLAKE3 Round 0 column-mix state (first 4 G calls) when `m[0..8] == 0`.
-///
-/// For any 64-byte keyed block with `m[0..8] == 0` (true for every `n <= 32` salt hash and
-/// `n <= 28` chain step; for `n = 32` chain steps `m[0..7] == 0` and `m[7] = val[0..4]`),
-/// the 4 column quarter-rounds of Round 0 depend ONLY on `key` and the constants.
+/// Precomputes the first four G functions when the first eight message words are zero. This holds
+/// for every salt block and for chain nodes up to 28 bytes. A 32-byte node starts in word 7 and
+/// needs the full first round.
 #[inline(always)]
 fn b3_hoisted_r0_columns<S: Simd>(simd: S, key: &[S::U32; 8], iv: &[S::U32; 8]) -> [S::U32; 16] {
     let zero = simd.u32_splat(0);
@@ -893,8 +904,8 @@ fn b3_g4_opt_arm_v9<S: ArmV9>(
     v[b3] = simd.u32_xor_rotate_right::<7>(v[b3], v[c3]);
 }
 
-/// Unrolls Rounds 0-diag..6 in 4-column lockstep starting from hoisted Round-0 column state,
-/// omitting every message addition for zero-prefix words `0..NZ` at compile time.
+/// Starts with the diagonals of round zero and finishes all seven rounds. Message indices below
+/// `NZ` have a known zero value, so the corresponding additions can be omitted.
 macro_rules! b3_sparse_rounds_g4 {
     ($g4:ident, $simd:ident, $v:ident, $m:ident, $nz:expr) => {{
         #[inline(always)]
@@ -1122,11 +1133,13 @@ fn b3_compress_xof64_from_r0_scalar_arm_v9<S: ArmV9, const NZ: usize>(
     out
 }
 
-/// Computes the per-lane WOTS+C residual `diff` in SIMD registers (`diff == 0` iff the
-/// candidate satisfies both the target sum and any forced zero bits; `diff < 65_536`).
+/// Returns zero in a lane exactly when its digit sum matches and all required high bits are zero.
+/// The largest supported digit sum is `32 * 255`, so the result fits in 16 bits.
 #[inline(always)]
 fn simd_digit_diff<S: Simd>(simd: S, words: &[S::U32], w: usize, target_v: S::U32) -> S::U32 {
     if w == 512 {
+        // Fourteen nine-bit digits occupy the low 126 bits. Include both spare bits in the
+        // rejection test.
         let m9 = simd.u32_splat(0x1FF);
         let d0 = simd.u32_and(words[0], m9);
         let d1 = simd.u32_and(simd.u32_shr::<9>(words[0]), m9);
@@ -1189,8 +1202,8 @@ fn simd_digit_diff<S: Simd>(simd: S, words: &[S::U32], w: usize, target_v: S::U3
     simd.u32_xor(sum, target_v)
 }
 
-/// Produces a byte mask that is nonzero iff any lane of `diff` equals zero
-/// (every lane is strictly below `65_536`).
+/// Folds both bytes of each 16-bit difference into one byte. Only a zero difference leaves a zero
+/// byte after the other three bytes are set to `0xff`.
 #[inline(always)]
 fn simd_u16_zero_mask<S: Simd>(simd: S, diff: S::U32, hi_ff: S::U32, zero_u8: S::U8) -> S::U8 {
     let folded = simd.u32_or(simd.u32_or(diff, simd.u32_shr::<8>(diff)), hi_ff);
@@ -1235,6 +1248,8 @@ macro_rules! impl_blake3_grind_body {
         let lane_offsets = $simd.u32_load(&lane_offsets_arr);
         let mut block_ctr_base = 0u32;
 
+        // A 16-byte digest supplies four candidates per lane. Scan lanes first and offsets second
+        // to preserve counter order.
         if $self.n == 16 {
             let zero_prefix = $self.salt_prefix[..12] == [0u8; 12];
             loop {
@@ -1284,6 +1299,7 @@ macro_rules! impl_blake3_grind_body {
                 block_ctr_base = block_ctr_base.wrapping_add(lanes as u32);
             }
         } else {
+            // Wider nodes use one candidate from each 32-byte half of the output.
             let out_words_n = $self.n / 4;
             loop {
                 m[15] = $simd.u32_add($simd.u32_splat(block_ctr_base), lane_offsets);
@@ -1338,9 +1354,7 @@ impl<S: Simd> Operation<S> for Blake3GrindOp<'_> {
     }
 }
 
-/// Grinds the 4-byte counter suffix of an `n`-byte salt using hoisted-R0 multi-lane BLAKE3.
-///
-/// Returns `(counter, matching_digest)`. Deterministic: always returns the smallest `counter`.
+/// Returns the lowest valid salt counter and the corresponding digest in counter order.
 pub(crate) fn blake3_grind_salt(
     base_key: &[u8; 32],
     salt_prefix: &[u8],
@@ -1357,24 +1371,21 @@ pub(crate) fn blake3_grind_salt(
     })
 }
 
-/// Executes a batch of BLAKE3 chain jobs with hoisted Round-0 columns (`n <= 28`),
-/// optionally recording every intermediate step into a `u32` SoA table
-/// (`table[(step * (n / 4) + word) * total_jobs + job]`).
+/// Advances BLAKE3 chains, optionally retaining intermediate nodes for signing.
 struct Blake3ChainsOp<'a> {
+    /// Each job advances one node under its own tweak and position.
     jobs: &'a mut [ChainJob],
+    /// Active bytes per node.
     n: usize,
-    /// Optional SoA u32 table of length `w * val_words * total_jobs`:
-    /// word `w` of `(step, job)` lives at `tbl[(step * val_words + w) * total_jobs + job]`.
+    /// Optional table and its row stride in jobs. A row holds one word at one chain position.
     table: Option<(&'a mut [u32], usize)>,
 }
 
 #[repr(align(64))]
 struct Aligned80([u32; 80]);
 
-/// 32-way interleaved sparse G-step running two 16-lane waves in lockstep on AVX-512.
-///
-/// Active message words (`idx >= 11`) live in a 640-byte aligned L1 stack buffer so all
-/// 32 state vectors (`va[0..16]` and `vb[0..16]`) stay resident in ZMM0..ZMM31.
+/// Interleaves two groups of 16 chains. Only words 11 through 15 can be nonzero. Two aligned
+/// message buffers reduce register pressure from the 32 state vectors.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn b3_g8_sparse11_x86<S: X86V4C>(
@@ -1611,6 +1622,7 @@ macro_rules! impl_blake3_chains_body {
 
         let mut base = 0;
         while base < $self.jobs.len() {
+            // Pack one chain per lane and track the range of step counts in the batch.
             let active = lanes.min($self.jobs.len() - base);
             let mut key_w = [[0u32; MAX_U32_LANES]; 8];
             let mut val_w = [[0u32; MAX_U32_LANES]; 8];
@@ -1649,6 +1661,7 @@ macro_rules! impl_blake3_chains_body {
                 }
             }
 
+            // Chains sharing a key can also share its initial state.
             let mut first_key_s = [0u32; 8];
             let mut key_v = [zero; 8];
             if same_key {
@@ -1668,6 +1681,8 @@ macro_rules! impl_blake3_chains_body {
             } else {
                 [zero; 16]
             };
+
+            // Position zero in the table holds the starting nodes.
             let mut cur_val = [zero; 8];
             for w in 0..val_words {
                 cur_val[w] = $simd.u32_load(&val_w[w]);
@@ -1685,6 +1700,8 @@ macro_rules! impl_blake3_chains_body {
                 }
             }
 
+            // All lanes advance through the shortest chain. Mask completed lanes for the remaining
+            // steps.
             let mut m = [zero; 16];
             for step in 0..max_steps {
                 m[val_start..(val_start + val_words)].copy_from_slice(&cur_val[..val_words]);
@@ -1735,6 +1752,7 @@ macro_rules! impl_blake3_chains_body {
                 }
             }
 
+            // Return only the active nodes from the final group.
             for w in 0..val_words {
                 $simd.u32_store(cur_val[w], &mut val_w[w]);
             }
@@ -1763,8 +1781,9 @@ impl<S: Simd> Operation<S> for Blake3ChainsOp<'_> {
             self.portable(simd);
             return;
         }
-        // Recording into a SoA table uses global job offsets across all chunks. Fall back to
-        // portable when any 32-job chunk is partial or has mixed keys within a 16-lane half.
+
+        // The table uses global job offsets. A partial group or two different tweaks in one half
+        // requires the general kernel for the entire table.
         if self.table.is_some() {
             let compatible = self.jobs.len().is_multiple_of(32)
                 && self.jobs.as_chunks::<16>().0.iter().all(|chunk| {
@@ -1780,6 +1799,8 @@ impl<S: Simd> Operation<S> for Blake3ChainsOp<'_> {
         let zero = simd.u32_splat(0);
         let one = simd.u32_splat(1);
         let mut base = 0usize;
+
+        // Each pair of 16-lane groups needs a shared tweak within each half.
         while base + 32 <= self.jobs.len() {
             let key_a = self.jobs[base].key;
             let key_b = self.jobs[base + 16].key;
@@ -1839,6 +1860,7 @@ impl<S: Simd> Operation<S> for Blake3ChainsOp<'_> {
             let mut rem_va = simd.u32_load(&rem_a);
             let mut rem_vb = simd.u32_load(&rem_b);
 
+            // The shorter chains must retain their last live node as the longer ones finish.
             for step in 0..max_steps {
                 let (cva, cvb) = b3_compress_32way_sparse11_x86(simd, &r0_a, &r0_b, ma, mb);
                 if step < min_steps {
@@ -1903,6 +1925,8 @@ impl<S: Simd> Operation<S> for Blake3ChainsOp<'_> {
             }
             base += 32;
         }
+
+        // The general kernel handles partial groups and groups with mixed tweaks.
         if base < self.jobs.len() {
             Blake3ChainsOp {
                 jobs: &mut self.jobs[base..],
@@ -1941,8 +1965,8 @@ impl<S: Simd> Operation<S> for Blake3ChainsOp<'_> {
     }
 }
 
-/// Runs BLAKE3 chain jobs in parallel. For multi-wave non-uniform batches, sorts jobs by step
-/// count descending so every SIMD wave groups equal-length chains together.
+/// Groups chains by remaining length when they span multiple batches. Table columns stay in job
+/// order, so recording bypasses the sort.
 pub(crate) fn blake3_run_chains(
     jobs: &mut [ChainJob],
     n: usize,
@@ -1959,6 +1983,8 @@ pub(crate) fn blake3_run_chains(
             S::U32_LANES
         }
     }
+
+    // Sorting cannot reduce the longest chain in a single group.
     let simd_lanes = dispatch(LanesOp);
     let single_wave_32 = simd_lanes == 16 && n == 16 && jobs.len() == 32;
     let uniform =
@@ -1967,6 +1993,8 @@ pub(crate) fn blake3_run_chains(
         dispatch(Blake3ChainsOp { jobs, n, table });
         return;
     }
+
+    // Keep the permutation and sorted jobs on the stack for small batches.
     if jobs.len() <= 32 {
         let len = jobs.len();
         let mut order = [0usize; 32];
@@ -1988,6 +2016,8 @@ pub(crate) fn blake3_run_chains(
         }
         return;
     }
+
+    // Restore the original job order after running the sorted chains.
     let mut order: Vec<usize> = (0..jobs.len()).collect();
     order.sort_unstable_by(|&a, &b| jobs[b].steps.cmp(&jobs[a].steps));
     let mut sorted: Vec<ChainJob> = order.iter().map(|&idx| jobs[idx]).collect();
@@ -2001,8 +2031,8 @@ pub(crate) fn blake3_run_chains(
     }
 }
 
-/// Runs two independent 16-chain `n == 16` keys simultaneously in one 32-way interleaved
-/// AVX-512 pass, writing each key's chain steps into its own `W * 4 * 16` SoA table.
+/// Fills two independent tables for 16 chains of 16-byte nodes per key. AVX-512 can advance both
+/// groups together.
 struct Blake3TwoKeysOp<'a> {
     jobs_a: &'a mut [ChainJob; 16],
     jobs_b: &'a mut [ChainJob; 16],
@@ -2130,10 +2160,7 @@ pub(crate) fn blake3_run_two_keys_16(
     });
 }
 
-// ============================================================================
-// SHA-256 multi-lane kernels
-// ============================================================================
-
+/// Initial SHA-256 chaining words before the padded key block.
 const SHA256_IV: [u32; 8] = [
     0x6a09_e667,
     0xbb67_ae85,
@@ -2145,6 +2172,7 @@ const SHA256_IV: [u32; 8] = [
     0x5be0_cd19,
 ];
 
+/// SHA-256 round constants in message schedule order.
 const SHA256_K: [u32; 64] = [
     0x428a_2f98,
     0x7137_4491,
@@ -2217,6 +2245,7 @@ fn sha256_compress_lanes<S: Simd>(simd: S, h_in: &[S::U32; 8], w_in: &[S::U32; 1
     let mut w = *w_in;
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *h_in;
 
+    // A circular schedule retains the sixteen words needed to derive the next word.
     for round in 0..64 {
         let wi = if round < 16 {
             w[round]
@@ -2290,10 +2319,9 @@ fn sha256_compress_lanes<S: Simd>(simd: S, h_in: &[S::U32; 8], w_in: &[S::U32; 1
     ]
 }
 
-/// Scalar SHA-256 chain step: `SHA-256(key[32] || 0^{32} || val[..n] || pos_le[4])[..n]`.
-///
-/// Padding `key` to a full 64-byte block lets SIMD precompute the first-block midstate once
-/// per chain and advance every step with a single 64-byte compression (`n + 4 <= 36 <= 55`).
+/// Computes `SHA-256(key || 32 zero bytes || node || pos_le)[..n]`. The key fills its own block, so
+/// its chaining value can be reused. The node and position take at most 36 bytes and fit with the
+/// padding in one more block.
 #[cfg(test)]
 #[inline]
 pub(crate) fn sha256_chain_step_scalar(
@@ -2314,7 +2342,7 @@ pub(crate) fn sha256_chain_step_scalar(
     out[..n].copy_from_slice(&d[..n]);
 }
 
-/// Scalar SHA-256 salt hash: `SHA-256(base_key[32] || 0^{32} || salt[..n])[..n]`.
+/// Returns the first `n` bytes of `SHA-256(base_key || 32 zero bytes || salt)`.
 #[inline]
 pub(crate) fn sha256_salt_hash_scalar(base_key: &[u8; 32], salt: &[u8], n: usize, out: &mut [u8]) {
     use sha2::{Digest as _, Sha256};
@@ -2334,11 +2362,8 @@ fn sha256_neon_state<S: Neon>(simd: S, h: &[u32; 8]) -> [S::U32x4; 2] {
     [simd.u32x4_load(&h[..4]), simd.u32x4_load(&h[4..])]
 }
 
-/// Compresses big-endian block words `blocks[i]` into `state[i]` for `L` independent
-/// streams with the Armv8 SHA2 instructions and returns each resulting `[A, ..., H]`.
-///
-/// Each stream's rounds form one dependency chain, so the streams are interleaved round
-/// group by round group to keep every SHA pipeline busy.
+/// Compresses one block per independent SHA-256 stream using Arm SHA2 instructions. Interleaving
+/// four-round groups lets one stream advance while another waits for its state.
 #[inline(always)]
 fn sha256_neon_compress<S: Neon, const L: usize>(
     simd: S,
@@ -2451,8 +2476,8 @@ fn sha256_x86_key_midstate<S: X86V4C>(simd: S, key: &[u8; 32]) -> [S::U32x4; 2] 
     pack(mid)
 }
 
-/// Salt grinding on `L` interleaved SHA2 streams. Returns the smallest matching counter,
-/// like the multi-lane path.
+/// Tests `L` consecutive salt counters per group. Inspect streams in order to select the smallest
+/// match.
 #[inline(always)]
 fn sha256_neon_grind<S: Neon, const L: usize>(
     simd: S,
@@ -2460,7 +2485,7 @@ fn sha256_neon_grind<S: Neon, const L: usize>(
 ) -> (u32, [u8; MAX_N]) {
     let mid = [sha256_neon_key_midstate(simd, op.base_key); L];
 
-    // Block 1: salt_prefix || ctr_le || 0x80 || zeros || bitlen
+    // Block 1 holds the salt prefix, little-endian counter and SHA-256 padding.
     let salt_words = op.n / 4;
     let mut block = [0u32; 16];
     for (word, bytes) in block[..salt_words - 1]
@@ -2473,6 +2498,8 @@ fn sha256_neon_grind<S: Neon, const L: usize>(
     let total_bits = ((64 + op.n) as u64) * 8;
     block[14] = (total_bits >> 32) as u32;
     block[15] = total_bits as u32;
+
+    // Vary only the counter word across streams and check candidates in counter order.
     let mut blocks = [block; L];
 
     let mut ctr_base = 0u32;
@@ -2494,9 +2521,9 @@ fn sha256_neon_grind<S: Neon, const L: usize>(
     }
 }
 
-/// Chain advancement on `L` interleaved SHA2 streams. A stream takes the next job as soon
-/// as its chain ends, so unequal step counts waste no compressions. Table rows past a job's
-/// own `steps` are left untouched.
+/// Advances `L` interleaved SHA-256 streams. A completed chain frees its stream for the next job.
+/// Unused streams at the tail discard the compression result. Table writes stop at each chain's
+/// last step.
 #[inline(always)]
 fn sha256_interleaved_chains<S: Simd, const L: usize>(
     simd: S,
@@ -2504,11 +2531,13 @@ fn sha256_interleaved_chains<S: Simd, const L: usize>(
     key_midstate: impl Fn(&[u8; 32]) -> [S::U32x4; 2],
     compress: impl Fn(&[[S::U32x4; 2]; L], &[[u32; 16]; L]) -> [[u32; 8]; L],
 ) {
+    /// A vacant stream has no job index to update.
     const IDLE: usize = usize::MAX;
+
     let Sha256ChainsOp { jobs, n, mut table } = op;
     let val_words = n / 4;
 
-    // Block 1: val[..n] || pos_le || 0x80 || zeros || bitlen
+    // The second block holds the current node, little-endian position and SHA-256 padding.
     let mut tail = [0u32; 16];
     tail[val_words + 1] = 0x8000_0000;
     let total_bits = ((64 + n + 4) as u64) * 8;
@@ -2630,7 +2659,7 @@ impl<S: Simd> Operation<S> for Sha256GrindOp<'_> {
             iv[i] = simd.u32_splat(SHA256_IV[i]);
         }
 
-        // Block 0: base_key[32] || 0^{32}
+        // Block 0 holds the 32-byte base key followed by 32 zero bytes.
         let mut blk0 = [zero; 16];
         for w in 0..8 {
             blk0[w] = simd.u32_splat(u32::from_be_bytes(
@@ -2639,7 +2668,7 @@ impl<S: Simd> Operation<S> for Sha256GrindOp<'_> {
         }
         let mid = sha256_compress_lanes(simd, &iv, &blk0);
 
-        // Block 1: salt[..n] || 0x80 || zeros || bitlen
+        // Block 1 holds the salt and SHA-256 padding.
         let salt_words = self.n / 4;
         let mut blk1 = [zero; 16];
         for w in 0..salt_words - 1 {
@@ -2820,6 +2849,7 @@ impl<S: Simd> Operation<S> for Sha256ChainsOp<'_> {
             blk1[14] = len_hi;
             blk1[15] = len_lo;
 
+            // Mask the update for every lane that has reached its final position.
             for step in 0..max_steps {
                 blk1[..val_words].copy_from_slice(&cur_val[..val_words]);
                 let mut pos_be = [0u32; MAX_U32_LANES];
@@ -2879,6 +2909,8 @@ pub(crate) fn sha256_run_chains(
         dispatch(Sha256ChainsOp { jobs, n, table });
         return;
     }
+
+    // Group similar chain lengths while retaining the inverse mapping to job order.
     let mut order: Vec<usize> = (0..jobs.len()).collect();
     order.sort_unstable_by(|&a, &b| jobs[b].steps.cmp(&jobs[a].steps));
     let mut sorted: Vec<ChainJob> = order.iter().map(|&idx| jobs[idx]).collect();
@@ -2895,13 +2927,10 @@ pub(crate) fn sha256_run_chains(
     }
 }
 
-// ============================================================================
-// SHA3-256 multi-lane kernels (Keccak-f[1600], rate = 136 B, pad = 0x06..0x80)
-// ============================================================================
-
+/// Bytes absorbed per SHA3-256 permutation, including any padding.
 const SHA3_RATE: usize = 136;
 
-/// Scalar SHA3-256 chain step: `SHA3-256(key[32] || val[..n] || pos_le[4])[..n]`.
+/// Returns the first `n` bytes of `SHA3-256(key || node || pos_le)`.
 #[cfg(test)]
 #[inline]
 pub(crate) fn sha3_chain_step_scalar(
@@ -2919,7 +2948,7 @@ pub(crate) fn sha3_chain_step_scalar(
     out[..n].copy_from_slice(&d[..n]);
 }
 
-/// Scalar SHA3-256 salt hash: `SHA3-256(base_key[32] || salt[..n])[..n]`.
+/// Returns the first `n` bytes of `SHA3-256(base_key || salt)`.
 #[inline]
 pub(crate) fn sha3_salt_hash_scalar(base_key: &[u8; 32], salt: &[u8], n: usize, out: &mut [u8]) {
     let d = keccak::sha3_256(&[base_key, &salt[..n]]);
@@ -3145,6 +3174,8 @@ pub(crate) fn sha3_run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&m
         dispatch(Sha3ChainsOp { jobs, n, table });
         return;
     }
+
+    // Sorting keeps long chains together. Scatter the resulting nodes back to input order.
     let mut order: Vec<usize> = (0..jobs.len()).collect();
     order.sort_unstable_by(|&a, &b| jobs[b].steps.cmp(&jobs[a].steps));
     let mut sorted: Vec<ChainJob> = order.iter().map(|&idx| jobs[idx]).collect();
@@ -3347,7 +3378,7 @@ mod tests {
                 }
             }
 
-            // Table-recording path with uniform steps across all backends.
+            // Equal step counts fill every table row on all profiles.
             let mut tbl_jobs = make_jobs(16, n, true);
             for j in &mut tbl_jobs {
                 j.start_pos = 0;
@@ -3359,7 +3390,8 @@ mod tests {
                 with_table: true,
             });
 
-            // Wide-XOF salt grinding across all emulated and native backends (both nonzero and zero prefix).
+            // Check both the derived salt prefix and the all-zero prefix used by chained
+            // signatures.
             for prefix in [&salt_prefix, &[0u8; MAX_N]] {
                 let (ctr, digest) = backends::run!(&RunGrind {
                     base_key: &base_key,
@@ -3379,7 +3411,7 @@ mod tests {
             }
         }
 
-        // 32-way interleaved x86_v4c path: exact 32-job (with and without table) and 35-job tail.
+        // Exercise one full pair of 16-lane groups and a second batch with three trailing jobs.
         for count in [32usize, 35usize] {
             let init = make_jobs(count, 16, true);
             let (got_vals, _) = backends::run!(&RunBlake3Chains {
@@ -3411,9 +3443,8 @@ mod tests {
             with_table: true,
         });
 
-        // Non-uniform steps with table recording: every step <= job.steps must match the chain,
-        // and any step > job.steps written by a wider lane must keep the frozen final value (never
-        // an unmasked post-completion hash).
+        // Check each recorded step against the scalar chain. Any rows written beyond the last step
+        // must repeat the final node.
         struct RunMixedTable<'a>(&'a [ChainJob]);
         impl<S: Simd> Operation<S> for &RunMixedTable<'_> {
             type Output = Vec<[u8; MAX_N]>;
@@ -3463,7 +3494,7 @@ mod tests {
         }
         backends::run!(&RunMixedTable(&tbl32_mixed));
 
-        // Dual-key 32-way interleaved path matches scalar reference and produces identical tables.
+        // Compare both tables and both sets of tips with the scalar chains.
         struct RunTwoKeys<'a> {
             ja: &'a [ChainJob; 16],
             jb: &'a [ChainJob; 16],
@@ -3517,8 +3548,7 @@ mod tests {
             }
         }
 
-        // Multi-lane SIMD XOF chain-start derivation matches blake3::Hasher across all backends
-        // and parameter profiles.
+        // Compare batched chain starts with the output stream of a single BLAKE3 hasher.
         struct RunDeriveStarts<'a> {
             cv: &'a [u32; 8],
             block: &'a [u32; 16],

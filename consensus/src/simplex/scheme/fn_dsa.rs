@@ -8,8 +8,8 @@
 //! signatures as they arrive. A certificate carries one signature per signer, 666 bytes each with
 //! FN-DSA-512.
 //!
-//! FN-DSA signs deterministically without fresh randomness and with integer arithmetic that
-//! matches across targets and signer versions (see `commonware_cryptography_fn_dsa`).
+//! FN-DSA signing is deterministic. All targets use integer arithmetic to keep signature bytes
+//! identical for a given key and subject.
 
 use crate::simplex::{scheme::Namespace, types::Subject};
 use commonware_cryptography_fn_dsa::impl_certificate_fn_dsa;

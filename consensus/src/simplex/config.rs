@@ -155,10 +155,9 @@ where
     /// remain stable across both key spaces; if the order diverges, validators will reject votes as coming from
     /// the wrong validator.
     ///
-    /// Retransmitted votes must carry identical signature bytes because Simplex compares
-    /// encoded votes when detecting equivocation. Stateless schemes satisfy this via
-    /// deterministic signing. Stateful one-time schemes satisfy it because the voter caches
-    /// and retransmits each emitted nullify vote rather than re-signing on retry.
+    /// Simplex compares encoded votes to detect equivocation. Retransmissions must preserve the
+    /// signature bytes. Stateless schemes sign deterministically. The voter caches signed nullify
+    /// votes and restores them on replay.
     pub scheme: S,
 
     /// Leader election configuration.
@@ -206,11 +205,10 @@ where
     /// Strategy for parallel operations.
     pub strategy: T,
 
-    /// Journal partition for the consensus engine.
+    /// Journal partition for this node and epoch. Give each listener its own partition too.
     ///
-    /// Use a separate partition for each node and epoch, including listeners.
-    /// Keep a stateful signer's journal intact and exclusive to its signing tree
-    /// for the tree's lifetime. Losing the journal can cause one-time key reuse.
+    /// A stateful signer must retain exclusive use of its journal for the lifetime of the signing
+    /// tree. Losing the journal can cause one-time key reuse.
     pub partition: String,
 
     /// Maximum number of messages held in the ready queue of each mailbox inside the
@@ -256,9 +254,10 @@ where
     pub timeout_retry: NonZeroDuration,
 
     /// Number of views behind the finalized tip to track for recent activity.
-    /// The [journal](crate::simplex#persistence) keeps the section containing the oldest
-    /// active view and all later sections. For a stateful signer, pruning also stops
-    /// before the section containing its highest spent slot, even if that section is older.
+    ///
+    /// The [journal](crate::simplex#persistence) keeps the section containing the oldest active
+    /// view and all later sections. A stateful signer also retains the prefix back to the vote that
+    /// spent its highest slot if that vote is older.
     pub view_retention: ViewDelta,
 
     /// Policy governing whether `nullify(v)` may be broadcast before the normal round deadlines.

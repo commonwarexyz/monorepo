@@ -291,7 +291,7 @@ impl<
         view.get() / self.views_per_section
     }
 
-    /// Drops inactive views, preserving the highest local signing slot for recovery.
+    /// Prunes inactive rounds and keeps the journal evidence needed to recover the signer.
     async fn prune_views(mut self) -> Self {
         for view in self.state.prune() {
             debug!(
@@ -301,8 +301,8 @@ impl<
             );
         }
 
-        // A quorum can advance without us. Keep the vote that proves which slot
-        // we spent last, even when its view is no longer active.
+        // A quorum can advance without us. Stop pruning at the vote that spent our highest slot,
+        // even if its round has left memory.
         let mut min = self.state.min_active();
         if let Some((_, view)) = self.last_signed {
             min = min.min(view);
@@ -316,7 +316,7 @@ impl<
         {
             assert!(
                 self.dirty_view.is_none(),
-                "cannot prune before journal sync"
+                "the journal must be synced before pruning"
             );
             let span = info_span!(
                 "simplex.voter.journal.prune",
@@ -332,8 +332,8 @@ impl<
         self
     }
 
-    /// A late vote can spend a higher slot in an earlier view. Recover the
-    /// highest slot regardless of the order in which the journal yields votes.
+    /// Tracks the view that spent the highest local slot. A late vote can spend a higher slot in an
+    /// earlier view, so journal order alone cannot identify it.
     ///
     /// ```text
     /// signing order     nullify(2)    finalize(1)
@@ -625,24 +625,19 @@ impl<
         }
     }
 
-    /// Handle a timeout.
-    ///
-    /// Builds a nullify vote for the current view (as many times as required
-    /// until we exit the view) and records it on the first attempt. Returns
-    /// the vote for broadcast by [Self::notify], along with the best entry
-    /// certificate for the current view (on retry) to help others enter it
-    /// (see [State::get_best_certificate]).
+    /// Returns the current view's nullify vote for [Self::notify] to broadcast. A retry pairs the
+    /// cached vote with the best available entry certificate from [State::get_best_certificate].
     async fn timeout(
         mut self,
         reason: TimeoutReason,
     ) -> (Self, Option<(Nullify<S>, Option<Certificate<S, D>>)>) {
-        // Construct a nullify vote for the current view
+        // A listener or a signer without a vote has nothing to broadcast.
         let view = self.state.current_view();
         let Some((retry, nullify)) = self.state.construct_nullify(view, reason) else {
             return (self, None);
         };
 
-        // Persist the nullify if it is a first attempt
+        // Journal the vote once. Retries reuse the signed bytes, including after replay.
         if !retry {
             self = self
                 .append_journal(Artifact::Nullify(nullify.clone()))
@@ -650,10 +645,8 @@ impl<
             return (self, Some((nullify, None)));
         }
 
-        // Include entry to help others enter the view (if on retry).
-        //
-        // We don't worry about recording this certificate because it must've already existed (and thus
-        // we must've already broadcast and persisted it).
+        // The entry certificate can help a peer catch up to this view. Sending it again adds no new
+        // decision to the journal.
         let entry = self.state.get_best_certificate();
         (self, Some((nullify, entry)))
     }
@@ -1184,7 +1177,7 @@ impl<
         .await
         .expect("unable to open journal");
 
-        // The floor limits consensus replay. Slot recovery scans every local vote.
+        // Apply the floor to round replay only after recovering the signing slot.
         let floor = self.floor.take().expect("floor not initialized");
         let replay_floor = floor.view();
 
@@ -1241,7 +1234,7 @@ impl<
                     self.views_per_section
                 );
 
-                // A vote below the consensus replay floor may hold our highest signing slot.
+                // The vote that spent our highest slot can be at or below the replay floor.
                 self.record_signed_slot(&artifact);
 
                 // A journaled finalization at or above the floor already anchors later restarts

@@ -27,19 +27,34 @@ pub const SEED_LEN: usize = 32;
 /// Per-key or per-session randomizer length in bytes.
 pub const LABEL_LEN: usize = 16;
 
-/// Per-key or per-session randomizer that prevents multi-target attacks across signers and sessions.
+/// Public randomizer that separates keys across signers or sessions.
 pub type Label = [u8; LABEL_LEN];
 
 /// Maximum number of chains `l` across all parameter sets (`W16` and `W256_256` have `l = 32`).
 pub(crate) const MAX_L: usize = 32;
 
+/// Derives the public tweak shared by the chains at one counter.
 const DOMAIN_CHAIN_KEY: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CHAIN_KEY";
+
+/// Expands the secret seed into initial chain nodes.
 const DOMAIN_CHAIN_START: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CHAIN_START";
+
+/// Binds the message digest to the label and counter before salt search.
 const DOMAIN_BASE_KEY: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_BASE_KEY";
+
+/// Derives a secret salt key for one counter.
 const DOMAIN_SALT_KEY: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_SALT_KEY";
+
+/// Derives the message-specific prefix of a standalone salt.
 const DOMAIN_SALT_PREFIX: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_SALT_PREFIX";
+
+/// Commits the chain tips to a public key.
 const DOMAIN_PK: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_PK";
+
+/// Separates standalone messages from votes and chain records.
 const DOMAIN_STANDALONE_MSG: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_MSG";
+
+/// Binds the next public key to the record digest.
 const DOMAIN_CHAINED_MSG: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CHAINED_MSG";
 
 /// Errors returned by WOTS+C chained signing operations.
@@ -84,7 +99,7 @@ pub trait Parameters:
     /// Encoded one-time signature (`(L + 1) * N` bytes).
     type Signature: Array;
 
-    /// Encoded chained signature (`(L + 1) * N + 4` bytes: `next_pk || salt_counter || nodes`).
+    /// Encoded chained signature of `(L + 1) * N + 4` bytes.
     type ChainedSignature: Array;
 }
 
@@ -130,7 +145,8 @@ pub(crate) mod private {
         /// Hashes concatenated parts into a 32-byte digest.
         fn hash_32(parts: &[&[u8]]) -> [u8; 32];
 
-        /// Hashes secret-bearing concatenated parts into a 32-byte digest and wipes hasher state.
+        /// Hashes secret inputs to a 32-byte digest. Implementations with explicit state erasure
+        /// can clear the hasher here.
         fn hash_secret_32(parts: &[&[u8]]) -> [u8; 32] {
             Self::hash_32(parts)
         }
@@ -146,7 +162,7 @@ pub(crate) mod private {
         /// Evaluates the single-salt message digest used during verification.
         fn salt_hash(base_key: &[u8; 32], salt: &[u8], n: usize) -> [u8; MAX_N];
 
-        /// Grinds the 4-byte counter suffix of an `n`-byte salt in multi-lane SIMD.
+        /// Finds the first four-byte counter suffix that satisfies the digit constraints.
         fn grind_salt(
             base_key: &[u8; 32],
             salt_prefix: &[u8],
@@ -155,7 +171,7 @@ pub(crate) mod private {
             target_sum: u32,
         ) -> (u32, [u8; MAX_N]);
 
-        /// Expands all `l` initial chain seeds of width `n` in one XOF/counter pass.
+        /// Derives `l` secret starting nodes of `n` bytes each from the key material.
         fn derive_chain_starts(
             domain: &[u8],
             seed: &[u8; 32],
@@ -166,12 +182,17 @@ pub(crate) mod private {
             out: &mut [[u8; MAX_N]],
         );
 
-        /// Runs a batch of chain jobs in multi-lane SIMD, optionally recording every step
-        /// into a `u32` SoA table (`table[(step * (n / 4) + word) * total_jobs + job]`).
+        /// Advances independent chains in place. When recording a table, jobs occupy consecutive
+        /// columns for each word of a node.
+        ///
+        /// ```text
+        ///   column(step, word) = (step * (n / 4) + word) * total_jobs
+        ///   index              = column(step, word) + job
+        /// ```
         fn run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>);
 
-        /// Runs two independent 16-chain `n == 16` keys and writes each key's chain steps into its
-        /// own `W * 4 * 16` SoA table.
+        /// Advances two groups of 16 chains with 16-byte nodes. Each key has its own table of
+        /// `W * 4 * 16` words.
         fn run_two_keys_16(
             jobs_a: &mut [ChainJob; 16],
             jobs_b: &mut [ChainJob; 16],
@@ -194,7 +215,7 @@ pub(crate) mod private {
     }
 }
 
-/// BLAKE3 hash family (keyed zero-prefix single-block chains and hoisted-round-0 wide-XOF salt grinding).
+/// BLAKE3 with keyed, single-block chain steps and multiple salt candidates per output block.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Blake3;
 
@@ -262,7 +283,7 @@ impl HashFamily for Blake3 {
     const ID: u8 = 0;
 }
 
-/// SHA-256 hash family (multi-lane SHA-256 compression via `commonware-simd`).
+/// SHA-256 with separate compression blocks for the key and the chain step.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Sha256;
 
@@ -302,6 +323,8 @@ impl private::HashSuite for Sha256 {
         out: &mut [[u8; MAX_N]],
     ) {
         use sha2::{Digest as _, Sha256 as H};
+
+        // All output blocks share the same secret prefix.
         let mut base = H::new();
         base.update(domain);
         base.update(seed);
@@ -311,6 +334,8 @@ impl private::HashSuite for Sha256 {
         let total = l * n;
         let mut off = 0usize;
         let mut blk = 0u32;
+
+        // Hash consecutive block numbers until the stream holds every starting node.
         while off < total {
             let mut h = base.clone();
             h.update(blk.to_le_bytes());
@@ -320,6 +345,8 @@ impl private::HashSuite for Sha256 {
             off += take;
             blk += 1;
         }
+
+        // A node can straddle two digest blocks. Split the stream only after concatenation.
         for (i, slot) in out.iter_mut().enumerate().take(l) {
             slot[..n].copy_from_slice(&flat[i * n..(i + 1) * n]);
         }
@@ -338,7 +365,7 @@ impl HashFamily for Sha256 {
     const ID: u8 = 1;
 }
 
-/// SHA3-256 hash family (multi-lane `Keccak-f[1600]` via `commonware-simd`).
+/// SHA3-256 with SHAKE256 expansion of the secret chain starts.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Sha3;
 
@@ -398,11 +425,9 @@ impl HashFamily for Sha3 {
     const ID: u8 = 2;
 }
 
-/// 128-bit top-of-the-hypercube compact profile (`n=16, w=512, l=14, S=4,900`, 240 B sig).
-///
-/// Packs 14 nine-bit digits into bits 0..126 and requires bits 126..128 to be zero during salt
-/// grinding, shrinking signatures to 240 B while cutting verification work to 14 chains averaging
-/// 161 steps each.
+/// Fourteen chains with 16-byte nodes give a 240-byte signature. The low 126 bits encode fourteen
+/// nine-bit digits. The top two bits must be zero. The target sum of 4,900 leaves exactly 2,254
+/// verification steps.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct W512;
 
@@ -417,10 +442,8 @@ impl Parameters for W512 {
     type ChainedSignature = FixedBytes<244>;
 }
 
-/// 128-bit asymmetric verify-optimized profile (`n=16, w=256, l=16, S=2,585`, 272 B sig).
-///
-/// Raises the target digit sum from the midpoint (2,040) to 2,585, cutting average
-/// verification chain steps by 27% (2,040 -> 1,495) at identical 128-bit security.
+/// Sixteen chains with 16-byte nodes give a 272-byte signature. The target sum of 2,585 leaves
+/// 1,495 verification steps. The balanced profile leaves 2,040.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct W256;
 
@@ -435,7 +458,7 @@ impl Parameters for W256 {
     type ChainedSignature = FixedBytes<276>;
 }
 
-/// 128-bit balanced midpoint profile (`n=16, w=256, l=16, S=2,040`, 272 B sig).
+/// Sixteen chains with 16-byte nodes and a midpoint sum of 2,040. The signature occupies 272 bytes.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct W256Balanced;
 
@@ -450,7 +473,8 @@ impl Parameters for W256Balanced {
     type ChainedSignature = FixedBytes<276>;
 }
 
-/// 128-bit low-latency stream profile (`n=16, w=16, l=32, S=240`, 528 B sig, 15 steps/chain).
+/// Thirty-two chains of at most 15 steps each. The 528-byte signature uses 16-byte nodes and a
+/// target sum of 240.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct W16;
 
@@ -465,9 +489,8 @@ impl Parameters for W16 {
     type ChainedSignature = FixedBytes<532>;
 }
 
-/// 192-bit chain preimage profile (`n=24, w=256, l=24, S=3,060`, 600 B sig).
-///
-/// Message prehashes remain 256-bit digests (128-bit classical chosen-message collision cap).
+/// Twenty-four chains with 24-byte nodes and a target sum of 3,060. The signature occupies 600
+/// bytes.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct W256_192;
 
@@ -482,9 +505,8 @@ impl Parameters for W256_192 {
     type ChainedSignature = FixedBytes<604>;
 }
 
-/// 256-bit chain preimage profile (`n=32, w=256, l=32, S=4,080`, 1,056 B sig).
-///
-/// Message prehashes remain 256-bit digests (128-bit classical chosen-message collision cap).
+/// Thirty-two chains with 32-byte nodes and a target sum of 4,080. The signature occupies 1,056
+/// bytes.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct W256_256;
 
@@ -515,48 +537,59 @@ impl<H: HashFamily, P: Parameters> Variant for WotsC<H, P> {
     type ChainedSignature = P::ChainedSignature;
 }
 
-/// BLAKE3 WOTS+C 128-bit top-of-the-hypercube (`w=512, l=14, S=4900`, 240 B sig).
+/// BLAKE3 with the `W512` profile.
 pub type WotsCBlake3W512 = WotsC<Blake3, W512>;
-/// BLAKE3 WOTS+C 128-bit asymmetric (`w=256, S=2585`, 272 B sig).
+
+/// BLAKE3 with the `W256` profile.
 pub type WotsCBlake3W256 = WotsC<Blake3, W256>;
-/// BLAKE3 WOTS+C 128-bit balanced (`w=256, S=2040`, 272 B sig).
+
+/// BLAKE3 with the `W256Balanced` profile.
 pub type WotsCBlake3W256Balanced = WotsC<Blake3, W256Balanced>;
-/// BLAKE3 WOTS+C 128-bit low-latency stream (`w=16, S=240`, 528 B sig).
+
+/// BLAKE3 with the `W16` profile.
 pub type WotsCBlake3W16 = WotsC<Blake3, W16>;
-/// BLAKE3 WOTS+C 192-bit (`w=256, l=24, S=3060`, 600 B sig).
+
+/// BLAKE3 with the `W256_192` profile.
 pub type WotsCBlake3_192 = WotsC<Blake3, W256_192>;
-/// BLAKE3 WOTS+C 256-bit (`w=256, l=32, S=4080`, 1,056 B sig).
+
+/// BLAKE3 with the `W256_256` profile.
 pub type WotsCBlake3_256 = WotsC<Blake3, W256_256>;
 
-/// SHA-256 WOTS+C 128-bit top-of-the-hypercube (`w=512, l=14, S=4900`, 240 B sig).
+/// SHA-256 with the `W512` profile.
 pub type WotsCSha256W512 = WotsC<Sha256, W512>;
-/// SHA-256 WOTS+C 128-bit asymmetric (`w=256, S=2585`, 272 B sig).
+
+/// SHA-256 with the `W256` profile.
 pub type WotsCSha256W256 = WotsC<Sha256, W256>;
-/// SHA-256 WOTS+C 128-bit balanced (`w=256, S=2040`, 272 B sig).
+
+/// SHA-256 with the `W256Balanced` profile.
 pub type WotsCSha256W256Balanced = WotsC<Sha256, W256Balanced>;
-/// SHA-256 WOTS+C 128-bit low-latency stream (`w=16, S=240`, 528 B sig).
+
+/// SHA-256 with the `W16` profile.
 pub type WotsCSha256W16 = WotsC<Sha256, W16>;
-/// SHA-256 WOTS+C 192-bit (`w=256, l=24, S=3060`, 600 B sig).
+
+/// SHA-256 with the `W256_192` profile.
 pub type WotsCSha256_192 = WotsC<Sha256, W256_192>;
-/// SHA-256 WOTS+C 256-bit (`w=256, l=32, S=4080`, 1,056 B sig).
+
+/// SHA-256 with the `W256_256` profile.
 pub type WotsCSha256_256 = WotsC<Sha256, W256_256>;
 
-/// SHA3-256 WOTS+C 128-bit top-of-the-hypercube (`w=512, l=14, S=4900`, 240 B sig).
+/// SHA3-256 with the `W512` profile.
 pub type WotsCSha3W512 = WotsC<Sha3, W512>;
-/// SHA3-256 WOTS+C 128-bit asymmetric (`w=256, S=2585`, 272 B sig).
-pub type WotsCSha3W256 = WotsC<Sha3, W256>;
-/// SHA3-256 WOTS+C 128-bit balanced (`w=256, S=2040`, 272 B sig).
-pub type WotsCSha3W256Balanced = WotsC<Sha3, W256Balanced>;
-/// SHA3-256 WOTS+C 128-bit low-latency stream (`w=16, S=240`, 528 B sig).
-pub type WotsCSha3W16 = WotsC<Sha3, W16>;
-/// SHA3-256 WOTS+C 192-bit (`w=256, l=24, S=3060`, 600 B sig).
-pub type WotsCSha3_192 = WotsC<Sha3, W256_192>;
-/// SHA3-256 WOTS+C 256-bit (`w=256, l=32, S=4080`, 1,056 B sig).
-pub type WotsCSha3_256 = WotsC<Sha3, W256_256>;
 
-// ============================================================================
-// Internal derivation helpers
-// ============================================================================
+/// SHA3-256 with the `W256` profile.
+pub type WotsCSha3W256 = WotsC<Sha3, W256>;
+
+/// SHA3-256 with the `W256Balanced` profile.
+pub type WotsCSha3W256Balanced = WotsC<Sha3, W256Balanced>;
+
+/// SHA3-256 with the `W16` profile.
+pub type WotsCSha3W16 = WotsC<Sha3, W16>;
+
+/// SHA3-256 with the `W256_192` profile.
+pub type WotsCSha3_192 = WotsC<Sha3, W256_192>;
+
+/// SHA3-256 with the `W256_256` profile.
+pub type WotsCSha3_256 = WotsC<Sha3, W256_256>;
 
 #[inline]
 pub(crate) fn derive_key_tweak<S: private::HashSuite>(label: &Label, counter: u64) -> [u8; 32] {
@@ -598,8 +631,8 @@ fn compute_salt_key<S: private::HashSuite>(
     S::hash_secret_32(&[DOMAIN_SALT_KEY, seed, label, &counter.to_le_bytes()])
 }
 
-/// Derives an unpredictable per-signature salt prefix keyed by `salt_key` for standalone and
-/// consensus signatures so offline attackers cannot predict the accepted digit vector.
+/// Derives the salt prefix from a secret key and the message digest. Standalone and consensus
+/// signatures reveal the prefix alongside the winning counter.
 #[inline]
 fn compute_secret_salt_prefix<S: private::HashSuite>(
     salt_key: &[u8; 32],
@@ -630,6 +663,8 @@ pub(crate) fn hash_pk_from_tips<V: Variant>(
     let n = V::N;
     let l = V::L;
     let mut flat = [0u8; MAX_L * MAX_N];
+
+    // Commit just the active bytes of each tip, in chain order.
     for (i, tip) in tips.iter().enumerate().take(l) {
         flat[i * n..(i + 1) * n].copy_from_slice(&tip[..n]);
     }
@@ -639,10 +674,6 @@ pub(crate) fn hash_pk_from_tips<V: Variant>(
     );
     PublicKey::decode(Copying(&pk[..n])).expect("derived public key must match variant size")
 }
-
-// ============================================================================
-// PublicKey, Signature, ChainedSignature
-// ============================================================================
 
 /// One-time WOTS+C public key (`N`-byte commitment to the `L` chain tips).
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -724,7 +755,8 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for PublicKey<V> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         let mut buf = [0u8; MAX_N];
         u.fill_buffer(&mut buf[..V::N])?;
-        Ok(Self::decode(Copying(&buf[..V::N])).expect("any N bytes decode as PublicKey"))
+        Ok(Self::decode(Copying(&buf[..V::N]))
+            .expect("any node of the required width must decode as a public key"))
     }
 }
 
@@ -735,8 +767,8 @@ pub struct Signature<V: Variant> {
 }
 
 impl<V: Variant> Signature<V> {
-    /// Recovers the candidate `PublicKey<V>` committed to by this signature over
-    /// `(label, counter, namespace, msg)`, or returns `None` if the salt fails the target sum.
+    /// Recovers a candidate public key for `(label, counter, namespace, msg)`. Returns `None` if
+    /// the salt fails the digit sum or the profile's unused bits are nonzero.
     pub fn recover_public_key(
         &self,
         label: Label,
@@ -812,7 +844,7 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for Signature<V> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         let mut buf = vec![0u8; V::Signature::SIZE];
         u.fill_buffer(&mut buf)?;
-        Ok(Self::decode(Copying(buf.as_slice())).expect("any signature-length bytes decode"))
+        Ok(Self::decode(Copying(buf.as_slice())).expect("a full-length signature must decode"))
     }
 }
 
@@ -827,6 +859,7 @@ fn recover_public_key_with_salt<V: Variant>(
     let l = V::L;
     let w = V::W;
 
+    // Check the salt and digit constraints before evaluating the chains.
     let base_key = compute_base_key::<V::Suite>(&label, counter, msg_digest);
     let digest = <V::Suite as private::HashSuite>::salt_hash(&base_key, salt, n);
     let mut digits = [0u16; MAX_L];
@@ -834,6 +867,7 @@ fn recover_public_key_with_salt<V: Variant>(
         return None;
     }
 
+    // Continue each supplied node from its public digit to the chain tip.
     let key = derive_key_tweak::<V::Suite>(&label, counter);
     let mut jobs = [ChainJob {
         key,
@@ -854,6 +888,7 @@ fn recover_public_key_with_salt<V: Variant>(
     }
     <V::Suite as private::HashSuite>::run_chains(&mut jobs[..l], n, None);
 
+    // The candidate key commits to every tip, even for chains with no remaining steps.
     let mut tips = [[0u8; MAX_N]; MAX_L];
     for i in 0..l {
         tips[i] = jobs[i].val;
@@ -861,13 +896,13 @@ fn recover_public_key_with_salt<V: Variant>(
     Some(hash_pk_from_tips::<V>(&label, counter, &tips[..l]))
 }
 
-/// Chained WOTS+C signature pairing the next public key `K_{c+1}`, the 4-byte salt counter, and
-/// the `L` chain nodes.
+/// A chained signature authenticates the message and the next public key. The message digest binds
+/// that fresh key, so the leading `N - 4` salt bytes are fixed to zero and omitted.
 ///
-/// The wire encoding is `next_public_key[N] || salt_counter[4] || nodes[L * N]`. Because
-/// `base_key` already binds the fresh unpublished `next_public_key`, the `N - 4` leading salt
-/// bytes are fixed to zero and only the 4-byte grind counter travels on the wire, saving `N - 4`
-/// bytes per record.
+/// ```text
+///   next public key  |  salt counter (LE)  |  chain nodes
+///       N bytes      |       4 bytes       |  L * N bytes
+/// ```
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ChainedSignature<V: Variant> {
     raw: V::ChainedSignature,
@@ -877,7 +912,7 @@ impl<V: Variant> ChainedSignature<V> {
     /// Returns the committed next public key `K_{c+1}`.
     pub fn next_public_key(&self) -> PublicKey<V> {
         PublicKey::decode(Copying(&self.raw.as_ref()[..V::N]))
-            .expect("chained signature prefix matches public key size")
+            .expect("the next key must occupy the first N bytes")
     }
 
     /// Returns the 4-byte little-endian salt grind counter.
@@ -886,7 +921,7 @@ impl<V: Variant> ChainedSignature<V> {
         u32::from_le_bytes(
             raw[V::N..V::N + 4]
                 .try_into()
-                .expect("chained signature holds 4-byte salt counter"),
+                .expect("the four-byte counter must follow the next key"),
         )
     }
 
@@ -949,29 +984,34 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for ChainedSignature<V> {
         let mut buf = vec![0u8; V::ChainedSignature::SIZE];
         u.fill_buffer(&mut buf)?;
         Ok(Self::decode(Copying(buf.as_slice()))
-            .expect("any chained-signature-length bytes decode"))
+            .expect("a full-length chained signature must decode"))
     }
 }
 
-// ============================================================================
-// PreparedKey (fused SoA precomputed chain table)
-// ============================================================================
-
-/// Precomputed WOTS+C key holding the full `L * W` chain lookup table in flat memory.
+/// A one-time key with all `L * W` chain positions precomputed. Signing selects one node per chain
+/// after finding a valid salt. The key clears its table on drop.
 ///
-/// Generating a `PreparedKey` runs one fused multi-lane SIMD pass over all `L` chains,
-/// recording every intermediate position so signing is pure salt grinding plus `L` table reads.
-/// Chain entries are zeroized on drop.
+/// Use this key for one message only. Signing different messages with the same key can expose
+/// enough chain nodes to forge signatures.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct PreparedKey<V: Variant> {
+    /// Public randomizer for this chain set.
     #[zeroize(skip)]
     label: Label,
+    /// Position of this key in its session or tree.
     #[zeroize(skip)]
     counter: u64,
+    /// Commitment to all chain tips.
     #[zeroize(skip)]
     public_key: PublicKey<V>,
+    /// Secret salt derivation key. Chained signatures use a zero prefix and leave this field zero.
     salt_key: [u8; 32],
-    /// Step-major `u32` SoA table: word `w` of `(chain, pos)` lives at `table[(pos * (V::N / 4) + w) * V::L + chain]`.
+    /// Each row holds one word from the same position in all chains.
+    ///
+    /// ```text
+    ///   row   = position * (V::N / 4) + word
+    ///   index = row * V::L + chain
+    /// ```
     table: Vec<u32>,
 }
 
@@ -989,6 +1029,7 @@ impl<V: Variant> PreparedKey<V> {
         mut table: Vec<u32>,
         with_salt_key: bool,
     ) -> Self {
+        // Reused storage must hold every word of every chain position.
         let n = V::N;
         let l = V::L;
         let w = V::W;
@@ -997,6 +1038,7 @@ impl<V: Variant> PreparedKey<V> {
             table.resize(needed, 0);
         }
 
+        // The public tweak is common to all chains. Each chain starts from a separate secret node.
         let key = derive_key_tweak::<V::Suite>(&label, counter);
         let mut starts = [[0u8; MAX_N]; MAX_L];
         <V::Suite as private::HashSuite>::derive_chain_starts(
@@ -1009,6 +1051,7 @@ impl<V: Variant> PreparedKey<V> {
             &mut starts[..l],
         );
 
+        // Record every step, including the initial node at position zero.
         let mut jobs = [ChainJob {
             key,
             val: [0u8; MAX_N],
@@ -1026,6 +1069,7 @@ impl<V: Variant> PreparedKey<V> {
         starts.zeroize();
         <V::Suite as private::HashSuite>::run_chains(&mut jobs[..l], n, Some((&mut table, l)));
 
+        // Only standalone keys need a secret salt prefix.
         let mut tips = [[0u8; MAX_N]; MAX_L];
         for i in 0..l {
             tips[i] = jobs[i].val;
@@ -1046,7 +1090,7 @@ impl<V: Variant> PreparedKey<V> {
         }
     }
 
-    /// Generates two consecutive 16-chain `n == 16` keys in lockstep, reusing caller-owned tables.
+    /// Fills two reusable tables for keys with 16 chains of 16-byte nodes each.
     fn generate_pair_with_tables(
         seed: &[u8; SEED_LEN],
         label: Label,
@@ -1066,6 +1110,7 @@ impl<V: Variant> PreparedKey<V> {
             tbl1.resize(needed, 0);
         }
 
+        // Derive independent chain starts for the two counters.
         let key0 = derive_key_tweak::<V::Suite>(&label, c0);
         let key1 = derive_key_tweak::<V::Suite>(&label, c1);
         let mut s0 = [[0u8; MAX_N]; MAX_L];
@@ -1089,6 +1134,7 @@ impl<V: Variant> PreparedKey<V> {
             &mut s1[..16],
         );
 
+        // Advance both keys together while preserving separate tables.
         let mut j0 = [ChainJob {
             key: key0,
             val: [0u8; MAX_N],
@@ -1119,6 +1165,7 @@ impl<V: Variant> PreparedKey<V> {
         s1.zeroize();
         <V::Suite as private::HashSuite>::run_two_keys_16(&mut j0, &mut j1, &mut tbl0, &mut tbl1);
 
+        // Commit the two sets of tips under their respective counters.
         let mut tips0 = [[0u8; MAX_N]; 16];
         let mut tips1 = [[0u8; MAX_N]; 16];
         for i in 0..16 {
@@ -1163,6 +1210,7 @@ impl<V: Variant> PreparedKey<V> {
             &mut starts[..l],
         );
 
+        // Run each chain to its tip without recording intermediate positions.
         let mut jobs = [ChainJob {
             key,
             val: [0u8; MAX_N],
@@ -1187,8 +1235,8 @@ impl<V: Variant> PreparedKey<V> {
         hash_pk_from_tips::<V>(&label, counter, &tips[..l])
     }
 
-    /// Computes a batch of public keys for consecutive counters `start_counter..start_counter + count`
-    /// in a single cross-key SIMD pass (used to accelerate consensus Merkle tree construction).
+    /// Derives public keys for `count` consecutive counters starting at `start_counter`. Chains
+    /// from different keys can share a batch.
     pub(crate) fn public_keys_batch(
         seed: &[u8; SEED_LEN],
         label: Label,
@@ -1199,6 +1247,7 @@ impl<V: Variant> PreparedKey<V> {
         let l = V::L;
         let w = V::W;
 
+        // Keep each counter's chains together so their tips can be recovered in slot order.
         let mut jobs = Vec::with_capacity(count * l);
         let mut starts = [[0u8; MAX_N]; MAX_L];
         for k in 0..count {
@@ -1225,6 +1274,7 @@ impl<V: Variant> PreparedKey<V> {
         starts.zeroize();
         <V::Suite as private::HashSuite>::run_chains(&mut jobs, n, None);
 
+        // Separate the tips by key before hashing them with their counter.
         let mut pks = Vec::with_capacity(count);
         let mut tips = [[0u8; MAX_N]; MAX_L];
         for k in 0..count {
@@ -1252,7 +1302,7 @@ impl<V: Variant> PreparedKey<V> {
         self.counter
     }
 
-    /// Deterministically signs `(namespace, msg)` using the precomputed table.
+    /// Deterministically signs `(namespace, msg)`. Never sign another message with this key.
     pub fn sign(&self, namespace: &[u8], msg: &[u8]) -> Signature<V> {
         let msg_digest = hash_message_digest::<V::Suite>(namespace, msg);
         self.sign_digest(&msg_digest)
@@ -1263,6 +1313,7 @@ impl<V: Variant> PreparedKey<V> {
         let l = V::L;
         let w = V::W;
 
+        // Find the first valid counter for this message and secret salt prefix.
         let base_key = compute_base_key::<V::Suite>(&self.label, self.counter, msg_digest);
         let salt_prefix = compute_secret_salt_prefix::<V::Suite>(
             &self.salt_key,
@@ -1279,6 +1330,7 @@ impl<V: Variant> PreparedKey<V> {
             V::TARGET_SUM,
         );
 
+        // The public digits select one precomputed node per chain.
         let mut digits = [0u16; MAX_L];
         let sum = extract_digits(&digest, n, w, &mut digits[..l]);
         debug_assert_eq!(sum, Some(V::TARGET_SUM));
@@ -1297,6 +1349,8 @@ impl<V: Variant> PreparedKey<V> {
         let n = V::N;
         let l = V::L;
         let val_words = n / 4;
+
+        // Gather the selected rows in chain order and serialize each node little-endian.
         for (i, &digit) in digits.iter().enumerate().take(l) {
             let pos = usize::from(digit);
             let off = i * n;
@@ -1308,8 +1362,8 @@ impl<V: Variant> PreparedKey<V> {
         }
     }
 
-    /// Signs a chained digest whose `next_public_key` provides per-record unpredictability,
-    /// emitting only the 4-byte salt counter alongside `next_public_key` and the `L` chain nodes.
+    /// The chained digest already binds the next key, so only the counter suffix of the salt
+    /// travels with the signature.
     fn sign_chained_digest(
         &self,
         next_public_key: &PublicKey<V>,
@@ -1322,6 +1376,7 @@ impl<V: Variant> PreparedKey<V> {
         let l = V::L;
         let w = V::W;
 
+        // Chained signatures use an implicit zero prefix for the salt.
         let base_key = compute_base_key::<V::Suite>(&self.label, self.counter, msg_digest);
         let zero_prefix = [0u8; MAX_N];
         let (ctr, digest) = <V::Suite as private::HashSuite>::grind_salt(
@@ -1336,6 +1391,7 @@ impl<V: Variant> PreparedKey<V> {
         let sum = extract_digits(&digest, n, w, &mut digits[..l]);
         debug_assert_eq!(sum, Some(V::TARGET_SUM));
 
+        // The next public key takes the place of a full salt on the wire.
         let mut buf = [0u8; (MAX_L + 1) * MAX_N + 4];
         let total_len = V::ChainedSignature::SIZE;
         buf[..n].copy_from_slice(next_public_key.as_ref());
@@ -1346,7 +1402,8 @@ impl<V: Variant> PreparedKey<V> {
             .expect("constructed chained signature must match variant size")
     }
 
-    /// Signs `(namespace, msg)` directly from `(seed, label, counter)` without building a full table.
+    /// Signs directly from `(seed, label, counter)`. Use this tuple for only one message and
+    /// variant.
     pub fn sign_stateless(
         seed: &[u8; SEED_LEN],
         label: Label,
@@ -1368,6 +1425,7 @@ impl<V: Variant> PreparedKey<V> {
         let l = V::L;
         let w = V::W;
 
+        // Use the same salt search as a prepared key.
         let base_key = compute_base_key::<V::Suite>(&label, counter, msg_digest);
         let salt_key = Zeroizing::new(compute_salt_key::<V::Suite>(seed, &label, counter));
         let salt_prefix =
@@ -1384,6 +1442,7 @@ impl<V: Variant> PreparedKey<V> {
         let sum = extract_digits(&digest, n, w, &mut digits[..l]);
         debug_assert_eq!(sum, Some(V::TARGET_SUM));
 
+        // Advance each chain only as far as its selected digit.
         let key = derive_key_tweak::<V::Suite>(&label, counter);
         let mut starts = [[0u8; MAX_N]; MAX_L];
         <V::Suite as private::HashSuite>::derive_chain_starts(
@@ -1412,6 +1471,7 @@ impl<V: Variant> PreparedKey<V> {
         starts.zeroize();
         <V::Suite as private::HashSuite>::run_chains(&mut jobs[..l], n, None);
 
+        // Encode the salt and the selected nodes in chain order.
         let mut sig_bytes = [0u8; (MAX_L + 1) * MAX_N];
         let sig_len = V::Signature::SIZE;
         sig_bytes[..n - 4].copy_from_slice(&salt_prefix[..n - 4]);
@@ -1425,14 +1485,8 @@ impl<V: Variant> PreparedKey<V> {
     }
 }
 
-// ============================================================================
-// Cross-signature SIMD batch recovery & verification
-// ============================================================================
-
-/// Recovers public keys for a batch of WOTS+C signatures in one cross-signature SIMD pass.
-///
-/// All valid-sum chains across the entire batch are sorted by remaining step count so every
-/// SIMD wave executes nearly equal-length chains.
+/// Recovers one candidate key per signature. Only signatures with valid digits enter the shared
+/// batch. Rejected signatures retain their positions in the result as `None`.
 pub(crate) fn recover_public_keys_batch_digests<V: Variant>(
     items: &[(Label, u64, [u8; 32], &Signature<V>)],
 ) -> Vec<Option<PublicKey<V>>> {
@@ -1440,6 +1494,7 @@ pub(crate) fn recover_public_keys_batch_digests<V: Variant>(
     let l = V::L;
     let w = V::W;
 
+    // Preserve the input indices of accepted salts while pooling the chain jobs.
     let mut valid_indices = Vec::with_capacity(items.len());
     let mut jobs = Vec::with_capacity(items.len() * l);
 
@@ -1469,6 +1524,7 @@ pub(crate) fn recover_public_keys_batch_digests<V: Variant>(
 
     <V::Suite as private::HashSuite>::run_chains(&mut jobs, n, None);
 
+    // Scatter the recovered keys back into input order. Invalid salts stay empty.
     let mut out = vec![None; items.len()];
     let mut tips = [[0u8; MAX_N]; MAX_L];
     for (slot, &orig_idx) in valid_indices.iter().enumerate() {
@@ -1498,8 +1554,9 @@ pub struct BatchItem<'a, V: Variant> {
     pub signature: &'a Signature<V>,
 }
 
-/// Batch-verifies WOTS+C signatures in one cross-signature SIMD pass, returning per-item results.
+/// Checks the signatures in a batch and returns one verdict per input in the same order.
 pub fn verify_batch<V: Variant>(items: &[BatchItem<'_, V>]) -> Vec<bool> {
+    // Reduce each variable-length message to its framed digest.
     let prepared: Vec<(Label, u64, [u8; 32], &Signature<V>)> = items
         .iter()
         .map(|item| {
@@ -1511,6 +1568,8 @@ pub fn verify_batch<V: Variant>(items: &[BatchItem<'_, V>]) -> Vec<bool> {
             )
         })
         .collect();
+
+    // Compare each recovered key with the one supplied for that message.
     let recovered = recover_public_keys_batch_digests::<V>(&prepared);
     items
         .iter()
@@ -1519,17 +1578,14 @@ pub fn verify_batch<V: Variant>(items: &[BatchItem<'_, V>]) -> Vec<bool> {
         .collect()
 }
 
-// ============================================================================
-// Chained WOTS+C (for ordered hash-only streams)
-// ============================================================================
-
 #[inline]
 fn chained_digest_parts<V: Variant>(
     next_pk: &PublicKey<V>,
     namespace: &[u8],
     parts: &[&[u8]],
 ) -> [u8; 32] {
-    // Hash payload parts separately so large stream payloads stay chunk-aligned for BLAKE3 SIMD.
+    // Hash the concatenated payload independently of its segmentation, then bind the digest to the
+    // namespace and next key.
     let msg_hash = <V::Suite as private::HashSuite>::hash_32(parts);
     let mut prefix = [0u8; 10];
     let prefix_len = {
@@ -1546,12 +1602,10 @@ fn chained_digest_parts<V: Variant>(
     ])
 }
 
-/// Ordered chained WOTS+C signer holding a precomputed current and next key table.
+/// Signs an ordered sequence of messages. Each signature commits to the next public key.
 ///
-/// Each signature commits to `K_{c+1}` alongside the message, advancing the chain without
-/// any shared secret or symmetric state. Callers can either use [Self::sign] (which eagerly
-/// prepares `K_{c+2}`) or [Self::sign_deferred] followed by [Self::prepare_next] to hide
-/// next-key generation behind network I/O.
+/// [Self::sign] prepares the next key before returning if a counter remains. [Self::sign_deferred]
+/// lets the sender transmit a signature before calling [Self::prepare_next] to replenish the cache.
 pub struct ChainSigner<V: Variant> {
     seed: Secret<[u8; SEED_LEN]>,
     current: PreparedKey<V>,
@@ -1569,8 +1623,10 @@ impl<V: Variant> Drop for ChainSigner<V> {
 }
 
 impl<V: Variant> ChainSigner<V> {
-    /// Initializes a chain signer at counter `0` with `K_0` and `K_1` precomputed.
+    /// Prepares the first two keys at counters 0 and 1. Supply a fresh secret seed for each chain,
+    /// including after a restart.
     pub fn new(seed: [u8; SEED_LEN], label: Label) -> Self {
+        // The first signature needs both the current key and the next public key.
         let needed = V::W * (V::N / 4) * V::L;
         let (current, next) = if V::N == 16 && V::L == 16 {
             PreparedKey::generate_pair_with_tables(
@@ -1612,11 +1668,10 @@ impl<V: Variant> ChainSigner<V> {
         self.current.counter()
     }
 
-    /// Ensures the `next` (`K_{c+1}`) key table is prepared.
-    ///
-    /// For 16-chain 128-bit profiles, refills `K_{c+1}` and `K_{c+2}` together in one
-    /// interleaved SIMD pass while reusing consumed table buffers.
+    /// Prepares the next key if one exists. For 16 chains of 16-byte nodes, a refill can generate
+    /// two keys together and reuse the consumed tables.
     pub fn prepare_next(&mut self) {
+        // Use a key left over from a paired refill before deriving more keys.
         if self.next.is_some() {
             return;
         }
@@ -1624,10 +1679,14 @@ impl<V: Variant> ChainSigner<V> {
             self.next = Some(k);
             return;
         }
+
+        // At the last counter there is no successor to prepare.
         let Some(c1) = self.current.counter().checked_add(1) else {
             return;
         };
         let label = self.current.label();
+
+        // A paired refill needs room for both counters.
         if V::N == 16
             && V::L == 16
             && let Some(c2) = c1.checked_add(1)
@@ -1648,8 +1707,8 @@ impl<V: Variant> ChainSigner<V> {
         }
     }
 
-    /// Signs `(namespace, msg)`, advances to `K_{c+1}`, and leaves `K_{c+2}` uncomputed until
-    /// [Self::prepare_next] or the following sign call.
+    /// Signs `(namespace, msg)` and advances one key. Leaves any refill to [Self::prepare_next] or
+    /// the next signing call.
     pub fn sign_deferred(
         &mut self,
         namespace: &[u8],
@@ -1658,19 +1717,22 @@ impl<V: Variant> ChainSigner<V> {
         self.sign_deferred_parts(namespace, &[msg])
     }
 
-    /// Signs the concatenation of `parts` under `namespace`, advancing to `K_{c+1}` without
-    /// copying disjoint message chunks into a temporary buffer.
+    /// Signs the concatenation of `parts` under `namespace` without assembling a contiguous
+    /// message. Advances one key on success.
     pub fn sign_deferred_parts(
         &mut self,
         namespace: &[u8],
         parts: &[&[u8]],
     ) -> Result<ChainedSignature<V>, Error> {
+        // Reserve the next key before using the current one to sign.
         self.prepare_next();
         let next = self.next.take().ok_or(Error::CounterExhausted)?;
         let next_public_key = next.public_key();
         let digest = chained_digest_parts::<V>(&next_public_key, namespace, parts);
         let sig = self.current.sign_chained_digest(&next_public_key, &digest);
-        // Recycle the consumed table buffer in place to avoid per-message allocation and zeroing.
+
+        // Keep up to two consumed tables for the next refill. The signer wipes spare storage on
+        // drop.
         let mut old = core::mem::replace(&mut self.current, next);
         let recycled = core::mem::take(&mut old.table);
         if self.spare0.is_empty() {
@@ -1683,7 +1745,7 @@ impl<V: Variant> ChainSigner<V> {
         Ok(sig)
     }
 
-    /// Signs `(namespace, msg)`, advances to `K_{c+1}`, and eagerly prepares `K_{c+2}`.
+    /// Signs `(namespace, msg)`, advances one key and prepares its successor if one exists.
     pub fn sign(&mut self, namespace: &[u8], msg: &[u8]) -> Result<ChainedSignature<V>, Error> {
         let sig = self.sign_deferred(namespace, msg)?;
         self.prepare_next();
@@ -1705,7 +1767,7 @@ impl<V: Variant> ChainVerifier<V> {
         Self::from_counter(label, 0, initial_pk)
     }
 
-    /// Initializes a chain verifier anchored at `K_counter = expected_pk`.
+    /// Starts from an authenticated checkpoint binding `label`, `counter` and `expected_pk`.
     pub const fn from_counter(label: Label, counter: u64, expected_pk: PublicKey<V>) -> Self {
         Self {
             label,
@@ -1732,9 +1794,12 @@ impl<V: Variant> ChainVerifier<V> {
     /// Verifies `sig` over `(namespace, msg)` at the current counter and advances to
     /// `sig.next_public_key()` only if verification succeeds.
     pub fn verify(&mut self, namespace: &[u8], msg: &[u8], sig: &ChainedSignature<V>) -> bool {
+        // A valid record must be able to advance to a successor counter.
         let Some(next_counter) = self.counter.checked_add(1) else {
             return false;
         };
+
+        // Reconstruct the omitted salt prefix and authenticate the next key with the message.
         let n = V::N;
         let next_public_key = sig.next_public_key();
         let digest = chained_digest_parts::<V>(&next_public_key, namespace, &[msg]);
@@ -1748,6 +1813,8 @@ impl<V: Variant> ChainVerifier<V> {
             sig.nodes(),
         )
         .is_some_and(|pk| pk == self.expected_pk);
+
+        // A failed verification leaves both the expected key and counter unchanged.
         if ok {
             self.expected_pk = next_public_key;
             self.counter = next_counter;
@@ -1839,9 +1906,16 @@ mod tests {
     use commonware_formatting::hex;
     use rstest::rstest;
 
+    /// Reproducible key material for the cross-profile checks.
     const SEED: [u8; SEED_LEN] = [0x11u8; SEED_LEN];
+
+    /// Public label shared by the test keys.
     const LABEL: Label = [0x22u8; LABEL_LEN];
+
+    /// Namespace for framing the test message.
     const NS: &[u8] = b"wots-c-test";
+
+    /// Input shared by the signing and verification checks.
     const MSG: &[u8] = b"hello post-quantum world";
 
     #[rstest]
@@ -1864,21 +1938,24 @@ mod tests {
     #[case::sha3_192(PhantomData::<WotsCSha3_192>)]
     #[case::sha3_256(PhantomData::<WotsCSha3_256>)]
     fn sign_verify_and_stateless_equivalence<V: Variant>(#[case] _v: PhantomData<V>) {
+        // Generating the public key alone must agree with building the entire lookup table.
         let prepared = PreparedKey::<V>::generate(&SEED, LABEL, 7);
         let pk_only = PreparedKey::<V>::public_key_only(&SEED, LABEL, 7);
         assert_eq!(prepared.public_key(), pk_only);
 
+        // The signature must be identical with or without precomputation.
         let sig = prepared.sign(NS, MSG);
         let sig_stateless = PreparedKey::<V>::sign_stateless(&SEED, LABEL, 7, NS, MSG);
         assert_eq!(sig, sig_stateless);
         assert!(pk_only.verify(LABEL, 7, NS, MSG, &sig));
 
-        // Rejects wrong namespace, wrong message, wrong counter, wrong label, and tampered sig.
+        // The signature binds its namespace, message, counter and label.
         assert!(!pk_only.verify(LABEL, 7, b"other", MSG, &sig));
         assert!(!pk_only.verify(LABEL, 7, NS, b"other", &sig));
         assert!(!pk_only.verify(LABEL, 8, NS, MSG, &sig));
         assert!(!pk_only.verify([0x33u8; LABEL_LEN], 7, NS, MSG, &sig));
 
+        // A modified node can decode but must fail verification.
         let mut raw = sig.encode().to_vec();
         let mid = raw.len() / 2;
         raw[mid] ^= 1;
@@ -1895,6 +1972,7 @@ mod tests {
     #[case::sha256_w256(PhantomData::<WotsCSha256W256>)]
     #[case::sha3_w16(PhantomData::<WotsCSha3W16>)]
     fn batch_verify_matches_individual<V: Variant>(#[case] _v: PhantomData<V>) {
+        // Generate a distinct message and valid signature for each counter.
         let count = 16usize;
         let pks = PreparedKey::<V>::public_keys_batch(&SEED, LABEL, 0, count);
         let mut sigs = Vec::with_capacity(count);
@@ -1928,7 +2006,10 @@ mod tests {
         let results = verify_batch::<V>(&items);
         for (c, &ok) in results.iter().enumerate() {
             let expected = c != 5 && c != 11;
-            assert_eq!(ok, expected, "mismatch at index {c}");
+            assert_eq!(
+                ok, expected,
+                "the batch verdict must match the expected result at index {c}"
+            );
         }
     }
 
@@ -1967,8 +2048,7 @@ mod tests {
 
     #[test]
     fn kat_vectors_deterministic() {
-        // Pin deterministic known-answer outputs across all three hash families so any
-        // unintentional change to framing, padding, or SIMD compression is caught immediately.
+        // Check the deterministic signature vectors for all three hash families.
         let b3_pk = PreparedKey::<WotsCBlake3W256>::public_key_only(&SEED, LABEL, 0);
         let b3_sig = PreparedKey::<WotsCBlake3W256>::sign_stateless(&SEED, LABEL, 0, NS, MSG);
         assert!(b3_pk.verify(LABEL, 0, NS, MSG, &b3_sig));
@@ -2028,13 +2108,13 @@ mod tests {
         assert_ne!(hex(&b3_pk), hex(&s3_pk));
         assert_ne!(hex(&s2_pk), hex(&s3_pk));
 
-        // Standalone signing derives its salt prefix from the secret seed, so two signers with
-        // the same public (label, counter, namespace, message) pick distinct salt prefixes.
+        // Changing only the secret seed must change the salt prefix for this vector.
         let other_seed = [0x99u8; SEED_LEN];
         let other_sig =
             PreparedKey::<WotsCBlake3W256>::sign_stateless(&other_seed, LABEL, 0, NS, MSG);
         assert_ne!(&b3_sig.as_ref()[..12], &other_sig.as_ref()[..12]);
-        // PreparedKey::sign matches sign_stateless byte-for-byte.
+
+        // A precomputed table must reproduce the same signature bytes.
         let prep_sig = PreparedKey::<WotsCBlake3W256>::generate(&SEED, LABEL, 0).sign(NS, MSG);
         assert_eq!(b3_sig, prep_sig);
     }

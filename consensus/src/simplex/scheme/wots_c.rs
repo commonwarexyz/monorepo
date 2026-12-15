@@ -1,15 +1,15 @@
-//! Consensus WOTS+C implementation of the [`Scheme`] trait for `simplex`.
+//! WOTS+C implementation of the [`Scheme`] trait for `simplex`.
 //!
-//! [`Scheme`] is **attributable** and **batchable**. Each validator registers an epoch Merkle
-//! tree (`EpochRoots<V, E>`) covering `E::SLOTS` one-time WOTS+C keys partitioned across
-//! `E::NUM_ROOTS` subtrees. Each vote (`Notarize`, `Nullify`, or `Finalize`) signs with the
-//! next monotonic slot and includes its `E::SUBTREE_HEIGHT`-hash authentication path.
+//! Votes are attributable and support batch verification. Each validator registers `E::NUM_ROOTS`
+//! Merkle roots for an epoch. The full tree covers `E::SLOTS` one-time keys. Each new vote spends
+//! the next slot and carries a path of `E::SUBTREE_HEIGHT` hashes to one registered root.
 //!
-//! Budget `E::SLOTS` for all signing attempts, including slots spent before a crash.
-//! Retrying a journaled nullify reuses its signature. A timeout can advance the view
-//! without advancing the height, so an epoch length in blocks gives no finite bound.
-//! If too many signers run out, a quorum cannot finalize the next epoch boundary.
-//! Use this scheme only with a bound on attempts or a way to authenticate new trees
+//! Budget slots for all signing attempts, including slots spent before a crash. A retry of a
+//! journaled nullify vote reuses its signature. Timeouts can advance views without advancing
+//! height, so the number of blocks in an epoch cannot bound the number of votes.
+//!
+//! An exhausted signer cannot vote. If too few signers remain, the committee cannot finalize the
+//! next epoch boundary. Bound the number of attempts or provide a way to authenticate new trees
 //! independently of progress in the current epoch.
 
 use crate::simplex::{scheme::Namespace, types::Subject};
@@ -37,7 +37,7 @@ mod mocks {
     use commonware_utils::ordered::BiMap;
     use rand_core::CryptoRng;
 
-    /// Builds a test fixture of `n` consensus WOTS+C validators covering `E::SLOTS` slots.
+    /// Builds `n` validators with `E::SLOTS` one-time keys each.
     pub fn fixture<V: Variant, E: EpochConfig, R: CryptoRng>(
         rng: &mut R,
         namespace: &[u8],
@@ -49,6 +49,7 @@ mod mocks {
         let mut pairs = Vec::with_capacity(count);
         let mut trees = Vec::with_capacity(count);
 
+        // Each identity registers a separate tree for the epoch.
         for _ in 0..count {
             let sk = PrivateKey::random(&mut *rng);
             let pk = sk.public_key();
@@ -63,15 +64,17 @@ mod mocks {
             trees.push(tree);
         }
 
-        // Order participants by identity public key (matching `BiMap` ordering).
+        // Keep keys and signing trees in the same identity order as the committee map.
         let mut order: Vec<usize> = (0..count).collect();
         order.sort_by(|&a, &b| identities[a].cmp(&identities[b]));
 
         let ordered_participants: Vec<PublicKey> =
             order.iter().map(|&i| identities[i].clone()).collect();
         let ordered_private_keys: Vec<PrivateKey> = order.iter().map(|&i| sks[i].clone()).collect();
-        let participants = BiMap::try_from(pairs).expect("random identity keys are distinct");
+        let participants =
+            BiMap::try_from(pairs).expect("identity keys and epoch roots must be distinct");
 
+        // Move each tree into exactly one signer. The verifier needs only the registered roots.
         let mut tree_opts: Vec<Option<EpochTree<V, E>>> = trees.into_iter().map(Some).collect();
         let schemes = order
             .into_iter()

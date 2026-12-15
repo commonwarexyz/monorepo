@@ -1,15 +1,11 @@
 //! SLH-DSA implementation of the [`Scheme`] trait for `simplex`.
 //!
-//! [`Scheme`] is **attributable**. Individual signatures can be safely presented to a third party
-//! as evidence of liveness or of committing a fault. Certificates contain signer indices alongside
-//! individual signatures, enabling secure per-validator activity tracking and fault detection.
+//! Votes are attributable. The batcher checks each signature on arrival. A certificate carries one
+//! signature per set bit in the signer bitmap. A `SlhDsaBlake3_128s` signature occupies 7,856
+//! bytes.
 //!
-//! SLH-DSA does not benefit from batch verification, so the batcher verifies signatures as they
-//! arrive. A certificate carries one signature per signer, 7,856 bytes each with
-//! `SlhDsaBlake3_128s`.
-//!
-//! SLH-DSA signs deterministically using the pure variant of FIPS 205, so re-signing the same
-//! subject produces identical bytes across runs.
+//! Signing uses the public seed for `opt_rand` so the same key and subject produce identical
+//! signatures.
 
 use crate::simplex::{scheme::Namespace, types::Subject};
 use commonware_cryptography_slh_dsa::impl_certificate_slh_dsa;
