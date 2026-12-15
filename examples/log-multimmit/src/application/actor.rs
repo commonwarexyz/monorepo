@@ -22,7 +22,11 @@ use commonware_runtime::{
     telemetry::metrics::{Histogram, HistogramExt as _, MetricsExt as _},
 };
 use commonware_utils::{channel::oneshot, futures::Pool};
-use std::{future::Future, sync::Arc, time::SystemTime};
+use std::{
+    future::Future,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use tracing::{debug, warn};
 
 /// Synthetic input available for one proposal.
@@ -67,6 +71,9 @@ async fn or_canceled<R, T>(
     }
 }
 
+/// Delay before trying to claim a subscription slot again when marshal is full.
+const SUBSCRIPTION_RETRY: Duration = Duration::from_millis(100);
+
 /// Waits for marshal to hold the block `header` names durably, then checks it against `header`.
 ///
 /// A peer's block waits until marshal receives and stores it; this node's own block waits until
@@ -80,7 +87,16 @@ async fn verify_stored(
 ) -> Completion {
     let requested_at = clock.current();
     let reference = header.block_ref::<Sha256>();
-    let Some(result) = or_canceled(&mut response, marshal.subscribe_block(reference)).await else {
+    // Consensus verifies each header once. Keep its request open across temporary backpressure.
+    let subscribe = async {
+        loop {
+            match marshal.subscribe_block(reference).await {
+                Err(MarshalError::Busy) => clock.sleep(SUBSCRIPTION_RETRY).await,
+                result => return result,
+            }
+        }
+    };
+    let Some(result) = or_canceled(&mut response, subscribe).await else {
         return Completion::Done;
     };
     match result {
@@ -449,6 +465,14 @@ mod tests {
 
     impl Harness {
         async fn new(context: &deterministic::Context, production: Production) -> Self {
+            Self::with_limits(context, production, marshal::Limits::default()).await
+        }
+
+        async fn with_limits(
+            context: &deterministic::Context,
+            production: Production,
+            limits: marshal::Limits,
+        ) -> Self {
             let committee = Committee::<Suite>::builder(7, PARTICIPANTS)
                 .namespace(b"_COMMONWARE_LOG_MULTIMMIT_ACTOR_TEST")
                 .producers(vec![Participant::new(0), Participant::new(1)])
@@ -496,7 +520,8 @@ mod tests {
                 "log_multimmit_actor_test".into(),
                 CacheRef::new(NZU16!(1024), NZUsize!(8)),
                 Body::codec_config(BODY_SIZE),
-            );
+            )
+            .with_limits(limits);
             let (mut service, bridge) =
                 marshal::open::<_, Sha256, Suite, Body, ed25519::PublicKey>(
                     context.child("marshal"),
@@ -699,6 +724,32 @@ mod tests {
             harness.marshal.put_block(Arc::clone(&block)).await.unwrap();
             assert_eq!(verdict.await, Ok(true));
             assert_eq!(metric(&context, "application_verify_body_wait_count"), 1);
+        });
+    }
+
+    #[test]
+    fn verification_survives_a_full_subscription_table() {
+        deterministic::Runner::timed(PATIENCE).start(|context| async move {
+            let limits = marshal::Limits {
+                mailbox_size: NZUsize!(1),
+                ..marshal::Limits::default()
+            };
+            let mut harness = Harness::with_limits(&context, saturated(), limits).await;
+            let remote = harness.context(1);
+            let first = harness.mailbox.verify(remote, Sha256::hash(&[b"missing"])).await;
+            context.sleep(Duration::from_millis(10)).await;
+
+            let block = Arc::new(Block::from_context(remote, Body::junk(11, remote, BODY_SIZE)));
+            let mut verdict = harness.mailbox.verify(remote, block.header().body_digest()).await;
+            select! {
+                _ = &mut verdict => panic!("a busy subscriber table must leave verification pending"),
+                _ = context.sleep(Duration::from_millis(50)) => {},
+            }
+            assert!(metric(&context, "marshal_ledger_waiters_busy_total") > 0);
+
+            drop(first);
+            harness.marshal.put_block(block).await.unwrap();
+            assert_eq!(verdict.await, Ok(true));
         });
     }
 
