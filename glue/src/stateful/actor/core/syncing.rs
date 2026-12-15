@@ -11,7 +11,7 @@ use crate::stateful::{
         processor::{Applied, Processor, Pruning},
         syncer::{self, Artifact, SyncPlan},
     },
-    db::{Anchor, AttachableResolverSet, DatabaseSet as _},
+    db::{Anchor, Publisher, SnapshotsOf},
 };
 use commonware_actor::mailbox as actor_mailbox;
 use commonware_consensus::{
@@ -58,7 +58,7 @@ pub(super) struct PendingFinalization<B> {
 }
 
 /// Serves application requests while coordinating state sync and its handoff.
-pub(super) struct Syncing<E, A, V, R, T, N>
+pub(super) struct Syncing<E, A, V, T, N>
 where
     E: Context,
     A: Application<E>,
@@ -86,8 +86,8 @@ where
     /// Database subscribers awaiting the handoff.
     pub(super) database_subscribers: Vec<oneshot::Sender<A::Databases>>,
 
-    /// Resolvers used for state sync fetching and post-bootstrap serving.
-    pub(super) resolvers: R,
+    /// Publishes the latest snapshots.
+    pub(super) snapshot_publisher: Publisher<SnapshotsOf<A::Databases, E>>,
     /// Strategy for computing the digests of blocks built by the application.
     pub(super) strategy: T,
 
@@ -103,13 +103,12 @@ where
     pub(super) metrics: StatefulMetrics,
 }
 
-impl<E, A, V, R, T, N> Syncing<E, A, V, R, T, N>
+impl<E, A, V, T, N> Syncing<E, A, V, T, N>
 where
     E: Spawner + Context,
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
     N: Array,
-    R: AttachableResolverSet<A::Databases>,
     MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
     T: Strategy,
 {
@@ -271,10 +270,14 @@ where
             artifact.anchor,
             self.metrics.clone(),
             self.pruning,
+            self.snapshot_publisher,
             self.strategy.clone(),
         );
 
-        let mut pending_prune = None;
+        // Serving must not wait for the next finalization, so the synced state
+        // alone publishes first.
+        processor.publish_snapshot().await;
+
         let mut pending_acknowledgements = Vec::new();
 
         for handoff in handoffs {
@@ -285,10 +288,16 @@ where
                 }
                 FinalizedHandoff::Apply(block, acknowledgement) => {
                     if !processor.redelivered(&block) {
-                        let Applied { prune, .. } = processor
+                        let Applied { barrier, prune } = processor
                             .finalize(self.context.as_present(), &self.marshal, &block, false)
                             .await;
-                        pending_prune = prune.or(pending_prune);
+
+                        // Handoff covers at most one acknowledgement window. The first
+                        // prune needs at least one more block than that.
+                        assert!(
+                            barrier.is_none() && prune.is_none(),
+                            "a handoff block cannot start a barrier or schedule a prune"
+                        );
                         completed_height = block.height();
                     }
                     pending_acknowledgements.push(acknowledgement);
@@ -299,7 +308,7 @@ where
         // Acknowledge applied handoffs only after one barrier makes the whole applied suffix
         // durable.
         if !pending_acknowledgements.is_empty() {
-            let barrier = processor.databases().finalize().await;
+            let barrier = processor.start_sync().await;
             if !barrier.durable().await {
                 return;
             }
@@ -313,17 +322,10 @@ where
         }
 
         // Completion is an irreversible startup floor. Persist it only after every handoff through
-        // `completed_height` is durable and before pruning or exposing the databases.
+        // `completed_height` is durable and before exposing the databases.
         self.plan = self.plan.set_completed(completed_height).await;
         let _ = self.metrics.sync_done.try_set(1);
-        if let Some(prune) = pending_prune {
-            prune.run(processor.databases(), &self.marshal).await;
-        }
 
-        // Attach the databases to peer resolvers before giving subscribers access.
-        self.resolvers
-            .attach_databases(processor.databases().clone())
-            .await;
         for subscriber in self.database_subscribers.drain(..) {
             subscriber.send_lossy(processor.databases().clone());
         }
@@ -413,12 +415,11 @@ mod tests {
             processor::Pruning,
             syncer::{self, Artifact, SyncPlan},
         },
-        db::{Anchor, AttachableResolver, Shared},
+        db::{Anchor, Publisher, Shared},
         tests::{
             fixtures::{self, MarshalFixture},
             mocks::{
-                FlushControl, TestApp, TestBlock, TestDb, TestScheme, TestVariant, anchor,
-                digested, test_databases,
+                FlushControl, TestApp, TestBlock, TestDb, TestScheme, TestVariant, anchor, digested,
             },
         },
     };
@@ -448,7 +449,19 @@ mod tests {
     };
     use commonware_utils::{Acknowledgement, NZUsize, acknowledgement::Exact, channel::oneshot};
     use futures::poll;
-    use std::{collections::VecDeque, sync::atomic::Ordering, time::Duration};
+    use std::{collections::VecDeque, num::NonZeroUsize, sync::atomic::Ordering, time::Duration};
+
+    /// Build the state the coordinator would return for this anchor.
+    fn artifact<E: commonware_storage::Context>(
+        anchor: Anchor<Sha256Digest>,
+        mut database: TestDb,
+    ) -> Artifact<E, TestApp> {
+        database.applied = anchor.height.get();
+        Artifact {
+            databases: Shared::new("test", database),
+            anchor,
+        }
+    }
 
     fn pending(block: TestBlock) -> PendingFinalization<Digested<TestBlock>> {
         let (acknowledgement, _waiter) = Exact::handle();
@@ -458,27 +471,17 @@ mod tests {
         }
     }
 
-    #[derive(Clone)]
-    struct NoopResolver;
-
-    impl<DB: Send + Sync + 'static> AttachableResolver<DB> for NoopResolver {
-        async fn attach_database(&self, _db: Shared<DB>) {}
-    }
-
     struct TestHarness<E>
     where
         E: commonware_storage::Context,
     {
-        syncing: Syncing<E, TestApp, TestVariant, NoopResolver, Sequential, ed25519::PublicKey>,
+        syncing: Syncing<E, TestApp, TestVariant, Sequential, ed25519::PublicKey>,
     }
 
     impl TestHarness<deterministic::Context> {
-        async fn new(
-            context: deterministic::Context,
-            anchor: Anchor<Sha256Digest>,
-        ) -> (Self, Artifact<deterministic::Context, TestApp>) {
-            let marshal = harness_marshal(context.child("marshal")).await;
-            Self::new_on(context.child("harness"), marshal, anchor).await
+        async fn new(context: deterministic::Context) -> Self {
+            let marshal = harness_marshal(context.child("marshal"), NZUsize!(1)).await;
+            Self::new_on(context.child("harness"), marshal).await
         }
 
         /// Build the harness mid-sync: no artifact yet, the provided marshal mailbox, and a
@@ -573,6 +576,7 @@ mod tests {
                 actor_mailbox::new(context.child("syncer"), NZUsize!(1));
             let (sender, completion) = oneshot::channel();
 
+            let publication_context = context.child("publication");
             let harness = Self {
                 syncing: Syncing {
                     context: ContextCell::new(context.child("syncing")),
@@ -584,7 +588,7 @@ mod tests {
                     syncer: syncer::Mailbox::new(syncer_sender),
                     deferred_verifications: Vec::new(),
                     database_subscribers: Vec::new(),
-                    resolvers: NoopResolver,
+                    snapshot_publisher: Publisher::new(&publication_context).0,
                     completion,
                     pending_finalizations: VecDeque::new(),
                     pruning: None,
@@ -600,29 +604,20 @@ mod tests {
             )
         }
 
-        /// Build the harness with `context` owning the syncing actor and its state-sync
-        /// metadata, and return a completed sync artifact at `anchor` to transition with.
-        async fn new_on(
-            context: E,
-            marshal: MarshalMailbox<TestScheme, TestVariant>,
-            anchor: Anchor<Sha256Digest>,
-        ) -> (Self, Artifact<E, TestApp>) {
+        async fn new_on(context: E, marshal: MarshalMailbox<TestScheme, TestVariant>) -> Self {
             let (harness, _mailbox, _syncer_receiver, _completion) =
                 Self::new_syncing_on(context, marshal).await;
-            let artifact = Artifact {
-                databases: test_databases(),
-                anchor,
-            };
-            (harness, artifact)
+            harness
         }
     }
 
     /// Start a stopped marshal fixture for the harness and return its mailbox.
     async fn harness_marshal(
         mut context: deterministic::Context,
+        window: NonZeroUsize,
     ) -> MarshalMailbox<TestScheme, TestVariant> {
         let scheme = scheme_mocks::fixture(&mut context, b"syncing-harness", 1).schemes[0].clone();
-        fixtures::marshal_fixture(context, "syncing-harness", scheme, None, NZUsize!(1), false)
+        fixtures::marshal_fixture(context, "syncing-harness", scheme, None, window, false)
             .await
             .mailbox
     }
@@ -709,7 +704,8 @@ mod tests {
     fn transition_skips_hooks_for_reflected_handoffs() {
         deterministic::Runner::default().start(|context| async move {
             let (application, hooks) = TestApp::observe_finalization();
-            let (mut harness, artifact) = TestHarness::new(context, anchor(7, 9)).await;
+            let mut harness = TestHarness::new(context).await;
+            let artifact = artifact(anchor(7, 9), TestDb::default());
             harness.syncing.application = application;
 
             let (covered_acknowledgement, covered_waiter) = Exact::handle();
@@ -746,9 +742,8 @@ mod tests {
                 inner: context.child("delayed"),
                 pending: pending.clone(),
             };
-            let marshal = harness_marshal(context.child("marshal")).await;
-            let (mut harness, mut artifact) =
-                TestHarness::new_on(delayed, marshal, anchor(7, 9)).await;
+            let marshal = harness_marshal(context.child("marshal"), NZUsize!(3)).await;
+            let mut harness = TestHarness::new_on(delayed, marshal).await;
             harness.syncing.pruning = Some(Pruning::new(
                 PruneConfig {
                     maintenance_interval: NZUsize!(1),
@@ -759,9 +754,13 @@ mod tests {
                 0,
             ));
             let control = FlushControl::default();
-            artifact.databases = Shared::new("test", TestDb::gated(control.clone()));
+            let artifact = artifact(anchor(7, 9), TestDb::gated(control.clone()));
             let (application, hooks) = TestApp::observe_finalization();
             harness.syncing.application = application;
+
+            let publication_context = context.child("publication");
+            let (publisher, subscriber) = Publisher::new(&publication_context);
+            harness.syncing.snapshot_publisher = publisher;
 
             // Completion metadata must not be written until the handoff batch is durable.
             pending.arm();
@@ -772,6 +771,7 @@ mod tests {
             let first = TestBlock::child(&TestBlock::new(7, 9), 10);
             let second = TestBlock::child(&first, 11);
             let sync_done = harness.syncing.metrics.sync_done.clone();
+            let (anchor_capture, release_anchor) = TestDb::gate_next_snapshot();
             let transition = context.child("transition").spawn(move |_| {
                 harness.syncing.transition(
                     artifact,
@@ -785,7 +785,19 @@ mod tests {
                     ],
                 )
             });
+
+            // The synced anchor publishes before any handoff block applies.
+            anchor_capture.await.unwrap();
+            assert_eq!(subscriber.latest(), None);
+            let (applying, resume) = TestDb::gate_next_apply();
+            release_anchor.send(()).unwrap();
+            applying.await.unwrap();
+            assert_eq!(subscriber.latest(), Some((7, None)));
+
+            // Both applied blocks are published before their flush completes.
+            resume.send(()).unwrap();
             let first_flush = control.next_flush().await;
+            assert_eq!(subscriber.latest(), Some((9, None)));
             assert!(poll!(&mut reflected_waiter).is_ready());
             assert!(
                 poll!(&mut first_waiter).is_pending() && poll!(&mut second_waiter).is_pending(),
@@ -830,14 +842,14 @@ mod tests {
             assert!(reflected_waiter.await.is_ok());
             assert!(first_waiter.await.is_ok());
             assert!(second_waiter.await.is_ok());
-            assert_eq!(control.pruned.lock().as_slice(), &[8]);
+            assert!(control.pruned.lock().is_empty());
             assert_eq!(
                 hooks.load(Ordering::SeqCst),
                 4,
                 "both applied handoff blocks must run capture and finalized",
             );
 
-            // The completed height is durable: reopen the metadata partition.
+            // Reopen the metadata partition to check the completed height.
             let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 "syncing-test",
@@ -851,10 +863,9 @@ mod tests {
     #[test]
     fn aborted_handoff_flush_cancels_ack_and_keeps_sync_incomplete() {
         deterministic::Runner::default().start(|context| async move {
-            let (harness, mut artifact) =
-                TestHarness::new(context.child("harness"), anchor(7, 9)).await;
-            artifact.databases = Shared::new(
-                "test",
+            let harness = TestHarness::new(context.child("harness")).await;
+            let artifact = artifact(
+                anchor(7, 9),
                 TestDb::with_sync(Handle::ready(Err(RuntimeError::Aborted))),
             );
 
@@ -961,10 +972,7 @@ mod tests {
             // The interrupted sync has a recoverable artifact at 1, but has not recorded Complete.
             // Its coordinator can finish before a later target update is recorded.
             let control = FlushControl::default();
-            let artifact = Artifact {
-                databases: Shared::new("test", TestDb::gated(control.clone())),
-                anchor: anchor(1, 1),
-            };
+            let artifact = artifact(anchor(1, 1), TestDb::gated(control.clone()));
 
             // Report blocks 2 and 3. Stateful retains both receipts because the window is not full.
             for block in [&second, &third] {
@@ -1129,10 +1137,7 @@ mod tests {
             assert!(poll!(&mut waiter).is_pending());
             assert!(
                 response
-                    .send(Some(Artifact {
-                        databases: test_databases(),
-                        anchor: anchor(7, 9),
-                    }))
+                    .send(Some(artifact(anchor(7, 9), TestDb::default())))
                     .is_ok(),
                 "target update must still await its response",
             );
@@ -1208,10 +1213,7 @@ mod tests {
 
             assert!(
                 completion
-                    .send(Artifact {
-                        databases: test_databases(),
-                        anchor: anchor(7, 9),
-                    })
+                    .send(artifact(anchor(7, 9), TestDb::default()))
                     .is_ok(),
                 "syncing actor should still await the artifact",
             );
@@ -1297,10 +1299,7 @@ mod tests {
             let completion_gate = next_pending_sync(&pending);
             assert!(
                 completion
-                    .send(Artifact {
-                        databases: test_databases(),
-                        anchor: anchor(7, 9),
-                    })
+                    .send(artifact(anchor(7, 9), TestDb::default()))
                     .is_ok()
             );
             completion_gate
@@ -1360,10 +1359,7 @@ mod tests {
                 .spawn(move |_| harness.syncing.run());
             assert!(
                 completion
-                    .send(Artifact {
-                        databases: test_databases(),
-                        anchor: anchor(10, 12),
-                    })
+                    .send(artifact(anchor(10, 12), TestDb::default()))
                     .is_ok()
             );
             drop(mailbox);
@@ -1442,7 +1438,7 @@ mod tests {
             // Start with a persisted floor and one slot for a pending delivery.
             let fixture = scheme_mocks::fixture(&mut context, b"retarget", 1);
             let selected = fixtures::finalization(&fixture, 1, Sha256::fill(1));
-            let marshal = harness_marshal(context.child("marshal")).await;
+            let marshal = harness_marshal(context.child("marshal"), NZUsize!(1)).await;
             let (mut harness, mut mailbox, syncer, completion) =
                 TestHarness::new_syncing(context.child("state"), marshal).await;
             harness.syncing.plan = harness.syncing.plan.set_floor(selected.clone()).await;

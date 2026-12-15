@@ -44,6 +44,9 @@ pub trait Qmdb: sync::Database<Config: Send> + Sync {
         + Send
         + Sync;
 
+    /// Owned immutable snapshot of applied state, served to peers (see [`ManagedDb::Snapshot`]).
+    type Snapshot: Clone + Send + Sync + 'static;
+
     /// Batch rooted at the applied state.
     fn new_batch(&self) -> Self::Batch;
 
@@ -66,6 +69,11 @@ pub trait Qmdb: sync::Database<Config: Send> + Sync {
     fn start_sync(
         self,
     ) -> impl Future<Output = Result<(Self, Handle<()>), Error<Self::Family>>> + Send;
+
+    /// Capture a snapshot of the applied state (see [`ManagedDb::snapshot`]).
+    fn snapshot(
+        self,
+    ) -> impl Future<Output = Result<(Self, Self::Snapshot), Error<Self::Family>>> + Send;
 
     /// Warm what a child of `batch` reads to raise the inactivity floor (see
     /// [`ManagedDb::prefetch_floor`]). The default implementation reads nothing.
@@ -176,6 +184,7 @@ impl<D: Qmdb> ManagedDb<D::Context> for D {
     type Error = Error<D::Family>;
     type Config = D::Config;
     type SyncTarget = sync::Target<D::Family, D::Digest>;
+    type Snapshot = D::Snapshot;
 
     async fn init(
         context: D::Context,
@@ -214,6 +223,10 @@ impl<D: Qmdb> ManagedDb<D::Context> for D {
 
     async fn finalize(self) -> Result<(Self, Handle<()>), Error<D::Family>> {
         Qmdb::start_sync(self).await
+    }
+
+    async fn snapshot(self) -> Result<(Self, D::Snapshot), Error<D::Family>> {
+        Qmdb::snapshot(self).await
     }
 
     async fn prune(self, target: &Self::SyncTarget) -> Result<Self, Error<D::Family>> {

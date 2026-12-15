@@ -19,6 +19,7 @@ use commonware_runtime::{BufMut, Error as RuntimeError, Handle};
 use commonware_utils::{channel::oneshot, sync::Mutex};
 use futures::task::AtomicWaker;
 use std::{
+    cell::RefCell,
     convert::Infallible,
     future::poll_fn,
     sync::{
@@ -63,23 +64,59 @@ impl Merkleized for TestMerkleized {
 /// Completes one parked flush when released by the test.
 pub(crate) type FlushRelease = oneshot::Sender<Result<(), RuntimeError>>;
 
-/// Signals that pruning has started, then blocks it until the test releases it.
-struct PruneGate {
+/// Signals that a gated [`TestDb`] call has started, then blocks it until the test releases it.
+struct CallGate {
     started: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
 }
 
-/// Shared observer for a gated [`TestDb`]: parked flush releases, applied batches, recorded prune
-/// targets, and floor prefetches run. The waiters below resolve once the database reports the
-/// matching progress.
-/// They share one wakeup registration, so only one task may await them at a time.
+impl CallGate {
+    /// Installs a gate in `slot`, returning its entry signal and release sender.
+    fn install(
+        slot: &'static std::thread::LocalKey<RefCell<Option<Self>>>,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (started, started_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        slot.with(|gate| {
+            assert!(
+                gate.borrow_mut()
+                    .replace(Self {
+                        started,
+                        release: release_rx,
+                    })
+                    .is_none(),
+                "gate already installed",
+            );
+        });
+        (started_rx, release)
+    }
+
+    /// Parks on the gate in `slot`, if one is installed, consuming it.
+    async fn pass(slot: &'static std::thread::LocalKey<RefCell<Option<Self>>>) {
+        if let Some(mut gate) = slot.with(|gate| gate.borrow_mut().take()) {
+            gate.started.send(()).expect("test must await the gate");
+            let _ = (&mut gate.release).await;
+        }
+    }
+}
+
+thread_local! {
+    /// Single-use gate consumed as the next batch enters the database.
+    static APPLY_GATE: RefCell<Option<CallGate>> = const { RefCell::new(None) };
+    /// Single-use gate consumed by the next [`TestDb`] snapshot capture. Parks an actor's
+    /// startup publish between database recovery and mailbox polling.
+    static SNAPSHOT_GATE: RefCell<Option<CallGate>> = const { RefCell::new(None) };
+}
+
+/// Tracks flushes, applied batches, prunes and floor prefetches in a gated [`TestDb`].
+/// The waiters share one wakeup registration, so only one task may wait at a time.
 #[derive(Clone, Default)]
 pub(crate) struct FlushControl {
     pub(crate) flushes: Arc<Mutex<Vec<FlushRelease>>>,
     pub(crate) pruned: Arc<Mutex<Vec<u64>>>,
     pub(crate) applied: Arc<AtomicUsize>,
     pub(crate) prefetched: Arc<AtomicUsize>,
-    prune_gate: Arc<Mutex<Option<PruneGate>>>,
+    prune_gate: Arc<Mutex<Option<CallGate>>>,
     progress: Arc<AtomicWaker>,
 }
 
@@ -129,7 +166,7 @@ impl FlushControl {
         assert!(
             self.prune_gate
                 .lock()
-                .replace(PruneGate {
+                .replace(CallGate {
                     started,
                     release: release_rx,
                 })
@@ -144,6 +181,9 @@ impl FlushControl {
 pub(crate) struct TestDb {
     sync: Mutex<Option<Handle<()>>>,
     control: Option<FlushControl>,
+    /// Height of the last block applied to this database.
+    pub(crate) applied: u64,
+    pruned: Option<u64>,
 }
 
 impl TestDb {
@@ -151,6 +191,8 @@ impl TestDb {
         Self {
             sync: Mutex::new(Some(handle)),
             control: None,
+            applied: 0,
+            pruned: None,
         }
     }
 
@@ -158,7 +200,19 @@ impl TestDb {
         Self {
             sync: Mutex::new(None),
             control: Some(control),
+            applied: 0,
+            pruned: None,
         }
+    }
+
+    pub(crate) fn gate_next_apply() -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        CallGate::install(&APPLY_GATE)
+    }
+
+    /// Gates the next snapshot capture on this thread. The receiver reports entry, and
+    /// sending on the returned sender lets the capture continue.
+    pub(crate) fn gate_next_snapshot() -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        CallGate::install(&SNAPSHOT_GATE)
     }
 }
 
@@ -168,6 +222,14 @@ impl<E: Send> ManagedDb<E> for TestDb {
     type Error = Infallible;
     type Config = ();
     type SyncTarget = u64;
+    /// The applied height and the latest prune target at capture.
+    type Snapshot = (u64, Option<u64>);
+
+    async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
+        CallGate::pass(&SNAPSHOT_GATE).await;
+        let snapshot = (self.applied, self.pruned);
+        Ok((self, snapshot))
+    }
 
     fn initial_sync_target() -> Self::SyncTarget {
         unreachable!("TestDb is constructed directly in tests")
@@ -189,7 +251,9 @@ impl<E: Send> ManagedDb<E> for TestDb {
         true
     }
 
-    async fn apply(self, _batch: Self::Merkleized) -> Result<Self, Self::Error> {
+    async fn apply(mut self, _batch: Self::Merkleized) -> Result<Self, Self::Error> {
+        CallGate::pass(&APPLY_GATE).await;
+        self.applied += 1;
         if let Some(control) = &self.control {
             control.applied.fetch_add(1, Ordering::Relaxed);
             control.progress.wake();
@@ -212,7 +276,8 @@ impl<E: Send> ManagedDb<E> for TestDb {
         Ok((self, handle))
     }
 
-    async fn prune(self, target: &Self::SyncTarget) -> Result<Self, Self::Error> {
+    async fn prune(mut self, target: &Self::SyncTarget) -> Result<Self, Self::Error> {
+        self.pruned = Some(*target);
         if let Some(control) = &self.control {
             let gate = control.prune_gate.lock().take();
             if let Some(mut gate) = gate {
@@ -226,7 +291,7 @@ impl<E: Send> ManagedDb<E> for TestDb {
     }
 
     fn sync_target(&self) -> Self::SyncTarget {
-        0
+        self.applied
     }
 
     fn prefetch_floor(
