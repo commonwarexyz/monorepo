@@ -256,16 +256,29 @@ pub trait Contiguous: Send + Sync {
         std::future::ready(())
     }
 
-    /// Like [Self::prefetch], for `positions` dense enough that warming the bytes from the first
-    /// through the last costs less than locating each item. The items between them may be warmed
-    /// too.
+    /// Like [Self::prefetch], for positions the caller expects to read once, such as a scan that
+    /// does not return to them. The page cache admits their storage as it admits a demand read,
+    /// so it does not displace storage the cache has kept for repeated reads, and it stays cached
+    /// only while the cache's admission queue has room for it.
     ///
     /// The default implementation calls [Self::prefetch].
-    fn prefetch_dense(
+    fn prefetch_once(
         &self,
         positions: &[u64],
     ) -> impl Future<Output = ()> + Send + 'static + use<Self> {
         self.prefetch(positions)
+    }
+
+    /// Like [Self::prefetch_once], for `positions` dense enough that warming the bytes from the
+    /// first through the last costs less than locating each item. The items between them may be
+    /// warmed too.
+    ///
+    /// The default implementation calls [Self::prefetch_once].
+    fn prefetch_dense(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = ()> + Send + 'static + use<Self> {
+        self.prefetch_once(positions)
     }
 
     /// Return a stream of the items in `range` as [`Batch`]es of consecutive items, in position

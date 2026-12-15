@@ -2772,8 +2772,9 @@ pub(crate) mod test {
     }
 
     // Instantiate the prefetch tests for one variant over a page cache the tests can clear. The
-    // tests expect prefetched keys to be served from the cache, so each prefetch's page budget,
-    // half of the cache's Main section, must cover every page they warm.
+    // tests expect prefetched pages to be served from the cache, so each prefetch's page budget,
+    // half of the cache's Main section for keys and half of its Small section for the floor, must
+    // cover every page they warm.
     macro_rules! prefetch_test {
         ($name:ident, $db:ty, $cfg:ident) => {
             paste::paste! {
@@ -2798,7 +2799,7 @@ pub(crate) mod test {
             prefetch_test!(@open $context, $db, $cfg, OneCap)
         };
         (@open $context:ident, $db:ty, $cfg:ident, $translator:ty) => {{
-            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(256));
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(2560));
             let mut cfg = $cfg::<$translator>("prefetch");
             cfg.log.page_cache = cache.clone();
             let db = <$db>::init($context.child("storage"), cfg, None)

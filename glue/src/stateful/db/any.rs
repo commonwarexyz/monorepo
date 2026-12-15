@@ -477,8 +477,9 @@ mod tests {
     #[test]
     fn prefetch_floor_covers_child_floor_raise() {
         deterministic::Runner::default().start(|context| async move {
-            // The prefetch budget covers the child's floor raise but not the parent's as well.
-            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(64));
+            // A floor prefetch's budget, half of Small's 58 pages, covers the child's floor raise
+            // but not the parent's as well.
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(580));
             let mut config = fixed_config("unordered-fixed-prefetch-floor");
             config.log.page_cache = cache.clone();
             let db = <UnorderedFixedDb as ManagedDb<_>>::init(context.child("db"), config, None)
