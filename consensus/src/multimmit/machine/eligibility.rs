@@ -66,8 +66,7 @@ pub(crate) enum BlockValidity {
     Valid,
     /// The available payload is invalid.
     Invalid,
-    /// The application reached no verdict: the payload could not be fetched or the application
-    /// was unavailable. The block stays ready and its validation is scheduled again.
+    /// The application closed its response channel without a verdict.
     Unavailable,
 }
 
@@ -104,6 +103,9 @@ pub(crate) enum ValidationState {
     Pending(ValidationId),
     /// The application confirmed the payload is available and valid.
     Valid,
+    /// The application rejected the block or closed its channel. Keep the record until
+    /// settlement so another observation cannot restart this single-shot request.
+    Ineligible,
 }
 
 /// One producer-authenticated block retained for validation and DA-vote eligibility.
@@ -168,20 +170,6 @@ struct ValidationRecord<D: Digest> {
     bytes: usize,
 }
 
-/// The outcome of applying one application-validation completion.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ValidationOutcome<D: Digest> {
-    /// The completion did not match any live in-flight validation.
-    Stale,
-    /// The payload is valid and the block is retained for eligibility.
-    Retained,
-    /// The payload is unavailable; the block returns to the ready state and is rescheduled.
-    Deferred,
-    /// The payload is invalid; the block is discarded and the machine blocks nothing (a validated
-    /// invalid payload is the producer's own fault and never enters a DA choice).
-    Invalid(ArtifactId<D>),
-}
-
 impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
     /// Builds a plane for one chain bound to one process generation.
     pub(crate) const fn new(
@@ -239,11 +227,9 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
             ValidationState::Ready
         };
         let records = self.blocks.entry(header.height()).or_default();
-        if let Some(record) = records.iter().find(|record| record.artifact == id) {
-            debug_assert!(
-                record.block_ref == block_ref,
-                "an artifact identity binds one exact block"
-            );
+        // A different producer signature over the same header still names the same
+        // application request. Only the first envelope needs validation.
+        if records.iter().any(|record| record.block.header() == header) {
             return;
         }
         let index = records.partition_point(|record| record.observation < observation);
@@ -326,49 +312,31 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         })
     }
 
-    /// Applies one application-validation completion of this plane's current generation.
+    /// Applies a live validation and returns its verdict. Stale completions have no effect.
     pub(crate) fn complete_validation(
         &mut self,
         completion: ValidationCompletion,
-    ) -> ValidationOutcome<D> {
+    ) -> Option<BlockValidity> {
         let issued = completion.issued();
         if issued.generation() != self.generation {
-            return ValidationOutcome::Stale;
+            return None;
         }
-        let Some(job) = self.validations.remove(&issued.id()) else {
-            return ValidationOutcome::Stale;
-        };
+        let job = self.validations.remove(&issued.id())?;
         self.validation_items -= 1;
         self.validation_bytes -= job.bytes;
-        let Some(records) = self.blocks.get_mut(&job.height) else {
-            return ValidationOutcome::Stale;
-        };
-        let Some(record) = records
+        let record = self
+            .blocks
+            .get_mut(&job.height)?
             .iter_mut()
-            .find(|record| record.artifact == job.artifact)
-        else {
-            return ValidationOutcome::Stale;
+            .find(|record| {
+                record.artifact == job.artifact
+                    && record.state == ValidationState::Pending(issued.id())
+            })?;
+        record.state = match completion.validity() {
+            BlockValidity::Valid => ValidationState::Valid,
+            BlockValidity::Invalid | BlockValidity::Unavailable => ValidationState::Ineligible,
         };
-        if record.state != ValidationState::Pending(issued.id()) {
-            return ValidationOutcome::Stale;
-        }
-        match completion.validity() {
-            BlockValidity::Unavailable => {
-                record.state = ValidationState::Ready;
-                ValidationOutcome::Deferred
-            }
-            BlockValidity::Valid => {
-                record.state = ValidationState::Valid;
-                ValidationOutcome::Retained
-            }
-            BlockValidity::Invalid => {
-                records.retain(|record| record.artifact != job.artifact);
-                if records.is_empty() {
-                    self.blocks.remove(&job.height);
-                }
-                ValidationOutcome::Invalid(job.artifact)
-            }
-        }
+        Some(completion.validity())
     }
 
     /// Advances the certified anchor and drops every block, validation, and choice it settles.
@@ -650,7 +618,7 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
 mod tests {
     use super::{
         ArtifactId, BlockValidity, ChainEligibility, DaChoice, Generation, Observation,
-        ValidationCompletion, ValidationJob, ValidationOutcome,
+        ValidationCompletion, ValidationJob,
     };
     use crate::{
         multimmit::{
@@ -749,7 +717,7 @@ mod tests {
         v: &mut ChainEligibility<Bls<MinPk>, Digest>,
         job: &ValidationJob<Bls<MinPk>, Digest>,
         validity: BlockValidity,
-    ) -> ValidationOutcome<Digest> {
+    ) -> Option<BlockValidity> {
         v.complete_validation(ValidationCompletion::new(job.issued(), validity))
     }
 
@@ -792,50 +760,30 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_block_is_discarded_and_can_be_revalidated() {
-        let a = anchor(1);
-        let mut v = eligibility(a);
-        let block = header(1, 1, a.digest(), b"invalid body");
-        observe(&mut v, 1, &block, false);
-        let job = v
-            .ready_validation()
-            .expect("the anchored block enters validation");
-        assert_eq!(job.block_arc().header(), &block);
-        assert_eq!(
-            complete(&mut v, &job, BlockValidity::Invalid),
-            ValidationOutcome::Invalid(id(&block))
-        );
-        assert!(
-            v.ready_validation().is_none(),
-            "an invalid block is discarded"
-        );
-        assert!(v.eligible_run(4).run.is_empty());
+    fn concluded_validation_is_single_shot_across_envelopes() {
+        for verdict in [BlockValidity::Invalid, BlockValidity::Unavailable] {
+            let a = anchor(1);
+            let mut v = eligibility(a);
+            let header = header(1, 1, a.digest(), b"body");
+            observe(&mut v, 1, &header, false);
+            let job = v.ready_validation().expect("the block enters validation");
+            assert_eq!(complete(&mut v, &job, verdict), Some(verdict));
 
-        observe(&mut v, 2, &block, false);
-        let job = v.ready_validation().expect("a revalidation is scheduled");
-        assert_eq!(
-            complete(&mut v, &job, BlockValidity::Valid),
-            ValidationOutcome::Retained
-        );
-        assert_eq!(heights(&v.eligible_run(4).run), vec![Height::new(1)]);
-        v.assert_invariants();
-    }
+            observe(&mut v, 2, &header, false);
+            v.observe::<Sha256>(
+                ArtifactId::new(hash(b"another signature")),
+                Observation::new(1, 3),
+                block(&header),
+                false,
+            );
+            assert!(v.ready_validation().is_none());
+            assert!(v.eligible_run(4).run.is_empty());
+            v.assert_invariants();
 
-    #[test]
-    fn an_unavailable_verdict_reschedules_the_block() {
-        let a = anchor(1);
-        let mut v = eligibility(a);
-        let block = header(1, 1, a.digest(), b"unavailable body");
-        observe(&mut v, 1, &block, false);
-        let first = v.ready_validation().expect("the block enters validation");
-        assert_eq!(
-            complete(&mut v, &first, BlockValidity::Unavailable),
-            ValidationOutcome::Deferred
-        );
-        let retried = v.ready_validation().expect("the block is scheduled again");
-        assert_ne!(retried.issued().id(), first.issued().id());
-        assert_eq!(retried.block_arc().header(), first.block_arc().header());
-        v.assert_invariants();
+            v.reconfigure(Generation::new(1), a);
+            observe(&mut v, 4, &header, false);
+            assert!(v.ready_validation().is_some());
+        }
     }
 
     #[test]
@@ -857,7 +805,7 @@ mod tests {
         // regardless of the order the verdicts arrive.
         assert_eq!(
             complete(&mut v, &valid, BlockValidity::Valid),
-            ValidationOutcome::Retained
+            Some(BlockValidity::Valid)
         );
         complete(&mut v, &invalid, BlockValidity::Invalid);
         assert_eq!(

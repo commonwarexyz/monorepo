@@ -31,7 +31,7 @@ use crate::{
     multimmit::{
         machine::{
             BlockValidity, ChainEligibility, DaChoice, Generation, ObservedBlock,
-            ValidationCompletion, ValidationId, ValidationOutcome, ValidatorCommand,
+            ValidationCompletion, ValidationId, ValidatorCommand,
         },
         scheme::Scheme,
         types::{BlockRef, ChainId, Context},
@@ -43,17 +43,16 @@ use commonware_actor::{
     mailbox::{self, Overflow, Policy},
 };
 use commonware_cryptography::{Digest, Hasher};
-use commonware_macros::{select, select_loop};
+use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell,
     telemetry::metrics::{Counter, Histogram, HistogramExt as _},
 };
-use commonware_utils::{channel::oneshot, futures::Pool};
+use commonware_utils::futures::{AbortablePool, Aborter};
 use std::{
     collections::{BTreeMap, VecDeque},
     num::NonZeroUsize,
     ops::ControlFlow,
-    sync::Arc,
     time::SystemTime,
 };
 
@@ -357,17 +356,10 @@ impl SentAnchor {
     }
 }
 
-/// One completed application validation, or its cancellation.
-enum Verified {
-    /// The application reached a verdict for this live validation.
-    Completed {
-        /// The completed validation identity.
-        completion: ValidationCompletion,
-        /// When the validation began.
-        started_at: SystemTime,
-    },
-    /// The validation was cancelled because its block settled; its result is discarded.
-    Cancelled,
+/// One completed application validation and its dispatch time.
+struct Verified {
+    completion: ValidationCompletion,
+    started_at: SystemTime,
 }
 
 /// One chain plane before it starts.
@@ -416,6 +408,15 @@ where
     /// The plane lives until the runtime stops or the voter drops the mailbox; later generations
     /// reconfigure it.
     pub(crate) fn start(self, generation: Generation, anchor: BlockRef<H::Digest>) -> Handle<()> {
+        let mut running = self.into_running(generation, anchor);
+        spawn_cell!(running.context, running.run())
+    }
+
+    fn into_running(
+        self,
+        generation: Generation,
+        anchor: BlockRef<H::Digest>,
+    ) -> Running<E, H, A, S> {
         let Self {
             context,
             config,
@@ -429,14 +430,13 @@ where
             anchor,
             generation,
         );
-        let mut running = Running::<_, H, _, _> {
+        Running {
             context: ContextCell::new(context),
             config,
             commands,
             eligibility,
             last_offer: Vec::new(),
-        };
-        spawn_cell!(running.context, running.run())
+        }
     }
 }
 
@@ -466,20 +466,20 @@ where
     /// Drains commands and validation completions until the voter drops the mailbox or the runtime
     /// stops.
     async fn run(mut self) {
-        let mut verifies: Pool<'static, Verified> = Pool::default();
-        let mut cancels: BTreeMap<ValidationId, oneshot::Sender<()>> = BTreeMap::new();
+        let mut verifies: AbortablePool<'static, Verified> = AbortablePool::default();
+        let mut cancels: BTreeMap<ValidationId, Aborter> = BTreeMap::new();
         select_loop! {
             self.context,
             on_stopped => {},
-            Some(command) = self.commands.recv() else break => {
-                self.handle_command(command, &mut verifies, &mut cancels);
-                self.dispatch(&mut verifies, &mut cancels);
-                if self.offer().is_break() {
-                    break;
+            done = verifies.next_completed() => {
+                if let Ok(verified) = done {
+                    self.handle_verified(verified, &mut cancels);
                 }
             },
-            done = verifies.next_completed() => {
-                self.handle_verified(done, &mut cancels);
+            Some(command) = self.commands.recv() else break => {
+                self.handle_command(command, &mut verifies, &mut cancels);
+            },
+            on_end => {
                 self.dispatch(&mut verifies, &mut cancels);
                 if self.offer().is_break() {
                     break;
@@ -491,8 +491,8 @@ where
     fn handle_command(
         &mut self,
         command: ChainPlaneCommand<S, H::Digest>,
-        verifies: &mut Pool<'static, Verified>,
-        cancels: &mut BTreeMap<ValidationId, oneshot::Sender<()>>,
+        verifies: &mut AbortablePool<'static, Verified>,
+        cancels: &mut BTreeMap<ValidationId, Aborter>,
     ) {
         match command {
             ChainPlaneCommand::Validator(ValidatorCommand::Observe(ObservedBlock {
@@ -515,7 +515,7 @@ where
             ChainPlaneCommand::Reconfigure(Reconfiguration { generation, anchor }) => {
                 self.eligibility.reconfigure(generation, anchor);
                 cancels.clear();
-                *verifies = Pool::default();
+                *verifies = AbortablePool::default();
                 self.last_offer.clear();
             }
         }
@@ -524,64 +524,53 @@ where
     /// Dispatches every ready application validation this chain can start.
     fn dispatch(
         &mut self,
-        verifies: &mut Pool<'static, Verified>,
-        cancels: &mut BTreeMap<ValidationId, oneshot::Sender<()>>,
+        verifies: &mut AbortablePool<'static, Verified>,
+        cancels: &mut BTreeMap<ValidationId, Aborter>,
     ) {
-        while let Some(job) = self.eligibility.ready_validation() {
+        // Advancing the anchor retires eligibility immediately. A cancelled future
+        // still occupies its slot until the pool yields it.
+        while verifies.len() < self.config.validation_items
+            && let Some(job) = self.eligibility.ready_validation()
+        {
             let issued = job.issued();
-            let block = Arc::clone(job.block_arc());
-            let context = Context::from(block.header());
-            let commitment = block.header().body_digest();
-            let (cancel, cancelled) = oneshot::channel();
-            cancels.insert(issued.id(), cancel);
+            let header = job.block_arc().header();
+            let context = header.context();
+            let commitment = header.body_digest();
             let mut automaton = self.config.automaton.clone();
             let started_at = self.context.current();
-            verifies.push(async move {
-                select! {
-                    verdict = async {
-                        let receiver = automaton.verify(context, commitment).await;
-                        receiver.await.ok()
-                    } => {
-                        let validity = match verdict {
-                            Some(true) => BlockValidity::Valid,
-                            Some(false) => BlockValidity::Invalid,
-                            None => BlockValidity::Unavailable,
-                        };
-                        Verified::Completed {
-                            completion: ValidationCompletion::new(issued, validity),
-                            started_at,
-                        }
-                    },
-                    _ = cancelled => Verified::Cancelled,
+            let aborter = verifies.push(async move {
+                let receiver = automaton.verify(context, commitment).await;
+                let validity = match receiver.await {
+                    Ok(true) => BlockValidity::Valid,
+                    Ok(false) => BlockValidity::Invalid,
+                    Err(_) => BlockValidity::Unavailable,
+                };
+                Verified {
+                    completion: ValidationCompletion::new(issued, validity),
+                    started_at,
                 }
             });
+            cancels.insert(issued.id(), aborter);
         }
     }
 
     fn handle_verified(
         &mut self,
-        done: Verified,
-        cancels: &mut BTreeMap<ValidationId, oneshot::Sender<()>>,
+        verified: Verified,
+        cancels: &mut BTreeMap<ValidationId, Aborter>,
     ) {
-        let Verified::Completed {
-            completion,
-            started_at,
-        } = done
-        else {
-            return;
-        };
         self.config
             .latency
-            .observe_between(started_at, self.context.current());
-        cancels.remove(&completion.issued().id());
-        match self.eligibility.complete_validation(completion) {
-            ValidationOutcome::Invalid(_) => {
+            .observe_between(verified.started_at, self.context.current());
+        cancels.remove(&verified.completion.issued().id());
+        match self.eligibility.complete_validation(verified.completion) {
+            Some(BlockValidity::Invalid) => {
                 self.config.invalid.inc();
             }
-            ValidationOutcome::Deferred => {
+            Some(BlockValidity::Unavailable) => {
                 self.config.unavailable.inc();
             }
-            ValidationOutcome::Retained | ValidationOutcome::Stale => {}
+            Some(BlockValidity::Valid) | None => {}
         }
     }
 
@@ -608,7 +597,7 @@ mod tests {
     use crate::{
         multimmit::{
             machine::Observation,
-            mocks::Bls,
+            mocks::{Bls, MockApplication},
             types::{ArtifactId, Attestation, SignedTransactionBlock, TransactionBlockHeader},
         },
         types::{Epoch, Participant},
@@ -620,8 +609,13 @@ mod tests {
         sha256::Digest as Sha256Digest,
     };
     use commonware_math::algebra::Additive as _;
+    use commonware_runtime::{
+        Runner as _, Supervisor as _, deterministic,
+        telemetry::metrics::{MetricsExt as _, histogram},
+    };
     use commonware_utils::TestRng;
     use rand::TryRng as _;
+    use std::sync::Arc;
 
     type Command = ChainPlaneCommand<Bls<MinPk>, Sha256Digest>;
     type Overflowed = PlaneOverflow<Bls<MinPk>, Sha256Digest>;
@@ -985,5 +979,56 @@ mod tests {
             apply(&mut stalled, received);
         }
         assert_eq!(stalled.snapshot_for_test(), expected.snapshot_for_test());
+    }
+
+    #[test]
+    fn cancelled_validations_hold_capacity_until_reaped() {
+        deterministic::Runner::default().start(|context| async move {
+            let capacity = NonZeroUsize::new(2).unwrap();
+            let (updates, _) = mailbox::new(context.child("updates"), capacity);
+            let application = MockApplication::builder().verify_result(None).build();
+            let log = application.log();
+            let (actor, _commands) = Actor::<_, Sha256, _, Bls<MinPk>>::new(
+                context.child("plane"),
+                Config {
+                    chain: CHAIN,
+                    automaton: application,
+                    pipeline_window: 2,
+                    validation_items: 1,
+                    validation_bytes: 1 << 20,
+                    updates,
+                    latency: context.histogram("latency", "", histogram::Buckets::CRYPTOGRAPHY),
+                    invalid: context.counter("invalid", ""),
+                    unavailable: context.counter("unavailable", ""),
+                    mailbox_size: capacity,
+                },
+            );
+            let mut plane = actor.into_running(Generation::new(1), anchor_at(0));
+            let mut verifies = AbortablePool::default();
+            let mut cancels = BTreeMap::new();
+            // Each certificate can arrive before this node polls the previous validation.
+            for height in 1..=16 {
+                plane.handle_command(observe(height, 0, 0), &mut verifies, &mut cancels);
+                plane.dispatch(&mut verifies, &mut cancels);
+                assert_eq!(verifies.len(), 1);
+                plane.handle_command(anchor(height), &mut verifies, &mut cancels);
+            }
+            assert!(cancels.is_empty());
+            plane.handle_command(observe(17, 0, 0), &mut verifies, &mut cancels);
+            plane.dispatch(&mut verifies, &mut cancels);
+            assert_eq!(verifies.len(), 1);
+            assert!(verifies.next_completed().await.is_err());
+
+            // The freed slot admits the surviving block. Closing its response
+            // concludes the request even when more work is dispatched.
+            plane.dispatch(&mut verifies, &mut cancels);
+            assert_eq!(verifies.len(), 1);
+            let done = verifies.next_completed().await.unwrap();
+            plane.handle_verified(done, &mut cancels);
+            plane.dispatch(&mut verifies, &mut cancels);
+            assert!(verifies.is_empty());
+            assert!(cancels.is_empty());
+            assert_eq!(log.lock().verifications.len(), 1);
+        });
     }
 }

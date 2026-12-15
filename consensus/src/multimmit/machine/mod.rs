@@ -110,9 +110,7 @@ pub(crate) use durability::{
     SignRequest, SigningCompletion, Snapshot, SnapshotCodecConfig,
 };
 pub use durability::{BatchId, Cursor, EffectId, ReplayError, SnapshotReason, TransitionReason};
-pub(crate) use eligibility::{
-    BlockValidity, ChainEligibility, ValidationCompletion, ValidationId, ValidationOutcome,
-};
+pub(crate) use eligibility::{BlockValidity, ChainEligibility, ValidationCompletion, ValidationId};
 pub(crate) use finality::{LqcAggregateCompletion, LqcAggregateJob};
 pub(crate) use input::{
     CryptoCompletion, DaVotesOffer, Input, ObservationStatus, PollResult, Rejection, StepError,
