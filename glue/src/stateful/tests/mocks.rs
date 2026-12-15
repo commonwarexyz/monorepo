@@ -21,6 +21,7 @@ use futures::task::AtomicWaker;
 use std::{
     convert::Infallible,
     future::poll_fn,
+    num::NonZeroUsize,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -232,6 +233,7 @@ impl<E: Send> ManagedDb<E> for TestDb {
     fn prefetch_floor(
         &self,
         _batch: &Self::Merkleized,
+        _descendants: NonZeroUsize,
     ) -> impl Future<Output = Option<usize>> + Send + 'static {
         let control = self.control.clone();
         async move {
