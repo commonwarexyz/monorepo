@@ -401,7 +401,7 @@ pub use commonware_macros_impl::test_collect_traces;
 /// renames the module the same way, so the suffix is in the path of every test inside it, and keeps
 /// the original name as an alias for code that refers to the module. `module_path!()` inside the
 /// module reports the new name, so conformance fixture keys for tests there include the suffix.
-/// The nextest profiles in `nextest.toml` select tests by that suffix, whether it ends the test
+/// The nextest profiles in `.config/nextest.toml` select tests by that suffix, whether it ends the test
 /// name or a module in its path. Place it above every other test attribute.
 pub use commonware_macros_impl::test_group;
 /// Capture logs from a test run using

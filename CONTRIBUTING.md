@@ -19,7 +19,7 @@ The Commonware Library provides robust, high-performance primitives and contribu
 > [Just's installation guide](https://github.com/casey/just?tab=readme-ov-file#installation), or run
 > `cargo install just` on any platform.
 
-This repository uses the default cargo and clippy formatting rules for `.rs` files, treating warnings as errors. To check linting, run:
+This repository checks formatting (`rustfmt.toml`), Clippy lints (`clippy.toml`, treating warnings as errors), docs, feature propagation, custom Dylint lints, publish order, and stability annotations. To run all lints, run:
 
 ```bash
 $ just lint
@@ -31,13 +31,13 @@ To fix formatting automatically, run:
 $ just fix-fmt
 ```
 
-Before making a PR, to run all lints and tests, run:
+Before making a PR, to run all lints, doctests, and the default test suite, run:
 
 ```bash
 $ just pre-pr
 ```
 
-Lint recipes use the pinned rustup toolchains. Clippy, rustfmt, required nightly tools, and Dylint read their pins from [`.github/toolchains.toml`](.github/toolchains.toml). The Dylint `rust-toolchain` file is a symlink to this shared configuration so rustup discovers its compiler automatically. Set `NIGHTLY_VERSION` to override the tooling nightly, or to an empty value to use `cargo` from `PATH`.
+Lint recipes use the pinned rustup toolchains. Clippy, rustfmt, required nightly tools, and Dylint read their pins from [`.github/toolchains.toml`](.github/toolchains.toml). Run `just install-lint-toolchains` to install the pinned Clippy and rustfmt toolchains locally. The Dylint `rust-toolchain` file is a symlink to this shared configuration so rustup discovers its compiler automatically. Set `NIGHTLY_VERSION` to override the tooling nightly, or to an empty value to use `cargo` from `PATH`.
 
 Without rustup (for example, Nix), set `COMMONWARE_NO_RUSTUP=1` to use tools from `PATH` without toolchain selectors or installs. `RUSTFMT` can select a standalone formatter. Match the documented pins when running checks for CI, including Dylint's compiler.
 
@@ -196,12 +196,6 @@ Use `info` for lifecycle and per-block work; use `debug` or `trace` for chatty o
 # Releases
 
 Releases are automatically published to `cargo` by [GitHub Actions](.github/workflows/publish.yml) whenever a version update is merged into the `main` branch.
-
-To increment the patch version of all crates (and update the corresponding minimum required version in `workspace.dependencies`), run:
-
-```bash
-./scripts/bump_versions.sh
-```
 
 # Licensing and Copyright
 
