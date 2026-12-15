@@ -3,7 +3,7 @@
 use crate::{
     Entry as _, SakeCups, SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Identity, Sake},
 };
 use commonware_conformance::{Conformance, conformance_tests};
 use commonware_cryptography::{
@@ -87,14 +87,11 @@ fn exchange(
         // Each peer makes the suite of the other from an entry of its own handshake: the keyed
         // entry at V0 and V1, and under V2 the named entry with the key the name encodes.
         let upgrader = |signer: PrivateKey| -> SakeCups<PublicKey, ChaCha20Poly1305> {
-            Cups::new(
-                Sake::new(
-                    signer.public_key(),
-                    Duration::from_secs(5),
-                    Duration::from_secs(10),
-                )
-                .with(signer, X25519),
-            )
+            Cups::new(Sake::new(
+                Identity::new(signer.public_key()).with(signer, X25519),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            ))
         };
         let suite = |upgrader: &SakeCups<PublicKey, ChaCha20Poly1305>, peer: PublicKey| {
             let keyed = |sake| -> SakeCupsSuite {

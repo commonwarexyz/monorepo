@@ -823,14 +823,10 @@ macro_rules! impl_certificate_bls12381_threshold {
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
-                Self::Subject<'a, D>: Copy,
             {
                 $crate::certificate::bisect(certificates, |range| {
-                    let (first, rest) = range
-                        .split_first()
+                    let range = commonware_utils::iter::NonEmpty::try_new(range.iter().cloned())
                         .expect("bisection ranges are non-empty");
-                    let range =
-                        commonware_utils::iter::NonEmpty::new(*first, rest.iter().copied());
                     self.generic.verify_certificates(rng, range, strategy)
                 })
             }
@@ -886,14 +882,10 @@ macro_rules! impl_certificate_bls12381_threshold {
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
-                Self::Subject<'a, D>: Copy,
             {
                 $crate::certificate::bisect(certificates, |range| {
-                    let (first, rest) = range
-                        .split_first()
+                    let range = commonware_utils::iter::NonEmpty::try_new(range.iter().cloned())
                         .expect("bisection ranges are non-empty");
-                    let range =
-                        commonware_utils::iter::NonEmpty::new(*first, rest.iter().copied());
                     self.generic.verify_certificates(rng, range, strategy)
                 })
             }
@@ -1070,11 +1062,6 @@ mod tests {
         use commonware_utils::N3f1;
 
         impl_certificate_bls12381_threshold!(TestSubject, Vec<u8>, N3f1);
-    }
-
-    /// Returns the generic verifier that checks a batch at once under the group key `identity`.
-    fn batch_verifier<V: Variant>(identity: &V::Public) -> GenericCertificateVerifier<V, Vec<u8>> {
-        GenericCertificateVerifier::new(NAMESPACE, *identity)
     }
 
     #[allow(clippy::type_complexity)]
@@ -1603,21 +1590,14 @@ mod tests {
             );
         }
 
-        let certs_iter = messages.iter().zip(&certificates).map(|(msg, cert)| {
-            (
-                TestSubject {
-                    message: msg.clone(),
-                },
-                cert,
-            )
-        });
-
-        assert!(
-            batch_verifier::<V>(verifier.identity()).verify_certificates(
-                &mut rng,
-                non_empty![@certs_iter],
-                &Sequential
-            )
+        let batch: Vec<_> = messages
+            .into_iter()
+            .zip(&certificates)
+            .map(|(message, cert)| (TestSubject { message }, cert))
+            .collect();
+        assert_eq!(
+            verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &batch, &Sequential),
+            [true, true, true]
         );
     }
 
@@ -1656,21 +1636,14 @@ mod tests {
         // Corrupt second certificate
         certificates[1] = Certificate::new(V::Signature::zero());
 
-        let certs_iter = messages.iter().zip(&certificates).map(|(msg, cert)| {
-            (
-                TestSubject {
-                    message: msg.clone(),
-                },
-                cert,
-            )
-        });
-
-        assert!(
-            !batch_verifier::<V>(verifier.identity()).verify_certificates(
-                &mut rng,
-                non_empty![@certs_iter],
-                &Sequential
-            )
+        let batch: Vec<_> = messages
+            .into_iter()
+            .zip(&certificates)
+            .map(|(message, cert)| (TestSubject { message }, cert))
+            .collect();
+        assert_eq!(
+            verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &batch, &Sequential),
+            [true, false]
         );
     }
 
@@ -1716,11 +1689,14 @@ mod tests {
             &certificate,
             &Sequential,
         ));
-        assert!(batch_verifier::<V>(identity).verify_certificates(
-            &mut rng,
-            non_empty![(subject.clone(), &certificate)],
-            &Sequential,
-        ));
+        assert_eq!(
+            cert_verifier.verify_certificates::<_, Sha256Digest>(
+                &mut rng,
+                &[(subject.clone(), &certificate)],
+                &Sequential,
+            ),
+            [true]
+        );
 
         // It rejects a certificate over another message, and one under another group key.
         let other = TestSubject {
@@ -1732,11 +1708,14 @@ mod tests {
             &certificate,
             &Sequential,
         ));
-        assert!(!batch_verifier::<V>(identity).verify_certificates(
-            &mut rng,
-            non_empty![(subject.clone(), &certificate), (other, &certificate)],
-            &Sequential,
-        ));
+        assert_eq!(
+            cert_verifier.verify_certificates::<_, Sha256Digest>(
+                &mut rng,
+                &[(subject.clone(), &certificate), (other, &certificate)],
+                &Sequential,
+            ),
+            [true, false]
+        );
         let (unrelated, _, _) = setup_signers::<V>(&mut rng, 4);
         let stranger = scheme::CertificateVerifier::<V>::new(NAMESPACE, *unrelated[0].identity());
         assert!(!stranger.verify_certificate::<_, Sha256Digest>(

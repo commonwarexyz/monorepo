@@ -190,7 +190,7 @@ mod tests {
         Manager as _,
         authenticated::{
             channels::Channels, data::EncodedData, discovery::types, relay::Relay,
-            router::Messenger,
+            router::Messenger, stream::test_upgrader,
         },
     };
     use commonware_actor::{Feedback, Unreliable, mailbox};
@@ -201,10 +201,7 @@ mod tests {
     use commonware_macros::select;
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic, mocks};
     use commonware_stream::{
-        Entry as _, SakeCups, SakeCupsSuite, Upgrader,
-        cups::{self, Cups},
-        sake::{self, Sake},
-        utils::Timeout,
+        Entry as _, SakeCups, SakeCupsSuite, Upgrader, cups, sake, utils::Timeout,
     };
     use commonware_utils::{NZDuration, NZUsize, SystemTimeExt, channel::oneshot, ordered::Set};
     use rstest::rstest;
@@ -232,14 +229,7 @@ mod tests {
     }
 
     fn upgrader(signer: PrivateKey) -> TestUpgrader {
-        Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                signer.public_key(),
-                Duration::from_secs(10),
-                Duration::from_secs(10),
-            )
-            .with(signer, sake::X25519),
-        )
+        test_upgrader(signer, Duration::from_secs(10), Duration::from_secs(10))
     }
 
     fn handshake(signer: PrivateKey) -> Timeout<TestUpgrader> {
@@ -638,7 +628,7 @@ mod tests {
                         ingress: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0).into(),
                         timestamp: context.current().epoch_millis(),
                         namespace: IP_NAMESPACE.to_vec(),
-                        keys: Arc::new(upgrader(local.clone())),
+                        keys: Arc::new(upgrader(local.clone()).handshake.identity().clone()),
                     },
                     known: Default::default(),
                     bootstrappers: Vec::new(),

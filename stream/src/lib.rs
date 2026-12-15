@@ -10,8 +10,8 @@
 )]
 
 commonware_macros::stability_scope!(BETA {
+    use commonware_codec::CodecFixedShared;
     use commonware_cryptography::{Cipher, Kem, PublicKey, transcript::Transcript};
-    use commonware_utils::Array;
     use commonware_runtime::{Clock, IoBufs, Sink, Stream};
     use rand_core::CryptoRng;
     use std::{error::Error, future::Future};
@@ -22,6 +22,17 @@ commonware_macros::stability_scope!(BETA {
 
     /// [CUPS](cups::Cups) with cipher `C` running a [SAKE](sake::Sake) handshake between peers
     /// named by `N`.
+    ///
+    /// Each [Entry] selects a public key type, a KEM, a SAKE version and a CUPS record
+    /// version. A key registered at startup serves every entry with its key type and KEM.
+    /// Assign each SAKE V2 entry a distinct scheme byte. The registry does not check for
+    /// collisions.
+    ///
+    /// Create entries on the node that will use them. [sake::Sake::named] and
+    /// [sake::Sake::keyed] panic if the local identity lacks a key for the entry.
+    /// [cups::Cups::entry] adds the record version without checking the keys again.
+    /// [SakeCups::named] and [SakeCups::keyed] combine these steps. Passing an entry to
+    /// another node bypasses its local check, so a missing key surfaces at handshake time.
     pub type SakeCups<N, C> = cups::Cups<sake::Sake<N>, C>;
 
     /// [Suite](Upgrader::Suite) of [SakeCups]: how the peer is named, which configuration it runs,
@@ -55,7 +66,7 @@ commonware_macros::stability_scope!(BETA {
         }
     }
 
-    impl<N: Array, C: Cipher> SakeCups<N, C> {
+    impl<N: CodecFixedShared + Clone + 'static, C: Cipher> SakeCups<N, C> {
         /// Returns the [Entry] of a protocol in which a peer's name is a label for its key of type
         /// `P`, run with the KEM `K` at SAKE V2 with `scheme`, then with records of `cups`.
         /// The KEM value only names its type.
@@ -90,25 +101,17 @@ commonware_macros::stability_scope!(BETA {
         }
     }
 
-    /// One entry of the application's protocol registry: a key type, a KEM, and the version or
-    /// scheme byte of the handshake (and the record version under [cups]).
+    /// One entry in the application's protocol registry.
     ///
     /// A peer set registers all of its peers under one entry, and gives each peer one
     /// [Key](Self::Key). The entry turns that key into the [Suite](Self::Suite) the network
     /// connects to the peer under. [Entry::peers] binds the peers of a set to one entry, so a
     /// set cannot mix entries. A peer set index is an immutable record, so a key or entry change
-    /// takes a new index. A key the node holds serves every entry of its key type and KEM.
-    ///
-    /// An entry is the only way to make a suite. The handshake entries of this crate come from
-    /// a configured handshake ([sake::Sake::named], [sake::Sake::keyed]), which panics when it
-    /// holds no key that can run the entry, so a node that creates its entries when it starts
-    /// finds out then. [cups::Cups::entry] adds a record version to a handshake entry and checks nothing
-    /// more. [SakeCups::named] and [SakeCups::keyed] do both steps. An entry value belongs to
-    /// the node whose handshake created it. Nothing checks it where it is used, so an entry
-    /// given to a node that lacks it shows as failed handshakes there. Two entries that share a
-    /// scheme byte make the registry inconsistent, and nothing detects it.
+    /// takes a new index.
     ///
     /// # Examples
+    ///
+    /// [SakeCups] supports both labels and public keys as peer names.
     ///
     /// ```
     /// use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
@@ -118,8 +121,11 @@ commonware_macros::stability_scope!(BETA {
     /// let signer = ed25519::PrivateKey::from_seed(0);
     /// let key = signer.public_key();
     /// let handshake: SakeCups<ed25519::PublicKey, ChaCha20Poly1305> = SakeCups::new(
-    ///     sake::Sake::new(key.clone(), Duration::from_secs(5), Duration::from_secs(10))
-    ///         .with(signer, sake::X25519),
+    ///     sake::Sake::new(
+    ///         sake::Identity::new(key.clone()).with(signer, sake::X25519),
+    ///         Duration::from_secs(5),
+    ///         Duration::from_secs(10),
+    ///     ),
     /// );
     ///
     /// // A label for a key, at SAKE V2 with scheme byte 1. Each key has its own suite.
@@ -137,7 +143,7 @@ commonware_macros::stability_scope!(BETA {
     /// assert_eq!(legacy.suite(&()), legacy.suite(&()));
     /// assert_ne!(legacy.suite(&()), named.suite(&key));
     /// ```
-    pub trait Entry: Clone + Send + Sync + 'static {
+    pub trait Entry: Clone {
         /// Suite a peer set registers for a peer under this entry.
         type Suite;
 

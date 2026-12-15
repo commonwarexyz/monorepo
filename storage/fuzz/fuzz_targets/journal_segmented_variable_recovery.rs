@@ -334,10 +334,9 @@ fn fuzz(input: FuzzInput) {
                     match result {
                         Ok((next, did_prune)) => {
                             journal = next;
+                            floor = floor.max(min);
                             if did_prune {
-                                // The completed prune durably removed every blob below the
-                                // floor and gates later mutations below it.
-                                floor = floor.max(min);
+                                // Only removal changes the durable section set.
                                 live.retain(|&candidate| candidate >= min);
                                 durable.retain(|&candidate, _| candidate >= min);
                             }

@@ -1348,6 +1348,7 @@ mod tests {
         mmb, mmr,
         qmdb::{
             ProofExt,
+            any::batch::tests::ReleaseAtLimits,
             current::{tests::fixed_config, unordered::fixed},
             floor::Hold,
         },
@@ -1360,6 +1361,7 @@ mod tests {
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{NZUsize, bitmap::Prunable as BitMap};
     use std::{
+        cell::Cell,
         collections::BTreeMap,
         future::Future as _,
         task::Context as TaskContext,
@@ -2294,5 +2296,117 @@ mod tests {
             db.destroy().await.unwrap();
             assert_eq!(Writes::of(&child), saved);
         });
+    }
+
+    /// Merkleize a grandchild that writes `keys` while the last handle to its unapplied
+    /// grandparent is dropped. Its canonical root must be the one computed with the grandparent
+    /// alive, and the one a rebuild from storage computes after the chain is applied. `grafts` is
+    /// whether the grandchild writes grafted nodes of its own. `direct` applies the grandchild
+    /// without first applying its parent.
+    async fn dropped_grandparent<F: Graftable>(
+        ctx: deterministic::Context,
+        keys: Range<u64>,
+        grafts: bool,
+        direct: bool,
+    ) {
+        // Commit three grafted chunks (two grafted peaks) on both MMR and MMB, so the grandparent
+        // can overwrite a grafted peak the grandchild leaves untouched.
+        let partition = "dropped-grafted-ancestor";
+        let mut db = TestDb::<F, 32>::init(
+            ctx.child("storage"),
+            fixed_config::<OneCap>(partition),
+            None,
+        )
+        .await
+        .unwrap();
+        let seed = write_keys(db.new_batch(), 0..900, 0)
+            .merkleize_with(&db, &mut Hold)
+            .await
+            .unwrap();
+        db = db.apply_batch(seed).await.unwrap();
+        db = db.commit().await.unwrap();
+        assert_eq!(db.grafted_tree.peaks().count(), 2);
+
+        // The grandparent overwrites grafted nodes, and the parent adds one key.
+        let grandparent = write_keys(db.new_batch(), 0..8, 1)
+            .merkleize_with(&db, &mut Hold)
+            .await
+            .unwrap();
+        let grandparent_nodes = grandparent.grafted_nodes();
+        assert!(!grandparent_nodes.is_empty());
+        let parent = write_keys(grandparent.new_batch(), 1000..1001, 2)
+            .merkleize_with(&db, &mut Hold)
+            .await
+            .unwrap();
+        assert!(parent.grafted_nodes().is_empty());
+        let expected = write_keys(parent.new_batch(), keys.clone(), 3)
+            .merkleize_with(&db, &mut Hold)
+            .await
+            .unwrap()
+            .root();
+
+        // Drop the last grandparent handle while the child is merkleized.
+        let dropped = Arc::downgrade(&grandparent);
+        let mut policy = ReleaseAtLimits(Cell::new(vec![grandparent]));
+        let child = write_keys(parent.new_batch(), keys, 3)
+            .merkleize_with(&db, &mut policy)
+            .await
+            .unwrap();
+        assert!(dropped.upgrade().is_none());
+        let child_nodes = child.grafted_nodes();
+        assert_eq!(!child_nodes.is_empty(), grafts);
+
+        // The grandparent must overwrite a peak of the child's root that the child does not
+        // rewrite, or the child recomputes it instead of reading it from the grandparent's record.
+        let size = Position::try_from(child.bounds().tip.size).unwrap();
+        let peaks: Vec<_> = F::peaks(size).map(|(pos, _)| pos).collect();
+        assert!(
+            grandparent_nodes
+                .iter()
+                .any(|(pos, _)| peaks.contains(pos) && child_nodes.iter().all(|(p, _)| p != pos))
+        );
+        assert_eq!(child.root(), expected);
+        check_frontier(&child, &db);
+
+        // The root the database reports after applying the chain survives a reopen.
+        if direct {
+            drop(parent);
+        } else {
+            db = db.apply_batch(parent).await.unwrap();
+        }
+        db = db.apply_batch(child).await.unwrap();
+        assert_eq!(db.root(), expected);
+        db = db.commit().await.unwrap();
+        db = db.sync().await.unwrap();
+        drop(db);
+        let db =
+            TestDb::<F, 32>::init(ctx.child("reopen"), fixed_config::<OneCap>(partition), None)
+                .await
+                .unwrap();
+        assert_eq!(db.root(), expected);
+        db.destroy().await.unwrap();
+    }
+
+    /// A batch must keep the grafted nodes of an unapplied ancestor that is dropped while the
+    /// batch is merkleized, whether or not the batch hashes grafted leaves of its own.
+    fn merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile<F: Graftable>() {
+        // Adding a key touches no grafted chunk. Rewriting a committed key does.
+        for (keys, grafts) in [(1001..1002, false), (500..501, true)] {
+            for direct in [false, true] {
+                let keys = keys.clone();
+                deterministic::Runner::default()
+                    .start(|ctx| dropped_grandparent::<F>(ctx, keys, grafts, direct));
+            }
+        }
+    }
+
+    #[test_traced]
+    fn test_merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile_mmr() {
+        merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile::<mmr::Family>();
+    }
+
+    #[test_traced]
+    fn test_merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile_mmb() {
+        merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile::<mmb::Family>();
     }
 }

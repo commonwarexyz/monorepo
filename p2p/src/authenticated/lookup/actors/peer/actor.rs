@@ -84,7 +84,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
         let sent_messages = &self.sent_messages;
         let (received, rate_limited) = (&self.received_messages, &self.rate_limited);
         let ping = sent_messages.get_or_create_owned(&metrics::Message::new_ping(&peer));
-        let inbox = Inbox::new(
+        let mut inbox = Inbox::new(
             &self.context,
             peer.clone(),
             channels,
@@ -96,10 +96,9 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
         // jitter at message boundaries.
         let half = (self.ping_frequency / 2).max(SYSTEM_TIME_PRECISION);
         let ping_rate = Quota::with_period(half).unwrap();
-        let limiter =
-            RateLimiter::direct_with_clock(ping_rate, self.context.child("ping_rate_limiter"));
+        let limiter = RateLimiter::new(ping_rate, self.context.child("ping_rate_limiter"));
         let label = metrics::Message::new_ping(&peer);
-        let ping_throttle = Throttle::new(limiter, received, rate_limited, &label);
+        let mut ping_throttle = Throttle::new(limiter, received, rate_limited, &label);
         let mut outbox = Outbox::new(
             peer.clone(),
             self.control,
@@ -184,7 +183,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticated::{data::Data, router};
+    use crate::authenticated::{data::Data, router, stream::test_upgrader};
     use commonware_codec::Encode;
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer,
@@ -194,12 +193,7 @@ mod tests {
         Error as RuntimeError, IoBuf, IoBufs, Runner, Spawner, Supervisor as _, deterministic,
         mocks, telemetry::metrics::MetricsExt as _,
     };
-    use commonware_stream::{
-        SakeCups, SakeCupsSuite, Upgrader as _,
-        cups::{self, Cups},
-        sake::{self, Sake},
-        utils::Timeout,
-    };
+    use commonware_stream::{SakeCups, SakeCupsSuite, Upgrader as _, cups, sake, utils::Timeout};
     use commonware_utils::{NZDuration, NZUsize};
     use std::{
         num::NonZeroU32,
@@ -244,14 +238,7 @@ mod tests {
     }
 
     fn handshake<S: Signer>(signer: S) -> Timeout<SakeCups<S::PublicKey, ChaCha20Poly1305>> {
-        let handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                signer.public_key(),
-                Duration::from_secs(10),
-                Duration::from_secs(10),
-            )
-            .with(signer, sake::X25519),
-        );
+        let handshake = test_upgrader(signer, Duration::from_secs(10), Duration::from_secs(10));
         Timeout::new(handshake, NZDuration!(Duration::from_secs(10)))
     }
 

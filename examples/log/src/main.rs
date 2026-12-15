@@ -63,7 +63,7 @@ use commonware_runtime::{Quota, Runner, Supervisor as _, buffer::paged::CacheRef
 use commonware_stream::{
     Entry as _,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Identity, Sake},
 };
 use commonware_utils::{
     NZDuration, NZU16, NZU32, NZUsize, TryCollect,
@@ -144,14 +144,11 @@ fn main() {
 
     // Configure the handshake and the registry entry every peer runs: peers named by their
     // Ed25519 keys at SAKE V1 and CUPS V1.
-    let upgrader = Cups::<_, ChaCha20Poly1305>::new(
-        Sake::new(
-            signer.public_key(),
-            Duration::from_secs(5),
-            Duration::from_secs(10),
-        )
-        .with(signer.clone(), sake::X25519),
-    );
+    let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+        Identity::new(signer.public_key()).with(signer.clone(), sake::X25519),
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    ));
     let legacy =
         upgrader.keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
 

@@ -1273,7 +1273,11 @@ impl<F: Family, D: Digest, S: Strategy> Readable for Tree<F, D, S> {
 mod tests {
     use super::*;
     use crate::{
-        journal::{Error as JournalError, authenticated::ResidentHeight, contiguous::Batch},
+        journal::{
+            Error as JournalError,
+            authenticated::{Journal, ResidentHeight},
+            contiguous::{Batch, Many, Mutable},
+        },
         merkle::{
             Bagging,
             hasher::{Hinted, Standard, Unbatched, Usable},
@@ -1283,7 +1287,7 @@ mod tests {
     use commonware_cryptography::{Sha256, sha256::Digest as D};
     use commonware_parallel::Sequential;
     use commonware_runtime::{
-        ReadOptions, Runner as _, Supervisor as _, deterministic, reschedule,
+        Handle, ReadOptions, Runner as _, Supervisor as _, deterministic, reschedule,
     };
     use commonware_utils::NZU64;
     use std::{
@@ -1292,10 +1296,12 @@ mod tests {
     };
 
     struct Operations {
-        /// The locations the journal reports as retained.
+        /// The positions still readable through the journal.
         bounds: Range<u64>,
-        /// The location `reads` counts from.
+        /// The first item still stored, where `reads` starts.
         origin: u64,
+        /// Blobs before this position are sealed and eligible for removal.
+        sealed: u64,
         /// Reads of each location from `origin`, in location order.
         reads: Vec<AtomicUsize>,
         /// A location whose stored operation differs from the one replayed, or `u64::MAX`.
@@ -1309,6 +1315,7 @@ mod tests {
         fn range(bounds: Range<u64>) -> Self {
             Self {
                 origin: bounds.start,
+                sealed: bounds.start,
                 reads: bounds.clone().map(|_| AtomicUsize::new(0)).collect(),
                 bounds,
                 corrupt: AtomicU64::new(u64::MAX),
@@ -1380,6 +1387,90 @@ mod tests {
                 Ok(Batch { start, items })
             }))
         }
+    }
+
+    // Each operation occupies one blob. Appending seals the previous blobs, and a commit
+    // seals them all. An unsealed blob stays on disk even when it becomes unreadable.
+    impl Mutable for Operations {
+        async fn append(mut self, item: &u64) -> Result<(Self, u64), JournalError> {
+            assert_eq!(*item, self.bounds.end);
+            self.sealed = self.bounds.end;
+            self.reads.push(AtomicUsize::new(0));
+            self.bounds.end += 1;
+            Ok((self, *item))
+        }
+
+        async fn append_many(self, _: Many<'_, u64>) -> Result<(Self, u64), JournalError> {
+            unreachable!()
+        }
+
+        fn prune_target(&self, position: u64) -> u64 {
+            position.min(self.sealed).max(self.origin)
+        }
+
+        async fn prune(mut self, position: u64) -> Result<(Self, bool), JournalError> {
+            let retained = self.prune_target(position);
+            let removed = retained - self.origin;
+            self.reads.drain(..removed as usize);
+            self.origin = retained;
+            self.bounds.start = position.clamp(self.bounds.start, self.bounds.end);
+            Ok((self, removed != 0))
+        }
+
+        async fn start_sync(self) -> Result<(Self, Handle<()>), JournalError> {
+            Ok((self, Handle::ready(Ok(()))))
+        }
+
+        async fn commit(mut self) -> Result<Self, JournalError> {
+            self.sealed = self.bounds.end;
+            Ok(self)
+        }
+
+        async fn sync(self) -> Result<Self, JournalError> {
+            Ok(self)
+        }
+
+        async fn destroy(self) -> Result<(), JournalError> {
+            Ok(())
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(0, 0)]
+    #[case(1, 2)]
+    #[case(3, 3)]
+    fn prune_covers_every_released_blob(#[case] request: u64, #[case] frontier: u64) {
+        deterministic::Runner::default().start(move |context| async move {
+            // Hide both operations while their blobs still back the durable frontier.
+            let mut cfg = config(2);
+            cfg.partition = "lower-prune".into();
+            let journal = Journal::<mmr::Family, _, _, Sha256, _>::from_components(
+                context,
+                &cfg,
+                Operations::new(2),
+                Standard::new(Bagging::ForwardFold),
+                Location::new(0),
+                Vec::new(),
+                NZU64!(1),
+            )
+            .await
+            .unwrap();
+            let journal = journal.persist_boundary().await.unwrap();
+            let (journal, _) = journal.prune(Location::new(2)).await.unwrap();
+            assert_eq!(journal.retained_start(), Location::new(0));
+
+            // Appending seals the first two blobs. Committing seals the third.
+            //
+            // request   first stored   frontier   first readable
+            //    0            0            0             2
+            //    1            1            2             2
+            //    3            3            3             3
+            let (journal, _) = journal.append(&2).await.unwrap();
+            let (journal, boundary) = journal.prune(Location::new(request)).await.unwrap();
+            assert_eq!(boundary, Location::new(request.max(2)));
+            assert_eq!(journal.retained_start(), Location::new(request));
+            assert_eq!(journal.frontier.location(), Location::new(frontier));
+        });
     }
 
     fn oracle<F: Family>(ops: &Operations, hasher: &Standard<Sha256>) -> Mem<F, D> {
