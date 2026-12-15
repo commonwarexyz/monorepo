@@ -1,6 +1,8 @@
 use crate::stateful::{
-    Application, Finality, Input, Proposed,
-    db::{BatchContext, DatabaseSet, InitError, ManagedDb, Merkleized, Shared, Unmerkleized},
+    Application, ExecutionError, Finality, Input, Proposed,
+    db::{
+        Closed, DatabaseSet, InitError, ManagedDb, Merkleized, Reader, Single, Unmerkleized, Writer,
+    },
 };
 use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
 use commonware_consensus::{
@@ -15,13 +17,14 @@ use commonware_consensus::{
 use commonware_cryptography::{
     Digest as _, Digested, Digestible, Signer as _, ed25519, sha256::Digest as Sha256Digest,
 };
+use commonware_parallel::{Sequential, Strategy};
 use commonware_runtime::{BufMut, Error as RuntimeError, Handle};
 use commonware_utils::{channel::oneshot, sync::Mutex};
 use futures::task::AtomicWaker;
 use std::{
     cell::RefCell,
     convert::Infallible,
-    future::poll_fn,
+    future::{Future, poll_fn},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -29,7 +32,7 @@ use std::{
     task::Poll,
 };
 
-pub(crate) type TestDatabases = Shared<TestDb>;
+pub(crate) type TestDatabases = Single<TestDb>;
 pub(crate) type TestScheme = scheme_mocks::Scheme<ed25519::PublicKey>;
 pub(crate) type TestVariant = Standard<TestBlock>;
 
@@ -107,6 +110,9 @@ thread_local! {
     /// Pause the next [`TestDb`] snapshot, including the startup publication before mailbox
     /// polling.
     static SNAPSHOT_GATE: RefCell<Option<CallGate>> = const { RefCell::new(None) };
+
+    /// Single-use gate consumed by the next [`TestDb`] batch creation over applied state.
+    static NEW_BATCH_GATE: RefCell<Option<CallGate>> = const { RefCell::new(None) };
 }
 
 /// Tracks flushes, applied batches, prunes and floor prefetches in a gated [`TestDb`].
@@ -117,7 +123,6 @@ pub(crate) struct FlushControl {
     pub(crate) pruned: Arc<Mutex<Vec<u64>>>,
     pub(crate) applied: Arc<AtomicUsize>,
     pub(crate) prefetched: Arc<AtomicUsize>,
-    prune_gate: Arc<Mutex<Option<CallGate>>>,
     progress: Arc<AtomicWaker>,
 }
 
@@ -158,24 +163,6 @@ impl FlushControl {
         })
         .await
     }
-
-    /// Gates the next prune. The receiver reports entry, and sending on the
-    /// returned sender lets pruning continue. Only one gate may be active.
-    pub(crate) fn gate_prune(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        let (started, started_rx) = oneshot::channel();
-        let (release, release_rx) = oneshot::channel();
-        assert!(
-            self.prune_gate
-                .lock()
-                .replace(CallGate {
-                    started,
-                    release: release_rx,
-                })
-                .is_none(),
-            "prune gate already installed",
-        );
-        (started_rx, release)
-    }
 }
 
 #[derive(Default)]
@@ -184,6 +171,7 @@ pub(crate) struct TestDb {
     control: Option<FlushControl>,
     /// Height of the last block applied to this database.
     pub(crate) applied: u64,
+    /// Target of the latest prune, if any.
     pruned: Option<u64>,
 }
 
@@ -215,6 +203,12 @@ impl TestDb {
     pub(crate) fn gate_next_snapshot() -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         CallGate::install(&SNAPSHOT_GATE)
     }
+
+    /// Gates the next batch created over applied state on this thread, like
+    /// [`Self::gate_next_snapshot`].
+    pub(crate) fn gate_next_new_batch() -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        CallGate::install(&NEW_BATCH_GATE)
+    }
 }
 
 impl<E: Send> ManagedDb<E> for TestDb {
@@ -245,8 +239,9 @@ impl<E: Send> ManagedDb<E> for TestDb {
         Ok(Self::default())
     }
 
-    fn new_batch(_database: BatchContext<'_, Self>) -> Self::Unmerkleized {
-        TestUnmerkleized
+    async fn new_batch(_reader: Reader<Self>) -> Result<Self::Unmerkleized, Closed> {
+        CallGate::pass(&NEW_BATCH_GATE).await;
+        Ok(TestUnmerkleized)
     }
 
     fn matches_sync_target(_batch: &Self::Merkleized, _target: &Self::SyncTarget) -> bool {
@@ -279,16 +274,11 @@ impl<E: Send> ManagedDb<E> for TestDb {
     }
 
     async fn prune(mut self, target: &Self::SyncTarget) -> Result<Self, Self::Error> {
-        self.pruned = Some(*target);
         if let Some(control) = &self.control {
-            let gate = control.prune_gate.lock().take();
-            if let Some(mut gate) = gate {
-                gate.started.send(()).expect("test must await prune");
-                let _ = (&mut gate.release).await;
-            }
             control.pruned.lock().push(*target);
             control.progress.wake();
         }
+        self.pruned = Some(*target);
         Ok(self)
     }
 
@@ -477,14 +467,15 @@ impl<E: Send + Sync> Application<E> for TestApp {
         ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         input: Input<Self::Input, Self::Provider>,
-    ) -> Handoff<Proposed<Self, E>> {
+    ) -> Result<Handoff<Proposed<Self, E>>, ExecutionError> {
         let decision = self.handoff;
         if decision.is_wait() {
-            return Handoff::Wait;
+            return Ok(Handoff::Wait);
         }
-        self.propose(context, ancestry, batches, input)
-            .await
-            .map_or(Handoff::Wait, |proposed| decision.map(|()| proposed))
+        Ok(self
+            .propose(context, ancestry, batches, input)
+            .await?
+            .map_or(Handoff::Wait, |proposed| decision.map(|()| proposed)))
     }
 
     async fn propose(
@@ -493,11 +484,11 @@ impl<E: Send + Sync> Application<E> for TestApp {
         _ancestry: impl Ancestry<Self::Block>,
         _batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         _input: Input<Self::Input, Self::Provider>,
-    ) -> Option<Proposed<Self, E>> {
-        self.proposal.clone().map(|block| Proposed {
+    ) -> Result<Option<Proposed<Self, E>>, ExecutionError> {
+        Ok(self.proposal.clone().map(|block| Proposed {
             block,
             merkleized: TestMerkleized,
-        })
+        }))
     }
 
     /// Rejects every candidate and produces state for every finalized block.
@@ -507,11 +498,11 @@ impl<E: Send + Sync> Application<E> for TestApp {
         _ancestry: impl Ancestry<Self::Block>,
         _batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         finality: Finality,
-    ) -> Option<<Self::Databases as DatabaseSet<E>>::Merkleized> {
-        match finality {
+    ) -> Result<Option<<Self::Databases as DatabaseSet<E>>::Merkleized>, ExecutionError> {
+        Ok(match finality {
             Finality::Candidate => None,
             Finality::Finalized => Some(TestMerkleized),
-        }
+        })
     }
 
     async fn capture(
@@ -539,8 +530,155 @@ impl<E: Send + Sync> Application<E> for TestApp {
     }
 }
 
+/// Runs a future supplied by the test inside the next digest job.
+#[derive(Clone)]
+pub(crate) struct GatedStrategy {
+    gate: Arc<Mutex<Option<futures::future::BoxFuture<'static, ()>>>>,
+}
+
+impl std::fmt::Debug for GatedStrategy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GatedStrategy")
+    }
+}
+
+impl GatedStrategy {
+    pub(crate) fn new(gate: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self {
+            gate: Arc::new(Mutex::new(Some(Box::pin(gate)))),
+        }
+    }
+}
+
+impl Strategy for GatedStrategy {
+    fn spawn<F, T>(&self, _len: usize, f: F) -> impl Future<Output = T> + Send + 'static + use<F, T>
+    where
+        F: FnOnce(Self) -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let gate = self.gate.lock().take();
+        let strategy = self.clone();
+        async move {
+            if let Some(gate) = gate {
+                gate.await;
+            }
+            f(strategy)
+        }
+    }
+
+    fn run<R, SEQ, PAR>(&self, len: usize, serial: SEQ, parallel: PAR) -> R
+    where
+        R: Send,
+        SEQ: FnOnce() -> R + Send,
+        PAR: FnOnce() -> R + Send,
+    {
+        Sequential.run(len, serial, parallel)
+    }
+
+    fn try_run<R, E, SEQ, PAR>(&self, len: usize, serial: SEQ, parallel: PAR) -> Result<R, E>
+    where
+        R: Send,
+        E: Send,
+        SEQ: FnOnce() -> Result<R, E> + Send,
+        PAR: FnOnce() -> Result<R, E> + Send,
+    {
+        Sequential.try_run(len, serial, parallel)
+    }
+
+    fn fold_init<I, INIT, T, R, ID, F, RD>(
+        &self,
+        iter: I,
+        init: INIT,
+        identity: ID,
+        fold_op: F,
+        reduce_op: RD,
+    ) -> R
+    where
+        I: IntoIterator<Item: Send>,
+        INIT: Fn() -> T + Send + Sync,
+        T: Send,
+        R: Send,
+        ID: Fn() -> R + Send + Sync,
+        F: Fn(R, &mut T, I::Item) -> R + Send + Sync,
+        RD: Fn(R, R) -> R + Send + Sync,
+    {
+        Sequential.fold_init(iter, init, identity, fold_op, reduce_op)
+    }
+
+    fn try_fold<I, R, E, ID, F, RD>(
+        &self,
+        iter: I,
+        identity: ID,
+        fold_op: F,
+        reduce_op: RD,
+    ) -> Result<R, E>
+    where
+        I: IntoIterator<Item: Send>,
+        R: Send,
+        E: Send,
+        ID: Fn() -> R + Send + Sync,
+        F: Fn(R, I::Item) -> Result<R, E> + Send + Sync,
+        RD: Fn(R, R) -> R + Send + Sync,
+    {
+        Sequential.try_fold(iter, identity, fold_op, reduce_op)
+    }
+
+    fn join<A, B, RA, RB>(&self, a: A, b: B) -> (RA, RB)
+    where
+        A: FnOnce() -> RA + Send,
+        B: FnOnce() -> RB + Send,
+        RA: Send,
+        RB: Send,
+    {
+        Sequential.join(a, b)
+    }
+
+    fn sort_by<T, F>(&self, items: &mut [T], compare: F)
+    where
+        T: Send,
+        F: Fn(&T, &T) -> std::cmp::Ordering + Send + Sync,
+    {
+        Sequential.sort_by(items, compare)
+    }
+}
+
 pub(crate) fn test_databases() -> TestDatabases {
-    Shared::new("test", TestDb::default())
+    Single::from(TestDb::default())
+}
+
+/// Applies `batch` through the cell.
+pub(crate) async fn apply_batch<E, D: ManagedDb<E>>(
+    writer: Writer<D>,
+    batch: D::Merkleized,
+) -> Writer<D> {
+    let (writer, ()) = writer
+        .mutate(|db| async move {
+            let db = D::apply(db, batch)
+                .await
+                .unwrap_or_else(|err| panic!("apply must succeed: {err:?}"));
+            (db, ())
+        })
+        .await;
+    writer
+}
+
+/// Applies `batch` through the cell and waits until it is durable.
+pub(crate) async fn apply_durably<E, D: ManagedDb<E>>(
+    writer: Writer<D>,
+    batch: D::Merkleized,
+) -> Writer<D> {
+    let (writer, sync) = writer
+        .mutate(|db| async move {
+            let db = D::apply(db, batch)
+                .await
+                .unwrap_or_else(|err| panic!("apply must succeed: {err:?}"));
+            D::finalize(db)
+                .await
+                .unwrap_or_else(|err| panic!("finalization must succeed: {err:?}"))
+        })
+        .await;
+    sync.await.expect("database sync must succeed");
+    writer
 }
 
 /// Pairs a test block with its digest.

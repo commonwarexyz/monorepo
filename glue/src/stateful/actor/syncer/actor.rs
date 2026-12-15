@@ -1,11 +1,10 @@
 use super::{
     Artifact,
-    mailbox::{Mailbox, Message},
+    mailbox::{Mailbox, Message, UpdateOutcome},
     resolve,
 };
 use crate::stateful::{
     Application,
-    actor::BlockDigest,
     db::{Anchor, DatabaseSet, StateSyncSet, SyncEngineConfig},
 };
 use commonware_actor::mailbox::{self as actor_mailbox, Receiver};
@@ -14,7 +13,7 @@ use commonware_consensus::simplex::{
     types::Finalization,
 };
 use commonware_cryptography::certificate::Roster;
-use commonware_macros::select_loop;
+use commonware_macros::{select, select_loop};
 use commonware_runtime::{ContextCell, Handle, Metrics, Spawner, spawn_cell};
 use commonware_utils::{
     Array, NZUsize,
@@ -66,8 +65,7 @@ where
     context: ContextCell<E>,
     /// The mailbox.
     mailbox: Receiver<Message<E, A>>,
-    /// The produced state sync artifact, if complete.
-    artifact: Option<Artifact<E, A>>,
+
     /// Database configuration for the managed set.
     db_config: <A::Databases as DatabaseSet<E>>::Config,
     /// Per-database sync engine parameters.
@@ -78,7 +76,7 @@ where
     finalization: Finalization<A::Verifier, V::Commitment>,
     /// Marshal mailbox and the durable floor returned during initialization.
     marshal: (MarshalMailbox<A::Verifier, V, N>, Floor),
-    completion: Option<oneshot::Sender<Artifact<E, A>>>,
+    completion: oneshot::Sender<Artifact<E, A>>,
 }
 
 impl<E, A, R, V, N> Syncer<E, A, R, V, N>
@@ -97,13 +95,12 @@ where
             Self {
                 context: ContextCell::new(config.context),
                 mailbox: receiver,
-                artifact: None,
                 db_config: config.db_config,
                 sync_config: config.sync_config,
                 resolvers: config.resolvers,
                 finalization: config.finalization,
                 marshal: config.marshal,
-                completion: Some(config.completion),
+                completion: config.completion,
             },
             mailbox,
         )
@@ -114,14 +111,22 @@ where
     }
 
     async fn run(mut self) {
+        // A floor installation can end with its storage worker even while
+        // the runtime stays live. Leave the plan in progress on either stop.
         let (marshal, floor) = &self.marshal;
-        let Some(block) = resolve(marshal, *floor, &self.finalization).await else {
-            return;
+        let block = select! {
+            _ = self.context.stopped() => {
+                debug!("syncer stopped before resolving its floor block");
+                return;
+            },
+            block = resolve(marshal, *floor, &self.finalization) => {
+                let Some(block) = block else { return };
+                block
+            },
         };
 
         let (tip_updates_tx, tip_updates_rx) = ring::channel(NZUsize!(1));
-        let mut tip_updates_tx = Some(tip_updates_tx);
-        let mut task = OptionFuture::from(Some(Box::pin(A::Databases::sync(
+        let sync = A::Databases::sync(
             self.context.child("state_sync"),
             self.db_config,
             self.resolvers,
@@ -129,81 +134,49 @@ where
             A::sync_targets(block.inner()),
             tip_updates_rx,
             self.sync_config,
-        ))));
+        );
+
+        // A completed task has sent the artifact. Dropping the ring receiver releases
+        // any unobserved update, so the caller can retry and learn that sync finished.
+        let mut task = OptionFuture::from(Some(Box::pin(async move {
+            // Fetched operations are proof-verified. Bad peer data triggers a retry
+            // through resolver feedback, so an engine error here is fatal.
+            let (databases, anchor) = sync
+                .await
+                .unwrap_or_else(|err| panic!("state sync task failed: {err:?}"));
+            self.completion.send_lossy(Artifact { databases, anchor });
+        })));
 
         select_loop! {
             self.context,
             on_stopped => {
                 debug!("syncer received stop signal, shutting down");
             },
-            result = &mut task => match result {
-                Ok((databases, anchor)) => {
-                    Self::publish(
-                        &mut self.artifact,
-                        &mut self.completion,
-                        databases,
-                        anchor,
-                    );
-                    task = None.into();
-
-                    // No coordinator remains to record a queued update. Dropping the sender
-                    // drops that update, so its caller retries and receives the artifact.
-                    tip_updates_tx = None;
-                }
-                Err(err) => {
-                    panic!("state sync task failed: {err:?}");
-                }
+            _ = &mut task => {
+                task = None.into();
             },
             Some(message) = self.mailbox.recv() else {
                 debug!("mailbox closed, shutting down syncer");
                 break;
             } => match message {
                 Message::Retarget { update, response } => {
-                    if let Some(artifact) = self.artifact.clone() {
-                        response.send_lossy(Some(artifact));
+                    if task.is_none() {
+                        response.send_lossy(UpdateOutcome::SyncCompleted);
                         continue;
                     }
 
-                    let tip_updates = tip_updates_tx
-                        .as_ref()
-                        .expect("ring sender lives until the artifact is published");
-                    if !tip_updates.send_lossy(update) {
-                        // A closed target channel means state sync accepts no more targets. Wait
-                        // for its result instead of failing.
-                        match (&mut task).await {
-                            Ok((databases, anchor)) => {
-                                Self::publish(
-                                    &mut self.artifact,
-                                    &mut self.completion,
-                                    databases,
-                                    anchor,
-                                );
-                                task = None.into();
-                            }
-                            Err(err) => {
-                                panic!("state sync task failed: {err:?}");
-                            }
+                    // The coordinator can stop accepting targets before returning its result.
+                    if !tip_updates_tx.send_lossy(update) {
+                        select! {
+                            _ = &mut shutdown => break,
+                            _ = &mut task => task = None.into(),
                         }
-                        tip_updates_tx = None;
-                        response.send_lossy(self.artifact.clone());
+                        response.send_lossy(UpdateOutcome::SyncCompleted);
                         continue;
                     }
-                    response.send_lossy(None);
+                    response.send_lossy(UpdateOutcome::Observed);
                 }
             },
-        }
-    }
-
-    fn publish(
-        artifact: &mut Option<Artifact<E, A>>,
-        completion: &mut Option<oneshot::Sender<Artifact<E, A>>>,
-        databases: A::Databases,
-        anchor: Anchor<BlockDigest<A, E>>,
-    ) {
-        let published = Artifact { databases, anchor };
-        *artifact = Some(published.clone());
-        if let Some(completion) = completion.take() {
-            completion.send_lossy(published);
         }
     }
 }
@@ -212,9 +185,12 @@ where
 mod tests {
     use super::{Config, Syncer, resolve};
     use crate::stateful::{
-        Application, Config as StatefulConfig, Finality, Input, Proposed, Stateful,
-        actor::syncer::{SyncPlan, open},
-        db::{Anchor, Barrier, DatabaseSet, Publisher, StateSyncSet, SyncEngineConfig, TipUpdate},
+        Application, Config as StatefulConfig, ExecutionError, Finality, Input, Proposed, Stateful,
+        actor::syncer::{SyncPlan, UpdateOutcome, open},
+        db::{
+            Anchor, Barrier, Closed, DatabaseSet, Publisher, StateSyncSet, SyncEngineConfig,
+            TipUpdate,
+        },
         tests::{
             fixtures::{self, MarshalFixture},
             mocks::{
@@ -260,7 +236,7 @@ mod tests {
         type Unmerkleized = TestUnmerkleized;
         type Merkleized = TestMerkleized;
         type Readers = ();
-        type Snapshots = ();
+        type Snapshots = u64;
         type Config = u64;
         type SyncTargets = u64;
 
@@ -281,7 +257,7 @@ mod tests {
             0
         }
 
-        async fn new_batches(&self) -> Self::Unmerkleized {
+        async fn new_batches(_readers: &Self::Readers) -> Result<Self::Unmerkleized, Closed> {
             unreachable!("WedgeSet only serves the syncer harness")
         }
 
@@ -295,17 +271,20 @@ mod tests {
 
         fn readers(&self) -> Self::Readers {}
 
-        async fn apply(&self, _batches: Self::Merkleized) {
+        async fn apply(self, _batches: Self::Merkleized) -> Self {
             unreachable!("WedgeSet only serves the syncer harness")
         }
 
-        async fn finalize(&self) -> (Self::Snapshots, Barrier) {
+        async fn finalize(self) -> (Self, Self::Snapshots, Barrier) {
             unreachable!("WedgeSet only serves the syncer harness")
         }
 
-        async fn snapshot(&self) -> Self::Snapshots {}
+        async fn snapshot(self) -> (Self, Self::Snapshots) {
+            let target = self.0;
+            (self, target)
+        }
 
-        async fn prune(&self, _targets: &Self::SyncTargets) {
+        async fn prune(self, _targets: &Self::SyncTargets) -> Self {
             unreachable!("WedgeSet only serves the syncer harness")
         }
 
@@ -363,7 +342,7 @@ mod tests {
             _ancestry: impl Ancestry<Self::Block>,
             _batches: TestUnmerkleized,
             _input: Input<Self::Input, Self::Provider>,
-        ) -> Option<Proposed<Self, deterministic::Context>> {
+        ) -> Result<Option<Proposed<Self, deterministic::Context>>, ExecutionError> {
             unreachable!("WedgeApp only serves the syncer harness")
         }
 
@@ -373,7 +352,7 @@ mod tests {
             _ancestry: impl Ancestry<Self::Block>,
             _batches: TestUnmerkleized,
             _finality: Finality,
-        ) -> Option<TestMerkleized> {
+        ) -> Result<Option<TestMerkleized>, ExecutionError> {
             unreachable!("WedgeApp only serves the syncer harness")
         }
 
@@ -767,8 +746,10 @@ mod tests {
     ) -> (
         Handle<()>,
         crate::stateful::Mailbox<deterministic::Context, WedgeApp>,
+        crate::stateful::db::Subscriber<u64>,
     ) {
         let publication_context = context.child("publication");
+        let (snapshot_publisher, snapshot_subscriber) = Publisher::new(&publication_context);
         let (stateful, mailbox) = Stateful::new(
             context.child("stateful"),
             StatefulConfig {
@@ -779,7 +760,7 @@ mod tests {
                 mailbox_size: NZUsize!(1),
                 plan,
                 resolvers: (),
-                snapshot_publisher: Publisher::new(&publication_context).0,
+                snapshot_publisher,
                 sync_config: SyncEngineConfig {
                     fetch_batch_size: NZU64!(1),
                     apply_batch_size: NZU64!(1),
@@ -789,7 +770,7 @@ mod tests {
                 strategy: Sequential,
             },
         );
-        (stateful.start(), mailbox)
+        (stateful.start(), mailbox, snapshot_subscriber)
     }
 
     /// A commitment subscription can deliver the floor before its flush ends.
@@ -823,7 +804,7 @@ mod tests {
                 )
                 .await;
                 assert_eq!(marshal.mailbox.get_processed().await, None);
-                let (mut actor, _mailbox) = start_syncing(&context, &marshal, plan);
+                let (mut actor, _mailbox, _subscriber) = start_syncing(&context, &marshal, plan);
 
                 // At quiescence the syncer is waiting for the block. Supply it and
                 // close just the four index and value completions of the floor flush.
@@ -908,10 +889,12 @@ mod tests {
                 false,
             )
             .await;
-            let (actor, mailbox) = start_syncing(&context, &marshal, plan);
+            let (actor, mailbox, snapshot_subscriber) = start_syncing(&context, &marshal, plan);
 
-            // State sync resumes and completes at the installed floor.
+            // State sync resumes and converges at the installed floor. The handoff publishes its
+            // snapshot and records completion before it answers database subscribers.
             mailbox.subscribe_databases().await;
+            assert_eq!(snapshot_subscriber.latest(), Some(block.height().get()));
             actor.abort();
             let _ = actor.await;
             let plan =
@@ -1237,9 +1220,10 @@ mod tests {
                 .child("update")
                 .spawn(move |_| async move { mailbox.retarget(anchor(1, 1), 1).await });
             let result = update.await.expect("update task failed");
-            assert!(
-                matches!(&result, Ok(Some(artifact)) if artifact.anchor.height == Height::zero()),
-                "stranded update must resolve to the completed artifact",
+            assert_eq!(
+                result,
+                Some(UpdateOutcome::SyncCompleted),
+                "stranded update must report the completed sync",
             );
 
             let artifact = receiver.await.expect("artifact must publish");

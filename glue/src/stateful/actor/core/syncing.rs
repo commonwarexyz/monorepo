@@ -5,13 +5,14 @@ use crate::stateful::{
         core::{
             mailbox::{Message, ProposalRequest},
             processing::Processing,
+            until_stopped,
             verifications::VerificationRequest,
         },
         metrics::Metrics as StatefulMetrics,
         processor::{Applied, Processor, Pruning},
         syncer::{self, Artifact, SyncPlan},
     },
-    db::{Anchor, Publisher, SnapshotsOf},
+    db::{Anchor, Publisher, ReadersOf, SnapshotsOf},
 };
 use commonware_actor::mailbox as actor_mailbox;
 use commonware_consensus::{
@@ -22,7 +23,7 @@ use commonware_consensus::{
     },
 };
 use commonware_cryptography::{Digested, Digestible};
-use commonware_macros::{select, select_loop};
+use commonware_macros::{boxed, select, select_loop};
 use commonware_parallel::Strategy;
 use commonware_runtime::{ContextCell, Spawner, telemetry::metrics::GaugeExt};
 use commonware_storage::Context;
@@ -84,7 +85,7 @@ where
     pub(super) deferred_verifications: Vec<VerificationRequest<E, A>>,
 
     /// Database subscribers awaiting the handoff.
-    pub(super) database_subscribers: Vec<oneshot::Sender<A::Databases>>,
+    pub(super) database_subscribers: Vec<oneshot::Sender<ReadersOf<A::Databases, E>>>,
 
     /// Publishes the latest snapshots.
     pub(super) snapshot_publisher: Publisher<SnapshotsOf<A::Databases, E>>,
@@ -113,6 +114,7 @@ where
     T: Strategy,
 {
     pub async fn run(mut self) {
+        let mut converged = None;
         select_loop! {
             self.context,
             on_start => {
@@ -122,7 +124,7 @@ where
                     .retain(|subscriber| !subscriber.is_closed());
             },
             on_stopped => {
-                debug!("processor received shutdown signal");
+                debug!("syncing loop received shutdown signal");
             },
             Ok(artifact) = &mut self.completion else {
                 debug!("state sync stopped before confirming its floor");
@@ -130,8 +132,8 @@ where
             } => {
                 let handoffs =
                     classify(artifact.anchor, mem::take(&mut self.pending_finalizations));
-                self.transition(artifact, handoffs).await;
-                return;
+                converged = Some((artifact, handoffs));
+                break;
             },
             Some(message) = self.mailbox.recv() else {
                 debug!("mailbox closed, shutting down processor");
@@ -142,14 +144,14 @@ where
                     context: (_, context),
                     proposal,
                     ..
-                }) => {
+                }, _) => {
                     span.in_scope(|| {
                         debug!(epoch = %context.epoch(), view = %context.view(), "proposal rejected: state sync in progress");
                         proposal.decline();
                     });
                 }
                 Message::Verify(request) => {
-                    let process = info_span!(parent: &request.span, "stateful.actor.verify.defer");
+                    let process = info_span!(parent: &request.verification.span, "stateful.actor.verify.defer");
                     self.deferred_verifications
                         .retain(|deferred| !deferred.verification.is_cancelled());
                     self.deferred_verifications.push(request);
@@ -177,9 +179,9 @@ where
                     if self.pending_finalizations.len() == self.marshal.max_pending_acks() {
                         return;
                     }
-                    if let Some((artifact, handoffs)) = handoff {
-                        self.transition(artifact, handoffs).await;
-                        return;
+                    if handoff.is_some() {
+                        converged = handoff;
+                        break;
                     }
                 }
                 Message::SubscribeDatabases { response } => {
@@ -190,6 +192,11 @@ where
                     }
                 }
             },
+        }
+
+        // Hand off after the loop, so its stop signal is not held for the node's lifetime.
+        if let Some((artifact, handoffs)) = converged {
+            self.transition(artifact, handoffs).await;
         }
     }
 
@@ -233,17 +240,24 @@ where
             .block
             .clone();
 
-        let artifact = select! {
+        let outcome = select! {
             _ = self.context.stopped() => return (self, None),
-            artifact = self.syncer.retarget(
+            outcome = self.syncer.retarget(
                 Anchor::from_block(&newest),
                 A::sync_targets(newest.inner()),
-            ) => artifact,
+            ) => outcome,
         };
-        let Ok(artifact) = artifact else {
+
+        // Keep the window unacknowledged if the syncer never confirmed the update.
+        let Some(outcome) = outcome else {
             return (self, None);
         };
-        if let Some(artifact) = artifact {
+        if outcome == syncer::UpdateOutcome::SyncCompleted {
+            // The syncer sent the artifact on the completion channel. Collect it here so the
+            // retained finalizations are handed off under the newest recorded target.
+            let artifact = (&mut self.completion)
+                .await
+                .expect("syncer must send the artifact before reporting SyncCompleted");
             let handoffs = classify(artifact.anchor, mem::take(&mut self.pending_finalizations));
             return (self, Some((artifact, handoffs)));
         }
@@ -257,6 +271,7 @@ where
     /// Hands the converged state to [`Processing`].
     ///
     /// Returns without recording completion if shutdown interrupts the handoff barrier.
+    #[boxed]
     async fn transition(
         mut self,
         artifact: Artifact<E, A>,
@@ -276,7 +291,13 @@ where
 
         // Serving must not wait for the next finalization, so the synced state
         // alone publishes first.
-        processor.publish_snapshot().await;
+        let context = self.context.as_present();
+        if until_stopped(context, processor.publish_snapshot())
+            .await
+            .is_none()
+        {
+            return;
+        }
 
         let mut pending_acknowledgements = Vec::new();
 
@@ -288,9 +309,14 @@ where
                 }
                 FinalizedHandoff::Apply(block, acknowledgement) => {
                     if !processor.redelivered(&block) {
-                        let Applied { barrier, prune } = processor
-                            .finalize(self.context.as_present(), &self.marshal, &block, false)
-                            .await;
+                        let Some(Applied { barrier, prune }) = until_stopped(
+                            context,
+                            processor.finalize(context, &self.marshal, &block, false),
+                        )
+                        .await
+                        else {
+                            return;
+                        };
 
                         // Handoff covers at most one acknowledgement window. The first
                         // prune needs at least one more block than that.
@@ -308,8 +334,13 @@ where
         // Acknowledge applied handoffs only after one barrier makes the whole applied suffix
         // durable.
         if !pending_acknowledgements.is_empty() {
-            let barrier = processor.start_sync().await;
-            if !barrier.durable().await {
+            let Some(barrier) = until_stopped(context, processor.start_sync()).await else {
+                return;
+            };
+            let Some(durable) = until_stopped(context, barrier.durable()).await else {
+                return;
+            };
+            if !durable {
                 return;
             }
             for acknowledgement in pending_acknowledgements {
@@ -323,11 +354,16 @@ where
 
         // Completion is an irreversible startup floor. Persist it only after every handoff through
         // `completed_height` is durable and before exposing the databases.
-        self.plan = self.plan.set_completed(completed_height).await;
+        if until_stopped(context, self.plan.set_completed(completed_height))
+            .await
+            .is_none()
+        {
+            return;
+        }
         let _ = self.metrics.sync_done.try_set(1);
 
         for subscriber in self.database_subscribers.drain(..) {
-            subscriber.send_lossy(processor.databases().clone());
+            subscriber.send_lossy(processor.readers());
         }
 
         Processing {
@@ -415,7 +451,7 @@ mod tests {
             processor::Pruning,
             syncer::{self, Artifact, SyncPlan},
         },
-        db::{Anchor, Publisher, Shared},
+        db::{Anchor, Publisher, Single},
         tests::{
             fixtures::{self, MarshalFixture},
             mocks::{
@@ -458,7 +494,7 @@ mod tests {
     ) -> Artifact<E, TestApp> {
         database.applied = anchor.height.get();
         Artifact {
-            databases: Shared::new("test", database),
+            databases: Single::from(database),
             anchor,
         }
     }
@@ -536,7 +572,7 @@ mod tests {
                 assert!(poll!(waiter).is_pending());
             }
             assert!(poll!(&mut newest_waiter).is_pending());
-            assert!(response.send(None).is_ok());
+            assert!(response.send(syncer::UpdateOutcome::Observed).is_ok());
             for waiter in &mut waiters {
                 assert!(poll!(waiter).is_pending());
             }
@@ -860,9 +896,11 @@ mod tests {
         });
     }
 
+    /// A handoff barrier the runtime aborted ends the handoff. Marshal's acknowledgement is
+    /// cancelled and completion is not recorded.
     #[test]
     fn aborted_handoff_flush_cancels_ack_and_keeps_sync_incomplete() {
-        deterministic::Runner::default().start(|context| async move {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
             let harness = TestHarness::new(context.child("harness")).await;
             let artifact = artifact(
                 anchor(7, 9),
@@ -871,16 +909,19 @@ mod tests {
 
             let (acknowledgement, waiter) = Exact::handle();
             let sync_done = harness.syncing.metrics.sync_done.clone();
-            harness
-                .syncing
-                .transition(
+            let syncing = harness.syncing;
+            let transition = context.child("transition").spawn(move |_| {
+                syncing.transition(
                     artifact,
                     Some(FinalizedHandoff::Apply(
                         digested(TestBlock::child(&TestBlock::new(7, 9), 10)),
                         acknowledgement,
                     )),
                 )
-                .await;
+            });
+            transition
+                .await
+                .expect("handoff must stop when its flush is aborted");
 
             assert!(
                 waiter.await.is_err(),
@@ -891,6 +932,56 @@ mod tests {
                 0,
                 "an aborted handoff must not report completion",
             );
+            let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
+                context.child("plan"),
+                "syncing-test",
+                (),
+            )
+            .await;
+            assert_eq!(reopened.completed(), None);
+        });
+    }
+
+    /// Stopping while the handoff flush is pending ends the handoff. Marshal's acknowledgement is
+    /// cancelled and completion is not recorded.
+    #[test]
+    fn stopping_during_handoff_flush_cancels_ack() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            let harness = TestHarness::new(context.child("harness")).await;
+            let control = FlushControl::default();
+            let artifact = artifact(anchor(7, 9), TestDb::gated(control.clone()));
+
+            let (acknowledgement, waiter) = Exact::handle();
+            let sync_done = harness.syncing.metrics.sync_done.clone();
+            let syncing = harness.syncing;
+            let transition = context.child("transition").spawn(move |_| {
+                syncing.transition(
+                    artifact,
+                    Some(FinalizedHandoff::Apply(
+                        digested(TestBlock::child(&TestBlock::new(7, 9), 10)),
+                        acknowledgement,
+                    )),
+                )
+            });
+            let _held = control.next_flush().await;
+
+            let stopper = context.child("stopper");
+            let stop = context.child("stop").spawn(|_| async move {
+                stopper.stop(0, None).await.expect("runtime should stop");
+            });
+            transition.await.expect("the handoff must end on stop");
+            assert!(
+                waiter.await.is_err(),
+                "a stopped handoff must cancel marshal's acknowledgement",
+            );
+            assert_eq!(
+                sync_done.get(),
+                0,
+                "a stopped handoff must not report completion",
+            );
+            stop.await.expect("stop task should finish");
+
+            // A recorded completion would skip peer sync on restart.
             let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 "syncing-test",
@@ -964,7 +1055,7 @@ mod tests {
             );
 
             // Start syncing from block 1.
-            let (mut harness, _mailbox, mut coordinator, _completion) =
+            let (mut harness, _mailbox, mut coordinator, completion) =
                 TestHarness::new_syncing(context.child("harness"), marshal.mailbox.clone()).await;
             harness.syncing.plan = harness.syncing.plan.set_floor(first_finalization).await;
             assert!(harness.syncing.plan.floor().is_some());
@@ -1041,7 +1132,8 @@ mod tests {
             else {
                 panic!("four actual receipts must fill the acknowledgement window");
             };
-            assert!(response.send(Some(artifact)).is_ok());
+            assert!(completion.send(artifact).is_ok());
+            assert!(response.send(syncer::UpdateOutcome::SyncCompleted).is_ok());
             drop(update);
             let (syncing, handoff) = process.await.unwrap();
             let (artifact, handoffs) = handoff.expect("completed artifact must hand off reports");
@@ -1088,9 +1180,10 @@ mod tests {
                 return;
             }
 
-            // The flush releases every receipt, advancing marshal to block 3.
+            // A database reply after the flush proves the actor entered processing.
             release.send(Ok(())).unwrap();
-            drop(reporter.subscribe_databases().await);
+            let reader = reporter.subscribe_databases().await;
+            assert_eq!(reader.read().await.unwrap().applied, 3);
             assert_eq!(
                 marshal.mailbox.get_processed().await,
                 Some(Processed::Block(Height::new(3)))
@@ -1122,7 +1215,7 @@ mod tests {
                 true,
             )
             .await;
-            let (harness, _mailbox, mut syncer_receiver, _completion) =
+            let (harness, _mailbox, mut syncer_receiver, completion) =
                 TestHarness::new_syncing(context.child("harness"), marshal).await;
 
             let (acknowledgement, mut waiter) = Exact::handle();
@@ -1136,9 +1229,12 @@ mod tests {
             };
             assert!(poll!(&mut waiter).is_pending());
             assert!(
-                response
-                    .send(Some(artifact(anchor(7, 9), TestDb::default())))
-                    .is_ok(),
+                completion
+                    .send(artifact(anchor(7, 9), TestDb::default()))
+                    .is_ok()
+            );
+            assert!(
+                response.send(syncer::UpdateOutcome::SyncCompleted).is_ok(),
                 "target update must still await its response",
             );
             drop(update);
