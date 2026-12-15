@@ -669,10 +669,9 @@ macro_rules! impl_certificate_individual {
         where
             R: rand_core::CryptoRng,
             D: $crate::Digest,
-            Self::Subject<'a, D>: Copy,
         {
             $crate::certificate::bisect(certificates, |range| {
-                let range = commonware_utils::iter::NonEmpty::try_new(range.iter().copied())
+                let range = commonware_utils::iter::NonEmpty::try_new(range.iter().cloned())
                     .expect("bisection ranges are non-empty");
                 self.generic
                     .verify_certificates_batch::<Self, _, _, _>(rng, range, strategy)

@@ -61,7 +61,12 @@
 //! A certificate of another variant is not valid in the scope.
 
 use commonware_utils::sync::RwLock;
-use std::{collections::BTreeMap, fmt::Debug, sync::Arc};
+use std::{
+    borrow::Borrow,
+    collections::{BTreeMap, btree_map::Entry},
+    fmt::Debug,
+    sync::Arc,
+};
 
 /// Re-exports used by [`crate::impl_certificate_indexed!`] so downstream crates need no extra
 /// imports.
@@ -121,11 +126,7 @@ impl<Sc, K> Default for Index<Sc, K> {
     }
 }
 
-impl<Sc, K> Index<Sc, K>
-where
-    Sc: Ord + Copy + Debug + Send + Sync + 'static,
-    K: Copy + Eq + Debug + Send + Sync + 'static,
-{
+impl<Sc, K> Index<Sc, K> {
     /// Returns an empty index that names no scope.
     pub fn new() -> Self {
         Self::default()
@@ -136,27 +137,42 @@ where
     /// # Panics
     ///
     /// Panics if `scope` is already assigned a different kind.
-    pub fn set(&self, scope: Sc, kind: K) {
-        let existing = *self.0.write().entry(scope).or_insert(kind);
-        assert_eq!(
-            existing, kind,
-            "index must not change the kind for scope {scope:?}"
-        );
+    pub fn set(&self, scope: Sc, kind: K)
+    where
+        Sc: Ord + Debug,
+        K: Eq + Debug,
+    {
+        match self.0.write().entry(scope) {
+            Entry::Occupied(entry) => assert_eq!(
+                entry.get(),
+                &kind,
+                "index must not change the kind for scope {:?}",
+                entry.key()
+            ),
+            Entry::Vacant(entry) => {
+                entry.insert(kind);
+            }
+        }
     }
 
     /// Returns the kind recorded for `scope`, or `None` if undecided.
-    pub fn get(&self, scope: Sc) -> Option<K> {
-        self.0.read().get(&scope).copied()
+    pub fn get(&self, scope: impl Borrow<Sc>) -> Option<K>
+    where
+        Sc: Ord,
+        K: Copy,
+    {
+        self.0.read().get(scope.borrow()).copied()
     }
 }
 
 /// Generates a flat, static-dispatch indexed certificate verifier in the current module.
 ///
-/// The first argument names the provider `Scope` type, followed by at least one
-/// `Variant => VerifierType` entry. The verifiers must agree on `Subject` and `Faults`. Their
-/// certificate codec configurations must implement [`ScopeCfg`](crate::certificate::ScopeCfg)
-/// for the chosen scope type. If every verifier also implements [`Roster`](crate::certificate::Roster)
-/// with the same `Name`, the generated verifier implements it too.
+/// The first argument is the provider's `Scope` type, which must implement `Ord` and `Debug`.
+/// At least one `Variant => VerifierType` entry follows. The verifiers must agree on
+/// `Subject` and `Faults`. Their certificate codec configurations must implement
+/// [`ScopeCfg`](crate::certificate::ScopeCfg) for the chosen scope type. If every verifier
+/// implements [`Roster`](crate::certificate::Roster) with the same `Name`, the generated
+/// verifier implements it too.
 ///
 /// Generates `Kind`, `Verifier`, `Certificate`, `Config`, and `Provider`. The configuration
 /// that selects an era by scope is named `Config::Select`, with trailing underscores
@@ -356,7 +372,7 @@ macro_rules! impl_certificate_indexed {
                     $(Self::$variant(cfg) => ::core::result::Result::Ok(Self::$variant(
                         <$crate::certificate::indexed::__private::CfgOf<$scheme> as $crate::certificate::indexed::__private::ScopeCfg<$scope>>::for_scope(cfg, scope)?,
                     )),)+
-                    Self::$selector(index, $($param),+) => match index.get(scope) {
+                    Self::$selector(index, $($param),+) => match index.get(&scope) {
                         $(::core::option::Option::Some(Kind::$variant) => {
                             ::core::result::Result::Ok(Self::$variant(
                                 <$crate::certificate::indexed::__private::CfgOf<$scheme> as $crate::certificate::indexed::__private::ScopeCfg<$scope>>::for_scope(
@@ -443,16 +459,15 @@ macro_rules! impl_certificate_indexed {
             where
                 R: $crate::certificate::indexed::__private::CryptoRng,
                 D: $crate::certificate::indexed::__private::Digest,
-                Self::Subject<'a, D>: ::core::marker::Copy,
             {
                 match &self.era {
                     $(Era::$variant(scheme) => {
                         // Collect the certificates of this era as native certificates.
                         let mut native = $crate::certificate::indexed::__private::Vec::with_capacity(certificates.len());
-                        for &(subject, certificate) in certificates {
+                        for (subject, certificate) in certificates {
                             #[allow(irrefutable_let_patterns)]
-                            if let Certificate::$variant(certificate) = certificate {
-                                native.push((subject, certificate));
+                            if let Certificate::$variant(certificate) = *certificate {
+                                native.push((::core::clone::Clone::clone(subject), certificate));
                             }
                         }
 
@@ -553,7 +568,7 @@ macro_rules! impl_certificate_indexed {
             fn scoped(&self, scope: $scope) -> ::core::option::Option<$crate::certificate::indexed::__private::Scoped<Self::Verifier>> {
                 #[allow(non_snake_case)]
                 let Self(index, $($param),+) = self;
-                ::core::option::Option::Some(match index.get(scope)? {
+                ::core::option::Option::Some(match index.get(&scope)? {
                     $(Kind::$variant => $crate::certificate::indexed::__private::wrap(
                         $param.scoped(scope)?,
                         |scoped| Verifier { era: Era::$variant(scoped) },
@@ -564,7 +579,7 @@ macro_rules! impl_certificate_indexed {
             fn verifier(&self, scope: $scope) -> ::core::option::Option<$crate::certificate::indexed::__private::Arc<Self::Verifier>> {
                 #[allow(non_snake_case)]
                 let Self(index, $($param),+) = self;
-                let era = match index.get(scope)? {
+                let era = match index.get(&scope)? {
                     $(Kind::$variant => Era::$variant(
                         $crate::certificate::indexed::__private::Scoped::full($param.verifier(scope)?),
                     ),)+
@@ -676,7 +691,7 @@ mod tests {
     use rstest::rstest;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Debug)]
     pub struct TestSubject<'a, D: Digest>(&'a D);
 
     impl<D: Digest> Subject for TestSubject<'_, D> {
@@ -815,7 +830,7 @@ mod tests {
             Vec<u8>,
             commonware_utils::N3f1
         );
-        crate::impl_certificate_indexed!(u64; Ed25519 => Scheme<PublicKey>);
+        crate::impl_certificate_indexed!(String; Ed25519 => Scheme<PublicKey>);
     }
 
     #[test]
@@ -828,26 +843,31 @@ mod tests {
             b"counted-ed",
             BiMap::from(committee.ed[0].participants().clone()),
         );
+
+        // The provider and decoder both select the era by an owned scope.
         let index = Index::new();
-        index.set(0, fixed::Kind::Ed25519);
-        let provider = fixed::Provider::new(index, ConstantProvider::<_, u64>::new(native));
-        let verifier = provider.scoped(0).unwrap();
-        let cert =
-            fixed::Certificate::decode_cfg(proof, &verifier.certificate_codec_config()).unwrap();
+        let scope = String::from("first");
+        index.set(scope.clone(), fixed::Kind::Ed25519);
+        let provider = fixed::Provider::new(index, ConstantProvider::<_, String>::new(native));
+        let verifier = provider.scoped(scope.clone()).unwrap();
+        let cfg = provider
+            .certificate_codec_config_unbounded()
+            .for_scope(scope)
+            .unwrap();
+        let cert = fixed::Certificate::decode_cfg(proof, &cfg).unwrap();
 
         // Both entry points must forward D even when the subject cannot determine it.
-        let subject = TestSubject(&digest);
         let other = Sha256::hash(&[b"other"]);
         assert!(verifier.verify_certificate::<_, Sha256Digest>(
             &mut test_rng(),
-            subject,
+            TestSubject(&digest),
             &cert,
             &Sequential
         ));
         assert_eq!(
             verifier.verify_certificates::<_, Sha256Digest>(
                 &mut test_rng(),
-                &[(subject, &cert), (TestSubject(&other), &cert)],
+                &[(TestSubject(&digest), &cert), (TestSubject(&other), &cert)],
                 &Sequential,
             ),
             [true, false]
@@ -861,7 +881,6 @@ mod tests {
         let provider = committee.provider();
         let cfg = provider.certificate_codec_config_unbounded();
         let digest = Sha256::hash(&[b"hello"]);
-        let subject = TestSubject(&digest);
         let ed_cert = committee.ed_certificate(&digest).encode();
         let bls_cert = committee.bls_certificate(&digest).encode();
 
@@ -871,9 +890,19 @@ mod tests {
             let decoded = counted::Certificate::decode_cfg(raw.clone(), &scoped_cfg).unwrap();
             assert_eq!(decoded.encode(), raw);
             let verifier = provider.scoped(scope).unwrap();
-            assert!(verifier.verify_certificate(&mut rng, subject, &decoded, &Sequential));
+            assert!(verifier.verify_certificate(
+                &mut rng,
+                TestSubject(&digest),
+                &decoded,
+                &Sequential
+            ));
             let wrong = provider.scoped(1 - scope).unwrap();
-            assert!(!wrong.verify_certificate(&mut rng, subject, &decoded, &Sequential));
+            assert!(!wrong.verify_certificate(
+                &mut rng,
+                TestSubject(&digest),
+                &decoded,
+                &Sequential
+            ));
         }
 
         assert!(cfg.for_scope(2u64).is_err());
@@ -965,10 +994,9 @@ mod tests {
 
         // Its scope still verifies the certificates of the era.
         let digest = Sha256::hash(&[b"hello"]);
-        let subject = TestSubject(&digest);
         let attestations: Vec<_> = ed_signers
             .iter()
-            .map(|signer| signer.sign::<Sha256Digest>(subject).unwrap())
+            .map(|signer| signer.sign::<Sha256Digest>(TestSubject(&digest)).unwrap())
             .collect();
         let certificate = ed_signers[0]
             .assemble(non_empty![@attestations], &Sequential)
@@ -976,7 +1004,7 @@ mod tests {
         let scoped = provider.scoped(0).unwrap();
         assert!(scoped.verify_certificate(
             &mut test_rng(),
-            subject,
+            TestSubject(&digest),
             &two_kind::Certificate::Ed25519(certificate),
             &Sequential,
         ));
@@ -1100,7 +1128,6 @@ mod tests {
         where
             R: CryptoRng,
             D: Digest,
-            Self::Subject<'a, D>: Copy,
         {
             self.calls.batch.fetch_add(1, Ordering::Relaxed);
             let mut results = self.inner.verify_certificates(rng, certificates, strategy);
