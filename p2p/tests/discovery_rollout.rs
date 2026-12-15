@@ -72,7 +72,7 @@ use commonware_runtime::{
 };
 use commonware_stream::{Admission, Entry as _, SakeCups, Upgrader};
 use commonware_utils::{
-    NZDuration, NZU32, NZUsize,
+    NZDuration, NZU32, NZUsize, NonEmptyBytes,
     ordered::{Map, Set},
     sync::Mutex,
 };
@@ -227,7 +227,12 @@ where
         self.recorded.inner.identity().max_signature_size()
     }
 
-    fn sign(&self, suite: &U::Suite, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
+    fn sign(
+        &self,
+        suite: &U::Suite,
+        namespace: NonEmptyBytes<'_>,
+        message: &[u8],
+    ) -> Option<IoBuf> {
         self.recorded
             .inner
             .identity()
@@ -238,7 +243,7 @@ where
         &self,
         name: &U::Name,
         suite: &U::Suite,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
@@ -265,7 +270,7 @@ where
     fn verify_keyed(
         &self,
         name: &U::Name,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {

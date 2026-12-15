@@ -36,6 +36,7 @@ where
     pub handshake: U,
 
     /// Namespace prefix for connection authentication and signed address records.
+    /// The prefix may be empty. Discovery appends a distinct suffix for each use.
     pub namespace: Vec<u8>,
 
     /// Address to listen on.

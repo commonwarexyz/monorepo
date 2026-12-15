@@ -936,7 +936,7 @@ mod tests {
         sake::{Identity, Sake, X25519},
     };
     use commonware_utils::{
-        NZUsize, SystemTimeExt, TryCollect,
+        NZUsize, NonEmptyBytes, SystemTimeExt, TryCollect,
         bitmap::BitMap,
         hostname,
         ordered::{Map, Set as OrderedSet},
@@ -3440,11 +3440,11 @@ mod tests {
             <Signature as FixedSize>::SIZE
         }
 
-        fn sign(&self, _: &u8, _: &[u8], _: &[u8]) -> Option<IoBuf> {
+        fn sign(&self, _: &u8, _: NonEmptyBytes<'_>, _: &[u8]) -> Option<IoBuf> {
             None
         }
 
-        fn verify(&self, _: &PublicKey, _: &u8, _: &[u8], _: &[u8], _: &[u8]) -> bool {
+        fn verify(&self, _: &PublicKey, _: &u8, _: NonEmptyBytes<'_>, _: &[u8], _: &[u8]) -> bool {
             false
         }
 
@@ -3456,7 +3456,7 @@ mod tests {
             None
         }
 
-        fn verify_keyed(&self, _: &PublicKey, _: &[u8], _: &[u8], _: &[u8]) -> bool {
+        fn verify_keyed(&self, _: &PublicKey, _: NonEmptyBytes<'_>, _: &[u8], _: &[u8]) -> bool {
             false
         }
     }
@@ -3783,10 +3783,10 @@ mod tests {
             <Signature as FixedSize>::SIZE
         }
 
-        fn sign(&self, suite: &u8, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
+        fn sign(&self, suite: &u8, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
             self.scheme(suite)?;
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let signature = PrivateKey::from_seed(u64::from(*suite)).sign(namespace, message);
+            let signature = PrivateKey::from_seed(u64::from(*suite)).sign(namespace.get(), message);
             Some(signature.encode().into())
         }
 
@@ -3794,7 +3794,7 @@ mod tests {
             &self,
             _: &PublicKey,
             suite: &u8,
-            namespace: &[u8],
+            namespace: NonEmptyBytes<'_>,
             message: &[u8],
             signature: &[u8],
         ) -> bool {
@@ -3803,7 +3803,7 @@ mod tests {
             }
             let key = PrivateKey::from_seed(u64::from(*suite)).public_key();
             Signature::decode(Copying(signature))
-                .is_ok_and(|signature| key.verify(namespace, message, &signature))
+                .is_ok_and(|signature| key.verify(namespace.get(), message, &signature))
         }
 
         fn scheme(&self, suite: &u8) -> Option<u8> {
@@ -3814,7 +3814,7 @@ mod tests {
             None
         }
 
-        fn verify_keyed(&self, _: &PublicKey, _: &[u8], _: &[u8], _: &[u8]) -> bool {
+        fn verify_keyed(&self, _: &PublicKey, _: NonEmptyBytes<'_>, _: &[u8], _: &[u8]) -> bool {
             false
         }
     }
@@ -3862,7 +3862,7 @@ mod tests {
                 keys.verify(
                     &info.name,
                     &suite,
-                    &types::named_namespace(NAMESPACE),
+                    NonEmptyBytes::new(&types::named_namespace(NAMESPACE)).unwrap(),
                     msg.as_ref(),
                     info.signature.as_ref(),
                 )
@@ -3920,10 +3920,17 @@ mod tests {
             fn max_signature_size(&self) -> usize {
                 <Signature as FixedSize>::SIZE
             }
-            fn sign(&self, _: &u8, _: &[u8], _: &[u8]) -> Option<IoBuf> {
+            fn sign(&self, _: &u8, _: NonEmptyBytes<'_>, _: &[u8]) -> Option<IoBuf> {
                 None
             }
-            fn verify(&self, _: &PublicKey, _: &u8, _: &[u8], _: &[u8], _: &[u8]) -> bool {
+            fn verify(
+                &self,
+                _: &PublicKey,
+                _: &u8,
+                _: NonEmptyBytes<'_>,
+                _: &[u8],
+                _: &[u8],
+            ) -> bool {
                 false
             }
             fn scheme(&self, suite: &u8) -> Option<u8> {
@@ -3932,7 +3939,13 @@ mod tests {
             fn keyed_signature_size(&self) -> Option<usize> {
                 None
             }
-            fn verify_keyed(&self, _: &PublicKey, _: &[u8], _: &[u8], _: &[u8]) -> bool {
+            fn verify_keyed(
+                &self,
+                _: &PublicKey,
+                _: NonEmptyBytes<'_>,
+                _: &[u8],
+                _: &[u8],
+            ) -> bool {
                 false
             }
         }

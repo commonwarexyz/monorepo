@@ -9,7 +9,7 @@
 use commonware_p2p::authenticated::discovery::{self, Records};
 use commonware_runtime::{Clock, IoBuf, IoBufs, Sink, Stream};
 use commonware_stream::{Admission, Sender as StreamSender, Upgrader};
-use commonware_utils::sync::Mutex;
+use commonware_utils::{NonEmptyBytes, sync::Mutex};
 use rand_core::CryptoRng;
 use std::{
     future::Future,
@@ -394,7 +394,7 @@ where
         self.inner.identity().max_signature_size()
     }
 
-    fn sign(&self, own: &U::Suite, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
+    fn sign(&self, own: &U::Suite, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
         let signature = self.inner.identity().sign(own, namespace, message);
         self.journal.lock().push(Event::Signed {
             local: self.inner.name(),
@@ -408,7 +408,7 @@ where
         &self,
         name: &U::Name,
         suite: &U::Suite,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
@@ -436,7 +436,7 @@ where
     fn verify_keyed(
         &self,
         name: &U::Name,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {

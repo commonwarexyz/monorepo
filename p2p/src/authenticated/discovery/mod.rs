@@ -638,7 +638,7 @@ pub trait Records<N: Array, S>: Send + Sync + 'static {
     /// `own` is a suite that peers hold for the local node: the one a peer set registers for
     /// it, or the one a connection authenticated it under. Returns `None` if the local node
     /// does not hold that key.
-    fn sign(&self, own: &S, namespace: &[u8], message: &[u8]) -> Option<IoBuf>;
+    fn sign(&self, own: &S, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf>;
 
     /// Returns whether `signature` verifies `message` in `namespace` under the key `suite`
     /// gives the peer named `name`.
@@ -648,7 +648,7 @@ pub trait Records<N: Array, S>: Send + Sync + 'static {
         &self,
         name: &N,
         suite: &S,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool;
@@ -666,7 +666,13 @@ pub trait Records<N: Array, S>: Send + Sync + 'static {
     /// itself is.
     ///
     /// Returns `false` when peer names are not signing keys or `name` does not decode as one.
-    fn verify_keyed(&self, name: &N, namespace: &[u8], message: &[u8], signature: &[u8]) -> bool;
+    fn verify_keyed(
+        &self,
+        name: &N,
+        namespace: NonEmptyBytes<'_>,
+        message: &[u8],
+        signature: &[u8],
+    ) -> bool;
 }
 
 /// Provides the identity that authenticates this node's connections.
@@ -709,27 +715,29 @@ impl<H: HasIdentity, C> HasIdentity for Cups<H, C> {
 }
 
 /// CUPS selects record framing. The handshake suite selects the identity key.
-/// An empty namespace returns `None` for signing and `false` for verification.
 impl<N: Array> Records<N, SakeCupsSuite> for Identity<N> {
     fn max_signature_size(&self) -> usize {
         self.max_signature_size()
     }
 
-    fn sign(&self, own: &SakeCupsSuite, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
-        self.sign(own.handshake(), NonEmptyBytes::new(namespace)?, message)
+    fn sign(
+        &self,
+        own: &SakeCupsSuite,
+        namespace: NonEmptyBytes<'_>,
+        message: &[u8],
+    ) -> Option<IoBuf> {
+        self.sign(own.handshake(), namespace, message)
     }
 
     fn verify(
         &self,
         name: &N,
         suite: &SakeCupsSuite,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
-        NonEmptyBytes::new(namespace).is_some_and(|namespace| {
-            self.verify(name, suite.handshake(), namespace, message, signature)
-        })
+        self.verify(name, suite.handshake(), namespace, message, signature)
     }
 
     fn scheme(&self, suite: &SakeCupsSuite) -> Option<u8> {
@@ -740,9 +748,14 @@ impl<N: Array> Records<N, SakeCupsSuite> for Identity<N> {
         self.keyed_signature_size()
     }
 
-    fn verify_keyed(&self, name: &N, namespace: &[u8], message: &[u8], signature: &[u8]) -> bool {
-        NonEmptyBytes::new(namespace)
-            .is_some_and(|namespace| self.verify_keyed(name, namespace, message, signature))
+    fn verify_keyed(
+        &self,
+        name: &N,
+        namespace: NonEmptyBytes<'_>,
+        message: &[u8],
+        signature: &[u8],
+    ) -> bool {
+        self.verify_keyed(name, namespace, message, signature)
     }
 }
 
@@ -3199,7 +3212,7 @@ mod tests {
         });
     }
 
-    const GOSSIP_NAMESPACE: &[u8] = b"gossip";
+    const GOSSIP_NAMESPACE: NonEmptyBytes<'_> = NonEmptyBytes!(b"gossip");
     const GOSSIP_MESSAGE: &[u8] = b"message";
 
     /// A keyed suite verifies under the name itself. A named suite verifies under the key
@@ -3245,17 +3258,16 @@ mod tests {
         assert!(!verify(&label, &other));
 
         // A handshake signature cannot verify as an address record signature.
-        let summary = Transcript::new(GOSSIP_NAMESPACE, Framing::V1).summarize();
+        let summary = Transcript::new(GOSSIP_NAMESPACE.get(), Framing::V1).summarize();
         let signature = summary.sign(&signer);
         assert!(summary.verify(&key, &signature));
         let signature = signature.encode();
         for suite in [&keyed, &labeled] {
-            assert!(Records::sign(&identity, suite, b"", summary.as_ref()).is_none());
             assert!(!Records::verify(
                 &identity,
                 &key,
                 suite,
-                b"",
+                GOSSIP_NAMESPACE,
                 summary.as_ref(),
                 &signature
             ));
@@ -3263,7 +3275,7 @@ mod tests {
         assert!(!Records::verify_keyed(
             &identity,
             &key,
-            b"",
+            GOSSIP_NAMESPACE,
             summary.as_ref(),
             &signature
         ));
@@ -3695,7 +3707,7 @@ mod tests {
             name: name.clone(),
             ingress: local_address(3000).into(),
             timestamp: 1_234,
-            namespace: GOSSIP_NAMESPACE.to_vec(),
+            namespace: GOSSIP_NAMESPACE.get().to_vec(),
             keys: Arc::new(stock.identity().clone()),
         }
         .sign(&suite)
@@ -3706,7 +3718,7 @@ mod tests {
             name,
             ingress: local_address(3000).into(),
             timestamp: 1_234,
-            namespace: GOSSIP_NAMESPACE.to_vec(),
+            namespace: GOSSIP_NAMESPACE.get().to_vec(),
             keys: Arc::new(multi.identity().clone()),
         }
         .sign(&suite)

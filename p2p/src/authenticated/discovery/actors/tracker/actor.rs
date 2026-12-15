@@ -401,7 +401,7 @@ mod tests {
     };
     use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
     use commonware_utils::{
-        NZUsize, SystemTimeExt,
+        NZUsize, NonEmptyBytes, SystemTimeExt,
         bitmap::BitMap,
         ordered::{Map, Set},
     };
@@ -603,7 +603,7 @@ mod tests {
             assert_eq!(tracker_info.ingress, cfg.myself.ingress);
             assert!(cfg.myself.keys.verify_keyed(
                 &tracker_info.name,
-                &ip_namespace,
+                NonEmptyBytes::new(&ip_namespace).unwrap(),
                 &(tracker_info.ingress.clone(), tracker_info.timestamp).encode(),
                 tracker_info.signature.0.as_ref(),
             ));

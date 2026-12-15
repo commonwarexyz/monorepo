@@ -345,10 +345,21 @@ mod tests {
         sake::{self, Identity, Sake},
     };
     use commonware_utils::{NZUsize, ordered::Set};
+    use rstest::rstest;
     use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 
-    #[test]
-    fn greeting_and_verifier_use_the_authenticated_identity_and_gossip_namespace() {
+    #[rstest]
+    #[case(
+        b"discovery-test",
+        b"discovery-test_TRACKER_IP",
+        b"discovery-test_STREAM"
+    )]
+    #[case(b"", b"_TRACKER_IP", b"_STREAM")]
+    fn greeting_and_verifier_use_the_authenticated_identity_and_gossip_namespace(
+        #[case] prefix: &'static [u8],
+        #[case] namespace: &'static [u8],
+        #[case] stream: &'static [u8],
+    ) {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
             // Register the legacy key first so the default key differs from the local name.
             let signer = PrivateKey::from_seed(0);
@@ -368,7 +379,7 @@ mod tests {
                 upgrader.keyed::<PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
             let cfg = Config::local(
                 upgrader,
-                b"discovery-test",
+                prefix,
                 address,
                 address,
                 Vec::new(),
@@ -382,7 +393,6 @@ mod tests {
             // The same record and key verify only in the discovery namespace.
             let ingress = Ingress::from(address);
             let message = (ingress, timestamp).encode();
-            let namespace = b"discovery-test_TRACKER_IP";
             let peer_info = |namespace: &[u8]| Info {
                 ingress: address.into(),
                 timestamp,
@@ -398,7 +408,7 @@ mod tests {
             assert!(matches!(
                 network
                     .info_verifier
-                    .validate_peers(&context, &[peer_info(b"discovery-test_STREAM")]),
+                    .validate_peers(&context, &[peer_info(stream)]),
                 Err(InfoError::InvalidSignature)
             ));
 

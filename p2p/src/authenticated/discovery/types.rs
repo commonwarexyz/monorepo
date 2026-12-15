@@ -12,12 +12,16 @@ use commonware_cryptography::Signer;
 #[cfg(test)]
 use commonware_cryptography::Verifier;
 use commonware_runtime::{BufMut, Clock, IoBuf};
-use commonware_utils::{Array, SystemTimeExt, sync::RwLock, union};
+use commonware_utils::{Array, NonEmptyBytes, SystemTimeExt, sync::RwLock, union};
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 use thiserror::Error;
 
 /// Suffix appended to the discovery IP namespace for named address records.
 const NAMED_SUFFIX: &[u8] = b"_NAMED";
+
+fn record_namespace(bytes: &[u8]) -> NonEmptyBytes<'_> {
+    NonEmptyBytes::new(bytes).expect("discovery appends a nonempty suffix to the namespace prefix")
+}
 
 /// Returns the signing namespace for named address records derived from `ip_namespace`.
 pub fn named_namespace(ip_namespace: &[u8]) -> Vec<u8> {
@@ -712,7 +716,11 @@ impl<N: Array, S: 'static> Myself<N, S> {
     /// Signs a legacy keyed [Info] with the key the own suite `suite` names.
     fn sign_keyed(&self, suite: &S) -> Option<Info<N>> {
         let message = (self.ingress.clone(), self.timestamp).encode();
-        let signature = RawSignature(self.keys.sign(suite, &self.namespace, &message)?);
+        let signature = RawSignature(self.keys.sign(
+            suite,
+            record_namespace(&self.namespace),
+            &message,
+        )?);
         Some(Info {
             ingress: self.ingress.clone(),
             timestamp: self.timestamp,
@@ -725,7 +733,9 @@ impl<N: Array, S: 'static> Myself<N, S> {
     fn sign_named(&self, suite: &S, scheme: u8) -> Option<NamedInfo<N>> {
         let namespace = named_namespace(&self.namespace);
         let message = NamedInfo::payload(&self.name, &self.ingress, self.timestamp, scheme);
-        let signature = self.keys.sign(suite, &namespace, message.as_ref())?;
+        let signature = self
+            .keys
+            .sign(suite, record_namespace(&namespace), message.as_ref())?;
         Some(NamedInfo {
             ingress: self.ingress.clone(),
             timestamp: self.timestamp,
@@ -794,15 +804,15 @@ impl<P: Signer, S> Records<P::PublicKey, S> for Keyed<P> {
         <P::Signature as FixedSize>::SIZE
     }
 
-    fn sign(&self, _: &S, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
-        Some(self.0.sign(namespace, message).encode().into())
+    fn sign(&self, _: &S, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
+        Some(self.0.sign(namespace.get(), message).encode().into())
     }
 
     fn verify(
         &self,
         name: &P::PublicKey,
         _: &S,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
@@ -820,12 +830,12 @@ impl<P: Signer, S> Records<P::PublicKey, S> for Keyed<P> {
     fn verify_keyed(
         &self,
         name: &P::PublicKey,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
         P::Signature::decode(Copying(signature))
-            .is_ok_and(|sig| name.verify(namespace, message, &sig))
+            .is_ok_and(|sig| name.verify(namespace.get(), message, &sig))
     }
 }
 
@@ -840,7 +850,7 @@ impl<P: Signer> Records<P::PublicKey, u8> for Parity<P> {
         <P::Signature as FixedSize>::SIZE
     }
 
-    fn sign(&self, suite: &u8, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
+    fn sign(&self, suite: &u8, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
         self.0.sign(suite, namespace, message)
     }
 
@@ -848,7 +858,7 @@ impl<P: Signer> Records<P::PublicKey, u8> for Parity<P> {
         &self,
         name: &P::PublicKey,
         suite: &u8,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
@@ -866,7 +876,7 @@ impl<P: Signer> Records<P::PublicKey, u8> for Parity<P> {
     fn verify_keyed(
         &self,
         name: &P::PublicKey,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
@@ -1022,6 +1032,7 @@ impl<U: Upgrader> InfoVerifier<U> {
             return Err(Error::Uncovered);
         }
 
+        let namespace = record_namespace(&self.named_namespace);
         let mut verified = Vec::new();
         for info in peers.named {
             self.check(clock, &info.name, info.timestamp)?;
@@ -1039,7 +1050,7 @@ impl<U: Upgrader> InfoVerifier<U> {
             if !self.identity.verify(
                 &info.name,
                 suite,
-                &self.named_namespace,
+                namespace,
                 message.as_ref(),
                 info.signature.as_ref(),
             ) {
@@ -1072,7 +1083,7 @@ impl<U: Upgrader> InfoVerifier<U> {
         let message = (info.ingress.clone(), info.timestamp).encode();
         if !self.identity.verify_keyed(
             &info.name,
-            &self.ip_namespace,
+            record_namespace(&self.ip_namespace),
             &message,
             info.signature.0.as_ref(),
         ) {
@@ -1099,7 +1110,7 @@ impl<U: Upgrader> InfoVerifier<U> {
         if !self.identity.verify(
             &info.name,
             suite,
-            &self.named_namespace,
+            record_namespace(&self.named_namespace),
             message.as_ref(),
             info.signature.as_ref(),
         ) {
@@ -1180,7 +1191,7 @@ mod tests {
         Records::verify_keyed(
             upgrader.identity(),
             &info.name,
-            NAMESPACE,
+            NonEmptyBytes!(NAMESPACE),
             &message,
             info.signature.0.as_ref(),
         )
