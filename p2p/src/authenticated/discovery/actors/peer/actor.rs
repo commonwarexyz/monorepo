@@ -24,7 +24,11 @@ use commonware_runtime::{
 use commonware_stream::{Receiver, Sender};
 use commonware_utils::{Array, Widen, time::SYSTEM_TIME_PRECISION};
 use rand_core::CryptoRng;
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tracing::debug;
 
 /// Gossip channel and its send counters for one connection.
@@ -163,9 +167,14 @@ where
         let received_named_peers = received.get_or_create_owned(&named_peers_label);
         let limited_named_peers = rate_limited.get_or_create_owned(&named_peers_label);
 
+        // A bootstrapper's greeting can guide refreshes after its key retires.
+        // Share its time only with the sender on this connection.
+        let peer_start = Arc::new(OnceLock::new());
+
         // Send/Receive messages from the peer
         let send_handler = self.context.child("sender").spawn({
             let peer = peer.clone();
+            let peer_start = peer_start.clone();
             let tracker = tracker.clone();
             move |context| async move {
                 // Send the greeting before queued messages while the receiver runs concurrently.
@@ -190,7 +199,7 @@ where
                     on_stopped => {},
                     _ = context.sleep_until(deadline) => {
                         // Get latest bitset from tracker (also used as ping)
-                        tracker.construct(peer.clone(), id);
+                        tracker.construct(peer.clone(), id, peer_start.get().copied());
 
                         // Reset ticker
                         deadline = context.current() + self.gossip_bit_vec_frequency;
@@ -221,7 +230,10 @@ where
                     max_signature_size: self.info_verifier.max_signature_size(),
                     keyed: self.info_verifier.keyed_signature_size(),
                 };
-                let mut greeting_received = false;
+
+                // Taking this handle on the first greeting keeps the per-frame
+                // greeting check local to the receiver.
+                let mut pending_greeting = Some(peer_start);
                 let mut first_bit_vec_received = false;
                 let mut first_peers_received = false;
                 loop {
@@ -239,11 +251,10 @@ where
                     match msg {
                         types::Payload::Greeting(info) => {
                             received_greeting.inc();
-                            if greeting_received {
+                            let Some(peer_start) = pending_greeting.take() else {
                                 debug!(?peer, "received duplicate greeting");
                                 return Err(Error::DuplicateGreeting);
-                            }
-                            greeting_received = true;
+                            };
 
                             // Verify the greeting is from the expected peer
                             if info.name != peer {
@@ -256,16 +267,16 @@ where
                                 .validate_keyed_greeting(&context, &info, &suite)
                                 .map_err(Error::Types)?;
 
-                            // Send greeting info to tracker
+                            // Publish the verified start time and send the record to the tracker.
+                            peer_start.get_or_init(|| info.timestamp);
                             tracker.keyed(vec![info]);
                         }
                         types::Payload::NamedGreeting(info) => {
                             received_greeting.inc();
-                            if greeting_received {
+                            let Some(peer_start) = pending_greeting.take() else {
                                 debug!(?peer, "received duplicate greeting");
                                 return Err(Error::DuplicateGreeting);
-                            }
-                            greeting_received = true;
+                            };
 
                             // Verify the greeting is from the expected peer
                             if info.name != peer {
@@ -278,10 +289,11 @@ where
                                 .validate_named_greeting(&context, &info, &suite)
                                 .map_err(Error::Types)?;
 
-                            // Send greeting info to tracker
+                            // Publish the verified start time and send the record to the tracker.
+                            peer_start.get_or_init(|| info.timestamp);
                             tracker.peers(vec![(types::Signed::Named(info), suite.clone())]);
                         }
-                        _ if !greeting_received => {
+                        _ if pending_greeting.is_some() => {
                             debug!(?peer, "expected greeting as first message");
                             return Err(Error::MissingGreeting);
                         }
@@ -371,7 +383,6 @@ mod tests {
     use rstest::rstest;
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
-        sync::Arc,
         time::Duration,
     };
 
@@ -1510,6 +1521,70 @@ mod tests {
             index,
             bits: BitMap::zeroes(1),
         }
+    }
+
+    /// Only the greeting supplies the startup time sent with gossip requests.
+    #[rstest]
+    #[case::keyed(false)]
+    #[case::named(true)]
+    fn test_gossip_uses_the_start_time_from_the_greeting(#[case] named: bool) {
+        deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
+            // Let the first request go out before the remote sends its greeting.
+            let signer = PrivateKey::from_seed(1);
+            let name = signer.public_key();
+            let local = PrivateKey::from_seed(2);
+            let suite = |key| {
+                if named {
+                    SakeCupsSuite::named(key, sake::X25519, 1, cups::Version::V1)
+                } else {
+                    keyed_suite()
+                }
+            };
+            let (mut remote, connection) = connect(
+                &context,
+                name.clone(),
+                signer.clone(),
+                local.clone(),
+                suite(local.public_key()),
+                suite(name.clone()),
+            )
+            .await;
+            let (_actor, _, mut tracker, _handle) = start(
+                &context,
+                local,
+                name.clone(),
+                suite(name.clone()),
+                connection,
+            );
+            assert!(matches!(
+                tracker.recv().await,
+                Some(tracker::Message::Construct {
+                    peer_start: None,
+                    ..
+                })
+            ));
+
+            // The remote's greeting and a later gossip record name the same key.
+            context.sleep(Duration::from_secs(1)).await;
+            let start = context.current().epoch_millis();
+            let greeting = if named {
+                types::Payload::NamedGreeting(named_record(&context, name.clone(), &signer, 1))
+            } else {
+                types::Payload::Greeting(record(&context, name.clone(), &signer))
+            };
+            send(&mut remote, greeting).await;
+            let _ = filed(&mut tracker).await;
+            context.sleep(Duration::from_secs(1)).await;
+            let later = record(&context, name, &signer);
+            send(&mut remote, types::Payload::Peers(vec![later.clone()])).await;
+            assert_keyed(&keyed(&mut tracker).await, &later);
+
+            // The next request must still carry the greeting time.
+            let Some(tracker::Message::Construct { peer_start, .. }) = tracker.recv().await else {
+                panic!("expected a gossip request");
+            };
+            assert_eq!(peer_start, Some(start));
+        });
     }
 
     /// Checks that a named connection accepts a `NamedGreeting` signed by the connection suite's

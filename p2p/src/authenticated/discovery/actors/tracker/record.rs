@@ -56,10 +56,6 @@ pub struct Record<N: Array, S> {
     /// until its replacement is installed ([Self::refresh]).
     fallback: Option<S>,
 
-    /// While a bootstrapper link survives eviction, ask its owner to refresh records
-    /// older than this startup time. This has no effect on admission or dialing.
-    refresh_before: u64,
-
     /// The connections with the peer and the order it is dialed in.
     dialing: Dialing<S>,
 
@@ -80,7 +76,6 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
             address: Address::Unknown,
             suites: Vec::new(),
             fallback: None,
-            refresh_before: 0,
             records: Vec::new(),
             dialing: Dialing::new(),
             primary_sets: 0,
@@ -95,7 +90,6 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
             address: Address::Myself,
             suites: Vec::new(),
             fallback: None,
-            refresh_before: 0,
             records: Vec::new(),
             dialing: Dialing::new(),
             primary_sets: 0,
@@ -113,19 +107,10 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
             records: Vec::new(),
             suites: Vec::new(),
             fallback: Some(suite),
-            refresh_before: 0,
             dialing: Dialing::new(),
             primary_sets: 0,
             secondary_sets: 0,
             persistent: true,
-        }
-    }
-
-    /// A bootstrapper's greeting may arrive after its suite retires. Its signed startup
-    /// time still tells us which records to refresh over this link.
-    pub fn observe_start(&mut self, timestamp: u64, signed_by: impl Fn(&S) -> bool) {
-        if self.fallback.is_some() && self.dialing.connected_suites().any(signed_by) {
-            self.refresh_before = self.refresh_before.max(timestamp);
         }
     }
 
@@ -409,11 +394,7 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
 
     /// Releases reservation `id` ([Dialing::release]).
     pub fn release(&mut self, id: u64) -> bool {
-        let released = self.dialing.release(id);
-        if self.status() != Status::Active {
-            self.refresh_before = 0;
-        }
-        released
+        self.dialing.release(id)
     }
 
     /// Returns which connection reservation `id` holds ([Dialing::slot]).
@@ -548,12 +529,18 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
             .map(|(_, info)| info.clone())
     }
 
-    /// Whether to ask the owner for a newer record on the current link.
-    pub fn outdated(&self, suite: &S) -> bool {
+    /// A bootstrapper link can outlive its suite. On that link its greeting can
+    /// reveal a newer startup time than any record under an accepted suite.
+    pub fn outdated(&self, suite: &S, peer_start: Option<u64>) -> bool {
         let Some(latest) = self.discovered() else {
             return false;
         };
-        let timestamp = latest.timestamp().max(self.refresh_before);
+        let mut timestamp = latest.timestamp();
+        if self.fallback.is_some()
+            && let Some(start) = peer_start
+        {
+            timestamp = timestamp.max(start);
+        }
         self.records
             .iter()
             .any(|(held, info)| held == suite && info.timestamp() < timestamp)

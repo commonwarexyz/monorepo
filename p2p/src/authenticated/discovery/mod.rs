@@ -289,7 +289,8 @@
 //!
 //! In a `BitVec` sent to P, the relay clears P's bit if the record for that set is older than
 //! the newest record it holds for P under any accepted suite. On a bootstrapper link, the
-//! relay also uses the startup time signed by the link's key, even after that key retires.
+//! relay also uses the startup time from P's verified greeting on that link, even after
+//! its key retires. A forwarded record cannot set this time, and it expires with the link.
 //! Only P receives this request. P can answer while it tracks the set and holds the key.
 //! The relay keeps sharing the record it has until a newer one arrives.
 //!

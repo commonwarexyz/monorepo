@@ -731,16 +731,6 @@ impl<S: Clone + PartialEq> Dialing<S> {
         self.sessions.status()
     }
 
-    /// A connected replacement can exchange greetings before the old session closes.
-    pub fn connected_suites(&self) -> impl Iterator<Item = &S> {
-        self.sessions
-            .session
-            .iter()
-            .chain(&self.sessions.replacement)
-            .filter(|session| session.connected)
-            .map(|session| &session.pair.peer)
-    }
-
     /// Return the pair to dial the peer under next, or `None` if no candidate may be dialed.
     ///
     /// A peer without a connection is dialed under any candidate. A peer with a connection is

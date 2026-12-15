@@ -284,7 +284,6 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
             let Some(record) = self.peers.get_mut(&peer) else {
                 continue;
             };
-            record.observe_start(info.timestamp(), |active| *active == suite);
             if !record.update(suite, info) {
                 continue;
             }
@@ -311,7 +310,6 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
 
             // The suites give the peer one key, so the one signature is a record under each.
             let keys = &self.myself.keys;
-            record.observe_start(info.timestamp, |active| keys.scheme(active).is_none());
             let mut updated = false;
             for suite in record.suites() {
                 if keys.scheme(&suite).is_some() {
@@ -562,21 +560,25 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
     }
 
     /// Returns the bit vector to send to `peer` for a random tracked set.
-    pub fn get_random_bit_vec(&mut self, peer: &N) -> Option<types::BitVec> {
+    pub fn get_random_bit_vec(
+        &mut self,
+        peer: &N,
+        peer_start: Option<u64>,
+    ) -> Option<types::BitVec> {
         let (&index, _) = self.peer_sets.iter().choose(&mut self.context)?;
-        Some(self.bit_vec(index, peer))
+        Some(self.bit_vec(index, peer, peer_start))
     }
 
     /// Only the peer itself can sign a fresh record. Clear its bit in the copy sent to it
     /// so that other peers keep seeing the record as known.
-    fn bit_vec(&self, index: u64, peer: &N) -> types::BitVec {
+    fn bit_vec(&self, index: u64, peer: &N, peer_start: Option<u64>) -> types::BitVec {
         let primary = &self.peer_sets[&index].primary;
         let mut bits = primary.knowledge();
         if let Some(position) = primary.position(peer)
             && self
                 .peers
                 .get(peer)
-                .is_some_and(|record| record.outdated(primary.suite(position)))
+                .is_some_and(|record| record.outdated(primary.suite(position), peer_start))
         {
             bits.set(position as u64, false);
         }
@@ -4351,7 +4353,7 @@ mod tests {
 
             // The relay asks the owner even before the lagging node requests a record.
             assert!(knows(&relay, 0, &peer));
-            let sent = relay.bit_vec(0, &peer);
+            let sent = relay.bit_vec(0, &peer, None);
             assert!(!bit(&relay, &sent, &peer));
 
             // The lagging node refuses the relay's first answer because it already knows Y.
@@ -4370,7 +4372,7 @@ mod tests {
             let fresh = owner.infos(&sent).unwrap().pop().unwrap();
             assert_eq!(fresh.timestamp(), 300);
             relay.update_peers(vec![(fresh, 1)]);
-            assert!(bit(&relay, &relay.bit_vec(0, &peer), &peer));
+            assert!(bit(&relay, &relay.bit_vec(0, &peer, None), &peer));
 
             // The same request now returns X at 300 under the old key.
             let refreshed = relay.infos(&request).unwrap().pop().unwrap();
@@ -4437,11 +4439,17 @@ mod tests {
             } else {
                 None
             };
+            let greeting = if old == 1 {
+                owner.greeting(&old).unwrap()
+            } else {
+                Signed::Keyed(create_info(&PrivateKey::from_seed(1), y, 200))
+            };
+            let mut peer_start = None;
             let mut greet = |relay: &mut Directory<_, _, u8>| {
-                if old == 1 {
-                    relay.update_peers(vec![(owner.greeting(&old).unwrap(), old)]);
-                } else {
-                    relay.update_keyed(vec![create_info(&PrivateKey::from_seed(1), y, 200)]);
+                peer_start = Some(greeting.timestamp());
+                match greeting.clone() {
+                    Signed::Keyed(info) => relay.update_keyed(vec![info]),
+                    info @ Signed::Named(_) => relay.update_peers(vec![(info, old)]),
                 }
             };
             if !delayed {
@@ -4462,12 +4470,13 @@ mod tests {
             assert!(relay.track(1, set()).unwrap().is_empty());
             relay.update_peers(vec![(replay, 11)]);
             if delayed {
+                assert!(bit(&relay, &relay.bit_vec(1, &peer, None), &peer));
                 greet(&mut relay);
             }
             context.sleep(Duration::from_secs(1)).await;
             assert_eq!(dialed(&mut relay, &peer), (x.into(), 11));
             assert!(knows(&relay, 1, &peer));
-            let sent = relay.bit_vec(1, &peer);
+            let sent = relay.bit_vec(1, &peer, peer_start);
             assert!(!bit(&relay, &sent, &peer));
 
             // Once the owner learns the set, its reply ends the refresh on the old link.
@@ -4475,7 +4484,13 @@ mod tests {
             let fresh = owner.infos(&sent).unwrap().pop().unwrap();
             assert_eq!(fresh.timestamp(), 200);
             relay.update_peers(vec![(fresh, 11)]);
-            assert!(bit(&relay, &relay.bit_vec(1, &peer), &peer));
+            assert!(bit(&relay, &relay.bit_vec(1, &peer, peer_start), &peer));
+
+            // A relay can forward a later record signed by the retired legacy key.
+            // It must not make the owner send its current record again.
+            relay.update_keyed(vec![create_info(&PrivateKey::from_seed(1), x, 300)]);
+            let sent = relay.bit_vec(1, &peer, peer_start);
+            assert!(owner.infos(&sent).unwrap().is_empty());
 
             // A disconnect leaves the new key and the refreshed address in place.
             relay.release(link.metadata().clone(), link.id());
@@ -4520,7 +4535,7 @@ mod tests {
                 (0, first.is_some(), expected[0]),
                 (1, second.is_some(), expected[1]),
             ] {
-                let sent = directory.bit_vec(index, &peer);
+                let sent = directory.bit_vec(index, &peer, second.map(|(_, time)| time));
                 assert_eq!(bit(&directory, &sent, &peer), expected);
                 assert_eq!(
                     bit(&directory, &sent, &other),
@@ -4528,7 +4543,7 @@ mod tests {
                 );
                 assert_eq!(knows(&directory, index, &peer), known);
                 assert_eq!(
-                    directory.bit_vec(index, &other).bits,
+                    directory.bit_vec(index, &other, None).bits,
                     directory.peer_sets[&index].primary.knowledge()
                 );
             }
@@ -4554,9 +4569,9 @@ mod tests {
                     suite,
                 )]);
             }
-            assert!(directory.peers[&peer].outdated(&1));
+            assert!(directory.peers[&peer].outdated(&1, None));
             assert_eq!(
-                directory.bit_vec(0, &peer).bits,
+                directory.bit_vec(0, &peer, None).bits,
                 directory.peer_sets[&0].primary.knowledge()
             );
         });

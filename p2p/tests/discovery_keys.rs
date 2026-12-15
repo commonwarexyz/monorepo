@@ -1697,6 +1697,54 @@ fn bootstrapper_link_moves_without_a_gap_when_a_set_names_another_key() {
     });
 }
 
+/// The new holder of a bootstrapper name started first. Its signed startup time is
+/// earlier than the old holder's, even after it takes over the connection.
+#[test_traced]
+fn bootstrapper_replacement_stops_refreshing_a_current_record() {
+    run(34, |context| async move {
+        let (old, new) = (B, C);
+        let mut net = Net::new(
+            context.child("net"),
+            vec![
+                labeled(120, &[10]),
+                labeled(121, &[20]),
+                labeled(121, &[21]),
+            ],
+        );
+
+        // The replacement knows how to reach A, but A only accepts the old key.
+        net.start(new, &[(A, x(10))], 1);
+        context.sleep(Duration::from_secs(1)).await;
+        net.start(old, &[], 1);
+        net.start(A, &[(old, x(20))], 1);
+        net.track_all(&[A, old], 0, Entry::X(1), &[(old, 20)], &[(A, 10)]);
+        net.linked(A, old, &x(10), &x(20)).await;
+        net.wait("A must verify the old greeting", || {
+            net.verified(0, A, old, &x(20)).is_some()
+        })
+        .await;
+
+        // The replacement dials A under the new key before the old link closes.
+        let since = net.mark();
+        net.track_all(&[A, new], 1, Entry::X(1), &[(new, 21)], &[(A, 10)]);
+        net.linked(A, new, &x(10), &x(21)).await;
+        net.never_down(since, A, new);
+        net.wait("A must verify the replacement's greeting", || {
+            net.verified(since, A, new, &x(21)).is_some()
+        })
+        .await;
+
+        // Let the first exchange finish, then watch several rounds of gossip.
+        context.sleep(Duration::from_secs(2)).await;
+        let since = net.mark();
+        let vectors = || net.counter(new, r#"message="bit_vec""#, A);
+        let before = vectors();
+        net.wait("gossip must continue", || vectors() >= before + 6)
+            .await;
+        assert!(net.verified(since, A, new, &x(21)).is_none());
+    });
+}
+
 /// A key that a peer has left stops deciding where the peer is dialed once its suite is evicted.
 /// Node P holds k0 and k1 and starts first. A second node runs under P's name with k0 alone, at
 /// another address, as whoever else holds P's old key does. It starts later, so its record

@@ -96,6 +96,9 @@ pub enum Message<N: Array, S> {
 
         /// The reservation of the connection that asks.
         id: u64,
+
+        /// Startup time from this connection's verified greeting, if it has arrived.
+        peer_start: Option<u64>,
     },
 
     /// Notify the tracker that a [types::Payload::BitVec] message has been received from a peer.
@@ -245,8 +248,12 @@ impl<N: Array, S: Suite> Mailbox<N, S> {
     }
 
     /// Send a `Construct` message to the tracker.
-    pub(crate) fn construct(&self, name: N, id: u64) -> Feedback {
-        self.0.enqueue(Message::Construct { name, id })
+    pub(crate) fn construct(&self, name: N, id: u64, peer_start: Option<u64>) -> Feedback {
+        self.0.enqueue(Message::Construct {
+            name,
+            id,
+            peer_start,
+        })
     }
 
     /// Send a `BitVec` message to the tracker.
