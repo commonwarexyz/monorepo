@@ -22,7 +22,7 @@ use crate::{
             },
         },
         mocks::{
-            Committee, Ed25519, Fixture, RecordingReporter,
+            Committee, Ed25519, Fixture, FnDsa, RecordingReporter,
             cluster::{
                 BOUNDED_QUOTA, Cluster, ClusterOptions, LaunchSpec, link_all, start_network,
             },
@@ -34,6 +34,7 @@ use crate::{
 use bytes::Bytes;
 use commonware_codec::Encode as _;
 use commonware_cryptography::{Digestible as _, Sha256, Signer as _, ed25519};
+use commonware_cryptography_fn_dsa::FnDsa512;
 use commonware_p2p::simulated::{Link, Oracle};
 use commonware_parallel::Sequential;
 use commonware_resolver::p2p::{self, Producer};
@@ -45,8 +46,12 @@ use commonware_utils::{
 };
 use std::{sync::Arc, time::Duration};
 
+mod bootstrap;
+
 const TIMEOUT: Duration = Duration::from_secs(15);
 const OFFLINE: usize = 5;
+
+type PostQuantum = FnDsa<FnDsa512>;
 
 fn roster<N: Fixture>(epoch: u64) -> Committee<N> {
     let mut c = payment_committee::<N>(epoch, 1);
@@ -88,13 +93,13 @@ async fn stop<N: Fixture>(cluster: &mut Cluster<N>, nodes: &[usize]) {
 
 // The live old committee publishes the stream to its archive. The successor
 // actually votes on the ending. No proof is passed to the returning validator.
-async fn advance<N: Fixture>(
+async fn advance<C: Fixture, N: Fixture>(
     context: Context,
     archive: &Archive,
-    old: Committee<S>,
+    old: Committee<C>,
     mut next: Committee<N>,
     returning: &ed25519::PublicKey,
-) -> (Harness, Committee<N>, Vec<Delivery<D>>) {
+) -> (Harness<C>, Committee<N>, Vec<Delivery<D>>) {
     assert!(
         old.identities
             .iter()
@@ -108,7 +113,8 @@ async fn advance<N: Fixture>(
     .await;
     segment.start(0).await;
     let mut mailbox = segment.mailbox(0);
-    let mut active = cluster(&context.child("active"), &old).await;
+    let active_context = context.child("active");
+    let mut active = cluster(&active_context, &old).await;
     let reporter = RecordingReporter::default();
     active
         .launch(LaunchSpec::new(0).reporter(reporter.clone()))
@@ -166,7 +172,8 @@ async fn advance<N: Fixture>(
         )
         .unwrap();
     configure(&mut next, opening.clone());
-    let mut incoming = cluster(&context.child("opening"), &next).await;
+    let opening_context = context.child("opening");
+    let mut incoming = cluster(&opening_context, &next).await;
     let voters = incoming
         .all_nodes()
         .into_iter()
@@ -316,11 +323,11 @@ async fn network(
 
 // Everything here can be reconstructed from the last adopted protocol, the
 // next public roster, and durable state. In particular, no selection is an input.
-async fn open_link<N: Fixture>(
+async fn open_link<C: Fixture, N: Fixture>(
     mut context: Context,
     (client, resolver): &mut Endpoint,
-    mailbox: &mut TestMailbox,
-    old: &Committee<S>,
+    mailbox: &mut TestMailbox<C>,
+    old: &Committee<C>,
     next: &Committee<N>,
     participation: PriorParticipation,
 ) -> (Epochs<Sha256>, Handoff<Context, D>) {
@@ -360,12 +367,12 @@ async fn open_link<N: Fixture>(
     (index, link)
 }
 
-async fn replay<N: Fixture>(
+async fn replay<C: Fixture, N: Fixture>(
     context: Context,
     endpoint: &mut Endpoint,
     archive: &Archive,
-    segment: &mut Harness,
-    old: Committee<S>,
+    segment: &mut Harness<C>,
+    old: Committee<C>,
     mut next: Committee<N>,
     returning: &ed25519::PublicKey,
 ) -> (Committee<N>, Arc<Candidate<D>>, Vec<Delivery<D>>) {
@@ -439,7 +446,7 @@ async fn replay<N: Fixture>(
 }
 
 #[test]
-fn offline_validator_pulls_three_disjoint_rotations_and_rejoins_after_a_suite_change() {
+fn offline_validator_catches_up_across_bls_fn_dsa_bls_and_ed25519() {
     runner(800).start(|context| async move {
         let old = roster::<S>(8);
         let returning = old.identities[OFFLINE].clone();
@@ -450,15 +457,15 @@ fn offline_validator_pulls_three_disjoint_rotations_and_rejoins_after_a_suite_ch
         let template = last.config.clone();
         configure(&mut last, template);
         let archive = Archive::new(NZUsize!(3));
-        let (e8, online9, first) = Box::pin(advance(
+        let (mut e8, online9, first) = Box::pin(advance(
             context.child("eight"),
             &archive,
             old.clone(),
-            roster::<S>(9),
+            roster::<PostQuantum>(9),
             &returning,
         ))
         .await;
-        let (e9, online10, second) = Box::pin(advance(
+        let (mut e9, online10, second) = Box::pin(advance(
             context.child("nine"),
             &archive,
             online9,
@@ -476,49 +483,74 @@ fn offline_validator_pulls_three_disjoint_rotations_and_rejoins_after_a_suite_ch
         .await;
         let ([_server, _faulty, mut endpoint], _) =
             network(context.child("links"), archive.clone()).await;
-        let mut current = old.clone();
-        let mut transfer = None;
-        for (mut segment, expected) in [(e8, first), (e9, second)] {
-            let epoch = current.config.epoch();
-            let (next, ending, delivered) = Box::pin(replay(
-                context.child("pull").with_attribute("epoch", epoch.get()),
-                &mut endpoint,
-                &archive,
-                &mut segment,
-                current,
-                roster::<S>(epoch.next().get()),
-                &returning,
-            ))
-            .await;
-            assert_eq!(delivered, expected);
-            if epoch == Epoch::new(8) {
-                transfer = Some(
-                    seal_for::<_, Sha256, _>(
-                        context.child("seal"),
-                        SealConfig {
-                            prefix: "cluster_8_5",
-                            protocol: &old.config,
-                            scheme: &old.verifier,
-                            tuning: Tuning::default(),
-                            page_cache: CacheRef::new(NZU16!(4096), NZUsize!(8)),
-                            max_choices: NZUsize!(64),
-                            max_bytes: NZUsize!(65536),
-                        },
-                        &ending,
-                        Participant::from_usize(OFFLINE),
-                    )
-                    .await
-                    .unwrap(),
-                );
-            }
-            current = next;
-        }
+        let (nine, ending, delivered) = Box::pin(replay(
+            context.child("pull_eight"),
+            &mut endpoint,
+            &archive,
+            &mut e8,
+            old.clone(),
+            roster::<PostQuantum>(9),
+            &returning,
+        ))
+        .await;
+        assert_eq!(delivered, first);
+
+        // The network identities alone cannot authenticate the successor witness.
+        let wrong = roster::<S>(9);
+        assert_eq!(wrong.identities, nine.identities);
+        let (close, witness) = Handoff::<_, D>::proofs(
+            context.child("wrong_suite"),
+            "returning",
+            old.config.epoch(),
+            Request::<Sha256, _, _>::new(&old.config, &old.verifier, &nine.verifier)
+                .unwrap()
+                .max_size()
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let request =
+            Request::<Sha256, _, _>::new(&old.config, &old.verifier, &wrong.verifier).unwrap();
+        assert!(
+            request
+                .verify(close, witness, &mut test_rng(), &Sequential)
+                .is_err()
+        );
+
+        let transfer = seal_for::<_, Sha256, _>(
+            context.child("seal"),
+            SealConfig {
+                prefix: "cluster_8_5",
+                protocol: &old.config,
+                scheme: &old.verifier,
+                tuning: Tuning::default(),
+                page_cache: CacheRef::new(NZU16!(4096), NZUsize!(8)),
+                max_choices: NZUsize!(64),
+                max_bytes: NZUsize!(65536),
+            },
+            Some(&ending),
+            Participant::from_usize(OFFLINE),
+        )
+        .await
+        .unwrap();
+        let (ten, _, delivered) = Box::pin(replay(
+            context.child("pull_nine"),
+            &mut endpoint,
+            &archive,
+            &mut e9,
+            nine,
+            roster::<S>(10),
+            &returning,
+        ))
+        .await;
+        assert_eq!(delivered, second);
         let (recovered, _, delivered) = Box::pin(replay(
             context.child("last"),
             &mut endpoint,
             &archive,
             &mut e10,
-            current,
+            ten,
             last,
             &returning,
         ))
@@ -531,16 +563,16 @@ fn offline_validator_pulls_three_disjoint_rotations_and_rejoins_after_a_suite_ch
             .iter()
             .position(|id| id == &returning)
             .unwrap();
-        let mut joined = cluster(&context.child("joined"), &recovered).await;
+        let joined_context = context.child("joined");
+        let mut joined = cluster(&joined_context, &recovered).await;
         for i in joined.all_nodes() {
-            if i == slot {
-                joined
-                    .launch(LaunchSpec::new(i).transfer(transfer.take().unwrap()))
-                    .await;
-            } else {
+            if i != slot {
                 joined.start_one(i).await;
             }
         }
+        joined
+            .launch(LaunchSpec::new(slot).transfer(transfer))
+            .await;
         joined.await_ready(&joined.all_nodes()).await;
         joined.produce_once();
         joined.wait_finalized(&[slot], &[0], 1, TIMEOUT).await;

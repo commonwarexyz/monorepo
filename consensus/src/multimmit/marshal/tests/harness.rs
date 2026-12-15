@@ -10,7 +10,7 @@ use crate::{
             ServiceHandle, Update, open,
         },
         mocks::{
-            Bls, Committee,
+            Bls, Committee, Fixture,
             cluster::{BOUNDED_QUOTA, link_all, start_network},
         },
         scheme::{Generic, bls12381},
@@ -46,8 +46,9 @@ use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 pub(super) const CHAINS: usize = 2;
 pub(super) const PARTICIPANTS: u32 = 6;
-const RESOLVER_CHANNEL: u64 = 0;
-const BROADCAST_CHANNEL: u64 = 1;
+// The four lower channels belong to consensus when both share a network.
+const RESOLVER_CHANNEL: u64 = 4;
+const BROADCAST_CHANNEL: u64 = 5;
 const WAIT_STEPS: usize = 4_000;
 const WAIT_STEP: Duration = Duration::from_millis(5);
 const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_MARSHAL_V2_TEST";
@@ -56,7 +57,7 @@ pub(super) use crate::multimmit::mocks::MockBody as TestBody;
 pub(super) type D = Sha256Digest;
 pub(super) type S = Bls<MinPk, bls12381::Aggregate>;
 pub(super) type TestBlock = TransactionBlock<Sha256, TestBody>;
-pub(super) type TestMailbox = Mailbox<Sha256, S, TestBody>;
+pub(super) type TestMailbox<C = S> = Mailbox<Sha256, C, TestBody>;
 
 /// Returns a deterministic runner for `seed`.
 pub(super) fn runner(seed: u64) -> deterministic::Runner {
@@ -69,7 +70,7 @@ pub(super) fn runner(seed: u64) -> deterministic::Runner {
 
 /// Verifies L-QCs against the test committee.
 #[derive(Clone)]
-pub(super) struct Verifier(Generic<S>, VerificationGate);
+pub(super) struct Verifier<C: Fixture>(Generic<C>, VerificationGate);
 
 type VerificationRelease = oneshot::Receiver<Result<(), Rejected>>;
 
@@ -95,12 +96,12 @@ impl VerificationGate {
 #[error("committee rejected the L-QC")]
 pub(super) struct Rejected;
 
-impl LqcVerifier<Sha256, S> for Verifier {
+impl<C: Fixture> LqcVerifier<Sha256, C> for Verifier<C> {
     type Error = Rejected;
 
     fn verify(
         &mut self,
-        proof: &Lqc<S, D>,
+        proof: &Lqc<C, D>,
     ) -> impl std::future::Future<Output = Result<(), Rejected>> + Send {
         let valid = self
             .0
@@ -270,12 +271,12 @@ impl Reporter for Application {
 
 /// Serves a node's responses to peers, corrupting one byte of each when the node is adversarial.
 #[derive(Clone)]
-struct Serving {
-    bridge: Bridge<Sha256, S, TestBody>,
+struct Serving<C: Fixture> {
+    bridge: Bridge<Sha256, C, TestBody>,
     corrupt: Option<Arc<deterministic::Context>>,
 }
 
-impl Producer for Serving {
+impl<C: Fixture> Producer for Serving<C> {
     type Key = Key<D>;
 
     fn produce(&mut self, key: Key<D>) -> oneshot::Receiver<Bytes> {
@@ -300,9 +301,9 @@ impl Producer for Serving {
 }
 
 /// One node's running marshal and the engines it runs over.
-pub(super) struct Node {
-    pub(super) mailbox: TestMailbox,
-    pub(super) bridge: Bridge<Sha256, S, TestBody>,
+pub(super) struct Node<C: Fixture> {
+    pub(super) mailbox: TestMailbox<C>,
+    pub(super) bridge: Bridge<Sha256, C, TestBody>,
     #[cfg(test)]
     pub(super) buffer: buffered::Mailbox<ed25519::PublicKey, TestBlock>,
     pub(super) marshal: ServiceHandle,
@@ -315,8 +316,8 @@ pub(super) struct Node {
 /// One view's certified proposal: its L-QC, the history record its leader commits to, the
 /// blocks it proposes on every chain, and which chains are payment chains.
 #[derive(Clone)]
-pub(super) struct Certified {
-    pub(super) lqc: Arc<Lqc<S, D>>,
+pub(super) struct Certified<C: Fixture = S> {
+    pub(super) lqc: Arc<Lqc<C, D>>,
     pub(super) history: Arc<TipRecord<D>>,
     pub(super) blocks: Vec<Vec<Arc<TestBlock>>>,
     pub(super) payment: Arc<[bool]>,
@@ -381,11 +382,22 @@ impl Certified {
 }
 
 /// A scripted consensus: a chain of certified views over the genesis tips.
-pub(super) struct Script {
-    pub(super) committee: Committee<S>,
-    pub(super) views: Vec<Certified>,
+pub(super) struct Script<C: Fixture = S> {
+    pub(super) committee: Committee<C>,
+    pub(super) views: Vec<Certified<C>>,
     /// Tips after each view, the genesis tips first.
     pub(super) tips: Vec<Vec<BlockRef<D>>>,
+}
+
+impl<C: Fixture> Script<C> {
+    pub(super) fn from_committee(committee: Committee<C>) -> Self {
+        let tips = vec![committee.config.genesis().tips().to_vec()];
+        Self {
+            committee,
+            views: Vec::new(),
+            tips,
+        }
+    }
 }
 
 impl Script {
@@ -409,15 +421,6 @@ impl Script {
             builder = builder.chain_limits(limits);
         }
         Self::from_committee(builder.payments(payments).build())
-    }
-
-    pub(super) fn from_committee(committee: Committee<S>) -> Self {
-        let tips = vec![committee.config.genesis().tips().to_vec()];
-        Self {
-            committee,
-            views: Vec::new(),
-            tips,
-        }
     }
 
     /// Returns whether each chain is a payment chain.
@@ -642,12 +645,13 @@ fn certify(
 }
 
 /// Marshals over a simulated network.
-pub(super) struct Harness {
+pub(super) struct Harness<C: Fixture = S> {
     pub(super) context: deterministic::Context,
     pub(super) oracle: simulated::Oracle<ed25519::PublicKey, deterministic::Context>,
-    pub(super) script: Script,
+    pub(super) script: Script<C>,
+    identities: Vec<ed25519::PublicKey>,
     pub(super) applications: Vec<Application>,
-    pub(super) nodes: Vec<Option<Node>>,
+    pub(super) nodes: Vec<Option<Node<C>>>,
     launches: Vec<usize>,
     /// Nodes that corrupt every response they serve.
     corrupt: Vec<bool>,
@@ -669,15 +673,27 @@ impl Harness {
     ) -> Self {
         Self::with_script(context, Script::with_payments(seed), nodes).await
     }
+}
 
+impl<C: Fixture> Harness<C> {
     pub(super) async fn with_script(
         context: deterministic::Context,
-        script: Script,
+        script: Script<C>,
         nodes: usize,
     ) -> Self {
         let identities = script.committee.identities[..nodes].to_vec();
         let oracle = start_network(&context, identities.clone(), 4 * 1024 * 1024).await;
         link_all(&oracle, &identities).await;
+        Self::on_network(context, script, oracle, identities)
+    }
+
+    pub(super) fn on_network(
+        context: deterministic::Context,
+        script: Script<C>,
+        oracle: simulated::Oracle<ed25519::PublicKey, deterministic::Context>,
+        identities: Vec<ed25519::PublicKey>,
+    ) -> Self {
+        let nodes = identities.len();
         let mut limits = Limits::for_block_bytes(NZUsize!(64 * 1024));
         limits.blocks_per_segment = NZU64!(8);
         limits.proofs_per_segment = NZU64!(8);
@@ -686,6 +702,7 @@ impl Harness {
         Self {
             context,
             oracle,
+            identities,
             script,
             applications: (0..nodes).map(|_| Application::new(true)).collect(),
             nodes: (0..nodes).map(|_| None).collect(),
@@ -713,7 +730,7 @@ impl Harness {
             .child("node")
             .with_attribute("index", index)
             .with_attribute("launch", launch);
-        let identity = self.script.committee.identities[index].clone();
+        let identity = self.identities[index].clone();
         let control = self.oracle.control(identity.clone());
         let resolver_network = control
             .register(RESOLVER_CHANNEL, BOUNDED_QUOTA)
@@ -751,7 +768,7 @@ impl Harness {
         )
         .with_limits(self.limits);
         let opens = Gates::default();
-        let (service, bridge) = open::<_, Sha256, S, TestBody, ed25519::PublicKey>(
+        let (service, bridge) = open::<_, Sha256, C, TestBody, ed25519::PublicKey>(
             DelayedOpenContext {
                 inner: context.child("marshal"),
                 pending: opens.clone(),
@@ -822,10 +839,10 @@ impl Harness {
     /// Returns node `index`'s identity.
     #[cfg(test)]
     pub(super) fn identity(&self, index: usize) -> ed25519::PublicKey {
-        self.script.committee.identities[index].clone()
+        self.identities[index].clone()
     }
 
-    pub(super) fn mailbox(&self, index: usize) -> TestMailbox {
+    pub(super) fn mailbox(&self, index: usize) -> TestMailbox<C> {
         self.nodes[index]
             .as_ref()
             .expect("node is running")

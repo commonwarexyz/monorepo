@@ -136,8 +136,7 @@ vote signs the ordered reports themselves. The tally retains them in signer orde
    in-epoch anchor. A continuing leader copies its parent's choice. Unknown candidates
    fail admission before the normal and V-QC-triggered routes. Acquire missing data
    outside the engine on an authenticated `Activity::CandidateRequired` and reopen the
-   same partition. Prioritize quorum references. Keep at most one committee's worth
-   of candidates in memory. Use `Epochs::acquire` to extend the registered verifier
+   same partition. Prioritize quorum references. Use `Epochs::acquire` to extend the registered verifier
    and obtain the matching opening protocol without changing its keys. The set
    of acquired logs determines when a validator can act on a verified proof.
    Validators with different sets verify the same signed reports identically.
@@ -166,6 +165,46 @@ vote signs the ordered reports themselves. The tally retains them in signer orde
    proposal vector on the wire, so a follower can open that final commitment
    even after the original parent retires. Different sets of closing proofs
    therefore produce the same application boundaries.
+
+### Joining as a secondary
+
+While epoch `e` runs, the application tracks its validators as primary peers and
+incoming members as secondaries. A new member runs a verifier-only engine for
+`e` and feeds its Marshal. It can assemble an L-QC from the votes it observes.
+Keep holders reachable in the resolver's active peer set during the handoff.
+The old validators can stop signing while their Marshal segments keep serving.
+
+1. Take a closing L-QC from `Activity::Proven`. After a missed notification,
+   `Mailbox::fetch_closing` finds a durable local close or asks peers for their
+   newest proof. Earlier views leave demand outstanding without taking the
+   verification slot. A durable close is available immediately, even while
+   Marshal is still fetching the history preceding its frozen record.
+2. Use `Request::closing` and `Closing::recover` to store the exact proof, finish
+   the frozen prefix and acquire the payment bodies. Check application custody
+   and execution dependencies. Record the candidate with `Bootstrap::remember`
+   before opening the successor. Only selection authorizes payment delivery.
+3. Different observers can assemble different quorums of `n - f` votes. Leave
+   the first local preference fixed. Pass authenticated `CandidateRequired` events
+   to `Bootstrap::needed`. Fetch the requested L-QC by ID from the old segment,
+   repeat step 2 and reopen the same successor partition. Coalesce repeated
+   requests. One withheld proposal must never block work for another leader
+   or a quorum. On restart restore all `Bootstrap::held` proofs in order, including
+   the bases of retained parents, before resuming the signing journal.
+
+Each member reserves one speculative ID per leader before fetching it. A
+quorum reference bypasses that restriction. An honest leader without an anchor
+always proposes its initial choice, so other members can acquire it even when
+faulty leaders alternate with honest ones. An anchored leader inherits a
+quorum-backed choice.
+
+For `b <= f` faulty successor members, there are at most `n - b` honest initial
+choices and at most `b` additional speculative choices per member. Every other
+candidate's first V-QC or L-QC needs at least `2f + 1 - b` honest voters who
+already hold it. Each such voter consumed one of its `b` faulty-leader slots
+before that first quorum. Thus at most `(n - b) * b / (2f + 1 - b)` additional
+IDs can be certified. A bound of `2n` covers all three groups without evicting
+any certified parent. This assumes the application preserves preferences and
+leader assignments and admits additional candidates only from these requests.
 
 ### Catching up after missed epochs
 
@@ -212,8 +251,13 @@ A timeout or a peer reporting pruning cannot establish global data loss.
 Outside the replay window the application supplies an authenticated
 checkpoint and matching state. The validator must still preserve its private
 signing history. Use `seal_for` with the historical public verifier and local
-participant slot for a missed membership epoch. An unfinished native producer
-signature requires that epoch's signer. Keep the private key until sealing
+participant slot for a missed membership epoch. If the old close has been
+pruned, pass `None` to seal against the stopped partition's durable ordered
+heights. This trims both imported and native choices at the same safe floor.
+It can retain already ordered blocks, but never authorizes a new choice.
+The seal only retires this signer. It is never evidence of epoch finality.
+Retries must use the original mode. An unfinished native producer signature
+requires that epoch's signer. Keep the private key until sealing
 has completed.
 
 ### Restarting at an epoch boundary
