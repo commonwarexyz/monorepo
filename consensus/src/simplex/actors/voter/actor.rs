@@ -1052,6 +1052,65 @@ impl<
         }
     }
 
+    /// Restores one section in view order and leaves the buffer ready for reuse.
+    async fn replay_section(
+        mut self,
+        resolver: &mut resolver::Mailbox<S, D>,
+        artifacts: &mut Vec<Artifact<S, D>>,
+    ) -> Self {
+        // Parents must precede children. A stable sort keeps each notarization
+        // ahead of its certification within the same view.
+        //
+        //   views per section = 10
+        //   append    7  9a   8  9b  |  11  10
+        //   replay    7   8  9a  9b  |  10  11
+        artifacts.sort_by_key(Viewable::view);
+
+        // The journal stays detached until replay finishes, so the live handlers
+        // can restore certificates without appending them again.
+        for artifact in artifacts.drain(..) {
+            self.state.replay(&artifact);
+            match artifact {
+                Artifact::Notarize(notarize) => {
+                    self.reporter.report(Activity::Notarize(notarize));
+                }
+                Artifact::Notarization(notarization) => {
+                    (self, _) = self.handle_notarization(notarization.clone()).await;
+                    resolver.updated(Certificate::Notarization(notarization.clone()));
+                    self.reporter.report(Activity::Notarization(notarization));
+                }
+                Artifact::Certification(round, success) => {
+                    let notarization;
+                    (self, notarization) = self.handle_certification(round.view(), success).await;
+                    let Some(notarization) = notarization else {
+                        continue;
+                    };
+                    resolver.certified(notarization.clone(), success);
+                    if success {
+                        self.reporter.report(Activity::Certification(notarization));
+                    }
+                }
+                Artifact::Nullify(nullify) => {
+                    self.reporter.report(Activity::Nullify(nullify));
+                }
+                Artifact::Nullification(nullification) => {
+                    (self, _) = self.handle_nullification(nullification.clone()).await;
+                    resolver.updated(Certificate::Nullification(nullification.clone()));
+                    self.reporter.report(Activity::Nullification(nullification));
+                }
+                Artifact::Finalize(finalize) => {
+                    self.reporter.report(Activity::Finalize(finalize));
+                }
+                Artifact::Finalization(finalization) => {
+                    (self, _) = self.handle_finalization(finalization.clone()).await;
+                    resolver.updated(Certificate::Finalization(finalization.clone()));
+                    self.reporter.report(Activity::Finalization(finalization));
+                }
+            }
+        }
+        self
+    }
+
     /// Spawns the actor event loop with the provided channels.
     pub fn start(
         mut self,
@@ -1120,36 +1179,42 @@ impl<
         });
 
         // Rebuild from journal, nested under the startup span.
-        let replayed;
-        (self, replayed) = async {
-            // Every recorded view is greater than zero, so batching always gives it a
-            // smaller section number. Check the first record even if the floor covers it.
-            let mut next = replay
-                .next()
-                .await
-                .transpose()
-                .expect("unable to replay journal");
-            if let Some((section, .., artifact)) = &next
-                && *section == artifact.view().get()
-            {
-                self.views_per_section = NonZeroU64::MIN;
-            }
-
-            // Each section covers a disjoint range of views.
+        self = async {
+            let mut previous_section = None;
             let mut artifacts = Vec::new();
-            while let Some((section, .., artifact)) = next {
+            while let Some(record) = replay.next().await {
+                let (section, .., artifact) = record.expect("unable to replay journal");
+                let view = artifact.view();
+
+                // Inspect the first record even if the replay floor covers it.
+                // Every recorded view is positive, so dividing by any width greater than one
+                // gives `section < view`. A single match identifies a per-view journal.
+                //
+                //   view                 1  2  3  4  5  6  7  8
+                //   section = view / 1   1  2  3  4  5  6  7  8
+                //   section = view / 4   0  0  0  1  1  1  1  2
+                if previous_section.is_none() && section == view.get() {
+                    self.views_per_section = NonZeroU64::MIN;
+                }
+
+                // Sections arrive in order. Replay each one before buffering the next.
+                if previous_section.is_some_and(|previous| previous != section) {
+                    self = self.replay_section(&mut resolver, &mut artifacts).await;
+                }
+                previous_section = Some(section);
+
+                // Check every record against the layout selected by the first.
                 assert_eq!(
-                    self.journal_section(artifact.view()),
+                    self.journal_section(view),
                     section,
                     "voter journal section for view {} is incompatible with views_per_section={}",
-                    artifact.view(),
+                    view,
                     self.views_per_section
                 );
 
                 // A journaled finalization at or above the floor already anchors later restarts
                 // there, so the configured floor need not be journaled.
-                if matches!(artifact, Artifact::Finalization(_)) && artifact.view() >= replay_floor
-                {
+                if matches!(artifact, Artifact::Finalization(_)) && view >= replay_floor {
                     floor_finalization = None;
                 }
 
@@ -1159,72 +1224,18 @@ impl<
                 // same-term view), so the gate would treat it as healed anyway.
                 // If the gate ever stops keying off last_finalized, this skip
                 // must be revisited.
-                if artifact.view() > replay_floor {
+                if view > replay_floor {
                     artifacts.push(artifact);
                 }
-
-                // Sort one section at a time. Parents must precede children, and a
-                // notarization must precede its certification within the same view.
-                //
-                //   views per section = 10
-                //   append    7  9a   8  9b  |  11  10
-                //   replay    7   8  9a  9b  |  10  11
-                next = replay
-                    .next()
-                    .await
-                    .transpose()
-                    .expect("unable to replay journal");
-                if next.as_ref().is_some_and(|(id, ..)| *id == section) {
-                    continue;
-                }
-                artifacts.sort_by_key(Viewable::view);
-                for artifact in artifacts.drain(..) {
-                    self.state.replay(&artifact);
-                    match artifact {
-                        Artifact::Notarize(notarize) => {
-                            self.reporter.report(Activity::Notarize(notarize));
-                        }
-                        Artifact::Notarization(notarization) => {
-                            (self, _) = self.handle_notarization(notarization.clone()).await;
-                            resolver.updated(Certificate::Notarization(notarization.clone()));
-                            self.reporter.report(Activity::Notarization(notarization));
-                        }
-                        Artifact::Certification(round, success) => {
-                            let notarization;
-                            (self, notarization) =
-                                self.handle_certification(round.view(), success).await;
-                            let Some(notarization) = notarization else {
-                                continue;
-                            };
-                            resolver.certified(notarization.clone(), success);
-                            if success {
-                                self.reporter.report(Activity::Certification(notarization));
-                            }
-                        }
-                        Artifact::Nullify(nullify) => {
-                            self.reporter.report(Activity::Nullify(nullify));
-                        }
-                        Artifact::Nullification(nullification) => {
-                            (self, _) = self.handle_nullification(nullification.clone()).await;
-                            resolver.updated(Certificate::Nullification(nullification.clone()));
-                            self.reporter.report(Activity::Nullification(nullification));
-                        }
-                        Artifact::Finalize(finalize) => {
-                            self.reporter.report(Activity::Finalize(finalize));
-                        }
-                        Artifact::Finalization(finalization) => {
-                            (self, _) = self.handle_finalization(finalization.clone()).await;
-                            resolver.updated(Certificate::Finalization(finalization.clone()));
-                            self.reporter.report(Activity::Finalization(finalization));
-                        }
-                    }
-                }
             }
-            (self, replay.finish().expect("unable to replay journal"))
+
+            // Replay the last section before enabling journal writes.
+            self = self.replay_section(&mut resolver, &mut artifacts).await;
+            self.journal = Some(replay.finish().expect("unable to replay journal"));
+            self
         }
         .instrument(info_span!(parent: &start_span, "simplex.voter.replay", epoch = epoch.traced()))
         .await;
-        self.journal = Some(replayed);
 
         // Every recovered certificate has been forwarded, so the resolver can
         // start background repair above the recovered floor.
