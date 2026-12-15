@@ -80,13 +80,23 @@
 //! - no newer tip update is pending
 //! ```
 //!
+//! # Serving
+//!
+//! [`Stateful`](super::Stateful) publishes snapshots of the whole set at one applied height through
+//! a [`Publisher`]. It publishes at startup, at state sync handoff, when a barrier starts and after
+//! pruning. Blocks applied during a barrier become visible when the next barrier starts.
+//!
+//! [`p2p`] resolvers can serve a snapshot before it is durable because peers verify the data
+//! against a finalized root. After a crash, replay restores that state. A read that starts during
+//! an unpublished apply can retry once after publication.
+//!
 //! # Failures
 //!
 //! Database failures are fatal. [`DatabaseSet`] implementations panic when a database fails to
-//! open, apply, finalize, or prune, and [`Barrier::durable`] panics when a deferred sync fails.
-//! Cancelling a mutation can leave some databases usable, but the set and all its handles must
-//! still be discarded and recovered on restart (see [`DatabaseSet`]). A database that fails state
-//! sync is reported through the error returned by [`StateSyncSet::sync`].
+//! open, apply, finalize, capture a snapshot, or prune, and [`Barrier::durable`] panics when a
+//! deferred sync fails. Cancelling a mutation can leave some databases usable, but the set and all
+//! its handles must still be discarded and recovered on restart (see [`DatabaseSet`]). A database
+//! that fails state sync is reported through the error returned by [`StateSyncSet::sync`].
 
 use commonware_actor::mailbox::{self, Policy};
 use commonware_consensus::{
@@ -125,6 +135,9 @@ mod immutable;
 mod keyless;
 pub mod p2p;
 pub mod qmdb;
+mod snapshot;
+
+pub use snapshot::{Publisher, Subscriber};
 
 /// A database shared across tasks.
 ///
@@ -351,8 +364,8 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
     /// Cloning must preserve the same sealed branch state and should be cheap.
     type Merkleized: Clone + Merkleized<Unmerkleized = Self::Unmerkleized>;
 
-    /// Error returned by [`Self::apply`], [`Self::finalize`], and [`Self::prune`], and carried by
-    /// [`InitError::Database`] from [`Self::init`].
+    /// Error returned by [`Self::apply`], [`Self::finalize`], [`Self::snapshot`], and
+    /// [`Self::prune`], and carried by [`InitError::Database`] from [`Self::init`].
     type Error: Debug + Send;
 
     /// Configuration passed to [`Self::init`].
@@ -362,6 +375,9 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
     ///
     /// Typically a database-specific state commitment plus the operation range needed to reach it.
     type SyncTarget: Clone + Debug + PartialEq + Send + Sync;
+
+    /// Owned immutable snapshot of applied state.
+    type Snapshot: Clone + Send + Sync + 'static;
 
     /// Opens the database at `expected`, or at its latest checkpoint when `expected` is `None`.
     ///
@@ -403,6 +419,13 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
     /// pending are not covered and need a later finalization. Callers must await the handle before
     /// finalizing again.
     fn finalize(self) -> impl Future<Output = Result<(Self, Handle<()>), Self::Error>> + Send;
+
+    /// Captures a snapshot of the current applied state.
+    ///
+    /// The snapshot reflects every batch applied before this call and nothing applied after it,
+    /// including state that may not yet be durable. It may wait for the persistence a pending
+    /// [`Self::finalize`] started.
+    fn snapshot(self) -> impl Future<Output = Result<(Self, Self::Snapshot), Self::Error>> + Send;
 
     /// Prunes the database to a previously finalized sync target.
     ///
@@ -475,8 +498,8 @@ impl Barrier {
         }
     }
 
-    /// Resolves `true` once every deferred sync completes, or `false` if runtime shutdown aborts
-    /// or closes a sync handle.
+    /// Returns `true` if every sync succeeds. A closed or aborted sync returns `false` unless
+    /// another sync fails.
     ///
     /// # Panics
     ///
@@ -514,7 +537,8 @@ impl Barrier {
 ///
 /// # Mutation Safety
 ///
-/// Calls to [`Self::apply`], [`Self::finalize`], and [`Self::prune`] must not overlap.
+/// Calls to [`Self::apply`], [`Self::finalize`], [`Self::snapshot`], and [`Self::prune`] must not
+/// overlap.
 /// Cancelling a pending call may leave some members completed, others untouched, and others
 /// [lost](Shared). Discard the entire set and all handles to its members, including clones and
 /// readers, and recover on restart, even if every member remains accessible.
@@ -536,6 +560,9 @@ pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
     /// type. In particular, readers must not construct or apply batches,
     /// finalize database state, or prune.
     type Readers: Send;
+
+    /// One [`ManagedDb::Snapshot`] per database, shaped like [`Self::Unmerkleized`].
+    type Snapshots: Clone + Send + Sync + 'static;
 
     /// Configuration needed to construct every database in the set.
     ///
@@ -590,14 +617,21 @@ pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
     /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
     fn apply(&self, batches: Self::Merkleized) -> impl Future<Output = ()> + Send;
 
-    /// Starts persisting every checkpoint applied before this call.
+    /// Captures the applied state of every member and starts persisting it.
     ///
-    /// The returned [`Barrier`] resolves once that state is durable in every database. Batches
-    /// applied while it is pending are not covered and need a later finalization. The barrier
-    /// must be awaited before finalizing again.
+    /// The snapshots are usable immediately. Await the returned [`Barrier`] before finalizing
+    /// again. It covers only the batches applied before this call. Later batches need a new
+    /// barrier.
     ///
     /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
-    fn finalize(&self) -> impl Future<Output = Barrier> + Send;
+    fn finalize(&self) -> impl Future<Output = (Self::Snapshots, Barrier)> + Send;
+
+    /// Captures a snapshot of every database's current applied state.
+    ///
+    /// A snapshot can include state that is not yet durably persisted.
+    ///
+    /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
+    fn snapshot(&self) -> impl Future<Output = Self::Snapshots> + Send;
 
     /// Prunes each database to its target in `targets`.
     ///
@@ -625,13 +659,16 @@ pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
     fn committed_targets(&self) -> impl Future<Output = Self::SyncTargets> + Send;
 }
 
+/// The snapshot set a [`DatabaseSet`] captures for publication.
+pub type SnapshotsOf<D, E> = <D as DatabaseSet<E>>::Snapshots;
+
 /// Parameters for a one-time state-sync pass.
 #[derive(Clone, Copy, Debug)]
 pub struct SyncEngineConfig {
     /// Maximum operations fetched per source request.
     ///
-    /// Peers ignore requests larger than their `max_serve_ops` (see [`p2p::Config`]), so a larger
-    /// value stalls sync. Keep this at or below the `max_serve_ops` every peer uses.
+    /// A peer rejects operations requests above its [`p2p::Config::max_serve_ops`]. Keep
+    /// this limit within every peer's capacity so a large gap can make progress.
     pub fetch_batch_size: NonZeroU64,
 
     /// Number of operations applied per local apply step.
@@ -812,6 +849,7 @@ impl<E: Send + Sync, T: ManagedDb<E> + 'static> DatabaseSet<E> for Shared<T> {
     type Unmerkleized = T::Unmerkleized;
     type Merkleized = T::Merkleized;
     type Readers = Reader<T>;
+    type Snapshots = T::Snapshot;
     type Config = T::Config;
     type SyncTargets = T::SyncTarget;
 
@@ -847,11 +885,18 @@ impl<E: Send + Sync, T: ManagedDb<E> + 'static> DatabaseSet<E> for Shared<T> {
         apply_shared::<E, T>(self, batches, None).await;
     }
 
-    async fn finalize(&self) -> Barrier {
-        let handle = finalize_shared::<E, T>(self, None).await;
-        Barrier {
-            syncs: vec![(core::any::type_name::<T>(), None, handle)],
-        }
+    async fn finalize(&self) -> (Self::Snapshots, Barrier) {
+        let (snapshot, handle) = finalize_shared::<E, T>(self, None).await;
+        (
+            snapshot,
+            Barrier {
+                syncs: vec![(core::any::type_name::<T>(), None, handle)],
+            },
+        )
+    }
+
+    async fn snapshot(&self) -> Self::Snapshots {
+        snapshot_shared::<E, T>(self, None).await
     }
 
     async fn prune(&self, target: &Self::SyncTargets) {
@@ -1030,6 +1075,7 @@ macro_rules! impl_database_set {
             type Unmerkleized = ($($T::Unmerkleized,)+);
             type Merkleized = ($($T::Merkleized,)+);
             type Readers = ($(Reader<$T>,)+);
+            type Snapshots = ($($T::Snapshot,)+);
             type Config = ($($T::Config,)+);
             type SyncTargets = ($($T::SyncTarget,)+);
 
@@ -1093,18 +1139,27 @@ macro_rules! impl_database_set {
                 ),)+);
             }
 
-            async fn finalize(&self) -> Barrier {
-                let handles = join!($(finalize_shared::<E, $T>(
+            async fn finalize(&self) -> (Self::Snapshots, Barrier) {
+                let results = join!($(finalize_shared::<E, $T>(
                     &self.$idx,
                     Some($idx),
                 ),)+);
-                Barrier {
+                let snapshots = ($(results.$idx.0,)+);
+                let barrier = Barrier {
                     syncs: vec![$((
                         core::any::type_name::<$T>(),
                         Some($idx),
-                        handles.$idx,
+                        results.$idx.1,
                     ),)+],
-                }
+                };
+                (snapshots, barrier)
+            }
+
+            async fn snapshot(&self) -> Self::Snapshots {
+                join!($(snapshot_shared::<E, $T>(
+                    &self.$idx,
+                    Some($idx),
+                ),)+)
             }
 
             async fn prune(
@@ -1803,6 +1858,20 @@ async fn apply_shared<E, T: ManagedDb<E>>(
     slot.put(apply(database, batch, index).await);
 }
 
+#[tracing::instrument(name = "stateful.db.snapshot", level = "info", skip_all, fields(index = index))]
+async fn snapshot<E, T: ManagedDb<E>>(database: T, index: Option<usize>) -> (T, T::Snapshot) {
+    match database.snapshot().await {
+        Ok(result) => result,
+        Err(err) => {
+            let index = index.map_or(String::new(), |i| format!("index {i}, "));
+            panic!(
+                "database snapshot capture failed ({index}type {}): {err:?}",
+                core::any::type_name::<T>(),
+            );
+        }
+    }
+}
+
 #[tracing::instrument(name = "stateful.db.finalize", level = "info", skip_all, fields(index = index))]
 async fn finalize<E, T: ManagedDb<E>>(database: T, index: Option<usize>) -> (T, Handle<()>) {
     match database.finalize().await {
@@ -1817,15 +1886,29 @@ async fn finalize<E, T: ManagedDb<E>>(database: T, index: Option<usize>) -> (T, 
     }
 }
 
-/// Starts persisting one database and returns the handle that resolves once it is durable.
+/// Captures one database's applied state and starts persisting it, returning the snapshot and the
+/// handle that resolves once that state is durable.
 async fn finalize_shared<E, T: ManagedDb<E>>(
     shared: &Shared<T>,
     index: Option<usize>,
-) -> Handle<()> {
+) -> (T::Snapshot, Handle<()>) {
     let (slot, database) = shared.write().await;
+    // Capture while the preceding sync is complete and the next has yet to start.
+    let (database, snapshot) = snapshot(database, index).await;
     let (database, handle) = finalize(database, index).await;
     slot.put(database);
-    handle
+    (snapshot, handle)
+}
+
+/// Captures one database's applied state.
+async fn snapshot_shared<E, T: ManagedDb<E>>(
+    shared: &Shared<T>,
+    index: Option<usize>,
+) -> T::Snapshot {
+    let (slot, database) = shared.write().await;
+    let (database, snapshot) = snapshot(database, index).await;
+    slot.put(database);
+    snapshot
 }
 
 async fn prune_shared<E, T: ManagedDb<E>>(
@@ -1867,85 +1950,12 @@ async fn prune<E, T: ManagedDb<E>>(database: T, target: &T::SyncTarget, index: O
     }
 }
 
-/// A resolver that serves sync requests from a database attached after startup.
-pub trait AttachableResolver<DB>: Clone + Send + Sync + 'static {
-    /// Attaches `db` for serving incoming requests.
-    fn attach_database(&self, db: Shared<DB>) -> impl Future<Output = ()> + Send;
-}
-
-/// A set of resolvers with the same shape as a database set.
-pub trait AttachableResolverSet<DBs>: Clone + Send + Sync + 'static {
-    /// Attaches each database to its resolver.
-    fn attach_databases(&self, databases: DBs) -> impl Future<Output = ()> + Send;
-}
-
-impl<R, DB> AttachableResolverSet<Shared<DB>> for R
-where
-    R: AttachableResolver<DB>,
-    DB: Send + Sync + 'static,
-{
-    async fn attach_databases(&self, db: Shared<DB>) {
-        self.attach_database(db).await;
-    }
-}
-
-macro_rules! impl_attachable_resolver_set {
-    ($($R:ident : $DB:ident : $idx:tt),+) => {
-        impl<$($R, $DB),+> AttachableResolverSet<($(Shared<$DB>,)+)> for ($($R,)+)
-        where
-            $(
-                $R: AttachableResolver<$DB>,
-                $DB: Send + Sync + 'static,
-            )+
-        {
-            async fn attach_databases(&self, databases: ($(Shared<$DB>,)+)) {
-                futures::join!($(
-                    self.$idx.attach_database(databases.$idx),
-                )+);
-            }
-        }
-    };
-}
-
-impl_attachable_resolver_set!(R1: DB1: 0, R2: DB2: 1);
-impl_attachable_resolver_set!(R1: DB1: 0, R2: DB2: 1, R3: DB3: 2);
-impl_attachable_resolver_set!(R1: DB1: 0, R2: DB2: 1, R3: DB3: 2, R4: DB4: 3);
-impl_attachable_resolver_set!(R1: DB1: 0, R2: DB2: 1, R3: DB3: 2, R4: DB4: 3, R5: DB5: 4);
-impl_attachable_resolver_set!(
-    R1: DB1: 0,
-    R2: DB2: 1,
-    R3: DB3: 2,
-    R4: DB4: 3,
-    R5: DB5: 4,
-    R6: DB6: 5
-);
-impl_attachable_resolver_set!(
-    R1: DB1: 0,
-    R2: DB2: 1,
-    R3: DB3: 2,
-    R4: DB4: 3,
-    R5: DB5: 4,
-    R6: DB6: 5,
-    R7: DB7: 6
-);
-impl_attachable_resolver_set!(
-    R1: DB1: 0,
-    R2: DB2: 1,
-    R3: DB3: 2,
-    R4: DB4: 3,
-    R5: DB5: 4,
-    R6: DB6: 5,
-    R7: DB7: 6,
-    R8: DB8: 7
-);
-
 #[cfg(test)]
 mod tests {
     use super::{
-        Anchor, AttachableResolver, AttachableResolverSet, Barrier, BatchContext,
-        CoordinatorAction, CoordinatorState, DatabaseSet, InitError, ManagedDb, ReachedEvent,
-        Shared, StateSyncDb, StateSyncSet, SyncEngineConfig, TipUpdate, dispatch_queued_tips,
-        drain_generation_updates, mailbox,
+        Anchor, Barrier, BatchContext, CoordinatorAction, CoordinatorState, DatabaseSet, InitError,
+        ManagedDb, ReachedEvent, Shared, StateSyncDb, StateSyncSet, SyncEngineConfig, TipUpdate,
+        dispatch_queued_tips, drain_generation_updates, mailbox,
     };
     use crate::stateful::tests::mocks::{
         FlushControl, TestDb as ObservedDb, TestMerkleized, TestUnmerkleized, anchor as mock_anchor,
@@ -2416,6 +2426,17 @@ mod tests {
         };
     }
 
+    /// Implements [`ManagedDb::snapshot`] for a mock with nothing to serve.
+    macro_rules! unit_snapshot {
+        () => {
+            type Snapshot = ();
+
+            async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
+                Ok((self, ()))
+            }
+        };
+    }
+
     #[derive(Default)]
     struct TestDb;
 
@@ -2434,6 +2455,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = ();
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {}
 
@@ -2464,6 +2486,7 @@ mod tests {
         type Error = Infallible;
         type Config = u64;
         type SyncTarget = u64;
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             0
@@ -2505,6 +2528,7 @@ mod tests {
         type Error = Infallible;
         type Config = Arc<AtomicUsize>;
         type SyncTarget = ();
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {}
 
@@ -2606,6 +2630,7 @@ mod tests {
         type Error = TestApplyError;
         type Config = ();
         type SyncTarget = ();
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {}
 
@@ -2645,6 +2670,7 @@ mod tests {
         type Error = &'static str;
         type Config = (Arc<AtomicU64>, bool);
         type SyncTarget = u64;
+        unit_snapshot!();
 
         fn initial_sync_target() -> u64 {
             0
@@ -2757,6 +2783,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = ();
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {}
 
@@ -2799,6 +2826,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("SlowSyncDb is only constructed through state sync in tests")
@@ -2833,6 +2861,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!(
@@ -2871,6 +2900,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("FastSyncDb is only constructed through state sync in tests")
@@ -2905,6 +2935,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("FailingStateSyncDb is only constructed through state sync in tests")
@@ -2939,6 +2970,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("MismatchedTargetSyncDb is only constructed through state sync in tests")
@@ -2973,6 +3005,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("ImmediateStateSyncDb is only constructed through state sync in tests")
@@ -3007,6 +3040,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("FinishClosedSyncDb is only constructed through state sync in tests")
@@ -3041,6 +3075,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("ObservedSlowSyncDb is only constructed through state sync in tests")
@@ -3075,6 +3110,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("ObservedFastSyncDb is only constructed through state sync in tests")
@@ -3109,6 +3145,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!(
@@ -3257,6 +3294,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("StaleReachedSyncDb is only constructed through state sync in tests")
@@ -4809,81 +4847,6 @@ mod tests {
         });
     }
 
-    #[derive(Default)]
-    struct AttachDb1;
-
-    #[derive(Default)]
-    struct AttachDb2;
-
-    #[derive(Clone)]
-    struct RecordingResolver {
-        id: &'static str,
-        log: Arc<commonware_utils::sync::Mutex<Vec<&'static str>>>,
-    }
-
-    impl RecordingResolver {
-        fn new(
-            id: &'static str,
-            log: Arc<commonware_utils::sync::Mutex<Vec<&'static str>>>,
-        ) -> Self {
-            Self { id, log }
-        }
-    }
-
-    impl<DB: Send + Sync + 'static> AttachableResolver<DB> for RecordingResolver {
-        async fn attach_database(&self, _db: Shared<DB>) {
-            self.log.lock().push(self.id);
-        }
-    }
-
-    #[test]
-    fn single_db_attach_calls_single_resolver() {
-        deterministic::Runner::default().start(|_| async move {
-            let log = Arc::new(commonware_utils::sync::Mutex::new(Vec::new()));
-            let resolver = RecordingResolver::new("db1", log.clone());
-            let db = Shared::new("test", AttachDb1);
-
-            resolver.attach_databases(db).await;
-            assert_eq!(&*log.lock(), &["db1"]);
-        });
-    }
-
-    #[test]
-    fn tuple_attach_is_index_stable() {
-        deterministic::Runner::default().start(|_| async move {
-            let log = Arc::new(commonware_utils::sync::Mutex::new(Vec::new()));
-            let resolvers = (
-                RecordingResolver::new("resolver_0", log.clone()),
-                RecordingResolver::new("resolver_1", log.clone()),
-            );
-            let databases = (
-                Shared::new("test", AttachDb1),
-                Shared::new("test", AttachDb2),
-            );
-
-            resolvers.attach_databases(databases).await;
-            assert_eq!(&*log.lock(), &["resolver_0", "resolver_1"]);
-        });
-    }
-
-    #[test]
-    fn heterogeneous_tuple_attach_compiles() {
-        deterministic::Runner::default().start(|_| async move {
-            let log = Arc::new(commonware_utils::sync::Mutex::new(Vec::new()));
-            let resolvers = (
-                RecordingResolver::new("db1", log.clone()),
-                RecordingResolver::new("db2", log.clone()),
-            );
-            let databases = (
-                Shared::new("test", AttachDb1),
-                Shared::new("test", AttachDb2),
-            );
-
-            resolvers.attach_databases(databases).await;
-            assert_eq!(&*log.lock(), &["db1", "db2"]);
-        });
-    }
-
     #[test]
     fn single_state_sync_records_tips_while_database_is_held() {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
@@ -4966,6 +4929,7 @@ mod tests {
         type Error = Infallible;
         type Config = ();
         type SyncTarget = u64;
+        unit_snapshot!();
 
         fn initial_sync_target() -> Self::SyncTarget {
             unreachable!("LaggingReportSyncDb is only constructed through state sync in tests")

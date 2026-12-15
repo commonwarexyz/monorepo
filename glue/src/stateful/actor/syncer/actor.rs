@@ -86,7 +86,7 @@ where
     E: Spawner + Metrics,
     A: Application<E>,
     A::Databases: StateSyncSet<E, R>,
-    R: Send + Sync + 'static,
+    R: Send + 'static,
     V: Variant<ApplicationBlock = A::Block>,
     N: Array,
 {
@@ -214,10 +214,7 @@ mod tests {
     use crate::stateful::{
         Application, Config as StatefulConfig, Finality, Input, Proposed, Stateful,
         actor::syncer::{SyncPlan, open},
-        db::{
-            Anchor, AttachableResolverSet, Barrier, DatabaseSet, StateSyncSet, SyncEngineConfig,
-            TipUpdate,
-        },
+        db::{Anchor, Barrier, DatabaseSet, Publisher, StateSyncSet, SyncEngineConfig, TipUpdate},
         tests::{
             fixtures::{self, MarshalFixture},
             mocks::{
@@ -263,6 +260,7 @@ mod tests {
         type Unmerkleized = TestUnmerkleized;
         type Merkleized = TestMerkleized;
         type Readers = ();
+        type Snapshots = ();
         type Config = u64;
         type SyncTargets = u64;
 
@@ -301,9 +299,11 @@ mod tests {
             unreachable!("WedgeSet only serves the syncer harness")
         }
 
-        async fn finalize(&self) -> Barrier {
+        async fn finalize(&self) -> (Self::Snapshots, Barrier) {
             unreachable!("WedgeSet only serves the syncer harness")
         }
+
+        async fn snapshot(&self) -> Self::Snapshots {}
 
         async fn prune(&self, _targets: &Self::SyncTargets) {
             unreachable!("WedgeSet only serves the syncer harness")
@@ -334,10 +334,6 @@ mod tests {
             drop(tip_updates);
             Ok((Self(targets), anchor))
         }
-    }
-
-    impl AttachableResolverSet<WedgeSet> for () {
-        async fn attach_databases(&self, _databases: WedgeSet) {}
     }
 
     #[derive(Clone)]
@@ -772,6 +768,7 @@ mod tests {
         Handle<()>,
         crate::stateful::Mailbox<deterministic::Context, WedgeApp>,
     ) {
+        let publication_context = context.child("publication");
         let (stateful, mailbox) = Stateful::new(
             context.child("stateful"),
             StatefulConfig {
@@ -782,6 +779,7 @@ mod tests {
                 mailbox_size: NZUsize!(1),
                 plan,
                 resolvers: (),
+                snapshot_publisher: Publisher::new(&publication_context).0,
                 sync_config: SyncEngineConfig {
                     fetch_batch_size: NZU64!(1),
                     apply_batch_size: NZU64!(1),

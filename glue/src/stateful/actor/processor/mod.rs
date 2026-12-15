@@ -19,13 +19,14 @@
 //!   its block's commitments. Concurrent requests that need the same block's state, including a
 //!   verification of that block, share one processing call.
 //! - Finalization: processing of the finalized block and of competing branches finishes before
-//!   the block's state is applied, while processing of its descendants may continue. The caller
-//!   coordinates durability, so one database barrier can cover several finalizations.
+//!   the block's state is applied, while processing of its descendants may continue. A
+//!   finalization that starts a barrier publishes snapshots before its finalization hook runs.
+//!   The caller coordinates durability, so one database barrier can cover several finalizations.
 
 use crate::stateful::{
     Application, Finality, Input, Proposed, PruneConfig,
     actor::{BlockDigest, SyncTargets, core::Proposal, metrics::Metrics as StatefulMetrics},
-    db::{Anchor, Barrier, DatabaseSet},
+    db::{Anchor, Barrier, DatabaseSet, Publisher, SnapshotsOf},
 };
 use commonware_consensus::{
     Block, CertifiableBlock, Handoff, Heightable, Roundable,
@@ -398,6 +399,7 @@ where
     app: A,
     execution: Execution<E, A>,
     pruning: Option<Pruning<SyncTargets<A, E>>>,
+    publisher: Publisher<SnapshotsOf<A::Databases, E>>,
     strategy: T,
 }
 
@@ -414,6 +416,7 @@ where
         anchor: Anchor<BlockDigest<A, E>>,
         metrics: StatefulMetrics,
         pruning: Option<Pruning<SyncTargets<A, E>>>,
+        publisher: Publisher<SnapshotsOf<A::Databases, E>>,
         strategy: T,
     ) -> Self {
         Self {
@@ -429,6 +432,7 @@ where
                 warmer: Arc::default(),
             },
             pruning,
+            publisher,
             strategy,
         }
     }
@@ -476,6 +480,24 @@ where
     /// Returns the current branch anchor.
     pub(super) fn branch_anchor(&self) -> Anchor<BlockDigest<A, E>> {
         self.execution.branch_anchor()
+    }
+
+    /// Capture a snapshot of the database set's applied state and publish it at the branch
+    /// anchor's height.
+    pub(super) async fn publish_snapshot(&mut self) {
+        let snapshots = self.execution.databases.snapshot().await;
+        self.publisher
+            .publish(self.execution.branch_anchor().height, snapshots);
+    }
+
+    /// Capture and publish applied state, and start the barrier that makes it durable.
+    ///
+    /// The caller must await the previous barrier before starting another.
+    pub(super) async fn start_sync(&mut self) -> Barrier {
+        let (snapshots, barrier) = self.execution.databases.finalize().await;
+        self.publisher
+            .publish(self.execution.branch_anchor().height, snapshots);
+        barrier
     }
 
     #[cfg(test)]
@@ -665,10 +687,10 @@ where
     /// before entering, and must admit no new requests until this call returns. Retained
     /// descendants may continue.
     ///
-    /// Returns the prune that became due, if any. If `start_barrier` is set, it also returns a
-    /// barrier covering `block` and every earlier applied block. The branch anchor advances once
-    /// `block`'s merkleized state is ready, and that state remains cached through the
-    /// application's `finalized` hook.
+    /// Returns the prune that became due, if any. If `start_barrier` is set, it also publishes
+    /// snapshots of the applied state and returns a barrier covering `block` and every earlier
+    /// applied block. The branch anchor advances once `block`'s merkleized state is ready, and that
+    /// state remains cached through the application's `finalized` hook.
     ///
     /// Panics if `block` does not have the next height and the branch anchor as its parent, if a
     /// request is still processing `block`, or if an uncached block fails to process or match its
@@ -757,9 +779,12 @@ where
                 self.execution.databases.readers(),
             )
             .await;
+
+        // A request can arrive while one member is still applying the block.
+        self.publisher.begin_apply();
         self.execution.databases.apply(batch).await;
         let barrier = if start_barrier {
-            Some(self.execution.databases.finalize().await)
+            Some(self.start_sync().await)
         } else {
             None
         };
@@ -771,6 +796,7 @@ where
                 self.execution.databases.readers(),
             )
             .await;
+
         let prune = self
             .pruning
             .as_mut()
@@ -1849,6 +1875,7 @@ mod tests {
             >>::init(context.child("databases"), config.clone(), None)
             .await;
             let metrics = StatefulMetrics::new(&context);
+            let (publisher, _) = crate::stateful::db::Publisher::new(&context);
             Self {
                 context_cell: ContextCell::new(context),
                 processor: Processor::new(
@@ -1861,6 +1888,7 @@ mod tests {
                     },
                     metrics,
                     None,
+                    publisher,
                     Sequential,
                 ),
                 provider,
@@ -2137,30 +2165,16 @@ mod tests {
     #[test]
     fn execution_finalization_returns_deferred_prune() {
         deterministic::Runner::default().start(|context| async move {
-            let provider = MapProvider::default();
-            let config = qmdb_config("db_config");
-            let app = ExecutionApp::new();
-            let mut harness = Harness::with_app(context, provider, config, app).await;
-            harness.processor = Processor::new(
-                ExecutionApp::new(),
-                harness.processor.databases().clone(),
-                Anchor {
-                    height: Height::zero(),
-                    round: Block::genesis().context().round,
-                    digest: Block::genesis().digest(),
+            let mut harness = Harness::new(context).await;
+            harness.processor.pruning = Some(Pruning::new(
+                PruneConfig {
+                    maintenance_interval: NZUsize!(1),
+                    retained_marshal_blocks: 1,
+                    retained_qmdb_blocks: 1,
                 },
-                StatefulMetrics::new(harness.context_cell.as_present()),
-                Some(Pruning::new(
-                    PruneConfig {
-                        maintenance_interval: NZUsize!(1),
-                        retained_marshal_blocks: 1,
-                        retained_qmdb_blocks: 1,
-                    },
-                    1,
-                    0,
-                )),
-                Sequential,
-            );
+                1,
+                0,
+            ));
 
             let genesis = Block::genesis();
             let block1 = harness.stage_pending_child(&genesis, View::new(1)).await;

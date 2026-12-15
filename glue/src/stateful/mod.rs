@@ -67,12 +67,11 @@
 //! * When marshal's pending acknowledgement window fills, record the newest retained block as
 //!   the sync target and acknowledge the retained blocks.
 //!
-//! Upon convergence at anchor `a`:
-//!
-//! * Acknowledge retained blocks at or below `a` without running application hooks.
-//! * Apply retained blocks above `a` in height order and acknowledge them once durable.
-//! * Record completion after all applied state is durable, then attach the databases to the
-//!   resolvers and start serving requests.
+//! Once state sync converges at anchor `a`, the actor publishes that state for serving.
+//! It acknowledges retained blocks through `a` without running application hooks, then
+//! applies any remaining blocks in height order. It publishes this suffix when it starts
+//! the covering barrier. Acknowledgements for the suffix and the completion record wait
+//! for durability.
 //!
 //! The persisted floor lets an interrupted sync resume after a crash, even when state sync is
 //! not requested on restart. A newer selection may advance the floor but cannot move it backward.
