@@ -1734,7 +1734,7 @@ mod tests {
                     let glob = glob.sync(1).await.unwrap();
 
                     // Keep or lose unsynced writes and lose unsynced resizes at the crash.
-                    *context.storage_fault_config().write() = if retained {
+                    context.storage().set_config(if retained {
                         deterministic::FaultConfig {
                             write_rate: Some(deterministic::WriteConfig {
                                 failure_rate: probability!(0.0),
@@ -1749,7 +1749,7 @@ mod tests {
                         }
                     } else {
                         deterministic::FaultConfig::default()
-                    };
+                    });
                     let glob = glob.test_reopen_section(1, kept).await.unwrap();
                     assert_eq!(glob.size(1).unwrap(), kept);
                     let (glob, offset, size) = glob.append(1, &4).await.unwrap();
@@ -1760,7 +1760,9 @@ mod tests {
 
             // Recovery may retain or lose the replacement, but cannot restore the discarded suffix.
             deterministic::Runner::from(checkpoint).start(move |context| async move {
-                *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+                context
+                    .storage()
+                    .set_config(deterministic::FaultConfig::default());
                 let glob: Glob<_, i32> = init_glob(context.child("second"), cfg()).await.unwrap();
                 let end = if retained {
                     offset + u64::from(size)

@@ -3142,7 +3142,7 @@ mod tests {
                             }
                             _ = journal.sync().await.unwrap();
                             let rate = commonware_utils::Probability::new(numerator, 10).unwrap();
-                            *context.storage_fault_config().write() = deterministic::FaultConfig {
+                            context.storage().set_config(deterministic::FaultConfig {
                                 sync_rate: (kind == 0).then_some(rate),
                                 remove_rate: (kind == 1).then_some(rate),
                                 resize_rate: (kind == 2).then_some(deterministic::ResizeConfig {
@@ -3150,7 +3150,7 @@ mod tests {
                                     partial_rate: rate,
                                 }),
                                 ..Default::default()
-                            };
+                            });
 
                             // The failed initializer is consumed. Inspect only freshly opened
                             // storage.
@@ -3159,8 +3159,9 @@ mod tests {
                                 .is_ok()
                         });
                     deterministic::Runner::from(checkpoint).start(|context| async move {
-                        *context.storage_fault_config().write() =
-                            deterministic::FaultConfig::default();
+                        context
+                            .storage()
+                            .set_config(deterministic::FaultConfig::default());
                         let cfg = test_cfg(NZU64!(5));
                         if succeeded {
                             let journal =
@@ -3737,14 +3738,14 @@ mod tests {
             (journal, _) = journal.append(&0).await.unwrap();
 
             // The flush inside start_sync fails.
-            *context.storage_fault_config().write() = deterministic::FaultConfig {
+            context.storage().set_config(deterministic::FaultConfig {
                 write_rate: Some(deterministic::WriteConfig {
                     failure_rate: probability!(1.0),
                     retention_rate: probability!(0.0),
                     mode: deterministic::PartialWriteMode::Prefix,
                 }),
                 ..Default::default()
-            };
+            });
             assert!(matches!(journal.start_sync().await, Err(Error::Runtime(_))));
         });
     }
@@ -3781,10 +3782,10 @@ mod tests {
                     .unwrap(),
             );
             let fail_syncs = |rate| {
-                *context.storage_fault_config().write() = deterministic::FaultConfig {
+                context.storage().set_config(deterministic::FaultConfig {
                     sync_rate: Some(rate),
                     ..Default::default()
-                };
+                });
             };
 
             // Fail a sync without observing it: either the tail's started sync, whose handle is
@@ -3845,13 +3846,15 @@ mod tests {
             (journal, _) = journal.append(&0).await.unwrap();
             journal = journal.sync().await.unwrap();
             (journal, _) = journal.append_many(Many::Flat(&[1, 2, 3])).await.unwrap();
-            *context.storage_fault_config().write() = deterministic::FaultConfig {
+            context.storage().set_config(deterministic::FaultConfig {
                 sync_rate: Some(probability!(1.0)),
                 ..Default::default()
-            };
+            });
             let (journal, handle) = journal.start_sync().await.unwrap();
             drop(handle);
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
 
             // The flush must observe the failed sync before reusing a checksum slot that still
             // protects the durable prefix.
@@ -5112,11 +5115,11 @@ mod tests {
 
                 // Fail a sample of syncs and removals so destroy stops at varying depths, from the
                 // staged clear through the checkpoint's own blobs.
-                context.storage_fault_config().write().sync_rate = Some(probability!(0.3));
-                context.storage_fault_config().write().remove_rate = Some(probability!(0.1));
+                context.storage().set_sync_rate(Some(probability!(0.3)));
+                context.storage().set_remove_rate(Some(probability!(0.1)));
                 let result = journal.destroy().await;
-                context.storage_fault_config().write().sync_rate = None;
-                context.storage_fault_config().write().remove_rate = None;
+                context.storage().set_sync_rate(None);
+                context.storage().set_remove_rate(None);
                 if result.is_ok() {
                     return 0;
                 }
@@ -6053,7 +6056,7 @@ mod tests {
             drop(journal);
 
             // Keep unsynced writes and drop unsynced resizes at the crash.
-            *context.storage_fault_config().write() = deterministic::FaultConfig {
+            context.storage().set_config(deterministic::FaultConfig {
                 write_rate: Some(deterministic::WriteConfig {
                     failure_rate: probability!(0.0),
                     retention_rate: probability!(1.0),
@@ -6064,7 +6067,7 @@ mod tests {
                     partial_rate: probability!(0.0),
                 }),
                 ..Default::default()
-            };
+            });
             let journal = Journal::<_, Digest>::init_at_most(context.child("cap"), cfg(), BOUND)
                 .await
                 .unwrap();
@@ -6075,7 +6078,9 @@ mod tests {
         });
 
         deterministic::Runner::from(checkpoint).start(|context| async move {
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
             let journal = Journal::<_, Digest>::init(context.child("recover"), cfg())
                 .await
                 .unwrap();
@@ -6150,7 +6155,7 @@ mod tests {
 
                 // Keep unsynced writes and drop unsynced resizes at the crash. The default
                 // drops both.
-                *context.storage_fault_config().write() = if retained {
+                context.storage().set_config(if retained {
                     deterministic::FaultConfig {
                         write_rate: Some(deterministic::WriteConfig {
                             failure_rate: probability!(0.0),
@@ -6165,7 +6170,7 @@ mod tests {
                     }
                 } else {
                     deterministic::FaultConfig::default()
-                };
+                });
                 let journal = Journal::<_, Digest>::init(context.child("repair"), cfg)
                     .await
                     .unwrap();
@@ -6176,7 +6181,9 @@ mod tests {
             });
 
             deterministic::Runner::from(checkpoint).start(|context| async move {
-                *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+                context
+                    .storage()
+                    .set_config(deterministic::FaultConfig::default());
                 let journal = Journal::<_, Digest>::init(context.child("recover"), cfg())
                     .await
                     .unwrap();

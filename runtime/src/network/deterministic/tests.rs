@@ -188,7 +188,7 @@ fn test_host_ip_isolation_revocation_and_port_release() {
         let _queued = host_b.dial(SocketAddr::new(ip_a, 9000)).await.unwrap();
         assert!(!fabric.inner.lock().ephemeral_in_use.is_empty());
 
-        rev_a1.claim(&Default::default(), || ()).unwrap();
+        assert!(rev_a1.claim());
         fabric.revoke_host(ip_a);
         assert!(fabric.inner.lock().ephemeral_in_use.is_empty());
         assert!(matches!(listener_a.accept().await, Err(Error::ReadFailed)));

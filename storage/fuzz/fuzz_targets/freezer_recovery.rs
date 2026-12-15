@@ -205,17 +205,18 @@ fn run(input: &FuzzInput, mode: PartialWriteMode) {
                 CrashKind::FailedWrite => None,
                 CrashKind::UnsyncedWrite => Some(Probability::new(1, 1).unwrap()),
             };
-            let fault_config = context.storage_fault_config();
-            *fault_config.write() = deterministic::FaultConfig {
-                write_rate: Some(WriteConfig {
-                    failure_rate,
-                    retention_rate: Probability::new(u64::from(phase_input.retention % 101), 100)
-                        .unwrap(),
-                    mode,
-                }),
+            let write = WriteConfig {
+                failure_rate,
+                retention_rate: Probability::new(u64::from(phase_input.retention % 101), 100)
+                    .unwrap(),
+                mode,
+            };
+            let oracle = context.storage();
+            oracle.set_config(deterministic::FaultConfig {
+                write_rate: Some(write),
                 sync_rate,
                 ..Default::default()
-            };
+            });
 
             let candidate_cursors = match phase_input.path {
                 WritePath::Put => {
@@ -232,12 +233,10 @@ fn run(input: &FuzzInput, mode: PartialWriteMode) {
                         }
                     };
                     if fail_second {
-                        fault_config
-                            .write()
-                            .write_rate
-                            .as_mut()
-                            .expect("write faults configured")
-                            .failure_rate = Probability::new(1, 1).unwrap();
+                        oracle.set_write_faults(Some(WriteConfig {
+                            failure_rate: Probability::new(1, 1).unwrap(),
+                            ..write
+                        }));
                     }
                     let inserted = freezer.put(candidate_key(), &901).await;
                     let (freezer, inserted_cursor) = match inserted {
@@ -277,7 +276,9 @@ fn run(input: &FuzzInput, mode: PartialWriteMode) {
     });
 
     deterministic::Runner::from(runtime_checkpoint).start(move |context| async move {
-        *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+        context
+            .storage()
+            .set_config(deterministic::FaultConfig::default());
 
         // A supplied checkpoint is the Freezer authority: recovery trims the oversized journal,
         // table epochs, and an interrupted resize back to exactly the checkpointed logical state.

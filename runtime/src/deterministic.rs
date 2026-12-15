@@ -73,6 +73,8 @@
 //! });
 //! ```
 
+pub mod storage;
+
 /// Controls and statistics for sockets in a multi-host simulation.
 pub mod network {
     pub use crate::network::deterministic::{Behavior, Link, NetworkError, Oracle, Statistics};
@@ -140,7 +142,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
     sync::{
-        Arc, OnceLock, Weak,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     task::{self, Poll},
@@ -445,67 +447,18 @@ struct HostCheckpoint {
     dns: Dns,
 }
 
-/// Publishing the last fault settings revokes every handle in one step.
-/// An operation admitted before a crash can still need those settings.
+/// Shared by all handles issued during one host incarnation.
 #[derive(Default)]
-pub(crate) struct Revocation {
-    frozen: OnceLock<FaultConfig>,
-    /// Keep revocation from racing a reader about to wait on a live writer.
-    freeze: Mutex<()>,
-}
+pub(crate) struct Revocation(AtomicBool);
 
 impl Revocation {
     pub(crate) fn is_set(&self) -> bool {
-        self.settings().is_some()
+        self.0.load(Ordering::Acquire)
     }
 
-    /// Only the caller that freezes the settings may save the host image.
-    pub(crate) fn claim<T>(
-        &self,
-        config: &RwLock<FaultConfig>,
-        acquire: impl FnOnce() -> T,
-    ) -> Option<T> {
-        // A writer can hold the retired settings until teardown cancels another
-        // host's tasks. A losing crash must skip that read.
-        let _freeze = self.freeze.lock();
-        if self.is_set() {
-            return None;
-        }
-
-        // Keep both guards through publication. A worker also keeps the task
-        // lock until it detaches this host's tasks.
-        #[cfg(test)]
-        tests::before_lock();
-        let settings = config.read();
-        let guard = acquire();
-        self.frozen
-            .set(settings.clone())
-            .expect("only the first crash publishes fault settings");
-        Some(guard)
-    }
-
-    /// An admitted operation can still need a policy after revocation.
-    pub(crate) fn with_settings<T>(
-        &self,
-        config: &RwLock<FaultConfig>,
-        read: impl FnOnce(&FaultConfig) -> T,
-    ) -> T {
-        // Check for a frozen copy while holding the live settings steady.
-        if let Some(live) = config.try_read() {
-            return read(self.settings().unwrap_or(&live));
-        }
-
-        // A writer can hold retired settings until this operation finishes.
-        // Check and wait under the same lock that a crash uses to freeze them.
-        let _freeze = self.freeze.lock();
-        match self.settings() {
-            Some(frozen) => read(frozen),
-            None => read(&config.read()),
-        }
-    }
-
-    fn settings(&self) -> Option<&FaultConfig> {
-        self.frozen.get()
+    /// Only the first caller owns cancellation and the host snapshot.
+    pub(crate) fn claim(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
     }
 }
 
@@ -585,8 +538,17 @@ impl HostState {
         !self.revoked.is_set()
     }
 
-    fn fault_config(&self) -> Arc<RwLock<FaultConfig>> {
+    fn fault_config(&self) -> &Arc<RwLock<FaultConfig>> {
         self.storage.inner().inner().config()
+    }
+
+    /// Serialize revocation with oracle updates. The settings then stay frozen
+    /// for both admitted operations and the checkpoint.
+    fn revoke(&self) -> bool {
+        #[cfg(test)]
+        tests::before_lock();
+        let _settings = self.fault_config().read();
+        self.revoked.claim()
     }
 
     /// Wait for admitted namespace operations, then settle all writes before
@@ -607,11 +569,7 @@ impl HostState {
             let mut hosts = executor.hosts.lock();
             let checkpoint = HostCheckpoint {
                 storage: self.storage.inner().inner().inner().take_snapshot(),
-                storage_fault_cfg: self
-                    .revoked
-                    .settings()
-                    .expect("host is revoked before snapshot")
-                    .clone(),
+                storage_fault_cfg: self.fault_config().read().clone(),
                 dns: take(&mut *self.dns.lock()),
             };
             hosts.insert(self.ip, HostSlot::Crashed(checkpoint));
@@ -1145,8 +1103,8 @@ impl Runner {
         };
 
         let freeze = || {
-            // A worker editing fault settings can consult the host table. Release
-            // the table before reading settings. Retirement prevents new activations.
+            // Retirement prevents new activations. A worker may still finish
+            // a crash and publish its image while the other hosts freeze.
             let mut running: Vec<_> = executor
                 .hosts
                 .lock()
@@ -1159,7 +1117,7 @@ impl Runner {
 
             // Revoke every live host before settling any of them. A worker that
             // already claimed an incarnation owns its tasks and its image.
-            running.retain(|state| state.revoked.claim(&state.fault_config(), || ()).is_some());
+            running.retain(|state| state.revoke());
             let frozen: Vec<_> = running
                 .into_iter()
                 .map(|state| {
@@ -1360,10 +1318,10 @@ impl Tasks {
     /// Claim the incarnation and its tasks together. Otherwise the teardown
     /// sweep could take the tasks before the crash that owes their cancellation.
     fn revoke_host(&self, host: &Arc<HostState>) -> Option<Vec<Arc<Task>>> {
-        // Acquire application settings before the task lock. Their owner can spawn.
-        let mut running = host
-            .revoked
-            .claim(&host.fault_config(), || self.running.lock())?;
+        let mut running = self.running.lock();
+        if !host.revoke() {
+            return None;
+        }
 
         // A racing registration must be in the sweep or observe the revocation.
         let removed = running
@@ -1740,15 +1698,13 @@ impl Context {
             .logical_blob(partition, name)
     }
 
-    /// Access the storage fault configuration.
-    ///
-    /// Changes to the returned [`FaultConfig`] take effect immediately for
-    /// subsequent storage operations. This allows dynamically enabling or
-    /// disabling fault injection during a test. Release write guards before
-    /// storage operations or host crashes. A crash freezes the settings for any
-    /// fault decisions that admitted operations still need to make.
-    pub fn storage_fault_config(&self) -> Arc<RwLock<FaultConfig>> {
-        self.host.fault_config()
+    /// Control storage faults and mutation ordering for this host incarnation.
+    /// Cloned contexts share one policy. A restarted host gets a fresh oracle.
+    pub fn storage(&self) -> storage::Oracle {
+        storage::Oracle {
+            config: self.host.fault_config().clone(),
+            revoked: self.host.revoked.clone(),
+        }
     }
 
     // The controller can edit a revoked host's table until it moves into the
@@ -3105,16 +3061,23 @@ mod tests {
 
     #[test]
     fn test_recover_snapshots_fault_configuration() {
-        let (stale_config, checkpoint) =
+        let (stale, checkpoint) =
             deterministic::Runner::default().start_and_recover(|context| async move {
-                let config = context.storage_fault_config();
-                *config.write() = FaultConfig::default().open(probability!(1.0));
-                config
+                let oracle = context.storage();
+                oracle.set_config(FaultConfig::default().open(probability!(1.0)));
+                oracle
             });
-        *stale_config.write() = FaultConfig::default();
 
+        // A retired oracle keeps its last live settings even if a caller replaces them.
+        stale.set_config(FaultConfig::default());
+        assert_eq!(stale.config().open_rate, Some(probability!(1.0)));
+
+        // The recovered host applies the same policy through a fresh oracle.
         deterministic::Runner::from(checkpoint).start(|context| async move {
-            assert!(context.open("fault_config", b"blob").await.is_err());
+            assert!(matches!(
+                context.open("fault_config", b"blob").await,
+                Err(Error::Io(_))
+            ));
         });
     }
 
@@ -3215,11 +3178,11 @@ mod tests {
                     .await
                     .unwrap();
                 drop(blob);
-                context.storage_fault_config().write().open_rate = Some(probability!(1.0));
+                context.storage().set_open_rate(Some(probability!(1.0)));
                 assert!(context.open("flush", b"blob").await.is_err());
             });
             Runner::from(checkpoint).start(|context| async move {
-                *context.storage_fault_config().write() = FaultConfig::default();
+                context.storage().set_config(FaultConfig::default());
                 let (blob, len) = context.open("flush", b"blob").await.unwrap();
                 assert_eq!(len, 4);
                 let read = blob.read_at(0, 4, ReadOptions::default()).await.unwrap();
@@ -3273,12 +3236,12 @@ mod tests {
 
             // Record an unsynced resize(2) as crash evidence, then restore live bytes to "aaaa"
             // so live matches durable while crash evidence still holds Resize(2).
-            context.storage_fault_config().write().resize_rate = Some(ResizeConfig {
+            context.storage().set_resize_faults(Some(ResizeConfig {
                 failure_rate: probability!(0.5),
                 partial_rate: probability!(0.0),
-            });
+            }));
             blob.resize(2).await.unwrap();
-            context.storage_fault_config().write().resize_rate = None;
+            context.storage().set_resize_faults(None);
             blob.write_at(0, b"aaaa", WriteOptions::default())
                 .await
                 .unwrap();
@@ -3286,11 +3249,11 @@ mod tests {
 
             // Fail the reopen after settle_reopen so admit does not run. The reopen flush must
             // still retire the earlier Resize(2) evidence.
-            context.storage_fault_config().write().open_rate = Some(probability!(1.0));
+            context.storage().set_open_rate(Some(probability!(1.0)));
             assert!(context.open("flush", b"same").await.is_err());
         });
         Runner::from(checkpoint).start(|context| async move {
-            *context.storage_fault_config().write() = FaultConfig::in_call_order();
+            context.storage().set_config(FaultConfig::in_call_order());
             let (blob, len) = context.open("flush", b"same").await.unwrap();
             assert_eq!(len, 4);
             let read = blob.read_at(0, 4, ReadOptions::default()).await.unwrap();
@@ -3379,15 +3342,15 @@ mod tests {
                     let _ = context.open("partition", b"a").await.unwrap();
                 }
                 "open_failed" => {
-                    context.storage_fault_config().write().open_rate = Some(probability!(1.0));
+                    context.storage().set_open_rate(Some(probability!(1.0)));
                     assert!(context.open("partition", b"a").await.is_err());
-                    context.storage_fault_config().write().open_rate = None;
+                    context.storage().set_open_rate(None);
                 }
                 "remove" => {
                     context.remove("partition", Some(b"a")).await.unwrap();
                 }
                 "remove_failed" => {
-                    context.storage_fault_config().write().remove_rate = Some(probability!(1.0));
+                    context.storage().set_remove_rate(Some(probability!(1.0)));
                     assert!(context.remove("partition", Some(b"a")).await.is_err());
                 }
                 "crash" => {
@@ -4037,7 +4000,7 @@ mod tests {
         // Phase 2: Recover and disable faults explicitly
         deterministic::Runner::from(checkpoint).start(|ctx| async move {
             // Explicitly disable faults for recovery verification
-            *ctx.storage_fault_config().write() = FaultConfig::default();
+            ctx.storage().set_config(FaultConfig::default());
 
             // Data was not synced, so blob should be empty (unsynced writes are lost)
             let (blob, len) = ctx.open("test_fault", b"blob").await.unwrap();
@@ -4069,24 +4032,46 @@ mod tests {
                 .unwrap();
             blob.sync().await.expect("initial sync should succeed");
 
-            // Enable sync faults dynamically
-            let storage_fault_cfg = ctx.storage_fault_config();
-            storage_fault_cfg.write().sync_rate = Some(probability!(1.0));
-
-            // Now sync should fail
+            // Enable sync failures on the already open blob.
+            let oracle = ctx.storage();
+            oracle.set_sync_rate(Some(probability!(1.0)));
             blob.write_at(0, b"updated".to_vec(), WriteOptions::default())
                 .await
                 .unwrap();
             let result = blob.sync().await;
             assert!(result.is_err(), "sync should fail with faults enabled");
 
-            // Disable faults
-            storage_fault_cfg.write().sync_rate = Some(probability!(0.0));
-
-            // Sync should succeed again
+            // Clear only the sync failure rate.
+            oracle.set_sync_rate(None);
             blob.sync()
                 .await
                 .expect("sync should succeed with faults disabled");
+        });
+    }
+
+    #[test]
+    fn test_storage_oracle_tracks_one_incarnation() {
+        Runner::default().simulate(|world| async move {
+            // Clones edit the same policy without changing a previous snapshot.
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            let ctx = host.context();
+            let oracle = ctx.storage();
+            oracle.set_config(FaultConfig::in_call_order());
+            let snapshot = oracle.config();
+            let other = oracle.clone();
+            other.set_scan_rate(Some(probability!(1.0)));
+            assert_eq!(snapshot.scan_rate, None);
+            assert_eq!(oracle.config().reorder_rate, probability!(0.0));
+            assert!(matches!(ctx.scan("p").await, Err(Error::Io(_))));
+
+            // The restarted host inherits the last live policy, then changes independently.
+            let next = host.restart();
+            other.set_scan_rate(None);
+            assert!(matches!(next.scan("p").await, Err(Error::Io(_))));
+            next.storage().set_scan_rate(None);
+            next.open("p", b"key").await.unwrap();
+            assert_eq!(next.scan("p").await.unwrap(), [b"key"]);
+            assert_eq!(oracle.config().scan_rate, Some(probability!(1.0)));
         });
     }
 
@@ -4561,42 +4546,29 @@ mod tests {
 
         // A worker can pass the open handle's check and pause just before
         // the fault layer receives its request. Keep that inner handle.
-        let ((blob, settings), checkpoint) =
-            Runner::new(config).simulate_and_recover(|world| async move {
-                let host = world.host(Ipv4Addr::LOCALHOST.into());
-                let ctx = host.context();
-                let (blob, _) = ctx
-                    .host
-                    .storage
-                    .inner()
-                    .inner()
-                    .open("p", b"key")
-                    .await
-                    .unwrap();
-                let settings = ctx.storage_fault_config();
-                host.crash();
-                (blob, settings)
-            });
-
-        // The worker must finish even if a writer keeps the retired settings
-        // locked until it sees the result. Release the writer on failure too.
-        let retired = settings.write();
-        let (send, receive) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let result = blob.resize(1).now_or_never();
-            send.send(()).unwrap();
-            result
+        let (blob, checkpoint) = Runner::new(config).simulate_and_recover(|world| async move {
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            let ctx = host.context();
+            let (blob, _) = ctx
+                .host
+                .storage
+                .inner()
+                .inner()
+                .open("p", b"key")
+                .await
+                .unwrap();
+            host.crash();
+            blob
         });
-        let finished = receive.recv_timeout(Duration::from_secs(5));
-        drop(retired);
-        let result = worker.join().unwrap();
+
+        // A request that reaches the fault layer after revocation must fail immediately.
+        let result = blob.resize(1).now_or_never();
+        assert!(matches!(result, Some(Err(Error::Closed))));
 
         // Neither admission nor reordering may consume the recovered RNG.
         Runner::from(checkpoint).simulate(|mut world| async move {
             assert_eq!(world.next_u64(), 0);
         });
-        assert!(matches!(result, Some(Err(Error::Closed))));
-        finished.expect("resize waited for retired fault settings");
     }
 
     #[test]
@@ -4659,7 +4631,7 @@ mod tests {
             blob.write_at(0, b"A", WriteOptions::default())
                 .await
                 .unwrap();
-            ctx.storage_fault_config().write().write_rate = None;
+            ctx.storage().set_write_faults(None);
             blob.write_at(0, b"B", WriteOptions::default())
                 .await
                 .unwrap();
@@ -4927,7 +4899,7 @@ mod tests {
                 .await
                 .unwrap();
             drop(blob);
-            first.storage_fault_config().write().remove_rate = Some(probability!(1.0));
+            first.storage().set_remove_rate(Some(probability!(1.0)));
 
             // Pause the removal just after it acquires the namespace. Edit both
             // settings handles only after the controller revokes both hosts.
@@ -4936,8 +4908,9 @@ mod tests {
             // worker       enter namespace ----> edit -> remove -> release
             let opens = first.host.opens.clone();
             let state = first.host.clone();
+            let first_oracle = first.storage();
             let revoked = second.host.revoked.clone();
-            let settings = second.storage_fault_config();
+            let second_oracle = second.storage();
             let (entered, entering) = std::sync::mpsc::channel();
             let worker = std::thread::spawn(move || {
                 let storage = state.storage.inner().inner();
@@ -4947,8 +4920,8 @@ mod tests {
                     while !revoked.is_set() {
                         std::thread::yield_now();
                     }
-                    settings.write().open_rate = Some(probability!(1.0));
-                    storage.config().write().remove_rate = None;
+                    second_oracle.set_open_rate(Some(probability!(1.0)));
+                    first_oracle.set_remove_rate(None);
                     storage
                         .remove_retired("p", Some(b"key"), &mut retired)
                         .now_or_never()
@@ -5288,18 +5261,18 @@ mod tests {
     #[case::host(false)]
     #[case::world(true)]
     fn test_multihead_crash_freezes_fault_configuration(#[case] whole_world: bool) {
-        struct SetFault(Arc<RwLock<FaultConfig>>);
+        struct SetFault(storage::Oracle);
 
         impl Drop for SetFault {
             fn drop(&mut self) {
-                self.0.write().open_rate = Some(probability!(1.0));
+                self.0.set_open_rate(Some(probability!(1.0)));
             }
         }
 
         let ip = IpAddr::from([10, 0, 0, 1]);
         let ((), checkpoint) = Runner::default().simulate_and_recover(|world| async move {
             let host = world.host(ip);
-            let config = SetFault(host.context().storage_fault_config());
+            let config = SetFault(host.context().storage());
 
             // Cancellation runs user code with a reference to the retired configuration.
             let _task = host.context().spawn(move |_| async move {
@@ -5426,12 +5399,12 @@ mod tests {
                 let guard = PanicOnDrop;
                 if replay {
                     let ctx = host.context();
-                    *ctx.storage_fault_config().write() =
-                        FaultConfig::in_call_order().write(WriteConfig {
+                    ctx.storage()
+                        .set_config(FaultConfig::in_call_order().write(WriteConfig {
                             failure_rate: probability!(0.0),
                             retention_rate: probability!(1.0),
                             mode: PartialWriteMode::Prefix,
-                        });
+                        }));
                     let (blob, _) = ctx.open("p", b"key").await.unwrap();
                     blob.write_at(0, Bytes::from_owner(guard), WriteOptions::default())
                         .await
@@ -5550,10 +5523,10 @@ mod tests {
     }
 
     #[test]
-    fn test_teardown_releases_host_table_before_reading_faults() {
+    fn test_teardown_closes_admission_before_revocation() {
         let (send, receive) = std::sync::mpsc::channel();
         Runner::default().simulate(|world| async move {
-            // A worker can inspect the host list while editing fault settings.
+            // The controller can still inspect running hosts during retirement.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             BEFORE_LOCK.set(Some(Box::new(move || {
                 assert!(world.executor().hosts.try_lock().is_some());
@@ -5567,26 +5540,25 @@ mod tests {
     }
 
     #[test]
-    fn test_teardown_skips_settings_after_worker_crash() {
-        let (finished, crashed) = std::sync::mpsc::channel();
-        Runner::default().simulate(|world| async move {
-            // Teardown collects both hosts before reading the first one's settings.
+    fn test_teardown_preserves_settings_after_worker_crash() {
+        let ip = IpAddr::from([10, 0, 0, 2]);
+        let ((), checkpoint) = Runner::default().simulate_and_recover(|world| async move {
+            // Teardown collects both hosts before revoking the first.
             world.host(IpAddr::from([10, 0, 0, 1]));
-            let other = world.host(IpAddr::from([10, 0, 0, 2]));
+            let other = world.host(ip);
+            let oracle = other.context().storage();
             BEFORE_LOCK.set(Some(Box::new(move || {
+                oracle.set_open_rate(Some(probability!(1.0)));
                 std::thread::spawn(move || other.crash()).join().unwrap();
-                finished.send(()).unwrap();
-
-                // A writer can now hold the retired settings until task cancellation.
-                BEFORE_LOCK.set(Some(Box::new(|| {
-                    panic!("teardown reread retired settings")
-                })));
+                oracle.set_open_rate(None);
             })));
         });
 
-        // The worker finished the second host, leaving no settings lock to acquire.
-        drop(BEFORE_LOCK.take());
-        crashed.try_recv().unwrap();
+        // The worker owns the saved image, including the last live fault policy.
+        Runner::from(checkpoint).simulate(|world| async move {
+            let ctx = world.host(ip).context();
+            assert!(matches!(ctx.open("p", b"key").await, Err(Error::Io(_))));
+        });
     }
 
     #[test]
@@ -5935,7 +5907,9 @@ mod tests {
             let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
             let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
             let h1 = world.host(ip1);
-            *h1.context().storage_fault_config().write() = FaultConfig::in_call_order();
+            h1.context()
+                .storage()
+                .set_config(FaultConfig::in_call_order());
             let h2 = world.host(ip2);
             let c1 = h1.context();
             let c2 = h2.context();
@@ -6024,14 +5998,14 @@ mod tests {
             let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 2, 1));
             let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2));
             let host_a = world.host(ip_a);
-            *host_a.context().storage_fault_config().write() = FaultConfig {
+            host_a.context().storage().set_config(FaultConfig {
                 write_rate: Some(WriteConfig {
                     failure_rate: probability!(0.0),
                     retention_rate: probability!(1.0),
                     mode: PartialWriteMode::Prefix,
                 }),
                 ..FaultConfig::in_call_order()
-            };
+            });
             let host_b = world.host(ip_b);
             let old_a = host_a.context();
             let ctx_b = host_b.context();
@@ -6113,12 +6087,12 @@ mod tests {
                     host: host.clone(),
                     dropped: dropped.clone(),
                 };
-                ctx.storage_fault_config().write().reorder_rate = probability!(0.99);
+                ctx.storage().set_reorder_rate(probability!(0.99));
                 let write = blob.write_at(0, Bytes::from_owner(owner), WriteOptions::SYNC);
                 assert!(write.now_or_never().is_none());
 
                 // Only release the owner after the operation has a result.
-                ctx.storage_fault_config().write().reorder_rate = probability!(0.0);
+                ctx.storage().set_reorder_rate(probability!(0.0));
                 if scan {
                     assert_eq!(ctx.scan("p").await.unwrap(), [b"key".to_vec()]);
                     assert!(dropped.load(Ordering::SeqCst));
@@ -6137,10 +6111,10 @@ mod tests {
         Runner::timed(Duration::from_secs(5)).simulate(|world| async move {
             let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 2, 9));
             let host_a = world.host(ip_a);
-            *host_a.context().storage_fault_config().write() = FaultConfig {
+            host_a.context().storage().set_config(FaultConfig {
                 reorder_rate: probability!(0.99),
                 ..Default::default()
-            };
+            });
             let ctx_a = host_a.context();
             let (blob, _) = ctx_a.open("p", b"pending").await.unwrap();
             let mut write_fut = Box::pin(blob.write_at(0, b"data", WriteOptions::default()));
@@ -6174,9 +6148,8 @@ mod tests {
             world
                 .host(IpAddr::V4(Ipv4Addr::LOCALHOST))
                 .context()
-                .storage_fault_config()
-                .write()
-                .open_rate = Some(probability!(1.0));
+                .storage()
+                .set_open_rate(Some(probability!(1.0)));
             let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 3, 10));
             let a = world.host(ip_a);
             a.context().open("p", b"ok").await.unwrap();
@@ -6218,10 +6191,10 @@ mod tests {
             let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 4, 1));
             let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 4, 2));
             let host_a = world.host(ip_a);
-            *host_a.context().storage_fault_config().write() = FaultConfig {
+            host_a.context().storage().set_config(FaultConfig {
                 reorder_rate: probability!(0.99),
                 ..FaultConfig::in_call_order()
-            };
+            });
             let host_b = world.host(ip_b);
             let ctx_a = host_a.context();
             let ctx_b = host_b.context();
@@ -6237,7 +6210,10 @@ mod tests {
 
             // Make the write eligible to commit on its next poll. The destructor
             // must see a closed host when it polls the write during the crash.
-            host_a.context().storage_fault_config().write().reorder_rate = probability!(0.0);
+            host_a
+                .context()
+                .storage()
+                .set_reorder_rate(probability!(0.0));
 
             let dial_failed = Arc::new(AtomicBool::new(false));
             let write_closed = Arc::new(AtomicBool::new(false));
@@ -6317,10 +6293,10 @@ mod tests {
             Runner::seeded(23).simulate_and_recover(|world| async move {
                 let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 4, 20));
                 let host_a = world.host(ip_a);
-                *host_a.context().storage_fault_config().write() = FaultConfig {
+                host_a.context().storage().set_config(FaultConfig {
                     open_rate: Some(probability!(0.0)),
                     ..FaultConfig::in_call_order()
-                };
+                });
                 let ctx_a = host_a.context();
                 host_a.resolver_register("svc", Some(vec![ip_a]));
                 let (blob, _) = ctx_a.open("p", b"k").await.unwrap();
@@ -6335,7 +6311,10 @@ mod tests {
                     .await
                     .unwrap();
                 let _ = l.accept().await.unwrap();
-                host_a.context().storage_fault_config().write().open_rate = Some(probability!(1.0));
+                host_a
+                    .context()
+                    .storage()
+                    .set_open_rate(Some(probability!(1.0)));
                 (sink, blob)
             });
         let digest_before = checkpoint.auditor().state();
@@ -6404,10 +6383,10 @@ mod tests {
             let closed = closed.clone();
             move |world| async move {
                 let host_a = world.host(ip_a);
-                *host_a.context().storage_fault_config().write() = FaultConfig {
+                host_a.context().storage().set_config(FaultConfig {
                     reorder_rate: probability!(0.99),
                     ..FaultConfig::in_call_order()
-                };
+                });
                 let host_b = world.host(ip_b);
                 let ctx_a = host_a.context();
                 let (blob, _) = ctx_a.open("p", b"sync").await.unwrap();
@@ -6417,7 +6396,10 @@ mod tests {
                             .await
                     });
                 assert!(deferred.as_mut().now_or_never().is_none());
-                host_a.context().storage_fault_config().write().reorder_rate = probability!(0.0);
+                host_a
+                    .context()
+                    .storage()
+                    .set_reorder_rate(probability!(0.0));
                 let (parked_tx, parked_rx) = oneshot::channel();
                 let probe = TeardownProbe {
                     deferred: Some(deferred),
