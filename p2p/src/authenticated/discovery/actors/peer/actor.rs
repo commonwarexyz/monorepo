@@ -1885,10 +1885,13 @@ mod tests {
         });
     }
 
-    /// Checks that `Peers` and `NamedPeers` messages share one quota and are counted under their
-    /// own labels, and that a message over quota is dropped before its records are verified.
-    #[test]
-    fn test_peers_over_quota_are_dropped() {
+    /// Checks that `Peers` and `NamedPeers` messages share one quota and one first-message
+    /// exemption and are counted under their own labels, and that a message over quota is
+    /// dropped before its records are verified.
+    #[rstest]
+    #[case::peers_first(false)]
+    #[case::named_peers_first(true)]
+    fn test_peers_over_quota_are_dropped(#[case] named_first: bool) {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
             let local = PrivateKey::from_seed(2);
             let cfg = default_peer_config(context.child("config"), local.clone(), 10);
@@ -1897,26 +1900,36 @@ mod tests {
             let mut channels = create_channels(context.child("channels"));
             let (_sender, mut receiver) =
                 channels.register(0, Quota::per_second(NZU32!(1)), context.child("channel"));
-            let (mut remote, (_actor, _known, mut tracker, _handle)) =
+            let (mut remote, (_actor, known, mut tracker, _handle)) =
                 greeted_with(&context, cfg, channels, local).await;
 
-            // The first message is not limited, so its record reaches the tracker.
+            // Set 0 is not tracked. Set 1 registers a legacy suite, so a `NamedPeers` message for
+            // set 1 closes the connection if it is verified.
             let third = PrivateKey::from_seed(3);
-            let info = record(&context, third.public_key(), &third);
-            send(&mut remote, types::Payload::Peers(vec![info.clone()])).await;
+            track(&known, 1, vec![(third.public_key(), keyed_suite())]);
+            let named_peers = |index| {
+                types::Payload::NamedPeers(types::NamedPeers {
+                    index,
+                    named: Vec::new(),
+                })
+            };
 
-            // The first `NamedPeers` message takes the only cell of the period, so the second
-            // one and the next `Peers` message are over quota. That `Peers` message carries a
-            // record with a bad signature, which closes the connection if it is verified.
+            // The first message is not limited, whichever kind it is, and the second takes the
+            // only cell of the period. The record of the `Peers` message reaches the tracker in
+            // both orders.
+            let info = record(&context, third.public_key(), &third);
+            let mut first = [types::Payload::Peers(vec![info.clone()]), named_peers(0)];
+            if named_first {
+                first.reverse();
+            }
+            for payload in first {
+                send(&mut remote, payload).await;
+            }
+
+            // Two `NamedPeers` messages for set 1 and a `Peers` message with a bad signature are
+            // over quota. Each of them closes the connection if it is verified.
             for _ in 0..2 {
-                send(
-                    &mut remote,
-                    types::Payload::NamedPeers(types::NamedPeers {
-                        index: 0,
-                        named: Vec::new(),
-                    }),
-                )
-                .await;
+                send(&mut remote, named_peers(1)).await;
             }
             let forged = record(&context, third.public_key(), &PrivateKey::from_seed(4));
             send(&mut remote, types::Payload::Peers(vec![forged])).await;
@@ -1936,7 +1949,7 @@ mod tests {
                 },
             }
 
-            // Only the record of the first message reaches the tracker.
+            // Only the record of the admitted `Peers` message reaches the tracker.
             assert_keyed(&keyed(&mut tracker).await, &info);
             while let Ok(message) = tracker.try_recv() {
                 assert!(
@@ -1948,17 +1961,12 @@ mod tests {
                 );
             }
             let remote_pk = PrivateKey::from_seed(1).public_key();
-            for label in [
-                metrics::Message::new_peers(&remote_pk),
-                metrics::Message::new_named_peers(&remote_pk),
-            ] {
-                assert_eq!(received.get(&label).map(|c| c.get()), Some(2), "{label:?}");
-                assert_eq!(
-                    rate_limited.get(&label).map(|c| c.get()),
-                    Some(1),
-                    "{label:?}"
-                );
-            }
+            let label = metrics::Message::new_peers(&remote_pk);
+            assert_eq!(received.get(&label).map(|c| c.get()), Some(2));
+            assert_eq!(rate_limited.get(&label).map(|c| c.get()), Some(1));
+            let label = metrics::Message::new_named_peers(&remote_pk);
+            assert_eq!(received.get(&label).map(|c| c.get()), Some(3));
+            assert_eq!(rate_limited.get(&label).map(|c| c.get()), Some(2));
         });
     }
 
