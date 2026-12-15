@@ -589,9 +589,16 @@ commonware_macros::stability_scope!(BETA {
         ///
         /// # Panics
         ///
-        /// Panics if `min_width > width`.
+        /// Panics if `min_width > width` or `width * stride > isize::MAX`.
         pub const fn new(stride: usize, width: NonZeroUsize, min_width: NonZeroUsize) -> Self {
             assert!(min_width.get() <= width.get(), "min_width exceeds width");
+            assert!(
+                match width.get().checked_mul(stride) {
+                    Some(size) => size <= isize::MAX as usize,
+                    None => false,
+                },
+                "width * stride exceeds isize::MAX"
+            );
             Self {
                 stride,
                 width,
@@ -1118,6 +1125,18 @@ mod tests {
     #[test]
     fn test_sha512_hash_strided_default() {
         test_hash_strided_default::<Sha512>();
+    }
+
+    #[test]
+    #[should_panic(expected = "min_width exceeds width")]
+    fn test_strided_layout_rejects_min_width_past_width() {
+        let _ = StridedLayout::new(64, NZUsize!(4), NZUsize!(5));
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds isize::MAX")]
+    fn test_strided_layout_rejects_oversized_group() {
+        let _ = StridedLayout::new(isize::MAX as usize / 2 + 1, NZUsize!(2), NZUsize!(1));
     }
 
     /// Shares cut the messages only between whole units of `lanes`, cover every message once,
