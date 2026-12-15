@@ -15,10 +15,10 @@ Commonware is a Rust workspace of high-performance distributed-systems primitive
 
 ## Public API and compatibility
 
-All public APIs need a stability annotation. Use `#[stability(LEVEL)]`, `stability_scope!`, or `stability_mod!`; see [the macros docs](macros/src/lib.rs) for exported macros.
+All public APIs need a stability annotation. Use `#[stability(LEVEL)]`, `stability_scope!`, or `stability_mod!`; exported macros need the manual `cfg` form in [the macros docs](macros/src/lib.rs).
 
-- New code is `ALPHA` unless a maintainer asks for `WIP`. Repository builds include `WIP` by default; consumer builds start at `ALPHA`.
-- Below `BETA`, breaking API, wire, and storage changes are allowed; do not add compatibility shims. At `BETA` and above, wire and storage changes require a migration path.
+- New code is `ALPHA` unless a maintainer asks for `WIP`. Repository builds include `WIP` by default; consumer builds start at `ALPHA`. If you override `RUSTDOCFLAGS`, include `--cfg commonware_stability_WIP` to document `WIP` items.
+- Below `BETA`, you may break APIs and wire or storage formats; do not add compatibility shims. At `BETA` and above, wire and storage changes require a migration path.
 - Add codec conformance coverage for new encoded public types, and regenerate fixtures only for deliberate format changes.
 
 Document public APIs. Keep comments concise, above the code they explain, and use plain ASCII characters. Do not write comments that narrate a change or describe implementation-specific behavior on a trait definition.
@@ -36,7 +36,7 @@ just lint                         # workspace-wide lint, docs, and stability che
 just pre-pr                       # before opening a PR
 ```
 
-Avoid a workspace build or test unless the change needs it. For platform-specific runtime changes, also run the applicable io_uring checks on Linux. Run `just udeps` after dependency changes, the WASM build after changes to crates in the `WASM` job of `.github/workflows/fast.yml`, and `just test-no-std` after changes to crates with a `std` feature. After adding unsafe code, place its tests in the `miri` test group (`#[commonware_macros::test_group("miri")]` on the test module or function) and run `just miri -p <crate>`.
+Avoid a workspace build or test unless the change needs it. For platform-specific runtime changes, also run the applicable io_uring checks on Linux. Run `just udeps` after dependency changes, the affected WASM build after changes to a crate or workspace dependency built by the `WASM` job of `.github/workflows/fast.yml`, and `just test-no-std` after changes to crates with a `std` feature. After adding unsafe code, place its tests in the `miri` test group (`#[commonware_macros::test_group("miri")]` on the test module or function) and run `just miri -p <crate>`.
 
 Async protocol tests must use the deterministic runtime. Use `commonware_utils::test_rng()` or `TestRng::new(seed)` rather than entropy-backed RNGs. Test recovery and malicious-input paths where they apply.
 
@@ -45,7 +45,7 @@ Async protocol tests must use the deterministic runtime. Use `commonware_utils::
 - Keep `mod.rs` minimal, use `cfg_if!` for platform-specific implementations, and put imports at module scope.
 - Use `thiserror` for error types.
 - Label runtime actors with `context.child(...)`; use `context.shared(true).spawn()` for short blocking work and `context.dedicated().spawn()` for long-lived blocking work.
-- Remove a per-peer gauge entry when its state ends; per-peer counters record history and keep their entries.
+- Per-peer gauges report current state: remove a peer's entry when that state ends. Per-peer counters record history and keep their entries.
 - When diagnosing a bug, add a failing test before claiming the cause.
 - Async storage mutations consume the handle or runtime writer and return it on success, so an error or a dropped future destroys it. A method may borrow when failure leaves the receiver unchanged or permanently failed; synchronous non-I/O methods borrow. A failed storage mutation is fatal: do not reuse the instance or report its post-failure state as a defect.
 

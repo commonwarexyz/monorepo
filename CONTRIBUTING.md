@@ -37,7 +37,7 @@ Before making a PR, to run all lints and tests, run:
 $ just pre-pr
 ```
 
-Use `just test -p <crate>` for routine development and reserve workspace-wide tests for changes that need them. The root [agent guidance](AGENTS.md) records the always-applicable repository constraints. Add a rule there only when it applies across crates, is not already enforced with a clear error by rustc, clippy, Dylint, or CI, and is not already stated in nearby code or a linked guide.
+Use `just test -p <crate>` for routine development and reserve workspace-wide tests for changes that need them. The root [agent guidance](AGENTS.md) records the always-applicable repository constraints. Add a rule there only when it applies across crates, no tool (rustc, Clippy, Dylint, or CI) enforces it with a clear error, and no nearby code or linked guide states it.
 
 When creating a new crate, follow the `lib.rs` header conventions used across the workspace: crates that support `no_std` gate `std` behind a feature flag or `cfg(test)` (e.g. `#![cfg_attr(not(any(feature = "std", test)), no_std)]`), and every crate sets the Commonware logos:
 
