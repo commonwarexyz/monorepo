@@ -7,9 +7,13 @@ use crc::{CRC_32_ISCSI, Crc};
 use crc_fast::{CrcAlgorithm, Digest};
 use std::{hint::black_box, time::Instant};
 
+/// CRC-32C using the Castagnoli polynomial.
 const ALGO: CrcAlgorithm = CrcAlgorithm::Crc32Iscsi;
+
+/// Reference checksum for validating all three implementations before timing.
 const ORACLE: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
-// Each library runs first, second and third equally often.
+
+/// Over each cycle of six samples, every library runs twice in each position.
 const ORDERS: [[usize; 3]; 6] = [
     [0, 1, 2],
     [2, 1, 0],
@@ -100,7 +104,7 @@ fn case<A: Fn(&[u8]) -> u32, B: Fn(&[u8]) -> u32, C: Fn(&[u8]) -> u32>(
     other: C,
     samples: usize,
 ) {
-    // Check all alignments before timing the public entry points.
+    // Check all 64 starting offsets against the reference before timing.
     for offset in 0..64 {
         let msg = &data[offset..offset + if len == 0 { offset } else { len }];
         let expected = ORACLE.checksum(msg);
@@ -130,7 +134,7 @@ fn case<A: Fn(&[u8]) -> u32, B: Fn(&[u8]) -> u32, C: Fn(&[u8]) -> u32>(
         }
     });
 
-    // Only the checksum loop runs inside each timer.
+    // Rotate the order between samples and normalize each time by the number of checksums.
     let calls = counts.map(|count| count * blocks);
     for sample in 0..samples {
         let order = ORDERS[sample % ORDERS.len()];

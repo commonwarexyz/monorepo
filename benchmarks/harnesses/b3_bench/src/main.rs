@@ -103,7 +103,7 @@ fn main() {
             }));
         }
 
-        // Parallel hash_many (count=128, len=64 & 4096)
+        // Hash 128 independent messages with the same worker limit as the single-message runs.
         let mut hm_rows = Vec::new();
         for &len in &[64usize, 4096] {
             let mut msgs: Vec<Vec<u8>> = (0..128).map(|_| vec![0u8; len]).collect();
@@ -141,7 +141,7 @@ fn main() {
         return;
     }
 
-    // Single-core benchmarks (run under taskset -c 0)
+    // Use one thread for these cases. Pin the process with `taskset -c 0` for the recorded setup.
     let mut single_shot = Vec::new();
     for &len in &[32usize, 64, 256, 1024, 4096, 8192, 16_384, 32_768, 65_536, 262_144, 1_048_576, 16_777_216] {
         let mut msg = vec![0u8; len];
@@ -173,7 +173,7 @@ fn main() {
         }));
     }
 
-    // QMDB multi-part shapes
+    // Preserve the QMDB leaf and node boundaries so each hasher receives the same fragments.
     let mut qbuf = [0u8; 72];
     fill_pattern(&mut qbuf);
     let mut qmdb = Vec::new();
@@ -193,7 +193,7 @@ fn main() {
         qmdb.push(serde_json::json!({ "shape": shape, "cw_us": cw, "ref_us": rf, "servil_us": sv }));
     }
 
-    // Batched hash_many (count=64) across QMDB & short sizes (32B, 40B, 64B, 72B, 256B)
+    // Use groups of 64 messages, with packed storage for the 32-byte case.
     let mut many = Vec::new();
     {
         let mut leaves32 = [[0u8; 32]; 64];
@@ -266,7 +266,7 @@ fn main() {
         }));
     }
 
-    // Merkle pairs (64 x 64B): contiguous [[u8; 64]; 64] vs Servil 0.19 direct &[[u8; 64]]
+    // Keep the 64 Merkle pairs contiguous for both batch APIs.
     let mut pairs = [[0u8; 64]; 64];
     for i in 0..64 {
         fill_pattern(&mut pairs[i]);
@@ -289,7 +289,7 @@ fn main() {
         blake3_servil_core::throughput::hash_many(blake3_servil_core::Mode::Plain, black_box(&pairs[..]), black_box(&mut p_out_sv));
     }, 100, 0.15);
 
-    // XOF 16 KiB
+    // Compare all 16 KiB of extendable output before timing the readers.
     let mut xof_cw = vec![0u8; 16_384];
     let mut xof_rf = vec![0u8; 16_384];
     let mut xof_sv = vec![0u8; 16_384];

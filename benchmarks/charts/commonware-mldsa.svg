@@ -17,8 +17,8 @@
 </g>
 <text x="126.00" y="62.00" font-size="38" fill="#11131a" font-weight="700" text-anchor="start">Commonware ML-DSA</text>
 <text x="126.00" y="94.00" font-size="20" fill="#454b58" font-weight="400" text-anchor="start">commonware-simd vs. C/ASM &amp; Rust baselines</text>
-<rect x="560.84" y="49.00" width="16.00" height="16.00" fill="#2424d4"/>
-<text x="584.84" y="63.00" font-size="15.5" fill="#2424d4" font-weight="700" text-anchor="start">commonware-cryptography-ml-dsa 2026.12.0</text>
+<rect x="570.17" y="49.00" width="16.00" height="16.00" fill="#2424d4"/>
+<text x="594.17" y="63.00" font-size="15.5" fill="#2424d4" font-weight="700" text-anchor="start">commonware-cryptography-ml-dsa (native)</text>
 <rect x="984.08" y="49.00" width="16.00" height="16.00" fill="#b8bdc7"/>
 <text x="1008.08" y="63.00" font-size="15.5" fill="#11131a" font-weight="700" text-anchor="start">aws-lc-rs 1.19.0</text>
 <rect x="1183.37" y="49.00" width="16.00" height="16.00" fill="#646b79"/>
@@ -34,7 +34,7 @@
 <rect x="34.00" y="207.00" width="1332.00" height="105.00" fill="#f0f2ff"/>
 <text x="46.00" y="249.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">Median time</text>
 <text x="46.00" y="274.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">saved</text>
-<text x="46.00" y="297.00" font-size="16" fill="#454b58" font-weight="400" text-anchor="start">12 workloads</text>
+<text x="46.00" y="297.00" font-size="16" fill="#454b58" font-weight="400" text-anchor="start">9 workloads</text>
 <text x="250.00" y="255.00" font-size="34" fill="#2424d4" font-weight="700" text-anchor="start">50.8%</text>
 <text x="250.00" y="287.00" font-size="18" fill="#11131a" font-weight="700" text-anchor="start">vs aws-lc-rs</text>
 <text x="515.00" y="255.00" font-size="34" fill="#2424d4" font-weight="700" text-anchor="start">86.7%</text>

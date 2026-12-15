@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render all 9 matched 2-CPU (c8a.4xlarge + c8g.4xlarge) Commonware benchmark cards."""
+"""Render the recorded Commonware benchmark results as SVG and PNG charts."""
 import csv
 import json
 from html import escape
@@ -255,7 +255,7 @@ def build_blake3(rdir: Path, out_dir: Path):
     svg = render_card(
         title="Commonware BLAKE3",
         subtitle="commonware-simd vs. C/ASM baselines",
-        legend_labels=["commonware-cryptography-blake3 2026.12.0", "blake3 1.8.9", "blake3-servil 0.19.0"],
+        legend_labels=["commonware-cryptography-blake3", "blake3 1.8.9", "blake3-servil 0.19.0"],
         summary_workloads_label="17 workloads",
         summary_stats=summary_stats,
         rows=rows,
@@ -306,7 +306,7 @@ def build_crc32c(rdir: Path, out_dir: Path):
     svg = render_card(
         title="Commonware CRC-32C",
         subtitle="commonware-simd vs. Rust SIMD baselines",
-        legend_labels=["commonware-cryptography-crc 2026.12.0", "crc-fast 1.10.0", "crc32c 0.6.9"],
+        legend_labels=["commonware_cryptography::Crc32", "crc-fast 1.10.0", "crc32c 0.6.9"],
         summary_workloads_label="22 workloads",
         summary_stats=summary_stats,
         rows=rows,
@@ -354,8 +354,8 @@ def build_mldsa(rdir: Path, out_dir: Path):
     svg = render_card(
         title="Commonware ML-DSA",
         subtitle="commonware-simd vs. C/ASM & Rust baselines",
-        legend_labels=["commonware-cryptography-ml-dsa 2026.12.0", "aws-lc-rs 1.19.0", "ml-dsa 0.1.0-rc.7"],
-        summary_workloads_label="12 workloads",
+        legend_labels=["commonware-cryptography-ml-dsa (native)", "aws-lc-rs 1.19.0", "ml-dsa 0.1.0-rc.7"],
+        summary_workloads_label="9 workloads",
         summary_stats=summary_stats,
         rows=rows,
         fmt_fn=fmt_us,
@@ -402,8 +402,8 @@ def build_mlkem(rdir: Path, out_dir: Path):
     svg = render_card(
         title="Commonware ML-KEM",
         subtitle="commonware-simd vs. C/ASM & Rust baselines",
-        legend_labels=["commonware-cryptography-ml-kem 2026.12.0", "aws-lc-rs 1.19.0", "ml-kem 0.2"],
-        summary_workloads_label="12 workloads",
+        legend_labels=["commonware-cryptography-ml-kem (native)", "aws-lc-rs 1.19.0", "ml-kem 0.2"],
+        summary_workloads_label="9 workloads",
         summary_stats=summary_stats,
         rows=rows,
         fmt_fn=fmt_us,
@@ -450,7 +450,7 @@ def build_faest(rdir: Path, out_dir: Path):
     svg = render_card(
         title="Commonware FAEST",
         subtitle="commonware-simd (v3.0) vs. C/C++ baselines",
-        legend_labels=["commonware-cryptography-faest 2026.12.0", "faest-arch-opt 3.0.0", "faest-ref 3.0.4"],
+        legend_labels=["commonware-cryptography-faest", "faest-arch-opt 3.0.0", "faest-ref 3.0.4"],
         summary_workloads_label="6 workloads",
         summary_stats=summary_stats,
         rows=rows,
@@ -499,7 +499,7 @@ def build_fndsa(rdir: Path, out_dir: Path):
     svg = render_card(
         title="Commonware FN-DSA",
         subtitle="commonware-simd (integer-only) vs. C/ASM & Rust",
-        legend_labels=["commonware-cryptography-fn-dsa 2026.12.0", "PQClean", "fn-dsa 0.4.0"],
+        legend_labels=["commonware-cryptography-fn-dsa", "PQClean", "fn-dsa 0.4.0"],
         summary_workloads_label="6 workloads",
         summary_stats=summary_stats,
         rows=rows,
@@ -551,8 +551,8 @@ def build_slhdsa(rdir: Path, out_dir: Path):
     svg = render_card(
         title="Commonware SLH-DSA",
         subtitle="commonware-simd vs. C/ASM & Rust baselines",
-        legend_labels=["commonware-cryptography-slh-dsa 2026.12.0", "PQClean", "slh-dsa 0.2.0"],
-        summary_workloads_label="12 workloads",
+        legend_labels=["commonware-cryptography-slh-dsa", "PQClean", "slh-dsa 0.2.0"],
+        summary_workloads_label="9 workloads",
         summary_stats=summary_stats,
         rows=rows,
         fmt_fn=fmt_us,
@@ -609,7 +609,7 @@ def build_wotsc(rdir: Path, out_dir: Path):
         row_step=88,
         bar_gap=22,
         bar_top_offset=10,
-        footer_left="No external multi-profile WOTS+C crate exists · all three use commonware-simd",
+        footer_left="Batch verification reports time per signature for 64 signatures",
         footer_right="Each row uses one time scale across both CPUs",
     )
     save_card(out_dir, "commonware-wotsc", svg)
@@ -648,7 +648,7 @@ def build_aes(rdir: Path, out_dir: Path):
     svg = render_card(
         title="Commonware AES",
         subtitle="commonware-simd (VAES / ARMv8 AES) vs. C/ASM & Rust baselines",
-        legend_labels=["commonware-cryptography-aes 2026.12.0", "OpenSSL 3", "aes 0.8 / ctr 0.9"],
+        legend_labels=["commonware-cryptography-aes", "OpenSSL 3", "aes 0.8 / ctr 0.9"],
         summary_workloads_label="6 workloads",
         summary_stats=summary_stats,
         rows=rows,

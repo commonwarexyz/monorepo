@@ -17,8 +17,8 @@
 </g>
 <text x="126.00" y="62.00" font-size="38" fill="#11131a" font-weight="700" text-anchor="start">Commonware FAEST</text>
 <text x="126.00" y="94.00" font-size="20" fill="#454b58" font-weight="400" text-anchor="start">commonware-simd (v3.0) vs. C/C++ baselines</text>
-<rect x="551.51" y="49.00" width="16.00" height="16.00" fill="#2424d4"/>
-<text x="575.51" y="63.00" font-size="15.5" fill="#2424d4" font-weight="700" text-anchor="start">commonware-cryptography-faest 2026.12.0</text>
+<rect x="644.82" y="49.00" width="16.00" height="16.00" fill="#2424d4"/>
+<text x="668.82" y="63.00" font-size="15.5" fill="#2424d4" font-weight="700" text-anchor="start">commonware-cryptography-faest</text>
 <rect x="965.41" y="49.00" width="16.00" height="16.00" fill="#b8bdc7"/>
 <text x="989.41" y="63.00" font-size="15.5" fill="#11131a" font-weight="700" text-anchor="start">faest-arch-opt 3.0.0</text>
 <rect x="1202.03" y="49.00" width="16.00" height="16.00" fill="#646b79"/>

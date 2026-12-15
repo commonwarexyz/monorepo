@@ -35,6 +35,8 @@ fn measure_per_op(mut f: impl FnMut(), ops_per_call: usize, min_calls: usize, mi
 }
 
 fn bench_variant<V: Variant>(profile: &str) -> serde_json::Value {
+    // This fixed key is disposable. Reusing it across messages isolates signing cost and would
+    // compromise a real one-time key.
     let seed = [0x42u8; 32];
     let label = [0x11u8; 16];
     let msgs = make_msgs();
@@ -44,6 +46,8 @@ fn bench_variant<V: Variant>(profile: &str) -> serde_json::Value {
     for (m, s) in msgs.iter().zip(sigs.iter()) {
         assert!(pk.verify(label, 0, b"", m, s));
     }
+
+    // Give each batch entry its own counter and check every result before timing.
     let keys64: Vec<_> = (0..64u64).map(|c| PreparedKey::<V>::generate(&seed, label, c)).collect();
     let pks64: Vec<_> = keys64.iter().map(|k| k.public_key()).collect();
     let sigs64: Vec<_> = keys64.iter().enumerate().map(|(i, k)| k.sign(b"", &msgs[i & 15])).collect();
@@ -57,6 +61,7 @@ fn bench_variant<V: Variant>(profile: &str) -> serde_json::Value {
     }).collect();
     assert!(verify_batch::<V>(&items64).into_iter().all(|v| v));
 
+    // Measure key preparation separately from signing with a prepared key.
     let mut ctr = 100u64;
     let kg = measure_per_op(|| {
         ctr = ctr.wrapping_add(1);

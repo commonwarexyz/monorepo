@@ -17,8 +17,8 @@
 </g>
 <text x="126.00" y="62.00" font-size="38" fill="#11131a" font-weight="700" text-anchor="start">Commonware FN-DSA</text>
 <text x="126.00" y="94.00" font-size="20" fill="#454b58" font-weight="400" text-anchor="start">commonware-simd (integer-only) vs. C/ASM &amp; Rust</text>
-<rect x="691.47" y="49.00" width="16.00" height="16.00" fill="#2424d4"/>
-<text x="715.47" y="63.00" font-size="15.5" fill="#2424d4" font-weight="700" text-anchor="start">commonware-cryptography-fn-dsa 2026.12.0</text>
+<rect x="784.78" y="49.00" width="16.00" height="16.00" fill="#2424d4"/>
+<text x="808.78" y="63.00" font-size="15.5" fill="#2424d4" font-weight="700" text-anchor="start">commonware-cryptography-fn-dsa</text>
 <rect x="1114.71" y="49.00" width="16.00" height="16.00" fill="#b8bdc7"/>
 <text x="1138.71" y="63.00" font-size="15.5" fill="#11131a" font-weight="700" text-anchor="start">PQClean</text>
 <rect x="1230.03" y="49.00" width="16.00" height="16.00" fill="#646b79"/>

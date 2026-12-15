@@ -17,8 +17,8 @@
 </g>
 <text x="126.00" y="62.00" font-size="38" fill="#11131a" font-weight="700" text-anchor="start">Commonware AES</text>
 <text x="126.00" y="94.00" font-size="20" fill="#454b58" font-weight="400" text-anchor="start">commonware-simd (VAES / ARMv8 AES) vs. C/ASM &amp; Rust baselines</text>
-<rect x="654.15" y="49.00" width="16.00" height="16.00" fill="#2424d4"/>
-<text x="678.15" y="63.00" font-size="15.5" fill="#2424d4" font-weight="700" text-anchor="start">commonware-cryptography-aes 2026.12.0</text>
+<rect x="747.46" y="49.00" width="16.00" height="16.00" fill="#2424d4"/>
+<text x="771.46" y="63.00" font-size="15.5" fill="#2424d4" font-weight="700" text-anchor="start">commonware-cryptography-aes</text>
 <rect x="1049.39" y="49.00" width="16.00" height="16.00" fill="#b8bdc7"/>
 <text x="1073.39" y="63.00" font-size="15.5" fill="#11131a" font-weight="700" text-anchor="start">OpenSSL 3</text>
 <rect x="1183.37" y="49.00" width="16.00" height="16.00" fill="#646b79"/>

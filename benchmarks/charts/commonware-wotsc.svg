@@ -224,6 +224,6 @@
 <rect x="828.00" y="1342.00" width="416.00" height="17.00" fill="#646b79"/>
 <text x="1253.00" y="1357.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">690 µs</text>
 <rect x="34.00" y="1378.00" width="1332.00" height="2.00" fill="#11131a"/>
-<text x="34.00" y="1417.00" font-size="16.5" fill="#454b58" font-weight="400" text-anchor="start">No external multi-profile WOTS+C crate exists · all three use commonware-simd</text>
+<text x="34.00" y="1417.00" font-size="16.5" fill="#454b58" font-weight="400" text-anchor="start">Batch verification reports time per signature for 64 signatures</text>
 <text x="1366.00" y="1417.00" font-size="16.5" fill="#454b58" font-weight="400" text-anchor="end">Each row uses one time scale across both CPUs</text>
 </svg>
