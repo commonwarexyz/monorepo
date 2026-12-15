@@ -21,5 +21,5 @@ commonware_macros::stability_scope!(ALPHA {
     mod permutation;
     mod sponge;
     pub use sponge::{Permute, SHAKE128, SHAKE256, Sha3, Shake, Squeeze, sha3_256, shake256};
-    pub use permutation::{WORDS, permute, permute_hybrid, permute_many};
+    pub use permutation::{WORDS, permute, permute_hybrid, permute_many, permute_three};
 });

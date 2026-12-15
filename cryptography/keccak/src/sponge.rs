@@ -147,18 +147,38 @@ impl<const RATE: usize> Shake<RATE> {
     }
 
     /// Absorbs another part of the input.
-    pub fn update(&mut self, mut input: &[u8]) {
-        while let Some(state) = self.absorb_block(&mut input) {
-            dispatch(Permute(state));
-        }
+    pub fn update(&mut self, input: &[u8]) {
+        self.absorb_with(input, |state| dispatch(Permute(state)));
     }
 
     /// Absorbs another part of the input on the caller's SIMD backend.
     #[inline]
-    pub fn absorb<S: Simd>(&mut self, simd: S, mut input: &[u8]) {
-        while let Some(state) = self.absorb_block(&mut input) {
-            simd.execute(Permute(state));
+    pub fn absorb<S: Simd>(&mut self, simd: S, input: &[u8]) {
+        self.absorb_with(input, |state| simd.execute(Permute(state)));
+    }
+
+    #[inline]
+    fn absorb_with(&mut self, mut input: &[u8], mut permute: impl FnMut(&mut [u64; WORDS])) {
+        // Complete any block left by the preceding input.
+        if self.absorbed != 0 {
+            let Some(state) = self.absorb_block(&mut input) else {
+                return;
+            };
+            permute(state);
         }
+
+        // Every full block starts at word zero and has a fixed number of words.
+        let (blocks, rest) = input.as_chunks::<RATE>();
+        for block in blocks {
+            for (word, bytes) in self.state.iter_mut().zip(block.as_chunks::<8>().0) {
+                *word ^= u64::from_le_bytes(*bytes);
+            }
+            permute(&mut self.state);
+        }
+
+        // A partial block stays open for more input or padding.
+        add_bytes(&mut self.state, 0, rest);
+        self.absorbed = rest.len();
     }
 
     /// Absorbs through the next block boundary for batching with other states.
