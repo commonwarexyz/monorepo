@@ -1929,35 +1929,41 @@ mod tests {
         let cfg = config().with_max_blocking_threads(NZU32!(1));
         let directory = cfg.storage_directory().clone();
         Runner::new(cfg).start(|context| async move {
+            // Keep admission paused across every round. A completed write
+            // could queue a close on the thread the next task must reuse.
+            let release = spawn(&context, |_| async { hold_io(false).1 })
+                .await
+                .unwrap();
+            until_blocking_idle(&context).await;
+
+            let mut escaped = Vec::new();
             let mut threads = HashSet::new();
             for round in 0..4u8 {
-                let (thread, release, write) = spawn(&context, move |context| async move {
+                let (thread, write) = spawn(&context, move |context| async move {
                     let (blob, _) = context.open("partition", &[round]).await.unwrap();
-
-                    // Delay admission past the write's drop or task exit.
-                    let (_held, release) = hold_io(false);
                     let mut write =
                         async move { blob.write_at(0, b"durable", WriteOptions::SYNC).await }
                             .boxed();
 
                     assert!(futures::poll!(&mut write).is_pending());
                     let write = (round % 2 == 1).then_some(write);
-                    (thread::current().id(), release, write)
+                    (thread::current().id(), write)
                 })
                 .await
                 .unwrap();
 
                 threads.insert(thread);
+                escaped.extend(write);
                 until_blocking_idle(&context).await;
-                drop(release);
-
-                // An escaped write reports closure, while its I/O continues.
-                if let Some(write) = write {
-                    assert!(write.await.is_err());
-                }
             }
 
             assert_eq!(threads.len(), 1);
+            drop(release);
+
+            // Escaped writes report closure while their I/O continues.
+            for write in escaped {
+                assert!(write.await.is_err());
+            }
         });
 
         // Shutdown waited for every write.
