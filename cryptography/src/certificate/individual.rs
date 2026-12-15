@@ -425,8 +425,7 @@ where
     /// Returns `true` only if every certificate meets the quorum required by `S` and verifies
     /// for its subject. A failed batch does not identify which certificates failed.
     ///
-    /// Use [`Verifier::verify_certificates`](crate::certificate::Verifier::verify_certificates)
-    /// on the protocol's scheme for one result per certificate.
+    /// For one result per certificate, use [`Verifier::verify_certificates`].
     pub fn verify_certificates_batch<'a, S, R, T, I>(
         &self,
         rng: &mut R,
