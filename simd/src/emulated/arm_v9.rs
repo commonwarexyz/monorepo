@@ -121,8 +121,8 @@ impl Neon for EmulatedArmV9 {
     }
 
     #[inline]
-    fn aes_enc_mix(self, state: Self::U8, round_key: Self::U8) -> Self::U8 {
-        super::neon::EmulatedNeon.aes_enc_mix(state, round_key)
+    fn aes_mix_columns(self, state: Self::U8) -> Self::U8 {
+        super::neon::EmulatedNeon.aes_mix_columns(state)
     }
 }
 

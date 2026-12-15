@@ -62,8 +62,13 @@ pub(crate) fn expand_sk(sk: &[u8], pk: &mut [u8], witness: &mut [u8], params: &P
     let owf_in = &sk[..in_len];
     let owf_key = &sk[in_len..];
     pk[..in_len].copy_from_slice(owf_in);
-    owf::owf(owf_key, owf_in, &mut pk[in_len..in_len + out_len], params);
-    owf::extend_witness_7(witness, owf_key, owf_in, params);
+    owf::expand(
+        owf_key,
+        owf_in,
+        &mut pk[in_len..in_len + out_len],
+        witness,
+        params,
+    );
 }
 
 fn hash_mu(

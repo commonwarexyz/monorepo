@@ -4,9 +4,9 @@
 [![Docs.rs](https://docs.rs/commonware-cryptography-aes/badge.svg)](https://docs.rs/commonware-cryptography-aes)
 
 Constant-time AES-128/192/256 (FIPS 197) and extended-block Rijndael-192/256 encryption.
-AES-128/192/256 block encryption and tweaked AES-CTR batches are accelerated with 4-way VAES on
-`x86v4c` via `commonware-simd`. Extended-block Rijndael-192/256 and all other targets run a
-table-free bitsliced constant-time portable implementation.
+AES key expansion, block encryption and tweaked CTR batches use VAES on `x86v4c` and
+the Arm AES instructions on NEON and Armv9 through `commonware-simd`. Extended-block
+Rijndael and the AES fallback use a table-free bitsliced implementation.
 
 ## Status
 

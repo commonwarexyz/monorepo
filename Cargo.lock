@@ -2164,6 +2164,7 @@ dependencies = [
  "commonware-conformance",
  "commonware-cryptography",
  "commonware-cryptography-aes",
+ "commonware-cryptography-keccak",
  "commonware-formatting",
  "commonware-macros",
  "commonware-math",
@@ -2171,7 +2172,6 @@ dependencies = [
  "commonware-simd",
  "commonware-utils",
  "rand_core 0.10.1",
- "sha3",
  "zeroize",
 ]
 
@@ -2216,6 +2216,16 @@ dependencies = [
  "rand 0.10.2",
  "rand_core 0.10.1",
  "sha2 0.11.0",
+ "zeroize",
+]
+
+[[package]]
+name = "commonware-cryptography-keccak"
+version = "2026.11.0"
+dependencies = [
+ "commonware-macros",
+ "commonware-simd",
+ "sha3",
  "zeroize",
 ]
 

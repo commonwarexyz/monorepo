@@ -10,6 +10,7 @@ no_std_packages=(
   commonware-cryptography-curve25519
   commonware-cryptography-faest
   commonware-cryptography-fn-dsa
+  commonware-cryptography-keccak
   commonware-cryptography-ml-dsa
   commonware-cryptography-ml-kem
   commonware-math

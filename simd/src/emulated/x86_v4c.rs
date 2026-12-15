@@ -202,6 +202,11 @@ impl X86V4C for EmulatedX86V4C {
         result
     }
 
+    #[inline]
+    fn u32_broadcast_u32x4(self, value: Self::U32x4) -> Self::U32 {
+        core::array::from_fn(|i| value[i % 4])
+    }
+
     fn u8_gf_mul(self, a: Self::U8, b: Self::U8) -> Self::U8 {
         core::array::from_fn(|i| {
             let mut a = a[i];
@@ -766,6 +771,14 @@ mod tests {
         let mut out = [0u8; 64];
         simd.u8_store(st, &mut out);
         assert_eq!(out, splat16(expected_ct));
+
+        let quad = [0x1122_3344u32, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00];
+        let mut bcast_out = [0u32; 16];
+        simd.u32_store(
+            simd.u32_broadcast_u32x4(simd.u32x4_load(&quad)),
+            &mut bcast_out,
+        );
+        assert_eq!(bcast_out, core::array::from_fn(|i| quad[i % 4]));
     }
 
     #[test]

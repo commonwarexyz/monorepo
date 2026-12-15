@@ -1,12 +1,12 @@
 //! Constant-time AES-128/192/256 (FIPS 197) and extended-block Rijndael-192/256 encryption.
 //!
-//! AES-128/192/256 encryption and tweaked AES-CTR batches are accelerated with 4-way VAES on
-//! `x86v4c` via `commonware-simd`. All other targets (and extended-block Rijndael-192/256) run a
-//! table-free bitsliced constant-time portable implementation.
+//! AES key expansion, encryption and tweaked CTR batches use VAES on `x86v4c` and
+//! the Arm AES instructions on NEON and Armv9 through `commonware-simd`. Extended-block
+//! Rijndael and the AES fallback use a table-free bitsliced implementation.
 //!
-//! Cipher round-key schedules implement `ZeroizeOnDrop` and batch staging buffers are scrubbed on
-//! return on a best-effort basis. Register contents and compiler stack spills are not guaranteed
-//! to be erased.
+//! Cipher objects erase their round keys on drop. Batch operations clear the byte buffers
+//! used to gather keys and any schedules retained for reuse. Erasure is best effort.
+//! Registers and compiler-generated copies may retain key material.
 
 #![doc(
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",

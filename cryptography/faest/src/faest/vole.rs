@@ -182,8 +182,7 @@ impl<S: Simd> Operation<S> for CrtTransformOp<'_> {
                 }
             }
 
-            let dst_row =
-                &mut self.dst[out * self.dst_stride..out * self.dst_stride + row_bytes];
+            let dst_row = &mut self.dst[out * self.dst_stride..out * self.dst_stride + row_bytes];
             if row_bytes > 3 * lanes && row_bytes <= 4 * lanes {
                 let last = row_bytes - lanes;
                 let mut a0 = simd.u8_splat(0);
@@ -376,8 +375,14 @@ impl<S: Simd> Operation<S> for VoleFoldOp<'_> {
                     simd.u8_store(simd.u8_xor(v3, o3), &mut vj[col + 3 * lanes..]);
                     simd.u8_store(simd.u8_xor(e0, o0), &mut self.r[dst_off + col..]);
                     simd.u8_store(simd.u8_xor(e1, o1), &mut self.r[dst_off + col + lanes..]);
-                    simd.u8_store(simd.u8_xor(e2, o2), &mut self.r[dst_off + col + 2 * lanes..]);
-                    simd.u8_store(simd.u8_xor(e3, o3), &mut self.r[dst_off + col + 3 * lanes..]);
+                    simd.u8_store(
+                        simd.u8_xor(e2, o2),
+                        &mut self.r[dst_off + col + 2 * lanes..],
+                    );
+                    simd.u8_store(
+                        simd.u8_xor(e3, o3),
+                        &mut self.r[dst_off + col + 3 * lanes..],
+                    );
                     col += 4 * lanes;
                 }
                 while col + lanes <= outlen {

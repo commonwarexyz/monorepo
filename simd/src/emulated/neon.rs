@@ -139,8 +139,8 @@ impl Neon for EmulatedNeon {
     }
 
     #[inline]
-    fn aes_enc_mix(self, state: Self::U8, round_key: Self::U8) -> Self::U8 {
-        super::common::aes_mix_columns(self.aes_enc(state, round_key))
+    fn aes_mix_columns(self, state: Self::U8) -> Self::U8 {
+        super::common::aes_mix_columns(state)
     }
 }
 
@@ -189,9 +189,12 @@ mod tests {
         let check = |simd: EmulatedNeon| {
             let mut st = simd.u8_load(&pt);
             for rk in &rks[..9] {
-                st = simd.aes_enc_mix(st, simd.u8_load(rk));
+                st = simd.aes_mix_columns(simd.aes_enc(st, simd.u8_load(rk)));
             }
-            st = simd.u8_xor(simd.aes_enc(st, simd.u8_load(&rks[9])), simd.u8_load(&rks[10]));
+            st = simd.u8_xor(
+                simd.aes_enc(st, simd.u8_load(&rks[9])),
+                simd.u8_load(&rks[10]),
+            );
             let mut out = [0u8; 16];
             simd.u8_store(st, &mut out);
             assert_eq!(out, expected);

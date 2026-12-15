@@ -56,7 +56,8 @@ mod tests {
     #[cfg(feature = "arbitrary")]
     mod conformance {
         use crate::{
-            Faest128f, Faest128s, Faest192s, Faest256f, FaestEm128f, FaestEm128s,
+            Faest128f, Faest128s, Faest192f, Faest192s, Faest256f, Faest256s, FaestEm128f,
+            FaestEm128s, FaestEm192f, FaestEm192s, FaestEm256f, FaestEm256s,
             certificate::Certificate,
         };
         use commonware_codec::conformance::CodecConformance;
@@ -67,7 +68,13 @@ mod tests {
             CodecConformance<Certificate<FaestEm128s>> => 64,
             CodecConformance<Certificate<FaestEm128f>> => 64,
             CodecConformance<Certificate<Faest192s>> => 64,
+            CodecConformance<Certificate<Faest192f>> => 64,
+            CodecConformance<Certificate<FaestEm192s>> => 64,
+            CodecConformance<Certificate<FaestEm192f>> => 64,
+            CodecConformance<Certificate<Faest256s>> => 64,
             CodecConformance<Certificate<Faest256f>> => 64,
+            CodecConformance<Certificate<FaestEm256s>> => 64,
+            CodecConformance<Certificate<FaestEm256f>> => 64,
         }
     }
 }

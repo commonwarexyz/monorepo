@@ -20,13 +20,13 @@ bytes.workspace = true
 commonware-codec.workspace = true
 commonware-cryptography.workspace = true
 commonware-cryptography-aes.workspace = true
+commonware-cryptography-keccak.workspace = true
 commonware-formatting.workspace = true
 commonware-macros.workspace = true
 commonware-math.workspace = true
 commonware-simd.workspace = true
 commonware-utils.workspace = true
 rand_core.workspace = true
-sha3 = { workspace = true, features = [ "zeroize" ] }
 zeroize.workspace = true
 
 [dev-dependencies]
@@ -52,6 +52,7 @@ std = [
 	"bytes/std",
 	"commonware-codec/std",
 	"commonware-cryptography-aes/std",
+	"commonware-cryptography-keccak/std",
 	"commonware-cryptography/std",
 	"commonware-formatting/std",
 	"commonware-macros/std",

@@ -1,8 +1,7 @@
 //! Extended-block Rijndael-192 and Rijndael-256 encryption and round-trace helpers.
 
 use crate::cipher::{
-    AES_ROUNDS_192, AES_ROUNDS_256, add_round_key, encrypt_block_portable, expand_key_words,
-    load_words, mix_columns, shift_rows, store_words, sub_bytes,
+    AES_ROUNDS_192, AES_ROUNDS_256, encrypt_block_portable, encrypt_with_trace, expand_key_words,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -39,10 +38,16 @@ impl Rijndael192 {
         out
     }
 
-    /// Runs Rijndael-192 encryption and records the 24-byte state after `ShiftRows` on every
-    /// even round (`round = 2, 4, 6, 8, 10`) into `even_states`.
-    pub fn trace_even_shift_rows(&self, plaintext: &[u8; 24], even_states: &mut [u8; 120]) {
-        trace_even_shift_rows_impl(&self.round_keys, plaintext, even_states);
+    /// Returns the ciphertext and records the state after `ShiftRows` in
+    /// rounds 2, 4, ..., `ROUNDS - 2` in `even_states`.
+    pub fn trace_even_shift_rows(
+        &self,
+        plaintext: &[u8; 24],
+        even_states: &mut [u8; 120],
+    ) -> [u8; 24] {
+        let mut out = [0; 24];
+        encrypt_with_trace(&self.round_keys, plaintext, &mut out, even_states);
+        out
     }
 }
 
@@ -79,44 +84,26 @@ impl Rijndael256 {
         out
     }
 
-    /// Runs Rijndael-256 encryption and records the 32-byte state after `ShiftRows` on every
-    /// even round (`round = 2, 4, 6, 8, 10, 12`) into `even_states`.
-    pub fn trace_even_shift_rows(&self, plaintext: &[u8; 32], even_states: &mut [u8; 192]) {
-        trace_even_shift_rows_impl(&self.round_keys, plaintext, even_states);
+    /// Returns the ciphertext and records the state after `ShiftRows` in
+    /// rounds 2, 4, ..., `ROUNDS - 2` in `even_states`.
+    pub fn trace_even_shift_rows(
+        &self,
+        plaintext: &[u8; 32],
+        even_states: &mut [u8; 192],
+    ) -> [u8; 32] {
+        let mut out = [0; 32];
+        encrypt_with_trace(&self.round_keys, plaintext, &mut out, even_states);
+        out
     }
-}
-
-pub(crate) fn trace_even_shift_rows_impl<const BW: usize, const RK: usize>(
-    round_keys: &[[u32; BW]; RK],
-    plaintext: &[u8],
-    even_states: &mut [u8],
-) {
-    let block_bytes = BW * 4;
-    let last_even = RK - 3;
-    let mut state = load_words::<BW>(plaintext);
-    add_round_key(&mut state, &round_keys[0]);
-    let mut pos = 0usize;
-    for (round, rk) in round_keys.iter().enumerate().take(last_even + 1).skip(1) {
-        sub_bytes(&mut state);
-        shift_rows(&mut state);
-        if round % 2 == 0 {
-            store_words(&mut even_states[pos..pos + block_bytes], &state);
-            pos += block_bytes;
-            if round == last_even {
-                break;
-            }
-        }
-        mix_columns(&mut state);
-        add_round_key(&mut state, rk);
-    }
-    debug_assert_eq!(pos, even_states.len());
-    state.zeroize();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Aes128, Aes192, Aes256};
+    use crate::{
+        Aes128, Aes192, Aes256,
+        cipher::{add_round_key, load_words, mix_columns, shift_rows, store_words, sub_bytes},
+    };
 
     #[test]
     fn rijndael_192_and_256_known_answers_and_traces() {
@@ -206,7 +193,7 @@ mod tests {
 
         // Same continuation check for Rijndael-192 and Rijndael-256.
         let mut tr192 = [0u8; 120];
-        r192.trace_even_shift_rows(&pt192, &mut tr192);
+        assert_eq!(r192.trace_even_shift_rows(&pt192, &mut tr192), ct192);
         let mut st6 = load_words::<6>(&tr192[96..120]);
         mix_columns(&mut st6);
         add_round_key(&mut st6, &r192.round_keys()[10]);
@@ -222,7 +209,7 @@ mod tests {
         assert_eq!(got192, ct192);
 
         let mut tr256 = [0u8; 192];
-        r256.trace_even_shift_rows(&[0u8; 32], &mut tr256);
+        assert_eq!(r256.trace_even_shift_rows(&[0u8; 32], &mut tr256), ct256);
         let mut st8 = load_words::<8>(&tr256[160..192]);
         mix_columns(&mut st8);
         add_round_key(&mut st8, &r256.round_keys()[12]);

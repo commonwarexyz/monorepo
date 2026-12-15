@@ -1,0 +1,30 @@
+[package]
+name = "commonware-cryptography-keccak"
+edition.workspace = true
+rust-version.workspace = true
+publish = true
+version.workspace = true
+license.workspace = true
+description = "Keccak-f[1600] for scalar and parallel states on commonware-simd."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/cryptography/keccak"
+documentation = "https://docs.rs/commonware-cryptography-keccak"
+
+[lints]
+workspace = true
+
+[dependencies]
+commonware-macros.workspace = true
+commonware-simd.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+sha3.workspace = true
+
+[lib]
+bench = false
+
+[features]
+default = [ "std" ]
+std = [ "commonware-macros/std", "commonware-simd/std", "zeroize/std" ]

@@ -893,6 +893,12 @@ impl X86V4C for NativeX86V4C {
     }
 
     #[inline]
+    fn u32_broadcast_u32x4(self, value: __m128i) -> __m512i {
+        // SAFETY: Token construction established AVX-512F support.
+        unsafe { _mm512_broadcast_i32x4(value) }
+    }
+
+    #[inline]
     fn aes_enc_round(self, state: __m512i, round_key: __m512i) -> __m512i {
         // SAFETY: Token construction established AVX-512F and VAES support.
         unsafe { _mm512_aesenc_epi128(state, round_key) }

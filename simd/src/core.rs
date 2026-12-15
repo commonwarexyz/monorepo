@@ -759,6 +759,9 @@ pub trait X86V4C: ClMul {
     /// `r[j] = value[k_j]` for `j < n`, and `r[j] = 0` for `n <= j < 16` (VPCOMPRESSD).
     fn u32_compress(self, value: Self::U32, mask: Self::U32) -> Self::U32;
 
+    /// `r[i] = value[i mod 4]` for `0 <= i < 16`.
+    fn u32_broadcast_u32x4(self, value: Self::U32x4) -> Self::U32;
+
     /// One AES encryption round (`ShiftRows`, `SubBytes`, `MixColumns`, `AddRoundKey`)
     /// independently on each of the four 128-bit groups `16*g..16*g+16` (VAESENC).
     /// Within each 16-byte group, byte `4*c + r` holds row `r`, column `c` of the FIPS 197 state.
@@ -890,10 +893,9 @@ pub trait Neon: ClMul {
     /// (AESE). Byte `4*c + r` holds row `r`, column `c` of the FIPS 197 state.
     fn aes_enc(self, state: Self::U8, round_key: Self::U8) -> Self::U8;
 
-    /// Single-round AES encryption step with MixColumns:
-    /// `MixColumns(SubBytes(ShiftRows(state ^ round_key)))` (AESE followed by AESMC).
+    /// Applies AES MixColumns to the four columns of a 128-bit state (AESMC).
     /// Byte `4*c + r` holds row `r`, column `c` of the FIPS 197 state.
-    fn aes_enc_mix(self, state: Self::U8, round_key: Self::U8) -> Self::U8;
+    fn aes_mix_columns(self, state: Self::U8) -> Self::U8;
 }
 
 /// Equivalent algorithm paths selected by a concrete backend token.

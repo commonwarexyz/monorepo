@@ -738,8 +738,8 @@ impl Neon for NativeArmV9 {
     }
 
     #[inline]
-    fn aes_enc_mix(self, state: Self::U8, round_key: Self::U8) -> Self::U8 {
-        self.0.aes_enc_mix(state, round_key)
+    fn aes_mix_columns(self, state: Self::U8) -> Self::U8 {
+        self.0.aes_mix_columns(state)
     }
 }
 

@@ -1,7 +1,7 @@
 //! Batch All-but-one Vector Commitment (BAVC) for FAEST v3.0.
 //!
-//! Tree expansion and leaf commitments run through `commonware-cryptography-aes` batched VAES
-//! PRGs, and leaf universal hashes dispatch through `commonware-simd` VPCLMULQDQ.
+//! Batched AES expands seeds and commits leaves. The leaf hashes use the same
+//! carry-less multiplication as the field operations.
 
 use super::{
     fields::{

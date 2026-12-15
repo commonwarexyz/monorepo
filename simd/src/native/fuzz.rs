@@ -475,8 +475,8 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
         bytes(e, e.aes_enc(e.u8_load(&s), e.u8_load(&k)))
     );
     assert_eq!(
-        bytes(n, n.aes_enc_mix(n.u8_load(&s), n.u8_load(&k))),
-        bytes(e, e.aes_enc_mix(e.u8_load(&s), e.u8_load(&k)))
+        bytes(n, n.aes_mix_columns(n.u8_load(&s))),
+        bytes(e, e.aes_mix_columns(e.u8_load(&s)))
     );
 
     Ok(())
@@ -626,6 +626,11 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
     assert_eq!(
         words(n, n.u32_compress(na, nb)),
         words(e, e.u32_compress(ea, eb))
+    );
+    let q: [u32; 4] = u.arbitrary()?;
+    assert_eq!(
+        words(n, n.u32_broadcast_u32x4(n.u32x4_load(&q))),
+        words(e, e.u32_broadcast_u32x4(e.u32x4_load(&q)))
     );
     let c: [u32; 16] = u.arbitrary()?;
     let nc = n.u32_load(&c);

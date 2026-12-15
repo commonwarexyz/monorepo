@@ -1,6 +1,7 @@
 //! Constant-time bitsliced AES-128/192/256 (FIPS 197) and Rijndael round primitives.
 
-use crate::{rijndael::trace_even_shift_rows_impl, simd};
+use crate::simd::{self, ExpandKeyOp, TraceOp};
+use commonware_simd::dispatch;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// AES block size in bytes (128 bits).
@@ -284,14 +285,31 @@ pub(crate) fn encrypt_block_portable<const BW: usize, const RK: usize>(
     plaintext: &[u8],
     ciphertext: &mut [u8],
 ) {
+    encrypt_with_trace(round_keys, plaintext, ciphertext, &mut []);
+}
+
+/// An empty trace skips recording intermediate states.
+#[inline(always)]
+pub(crate) fn encrypt_with_trace<const BW: usize, const RK: usize>(
+    round_keys: &[[u32; BW]; RK],
+    plaintext: &[u8],
+    ciphertext: &mut [u8],
+    even_states: &mut [u8],
+) {
+    // FAEST records the state just before MixColumns in each even round.
     let mut state = load_words::<BW>(plaintext);
     add_round_key(&mut state, &round_keys[0]);
-    for rk in &round_keys[1..RK - 1] {
+    for (i, rk) in round_keys[1..RK - 1].iter().enumerate() {
         sub_bytes(&mut state);
         shift_rows(&mut state);
+        if !even_states.is_empty() && i % 2 == 1 {
+            store_words(&mut even_states[i / 2 * BW * 4..], &state);
+        }
         mix_columns(&mut state);
         add_round_key(&mut state, rk);
     }
+
+    // The final round omits MixColumns.
     sub_bytes(&mut state);
     shift_rows(&mut state);
     add_round_key(&mut state, &round_keys[RK - 1]);
@@ -317,7 +335,7 @@ macro_rules! define_aes {
             /// Expands a key into its round-key schedule.
             pub fn new(key: &[u8; $key_bytes]) -> Self {
                 Self {
-                    round_keys: expand_key_words::<4, { $rounds + 1 }>(key, $key_bytes / 4),
+                    round_keys: dispatch(ExpandKeyOp(key)),
                 }
             }
 
@@ -339,14 +357,18 @@ macro_rules! define_aes {
                 simd::encrypt_blocks_ecb(&self.round_keys, blocks);
             }
 
-            /// Runs encryption and records the 16-byte state after `ShiftRows` on every even
-            /// round (`round = 2, 4, ..., ROUNDS - 2`) into `even_states`.
+            /// Returns the ciphertext and records the state after `ShiftRows` in
+            /// rounds 2, 4, ..., `ROUNDS - 2` in `even_states`.
             pub fn trace_even_shift_rows(
                 &self,
                 plaintext: &[u8; BLOCK_SIZE],
                 even_states: &mut [u8; $trace_bytes],
-            ) {
-                trace_even_shift_rows_impl(&self.round_keys, plaintext, even_states);
+            ) -> [u8; BLOCK_SIZE] {
+                dispatch(TraceOp {
+                    round_keys: &self.round_keys,
+                    plaintext,
+                    even_states,
+                })
             }
         }
     };
