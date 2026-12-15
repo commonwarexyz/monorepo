@@ -15,7 +15,7 @@ use commonware_cryptography::{
 };
 use commonware_formatting::hex;
 use commonware_runtime::{Buf as _, BufMut, Clock, IoBuf, IoBufMut, IoBufs, Sink, Stream};
-use commonware_utils::{Array, DurationExt, SystemTimeExt};
+use commonware_utils::{Array, DurationExt, NonEmptyBytes, SystemTimeExt};
 use rand_core::CryptoRng;
 use std::{
     any::{Any, TypeId, type_name},
@@ -895,7 +895,9 @@ impl<N: Array> Sake<N> {
 ///
 /// Clones share the keys. Adding a key to a clone leaves the original identity unchanged.
 /// [Sake] commits its namespace to the handshake transcript and signs the summary in the
-/// empty namespace. [Self::sign] requires an explicit, nonempty application namespace.
+/// empty namespace. Application signatures use a nonempty namespace so a caller cannot
+/// obtain a handshake signature by passing a transcript summary as the message.
+/// Use [`NonEmptyBytes!`] for constants or [`NonEmptyBytes::new`] for runtime input.
 ///
 /// ```text
 ///                         Identity
@@ -1020,37 +1022,28 @@ impl<N: Array> Identity<N> {
     /// local name, returning the encoded signature bytes.
     ///
     /// Returns `None` for an unheld key or a legacy suite whose public key type differs from `N`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `namespace` is empty. SAKE reserves that namespace so a caller cannot
-    /// obtain a handshake signature by passing a transcript summary as `message`.
-    pub fn sign(&self, own: &Suite, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
-        assert!(!namespace.is_empty(), "namespace must not be empty");
+    pub fn sign(&self, own: &Suite, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
         let signer = self.holding(&own.id, own.key(&self.name.encode()))?;
         if own.scheme().is_none() && signer.key_type() != TypeId::of::<N>() {
             return None;
         }
-        Some(signer.sign(namespace, message))
+        Some(signer.sign(namespace.get(), message))
     }
 
     /// Returns whether `signature` verifies `message` in `namespace` under the key `suite` gives
     /// the peer named `name`.
     ///
     /// The signature is checked under the configuration the suite selects and no other. Returns
-    /// `false` for an empty namespace, a missing configuration or an invalid signature.
+    /// `false` for a missing configuration or an invalid signature.
     /// A legacy suite also requires a name of its public key type.
     pub fn verify(
         &self,
         name: &N,
         suite: &Suite,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
-        if namespace.is_empty() {
-            return false;
-        }
         let Some(mode) = self.default_signer(&suite.id) else {
             return false;
         };
@@ -1059,7 +1052,7 @@ impl<N: Array> Identity<N> {
         }
         suite
             .peer_key(mode.as_ref(), &name.encode())
-            .is_ok_and(|key| mode.verify(key.as_ref(), namespace, message, signature))
+            .is_ok_and(|key| mode.verify(key.as_ref(), namespace.get(), message, signature))
     }
 
     /// Returns a signer whose public key type is `N`, if one was added.
@@ -1080,22 +1073,19 @@ impl<N: Array> Identity<N> {
     /// Returns whether `signature` verifies `message` in `namespace` under the key `name`
     /// itself is, using an added configuration whose public key type is `N`.
     ///
-    /// Returns `false` for an empty namespace, an invalid signature or a name type that
-    /// no configuration uses as its public key type.
+    /// Returns `false` for an invalid signature or a name type that no configuration
+    /// uses as its public key type.
     pub fn verify_keyed(
         &self,
         name: &N,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
-        if namespace.is_empty() {
-            return false;
-        }
         let Some(mode) = self.keyed_mode() else {
             return false;
         };
-        mode.verify(name, namespace, message, signature)
+        mode.verify(name, namespace.get(), message, signature)
     }
 }
 
@@ -2331,7 +2321,7 @@ mod test {
             assert!(
                 dialer_sake
                     .identity()
-                    .sign(&keyed, NAMESPACE, b"msg")
+                    .sign(&keyed, NonEmptyBytes!(NAMESPACE), b"msg")
                     .is_none()
             );
             let (dialed, listened) = handshake(

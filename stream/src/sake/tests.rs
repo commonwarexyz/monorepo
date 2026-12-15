@@ -1261,7 +1261,7 @@ fn test_upgrade_dial_with_another_record_version_panics() {
         let _ = crate::Upgrader::dial(
             upgrader,
             context,
-            NAMESPACE,
+            NAMESPACE.get(),
             1024,
             label(1),
             cups::Suite::new(labeled(1, 7), cups::Version::V1),
@@ -1494,7 +1494,7 @@ fn test_a_peer_is_keyed_per_configuration() {
             .sign(&v1_recoverable, NAMESPACE, b"msg")
             .is_none()
     );
-    let raw_sig = signer(0).sign(NAMESPACE, b"msg").encode();
+    let raw_sig = signer(0).sign(NAMESPACE.get(), b"msg").encode();
     assert!(!d.identity().verify(
         &name(signer(0).public_key()),
         &v1_recoverable,
@@ -1873,28 +1873,16 @@ fn test_signer_is_added_once() {
     let _ = multi(key(0), 0, &[TestKind::Ed25519, TestKind::Ed25519]);
 }
 
-const NAMESPACE: &[u8] = b"multi_signatures";
+const NAMESPACE: NonEmptyBytes<'_> = NonEmptyBytes!(b"multi_signatures");
 const MESSAGE: &[u8] = b"message";
 
 #[test]
-#[should_panic(expected = "namespace must not be empty")]
-fn application_signing_requires_a_namespace() {
-    let identity = held_identity(key(0), &[0]);
-    let summary = Transcript::new(NAMESPACE, Framing::V1).summarize();
-    let _ = identity.sign(&labeled(0, 7), b"", summary.as_ref());
-}
-
-#[test]
 fn application_signatures_exclude_transcript_summaries() {
-    let namespace = &[0];
+    let namespace = NonEmptyBytes!(&[0]);
     let signer = multi_identity(key(0), 0, &[TestKind::Ed25519]);
     let suite = named_suite(0, TestKind::Ed25519);
-    let summary = Transcript::new(NAMESPACE, Framing::V1).summarize();
-
-    // A transcript signature cannot verify as an application signature.
+    let summary = Transcript::new(NAMESPACE.get(), Framing::V1).summarize();
     let transcript = summary.sign(&ed25519::PrivateKey::from_seed(0)).encode();
-    assert!(!signer.verify(&key(0), &suite, b"", summary.as_ref(), &transcript));
-    assert!(!signer.verify_keyed(&key(0), b"", summary.as_ref(), &transcript));
 
     // Even a signature over the exact summary bytes belongs to one domain.
     let application = signer.sign(&suite, namespace, summary.as_ref()).unwrap();
@@ -1965,7 +1953,7 @@ fn test_keyed_signature_verifies_under_the_name() {
     let secp_v1 = Suite::keyed::<secp256r1::PublicKey, _>(X25519, Legacy::V1);
     assert!(signer.sign(&secp_v1, NAMESPACE, MESSAGE).is_none());
     let signature = secp256r1::PrivateKey::from_seed(0)
-        .sign(NAMESPACE, MESSAGE)
+        .sign(NAMESPACE.get(), MESSAGE)
         .encode();
     assert!(!verifier.verify(&key(0), &secp_v1, NAMESPACE, MESSAGE, signature.as_ref()));
 }
@@ -1988,7 +1976,7 @@ fn test_signature_needs_the_configuration() {
 #[test]
 fn test_sign_uses_the_key_the_own_suite_names() {
     let made_by = |signature: &IoBuf, peer: u64| {
-        let expected = ed25519::PrivateKey::from_seed(peer).sign(NAMESPACE, MESSAGE);
+        let expected = ed25519::PrivateKey::from_seed(peer).sign(NAMESPACE.get(), MESSAGE);
         signature.as_ref() == expected.encode().as_ref()
     };
     let versions = [Legacy::V0, Legacy::V1];
@@ -2067,7 +2055,7 @@ fn test_signature_width_follows_the_suite(#[values(false, true)] ml_dsa_first: b
     let signature = identity.sign(&ed25519_suite, NAMESPACE, MESSAGE).unwrap();
     assert_eq!(
         signature.as_ref(),
-        ed25519_signer.sign(NAMESPACE, MESSAGE).encode().as_ref()
+        ed25519_signer.sign(NAMESPACE.get(), MESSAGE).encode().as_ref()
     );
 }
 

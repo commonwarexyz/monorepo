@@ -607,7 +607,7 @@ use commonware_stream::{
     cups::Cups,
     sake::{Identity, Sake},
 };
-use commonware_utils::Array;
+use commonware_utils::{Array, NonEmptyBytes};
 
 mod actors;
 mod config;
@@ -709,13 +709,14 @@ impl<H: HasIdentity, C> HasIdentity for Cups<H, C> {
 }
 
 /// CUPS selects record framing. The handshake suite selects the identity key.
+/// An empty namespace returns `None` for signing and `false` for verification.
 impl<N: Array> Records<N, SakeCupsSuite> for Identity<N> {
     fn max_signature_size(&self) -> usize {
         self.max_signature_size()
     }
 
     fn sign(&self, own: &SakeCupsSuite, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
-        self.sign(own.handshake(), namespace, message)
+        self.sign(own.handshake(), NonEmptyBytes::new(namespace)?, message)
     }
 
     fn verify(
@@ -726,7 +727,9 @@ impl<N: Array> Records<N, SakeCupsSuite> for Identity<N> {
         message: &[u8],
         signature: &[u8],
     ) -> bool {
-        self.verify(name, suite.handshake(), namespace, message, signature)
+        NonEmptyBytes::new(namespace).is_some_and(|namespace| {
+            self.verify(name, suite.handshake(), namespace, message, signature)
+        })
     }
 
     fn scheme(&self, suite: &SakeCupsSuite) -> Option<u8> {
@@ -738,7 +741,8 @@ impl<N: Array> Records<N, SakeCupsSuite> for Identity<N> {
     }
 
     fn verify_keyed(&self, name: &N, namespace: &[u8], message: &[u8], signature: &[u8]) -> bool {
-        self.verify_keyed(name, namespace, message, signature)
+        NonEmptyBytes::new(namespace)
+            .is_some_and(|namespace| self.verify_keyed(name, namespace, message, signature))
     }
 }
 
@@ -3198,14 +3202,6 @@ mod tests {
     const GOSSIP_NAMESPACE: &[u8] = b"gossip";
     const GOSSIP_MESSAGE: &[u8] = b"message";
 
-    #[test]
-    #[should_panic(expected = "namespace must not be empty")]
-    fn record_signing_requires_a_namespace() {
-        let signer = ed25519::PrivateKey::from_seed(0);
-        let identity = Identity::new(signer.public_key()).with(signer, sake::X25519);
-        let _ = Records::sign(&identity, &keyed_suite(), b"", GOSSIP_MESSAGE);
-    }
-
     /// A keyed suite verifies under the name itself. A named suite verifies under the key
     /// it assigns to that name.
     #[test]
@@ -3254,6 +3250,7 @@ mod tests {
         assert!(summary.verify(&key, &signature));
         let signature = signature.encode();
         for suite in [&keyed, &labeled] {
+            assert!(Records::sign(&identity, suite, b"", summary.as_ref()).is_none());
             assert!(!Records::verify(
                 &identity,
                 &key,
