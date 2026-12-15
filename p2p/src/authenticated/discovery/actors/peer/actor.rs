@@ -19,6 +19,7 @@ use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, IoBufs, Metrics, Quota, RateLimiter, Spawner,
     iobuf::EncodeExt,
+    reschedule,
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use commonware_stream::{Receiver, Sender};
@@ -302,9 +303,14 @@ where
                         // message because they are expected immediately after the greeting exchange
                         // (we send BitVec right after our greeting, and they may respond with Peers
                         // or NamedPeers).
+                        //
+                        // The loop yields after each dropped message. A read that the buffer of
+                        // the stream can serve does not yield, so a flood of messages over quota
+                        // would otherwise hold a worker thread.
                         types::Payload::BitVec(bit_vec) => {
                             // Drop a BitVec message that is over quota
                             if !bit_vec_throttle.try_receive(first_bit_vec_received) {
+                                reschedule().await;
                                 continue;
                             }
                             first_bit_vec_received = true;
@@ -316,6 +322,7 @@ where
                             // Drop a message that is over the quota that Peers and NamedPeers
                             // share, before its records are verified
                             if !peers_throttle.try_receive(first_peers_received) {
+                                reschedule().await;
                                 continue;
                             }
                             first_peers_received = true;
@@ -336,6 +343,7 @@ where
                                 &limited_named_peers,
                                 first_peers_received,
                             ) {
+                                reschedule().await;
                                 continue;
                             }
                             first_peers_received = true;

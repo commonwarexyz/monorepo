@@ -10,7 +10,7 @@ use crate::authenticated::{
 use commonware_codec::Decode;
 use commonware_macros::select_loop;
 use commonware_runtime::{
-    Clock, IoBufs, Metrics, Quota, RateLimiter, Spawner, iobuf::EncodeExt,
+    Clock, IoBufs, Metrics, Quota, RateLimiter, Spawner, iobuf::EncodeExt, reschedule,
     telemetry::metrics::CounterFamily,
 };
 use commonware_stream::{Receiver, Sender};
@@ -166,8 +166,12 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
                     types::Message::Ping => {
                         // We ignore ping messages, they are only used to keep
                         // the connection alive. The throttle counts a ping over quota as rate
-                        // limited.
-                        ping_throttle.try_receive(true);
+                        // limited. The loop yields after such a ping. A read that the buffer of
+                        // the stream can serve does not yield, so a flood of pings over quota
+                        // would otherwise hold a worker thread.
+                        if !ping_throttle.try_receive(true) {
+                            reschedule().await;
+                        }
                     }
                 }
             }
