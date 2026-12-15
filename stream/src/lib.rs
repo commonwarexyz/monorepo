@@ -25,12 +25,11 @@
 /// let _ = Namespace!(b"");
 /// ```
 #[cfg(not(any(
-    commonware_stability_BETA,
     commonware_stability_GAMMA,
     commonware_stability_DELTA,
     commonware_stability_EPSILON,
     commonware_stability_RESERVED
-)))] // ALPHA
+)))] // BETA
 #[macro_export]
 macro_rules! Namespace {
     ($bytes:expr) => {

@@ -65,7 +65,6 @@
 //! the connection after handshake failure or cancellation.
 
 mod protocol;
-#[commonware_macros::stability(ALPHA)]
 pub use crate::Namespace;
 pub use commonware_cryptography::handshake::sake::{Version, X25519};
 pub use protocol::{Error, Keyed, Legacy, Named, Namespace, Sake, Suite};
