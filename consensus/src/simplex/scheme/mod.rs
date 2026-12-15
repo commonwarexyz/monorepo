@@ -5,9 +5,10 @@
 //! Signing schemes differ in whether per-validator activities can be used as evidence of either
 //! liveness or of committing a fault:
 //!
-//! - **Attributable Schemes** ([`ed25519`], [`bls12381_multisig`], [`secp256r1`], [`ml_dsa`], [`fn_dsa`], [`faest`], [`slh_dsa`], [`wots_c`]): Individual signatures can be
-//!   presented to some third party as evidence of either liveness or of committing a fault. Certificates contain signer
-//!   indices alongside individual signatures, enabling secure per-validator activity tracking and conflict detection.
+//! - With [`ed25519`], [`bls12381_multisig`], [`secp256r1`], [`ml_dsa`], [`fn_dsa`], [`faest`],
+//!   [`slh_dsa`] and [`wots_c`], a validator's signed vote is **attributable**. A third party can
+//!   verify it as evidence of participation or a fault. Certificates identify the signers. BLS
+//!   multisignatures aggregate their signatures. The other schemes retain each signature.
 //!
 //! - **Non-Attributable schemes** ([`bls12381_threshold`]): Individual signatures cannot be presented
 //!   to some third party as evidence of either liveness or of committing a fault because they can be forged
@@ -72,10 +73,10 @@ use commonware_utils::{N3f1, union};
 pub mod bls12381_multisig;
 pub mod bls12381_threshold;
 pub mod ed25519;
+pub mod ml_dsa;
 commonware_macros::stability_mod!(ALPHA, pub mod secp256r1);
 commonware_macros::stability_mod!(ALPHA, pub mod faest);
 commonware_macros::stability_mod!(ALPHA, pub mod fn_dsa);
-commonware_macros::stability_mod!(ALPHA, pub mod ml_dsa);
 commonware_macros::stability_mod!(ALPHA, pub mod slh_dsa);
 commonware_macros::stability_mod!(ALPHA, pub mod wots_c);
 

@@ -37,12 +37,12 @@
 //! ```text
 //!   variants                                                implementation   builds
 //!   -----------------------------------------------------   --------------   ----------------------------------
-//!   MlKem512, MlKem768, MlKem1024                           aws-lc           ALPHA, x86_64 or aarch64, with std
+//!   MlKem512, MlKem768, MlKem1024                           aws-lc           BETA, x86_64 or aarch64, with std
 //!   native::MlKem512, native::MlKem768, native::MlKem1024   this crate       WIP, with alloc
 //! ```
 //!
-//! Builds inside this repository include `WIP`, and dependents build at `ALPHA`. A build in which
-//! neither row applies has no variants.
+//! Workspace builds include `WIP`. Dependents get `ALPHA` and higher levels by default. Without
+//! `WIP`, this crate exposes variants only on x86_64 and AArch64 with `std`.
 //!
 //! The native implementation uses the [CPU profiles of commonware-simd](commonware_simd). With
 //! `commonware-simd/std`, it selects a profile at runtime. Otherwise it uses the CPU features
@@ -125,40 +125,6 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
-#[cfg(all(
-    not(feature = "std"),
-    any(
-        all(
-            test,
-            any(target_arch = "x86_64", target_arch = "aarch64"),
-            not(any(
-                commonware_stability_BETA,
-                commonware_stability_GAMMA,
-                commonware_stability_DELTA,
-                commonware_stability_EPSILON,
-                commonware_stability_RESERVED
-            ))
-        ),
-        all(
-            commonware_stability_WIP,
-            not(any(
-                commonware_stability_ALPHA,
-                commonware_stability_BETA,
-                commonware_stability_GAMMA,
-                commonware_stability_DELTA,
-                commonware_stability_EPSILON,
-                commonware_stability_RESERVED
-            ))
-        )
-    )
-))]
-extern crate alloc;
-
-// A build includes `WIP` when it sets `commonware_stability_WIP` and no higher level. Within an
-// `ALPHA` scope, which excludes the levels above `ALPHA`, that is
-// `all(commonware_stability_WIP, not(commonware_stability_ALPHA))`.
-
-// The implementation of this crate, and the variants that run it.
 commonware_macros::stability_scope!(WIP {
     pub mod native;
 
@@ -166,8 +132,7 @@ commonware_macros::stability_scope!(WIP {
     pub mod fuzz;
 });
 
-// aws-lc, which the other variants run. It needs `std` and builds only for x86_64 and aarch64.
-commonware_macros::stability_scope!(ALPHA, cfg(all(
+commonware_macros::stability_scope!(BETA, cfg(all(
     any(feature = "std", test),
     any(target_arch = "x86_64", target_arch = "aarch64")
 )) {
@@ -175,13 +140,20 @@ commonware_macros::stability_scope!(ALPHA, cfg(all(
     pub use scheme::{MlKem512, MlKem768, MlKem1024};
 });
 
-commonware_macros::stability_scope!(ALPHA, cfg(any(
+// The shared types are available whenever at least one backend is enabled.
+commonware_macros::stability_scope!(BETA, cfg(any(
     all(
         any(feature = "std", test),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ),
-    all(commonware_stability_WIP, not(commonware_stability_ALPHA))
+    all(
+        commonware_stability_WIP,
+        not(any(commonware_stability_ALPHA, commonware_stability_BETA))
+    )
 )) {
+    #[cfg(not(feature = "std"))]
+    extern crate alloc;
+
     mod scheme;
     pub use scheme::{Ciphertext, DecapsulationKey, EncapsulationKey, Variant};
 });
