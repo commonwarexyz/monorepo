@@ -386,8 +386,8 @@ mod tests {
     use super::*;
     use crate::stateful::{
         ExecutionError,
-        db::{Closed, ManagedDb, Merkleized as _, cell::tests::split},
-        tests::mocks::{apply_batch, apply_durably},
+        db::{Closed, DatabaseSet, ManagedDb, Merkleized as _, Single, cell::tests::split},
+        tests::mocks::apply_durably,
     };
     use commonware_cryptography::{Sha256, sha256::Digest};
     use commonware_parallel::Sequential;
@@ -395,7 +395,10 @@ mod tests {
         Metrics as _, Runner as _, Supervisor as _,
         buffer::paged::CacheRef,
         deterministic,
-        mocks::{DelayedSyncContext, PendingSyncs, drive_pending_syncs, release_pending_syncs},
+        mocks::{
+            DelayedSyncContext, PendingSyncs, RecordingContext, drive_pending_syncs,
+            release_pending_syncs,
+        },
         telemetry::metrics::metric_samples,
     };
     use commonware_storage::{
@@ -547,7 +550,8 @@ mod tests {
             let db = <UnorderedFixedDb as ManagedDb<_>>::init(context.child("db"), config, None)
                 .await
                 .unwrap();
-            let (writer, reader) = split(db);
+            let db = Single::from(db);
+            let reader = db.reader();
 
             // Creating keys supersedes nothing, so the floor stays below the seeded keys.
             let key = |i: u64| Sha256::hash(&[&i.to_be_bytes()]);
@@ -556,7 +560,7 @@ mod tests {
             let seed = crate::stateful::db::Unmerkleized::merkleize(seed)
                 .await
                 .unwrap();
-            let writer = apply_batch(writer, seed).await;
+            let db = db.apply(seed).await;
 
             // The pending parent and its child each update keys their floor raises do not reach.
             // The parent's raise passes about three times as many operations as the child's.
@@ -598,7 +602,7 @@ mod tests {
             cache.clear();
             let prefetch = reader.read().await.unwrap().prefetch(&child_keys);
             prefetch.await;
-            crate::stateful::db::prefetch_floor(&reader, &parent).await;
+            Single::<UnorderedFixedDb>::prefetch_floors(&reader, &parent).await;
             let before = misses();
             drop(
                 crate::stateful::db::Unmerkleized::merkleize(child())
@@ -608,8 +612,8 @@ mod tests {
             assert_eq!(misses(), before, "a prefetched floor raise must not miss");
 
             // A closed database skips the prefetch.
-            drop(writer);
-            crate::stateful::db::prefetch_floor(&reader, &parent).await;
+            drop(db);
+            Single::<UnorderedFixedDb>::prefetch_floors(&reader, &parent).await;
         });
     }
 
@@ -703,7 +707,7 @@ mod tests {
 
     type DelayedFixedDb = fixed::Db<
         mmr::Family,
-        DelayedSyncContext<deterministic::Context>,
+        DelayedSyncContext<RecordingContext<deterministic::Context>>,
         Digest,
         Digest,
         Sha256,
@@ -714,6 +718,8 @@ mod tests {
     #[test]
     fn apply_does_not_finalize() {
         deterministic::Runner::default().start(|context| async move {
+            // The update and commit span a full page and a partial page in one blob.
+            let (context, recordings) = RecordingContext::new(context);
             let pending = PendingSyncs::default();
             let delayed = DelayedSyncContext {
                 inner: context,
@@ -726,8 +732,10 @@ mod tests {
             )
             .await
             .unwrap();
-            let (writer, reader) = split(db);
+            let db = Single::from(db);
+            let reader = db.reader();
 
+            // Build the parent batch.
             let key = Sha256::hash(&[b"key"]);
             let value = Sha256::hash(&[b"value"]);
             let batch = ManagedDb::new_batch(reader.clone())
@@ -738,32 +746,39 @@ mod tests {
                 .await
                 .unwrap();
 
+            // Apply makes the parent visible without starting durability.
+            let end = merkleized.target().range.end();
             let starts = pending.starts();
-            let writer = apply_batch(writer, merkleized).await;
-
+            let db = db.apply(merkleized).await;
             assert_eq!(pending.starts(), starts, "apply must not start durability");
             {
                 let guard = reader.read().await.unwrap();
                 assert_eq!(guard.get(&key).await.unwrap(), Some(value));
             }
 
-            let (_writer, sync) = writer
-                .mutate(|database| async move {
-                    let (database, sync) = <DelayedFixedDb as ManagedDb<_>>::finalize(database)
-                        .await
-                        .unwrap();
-                    (database, sync)
-                })
-                .await;
+            // The snapshot and the barrier share one write, including the partial page.
+            recordings.clear();
+            let (_db, snapshot, barrier) = db.finalize().await;
+            assert_eq!(recordings.snapshot().writes.len(), 1);
             assert!(
                 pending.starts() > pending.completions(),
                 "finalize must leave its flush parked",
             );
 
+            // Serving and child execution can both read the parent before it is durable.
+            assert_eq!(snapshot.size(), end);
+            assert!(matches!(
+                snapshot.read(*end - 1).await.unwrap(),
+                Operation::Commit(..)
+            ));
+            let child = ManagedDb::new_batch(reader).await.unwrap();
+            assert_eq!(child.get(&key).await.unwrap(), Some(value));
+
+            // Only releasing the pending flush completes the barrier.
+            let mut durable = std::pin::pin!(barrier.durable());
+            assert!(futures::poll!(&mut durable).is_pending());
             release_pending_syncs(&pending);
-            drive_pending_syncs(&pending, sync)
-                .await
-                .expect("flush must succeed once released");
+            assert!(durable.await);
         });
     }
 }

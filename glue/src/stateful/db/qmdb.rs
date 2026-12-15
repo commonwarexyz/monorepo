@@ -86,6 +86,7 @@ pub trait Qmdb: sync::Database<Config: Send> + Sync {
     ) -> impl Future<Output = Result<(Self, Handle<()>), Error<Self::Family>>> + Send;
 
     /// Capture a snapshot of the applied state (see [`ManagedDb::snapshot`]).
+    /// Immediately after [`Self::start_sync`], capture must not wait for its handle.
     fn snapshot(
         self,
     ) -> impl Future<Output = Result<(Self, Self::Snapshot), Error<Self::Family>>> + Send;
@@ -239,6 +240,18 @@ impl<D: Qmdb> ManagedDb<D::Context> for D {
 
     async fn snapshot(self) -> Result<(Self, D::Snapshot), Error<D::Family>> {
         Qmdb::snapshot(self).await
+    }
+
+    async fn finalize_with_snapshot(
+        self,
+    ) -> Result<(Self, D::Snapshot, Handle<()>), Error<D::Family>> {
+        // With no intervening append, capture has no pages left to flush.
+        //
+        // start_sync   write [full pages | partial page] together -> sync pending
+        // snapshot            share        copy
+        let (db, handle) = Qmdb::start_sync(self).await?;
+        let (db, snapshot) = Qmdb::snapshot(db).await?;
+        Ok((db, snapshot, handle))
     }
 
     async fn prune(self, target: &Self::SyncTarget) -> Result<Self, Error<D::Family>> {

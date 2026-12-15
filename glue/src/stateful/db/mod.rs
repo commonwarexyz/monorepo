@@ -13,10 +13,9 @@
 //! 1. [`Unmerkleized`]: a mutable batch (concrete types expose reads and writes).
 //! 2. [`Merkleized`]: a sealed batch with a computed state root.
 //! 3. Applied: [`ManagedDb::apply`] exposes the batch as a recoverable checkpoint.
-//!    [`ManagedDb::finalize`] then starts persisting it, and a [`Barrier`] observes completion.
-//!    A barrier covers the state applied before it was requested. Later batches may be applied
-//!    while it is pending. Finalize also captures each database's serving snapshot, published
-//!    for resolver serving (see [`Subscriber`]).
+//!    [`ManagedDb::finalize_with_snapshot`] captures that state for peers and starts
+//!    persisting it. A [`Barrier`] observes completion. Batches applied while it is pending
+//!    can share the next barrier.
 //!
 //! [`DatabaseSet`] groups one or more [`ManagedDb`] instances into one unit for execution and
 //! commit. [`Single`] implements it for one database, and tuples of up to eight [`Single`]
@@ -291,6 +290,21 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
     /// including state that may not yet be durable. It may wait for the persistence a pending
     /// [`Self::finalize`] started.
     fn snapshot(self) -> impl Future<Output = Result<(Self, Self::Snapshot), Self::Error>> + Send;
+
+    /// Captures and starts persisting the same applied state. The snapshot must be usable
+    /// while the handle is pending. The handle has the same contract as [`Self::finalize`].
+    ///
+    /// Capture first when [`Self::snapshot`] could wait for a pending sync. Backends that
+    /// can share the flush between both operations can override this method.
+    fn finalize_with_snapshot(
+        self,
+    ) -> impl Future<Output = Result<(Self, Self::Snapshot, Handle<()>), Self::Error>> + Send {
+        async move {
+            let (db, snapshot) = self.snapshot().await?;
+            let (db, handle) = db.finalize().await?;
+            Ok((db, snapshot, handle))
+        }
+    }
 
     /// Prunes the database to a previously finalized sync target.
     ///
@@ -1723,22 +1737,21 @@ async fn snapshot<E, T: ManagedDb<E>>(
     index: Option<usize>,
 ) -> (Single<T>, T::Snapshot) {
     let Single { writer } = member;
-    let (writer, snapshot) = writer.mutate(|database| capture(database, index)).await;
+    let (writer, snapshot) = writer
+        .mutate(|database| async move {
+            match database.snapshot().await {
+                Ok(result) => result,
+                Err(err) => {
+                    let index = index.map_or(String::new(), |i| format!("index {i}, "));
+                    panic!(
+                        "database snapshot capture failed ({index}type {}): {err:?}",
+                        core::any::type_name::<T>(),
+                    );
+                }
+            }
+        })
+        .await;
     (Single { writer }, snapshot)
-}
-
-/// Captures `database`'s applied state, panicking if the capture fails.
-async fn capture<E, T: ManagedDb<E>>(database: T, index: Option<usize>) -> (T, T::Snapshot) {
-    match database.snapshot().await {
-        Ok(result) => result,
-        Err(err) => {
-            let index = index.map_or(String::new(), |i| format!("index {i}, "));
-            panic!(
-                "database snapshot capture failed ({index}type {}): {err:?}",
-                core::any::type_name::<T>(),
-            );
-        }
-    }
 }
 
 #[tracing::instrument(name = "stateful.db.finalize", level = "info", skip_all, fields(index = index))]
@@ -1749,10 +1762,8 @@ async fn finalize<E, T: ManagedDb<E>>(
     let Single { writer } = member;
     let (writer, (snapshot, handle)) = writer
         .mutate(|database| async move {
-            // Capture while the preceding sync is complete and the next has yet to start.
-            let (database, snapshot) = capture(database, index).await;
-            match database.finalize().await {
-                Ok((database, handle)) => (database, (snapshot, handle)),
+            match database.finalize_with_snapshot().await {
+                Ok((database, snapshot, handle)) => (database, (snapshot, handle)),
                 Err(err) => {
                     let index = index.map_or(String::new(), |i| format!("index {i}, "));
                     panic!(
