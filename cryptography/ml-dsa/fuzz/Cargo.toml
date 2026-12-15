@@ -14,12 +14,21 @@ unused_dependencies = "allow"
 
 [dependencies]
 arbitrary.workspace = true
+commonware-codec.workspace = true
+commonware-cryptography.workspace = true
 commonware-cryptography-ml-dsa = { workspace = true, features = [ "fuzz" ] }
 libfuzzer-sys.workspace = true
 
 [[bin]]
 name = "ml_dsa"
 path = "fuzz_targets/ml_dsa.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ml_dsa_operations"
+path = "fuzz_targets/ml_dsa_operations.rs"
 test = false
 doc = false
 bench = false
