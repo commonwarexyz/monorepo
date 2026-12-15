@@ -1,16 +1,16 @@
-//! Multi-lane SHAKE256 built on `commonware-simd` for FIPS 205 SHAKE `PRF`, `F`, and `H` calls.
+//! Batched SHAKE256 for the `PRF`, `F` and `H` functions in FIPS 205.
 //!
-//! Each call absorbs `PK.seed (n) || ADRS (32) || M` with `M` of `n` or `2 * n` bytes. That is
-//! at most 128 bytes, below the 136-byte SHAKE256 rate, so each call is one `Keccak-f[1600]`
-//! permutation and the `n`-byte output is the first `n / 8` state words. A lane's input words:
+//! The public seed, address and one or two nodes occupy at most 128 bytes. Padding fits in the same
+//! 136-byte rate block. One `Keccak-f[1600]` permutation supplies all `n` output bytes.
 //!
 //! ```text
-//!   word   0 .. NW     NW .. NW+4   NW+4 .. NW+4+MW   NW+4+MW   ..   16
-//!          PK.seed     ADRS         M                 0x1f      0    0x80 << 56
+//!     PK.seed  | ADRS      | M          | padding
+//!     n bytes  | 32 bytes  | n or 2n    | 0x1f ... 0x80
 //! ```
 //!
-//! ADRS word 3 holds the chain address in its low half and the big-endian hash address in its
-//! high half, so a chain step rewrites one word per lane.
+//! At the maximum input length both padding bytes occupy word 16. For WOTS+ chains the last address
+//! word holds the chain and hash indices. The hash index occupies the high 32 bits in big-endian
+//! byte order. Only those bits of the address change between steps.
 
 use super::{
     Adrs, clear_rows,
@@ -20,6 +20,7 @@ use commonware_cryptography_keccak::{self as keccak, WORDS};
 use commonware_simd::{ArmV9, Operation, Simd, dispatch};
 use core::marker::PhantomData;
 
+/// Largest vector group of 64-bit Keccak lanes.
 const MAX_U64_LANES: usize = 8;
 
 /// Most scalar lanes a [Permute] implementation adds to the vector lanes.
@@ -28,6 +29,7 @@ const MAX_SCALAR_LANES: usize = 1;
 /// A `Keccak-f[1600]` implementation for backend `S`, permuting the vector state `a` and
 /// [Self::SCALAR_LANES] scalar states `scalar` side by side.
 trait Permute<S: Simd> {
+    /// Additional states permuted in scalar registers alongside the vector group.
     const SCALAR_LANES: usize;
 
     fn permute(simd: S, a: &mut [S::U64; WORDS], scalar: &mut [[u64; WORDS]; MAX_SCALAR_LANES]);
@@ -54,7 +56,8 @@ impl<S: ArmV9> Permute<S> for Arm {
     }
 }
 
-/// Lane state for `NW = n / 8` output words and `MW` message words, one lane per `U64` lane.
+/// One job uses `MW` message words and returns `NW = n / 8` words. Scalar jobs follow the vector
+/// lanes.
 struct ShakeLanes<'a, S: Simd, P, const NW: usize, const MW: usize> {
     simd: S,
     pk_seed: [S::U64; NW],
@@ -114,6 +117,7 @@ impl<S: Simd, P: Permute<S>, const NW: usize, const MW: usize> LaneKernel
 
     #[inline(always)]
     fn step(&mut self) {
+        // Build one rate block per lane, including both padding bytes when they share a word.
         let simd = self.simd;
         let mut a = [simd.u64_splat(0); WORDS];
         a[..NW].copy_from_slice(&self.pk_seed);
@@ -126,7 +130,7 @@ impl<S: Simd, P: Permute<S>, const NW: usize, const MW: usize> LaneKernel
         a[NW + 4 + MW] = simd.u64_splat(0x1f);
         a[16] = simd.u64_xor(a[16], simd.u64_splat(0x80 << 56));
 
-        // Scalar lanes follow the vector lanes.
+        // Use the same padding positions for the optional scalar state.
         let first = S::U64_LANES;
         let mut scalar = [[0u64; WORDS]; MAX_SCALAR_LANES];
         for (k, s) in scalar.iter_mut().enumerate().take(P::SCALAR_LANES) {
@@ -141,6 +145,7 @@ impl<S: Simd, P: Permute<S>, const NW: usize, const MW: usize> LaneKernel
             s[16] ^= 0x80 << 56;
         }
 
+        // Feed each truncated output back into its own lane.
         P::permute(simd, &mut a, &mut scalar);
         for (w, words) in self.msg_words.iter_mut().enumerate().take(NW) {
             simd.u64_store(a[w], words);
@@ -173,7 +178,7 @@ impl ShakeJobs<'_> {
             (24, true) => go!(3, 6),
             (32, false) => go!(4, 4),
             (32, true) => go!(4, 8),
-            _ => unreachable!("SLH-DSA n is 16, 24, or 32"),
+            _ => unreachable!("the SLH-DSA hash width must be 16, 24 or 32 bytes"),
         }
     }
 
@@ -307,8 +312,14 @@ mod tests {
         let n = job.pk_seed.len();
         let got = backends::run!(job);
         for (j, got) in got.iter().enumerate().take(job.adrs.len()) {
-            assert_eq!(got[..n], reference(job, j)[..n], "job {j}");
+            assert_eq!(
+                got[..n],
+                reference(job, j)[..n],
+                "SHAKE256 job {j} must match the reference"
+            );
         }
+
+        // The dispatched API must preserve the job order for both input layouts.
         let mut api = job.vals.clone();
         if job.pairs {
             let mut out = vec![[0u8; MAX_N]; job.adrs.len()];
@@ -326,10 +337,15 @@ mod tests {
             hash_jobs(&job.pk_seed, &job.adrs, &job.steps, Msgs::Chain(&mut api));
         }
         for j in 0..job.adrs.len() {
-            assert_eq!(api[j][..n], got[j][..n], "job {j}");
+            assert_eq!(
+                api[j][..n],
+                got[j][..n],
+                "dispatch must preserve the result for job {j}"
+            );
         }
     }
 
+    /// Compare SHAKE256 chains and pairs with the scalar reference on each backend.
     #[test]
     fn shake256_jobs_match_reference_on_all_backends() {
         for n in [16usize, 24, 32] {
@@ -365,6 +381,7 @@ mod tests {
         }
     }
 
+    /// Vary job counts and chain lengths across the vector and scalar lanes.
     #[test]
     fn minifuzz_shake256_jobs() {
         minifuzz::Builder::default()

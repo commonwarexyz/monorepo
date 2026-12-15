@@ -53,8 +53,8 @@ pub trait HashSuite: Copy + Debug + Ord + Send + Sync + 'static {
         out: &mut [[u8; MAX_N]],
     );
 
-    /// Advances every WOTS+ chain `j` by `steps[j]` `F` calls in place, starting at the hash
-    /// address in `adrs[j]` and incrementing it after each call.
+    /// Advances each chain `j` in place with `steps[j]` calls to `F`, starting at the hash address
+    /// in `adrs[j]`. Only the chain value is written back.
     fn chains(ctx: &Self::Context, adrs: &[Adrs], steps: &[u8], n: usize, vals: &mut [[u8; MAX_N]]);
 
     /// `out[j] = H(PK.seed, adrs[j], input[2 * j] || input[2 * j + 1])` for every job.
@@ -87,10 +87,13 @@ fn h_pairs_one_by_one<H: HashSuite>(
     }
 }
 
-/// FIPS 205 SHA-2 hash suite (Section 11.2).
+/// SHA-2 functions for FIPS 205 Section 11.2.
 ///
-/// Uses SHA-256 for Category 1 (`n = 16`), and SHA-256 (for `F`, `PRF`) paired with SHA-512
-/// (for `H`, `T_l`, `H_msg`, `PRF_msg`) for Categories 3 and 5 (`n = 24, 32`).
+/// ```text
+///     n (bytes)    F, PRF     H, T_l, H_msg, PRF_msg
+///     16           SHA-256    SHA-256
+///     24 or 32     SHA-256    SHA-512
+/// ```
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Sha2;
 
@@ -221,6 +224,7 @@ impl HashSuite for Sha2 {
         n: usize,
         out: &mut [u8],
     ) {
+        // Use the same digest size for the message hash and the MGF1 expansion.
         if n == 16 {
             let mut h = Sha256::new();
             h.update(&r[..n]);
@@ -363,7 +367,7 @@ impl HashSuite for Sha2 {
     }
 }
 
-/// FIPS 205 SHAKE256 (SHA-3) hash suite (Section 11.1).
+/// SHAKE256 functions for FIPS 205 Section 11.1.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Shake;
 
@@ -492,6 +496,7 @@ pub struct Blake3;
 
 #[inline]
 fn blake3_short_into(parts: &[&[u8]], out: &mut [u8]) {
+    // One BLAKE3 digest supplies up to 32 bytes. Longer message digests need extendable output.
     if out.len() <= 32 {
         let hash = commonware_cryptography_blake3::hash_parts(parts);
         out.copy_from_slice(&hash.as_bytes()[..out.len()]);
@@ -622,7 +627,7 @@ impl HashSuite for Blake3 {
         n: usize,
         out: &mut [[u8; MAX_N]],
     ) {
-        // The last two tree levels have too few parents to fill a batch.
+        // Hash fewer than four pairs directly to skip staging a batch.
         if adrs.len() < 4 {
             return h_pairs_one_by_one::<Self>(ctx, adrs, input, n, out);
         }

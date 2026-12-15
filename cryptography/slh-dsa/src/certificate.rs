@@ -1,37 +1,26 @@
-//! SLH-DSA signing scheme implementation.
-//!
-//! This module instantiates the [`individual`] certificate scheme with SLH-DSA keys and provides a
-//! macro to generate protocol-specific wrappers.
+//! SLH-DSA signatures for the [`individual`] certificate scheme.
 
 use crate::Signature;
 use commonware_cryptography::certificate::individual;
-// `impl_certificate_slh_dsa!` reaches the macro it wraps through `$crate`.
 #[doc(hidden)]
 pub use commonware_cryptography::impl_certificate_individual;
 
 /// An [`individual::Certificate`] of SLH-DSA signatures.
 pub type Certificate<V> = individual::Certificate<Signature<V>>;
 
-/// Generates an SLH-DSA signing scheme wrapper for a specific protocol.
+/// Generates a protocol-specific SLH-DSA `Scheme` and its constructors. Enabling the `mocks`
+/// feature of `commonware-cryptography` also generates a test `fixture`.
 ///
-/// This macro creates a complete wrapper struct with constructors, `Scheme` trait
-/// implementation, and a `fixture` function for testing when the `mocks` feature of
-/// `commonware-cryptography` is enabled.
-///
-/// # Parameters
-///
-/// - `$subject`: The subject type used as `Scheme::Subject<'a, D>`. Use `'a` and `D`
-///   in the subject type to bind to the GAT lifetime and digest type parameters.
-///
-/// - `$namespace`: The namespace type that implements [`Namespace`].
-///
-/// - `$faults`: The [`Faults`](commonware_utils::Faults) implementation used to compute certificate
-///   quorums.
+/// - `$subject` names the signed subject. Use `'a` and `D` for the lifetime and digest type of
+///   `Scheme::Subject<'a, D>`.
+/// - `$namespace` implements [`Namespace`] for the protocol.
+/// - `$faults` supplies the [`Faults`](commonware_utils::Faults) model for quorum calculations.
 ///
 /// [`Namespace`]: commonware_cryptography::certificate::Namespace
 #[macro_export]
 macro_rules! impl_certificate_slh_dsa {
     ($subject:ty, $namespace:ty, $faults:ty) => {
+        // Resolve the macro through `$crate` even when the caller renames the dependency.
         $crate::certificate::impl_certificate_individual!(
             "SLH-DSA",
             $subject,

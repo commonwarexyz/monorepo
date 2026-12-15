@@ -36,12 +36,25 @@ pub(crate) const ADRS_LEN: usize = 32;
 /// Compressed FIPS 205 address length for SHA-2 parameter sets in bytes.
 pub(crate) const ADRS_COMPRESSED_LEN: usize = 22;
 
+/// Domain for a step of a WOTS+ chain.
 const ADRS_WOTS_HASH: u32 = 0;
+
+/// Domain for compressing WOTS+ chain ends into a public key.
 const ADRS_WOTS_PK: u32 = 1;
+
+/// Domain for XMSS parent nodes.
 const ADRS_TREE: u32 = 2;
+
+/// Domain for FORS leaves and parents.
 const ADRS_FORS_TREE: u32 = 3;
+
+/// Domain for combining the FORS tree roots.
 const ADRS_FORS_ROOTS: u32 = 4;
+
+/// Domain for deriving WOTS+ chain starts.
 const ADRS_WOTS_PRF: u32 = 5;
+
+/// Domain for deriving FORS secret values.
 const ADRS_FORS_PRF: u32 = 6;
 
 /// FIPS 205 32-byte address (`ADRS`).
@@ -154,6 +167,7 @@ impl ParamSpec {
     }
 }
 
+/// Tree dimensions for the 128s profile across all hash families.
 pub(crate) const SPEC_128S: ParamSpec = ParamSpec {
     n: 16,
     h: 63,
@@ -164,6 +178,7 @@ pub(crate) const SPEC_128S: ParamSpec = ParamSpec {
     m: 30,
 };
 
+/// Tree dimensions for the 128f profile across all hash families.
 pub(crate) const SPEC_128F: ParamSpec = ParamSpec {
     n: 16,
     h: 66,
@@ -174,6 +189,7 @@ pub(crate) const SPEC_128F: ParamSpec = ParamSpec {
     m: 34,
 };
 
+/// Tree dimensions for the 192s profile across all hash families.
 pub(crate) const SPEC_192S: ParamSpec = ParamSpec {
     n: 24,
     h: 63,
@@ -184,6 +200,7 @@ pub(crate) const SPEC_192S: ParamSpec = ParamSpec {
     m: 39,
 };
 
+/// Tree dimensions for the 192f profile across all hash families.
 pub(crate) const SPEC_192F: ParamSpec = ParamSpec {
     n: 24,
     h: 66,
@@ -194,6 +211,7 @@ pub(crate) const SPEC_192F: ParamSpec = ParamSpec {
     m: 42,
 };
 
+/// Tree dimensions for the 256s profile across all hash families.
 pub(crate) const SPEC_256S: ParamSpec = ParamSpec {
     n: 32,
     h: 64,
@@ -204,6 +222,7 @@ pub(crate) const SPEC_256S: ParamSpec = ParamSpec {
     m: 47,
 };
 
+/// Tree dimensions for the 256f profile across all hash families.
 pub(crate) const SPEC_256F: ParamSpec = ParamSpec {
     n: 32,
     h: 68,
@@ -242,7 +261,9 @@ fn wots_digits(msg: &[u8], n: usize, digits: &mut [u32; MAX_WOTS_LEN]) {
         digits[2 * i + 1] = lo;
         csum += (15 - hi) + (15 - lo);
     }
-    // len2 = 3, lg_w = 4 -> csum <<= 4, 2 big-endian bytes, extract 3 nibbles.
+
+    // The checksum occupies three base-16 digits. Align them with the top three nibbles of the
+    // big-endian word.
     let csum_shifted = (csum << 4) as u16;
     let csum_bytes = csum_shifted.to_be_bytes();
     digits[len1] = u32::from(csum_bytes[0] >> 4);
@@ -268,12 +289,14 @@ fn wots_pk_gen_many<H: HashSuite>(
     n: usize,
     out: &mut [[u8; MAX_N]],
 ) {
+    /// All chains for one group of XMSS leaves.
     const MAX_CHAINS: usize = LEAF_GROUP * MAX_WOTS_LEN;
+
     let len = 2 * n + 3;
     let chains = out.len() * len;
     debug_assert!(out.len() <= LEAF_GROUP);
 
-    // Secret chain starts, then the full chains.
+    // Derive the secret starts under the PRF address and run every chain to its end.
     let mut chain_adrs = [Adrs::default(); MAX_CHAINS];
     let mut vals = [[0u8; MAX_N]; MAX_CHAINS];
     for ty in [ADRS_WOTS_PRF, ADRS_WOTS_HASH] {
@@ -297,7 +320,7 @@ fn wots_pk_gen_many<H: HashSuite>(
         }
     }
 
-    // Compress each key pair's chain ends.
+    // Compress the chain ends of each key pair into one XMSS leaf.
     let mut tmp = [0u8; MAX_WOTS_LEN * MAX_N];
     for (leaf, (node, ends)) in out.iter_mut().zip(vals.chunks(len)).enumerate() {
         for (dst, end) in tmp.chunks_mut(n).zip(ends) {
@@ -324,6 +347,7 @@ fn wots_sign<H: HashSuite>(
     let mut digits = [0u32; MAX_WOTS_LEN];
     wots_digits(msg, n, &mut digits);
 
+    // Derive the chain starts with the PRF address for this key pair.
     let mut chain_adrs = [retype(adrs, ADRS_WOTS_PRF); MAX_WOTS_LEN];
     for (i, a) in chain_adrs[..len].iter_mut().enumerate() {
         a.set_chain_address(i as u32);
@@ -331,6 +355,7 @@ fn wots_sign<H: HashSuite>(
     let mut vals = [[0u8; MAX_N]; MAX_WOTS_LEN];
     H::prf_many(ctx, sk_seed, &chain_adrs[..len], n, &mut vals[..len]);
 
+    // The message and checksum digits select the signature point on each chain.
     let mut steps = [0u8; MAX_WOTS_LEN];
     for (i, a) in chain_adrs[..len].iter_mut().enumerate() {
         *a = retype(adrs, ADRS_WOTS_HASH);
@@ -357,6 +382,7 @@ fn wots_pk_from_sig<H: HashSuite>(
     let mut digits = [0u32; MAX_WOTS_LEN];
     wots_digits(msg, n, &mut digits);
 
+    // Each signature value starts at its digit and has 15 minus that digit steps remaining.
     let mut chain_adrs = [retype(adrs, ADRS_WOTS_HASH); MAX_WOTS_LEN];
     let mut steps = [0u8; MAX_WOTS_LEN];
     let mut vals = [[0u8; MAX_N]; MAX_WOTS_LEN];
@@ -368,6 +394,7 @@ fn wots_pk_from_sig<H: HashSuite>(
     }
     H::chains(ctx, &chain_adrs[..len], &steps[..len], n, &mut vals[..len]);
 
+    // Compress the recovered chain ends in their original order.
     let mut tmp = [0u8; MAX_WOTS_LEN * MAX_N];
     for (dst, val) in tmp.chunks_mut(n).zip(&vals[..len]) {
         dst.copy_from_slice(&val[..n]);
@@ -381,11 +408,11 @@ fn wots_pk_from_sig<H: HashSuite>(
     );
 }
 
-/// Hashes the `2^height` leaves in `nodes` up to the tree root, one level at a time, and writes
-/// the authentication path of leaf `target` into `auth_out` (`height * n` bytes).
+/// Reduces `2^height` leaves in place. When `target` and `auth_out` are both present, writes the
+/// target's authentication path in `height * n` bytes.
 ///
-/// `adrs` carries the tree's type and key pair. Node `j` at height `z` has tree index
-/// `(offset >> z) + j`. `nodes` is clobbered.
+/// The address supplies the tree type and key pair. Node `j` at height `z` has tree index
+/// `(offset >> z) + j`.
 #[allow(clippy::too_many_arguments)]
 fn merkle_root<H: HashSuite>(
     ctx: &H::Context,
@@ -402,10 +429,13 @@ fn merkle_root<H: HashSuite>(
     let mut parents = vec![[0u8; MAX_N]; nodes.len() / 2];
     let mut node_adrs = [*adrs; MAX_JOBS];
     for z in 0..height {
+        // Save the sibling before overwriting the level with its parents.
         if let (Some(target), Some(auth)) = (target, auth_out.as_deref_mut()) {
             let sibling = ((target >> z) ^ 1) as usize;
             auth[z * n..(z + 1) * n].copy_from_slice(&nodes[sibling][..n]);
         }
+
+        // A node address identifies its height and position across the entire forest.
         let width = nodes.len() >> (z + 1);
         for jobs in chunks(width) {
             for (a, j) in node_adrs.iter_mut().zip(jobs.clone()) {
@@ -438,12 +468,14 @@ fn xmss_tree<H: HashSuite>(
     auth_out: Option<&mut [u8]>,
     root_out: &mut [u8; MAX_N],
 ) {
+    // Generate a group of WOTS+ public keys at a time to fill the hash lanes.
     let mut nodes = vec![[0u8; MAX_N]; 1 << h_prime];
     for (group, leaves) in nodes.chunks_mut(LEAF_GROUP).enumerate() {
         let first = (group * LEAF_GROUP) as u32;
         wots_pk_gen_many::<H>(ctx, sk_seed, adrs, first, n, leaves);
     }
 
+    // Use the tree domain when the leaves become XMSS children.
     let mut tree_adrs = *adrs;
     tree_adrs.set_type_and_clear(ADRS_TREE);
     merkle_root::<H>(
@@ -471,6 +503,7 @@ fn xmss_pk_from_sig<H: HashSuite>(
     n: usize,
     root_out: &mut [u8; MAX_N],
 ) {
+    // Recover the WOTS+ public key at the challenged leaf.
     let wots_bytes = (2 * n + 3) * n;
     let mut wots_adrs = *adrs;
     wots_adrs.set_type_and_clear(ADRS_WOTS_HASH);
@@ -478,6 +511,7 @@ fn xmss_pk_from_sig<H: HashSuite>(
     let mut node = [0u8; MAX_N];
     wots_pk_from_sig::<H>(ctx, &sig_xmss[..wots_bytes], msg, &wots_adrs, n, &mut node);
 
+    // The low bit of the index determines the sibling order at each level.
     let mut tree_adrs = *adrs;
     tree_adrs.set_type_and_clear(ADRS_TREE);
     let auth = &sig_xmss[wots_bytes..];
@@ -528,7 +562,7 @@ fn fors_sign_and_pk<H: HashSuite>(
         let offset = (i as u32) << spec.a;
         let target = indices[i];
 
-        // Leaves: secret values, then F of each.
+        // Save the secret at the selected index before applying F to all the leaves.
         for jobs in chunks(leaves.len()) {
             let leaf_adrs = &mut leaf_adrs[..jobs.len()];
             let leaves = &mut leaves[jobs.clone()];
@@ -547,6 +581,7 @@ fn fors_sign_and_pk<H: HashSuite>(
             H::chains(ctx, leaf_adrs, &ONE_STEP[..jobs.len()], n, leaves);
         }
 
+        // The signature carries the siblings of the selected leaf, from the leaf up.
         merkle_root::<H>(
             ctx,
             &tree_adrs,
@@ -562,6 +597,7 @@ fn fors_sign_and_pk<H: HashSuite>(
     }
     clear_rows(&mut leaves);
 
+    // Compress the roots of all FORS trees into the message signed by XMSS.
     H::t_l(
         ctx,
         &retype(adrs, ADRS_FORS_ROOTS),
@@ -580,12 +616,15 @@ fn fors_pk_from_sig<H: HashSuite>(
     spec: &ParamSpec,
     fors_pk_out: &mut [u8; MAX_N],
 ) {
+    /// Maximum number of FORS trees in any profile.
     const MAX_K: usize = 35;
+
     let n = spec.n;
     let k = spec.k;
     let mut indices = [0u32; MAX_K];
     base_2b(md, spec.a, &mut indices[..k]);
 
+    // Each tree contributes one secret value followed by its authentication path.
     let tree_sig_len = (1 + spec.a) * n;
     let entries = || sig_fors.chunks(tree_sig_len).take(k);
     let mut node_adrs = [retype(adrs, ADRS_FORS_TREE); MAX_K];
@@ -597,6 +636,7 @@ fn fors_pk_from_sig<H: HashSuite>(
     }
     H::chains(ctx, &node_adrs[..k], &ONE_STEP[..k], n, &mut nodes[..k]);
 
+    // Combine all paths at the same height in one batch, preserving left and right order.
     let mut pairs = [[0u8; MAX_N]; 2 * MAX_K];
     for z in 0..spec.a {
         for (i, entry) in entries().enumerate() {
@@ -616,6 +656,7 @@ fn fors_pk_from_sig<H: HashSuite>(
         H::h_pairs(ctx, &node_adrs[..k], &pairs[..2 * k], n, &mut nodes[..k]);
     }
 
+    // Hash the recovered roots in tree order.
     let mut roots = [0u8; MAX_K * MAX_N];
     for (dst, node) in roots.chunks_mut(n).zip(&nodes[..k]) {
         dst.copy_from_slice(&node[..n]);
@@ -629,13 +670,14 @@ fn fors_pk_from_sig<H: HashSuite>(
     );
 }
 
-/// Parses `(md, idx_tree, idx_leaf)` from the `m`-byte `H_msg` digest.
+/// Returns the length of the FORS digest in bytes and the tree and leaf indices from `H_msg`.
 fn split_digest(digest: &[u8], spec: &ParamSpec) -> (usize, u64, u32) {
     let ka_bytes = (spec.k * spec.a).div_ceil(8);
     let tree_bits = spec.h - spec.h_prime;
     let tree_bytes = tree_bits.div_ceil(8);
     let leaf_bytes = spec.h_prime.div_ceil(8);
 
+    // A 256f tree index fills all 64 bits. Only narrower fields need a mask.
     let mut idx_tree = 0u64;
     for &b in &digest[ka_bytes..ka_bytes + tree_bytes] {
         idx_tree = (idx_tree << 8) | u64::from(b);
@@ -644,6 +686,7 @@ fn split_digest(digest: &[u8], spec: &ParamSpec) -> (usize, u64, u32) {
         idx_tree &= (1u64 << tree_bits) - 1;
     }
 
+    // The leaf index starts at the next byte boundary.
     let mut idx_leaf = 0u32;
     for &b in &digest[ka_bytes + tree_bytes..ka_bytes + tree_bytes + leaf_bytes] {
         idx_leaf = (idx_leaf << 8) | u32::from(b);
@@ -693,10 +736,10 @@ pub(crate) fn sign_internal<H: HashSuite>(
     let ctx = H::context(pk_seed, spec.n);
     let mut sig = vec![0u8; spec.sig_len()];
 
-    // R = PRF_msg(SK.prf, PK.seed, M')
+    // Derive the signature randomizer R with the public seed as opt_rand.
     H::prf_msg(sk_prf, pk_seed, prefix, msg, spec.n, &mut sig[..spec.n]);
 
-    // digest = H_msg(R, PK.seed, PK.root, M')
+    // Hash R with the public key and message to select the FORS leaves and hypertree path.
     let mut digest = [0u8; MAX_M];
     H::h_msg(
         &sig[..spec.n],
@@ -709,7 +752,7 @@ pub(crate) fn sign_internal<H: HashSuite>(
     );
     let (ka_bytes, mut idx_tree, mut idx_leaf) = split_digest(&digest[..spec.m], spec);
 
-    // FORS signature + public key
+    // The FORS public key becomes the message for the first XMSS layer.
     let mut adrs = Adrs::default();
     adrs.set_tree_address(idx_tree);
     adrs.set_type_and_clear(ADRS_FORS_TREE);
@@ -727,7 +770,7 @@ pub(crate) fn sign_internal<H: HashSuite>(
         &mut current_root,
     );
 
-    // Hypertree signature (d XMSS layers)
+    // Each layer signs the root from the preceding step and provides its own authentication path.
     let wots_bytes = spec.wots_len() * spec.n;
     let xmss_sig_len = (spec.wots_len() + spec.h_prime) * spec.n;
     let leaf_mask = (1u64 << spec.h_prime) - 1;
@@ -767,6 +810,7 @@ pub(crate) fn sign_internal<H: HashSuite>(
         current_root = next_root;
         off += xmss_sig_len;
 
+        // The low bits of the current tree index select the next leaf.
         if layer + 1 < spec.d {
             idx_leaf = (idx_tree & leaf_mask) as u32;
             idx_tree >>= spec.h_prime;
@@ -789,6 +833,7 @@ pub(crate) fn verify_internal<H: HashSuite>(
         return false;
     }
 
+    // Recompute the message digest to select the leaves and authentication paths.
     let ctx = H::context(pk_seed, spec.n);
     let r = &sig[..spec.n];
 
@@ -804,6 +849,7 @@ pub(crate) fn verify_internal<H: HashSuite>(
     );
     let (ka_bytes, mut idx_tree, mut idx_leaf) = split_digest(&digest[..spec.m], spec);
 
+    // Recover the FORS public key from the first signature section after R.
     let fors_len = spec.k * (1 + spec.a) * spec.n;
     let mut adrs = Adrs::default();
     adrs.set_tree_address(idx_tree);
@@ -820,6 +866,7 @@ pub(crate) fn verify_internal<H: HashSuite>(
         &mut node,
     );
 
+    // Use each recovered XMSS root as the message for the next layer.
     let xmss_sig_len = (spec.wots_len() + spec.h_prime) * spec.n;
     let leaf_mask = (1u64 << spec.h_prime) - 1;
     let mut off = spec.n + fors_len;
@@ -849,6 +896,7 @@ pub(crate) fn verify_internal<H: HashSuite>(
         }
     }
 
+    // The final root must match the one in the public key.
     node[..spec.n] == pk_root[..spec.n]
 }
 

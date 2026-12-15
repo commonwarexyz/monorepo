@@ -1,15 +1,12 @@
-//! Multi-lane single-chunk BLAKE3 wrappers over `commonware-cryptography-blake3` for SLH-DSA
-//! internal WOTS+, FORS, and XMSS hashing.
-//!
-//! All inputs handled here are at most 128 bytes (2 blocks, 1 BLAKE3 chunk) and produce up to
-//! 32 bytes of output.
+//! Batched BLAKE3 hashing for WOTS+, FORS and XMSS. Each input fits in two compression blocks and
+//! produces at most 32 output bytes.
 
 use super::{
     ADRS_LEN, Adrs, MAX_N, clear_rows,
     lanes::{self, LaneKernel, chunks},
 };
 
-/// Maximum input length handled by the SIMD multi-lane kernel (2 blocks = 128 bytes).
+/// Largest staged input in bytes, including the public seed and address.
 pub(super) const MAX_SIMD_INPUT: usize = 128;
 
 /// Hashes `count <= 16` equal-length inputs (`in_len <= 128`) using unkeyed BLAKE3, writing
@@ -47,6 +44,7 @@ pub(super) fn f_chain_batch(
         return;
     }
 
+    // A 16-byte seed, address and 16-byte value occupy exactly one 64-byte block.
     if n == 16 {
         let prefix: &[u8; 16] = pk_seed[..16].try_into().unwrap();
         let mut adrs_bytes: [[u8; ADRS_LEN]; 16] =
@@ -68,6 +66,7 @@ pub(super) fn f_chain_batch(
         return;
     }
 
+    // Larger profiles need two blocks. Keep the public seed and fixed address fields across steps.
     let in_len = n + ADRS_LEN + n;
     let mut inputs = [[0u8; MAX_SIMD_INPUT]; 16];
     for lane in 0..count {
@@ -77,6 +76,7 @@ pub(super) fn f_chain_batch(
     }
     let mut simd_out = [[0u8; 32]; 16];
 
+    // Update the hash address and feed each result into the next step.
     for s in 0..steps {
         let hash_be = (start_step + s).to_be_bytes();
         for row in inputs.iter_mut().take(count) {
@@ -88,6 +88,7 @@ pub(super) fn f_chain_batch(
         }
     }
 
+    // Return the values and the addresses used in the final step.
     for lane in 0..count {
         adrs_list[lane].set_hash_address(start_step + steps - 1);
         vals[lane][..n].copy_from_slice(&inputs[lane][n + ADRS_LEN..in_len]);
@@ -96,11 +97,8 @@ pub(super) fn f_chain_batch(
     clear_rows(&mut simd_out);
 }
 
-/// Advances every WOTS+ chain `j` by `steps[j]` steps in place, starting at the hash address in
-/// `adrs[j]`.
-///
-/// Chains that share a step count and starting hash address use [f_chain_batch]. Others run 16
-/// lanes at a time on the lane scheduler.
+/// Advances each WOTS+ chain in place from its own starting address. Chains with equal starts and
+/// step counts share [f_chain_batch]. The lane scheduler handles mixed chains.
 pub(super) fn chains(pk_seed: &[u8], adrs: &[Adrs], steps: &[u8], vals: &mut [[u8; MAX_N]]) {
     let n = pk_seed.len();
     let (Some(first), Some(&first_steps)) = (adrs.first(), steps.first()) else {
@@ -111,6 +109,8 @@ pub(super) fn chains(pk_seed: &[u8], adrs: &[Adrs], steps: &[u8], vals: &mut [[u
         .iter()
         .zip(steps)
         .all(|(a, &s)| a.hash_address() == start && s == first_steps);
+
+    // With equal starts and lengths, every chain in a group advances in lockstep.
     if uniform {
         let mut lane_vals = [[0u8; MAX_N]; 16];
         for (adrs, vals) in adrs.chunks(16).zip(vals.chunks_mut(16)) {
@@ -133,6 +133,7 @@ pub(super) fn chains(pk_seed: &[u8], adrs: &[Adrs], steps: &[u8], vals: &mut [[u
         return;
     }
 
+    // Refill individual lanes as shorter chains finish.
     for jobs in chunks(adrs.len()) {
         let mut kernel = Blake3Lanes {
             pk_seed,
@@ -198,6 +199,7 @@ mod tests {
     use super::*;
     use commonware_invariants::minifuzz;
 
+    /// Compare complete and partial input groups with independent BLAKE3 digests.
     #[test]
     fn hash_many_matches_blake3() {
         for in_len in [16usize, 64, 80, 96, 128] {
@@ -217,6 +219,7 @@ mod tests {
         }
     }
 
+    /// A batch must reproduce both the final hash and the last address of each scalar chain.
     #[test]
     fn chain_batch_matches_scalar() {
         for n in [16usize, 24, 32] {
@@ -253,6 +256,7 @@ mod tests {
         }
     }
 
+    /// Vary the input length and number of jobs across partial and full batches.
     #[test]
     fn minifuzz_blake3_batch() {
         minifuzz::Builder::default()

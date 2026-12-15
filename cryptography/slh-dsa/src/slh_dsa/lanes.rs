@@ -1,25 +1,24 @@
-//! Lane scheduling for batched tweakable-hash jobs.
+//! Schedule independent tweakable hashes across SIMD lanes.
 //!
-//! A job hashes one message under its own address. A chain job feeds each output back as the
-//! next message and increments the address's hash field, as WOTS+ chains do. Kernels run one
-//! job per lane, and [run] refills a lane as soon as its job ends:
+//! [run] starts the longest chains first and refills a lane when its current chain ends. Each step
+//! in a WOTS+ chain uses the preceding output and increments the hash address for the next step.
+//! The step counts come from public data.
 //!
 //! ```text
-//!   lane 0   job 3: 15 steps ...............|job 6: 9 steps ......|
-//!   lane 1   job 0: 12 steps ..........|job 5: 11 steps .........|
-//!   lane 2   job 1: 12 steps ..........|job 2: 4 |job 4: 3 |  idle
-//! ```
+//!     Chains A, B and C need 5, 3 and 2 steps.
 //!
-//! Jobs start longest first, which keeps the tail short when chain lengths differ, as in WOTS+
-//! signing and verification.
+//!     step      1 2 3 4 5
+//!     lane 0    A A A A A
+//!     lane 1    B B B C C
+//! ```
 
 use super::{Adrs, MAX_N};
 use core::ops::Range;
 
-/// Most jobs one kernel call schedules. Callers split longer job lists with [chunks].
+/// Maximum jobs per call to [run]. [chunks] splits longer lists.
 pub(crate) const MAX_JOBS: usize = 512;
 
-/// Most lanes a kernel runs side by side.
+/// Maximum number of simultaneous jobs in a kernel.
 pub(crate) const MAX_LANES: usize = 16;
 
 /// Step counts for jobs that hash once.
@@ -36,7 +35,8 @@ pub(crate) fn chunks(len: usize) -> impl Iterator<Item = Range<usize>> {
 pub(crate) enum Msgs<'a> {
     /// Job `j` hashes `vals[j][..n]` and replaces it with the output, once per step.
     Chain(&'a mut [[u8; MAX_N]]),
-    /// Job `j` hashes `input[2 * j][..n] || input[2 * j + 1][..n]` once into `out[j][..n]`.
+
+    /// For a one-step job, hash `input[2 * j][..n] || input[2 * j + 1][..n]` into `out[j][..n]`.
     Pairs {
         input: &'a [[u8; MAX_N]],
         out: &'a mut [[u8; MAX_N]],
@@ -57,8 +57,7 @@ impl Msgs<'_> {
         matches!(self, Self::Pairs { .. })
     }
 
-    /// Returns job `job`'s message as two `n`-byte halves: a chain value and an empty slice,
-    /// or the two nodes of a pair.
+    /// Returns a chain value and an empty slice, or two `n`-byte nodes for a pair.
     #[inline(always)]
     pub(crate) fn message(&self, job: usize, n: usize) -> [&[u8]; 2] {
         match self {
@@ -98,23 +97,21 @@ pub(crate) trait LaneKernel {
     /// Writes `lane`'s latest output to job `job`.
     fn save(&mut self, lane: usize, job: usize);
 
-    /// Moves `lane` to its next chain step: the latest output becomes the message and the
-    /// hash address increments.
+    /// Prepares the next step using the latest output and the next hash address.
     fn advance(&mut self, lane: usize);
 
-    /// Hashes every lane once. Idle lanes hash stale data.
+    /// Hashes all lanes once. Results from idle lanes are ignored.
     fn step(&mut self);
 }
 
-/// Runs `steps[j]` hashes of every job `j` (at most [MAX_JOBS]) on `kernel`'s lanes. Jobs
-/// with zero steps keep their message.
+/// Runs up to [MAX_JOBS] jobs. Each job takes `steps[j]` hashes and writes to its own output slot.
+/// A zero-step job leaves that slot untouched.
 #[inline(always)]
 pub(crate) fn run<K: LaneKernel>(kernel: &mut K, steps: &[u8]) {
     let lanes = kernel.lanes();
     assert!(steps.len() <= MAX_JOBS && lanes <= MAX_LANES);
 
-    // Order jobs by descending step count (insertion sort, linear for uniform counts), so the
-    // jobs with steps come first.
+    // Insertion sort is linear when the step counts agree. Zero-step jobs end up at the back.
     let mut order = [0u16; MAX_JOBS];
     for (i, &s) in steps.iter().enumerate() {
         let mut k = i;
@@ -128,6 +125,7 @@ pub(crate) fn run<K: LaneKernel>(kernel: &mut K, steps: &[u8]) {
         .iter()
         .map(|&j| j as usize);
 
+    // Retain each job index so completions can write results in the original order.
     let mut job = [0usize; MAX_LANES];
     let mut remaining = [0u8; MAX_LANES];
     let mut live = 0usize;
@@ -140,6 +138,7 @@ pub(crate) fn run<K: LaneKernel>(kernel: &mut K, steps: &[u8]) {
         }
     }
 
+    // Advance unfinished chains. Save a completed lane before assigning it another job.
     while live > 0 {
         kernel.step();
         for lane in 0..lanes {

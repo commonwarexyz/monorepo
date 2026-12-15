@@ -1,9 +1,9 @@
-//! SLH-DSA (FIPS 205 and PQC Suite B BLAKE3) implementation of the
-//! [commonware_cryptography::Verifier] and [commonware_cryptography::Signer] traits.
+//! SLH-DSA implementations of [commonware_cryptography::Signer] and
+//! [commonware_cryptography::Verifier].
 //!
-//! Every type takes its parameter set as a [Variant], parameterized over a [HashFamily]
-//! ([Sha2], [Shake], or [Blake3]) and a security/speed level ([L128s], [L128f], [L192s],
-//! [L192f], [L256s], [L256f]):
+//! A [Variant] combines a [HashFamily] with a security and speed profile. The `s` profiles
+//! ([L128s], [L192s], [L256s]) favor compact signatures. The `f` profiles ([L128f], [L192f],
+//! [L256f]) favor signing speed. Key and signature sizes are in bytes.
 //!
 //! ```text
 //!   level   NIST category   private key   public key   signature
@@ -16,14 +16,11 @@
 //!   L256f               5            96           64       49856
 //! ```
 //!
-//! - [Sha2] and [Shake] implement the 12 standardized parameter sets of NIST FIPS 205.
-//! - [Blake3] implements the 6 `SLH-DSA-B` parameter sets from PQC Suite B, swapping the
-//!   internal hash functions to unkeyed BLAKE3 XOF with full 32-byte addresses and
-//!   `commonware-simd` multi-lane batching.
+//! [Sha2] and [Shake] provide the 12 parameter sets in FIPS 205. [Blake3] provides six `SLH-DSA-B`
+//! variants from PQC Suite B using unkeyed BLAKE3 with full 32-byte addresses.
 //!
-//! A private key encodes as `SK.seed || SK.prf || PK.seed` (`3 * n` bytes) and expands `PK.root`
-//! once on decode. A public key encodes as `PK.seed || PK.root` (`2 * n` bytes). Signing uses
-//! deterministic pure SLH-DSA (`opt_rand = PK.seed`, empty context) over
+//! The private key encoding contains the three seeds. Decoding recomputes the public root. Signing
+//! uses deterministic pure SLH-DSA with `opt_rand = PK.seed` and an empty context over
 //! [commonware_utils::union_unique] of the namespace and message.
 //!
 //! # Example
@@ -43,15 +40,12 @@
 //!
 //! let mut rng = test_rng();
 //!
-//! // Generate a new private key
 //! let signer = PrivateKey::<SlhDsaBlake3_128f>::random(&mut rng);
 //!
-//! // Sign a message
 //! let namespace = b"demo";
 //! let msg = b"hello, world!";
 //! let signature = signer.sign(namespace, msg);
 //!
-//! // Verify the signature
 //! assert!(signer.public_key().verify(namespace, msg, &signature));
 //! # }
 //! ```
@@ -67,8 +61,8 @@ extern crate alloc;
 
 #[cfg(test)]
 mod backends;
-// Modules containing #[macro_export] macros must use verbose cfg.
-// See rust-lang/rust#52234: macro-expanded macro_export macros cannot be referenced by absolute paths.
+
+// Gate the module directly so its exported macro remains accessible by absolute path.
 #[cfg(not(any(
     commonware_stability_BETA,
     commonware_stability_GAMMA,

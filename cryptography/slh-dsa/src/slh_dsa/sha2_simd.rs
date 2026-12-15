@@ -1,9 +1,9 @@
 //! Multi-lane SHA-256 built on `commonware-simd` for FIPS 205 SHA-2 `PRF` and `F` calls, and
 //! `H` calls for `n = 16`.
 //!
-//! Each call hashes `PK.seed || 0^{64-n} || ADRS^c (22 B) || M`, with `M` of `n` bytes (or 32
-//! bytes for `H` at `n = 16`). The first block is a per-key midstate. The rest, at most 54
-//! bytes, fits one padded block:
+//! The first SHA-256 block is `PK.seed` padded with zeros to 64 bytes. Reuse its midstate across
+//! jobs. The compressed address and message take at most 54 bytes, leaving room for padding and the
+//! length in the second block.
 //!
 //! ```text
 //!   word   bytes    content
@@ -13,8 +13,8 @@
 //!   6..    24..64   M[2..], 0x80, zeros, 64-bit bit length in bytes 56..64
 //! ```
 //!
-//! `M` starts mid-word. The multi-lane kernel keeps `M` as big-endian words `m_i` and rebuilds
-//! the block words from 16-bit halves each step:
+//! The message starts mid-word. For WOTS+ chains, splice the big-endian message words `m_i` into
+//! the block at a 16-bit offset.
 //!
 //! ```text
 //!   w4 = chain_lo << 16 | hash >> 16
@@ -22,8 +22,7 @@
 //!   w6 = m_0 << 16      | m_1 >> 16      ...      last = m_last << 16 | 0x8000
 //! ```
 //!
-//! The NEON kernel instead hashes four blocks at a time with the SHA-256 instructions, keeping
-//! each lane's block in memory.
+//! The NEON kernel keeps each block in memory and interleaves four streams of SHA-256 instructions.
 
 use super::{
     Adrs, clear_rows,
@@ -32,6 +31,7 @@ use super::{
 use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch};
 use core::marker::PhantomData;
 
+/// Initial SHA-256 state before absorbing the padded public seed.
 const SHA256_IV: [u32; 8] = [
     0x6a09_e667,
     0xbb67_ae85,
@@ -43,6 +43,7 @@ const SHA256_IV: [u32; 8] = [
     0x5be0_cd19,
 ];
 
+/// SHA-256 round constants in schedule order.
 const SHA256_K: [u32; 64] = [
     0x428a_2f98,
     0x7137_4491,
@@ -367,8 +368,8 @@ impl<S: Simd, C: Compress<S>, const NW: usize, const MW: usize> LaneKernel
 /// Blocks hashed side by side by the NEON kernel.
 const HW_LANES: usize = 4;
 
-/// SHA-256 compressions of `L` independent blocks with the NEON SHA-256 instructions, starting
-/// from `mid`. Interleaving the blocks hides the latency of each round's dependency chain.
+/// Compresses `L` independent blocks from the same midstate. Interleaving lets a round on one block
+/// overlap a dependency in another.
 #[inline(always)]
 fn compress_hw<S: Neon, const L: usize>(
     simd: S,
@@ -493,7 +494,7 @@ impl Sha256Jobs<'_> {
             (16, true) => go!(4, 8),
             (24, false) => go!(6, 6),
             (32, false) => go!(8, 8),
-            _ => unreachable!("SHA-256 H is only used for n = 16"),
+            _ => unreachable!("SHA-256 jobs must use a supported width and pairs must have n = 16"),
         }
     }
 
@@ -520,7 +521,7 @@ impl Sha256Jobs<'_> {
             (16, true) => go!(16, 32),
             (24, false) => go!(24, 24),
             (32, false) => go!(32, 32),
-            _ => unreachable!("SHA-256 H is only used for n = 16"),
+            _ => unreachable!("SHA-256 jobs must use a supported width and pairs must have n = 16"),
         }
     }
 }
@@ -647,10 +648,15 @@ mod tests {
         let n = job.pk_seed.len();
         let got = backends::run!(job);
         for (j, got) in got.iter().enumerate().take(job.adrs.len()) {
-            assert_eq!(got[..n], reference(job, j)[..n], "job {j}");
+            assert_eq!(
+                got[..n],
+                reference(job, j)[..n],
+                "SHA-256 job {j} must match the reference"
+            );
         }
     }
 
+    /// Every backend must agree with the SHA-256 reference on chains and pairs.
     #[test]
     fn sha256_jobs_match_reference_on_all_backends() {
         for n in [16usize, 24, 32] {
@@ -689,6 +695,7 @@ mod tests {
         }
     }
 
+    /// Vary job counts, addresses and chain lengths against the scalar SHA-256 reference.
     #[test]
     fn minifuzz_sha256_jobs() {
         minifuzz::Builder::default()

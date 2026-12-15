@@ -24,7 +24,7 @@ use rand_core::CryptoRng;
 use std::{boxed::Box, sync::Arc, vec};
 use zeroize::Zeroizing;
 
-/// Hash family powering an SLH-DSA instantiation.
+/// Hash family for an SLH-DSA parameter set.
 ///
 /// The trait is sealed to [Sha2] (FIPS 205 Section 11.2), [Shake] (FIPS 205 Section 11.1),
 /// and [Blake3] (PQC Suite B `SLH-DSA-B`).
@@ -79,16 +79,20 @@ mod private {
     }
 
     pub trait SealedParams {
+        /// Tree dimensions and hash lengths for this profile.
         const SPEC: ParamSpec;
     }
 
     pub trait SealedVariant {
         type Suite: HashSuite;
+
+        /// Parameters used by the selected hash suite.
         const SPEC: ParamSpec;
     }
 }
 
-/// FIPS 205 SHA-2 hash family (SHA-256 for 128-bit; SHA-256 + SHA-512 for 192/256-bit).
+/// FIPS 205 SHA-2 family. The 128-bit profiles use SHA-256. The larger profiles use both SHA-256
+/// and SHA-512.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Sha2;
 
@@ -97,7 +101,7 @@ impl private::SealedHash for Sha2 {
 }
 impl HashFamily for Sha2 {}
 
-/// FIPS 205 SHAKE256 (SHA-3) hash family.
+/// FIPS 205 SHAKE256 family.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Shake;
 
@@ -227,47 +231,61 @@ impl<H: HashFamily, P: Parameters> Variant for SlhDsa<H, P> {
 
 /// SLH-DSA-SHA2-128s (FIPS 205).
 pub type SlhDsaSha2_128s = SlhDsa<Sha2, L128s>;
+
 /// SLH-DSA-SHA2-128f (FIPS 205).
 pub type SlhDsaSha2_128f = SlhDsa<Sha2, L128f>;
+
 /// SLH-DSA-SHA2-192s (FIPS 205).
 pub type SlhDsaSha2_192s = SlhDsa<Sha2, L192s>;
+
 /// SLH-DSA-SHA2-192f (FIPS 205).
 pub type SlhDsaSha2_192f = SlhDsa<Sha2, L192f>;
+
 /// SLH-DSA-SHA2-256s (FIPS 205).
 pub type SlhDsaSha2_256s = SlhDsa<Sha2, L256s>;
+
 /// SLH-DSA-SHA2-256f (FIPS 205).
 pub type SlhDsaSha2_256f = SlhDsa<Sha2, L256f>;
 
 /// SLH-DSA-SHAKE-128s (FIPS 205).
 pub type SlhDsaShake128s = SlhDsa<Shake, L128s>;
+
 /// SLH-DSA-SHAKE-128f (FIPS 205).
 pub type SlhDsaShake128f = SlhDsa<Shake, L128f>;
+
 /// SLH-DSA-SHAKE-192s (FIPS 205).
 pub type SlhDsaShake192s = SlhDsa<Shake, L192s>;
+
 /// SLH-DSA-SHAKE-192f (FIPS 205).
 pub type SlhDsaShake192f = SlhDsa<Shake, L192f>;
+
 /// SLH-DSA-SHAKE-256s (FIPS 205).
 pub type SlhDsaShake256s = SlhDsa<Shake, L256s>;
+
 /// SLH-DSA-SHAKE-256f (FIPS 205).
 pub type SlhDsaShake256f = SlhDsa<Shake, L256f>;
 
 /// SLH-DSA-BLAKE3-128s (PQC Suite B `SLH-DSA-B`).
 pub type SlhDsaBlake3_128s = SlhDsa<Blake3, L128s>;
+
 /// SLH-DSA-BLAKE3-128f (PQC Suite B `SLH-DSA-B`).
 pub type SlhDsaBlake3_128f = SlhDsa<Blake3, L128f>;
+
 /// SLH-DSA-BLAKE3-192s (PQC Suite B `SLH-DSA-B`).
 pub type SlhDsaBlake3_192s = SlhDsa<Blake3, L192s>;
+
 /// SLH-DSA-BLAKE3-192f (PQC Suite B `SLH-DSA-B`).
 pub type SlhDsaBlake3_192f = SlhDsa<Blake3, L192f>;
+
 /// SLH-DSA-BLAKE3-256s (PQC Suite B `SLH-DSA-B`).
 pub type SlhDsaBlake3_256s = SlhDsa<Blake3, L256s>;
+
 /// SLH-DSA-BLAKE3-256f (PQC Suite B `SLH-DSA-B`).
 pub type SlhDsaBlake3_256f = SlhDsa<Blake3, L256f>;
 
 /// SLH-DSA private key for variant `V`.
 ///
-/// The encoding is `SK.seed || SK.prf || PK.seed` (`3 * n` bytes). Decoding expands `PK.root`
-/// once, and clones share the expanded key material via `Arc`.
+/// The `3 * n` bytes encode `SK.seed || SK.prf || PK.seed`. Clones share the expanded key.
 #[derive(Clone)]
 pub struct PrivateKey<V: Variant> {
     keys: Arc<Keys<V>>,
@@ -276,17 +294,21 @@ pub struct PrivateKey<V: Variant> {
 struct Keys<V: Variant> {
     /// Padded `3 * n`-byte seed (`SK.seed || SK.prf || PK.seed`, trailing bytes zero).
     seed: Secret<[u8; 3 * MAX_N]>,
+
+    /// Public seed and root derived once when expanding the key.
     public_key: PublicKey<V>,
 }
 
 impl<V: Variant> PrivateKey<V> {
     fn expand(seed: &[u8]) -> Self {
+        // The outer key length fixes all three seed boundaries.
         let n = V::SPEC.n;
         debug_assert_eq!(seed.len(), 3 * n);
         let sk_seed = &seed[..n];
         let pk_seed = &seed[2 * n..3 * n];
         let pk_root = slh_dsa::keygen_internal::<V::Suite>(sk_seed, pk_seed, &V::SPEC);
 
+        // The public encoding contains the public seed followed by the derived root.
         let mut pk_bytes = [0u8; 2 * MAX_N];
         pk_bytes[..n].copy_from_slice(pk_seed);
         pk_bytes[n..2 * n].copy_from_slice(&pk_root[..n]);
@@ -312,9 +334,8 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
     type PublicKey = PublicKey<V>;
 
     fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature {
-        // FIPS 205 caps the context string at 255 bytes and permits an empty context (`0x00 ||
-        // 0x00` still separates pure SLH-DSA from HashSLH-DSA). Because `namespace` is unbounded,
-        // domain separation lives in `union_unique(namespace, msg)` under an empty context.
+        // FIPS 205 limits the context to 255 bytes. Frame the namespace with the message so it can
+        // be longer. Pure SLH-DSA still prepends `0x00 || 0x00` for the empty context.
         let message = union_unique(namespace, msg);
         let n = V::SPEC.n;
         let pk_raw = self.keys.public_key.as_ref();
@@ -499,15 +520,14 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for PublicKey<V> {
         let len = V::PublicKey::SIZE;
         u.fill_buffer(&mut bytes[..len])?;
         Ok(Self::decode(Copying(&bytes[..len]))
-            .expect("any 2*n bytes decode as an SLH-DSA public key"))
+            .expect("every byte string of the public key size must decode"))
     }
 }
 
 /// SLH-DSA signature for variant `V`.
 ///
-/// The payload is heap-allocated to keep large parameter sets (up to 49,856 bytes for `L256f`)
-/// off the stack, and decoding copies out of the input buffer so receive buffers are never pinned.
-/// Any bytes of the parameter set's signature size decode; verification checks validity.
+/// Decoding checks the size and copies the signature out of the receive buffer. Verification checks
+/// the contents.
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Signature<V: Variant> {
     raw: Box<[u8]>,
@@ -526,6 +546,7 @@ impl<V: Variant> Read for Signature<V> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        // Check the full length before allocating an owned buffer for the signature.
         let len = V::Signature::SIZE;
         if buf.remaining() < len {
             return Err(CodecError::EndOfBuffer);
@@ -584,8 +605,7 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for Signature<V> {
     }
 }
 
-/// Implements for `$ty` the byte array conversions that `#[derive(FixedArray)]` with
-/// `#[fixed_array(infallible)]` gives a type without generic parameters.
+/// Provides infallible fixed-array conversions for the generic key and signature types.
 macro_rules! impl_fixed_array {
     ($($ty:ty),+ $(,)?) => {$(
         impl From<[u8; <$ty as FixedSize>::SIZE]> for $ty {
@@ -672,7 +692,10 @@ mod tests {
     use rand_core::Rng as _;
     use rstest::rstest;
 
+    /// Namespace bound to the signed test messages.
     const NAMESPACE: &[u8] = b"test-namespace";
+
+    /// Fixed input for the signing and codec checks.
     const MESSAGE: &[u8] = b"test-message";
 
     /// Official test vectors for an SLH-DSA variant.
@@ -694,8 +717,8 @@ mod tests {
         )+};
     }
 
-    // SHA-2 and SHAKE vectors: NIST ACVP-Server FIPS 205 (SLH-DSA-keyGen-FIPS205 & SLH-DSA-sigGen-FIPS205).
-    // BLAKE3 vectors: PQC-Suite-B/signatures SLH-DSA-B reference test vectors.
+    // The SHA-2 and SHAKE vectors come from the NIST ACVP FIPS 205 keyGen and sigGen sets. The
+    // BLAKE3 vectors come from the PQC-Suite-B/signatures SLH-DSA-B reference implementation.
     impl_vectors!(
         SlhDsaSha2_128s => "sha2_128s",
         SlhDsaSha2_128f => "sha2_128f",
@@ -732,6 +755,7 @@ mod tests {
         ));
     }
 
+    /// Check seed expansion, exact signature bytes and verification against the published vectors.
     #[rstest]
     #[case::sha2_128s(PhantomData::<SlhDsaSha2_128s>)]
     #[case::sha2_128f(PhantomData::<SlhDsaSha2_128f>)]
@@ -754,7 +778,7 @@ mod tests {
     fn test_vectors<V: Vectors>(#[case] _variant: PhantomData<V>) {
         let n = V::SPEC.n;
 
-        // Key generation vectors (sk_seed:sk_prf:pk_seed:pk:sk)
+        // The first three seeds of the reference private key must reproduce its public root.
         for line in V::KEY_GEN.lines().filter(|l| !l.is_empty()) {
             let parts: Vec<&str> = line.split(':').collect();
             assert_eq!(parts.len(), 5);
@@ -774,7 +798,7 @@ mod tests {
             assert_eq!(&expected_sk[2 * n..4 * n], expected_pk.as_slice());
         }
 
-        // Signing and verification vectors
+        // Check both the internal interface and pure signing with a context.
         for line in V::SIGN.lines().filter(|l| !l.is_empty()) {
             let parts: Vec<&str> = line.split(':').collect();
             assert_eq!(parts.len(), 6);
@@ -792,6 +816,7 @@ mod tests {
             assert_eq!(&pk[..n], pk_seed);
             assert_eq!(&pk[n..2 * n], pk_root);
 
+            // Use the framing selected by the vector before comparing the exact signature bytes.
             let sig = match mode {
                 "ext" => slh_dsa::sign_pure::<V::Suite>(
                     sk_seed,
@@ -811,10 +836,11 @@ mod tests {
                     &message,
                     &V::SPEC,
                 ),
-                other => panic!("unexpected vector mode: {other}"),
+                other => panic!("the vector mode must be ext or int, got {other}"),
             };
             assert_eq!(sig, expected_sig);
 
+            // Verify with the same mode and context.
             let valid = match mode {
                 "ext" => slh_dsa::verify_pure::<V::Suite>(
                     pk_seed,
@@ -836,7 +862,7 @@ mod tests {
             };
             assert!(valid);
 
-            // Flipping one bit in the signature fails verification
+            // A single bit flip must invalidate the signature.
             let mut tampered = sig;
             let mid = tampered.len() / 2;
             tampered[mid] ^= 1;
@@ -863,6 +889,7 @@ mod tests {
         }
     }
 
+    /// The matching public key must verify a signature over the framed message.
     #[rstest]
     #[case::sha2_128f(PhantomData::<SlhDsaSha2_128f>)]
     #[case::shake_128f(PhantomData::<SlhDsaShake128f>)]
@@ -876,6 +903,7 @@ mod tests {
         assert!(signer.public_key().verify(NAMESPACE, MESSAGE, &signature));
     }
 
+    /// Verification binds the namespace, message, signature and public key.
     #[rstest]
     #[case::namespace(b"other-namespace", MESSAGE, false, 0)]
     #[case::message(NAMESPACE, b"other-message", false, 0)]
@@ -903,6 +931,7 @@ mod tests {
         assert!(!public_key.verify(namespace, message, &signature));
     }
 
+    /// A seed must reproduce the same public key and signature for a fixed message.
     #[rstest]
     #[case::sha2_128f(PhantomData::<SlhDsaSha2_128f>)]
     #[case::shake_128f(PhantomData::<SlhDsaShake128f>)]
@@ -916,10 +945,12 @@ mod tests {
         assert_ne!(key, other);
         assert_ne!(key.public_key(), other.public_key());
 
+        // The private encoding is exactly the randomness drawn during key generation.
         let mut seed = vec![0u8; V::Seed::SIZE];
         TestRng::new(1).fill_bytes(&mut seed);
         assert_eq!(key.encode().as_ref(), seed.as_slice());
 
+        // Repeated signing must agree, while changing the key or message must change the signature.
         let signature = key.sign(NAMESPACE, MESSAGE);
         assert_eq!(signature, key.sign(NAMESPACE, MESSAGE));
         assert_eq!(signature, same.sign(NAMESPACE, MESSAGE));
@@ -927,6 +958,7 @@ mod tests {
         assert_ne!(signature, key.sign(NAMESPACE, b"other-message"));
     }
 
+    /// Keys and signatures must round-trip at exactly their encoded sizes.
     #[rstest]
     #[case::blake3_128s(PhantomData::<SlhDsaBlake3_128s>)]
     #[case::blake3_128f(PhantomData::<SlhDsaBlake3_128f>)]
@@ -939,6 +971,7 @@ mod tests {
         check_codec(&key.sign(NAMESPACE, MESSAGE));
     }
 
+    /// Fixed arrays and byte slices must preserve the public key and signature encodings.
     #[test]
     fn fixed_array() {
         let key = PrivateKey::<SlhDsaBlake3_128s>::random(TestRng::new(0));
@@ -966,6 +999,7 @@ mod tests {
         assert_eq!(<[u8; 7856]>::from(signature), raw);
     }
 
+    /// Formatting must redact private keys and show the encoded bytes of public values.
     #[test]
     fn formatting() {
         let key = PrivateKey::<SlhDsaBlake3_128f>::random(TestRng::new(0));
@@ -981,6 +1015,7 @@ mod tests {
         assert_eq!(format!("{}", signature), hex(&signature));
     }
 
+    /// Deriving the public key must agree with the signing interface.
     #[test]
     fn from_private_key_to_public_key() {
         let key = PrivateKey::<SlhDsaBlake3_128f>::random(TestRng::new(0));
