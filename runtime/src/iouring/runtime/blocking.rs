@@ -196,6 +196,9 @@ pub(super) struct State {
     pub(super) slots: usize,
     /// Threads currently running user tasks, capped independently of storage.
     running: usize,
+    /// Tasks waiting in the FIFO. Together with running tasks these can
+    /// claim a thread before a newly submitted close.
+    queued_tasks: usize,
     /// Blocking threads that have not finished their final cleanup, including
     /// those that have given up their slot.
     pub(super) threads: usize,
@@ -221,6 +224,14 @@ impl State {
         };
 
         Some(close)
+    }
+
+    /// Append work in submission order and count launches ahead of storage.
+    fn enqueue(&mut self, work: Work) {
+        if matches!(work, Work::Task(_)) {
+            self.queued_tasks += 1;
+        }
+        self.queue.push_back(work);
     }
 
     /// Whether shutdown has nothing left to wait for.
@@ -345,7 +356,7 @@ impl Pool {
 
             // Shutdown can be waiting on either gate. Release the pool
             // lock before taking the dedicated gate's lock.
-            state.queue.push_back(launch);
+            state.enqueue(launch);
             self.done.notify_one();
             drop(state);
             shared.dedicated.notify_close();
@@ -353,34 +364,31 @@ impl Pool {
         }
 
         if let Some(unparker) = state.idle.pop() {
-            state.queue.push_back(launch);
+            state.enqueue(launch);
             drop(state);
             unparker.unpark();
             return Ok(());
         }
 
         let max = shared.cfg.max_blocking_threads.get() as usize;
-        // Include launches that can claim the last task slot before this
-        // job. Otherwise a newly woken thread can take a task that waits
-        // synchronously for the very job it leaves behind.
-        let storage = !matches!(launch, Work::Task(_));
-        let saturated = state.slots == max
-            && storage
-            && state.running
-                + state
-                    .queue
-                    .iter()
-                    .filter(|w| matches!(w, Work::Task(_)))
-                    .count()
-                >= max;
-        if (state.slots < max || saturated)
+        // Count queued launches too. A thread woken for one of them
+        // can take a task that waits synchronously for this job.
+        let tasks = state.running + state.queued_tasks;
+        let saturated = state.slots == max && tasks >= max && !matches!(launch, Work::Task(_));
+
+        // An existing storage worker checks the FIFO before it parks or
+        // exits. Later launches cannot pass the close, so a drop burst can
+        // share that worker without growing a thread per file.
+        let covered = matches!(launch, Work::Close(_)) && state.slots > tasks;
+        if !covered
+            && (state.slots < max || saturated)
             && let Err(error) = Self::start_thread(&mut state, shared, Parker::new(), false)
             && !matches!(launch, Work::Close(_))
         {
             return Err((launch, Error::Io(error.into())));
         }
 
-        state.queue.push_back(launch);
+        state.enqueue(launch);
         Ok(())
     }
 
@@ -468,6 +476,7 @@ impl Pool {
                 }
             } else if let Some(work) = state.queue.pop_front() {
                 if matches!(work, Work::Task(_)) {
+                    state.queued_tasks -= 1;
                     state.running += 1;
                 }
                 return Some(work);
@@ -1959,6 +1968,44 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    /// A burst can share a thread already servicing storage, but a user task
+    /// queued ahead of a close can claim that thread and wait for the close.
+    #[test]
+    fn test_closes_share_a_worker_unless_a_task_can_claim_it() {
+        Runner::new(config()).start(|context| async move {
+            let (entered, entering) = oneshot::channel();
+            let (release, wait) = mpsc::channel();
+            context.shared.submit_job(move |admitted| {
+                admitted.unwrap();
+                entered.send(()).unwrap();
+                wait.recv_timeout(TEST_TIMEOUT).unwrap();
+            });
+            entering.await.unwrap();
+            for _ in 0..64 {
+                context.shared.retire(|| {});
+            }
+            {
+                let state = context.shared.blocking.state();
+                assert_eq!((state.threads, state.queue.len()), (1, 64));
+            }
+            release.send(()).unwrap();
+            until_blocking_idle(&context).await;
+
+            let (entered, entering) = oneshot::channel();
+            let (release, wait) = mpsc::channel();
+            let busy = context
+                .child("busy")
+                .shared(true)
+                .spawn(move |_| async move {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(TEST_TIMEOUT).unwrap();
+                });
+            entering.await.unwrap();
+            context.shared.retire(move || release.send(()).unwrap());
+            busy.await.unwrap();
+        });
+    }
+
     /// A failed first thread start must not run a namespace operation or
     /// destroy a retired file on the ring worker. Shutdown owns the last retry.
     #[test]
@@ -2054,7 +2101,7 @@ mod tests {
             {
                 let mut state = pool.state();
                 assert_eq!(state.idle.len(), 1);
-                state.queue.push_back(blocking::Work::Task(launch));
+                state.enqueue(blocking::Work::Task(launch));
                 state.idle[0].unpark();
             }
 
