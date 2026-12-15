@@ -5733,7 +5733,8 @@ mod tests {
             let two = TestBlock::child(&one, 2);
             let three = TestBlock::child(&two, 3);
             let chain = [genesis, one, two, three];
-            let fixture = scheme_mocks::fixture(&mut context.child("signing"), b"canonical", 1);
+            let mut signing = context.child("signing");
+            let fixture = scheme_mocks::fixture(&mut signing, b"canonical", 1);
             let mut marshal = fixtures::marshal_fixture_with_finalized_block(
                 context.child("marshal"),
                 "canonical",
