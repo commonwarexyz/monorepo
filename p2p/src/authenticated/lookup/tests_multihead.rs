@@ -884,7 +884,8 @@ fn test_multihead_byzantine_protocol_edge_cases() {
             "unregistered IP spoofing honest peer must be rejected"
         );
 
-        assert_eq!(blocked(), before + 2.0);
+        let after = blocked();
+        assert_eq!(after, before + 2.0);
 
         // A registered IP claiming a disconnected peer must match its registered egress IP.
         assert!(
@@ -899,7 +900,10 @@ fn test_multihead_byzantine_protocol_edge_cases() {
             .is_none(),
             "peer dialing with disconnected sec's key from Byz's IP must fail IP check"
         );
-        let sec_ok = dial_as(
+        assert_eq!(blocked(), after, "the listener blocked a registered IP");
+
+        // From its registered IP, the secondary must deliver an empty application message.
+        let (mut tx, mut rx) = dial_as(
             ctx_sec.child("sec_control"),
             signer_sec.clone(),
             addr_a,
@@ -907,8 +911,34 @@ fn test_multihead_byzantine_protocol_edge_cases() {
             LIMIT + MAX_PAYLOAD_OVERHEAD,
         )
         .await
-        .expect("the same peer must be accepted from its own IP");
-        drop(sec_ok);
+        .expect("secondary handshake from its registered IP");
+        tx.send(
+            lookup_types::Message::Data(Data {
+                channel: 0,
+                message: IoBuf::from(b"".as_slice()),
+            })
+            .encode(),
+        )
+        .await
+        .unwrap();
+
+        // A failed reservation closes the socket. Only B's initial probes can precede delivery.
+        let delivery = async {
+            loop {
+                let (from, body) = receiver_a.recv().await.unwrap();
+                if from == pk_sec {
+                    break body;
+                }
+                assert_eq!((from, body.as_ref()), (pk_b.clone(), b"hi-a".as_slice()));
+            }
+        };
+        select! {
+            body = delivery => assert!(body.is_empty()),
+            _ = async { while rx.recv().await.is_ok() {} } => {
+                panic!("secondary disconnected before its message reached A");
+            },
+        }
+        drop((tx, rx));
 
         // Only the disconnected secondary above isolates the source-IP check.
         // B is already connected, and the listener always rejects its own key.
@@ -974,25 +1004,6 @@ fn test_multihead_byzantine_protocol_edge_cases() {
         )
         .await
         .expect("bounds handshake");
-
-        // 0-byte payload (skip any leftover hi-a probe from B's initial connect loop).
-        tx.send(
-            lookup_types::Message::Data(Data {
-                channel: 0,
-                message: IoBuf::from(b"".as_slice()),
-            })
-            .encode(),
-        )
-        .await
-        .unwrap();
-        let body = loop {
-            let (from, body) = receiver_a.recv().await.unwrap();
-            if from == pk_byz {
-                break body;
-            }
-            assert_eq!((from, body.as_ref()), (pk_b.clone(), b"hi-a".as_slice()));
-        };
-        assert!(body.is_empty());
 
         // Exact max_message_size (1024 bytes).
         let exact = vec![0x42u8; LIMIT as usize];
