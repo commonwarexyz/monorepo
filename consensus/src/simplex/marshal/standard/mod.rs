@@ -1275,6 +1275,92 @@ mod tests {
         harness::block_waits_for_durable_finalization_above_it::<H>();
     }
 
+    #[test_traced("WARN")]
+    fn test_standard_retires_only_filled_block_repairs() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|mut context| async move {
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let [
+                (one, first),
+                (two, second),
+                (three, _),
+                (four, _),
+                (five, fifth),
+            ] = harness::finalized_chain::<StandardHarness, 5>(&schemes);
+            let buffer = RecordingBuffer::default();
+            let (mut mailbox, _, resolver, _handle) = start_standard_actor(
+                context.child("validator"),
+                "filled-block-repairs",
+                ConstantProvider::new(schemes[0].clone()),
+                Application::<B>::manual_ack(),
+                Some(buffer.clone()),
+                Start::Anchor(StandardHarness::genesis_block(NUM_VALIDATORS as u16)),
+            )
+            .await;
+            let active = |request: handler::Request<D>| {
+                let request = request.into_inner();
+                resolver
+                    .active_fetches()
+                    .iter()
+                    .any(|fetch| fetch.key == request.key && fetch.subscriber == request.subscriber)
+            };
+            let upper = handler::Request::finalized_by_height(three.digest(), three.height());
+            let lower = handler::Request::finalized_by_height(one.digest(), one.height());
+
+            // A resolver delivery completes its own request without a retain.
+            assert!(mailbox.get_processed().await.is_some());
+            let retains = resolver.retain_count();
+            buffer.insert(five.inner().clone());
+            resolver.respond_to_next_fetch(four.inner().encode());
+            StandardHarness::report_finalization(&mut mailbox, fifth).await;
+            assert!(mailbox.get_block(five.height()).await.is_some());
+            assert!(resolver.wait_for_delivery_response().await);
+            assert!(mailbox.get_block(four.height()).await.is_some());
+            assert_eq!(resolver.retain_count(), retains);
+
+            // The walk requests block three, then switches to the gap below block two.
+            assert!(active(upper));
+            buffer.insert(two.inner().clone());
+            StandardHarness::report_finalization(&mut mailbox, second).await;
+            assert!(mailbox.get_block(two.height()).await.is_some());
+            assert!(active(upper));
+            assert!(active(lower));
+
+            // The buffer does not notify these callers when a block arrives.
+            let waiter = mailbox.subscribe_by_commitment(three.digest(), CommitmentFallback::Wait);
+            let other = mailbox.subscribe_by_commitment(
+                one.digest(),
+                CommitmentFallback::FetchByCommitment {
+                    height: one.height(),
+                    round: None,
+                },
+            );
+            assert!(mailbox.get_block(three.height()).await.is_none());
+            let independent = handler::Request::untrusted(one.digest(), one.height(), None);
+            assert!(active(independent));
+
+            // The report fills the lower gap and the walk finds block three.
+            // Retire both repairs before the application acknowledges anything.
+            let retains = resolver.retain_count();
+            buffer.insert(one.inner().clone());
+            buffer.insert(three.inner().clone());
+            StandardHarness::report_finalization(&mut mailbox, first).await;
+            assert!(mailbox.get_block(three.height()).await.is_some());
+            assert_eq!(
+                mailbox.get_processed().await,
+                Some(Processed::Block(Height::zero()))
+            );
+            assert_eq!(waiter.await.unwrap(), three);
+            assert_eq!(other.await.unwrap(), one);
+            assert_eq!(resolver.retain_count(), retains + 1);
+            assert!(!active(lower));
+            assert!(!active(upper));
+            assert!(active(independent));
+            assert!(active(handler::Request::finalized(three.height())));
+        });
+    }
+
     /// Walkback repair can store the ancestors of a finalized block without their finalizations. A
     /// finalization reported later for one of those processed ancestors is kept, and reporting it
     /// again does not sync the finalized archives.

@@ -5,7 +5,9 @@ use super::{
     certified::Certified,
     delivery::PendingVerification,
     durability::{DispatchGate, Durable as _},
-    floor::{Cutoff, Floor, Processed, State as FloorState, closed_epoch, retained_from},
+    floor::{
+        Cutoff, FetchAdmission, Floor, Processed, State as FloorState, closed_epoch, retained_from,
+    },
     mailbox::{CommitmentFallback, Mailbox, Message},
     staged::Staged,
     stream::Stream,
@@ -56,7 +58,11 @@ use futures::{
     try_join,
 };
 use rand_core::CryptoRng;
-use std::{collections::BTreeMap, future::Future, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    num::NonZeroUsize,
+};
 use tracing::{Instrument as _, Span, debug, info_span, warn};
 
 // Resolver request keys are expressed in the variant commitment type, which
@@ -140,6 +146,10 @@ where
     pending_acks: PendingAcks<A>,
     // Height of the highest stored finalization, or zero if none
     tip: Height,
+    // Outstanding block requests for gaps in the finalized archive.
+    block_repairs: BTreeSet<(Height, V::Commitment)>,
+    // Repairs satisfied outside their resolver delivery during this actor turn.
+    filled_repairs: BTreeSet<(Height, V::Commitment)>,
     // Outstanding subscriptions for blocks
     block_subscriptions: Subscriptions<V>,
     // Commitments known certified above the finalized tip
@@ -360,6 +370,8 @@ where
                 stream,
                 pending_acks: PendingAcks::new(config.max_pending_acks.get()),
                 tip: Height::zero(),
+                block_repairs: BTreeSet::new(),
+                filled_repairs: BTreeSet::new(),
                 block_subscriptions: Subscriptions::new(),
                 certified: Certified::new(),
                 dispatch_gate: DispatchGate::default(),
@@ -546,6 +558,18 @@ where
                     self.stream.is_synced(),
                     "stream must be synced before the actor handles its next event"
                 );
+
+                // A single walk can fill several gaps. Scan the resolver once for all of them.
+                if !self.filled_repairs.is_empty() {
+                    let filled = std::mem::take(&mut self.filled_repairs);
+                    resolver.retain(move |key, subscriber| match (key, subscriber) {
+                        (
+                            Key::Block(commitment),
+                            Annotation::Finalized(handler::Finalized::ByHeight { height }),
+                        ) => !filled.contains(&(*height, *commitment)),
+                        _ => true,
+                    });
+                }
 
                 // Remove any dropped subscribers. If all subscribers dropped, abort the waiter.
                 self.block_subscriptions.retain_open();
@@ -1512,6 +1536,7 @@ where
                 .map_err(BoxedError::from),
         )
         .expect("failed to store floor anchor");
+        self.fill_block_repair(height, finalization.proposal.payload);
         self = self.sync_finalized().await;
         self.advance_tip(round, height, digest, application);
 
@@ -1603,6 +1628,16 @@ where
                     return self;
                 };
                 response.send_lossy(Outcome::Resolved(Resolution::Complete));
+
+                // Complete retires the delivered subscribers. A later subscriber for
+                // the same commitment still needs cancellation when we store the block.
+                for annotation in &annotations {
+                    if let Annotation::Finalized(handler::Finalized::ByHeight { height }) =
+                        annotation
+                    {
+                        self.block_repairs.remove(&(*height, commitment));
+                    }
+                }
 
                 // This block may match the pending floor request. Whether it
                 // installs or is rejected as the floor anchor, do not also
@@ -2336,6 +2371,7 @@ where
             }
         )
         .unwrap_or_else(|e| panic!("failed to finalize: {e}"));
+        self.fill_block_repair(height, V::commitment(block));
 
         // The writes above are buffered and readable before they are durable, so hold dispatch at
         // or above the block until a sync covers them. A finalization that raises the tip also
@@ -2462,6 +2498,29 @@ where
         self.find_block_in_storage_by_commitment(commitment).await
     }
 
+    /// Issue each repair once. The resolver retries it until delivery or cancellation.
+    /// A duplicate queued behind a successful delivery would start another fetch.
+    fn request_block_repair(
+        &mut self,
+        resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
+        height: Height,
+        commitment: V::Commitment,
+    ) {
+        if !self.block_repairs.contains(&(height, commitment))
+            && let FetchAdmission::Issued = self
+                .floor
+                .fetch_if_permitted(resolver, Request::finalized_by_height(commitment, height))
+        {
+            self.block_repairs.insert((height, commitment));
+        }
+    }
+
+    fn fill_block_repair(&mut self, height: Height, commitment: V::Commitment) {
+        if self.block_repairs.remove(&(height, commitment)) {
+            self.filled_repairs.insert((height, commitment));
+        }
+    }
+
     /// Attempt to repair any identified gaps in the finalized blocks archive. Gaps are walked back
     /// from their ends, lowest first, through locally available blocks; the first block a walk
     /// cannot find is requested by commitment, which ends the walk for this pass. Up to
@@ -2506,20 +2565,15 @@ where
                     .expect("finalization missing");
                 let commitment = finalization.proposal.payload;
                 if let Some(block) = self.find_block_by_commitment(buffer, commitment).await {
-                    // If found, persist the block.
+                    // The buffer may support lookup without notifying waiters.
+                    self.block_subscriptions.notify(&block);
                     let stored;
                     (self, stored) = self
                         .store_finalization(last_finalized, &block, Some(finalization), application)
                         .await;
                     wrote |= stored;
                 } else {
-                    // Request the missing block.
-                    self.floor
-                        .fetch_if_permitted(
-                            resolver,
-                            Request::finalized_by_height(commitment, last_finalized),
-                        )
-                        .ignore();
+                    self.request_block_repair(resolver, last_finalized, commitment);
                 }
             }
         }
@@ -2554,6 +2608,7 @@ where
                     .find_block_by_commitment(buffer, parent_commitment)
                     .await
                 {
+                    self.block_subscriptions.notify(&block);
                     let finalization = self.cache.get_finalization_for(parent_digest).await;
                     let next = (block.height(), block.parent(), V::parent_commitment(&block));
                     let stored;
@@ -2572,12 +2627,7 @@ where
                     let parent_height = height
                         .previous()
                         .expect("cursor above gap start has a parent");
-                    self.floor
-                        .fetch_if_permitted(
-                            resolver,
-                            Request::finalized_by_height(parent_commitment, parent_height),
-                        )
-                        .ignore();
+                    self.request_block_repair(resolver, parent_height, parent_commitment);
                     break 'cache_repair;
                 }
             }
@@ -2697,6 +2747,13 @@ where
             .try_set(self.floor.processed_height().get());
 
         // Resolver request retention is independent of caller-owned block subscriptions.
+        while self
+            .block_repairs
+            .first()
+            .is_some_and(|(h, _)| *h <= height)
+        {
+            self.block_repairs.pop_first();
+        }
         resolver.retain(handler::above_height_floor::<V::Commitment>(height));
     }
 
