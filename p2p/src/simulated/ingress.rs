@@ -575,6 +575,9 @@ impl<N: Array, E: Clock> Control<N, E> {
     /// The peer forgets every set it tracks, including the network-wide ones. Subscriptions to the
     /// old sets end, and components holding them stop, so call this only while none of this peer's
     /// components are running.
+    ///
+    /// The network delivers messages already due, then discards traffic still in flight
+    /// to and from this peer. Link settings are preserved.
     pub fn reset_peer_sets(&self) {
         let _ = enqueue(
             &self.sender,
