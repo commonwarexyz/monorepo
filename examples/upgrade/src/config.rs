@@ -110,7 +110,7 @@ pub const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(16);
 pub const IO_BUFFER_SIZE: NonZeroUsize = NZUsize!(2048);
 
 /// Views per voter journal section.
-pub const VIEWS_PER_SECTION: NonZeroU64 = NZU64!(128);
+pub const VIEWS_PER_SECTION: NonZeroU64 = NZU64!(1024);
 
 /// Finalized blocks and certificates per archive section.
 pub const ITEMS_PER_SECTION: NonZeroU64 = NZU64!(16);

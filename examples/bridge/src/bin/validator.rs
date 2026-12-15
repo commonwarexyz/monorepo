@@ -273,7 +273,7 @@ fn main() {
                 mailbox_size: NZUsize!(1024),
                 epoch: Epoch::zero(),
                 floor: Floor::Genesis(application::genesis::<Sha256>()),
-                views_per_section: NZU64!(128),
+                views_per_section: NZU64!(1024),
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 leader_timeout: NZDuration!(Duration::from_secs(1)),
