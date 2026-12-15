@@ -53,10 +53,10 @@ pub(super) fn wait(
                 debug!(name, "runtime shutdown before sync completed");
                 false
             }
-            Err(e) => match round {
-                Some(round) => panic!("failed to sync {name} at {round}: {e}"),
-                None => panic!("failed to sync {name}: {e}"),
-            },
+            Err(e) => round.map_or_else(
+                || panic!("failed to sync {name}: {e}"),
+                |round| panic!("failed to sync {name} at {round}: {e}"),
+            ),
         })
         .instrument(span)
 }
