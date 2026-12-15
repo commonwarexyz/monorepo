@@ -1072,14 +1072,14 @@ pub(crate) mod test {
         fn prefetch(
             &self,
             positions: &[u64],
-        ) -> impl Future<Output = ()> + Send + 'static + use<C> {
+        ) -> impl Future<Output = usize> + Send + 'static + use<C> {
             self.0.prefetch(positions)
         }
 
         fn prefetch_once(
             &self,
             positions: &[u64],
-        ) -> impl Future<Output = ()> + Send + 'static + use<C> {
+        ) -> impl Future<Output = usize> + Send + 'static + use<C> {
             self.0.prefetch_once(positions)
         }
 

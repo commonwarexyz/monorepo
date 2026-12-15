@@ -29,8 +29,9 @@ impl PrefetchMetrics {
         }
     }
 
-    /// Record pages read from storage, even on failure. Also count and log any failure.
-    pub(super) fn record(&self, result: Result<usize, WarmError>) {
+    /// Record pages read from storage, even on failure, and return their number. Also count and
+    /// log any failure.
+    pub(super) fn record(&self, result: Result<usize, WarmError>) -> usize {
         let pages = match result {
             Ok(pages) => pages,
             Err(err) => {
@@ -40,6 +41,7 @@ impl PrefetchMetrics {
             }
         };
         self.pages.inc_by(pages as u64);
+        pages
     }
 }
 

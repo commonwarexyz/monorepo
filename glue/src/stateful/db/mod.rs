@@ -417,17 +417,19 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
     }
 
     /// Returns a future that reads into the cache the storage a child of `batch` is likely to
-    /// read when it raises the inactivity floor, so processing the child waits on fewer reads.
+    /// read when it raises the inactivity floor, so processing the child waits on fewer reads,
+    /// and resolves to the number of pages it read from storage, or `None` if the database does
+    /// not prefetch.
     ///
     /// The future does not borrow the database, so callers can release their read access before
     /// awaiting it. Prefetching is best effort and the future can be dropped at any point.
     /// Callers must finish or drop it before reopening the database. The default implementation
-    /// reads nothing, for databases without an inactivity floor.
+    /// does not prefetch.
     fn prefetch_floor(
         &self,
         _batch: &Self::Merkleized,
-    ) -> impl Future<Output = ()> + Send + 'static {
-        async {}
+    ) -> impl Future<Output = Option<usize>> + Send + 'static {
+        async { None }
     }
 
     /// Returns the target of the latest applied checkpoint (which need not be durable yet).
@@ -610,15 +612,17 @@ pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
 
     /// Chooses the storage that children of `batches` are likely to read when they raise their
     /// inactivity floors (see [`ManagedDb::prefetch_floor`]) and returns a future that reads it
-    /// into the cache.
+    /// into the cache and resolves to the number of pages it read from storage, or `None` if no
+    /// database that prefetches could be read.
     ///
     /// Choosing waits for no lock, so a database that cannot be read at once, or that was lost,
-    /// reads nothing. The future borrows no database. The default implementation reads nothing.
+    /// is not read. The future borrows no database. The default implementation reads no
+    /// database.
     fn prefetch_floors(
         &self,
         _batches: &Self::Merkleized,
-    ) -> impl Future<Output = ()> + Send + 'static {
-        async {}
+    ) -> impl Future<Output = Option<usize>> + Send + 'static {
+        async { None }
     }
 
     /// Returns the targets of the latest applied checkpoints (which need not be durable yet).
@@ -861,7 +865,7 @@ impl<E: Send + Sync, T: ManagedDb<E> + 'static> DatabaseSet<E> for Shared<T> {
     fn prefetch_floors(
         &self,
         batches: &Self::Merkleized,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> impl Future<Output = Option<usize>> + Send + 'static {
         prefetch_floor_shared::<E, T>(self, batches)
     }
 
@@ -1121,10 +1125,11 @@ macro_rules! impl_database_set {
             fn prefetch_floors(
                 &self,
                 batches: &Self::Merkleized,
-            ) -> impl Future<Output = ()> + Send + 'static {
+            ) -> impl Future<Output = Option<usize>> + Send + 'static {
                 let prefetches = ($(prefetch_floor_shared::<E, $T>(&self.$idx, &batches.$idx),)+);
                 async move {
-                    join!($(prefetches.$idx,)+);
+                    let pages = join!($(prefetches.$idx,)+);
+                    [$(pages.$idx,)+].into_iter().flatten().reduce(usize::saturating_add)
                 }
             }
 
@@ -1838,16 +1843,17 @@ async fn prune_shared<E, T: ManagedDb<E>>(
 }
 
 /// Chooses the storage a child of `batch` is likely to read when it raises the inactivity floor
-/// and returns a future that reads it into the cache. A database whose read lock is not free at
-/// once, or that was lost, reads nothing.
+/// and returns a future that reads it into the cache and resolves to the number of pages it read
+/// from storage, or `None` if the database does not prefetch. A database whose read lock is not
+/// free at once, or that was lost, is not read, and its future also resolves to `None`.
 fn prefetch_floor_shared<E, T: ManagedDb<E>>(
     shared: &Shared<T>,
     batch: &T::Merkleized,
-) -> BoxFuture<'static, ()> {
+) -> BoxFuture<'static, Option<usize>> {
     let database = shared.0.try_read();
     match database.as_deref() {
         Some(Some(database)) => T::prefetch_floor(database, batch).boxed(),
-        _ => async {}.boxed(),
+        _ => async { None }.boxed(),
     }
 }
 
@@ -3741,6 +3747,29 @@ mod tests {
                 writer.as_mut().now_or_never().is_some(),
                 "batch construction must release its read lock before returning",
             );
+        });
+    }
+
+    #[test]
+    fn tuple_prefetch_floors_skips_databases_that_do_not_prefetch() {
+        deterministic::Runner::default().start(|_context| async move {
+            let prefetching = Shared::new("test", ObservedDb::default());
+            let databases = (prefetching.clone(), Shared::new("test", TestDb));
+            let batches = (TestMerkleized, TestMerkleized);
+            let prefetch_floors = || {
+                <(Shared<ObservedDb>, Shared<TestDb>) as DatabaseSet<
+                    deterministic::Context,
+                >>::prefetch_floors(&databases, &batches)
+            };
+
+            // The database that prefetches reports the pages it read.
+            assert_eq!(prefetch_floors().await, Some(0));
+
+            // While it cannot be read, the set reports that no database was read, not that a
+            // prefetch read no page.
+            let (slot, database) = prefetching.write().await;
+            assert_eq!(prefetch_floors().await, None);
+            slot.put(database);
         });
     }
 

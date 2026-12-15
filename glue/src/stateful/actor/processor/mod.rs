@@ -211,10 +211,59 @@ where
 /// The floor prefetch the processing loop drives (see [`Processor::warm`]).
 #[derive(Default)]
 struct Warmer {
-    /// The prefetch in progress, if any.
-    prefetch: Option<BoxFuture<'static, ()>>,
+    /// The prefetch in progress, if any, which resolves to the pages it read (see
+    /// [`DatabaseSet::prefetch_floors`]).
+    prefetch: Option<BoxFuture<'static, Option<usize>>>,
     /// Wakes the processing loop once a prefetch starts.
     waker: Option<Waker>,
+    /// Prefetches in a row that finished without reading a page.
+    idle: u32,
+    /// Requests passed over since a prefetch last started.
+    skipped: u32,
+}
+
+impl Warmer {
+    /// Prefetches in a row that must read no page before requests start to be passed over.
+    const IDLE_LIMIT: u32 = 8;
+
+    /// Most times the power of two in the interval between started prefetches doubles.
+    const MAX_DOUBLINGS: u32 = 6;
+
+    /// Returns whether a request should start a prefetch, which it must not while another is in
+    /// progress. Once [`Self::IDLE_LIMIT`] prefetches in a row read no page, the floor is likely
+    /// already cached, so only every third request starts one, and each further such prefetch
+    /// moves to the next of every 5th, 9th, 17th, 33rd, and 65th request, one more than a power
+    /// of two that doubles at most [`Self::MAX_DOUBLINGS`] times. A prefetch that reads a page
+    /// restores every request.
+    ///
+    /// Every interval is odd, so the requests that start prefetches do not stay in step with a
+    /// pattern that repeats every power of two requests, such as a database whose lock is busy
+    /// on every second request, or a floor that reaches a new page every 16th.
+    fn admit(&mut self) -> bool {
+        if self.prefetch.is_some() {
+            return false;
+        }
+        let doublings = self
+            .idle
+            .saturating_sub(Self::IDLE_LIMIT - 1)
+            .min(Self::MAX_DOUBLINGS);
+        let interval = (1 << doublings) | 1;
+        if self.skipped + 1 < interval {
+            self.skipped += 1;
+            return false;
+        }
+        self.skipped = 0;
+        true
+    }
+
+    /// Records the pages a finished prefetch read, if it could read any database.
+    const fn finish(&mut self, pages: Option<usize>) {
+        match pages {
+            Some(0) => self.idle = self.idle.saturating_add(1),
+            Some(_) => self.idle = 0,
+            None => {}
+        }
+    }
 }
 
 impl<E, A> Clone for Execution<E, A>
@@ -863,10 +912,10 @@ where
     }
 
     /// Chooses the storage that children of `merkleized` are likely to read when they raise their
-    /// inactivity floors, for [`Self::warm`] to read into the cache. Does nothing while an earlier
-    /// prefetch is in progress.
+    /// inactivity floors, for [`Self::warm`] to read into the cache, unless [`Warmer::admit`]
+    /// passes the request over.
     fn prefetch_floors(&self, merkleized: &PendingBatches<A, E>) {
-        if self.warmer.lock().prefetch.is_some() {
+        if !self.warmer.lock().admit() {
             return;
         }
         let prefetch = self.databases.prefetch_floors(merkleized).boxed();
@@ -886,9 +935,10 @@ where
         poll_fn(move |cx| {
             let mut warmer = warmer.lock();
             if let Some(prefetch) = warmer.prefetch.as_mut()
-                && prefetch.as_mut().poll(cx).is_ready()
+                && let Poll::Ready(pages) = prefetch.as_mut().poll(cx)
             {
                 warmer.prefetch = None;
+                warmer.finish(pages);
             }
             if warmer.prefetch.is_none()
                 && !warmer
@@ -1210,7 +1260,7 @@ async fn await_or_cancel<T>(
 mod tests {
     use super::{
         Applied, Disposition, Execution, ExecutionStep, FinalizationBoundary, Flight, FlightResult,
-        PendingEntry, PrepareBatchesError, Processor, Prune, Pruning,
+        PendingEntry, PrepareBatchesError, Processor, Prune, Pruning, Warmer,
     };
     use crate::stateful::{
         Application, Finality, Input, Proposed, PruneConfig,
@@ -2185,6 +2235,7 @@ mod tests {
             let (release, released) = oneshot::channel::<()>();
             execution.warmer.lock().prefetch = Some(Box::pin(async move {
                 let _ = released.await;
+                Some(1)
             }));
             execution.prefetch_floors(&merkleized);
             let mut warm = std::pin::pin!(execution.warm());
@@ -2200,6 +2251,41 @@ mod tests {
             execution.prefetch_floors(&merkleized);
             assert!(pending());
         });
+    }
+
+    #[test]
+    fn floor_prefetches_back_off_while_reading_nothing() {
+        // Returns how many of `requests` start a prefetch, each of which reads `pages`.
+        fn run(warmer: &mut Warmer, requests: usize, pages: Option<usize>) -> usize {
+            (0..requests)
+                .filter(|_| {
+                    let admitted = warmer.admit();
+                    if admitted {
+                        warmer.finish(pages);
+                    }
+                    admitted
+                })
+                .count()
+        }
+        let mut warmer = Warmer::default();
+
+        // Every request starts a prefetch until enough in a row read no page.
+        assert_eq!(run(&mut warmer, 8, Some(0)), 8);
+
+        // Then each further prefetch that reads no page moves to the next odd interval, one more
+        // than a power of two, up to 65.
+        for interval in [3, 5, 9, 17, 33, 65, 65] {
+            assert_eq!(run(&mut warmer, interval - 1, Some(0)), 0);
+            assert_eq!(run(&mut warmer, 1, Some(0)), 1);
+        }
+
+        // A prefetch that reads no database leaves the interval alone.
+        assert_eq!(run(&mut warmer, 65, None), 1);
+        assert_eq!(run(&mut warmer, 65, Some(0)), 1);
+
+        // A prefetch that reads a page restores every request.
+        assert_eq!(run(&mut warmer, 65, Some(1)), 1);
+        assert_eq!(run(&mut warmer, 8, Some(0)), 8);
     }
 
     #[test]

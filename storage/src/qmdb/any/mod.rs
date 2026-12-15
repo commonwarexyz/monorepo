@@ -2725,7 +2725,7 @@ pub(crate) mod test {
         prefetch_neighbors: impl Fn(&D, &[Digest], &[Digest]) -> W,
     ) where
         D: DbAny<Family = F, Key = Digest, Value = Digest>,
-        W: Future<Output = ()>,
+        W: Future<Output = usize>,
     {
         // Seed keys, then pick creates whose first two bytes no seeded key shares, so the index
         // holds no candidates for them under a two-byte translator or partition prefix.

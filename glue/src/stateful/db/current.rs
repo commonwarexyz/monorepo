@@ -32,6 +32,7 @@ use commonware_storage::{
     },
 };
 use core::borrow::Borrow;
+use futures::FutureExt as _;
 use std::{ops::Range, sync::Arc};
 
 /// A staged batch returned by [`Unmerkleized::stage`].
@@ -311,13 +312,14 @@ where
     fn prefetch_floor(
         &self,
         batch: &Arc<Self::MerkleizedBatch>,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> impl Future<Output = Option<usize>> + Send + 'static {
         let bounds = batch.bounds();
         Self::prefetch_floor(
             self,
             bounds.inactivity_floor,
             floor_candidates(bounds, Self::bounds(self).end),
         )
+        .map(Some)
     }
 }
 
@@ -360,13 +362,14 @@ where
     fn prefetch_floor(
         &self,
         batch: &Arc<Self::MerkleizedBatch>,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> impl Future<Output = Option<usize>> + Send + 'static {
         let bounds = batch.bounds();
         Self::prefetch_floor(
             self,
             bounds.inactivity_floor,
             floor_candidates(bounds, Self::bounds(self).end),
         )
+        .map(Some)
     }
 }
 
