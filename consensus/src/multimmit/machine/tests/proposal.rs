@@ -20,7 +20,7 @@ use crate::{
             durability::{
                 Change, DurableEffect, PersistDirective, SignEffect, SignRequest, SigningCompletion,
             },
-            input::Input,
+            input::{Input, Step},
             reducer::machine::Machine,
             scheduler,
             testing::{
@@ -1527,23 +1527,7 @@ fn proposal_equivocation_suppresses_direct_vote() {
     let start = machine.step(Input::Start).unwrap();
     machine.persist(&start.persist_job(), Until::CursorAdvance);
     let first = leader(&machine, 1);
-    let protocol = machine.profile().protocol();
-    let mut proposals = first.proposals().to_vec();
-    proposals[0] = ChainProposal::new(
-        ChainId::new(0),
-        Anchor::Tip(protocol.genesis().tips()[0]),
-        vec![digest(b"equivocation")],
-        protocol.codec_config().pipeline_depth(),
-    )
-    .unwrap();
-    let second = LeaderBlock::new(
-        first.round(),
-        first.parent(),
-        first.history(),
-        proposals,
-        protocol.codec_config(),
-    )
-    .unwrap();
+    let second = conflicting_leader(&machine, &first, b"equivocation");
     let observed = machine
         .step(cohort::<Sha256, _>(vec![
             Artifact::LeaderBlock(SignedLeaderBlock::new(first, attestation(1))),
@@ -1567,77 +1551,97 @@ fn proposal_equivocation_suppresses_direct_vote() {
 
 #[test]
 fn pending_proposal_equivocation_blocks_direct_vote() {
-    let mut machine = Machine::new(Harness::validator(0).participants(2).profile());
-    let start = machine.step(Input::Start).unwrap();
-    machine.persist(&start.persist_job(), Until::CursorAdvance);
-    let first = leader(&machine, 1);
+    for first_valid in [true, false] {
+        let (mut machine, started) = Harness::validator(0).participants(6).start();
+        machine.drain_persisting(started);
+        let proposed = leader(&machine, 1);
+        let first = conflicting_leader(&machine, &proposed, b"pending equivocation");
+        let signed = |block| Artifact::LeaderBlock(SignedLeaderBlock::new(block, attestation(1)));
+
+        // The later proposal verifies first. It cannot displace an earlier pending claim.
+        let first = observe(&mut machine, signed(first));
+        let proposal = observe(&mut machine, signed(proposed.clone()));
+        let verified = machine.verify(&proposal, true, Until::Quiesce);
+        assert!(queued_sign_requests(&verified).is_empty());
+
+        let settled = machine.verify(&first, first_valid, Until::Quiesce);
+        let requests = queued_sign_requests(&settled);
+        if first_valid {
+            assert!(requests.is_empty(), "both proposals are authentic");
+        } else {
+            let [SignRequest::Vote(body)] = &requests[..] else {
+                panic!("rejecting the earlier forgery must release the direct vote");
+            };
+            assert_eq!(body.leader(), proposed.digest::<Sha256>());
+        }
+    }
+}
+
+/// Returns every signing request `step` durably queues.
+fn queued_sign_requests(step: &Step<Bls<MinPk>, Digest>) -> Vec<SignRequest<Bls<MinPk>, Digest>> {
+    let mut requests = Vec::new();
+    for effect in step.capabilities() {
+        let Capability::Journal(PersistDirective { job, .. }) = effect else {
+            continue;
+        };
+        for event in job.events() {
+            let Change::OutboxQueued { effect, .. } = event.change() else {
+                continue;
+            };
+            if let Some(batch) = effect.sign_requests() {
+                requests.extend_from_slice(batch);
+            }
+        }
+    }
+    requests
+}
+
+/// Returns a leader block that conflicts with `block` in the same view.
+fn conflicting_leader(
+    machine: &TestMachine,
+    block: &LeaderBlock<Bls<MinPk>, Digest>,
+    payload: &[u8],
+) -> LeaderBlock<Bls<MinPk>, Digest> {
     let protocol = machine.profile().protocol();
-    let mut proposals = first.proposals().to_vec();
+    let mut proposals = block.proposals().to_vec();
     proposals[0] = ChainProposal::new(
         ChainId::new(0),
         Anchor::Tip(protocol.genesis().tips()[0]),
-        vec![digest(b"pending equivocation")],
+        vec![digest(payload)],
         protocol.codec_config().pipeline_depth(),
     )
     .unwrap();
-    let second = LeaderBlock::new(
-        first.round(),
-        first.parent(),
-        first.history(),
+    LeaderBlock::new(
+        block.round(),
+        block.parent(),
+        block.history(),
         proposals,
         protocol.codec_config(),
     )
-    .unwrap();
+    .unwrap()
+}
 
-    let first_observed = machine
-        .step(cohort::<Sha256, _>(vec![Artifact::LeaderBlock(
-            SignedLeaderBlock::new(first, attestation(1)),
-        )]))
-        .unwrap();
-    let [Capability::Verify(first_job)] = first_observed.capabilities() else {
-        panic!("the first proposal must start verification");
+// A peer may keep forged leader blocks for the current view awaiting verification. One observed
+// after the leader's proposal cannot precede it, so it must not delay the vote.
+#[test]
+fn later_pending_proposal_does_not_delay_direct_vote() {
+    let (mut machine, started) = Harness::validator(0).participants(6).start();
+    machine.drain_persisting(started);
+    let proposed = leader(&machine, 1);
+    let forged = conflicting_leader(&machine, &proposed, b"forged");
+    let signed = |block| Artifact::LeaderBlock(SignedLeaderBlock::new(block, attestation(1)));
+
+    let proposal = observe(&mut machine, signed(proposed.clone()));
+    let forged = observe(&mut machine, signed(forged));
+    let verified = machine.verify(&proposal, true, Until::Quiesce);
+    let requests = queued_sign_requests(&verified);
+    let [SignRequest::Vote(body)] = &requests[..] else {
+        panic!("the verified proposal must be voted for while a later one is pending");
     };
-    let second_observed = machine
-        .step(cohort::<Sha256, _>(vec![Artifact::LeaderBlock(
-            SignedLeaderBlock::new(second, attestation(1)),
-        )]))
-        .unwrap();
-    let second_job = second_observed.find(|effect| match effect {
-        Capability::Verify(job) => Some(job.clone()),
-        _ => None,
-    });
+    assert_eq!(body.leader(), proposed.digest::<Sha256>());
 
-    let first_verified = machine
-        .step(Input::Verified(first_job.all_valid()))
-        .unwrap();
-    let first_verified = machine.settle(first_verified, Until::CursorAdvance);
-    let second_job = second_job
-        .or_else(|| {
-            first_verified.find(|effect| match effect {
-                Capability::Verify(job) => Some(job.clone()),
-                _ => None,
-            })
-        })
-        .expect("the equivocation must eventually start verification");
-    assert!(!first_verified.has(|effect| {
-        matches!(effect, Capability::Journal(PersistDirective { job, .. }) if matches!(
-            job.events()[0].change(),
-            Change::OutboxQueued { effect, .. }
-                if matches!(effect.as_ref().sign_one(), Some(SignRequest::Vote(_)))
-        ))
-    }));
-
-    let second_verified = machine
-        .step(Input::Verified(second_job.all_valid()))
-        .unwrap();
-    let second_verified = machine.settle(second_verified, Until::CursorAdvance);
-    assert!(!second_verified.has(|effect| {
-        matches!(effect, Capability::Journal(PersistDirective { job, .. }) if matches!(
-            job.events()[0].change(),
-            Change::OutboxQueued { effect, .. }
-                if matches!(effect.as_ref().sign_one(), Some(SignRequest::Vote(_)))
-        ))
-    }));
+    let rejected = machine.verify(&forged, false, Until::Quiesce);
+    assert!(queued_sign_requests(&rejected).is_empty());
 }
 
 #[test]

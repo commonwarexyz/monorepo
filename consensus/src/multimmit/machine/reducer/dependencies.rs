@@ -600,11 +600,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(())
     }
 
-    /// Queues the DA certificates `leader` carries, so a node that missed the leader block itself
-    /// still admits them, verified like any observed certificate. Only the highest certificate per
-    /// chain above what this node holds is kept.
+    /// A carried certificate is explicit evidence even when votes can extend the chain.
+    /// Keep the highest one per certified-only chain for ordinary DA verification.
     pub(super) fn carry_certificates(&mut self, leader: &LeaderBlock<S, H::Digest>) {
-        if !self.chain.implies_certificates() {
+        if !self.chain.forwards_certificates() {
             return;
         }
         let mut carried = false;
@@ -613,7 +612,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 continue;
             };
             let (chain, height) = (certificate.header().chain(), certificate.header().height());
-            if !self.chain.placement_implies_certificate(chain)
+            if !self
+                .chain
+                .chain_limits(chain)
+                .is_ok_and(|limits| limits.certified_only())
                 || self.chain.da.certified_anchor(chain).height() >= height
             {
                 continue;

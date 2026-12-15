@@ -628,7 +628,9 @@ claims do not enter it.
    order, keyed by generation and `ValidationId`. Requests and completions may overlap once the
    parent path is present. `verify(true)` means the parent and candidate are durably reconstructible
    and the candidate is permanently valid. Temporary absence keeps the request pending; `false` is
-   permanent invalidity.
+   permanent invalidity. A closed channel concludes the request without a verdict. In either
+   case the plane keeps the header ineligible until settlement and coalesces repeated copies
+   of the same request, even if the producer signs the header again.
 3. Using Core's certified anchor and read-copy of durable DA choices, the plane derives the next
    contiguous eligible run and offers it to Core as a `DaVotesOffer` tagged with the plane's
    generation. Core applies the offer at once rather than queueing it in a lane. The plane cannot
@@ -732,9 +734,9 @@ record, and a lost send is repeated at a later view entry.
    settled by a certificate and finalize only if at least `3f + 1` pool votes DA-voted the path
    from the tip, tolerating at most `n - 4f - 1` missing voters in an `n - f` pool (`f` when
    `n = 5f + 1`), faulty voters included. A lagging, restarted, pruned (DA choices are retained
-   only one pipeline window below the certified floor), or certificate-before-block voter reports a
-   short position; the placement sweep halts at the first ordinary chain short of its proposed tip,
-   and the slots after it wait for a later view (extending an exposure a withholding producer
+   in memory for one pipeline window below the certified floor), or certificate-before-block
+   voter reports a short position. The placement sweep halts at the first ordinary chain short
+   of its proposed tip. Later slots wait for a later view (extending an exposure a withholding producer
    already had above the certificate to blocks below it). This exposes a gap from the
    implementation's DA-vote rule, which holds under every policy: a validator DA-votes only a
    contiguous path above its newest durable certificate, whereas the specification's rule (iii)
@@ -768,6 +770,8 @@ Randomized election therefore needs a new machine-visible seed, not a different 
    observed, the referenced earlier V-QC is authenticated, every skipped view has a nullification,
    chain anchors are valid relative to `Tips(V-QC)`, proposal paths are structurally well formed and
    within each chain's `d`, and the tip commitment is correct.
+   Core waits for pending proposals in the same or an earlier observation cohort.
+   A pending proposal in a later cohort cannot delay the vote.
    A receiver must not reject that valid parent merely because it already holds a V-QC from a
    higher earlier view. Greatest-held selection is leader policy, not an additional validity rule.
 2. If the local stance is neither voted nor nullified, Core freezes positions and extensions from
@@ -1065,10 +1069,10 @@ derives every remaining ceiling before startup.
 - Remote producer blocks and DA votes are admitted only within twice their own chain's pipeline
   window `w` of heights of the chain's certified frontier, the higher of the durable certified tip
   and the newest held DA certificate. A chain position keeps at most two verified blocks, and the
-  derived remote cache partition holds every chain's full window of them while `w <= W + 13`; a
-  chain whose window is widened past both `W + 13` and `max(d, 1)` adds the slots beyond them to
-  the partition. Only a chain's producer keeps its DA votes: above the durable tip, one per signer
-  for a header it holds a verified block for. Rejected traffic is republished until certified.
+  derived remote cache partition holds every chain's full window of them. Its per-participant
+  budget covers `w <= W + 13`. Each chain adds four slots per unit of window beyond that limit.
+  Only a chain's producer keeps its DA votes, one per signer above the durable tip for a header
+  it holds a verified block for. Rejected traffic is republished until certified.
 - A payment chain's recovery task keeps at most two pipeline windows of headers' pools, one above
   the anchor and one of certified headers awaiting receipts, each at most one share per signer.
   Receipt assemblies share the task's recovery slots, after certificate assemblies.
@@ -1096,12 +1100,13 @@ derives every remaining ceiling before startup.
   and the chain stays behind for a full view. Correct voters verified the anchoring certificate,
   and every node keeps its newest durable certificate per chain, so a correct peer can answer.
   At most one request per chain is outstanding; a fetched certificate is admitted and verified
-  like any observed one. Certificates carried by an observed or recovered V-QC's or L-QC's leader
-  block are admitted the same way, so a node that missed the leader block still installs them.
+  like any observed one. Certificates of a certified-only chain (`d = 0`, any `e`) carried by an
+  observed or recovered V-QC's or L-QC's leader block are admitted the same way, so a node that
+  missed the leader block still installs them.
 - Verification, application, signing, recovery, and aggregation jobs each consume a class-specific
-  permit plus reserved completion capacity before becoming mandatory. Remote application work has
-  `min(d, max_verification_batch)` slots per producer and that width times the producer count
-  globally; per-chain rotation prevents one producer from monopolizing queued validation.
+  permit plus reserved completion capacity before becoming mandatory. Each chain has
+  `min(w, max_verification_batch)` application validation slots. A cancelled validation holds
+  its slot until the chain plane removes the future from its pool.
 - Ingress and voter lanes have fixed item and byte ceilings. Each ingress lane derives an item and
   byte share for each of `f + 1` fault domains, so at most `f` replaying peers cannot consume the
   correct peer's admission share; active peer queues, network planes, and data chains rotate
