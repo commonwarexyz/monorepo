@@ -123,8 +123,9 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
                     context,
                     on_stopped => {},
                     _ = context.sleep_until(deadline) => {
-                        // Periodically send a ping to the peer, batching
-                        // any already-queued messages into the same batch.
+                        // Lookup's only control message is Kill. It takes priority
+                        // even when the ping would fill the entire batch.
+                        outbox.check_control()?;
                         outbox.append(types::Message::Ping, ping.clone());
                         outbox.fill()?;
                         outbox.flush(&mut conn_sender, Error::SendFailed).await?;
@@ -664,13 +665,17 @@ mod tests {
     #[rstest]
     #[case::write_stalled(false)]
     #[case::write_completes(true)]
-    fn test_kill_aborts_stalled_sender(#[case] write_completes: bool) {
+    fn test_kill_aborts_stalled_sender(
+        #[case] write_completes: bool,
+        #[values(1, 8)] batch_size: usize,
+    ) {
         deterministic::Runner::default().start(|context| async move {
             let start = context.current();
             let peer = PrivateKey::from_seed(1).public_key();
             let mut cfg = default_peer_config(context.child("config"));
             let period = Duration::from_millis(50);
             cfg.ping_frequency = period;
+            cfg.send_batch_size = batch_size.try_into().unwrap();
             let sent = cfg.sent_messages.clone();
             let (peer_actor, peer_mailbox, relay) =
                 Actor::<deterministic::Context, PublicKey>::new(context.child("actor"), cfg);
@@ -727,8 +732,8 @@ mod tests {
                 "killed peer took too long to terminate"
             );
 
-            // Only the data batch reached the writer.
-            assert!(batches.recv().await.is_none());
+            // A queued kill takes precedence even when the ping would fill the batch.
+            assert_eq!(batches.recv().await, None);
             assert_eq!(
                 sent.get(&metrics::Message::new_data(&peer, 0))
                     .unwrap()

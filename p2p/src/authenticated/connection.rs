@@ -174,6 +174,14 @@ impl<N: Array, T: Control> Outbox<N, T> {
         Ok(())
     }
 
+    /// Processes one queued control message without taking application data.
+    pub(super) fn check_control(&mut self) -> Result<(), Error> {
+        if let Some(msg) = self.control.try_recv() {
+            self.push(Prioritized::Control(msg))?;
+        }
+        Ok(())
+    }
+
     /// Starts a batch with a greeting or ping ahead of queued messages.
     pub(crate) fn append(&mut self, payload: T::Payload, counter: Counter) {
         self.pending.push(Pending::Control(payload, counter));
