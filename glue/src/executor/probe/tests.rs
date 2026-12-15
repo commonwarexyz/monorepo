@@ -169,6 +169,7 @@ type TestMailbox = Mailbox<TestScheme, Executed, Floor>;
 /// Serves whatever checkpoint the test sets, if any.
 #[derive(Clone, Default)]
 pub(super) struct Fixed {
+    first: Arc<Mutex<u64>>,
     checkpoint: Arc<Mutex<Option<TestCheckpoint>>>,
     retained: Arc<Mutex<Option<Floor>>>,
 }
@@ -186,6 +187,10 @@ impl Source for Fixed {
 
     fn epoch(&self) -> Epoch {
         Epoch::zero()
+    }
+
+    fn first(&self) -> Height {
+        Height::new(*self.first.lock())
     }
 
     fn interval(&self) -> NonZeroU64 {
@@ -431,6 +436,26 @@ fn a_sample_waits_for_enough_validators_in_the_expected_epoch() {
         let sampled = sampled.unwrap();
         assert_eq!(sampled.certificate.item.height, Height::new(1));
         assert!(sampled.floors.is_empty());
+    });
+}
+
+#[test]
+fn a_sample_excludes_positions_before_the_successor_segment() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+        let validators = Validators::start(&mut context, 4).await;
+        *validators.sources[0].first.lock() = 2;
+        validators.sources[1].set(validators.checkpoint(1, 10, Some(2)));
+        validators.sources[2].set(validators.checkpoint(2, 20, None));
+        let sample = validators.sampler.sample();
+        let last = async {
+            context.sleep(Duration::from_millis(250)).await;
+            validators.sources[3].set(validators.checkpoint(3, 30, None));
+        };
+        let (sampled, ()) = futures::join!(sample, last);
+        let sampled = sampled.unwrap();
+        assert_eq!(sampled.certificate.item.height, Height::new(3));
+        assert!(sampled.floors.is_empty());
+        assert!(validators.blocked_by_first().await.is_empty());
     });
 }
 

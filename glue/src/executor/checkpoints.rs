@@ -263,7 +263,9 @@ impl<E: Context, B: Block + Codec> Pin<E, B> {
     ///
     /// For a height-zero pin, start from [super::Start::Genesis]. The local
     /// genesis must match the pin. Other pins require [super::Start::Checkpoint].
-    /// Returns whether the executor has recorded or applied at least this base.
+    /// Returns false if custody or the epoch check fails, genesis is missing
+    /// or different, or the executor cannot commit to reaching the base.
+    /// After activation, restart from the successor's own store without seeding.
     pub async fn seed(
         &self,
         chain: &Mailbox<B>,

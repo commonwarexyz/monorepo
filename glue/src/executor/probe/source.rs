@@ -25,9 +25,7 @@ pub trait Source: Clone + Send + Sync + 'static {
     fn epoch(&self) -> Epoch;
 
     /// Returns the first checkpoint index the current committee may certify.
-    fn first(&self) -> Height {
-        Height::zero()
-    }
+    fn first(&self) -> Height;
 
     /// Returns the number of blocks per checkpoint: checkpoint `k` certifies the block at height
     /// `(k + 1) * interval - 1`.

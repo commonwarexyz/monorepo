@@ -73,9 +73,13 @@
 //! for a height-zero pin and [`Start::Checkpoint`] for a later base.
 //! Use [`Checkpoints::successor`] with the selected epoch checkpoint on every
 //! restart. It keeps the global schedule and skips positions in the old segment.
+//! Persist this authenticated epoch checkpoint before releasing the old pin.
+//! A continuing validator must isolate the new application state or tolerate
+//! replay of inputs it applied in the previous epoch.
 //!
 //! After marshal persists the selection, call [`Executor::start_replay`] and
-//! [`Pin::seed`](crate::checkpoint::Pin::seed). Replay the remaining inputs
+//! [`Pin::seed`](crate::checkpoint::Pin::seed) before any input, including
+//! after a crash during handoff. Replay the remaining inputs
 //! in order, including any payment tail. Wait for the executor to acknowledge
 //! those inputs before acknowledging the boundary. Activate the successor,
 //! open its marshal and attach it to the executor. Keep serving the pin and

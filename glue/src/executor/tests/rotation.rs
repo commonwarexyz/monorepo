@@ -5,7 +5,7 @@ use crate::{
 };
 use commonware_codec::Decode as _;
 use commonware_consensus::multimmit::{
-    epoch::{Candidate, Error, PriorParticipation},
+    epoch::{Candidate, Checkpoint, CheckpointConfig as EpochConfig, Error, PriorParticipation},
     marshal::handoff::{Delivery as Boundary, Handoff},
     mocks::{Committee, Ed25519, Fixture as _},
     types::{BlockRef, TransactionBlockHeader},
@@ -25,6 +25,21 @@ const PROOF_LIMIT: usize = 1 << 20;
 
 type Replay = Metadata<deterministic::Context, U64, Input>;
 type Pinned = Pin<deterministic::Context, Total>;
+
+async fn history(
+    context: &deterministic::Context,
+    bounds: EpochConfig,
+) -> Metadata<deterministic::Context, U64, Checkpoint<Digest>> {
+    Metadata::init(
+        context.child("history"),
+        metadata::Config {
+            partition: "rotation_history".into(),
+            codec_config: bounds,
+        },
+    )
+    .await
+    .unwrap()
+}
 
 async fn pin(context: &deterministic::Context) -> Pinned {
     Pin::open(
@@ -303,7 +318,7 @@ fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
             (fixture.registry(), fixture.next, initial)
         });
 
-    let ((verifier, expected, opening), recovery) = deterministic::Runner::from(recovery)
+    let ((verifier, expected, bounds), recovery) = deterministic::Runner::from(recovery)
         .start_and_recover(|mut context| async move {
             let pinned = pin(&context).await;
             let replay = replay(&context).await;
@@ -414,8 +429,14 @@ fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
             chain.prune(tip).await.unwrap();
             until(&context, || !parts.marshal.pruned.lock().is_empty()).await;
             assert_eq!(*parts.marshal.pruned.lock(), vec![tip]);
+            let bounds = EpochConfig::for_parameters::<PublicKey>(active.parameters());
+            let _history = history(&context, bounds)
+                .await
+                .put_sync(U64::new(NEXT.get()), opening)
+                .await
+                .unwrap();
             pinned.destroy().await.unwrap();
-            (checkpoint_verifier(&next), proof, opening)
+            (checkpoint_verifier(&next), proof, bounds)
         });
 
     deterministic::Runner::from(recovery).start(|mut context| async move {
@@ -425,7 +446,9 @@ fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
         };
         let (executor, _inbox, chain) = parts.init_in(&context, NEXT).await;
         let _executor = executor.start(parts.marshal.clone());
-        let mut checkpoints = TestCheckpoints::successor(chain, INTERVAL, &opening).unwrap();
+        let history = history(&context, bounds).await;
+        let opening = history.get(&U64::new(NEXT.get())).unwrap();
+        let mut checkpoints = TestCheckpoints::successor(chain, INTERVAL, opening).unwrap();
         checkpoints
             .restore(&mut context, &verifier, &Sequential)
             .await

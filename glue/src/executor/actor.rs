@@ -391,34 +391,34 @@ where
     ///
     /// Panics if `marshal`'s acknowledgement window is not the configured one.
     pub fn start(mut self, marshal: L) -> Handle<Result<(), Halt>> {
-        assert_eq!(
-            marshal.ack_window(),
-            self.chain.ack_window(),
-            "marshal's acknowledgement window is not the configured one"
-        );
-        self.marshal.get_or_init(|| marshal);
+        self.attachment()(marshal);
         spawn_cell!(self.context, self.run())
     }
 
     /// Starts replay before the successor marshal can open. After the executor
     /// acknowledges the last boundary input, activate the successor and pass its
-    /// marshal to the returned function. Pruning waits for attachment.
+    /// marshal to the returned function before delivering live inputs.
+    /// Repeat any prune request made before attachment.
     ///
     /// # Panics
     ///
     /// Attaching a marshal with a different acknowledgement window panics.
     pub fn start_replay(mut self) -> (Handle<Result<(), Halt>>, impl FnOnce(L)) {
+        let attach = self.attachment();
+        (spawn_cell!(self.context, self.run()), attach)
+    }
+
+    fn attachment(&self) -> impl FnOnce(L) + use<E, X, L, R, T, A, S> {
         let window = self.chain.ack_window();
         let ledger = Arc::clone(&self.marshal);
-        let attach = move |marshal: L| {
+        move |marshal: L| {
             assert_eq!(
                 marshal.ack_window(),
                 window,
-                "marshal acknowledgement window mismatch"
+                "marshal's acknowledgement window is not the configured one"
             );
-            ledger.get_or_init(|| marshal);
-        };
-        (spawn_cell!(self.context, self.run()), attach)
+            assert!(ledger.set(marshal).is_ok(), "marshal already attached");
+        }
     }
 
     async fn run(mut self) -> Result<(), Halt> {
