@@ -937,20 +937,6 @@ impl<S: Simd> Operation<S> for HashSingleChunkOp<'_> {
             self.is_root,
         )
     }
-
-    #[inline(always)]
-    fn arm_v9(self, _simd: S) -> [u8; 32]
-    where
-        S: ArmV9,
-    {
-        hash_single_chunk_scalar(
-            self.key,
-            self.input,
-            self.chunk_counter,
-            self.flags,
-            self.is_root,
-        )
-    }
 }
 
 /// Specialized multi-block aligned single-chunk root hash (2..=16 full 64-byte blocks,
@@ -1010,14 +996,6 @@ impl<S: Simd> Operation<S> for HashSingleChunkBlocksRootOp<'_> {
     {
         hash_single_chunk_scalar(&IV, self.blocks.as_flattened(), 0, 0, true)
     }
-
-    #[inline(always)]
-    fn arm_v9(self, _simd: S) -> [u8; 32]
-    where
-        S: ArmV9,
-    {
-        hash_single_chunk_scalar(&IV, self.blocks.as_flattened(), 0, 0, true)
-    }
 }
 
 /// Specialized single-chunk root hash (key == IV, counter == 0, flags == 0, is_root == true)
@@ -1038,14 +1016,6 @@ impl<S: Simd> Operation<S> for HashSingleChunkRootOp<'_> {
     fn neon(self, _simd: S) -> [u8; 32]
     where
         S: Neon,
-    {
-        hash_single_chunk_scalar(&IV, self.input, 0, 0, true)
-    }
-
-    #[inline(always)]
-    fn arm_v9(self, _simd: S) -> [u8; 32]
-    where
-        S: ArmV9,
     {
         hash_single_chunk_scalar(&IV, self.input, 0, 0, true)
     }
@@ -1096,20 +1066,6 @@ impl<S: Simd> Operation<S> for CompressBlockOp<'_> {
             self.flags,
         ))
     }
-
-    #[inline(always)]
-    fn arm_v9(self, _simd: S) -> [u8; 32]
-    where
-        S: ArmV9,
-    {
-        le_bytes_from_words_32(&compress_cv_scalar(
-            self.key,
-            self.block,
-            0,
-            self.block_len,
-            self.flags,
-        ))
-    }
 }
 
 /// Compresses a single 64-byte root block (key == IV, counter == 0, len == 64) with
@@ -1145,20 +1101,6 @@ impl<S: Simd> Operation<S> for CompressBlock64RootOp<'_> {
     fn neon(self, _simd: S) -> [u8; 32]
     where
         S: Neon,
-    {
-        le_bytes_from_words_32(&compress_cv_scalar(
-            &IV,
-            self.block,
-            0,
-            64,
-            CHUNK_START | CHUNK_END | ROOT,
-        ))
-    }
-
-    #[inline(always)]
-    fn arm_v9(self, _simd: S) -> [u8; 32]
-    where
-        S: ArmV9,
     {
         le_bytes_from_words_32(&compress_cv_scalar(
             &IV,
@@ -1222,23 +1164,6 @@ impl<S: Simd> Operation<S> for CompressPairRootOp<'_> {
             CHUNK_START | CHUNK_END | ROOT,
         ))
     }
-
-    #[inline(always)]
-    fn arm_v9(self, _simd: S) -> [u8; 32]
-    where
-        S: ArmV9,
-    {
-        let mut blk = [0u8; 64];
-        blk[..32].copy_from_slice(self.left);
-        blk[32..64].copy_from_slice(self.right);
-        le_bytes_from_words_32(&compress_cv_scalar(
-            &IV,
-            &blk,
-            0,
-            64,
-            CHUNK_START | CHUNK_END | ROOT,
-        ))
-    }
 }
 
 /// Compresses a two-block (65..=128 byte) standard unkeyed root message (such as a 72-byte
@@ -1278,16 +1203,6 @@ impl<S: Simd> Operation<S> for CompressRoot2BlocksOp<'_> {
     fn neon(self, _simd: S) -> [u8; 32]
     where
         S: Neon,
-    {
-        let cv = compress_cv_scalar(&IV, self.block0, 0, 64, CHUNK_START);
-        let out = compress_cv_scalar(&cv, self.block1, 0, self.block1_len, CHUNK_END | ROOT);
-        le_bytes_from_words_32(&out)
-    }
-
-    #[inline(always)]
-    fn arm_v9(self, _simd: S) -> [u8; 32]
-    where
-        S: ArmV9,
     {
         let cv = compress_cv_scalar(&IV, self.block0, 0, 64, CHUNK_START);
         let out = compress_cv_scalar(&cv, self.block1, 0, self.block1_len, CHUNK_END | ROOT);
