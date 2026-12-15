@@ -48,7 +48,7 @@ pub struct SealConfig<'a, H: Hasher, S: Scheme> {
     pub prefix: &'a str,
     /// Active protocol for this epoch. The local record supplies any previously bound import.
     pub protocol: &'a Protocol<H::Digest>,
-    /// Signing scheme of the validator sealing its partition.
+    /// Epoch signer, or its public verifier when using [seal_for].
     pub scheme: &'a Generic<S>,
     /// Tuning used to decode the epoch's checkpoint and journal suffix.
     pub tuning: Tuning,
@@ -116,11 +116,11 @@ fn validate_imported_for_protocol<S: Scheme, D: Digest>(
     transfer: &Transfer<D>,
     protocol: &Protocol<D>,
     scheme: &Generic<S>,
+    me: Participant,
 ) -> Result<(), OpenError> {
     if !protocol.codec_config().successor || matches!(protocol.state, EpochState::Root) {
         return Err(OpenError::InvalidArtifact);
     }
-    let me = scheme.me().ok_or(OpenError::InvalidArtifact)?;
     let my_id = participant_identity(scheme, me)?;
     if transfer.signer != my_id || transfer.epoch >= protocol.epoch() {
         return Err(OpenError::InvalidArtifact);
@@ -180,6 +180,7 @@ fn resolve_imported<S: Scheme, D: Digest>(
     staged: Option<&Transfer<D>>,
     protocol: &Protocol<D>,
     scheme: &Generic<S>,
+    participant: Option<Participant>,
 ) -> Result<Option<Transfer<D>>, OpenError> {
     if let (Some(old), Some(new)) = (existing, staged)
         && old != new
@@ -187,12 +188,17 @@ fn resolve_imported<S: Scheme, D: Digest>(
         return Err(OpenError::InvalidArtifact);
     }
     if let Some(transfer) = existing.or(staged) {
-        validate_imported_for_protocol(transfer, protocol, scheme)?;
+        validate_imported_for_protocol(
+            transfer,
+            protocol,
+            scheme,
+            participant.ok_or(OpenError::InvalidArtifact)?,
+        )?;
         return Ok(Some(transfer.clone()));
     }
     // An opener can vote before importing. Adoption is the first time it can sign data.
     if !protocol.opening()
-        && let Some(me) = scheme.me()
+        && let Some(me) = participant
         && protocol
             .prior_participation(me)
             .map_err(|_| OpenError::InvalidArtifact)?
@@ -244,6 +250,7 @@ pub(crate) async fn bind<E: Context, H: Hasher, S: Scheme>(
         staged.as_deref(),
         &protocol,
         scheme,
+        scheme.me(),
     )?;
     if let Some(transfer) = effective_imported.as_ref() {
         transfer.check_limits(limits)?;
@@ -391,6 +398,22 @@ pub async fn seal<E: Context + CryptoRng, H: Hasher, S: Scheme>(
     config: SealConfig<'_, H, S>,
     ending: &Candidate<H::Digest>,
 ) -> Result<Sealed<H::Digest>, OpenError> {
+    let me = config.scheme.me().ok_or(OpenError::InvalidArtifact)?;
+    seal_for(context, config, ending, me).await
+}
+
+/// Seal the stopped partition of `me` using the epoch's public verifier.
+///
+/// Use this when walking through a missed epoch. The authority record binds the
+/// same participant as a normal signer open. If replay finds an unsigned native
+/// producer reservation, retry with that participant's signer. As with [seal],
+/// an empty partition must really have never been used by this validator.
+pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
+    context: E,
+    config: SealConfig<'_, H, S>,
+    ending: &Candidate<H::Digest>,
+    me: Participant,
+) -> Result<Sealed<H::Digest>, OpenError> {
     let SealConfig {
         prefix,
         protocol,
@@ -400,7 +423,6 @@ pub async fn seal<E: Context + CryptoRng, H: Hasher, S: Scheme>(
         max_choices,
         max_bytes,
     } = config;
-    let me = scheme.me().ok_or(OpenError::InvalidArtifact)?;
     if !valid_partition_prefix(prefix)
         || protocol.opening()
         || ending.frozen().len() != protocol.codec_config().chains()
@@ -412,7 +434,7 @@ pub async fn seal<E: Context + CryptoRng, H: Hasher, S: Scheme>(
     }
 
     let binding = protocol
-        .authority_binding::<H, S>(scheme)
+        .binding_for::<H, S>(scheme, Some(me))
         .map_err(|_| OpenError::InvalidArtifact)?;
     if binding.checkpoint != Some(ending.checkpoint) {
         return Err(OpenError::InvalidArtifact);
@@ -459,7 +481,7 @@ pub async fn seal<E: Context + CryptoRng, H: Hasher, S: Scheme>(
                 return Err(OpenError::InvalidArtifact);
             }
             if let Some(staged) = staged.as_deref() {
-                validate_imported_for_protocol(staged, protocol, scheme)?;
+                validate_imported_for_protocol(staged, protocol, scheme, me)?;
                 if *imported_digest != Some(transfer_digest::<H>(staged)) {
                     return Err(OpenError::InvalidArtifact);
                 }
@@ -469,7 +491,8 @@ pub async fn seal<E: Context + CryptoRng, H: Hasher, S: Scheme>(
         }
     };
 
-    let effective_imported = resolve_imported(prior, staged.as_deref(), protocol, scheme)?;
+    let effective_imported =
+        resolve_imported(prior, staged.as_deref(), protocol, scheme, Some(me))?;
     let profile = base_profile.with_transfer(effective_imported.clone().map(Arc::new));
     let mut replay_context = context.child("replay");
     let snapshot =
@@ -489,6 +512,9 @@ pub async fn seal<E: Context + CryptoRng, H: Hasher, S: Scheme>(
         signer,
         producers,
     )?;
+    if !missing.is_empty() && scheme.me().is_none() {
+        return Err(OpenError::SignerRequired);
+    }
     check_export_size::<S, _>(&sealed, &missing, me, limits)?;
 
     // Phase 1: permanently fence the old partition before completing any lost producer signature.
