@@ -1,4 +1,4 @@
-//! Per-connection queues, counters and rate limiters shared by the peer actors.
+//! Listener startup and per-connection queues, counters and rate limiters.
 
 use super::{
     channels::{self, Channels},
@@ -10,15 +10,28 @@ use crate::Channel;
 use commonware_actor::mailbox;
 use commonware_macros::select;
 use commonware_runtime::{
-    Clock, Error as RuntimeError, Handle, IoBufs, RateLimiter, Spawner, Supervisor,
+    Clock, Error as RuntimeError, Handle, IoBufs, Network, RateLimiter, Spawner, Supervisor,
     iobuf::EncodeExt,
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use commonware_stream::Sender as StreamSender;
 use commonware_utils::Array;
-use std::{collections::BTreeMap, future::Future, hash::Hash, pin::pin};
+use futures::FutureExt as _;
+use std::{collections::BTreeMap, future::Future, hash::Hash, net::SocketAddr, pin::pin};
 use thiserror::Error;
 use tracing::debug;
+
+/// A failed bind is fatal unless the listener is already shutting down.
+pub(super) async fn bind<E: Network + Spawner>(
+    context: &E,
+    address: SocketAddr,
+) -> Option<E::Listener> {
+    match context.bind(address).await {
+        Ok(listener) => Some(listener),
+        Err(_) if context.stopped().now_or_never().is_some() => None,
+        Err(err) => panic!("failed to bind listener: {err:?}"),
+    }
+}
 
 /// Errors that end a connection in shared peer code.
 #[derive(Error, Debug)]

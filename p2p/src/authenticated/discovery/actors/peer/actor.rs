@@ -203,6 +203,7 @@ where
                         // Reset ticker
                         deadline = context.current() + self.gossip_bit_vec_frequency;
                     },
+
                     // Await any outbound message (or pending control batch), fill remaining
                     // batch slots, and flush one `send_many` call.
                     ready = outbox.ready() => {
@@ -362,7 +363,7 @@ mod tests {
             discovery::actors::tracker,
             router,
             stream::test_upgrader,
-            tests_multihead::{ChannelReceiver, StalledSender},
+            utils::{ChannelReceiver, StalledSender},
         },
     };
     use commonware_codec::{Decode, Encode, FixedSize};
@@ -1909,6 +1910,7 @@ mod tests {
             let remote = PrivateKey::from_seed(2);
             let remote_pk = remote.public_key();
             let mut cfg = default_peer_config(context.child("config"), local.clone(), 10);
+
             // Give the mailbox room for more gossip than send_batch_size so Outbox::flush
             // actually hits its excess-gossip drop branch ahead of Kill.
             cfg.mailbox_size = NZUsize!(16);

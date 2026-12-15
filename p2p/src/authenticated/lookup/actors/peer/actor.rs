@@ -132,6 +132,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
                         outbox.flush(&mut conn_sender, Error::SendFailed).await?;
                         deadline = context.current() + self.ping_frequency;
                     },
+
                     // Fill the remaining slots once the first message is ready.
                     ready = outbox.ready() => {
                         ready?;
@@ -185,7 +186,7 @@ mod tests {
             data::Data,
             router,
             stream::test_upgrader,
-            tests_multihead::{ChannelReceiver, StalledSender},
+            utils::{ChannelReceiver, StalledSender},
         },
     };
     use commonware_codec::Encode;
