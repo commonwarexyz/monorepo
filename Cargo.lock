@@ -1741,8 +1741,11 @@ dependencies = [
 name = "commonware-allocator-fuzz"
 version = "2026.11.0"
 dependencies = [
+ "arbitrary",
  "commonware-allocator",
+ "commonware-utils",
  "libfuzzer-sys",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
