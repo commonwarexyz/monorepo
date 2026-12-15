@@ -19,7 +19,7 @@ use thiserror::Error;
 /// Suffix appended to the discovery IP namespace for named address records.
 const NAMED_SUFFIX: &[u8] = b"_NAMED";
 
-fn record_namespace(bytes: &[u8]) -> NonEmptyBytes<'_> {
+const fn record_namespace(bytes: &[u8]) -> NonEmptyBytes<'_> {
     NonEmptyBytes::new(bytes).expect("discovery appends a nonempty suffix to the namespace prefix")
 }
 
