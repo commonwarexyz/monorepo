@@ -6601,3 +6601,115 @@ fn test_pool_worker_failure_destroys_the_root_outside_any_unwind() {
     assert!(Local::current().is_none());
     kept.check();
 }
+
+/// A fatal pool worker failure wakes the parked root before logging, so a
+/// subscriber that waits on a resource held by the root or panics cannot
+/// deadlock or lose the failure.
+#[test]
+fn test_pool_worker_failure_wakes_the_root_before_logging() {
+    /// Signal when the interrupted root is destroyed.
+    struct RootDropSignal(Option<mpsc::Sender<()>>);
+
+    impl Drop for RootDropSignal {
+        fn drop(&mut self) {
+            let _ = self.0.take().unwrap().send(());
+        }
+    }
+
+    /// Wait for root destruction, or panic, when the fatal error is logged.
+    struct BlockingSubscriber {
+        root_dropped: Mutex<mpsc::Receiver<()>>,
+        released: Arc<AtomicBool>,
+        panic_on_event: bool,
+    }
+
+    impl tracing::Subscriber for BlockingSubscriber {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::ERROR
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if !event.metadata().target().ends_with("utils::handle") {
+                return;
+            }
+
+            if self.panic_on_event {
+                panic!("subscriber failed");
+            }
+
+            let released = self
+                .root_dropped
+                .lock()
+                .recv_timeout(Duration::from_secs(2))
+                .is_ok();
+            self.released.store(released, Ordering::SeqCst);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    for panic_on_event in [false, true] {
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let released = Arc::new(AtomicBool::new(false));
+        let subscriber = BlockingSubscriber {
+            root_dropped: Mutex::new(dropped_rx),
+            released: released.clone(),
+            panic_on_event,
+        };
+        let kept = KeptPool::default();
+        let keeper = kept.clone();
+        let cfg = config()
+            .with_worker_threads(NZUsize!(2))
+            .with_catch_panics(true);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let guard = RootDropSignal(Some(dropped_tx));
+            Runner::new(cfg).start(|context| async move {
+                let _guard = guard;
+                keeper.keep(&context);
+                let _ = spawn_elsewhere(&context, async move {
+                    mem::forget(tracing::subscriber::set_default(subscriber));
+                    let _fault = fail_after_completion(Local::current().unwrap().borrow().driver());
+                    let (socket, mut peer) = UnixStream::pair().unwrap();
+                    socket.set_nonblocking(true).unwrap();
+                    peer.write_all(b"x").unwrap();
+                    Operation::register(Request::Recv(RecvRequest {
+                        fd: Arc::new(socket.into()),
+                        buf: IoBufMut::with_capacity(1),
+                        offset: 0,
+                        len: 1,
+                        exact: true,
+                        deadline: None,
+                    }))
+                    .await
+                    .unwrap();
+                    pending::<()>().await;
+                });
+
+                pending::<()>().await;
+            });
+        }));
+
+        let panic = result.expect_err("losing a pool worker must fail the runner");
+        assert!(
+            extract_panic_message(&*panic).contains("injected service failure after completion")
+        );
+        if !panic_on_event {
+            assert!(
+                released.load(Ordering::SeqCst),
+                "the root must wake and drop before logging finishes"
+            );
+        }
+        assert!(Local::current().is_none());
+        kept.check();
+    }
+}

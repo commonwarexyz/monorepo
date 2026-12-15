@@ -2047,10 +2047,10 @@ impl Drop for Threads {
 /// Run pool worker `index` on its own thread until worker zero stops the
 /// pool. Reports readiness, or the startup failure, through `ready`.
 ///
-/// Once started, the worker sends every failure to `failures` and wakes worker
-/// zero's root, which takes the failure before its next poll. A failure that
-/// ends the worker early goes before cleanup, since cleanup waits for the pool
-/// to close, which happens only once worker zero's root ends.
+/// Once started, the worker fails the runner with every failure through
+/// `failures` (see [`fail_runner`]). A failure that ends the worker early goes
+/// before cleanup, since cleanup waits for the pool to close, which happens
+/// only once worker zero's root ends.
 fn run_pool_worker(
     shared: Arc<Shared>,
     index: u32,
@@ -2088,9 +2088,9 @@ fn run_pool_worker(
 
         // A failure that ended the drive loop is reported before cleanup.
         if let Some(panic) = worker.take_panic() {
-            failures.notify(panic);
-            let _ = pool.mailbox(0).send(Message::WakeRoot);
+            fail_runner(&failures, &pool, panic);
         }
+
         worker.cleanup();
         Ok::<_, Panic>(worker.take_panic())
     }));
@@ -2111,11 +2111,20 @@ fn run_pool_worker(
 
         // A failure during cleanup, or one that escaped the worker, reaches
         // the runner the same way as one that ended the drive loop.
-        None => {
-            failures.notify(panic);
-            let _ = pool.mailbox(0).send(Message::WakeRoot);
-        }
+        None => fail_runner(&failures, &pool, panic),
     }
+}
+
+/// Send `panic`, a failure of a pool worker the runner cannot run without, to
+/// the pool failures, and wake worker zero's root before logging, which takes
+/// the failure before its next poll. Only the first failure is delivered, and
+/// logging or destroying a later one cannot unwind out of the worker's thread.
+fn fail_runner(failures: &Panicker, pool: &Pool, panic: Panic) {
+    Panics::contain(|| {
+        failures.notify_and_wake(panic, || {
+            let _ = pool.mailbox(0).send(Message::WakeRoot);
+        });
+    });
 }
 
 /// Native io_uring runner executing ordinary tasks on a pool of workers, the
