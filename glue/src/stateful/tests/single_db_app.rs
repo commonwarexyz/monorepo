@@ -40,7 +40,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{
     Digest as _, Digestible, Hasher, Sha256, Signer as _,
-    certificate::{ConstantProvider, Provider, mocks::Fixture},
+    certificate::{ConstantProvider, Provider, ScopeCfg, mocks::Fixture},
     ed25519, sha256,
 };
 use commonware_p2p::{max_message_size, utils::mux};
@@ -230,8 +230,13 @@ impl App {
     }
 }
 
-impl<E: Spawner + StorageContext, S: simplex::scheme::CertificateVerifier<sha256::Digest>>
-    Application<E> for App<S>
+impl<E, S> Application<E> for App<S>
+where
+    E: Spawner + StorageContext,
+    S: simplex::scheme::CertificateVerifier<
+            sha256::Digest,
+            Certificate: Read<Cfg: ScopeCfg<Epoch>>,
+        >,
 {
     type Verifier = S;
     type Context = Context<sha256::Digest, ed25519::PublicKey>;
@@ -731,6 +736,7 @@ where
                 mailbox_size: NZUsize!(3),
                 epoch,
                 floor,
+                views_per_section: NZU64!(16),
                 replay_buffer: IO_BUFFER_SIZE,
                 write_buffer: IO_BUFFER_SIZE,
                 page_cache: page_cache.clone(),

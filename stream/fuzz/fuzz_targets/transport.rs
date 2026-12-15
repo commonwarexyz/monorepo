@@ -8,7 +8,7 @@ use commonware_runtime::{Runner, Spawner, Supervisor as _, deterministic, mocks}
 use commonware_stream::{
     Entry as _, SakeCups, SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
-    sake::{self, Sake, X25519},
+    sake::{self, Identity, Sake, X25519},
     utils::Timeout,
 };
 use commonware_utils::NZDuration;
@@ -58,25 +58,19 @@ fn fuzz(input: FuzzInput) {
         let (dialer_sink, listener_stream) = mocks::Channel::init();
         let (listener_sink, dialer_stream) = mocks::Channel::init();
 
-        let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                dialer_signer.public_key(),
-                Duration::from_secs(1),
-                Duration::from_secs(1),
-            )
-            .with(dialer_signer.clone(), X25519),
-        );
+        let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+            Identity::new(dialer_signer.public_key()).with(dialer_signer.clone(), X25519),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        ));
         let suite = suite_of(&dialer_handshake, listener_signer.public_key(), sake, cups);
         let dialer_handshake = Timeout::new(dialer_handshake, NZDuration!(Duration::from_secs(1)));
 
-        let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                listener_signer.public_key(),
-                Duration::from_secs(1),
-                Duration::from_secs(1),
-            )
-            .with(listener_signer.clone(), X25519),
-        );
+        let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+            Identity::new(listener_signer.public_key()).with(listener_signer.clone(), X25519),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        ));
         let listener_suite = suite_of(&listener_handshake, dialer_signer.public_key(), sake, cups);
         let listener_handshake =
             Timeout::new(listener_handshake, NZDuration!(Duration::from_secs(1)));

@@ -183,7 +183,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticated::{data::Data, router};
+    use crate::authenticated::{data::Data, router, stream::test_upgrader};
     use commonware_codec::Encode;
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer,
@@ -193,12 +193,7 @@ mod tests {
         Error as RuntimeError, IoBuf, IoBufs, Runner, Spawner, Supervisor as _, deterministic,
         mocks, telemetry::metrics::MetricsExt as _,
     };
-    use commonware_stream::{
-        SakeCups, SakeCupsSuite, Upgrader as _,
-        cups::{self, Cups},
-        sake::{self, Sake},
-        utils::Timeout,
-    };
+    use commonware_stream::{SakeCups, SakeCupsSuite, Upgrader as _, cups, sake, utils::Timeout};
     use commonware_utils::{NZDuration, NZUsize};
     use std::{
         num::NonZeroU32,
@@ -243,14 +238,7 @@ mod tests {
     }
 
     fn handshake<S: Signer>(signer: S) -> Timeout<SakeCups<S::PublicKey, ChaCha20Poly1305>> {
-        let handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                signer.public_key(),
-                Duration::from_secs(10),
-                Duration::from_secs(10),
-            )
-            .with(signer, sake::X25519),
-        );
+        let handshake = test_upgrader(signer, Duration::from_secs(10), Duration::from_secs(10));
         Timeout::new(handshake, NZDuration!(Duration::from_secs(10)))
     }
 

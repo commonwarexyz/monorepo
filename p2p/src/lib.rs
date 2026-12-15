@@ -1,5 +1,14 @@
 //! Communicate with authenticated peers.
 //!
+//! # Upgrading Channel Messages
+//!
+//! Receivers such as [`utils::codec::WrappedBackgroundReceiver`] block the sender when
+//! they cannot decode a message.
+//!
+//! To introduce a new message type or encoding on a [`Channel`], first deploy support for
+//! receiving it. Start sending it only at an agreed point, such as an epoch boundary by
+//! which every recipient must have upgraded.
+//!
 //! # Status
 //!
 //! Stability varies by primitive. See [README](https://github.com/commonwarexyz/monorepo#stability) for details.
@@ -695,7 +704,8 @@ stability_scope!(BETA {
         ///
         /// Callers may pass either a set of primary peers or a [`TrackedPeers`] value containing
         /// both primary and secondary peers ([`PeerSet`]). A network with suites takes them bound
-        /// to one registry entry, which gives each peer its [`Suite`](Self::Suite):
+        /// to one registry entry, which gives each peer its [`Suite`](Self::Suite).
+        /// The following example uses [`SakeCups`](commonware_stream::SakeCups).
         ///
         /// ```text
         ///   let legacy = handshake.keyed::<ed25519::PublicKey, _>(
@@ -706,17 +716,9 @@ stability_scope!(BETA {
         ///   oracle.track(9, fn_dsa.peers(keys));     // keys: Map<Name, Key>
         /// ```
         ///
-        /// The types make every set use one entry and give each peer one key. A node holds all of
-        /// its keys from the start, and a key serves every entry of its key type and KEM. Caller
-        /// errors that remain:
-        ///
-        /// - An entry the node was not started with panics when the application creates it from
-        ///   its handshake. An entry value belongs to the node whose handshake created it.
-        /// - Two entries that share a scheme byte make the application's registry inconsistent.
-        ///   Nothing detects it.
-        /// - A set that names a key the node does not hold never panics. Only the handshakes and
-        ///   signatures that need that key fail.
-        /// - Peers never named together in a tracked set have no assurance of connecting.
+        /// Registering a set does not check which keys each node holds. A missing key affects
+        /// only the handshakes and signatures that need it. Peers never named together in a
+        /// tracked set have no assurance of connecting.
         ///
         /// The network keeps no peer set across a restart. After a restart, the application
         /// registers the sets it tracks again.
@@ -760,7 +762,8 @@ stability_scope!(BETA {
         /// Callers may pass either a map of primary peers or a [`TrackedPeers`] value containing
         /// both primary and secondary peers, pairing each peer with its [`Address`]
         /// ([`AddressedPeerSet`]). A network with suites takes them bound to one registry entry,
-        /// which gives each peer its [`Suite`](Self::Suite):
+        /// which gives each peer its [`Suite`](Self::Suite).
+        /// The following example uses [`SakeCups`](commonware_stream::SakeCups).
         ///
         /// ```text
         ///   let legacy = handshake.keyed::<ed25519::PublicKey, _>(
@@ -771,17 +774,9 @@ stability_scope!(BETA {
         ///   oracle.track(9, fn_dsa.peers(keys));     // keys: Map<Name, (Address, Key)>
         /// ```
         ///
-        /// The types make every set use one entry and give each peer one key. A node holds all of
-        /// its keys from the start, and a key serves every entry of its key type and KEM. Caller
-        /// errors that remain:
-        ///
-        /// - An entry the node was not started with panics when the application creates it from
-        ///   its handshake. An entry value belongs to the node whose handshake created it.
-        /// - Two entries that share a scheme byte make the application's registry inconsistent.
-        ///   Nothing detects it.
-        /// - A set that names a key the node does not hold never panics. Only the handshakes and
-        ///   signatures that need that key fail.
-        /// - Peers never named together in a tracked set have no assurance of connecting.
+        /// Registering a set does not check which keys each node holds. A missing key affects
+        /// only the handshakes and signatures that need it. Peers never named together in a
+        /// tracked set have no assurance of connecting.
         ///
         /// The network keeps no peer set across a restart. After a restart, the application
         /// registers the sets it tracks again.

@@ -308,12 +308,12 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
     where
         R: CryptoRng,
         D: Digest,
-        Self::Subject<'a, D>: Copy,
     {
         certificates
             .iter()
+            .cloned()
             .map(|(subject, certificate)| {
-                self.verify_certificate(rng, *subject, certificate, strategy)
+                self.verify_certificate(rng, subject, certificate, strategy)
             })
             .collect()
     }
@@ -698,7 +698,6 @@ impl<S: Verifier> Verifier for Scoped<S> {
     where
         R: CryptoRng,
         D: Digest,
-        Self::Subject<'a, D>: Copy,
     {
         self.verifier
             .verify_certificates(rng, certificates, strategy)
@@ -988,17 +987,20 @@ where
 
 /// Implements [`ScopeCfg`] for a tuple of configurations, as `commonware-codec` composes them.
 macro_rules! impl_scope_cfg_for_tuple {
-    ($($cfg:ident),+) => {
-        impl<Scope: Copy, $($cfg: ScopeCfg<Scope>),+> ScopeCfg<Scope> for ($($cfg,)+) {
+    ($($cfg:ident),*) => {
+        impl<Scope: Clone, $($cfg: ScopeCfg<Scope>,)* Last: ScopeCfg<Scope>> ScopeCfg<Scope>
+            for ($($cfg,)* Last,)
+        {
             fn for_scope(&self, scope: Scope) -> Result<Self, CodecError> {
                 #[allow(non_snake_case)]
-                let ($($cfg,)+) = self;
-                Ok(($($cfg.for_scope(scope)?,)+))
+                let ($($cfg,)* last,) = self;
+                Ok(($($cfg.for_scope(scope.clone())?,)* last.for_scope(scope)?,))
             }
         }
     };
 }
 
+impl_scope_cfg_for_tuple!();
 impl_scope_cfg_for_tuple!(A);
 impl_scope_cfg_for_tuple!(A, B);
 impl_scope_cfg_for_tuple!(A, B, C);
@@ -1010,7 +1012,6 @@ impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G, H);
 impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G, H, I);
 impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G, H, I, J);
 impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G, H, I, J, K);
-impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G, H, I, J, K, L);
 
 pub mod individual;
 
@@ -1470,7 +1471,7 @@ mod tests {
         let one = core::num::NonZeroU32::MIN;
         assert_eq!(one.for_scope(7u64).unwrap(), one);
         let nested = (range, ((), 3u64));
-        assert_eq!(nested.for_scope(7u64).unwrap(), nested);
+        assert_eq!(nested.for_scope(String::from("first")).unwrap(), nested);
 
         // A tuple resolves each of its elements, and fails if one of them fails.
         let mixed = (range, ByScope(1));

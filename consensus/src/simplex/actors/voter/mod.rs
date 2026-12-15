@@ -13,7 +13,7 @@ pub use actor::Actor;
 use commonware_cryptography::{Digest, certificate::Scheme};
 use commonware_p2p::Blocker;
 use commonware_runtime::buffer::paged::CacheRef;
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU64, NonZeroUsize};
 pub use ingress::Mailbox;
 #[cfg(test)]
 pub use ingress::Message;
@@ -44,6 +44,7 @@ pub struct Config<
     pub timeout_retry: Duration,
     pub skip_budget: u64,
     pub view_retention: ViewDelta,
+    pub views_per_section: NonZeroU64,
     pub replay_buffer: NonZeroUsize,
     pub write_buffer: NonZeroUsize,
     pub page_cache: CacheRef,
@@ -101,10 +102,11 @@ mod tests {
     };
     use commonware_storage::journal::segmented::variable::{Config as JConfig, Journal};
     use commonware_utils::{
-        NZDuration, NZU16, NZU32, NZUsize,
+        NZDuration, NZU16, NZU32, NZU64, NZUsize,
         channel::{mpsc, oneshot},
         non_empty, probability,
         sync::Mutex,
+        test_rng,
     };
     use futures::FutureExt;
     use rand_core::CryptoRng;
@@ -116,6 +118,7 @@ mod tests {
     };
     use tracing::Level;
 
+    const VIEWS_PER_SECTION: NonZeroU64 = NZU64!(16);
     const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
     const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(10);
     const TEST_QUOTA: Quota = Quota::per_second(NonZeroU32::MAX);
@@ -282,6 +285,7 @@ mod tests {
     /// Voter knobs for [`setup_voter`], named so call sites cannot transpose
     /// the timeouts. Tests override only the fields they exercise.
     struct VoterOptions {
+        views_per_section: NonZeroU64,
         leader_timeout: Duration,
         certification_timeout: Duration,
         timeout_retry: Duration,
@@ -319,6 +323,7 @@ mod tests {
         /// beyond test duration, so only leader timeouts fire.
         fn default() -> Self {
             Self {
+                views_per_section: VIEWS_PER_SECTION,
                 leader_timeout: Duration::from_millis(500),
                 certification_timeout: Duration::from_secs(1000),
                 timeout_retry: Duration::from_secs(1000),
@@ -436,6 +441,7 @@ mod tests {
             timeout_retry: options.timeout_retry,
             skip_budget: u64::MAX,
             view_retention: ViewDelta::new(10),
+            views_per_section: options.views_per_section,
             replay_buffer: NZUsize!(10240),
             write_buffer: NZUsize!(10240),
             page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -799,6 +805,7 @@ mod tests {
             timeout_retry: Duration::from_mins(60),
             skip_budget,
             view_retention: ViewDelta::new(10),
+            views_per_section: VIEWS_PER_SECTION,
             replay_buffer: NZUsize!(1024 * 1024),
             write_buffer: NZUsize!(1024 * 1024),
             page_cache,
@@ -879,6 +886,172 @@ mod tests {
         }
     }
 
+    async fn journal_sections(context: &deterministic::Context, partition: &str) -> Vec<u64> {
+        let mut sections: Vec<_> = context
+            .scan(partition)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|name| u64::from_be_bytes(name.try_into().unwrap()))
+            .collect();
+        sections.sort_unstable();
+        sections
+    }
+
+    #[test_traced("WARN")]
+    fn test_voter_recovers_legacy_journal() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(20));
+        runner.start(|mut context| async move {
+            let n = 5;
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = ed25519::fixture(&mut context, b"legacy_journal", n);
+            let partition = format!("voter_test_{}", participants[0]);
+            let round = Round::new(Epoch::new(333), View::new(1));
+
+            // Write the vote directly to section 1, independent of the voter's section mapping.
+            let vote = Nullify::sign::<Sha256Digest>(&schemes[0], round).unwrap();
+            seed_voter_journal_artifacts(
+                context.child("seed"),
+                partition.clone(),
+                CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                &schemes[0],
+                round.view(),
+                vec![Artifact::Nullify(vote)],
+            )
+            .await;
+
+            // Recover the vote with batching configured before delivering its certificate.
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let (mut mailbox, mut batcher, mut resolver, _, reporter) = setup_voter(
+                &context,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions {
+                    stall_proposals: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            expect_replayed(&mut resolver).await;
+            assert!(reporter.nullifies.lock()[&round.view()].contains(&participants[0]));
+
+            // The certificate belongs beside the vote. The next vote gets its own file.
+            let (_, certificate) = build_nullification(&schemes, round, quorum(n));
+            mailbox.recovered(Certificate::Nullification(certificate));
+            wait_for_local_nullify(&mut batcher, round.view().next()).await;
+            assert_eq!(journal_sections(&context, &partition).await, [1, 2]);
+        });
+    }
+
+    fn restart_batched_journal(restart_width: NonZeroU64) {
+        let n = 5;
+        let quorum = quorum(n);
+        let Fixture {
+            participants,
+            schemes,
+            ..
+        } = ed25519::fixture(&mut test_rng(), b"batched_journal", n);
+        let partition = format!("voter_test_{}", participants[0]);
+        let start = async |context: &deterministic::Context, views_per_section| {
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            setup_voter(
+                context,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions {
+                    views_per_section,
+                    stall_proposals: true,
+                    ..Default::default()
+                },
+            )
+            .await
+        };
+
+        // Deliver a late certificate in the first section, then cross into the second.
+        let runner = deterministic::Runner::timed(Duration::from_secs(20));
+        let ((), checkpoint) = runner.start_and_recover(async |context| {
+            let (mut mailbox, mut batcher, _resolver, _, _) = start(&context, NZU64!(13)).await;
+            for view in [10, 9, 13] {
+                let round = Round::new(Epoch::new(333), View::new(view));
+                let (_, certificate) = build_nullification(&schemes, round, quorum);
+                mailbox.recovered(Certificate::Nullification(certificate));
+            }
+
+            // Crash after the sync that advances the voter past view 13.
+            while !matches!(
+                batcher.recv().await.unwrap(),
+                batcher::Message::Update { current, .. } if current == View::new(14)
+            ) {}
+            assert_eq!(journal_sections(&context, &partition).await, [0, 1]);
+        });
+
+        // The resolver must receive the certificates in view order before live work starts.
+        deterministic::Runner::from(checkpoint).start(async |context| {
+            let (mut mailbox, mut batcher, mut resolver, _, _) =
+                start(&context, restart_width).await;
+            for view in [9, 10, 13] {
+                let MailboxMessage::Updated {
+                    certificate: Certificate::Nullification(certificate),
+                    ..
+                } = resolver.recv().await.unwrap()
+                else {
+                    panic!("expected a replayed nullification");
+                };
+                assert_eq!(certificate.view(), View::new(view));
+            }
+            expect_replayed(&mut resolver).await;
+
+            // Ten views of retention keep section zero through floor 12.
+            for target in [22, 23] {
+                advance_to_view(
+                    &mut mailbox,
+                    &mut batcher,
+                    &schemes,
+                    quorum,
+                    View::new(target),
+                )
+                .await;
+            }
+            assert_eq!(journal_sections(&context, &partition).await, [0, 1]);
+
+            // At floor 13, view 12 was never tracked. Wait for the next vote to
+            // prove the voter ran its prune step even with no round to remove.
+            let current = View::new(24);
+            advance_to_view(&mut mailbox, &mut batcher, &schemes, quorum, current).await;
+            mailbox.timeout(
+                Round::new(Epoch::new(333), current),
+                TimeoutReason::LeaderNullify,
+            );
+            wait_for_local_nullify(&mut batcher, current).await;
+            assert_eq!(journal_sections(&context, &partition).await, [1]);
+        });
+    }
+
+    #[test_traced("WARN")]
+    fn test_voter_batched_journal_replay_and_prune() {
+        restart_batched_journal(NZU64!(13));
+    }
+
+    #[test_traced("WARN")]
+    #[should_panic(
+        expected = "voter journal section for view 13 is incompatible with views_per_section=14"
+    )]
+    fn test_voter_rejects_incompatible_section_width() {
+        // Views 9 and 10 still fit section zero, but view 13 must be in section one.
+        restart_batched_journal(NZU64!(14));
+    }
+
     #[test_traced("WARN")]
     fn test_voter_restart_newer_floor_skips_stale_journal() {
         let runner = deterministic::Runner::timed(Duration::from_secs(20));
@@ -932,7 +1105,7 @@ mod tests {
                     &schemes,
                     RoundRobin::<Sha256>::default(),
                     VoterFloorStart {
-                        partition,
+                        partition: partition.clone(),
                         epoch,
                         floor: Floor::Finalized(floor_finalization),
                         skip_budget: u64::MAX,
@@ -952,6 +1125,8 @@ mod tests {
             )
             .await;
 
+            // The skipped record still determines where the voter writes the new floor.
+            assert_eq!(journal_sections(&context, &partition).await, [3, 8]);
             let finalizations = reporter.finalizations.lock();
             assert!(finalizations.contains_key(&floor_view));
             assert!(
@@ -1363,6 +1538,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NonZeroUsize::new(1024 * 1024).unwrap(),
                 write_buffer: NonZeroUsize::new(1024 * 1024).unwrap(),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -1534,15 +1710,12 @@ mod tests {
         stale_backfill::<_, _, RoundRobin>(secp256r1::fixture, RoundRobin::default());
     }
 
-    /// Process an interesting view below the oldest tracked view:
+    /// A late certificate within the retention window can still need its own section.
     ///
-    /// 1. Advance last_finalized to a view 50.
-    /// 2. Ensure self.views contains a view V_A (45) which is interesting,
-    ///    and becomes the 'oldest' view when prune_views runs, setting the journal floor.
-    ///    Crucially, ensure there's a "gap" so that V_A is not LF - view_retention.
-    /// 3. Let prune_views run, setting the journal floor to V_A.
-    /// 4. Inject a message for V_B such that V_B < V_A but V_B is still "interesting"
-    ///    relative to the current last_finalized.
+    /// ```text
+    /// active floor    late certificate    oldest tracked    finalized
+    ///      40                42                 45              50
+    /// ```
     fn append_old_interesting_view<S, F, L>(mut fixture: F, elector: L)
     where
         S: Scheme<Sha256Digest, Name = PublicKey>,
@@ -1606,10 +1779,12 @@ mod tests {
                 timeout_retry: Duration::from_millis(1000),
                 skip_budget: u64::MAX,
                 view_retention,
+                views_per_section: NZU64!(1),
                 replay_buffer: NZUsize!(10240),
                 write_buffer: NZUsize!(10240),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             };
+            let partition = voter_config.partition.clone();
             let (actor, mut mailbox) = Actor::new(context.child("actor"), voter_config);
 
             // Create a dummy resolver mailbox
@@ -1657,12 +1832,9 @@ mod tests {
                 _ => panic!("unexpected batcher message"),
             }
 
-            // Establish Prune Floor (50 - 10 + 5 = 45)
-            //
-            // Theoretical retention floor is 50-10 = 40.
-            // We want journal pruned at 45.
+            // Leave a gap between the activity floor and the first late certificate.
             let lf_target = View::new(50);
-            let journal_floor_target = lf_target
+            let oldest_tracked = lf_target
                 .saturating_sub(view_retention)
                 .saturating_add(ViewDelta::new(5));
 
@@ -1712,14 +1884,14 @@ mod tests {
                 _ => panic!("unexpected resolver message"),
             }
 
-            // Send a Notarization for `journal_floor_target` to ensure it's in `actor.views`
-            let proposal_jft = Proposal::new(
-                Round::new(Epoch::new(333), journal_floor_target),
-                journal_floor_target.previous().unwrap(),
+            // The first late notarization becomes the oldest tracked round.
+            let first_proposal = Proposal::new(
+                Round::new(Epoch::new(333), oldest_tracked),
+                oldest_tracked.previous().unwrap(),
                 Sha256::hash(&[b"test2"]),
             );
-            let (_, notarization_for_floor) = build_notarization(&schemes, &proposal_jft, quorum);
-            mailbox.recovered(Certificate::Notarization(notarization_for_floor));
+            let (_, first_notarization) = build_notarization(&schemes, &first_proposal, quorum);
+            mailbox.recovered(Certificate::Notarization(first_notarization));
 
             // Wait for resolver to be notified
             let msg = resolver_receiver
@@ -1731,23 +1903,20 @@ mod tests {
                     certificate: Certificate::Notarization(notarization),
                     ..
                 } => {
-                    assert_eq!(notarization.view(), journal_floor_target);
+                    assert_eq!(notarization.view(), oldest_tracked);
                 }
                 _ => panic!("unexpected resolver message"),
             }
 
-            // Send notarization below oldest tracked view (42)
-            //
-            // problematic_view (42) < journal_floor_target (45)
-            // Viewport::retains(42): 42 >= floor (LF(50) - AT(10) = 40)
-            let problematic_view = journal_floor_target.saturating_sub(ViewDelta::new(3));
-            let proposal_bft = Proposal::new(
-                Round::new(Epoch::new(333), problematic_view),
-                problematic_view.previous().unwrap(),
+            // The earlier notarization still belongs to the active window.
+            let earlier_view = oldest_tracked.saturating_sub(ViewDelta::new(3));
+            let earlier_proposal = Proposal::new(
+                Round::new(Epoch::new(333), earlier_view),
+                earlier_view.previous().unwrap(),
                 Sha256::hash(&[b"test3"]),
             );
-            let (_, notarization_for_bft) = build_notarization(&schemes, &proposal_bft, quorum);
-            mailbox.recovered(Certificate::Notarization(notarization_for_bft));
+            let (_, earlier_notarization) = build_notarization(&schemes, &earlier_proposal, quorum);
+            mailbox.recovered(Certificate::Notarization(earlier_notarization));
 
             // Wait for resolver to be notified
             let msg = resolver_receiver
@@ -1759,10 +1928,15 @@ mod tests {
                     certificate: Certificate::Notarization(notarization),
                     ..
                 } => {
-                    assert_eq!(notarization.view(), problematic_view);
+                    assert_eq!(notarization.view(), earlier_view);
                 }
                 _ => panic!("unexpected resolver message"),
             }
+
+            // A width of one gives each late certificate its own file.
+            let sections = journal_sections(&context, &partition).await;
+            assert!(sections.contains(&earlier_view.get()));
+            assert!(sections.contains(&oldest_tracked.get()));
 
             // Send Finalization via voter mailbox to new view (100)
             let proposal_lf = Proposal::new(
@@ -2295,6 +2469,7 @@ mod tests {
                 timeout_retry: Duration::from_secs(1000),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -2498,6 +2673,7 @@ mod tests {
                 timeout_retry: Duration::from_secs(1000),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -2693,6 +2869,7 @@ mod tests {
                 timeout_retry: Duration::from_secs(1000),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -2801,6 +2978,7 @@ mod tests {
                 timeout_retry: Duration::from_secs(1000),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -3194,6 +3372,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache,
@@ -7258,6 +7437,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention,
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(10240),
                 write_buffer: NZUsize!(10240),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -7477,6 +7657,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(10240),
                 write_buffer: NZUsize!(10240),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -7686,6 +7867,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(10240),
                 write_buffer: NZUsize!(10240),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -7850,6 +8032,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(10240),
                 write_buffer: NZUsize!(10240),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -8513,6 +8696,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(10240),
                 write_buffer: NZUsize!(10240),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -8794,6 +8978,7 @@ mod tests {
                 timeout_retry: Duration::from_secs(1000),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -8918,6 +9103,7 @@ mod tests {
                 timeout_retry: Duration::from_secs(1000),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -9069,6 +9255,7 @@ mod tests {
                 timeout_retry: Duration::from_secs(1),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -9229,6 +9416,7 @@ mod tests {
                 timeout_retry: Duration::from_secs(1),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -9330,6 +9518,7 @@ mod tests {
                 timeout_retry: Duration::from_secs(1),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -9500,6 +9689,7 @@ mod tests {
                 timeout_retry: Duration::from_secs(600),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -9610,6 +9800,7 @@ mod tests {
                 timeout_retry: Duration::from_secs(600),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -9776,6 +9967,7 @@ mod tests {
                 timeout_retry: Duration::from_secs(1),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -9890,6 +10082,7 @@ mod tests {
                 timeout_retry: Duration::from_secs(1),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -10057,6 +10250,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -10231,6 +10425,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -10331,6 +10526,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -10507,6 +10703,7 @@ mod tests {
                 timeout_retry: Duration::from_secs(600),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -10686,6 +10883,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -10983,6 +11181,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -11957,6 +12156,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -12070,6 +12270,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -13349,6 +13550,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -13629,6 +13831,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -13789,6 +13992,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -13906,6 +14110,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -14058,6 +14263,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -14200,6 +14406,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -14339,6 +14546,7 @@ mod tests {
                 timeout_retry: Duration::from_mins(60),
                 skip_budget: u64::MAX,
                 view_retention: ViewDelta::new(10),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),

@@ -8,7 +8,7 @@ use commonware_runtime::{Clock, IoBufs, Sink, Stream, deterministic};
 use commonware_stream::{
     Admission, SakeCups, SakeCupsSuite, Sender as StreamSender, Upgrader,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Identity, Sake},
 };
 use commonware_utils::{Array, sync::Mutex};
 use rand_core::CryptoRng;
@@ -257,12 +257,12 @@ pub fn rollout<N>(
     ed25519: Option<ed25519::PrivateKey>,
     key: ml_dsa::PrivateKey<MlDsa65>,
 ) -> SakeCups<N, ChaCha20Poly1305> {
-    let mut handshake = Sake::new(name, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
+    let mut identity = Identity::new(name);
     if let Some(signer) = ed25519 {
-        handshake = handshake.with(signer, sake::X25519);
+        identity = identity.with(signer, sake::X25519);
     }
-    handshake = handshake.with(key, MlKem768);
-    Cups::new(handshake)
+    identity = identity.with(key, MlKem768);
+    Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))
 }
 
 /// Stock upgrader over Ed25519.
@@ -270,10 +270,11 @@ pub type Stock = SakeCups<ed25519::PublicKey, ChaCha20Poly1305>;
 
 /// Returns the stock upgrader of a peer named by its Ed25519 key.
 pub fn stock(signer: ed25519::PrivateKey) -> Stock {
-    Cups::new(
-        Sake::new(signer.public_key(), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE)
-            .with(signer, sake::X25519),
-    )
+    Cups::new(Sake::new(
+        Identity::new(signer.public_key()).with(signer, sake::X25519),
+        SYNCHRONY_BOUND,
+        MAX_HANDSHAKE_AGE,
+    ))
 }
 
 /// Returns the port a peer listens on after peer set `set`.

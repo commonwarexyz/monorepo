@@ -3,7 +3,8 @@ use crate::{
     utils::codec::{Error as FrameError, recv_frame, send_frame},
 };
 use commonware_codec::{
-    Buf, Copying, DecodeExt, Encode, Error as CodecError, FixedSize, Read, ReadExt as _, Write,
+    Buf, CodecFixedShared, Copying, DecodeExt, Encode, EncodeShared, Error as CodecError,
+    FixedSize, Read, ReadExt as _, Write,
 };
 use commonware_cryptography::{
     Kem, PublicKey, Signer, Verifier,
@@ -15,7 +16,7 @@ use commonware_cryptography::{
 };
 use commonware_formatting::hex;
 use commonware_runtime::{Buf as _, BufMut, Clock, IoBuf, IoBufMut, IoBufs, Sink, Stream};
-use commonware_utils::{Array, DurationExt, SystemTimeExt};
+use commonware_utils::{DurationExt, NonEmptyBytes, SystemTimeExt};
 use rand_core::CryptoRng;
 use std::{
     any::{Any, TypeId, type_name},
@@ -72,16 +73,12 @@ impl From<HandshakeError> for Error {
 ///
 /// ```
 /// use commonware_cryptography::{Signer as _, ed25519};
-/// use commonware_stream::sake::{self, Sake};
+/// use commonware_stream::sake::{self, Identity, Sake};
 /// use std::time::Duration;
 ///
 /// let signer = ed25519::PrivateKey::from_seed(0);
-/// let handshake = Sake::new(
-///     signer.public_key(),
-///     Duration::from_secs(5),
-///     Duration::from_secs(10),
-/// )
-/// .with(signer, sake::X25519);
+/// let identity = Identity::new(signer.public_key()).with(signer, sake::X25519);
+/// let handshake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
 /// let _ = handshake.keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1);
 /// ```
 ///
@@ -89,16 +86,12 @@ impl From<HandshakeError> for Error {
 ///
 /// ```compile_fail
 /// use commonware_cryptography::{Signer as _, ed25519};
-/// use commonware_stream::sake::{self, Sake};
+/// use commonware_stream::sake::{self, Identity, Sake};
 /// use std::time::Duration;
 ///
 /// let signer = ed25519::PrivateKey::from_seed(0);
-/// let handshake = Sake::new(
-///     signer.public_key(),
-///     Duration::from_secs(5),
-///     Duration::from_secs(10),
-/// )
-/// .with(signer, sake::X25519);
+/// let identity = Identity::new(signer.public_key()).with(signer, sake::X25519);
+/// let handshake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
 /// let _ = handshake.keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Version::V2(1));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -215,8 +208,8 @@ impl Id {
 ///
 /// A suite also names a key of the local peer. An own suite is a suite that peers hold for the
 /// local peer: a keyed one names the key the local name encodes, and a named one names its key.
-/// [Sake] takes an own suite to choose among the signers it holds for one configuration, and
-/// reports the own suite each handshake used.
+/// [Sake] uses the own suite to select a signer from the local [Identity]. Each handshake
+/// reports the own suite it used.
 ///
 /// Two suites are equal when they select the same configuration and are of the same kind with
 /// the same version, or the same key and scheme. One key of a peer has one suite under an entry.
@@ -468,7 +461,7 @@ struct Session<'a> {
 type DialEnd = Box<dyn FnOnce(IoBufs) -> Result<(Ack, Transcript), Error> + Send>;
 
 /// One signer of a configuration with the types of the signer and the KEM erased. Its methods
-/// take and return encoded messages, so [Sake] can hold signers of different types in one list.
+/// take and return encoded messages, so [Identity] can store signers of different types together.
 trait Mode: Send + Sync {
     /// Returns the public key of this signer.
     fn key(&self) -> &Key;
@@ -647,16 +640,17 @@ impl<S: Signer, K: Kem> Mode for Pair<S, K> {
 }
 
 /// Implements [crate::Handshake] with SAKE, running one or more configurations under one local
-/// name.
+/// name. SAKE authenticates names by their fixed-size encodings, so distinct names must
+/// have distinct encodings.
 ///
-/// A configuration is a public key type and a KEM. [Sake::with] adds a signer to the
+/// A configuration is a public key type and a KEM. [Identity::with] adds a signer to the
 /// configuration of its types, and a configuration holds any number of signers, told apart by
 /// public key. A peer's [Suite] selects the configuration to run with that peer, so a node can
 /// hold configurations for multiple peer sets during a transition, and several keys of one
 /// configuration while it changes its key:
 ///
 /// ```text
-///   Sake                                   peer sets
+///   Identity                               peer sets
 ///     (Ed25519,   X25519)   key A   <---   set 0: named by Ed25519 key A,      X25519
 ///     (Ed25519,   ML-KEM)   key A   <---   set 1: named by Ed25519 key A,      ML-KEM
 ///     (ML-DSA-65, ML-KEM)   key B   <---   set 2: label for ML-DSA-65 key B,   ML-KEM
@@ -664,16 +658,14 @@ impl<S: Signer, K: Kem> Mode for Pair<S, K> {
 /// ```
 ///
 /// The local peer claims one name under every configuration. Legacy V0/V1 record signing and
-/// verification ([Sake::sign], [Sake::verify]) also require the configuration's public key type
-/// to be `N`.
+/// verification ([Identity::sign], [Identity::verify]) also require the configuration's
+/// public key type to be `N`.
 ///
 /// # Signers
 ///
-/// The configurations and signers of a handshake are fixed once it is built with [Sake::with],
-/// so a node holds every key it will use from the start. A signer runs under every suite of its
-/// configuration, whatever the version or scheme byte. A peer set that gives the node a key it
-/// holds puts that key to use without a restart. Key material the handshake does not hold takes
-/// a new handshake, built when the node restarts.
+/// The handshake uses the keys registered on its [Identity] at construction. Each signer
+/// serves every suite of its configuration, whatever the version or scheme byte. A peer set
+/// can activate any of these keys. Adding a key requires restarting the node.
 ///
 /// # Own Key
 ///
@@ -804,39 +796,174 @@ impl<S: Signer, K: Kem> Mode for Pair<S, K> {
 ///
 /// ```
 /// use commonware_cryptography::{Signer as _, ed25519};
-/// use commonware_stream::sake::{self, Sake};
+/// use commonware_stream::sake::{self, Identity, Sake};
 /// use std::time::Duration;
 ///
 /// let signer = ed25519::PrivateKey::from_seed(0);
-/// let handshake = Sake::new(
-///     signer.public_key(),
-///     Duration::from_secs(5),
-///     Duration::from_secs(10),
-/// )
-/// .with(signer, sake::X25519)
-/// .with(ed25519::PrivateKey::from_seed(1), sake::X25519);
+/// let identity = Identity::new(signer.public_key())
+///     .with(signer, sake::X25519)
+///     .with(ed25519::PrivateKey::from_seed(1), sake::X25519);
+/// let handshake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
 /// ```
 #[derive(Clone)]
 pub struct Sake<N> {
-    name: N,
+    identity: Identity<N>,
     synchrony_bound: Duration,
     max_handshake_age: Duration,
-
-    /// Signers of this handshake.
-    signers: Signers,
 }
 
-/// The signers of a handshake in the order added, each with the types of its configuration.
-///
-/// Clones share one list, so a clone costs one reference count however many signers it holds.
-#[derive(Clone)]
-struct Signers(Arc<Vec<(TypeId, Arc<dyn Mode>)>>);
+impl<N> Sake<N> {
+    /// Authenticates connections with the keys registered on `identity`.
+    ///
+    /// `synchrony_bound` limits clock drift into the future. `max_handshake_age` limits
+    /// the age of handshake messages.
+    pub const fn new(
+        identity: Identity<N>,
+        synchrony_bound: Duration,
+        max_handshake_age: Duration,
+    ) -> Self {
+        Self {
+            identity,
+            synchrony_bound,
+            max_handshake_age,
+        }
+    }
 
-impl Signers {
+    /// The identity used to authenticate this node.
+    pub const fn identity(&self) -> &Identity<N> {
+        &self.identity
+    }
+
+    /// Returns the [Entry](crate::Entry) of a protocol in which a peer's name is a label for its
+    /// key of type `P`, run with the KEM `K` at SAKE V2 with `scheme`. The KEM value only names
+    /// its type.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the handshake holds no signer of `P` with `K`: the node was not started with
+    /// the entry.
+    pub fn named<P: PublicKey, K: Kem>(&self, _kem: K, scheme: u8) -> Named<P, K> {
+        self.assert_configured::<P, K>();
+        Named {
+            scheme,
+            types: PhantomData,
+        }
+    }
+
+    /// Panics unless the handshake holds a signer of `P` with `K`.
+    fn assert_configured<P: PublicKey, K: Kem>(&self) {
+        let id = Id::of::<P, K>();
+        assert!(
+            self.identity.default_signer(&id).is_some(),
+            "handshake holds no signer of {} with {}",
+            id.key,
+            id.kem
+        );
+    }
+}
+
+impl<N: Encode> Sake<N> {
+    /// Returns the [Entry](crate::Entry) of a protocol in which a peer is named by its key of
+    /// type `P`, run with the KEM `K` at the legacy `version`. The KEM value only names its
+    /// type. Under SAKE V2 a peer named by its key takes a [Self::named] entry with that key.
+    ///
+    /// The name type `N` need not be `P`. A name of another type runs the entry when its bytes
+    /// are the encoding of a key of type `P`.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless the handshake holds the signer of `P` with `K` whose public key the local
+    /// name encodes. A legacy version authenticates the node as that key and no other, so a
+    /// node whose name is a label, or the encoding of a key it holds no signer for, cannot run
+    /// the entry.
+    pub fn keyed<P: PublicKey, K: Kem>(&self, _kem: K, version: Legacy) -> Keyed<P, K> {
+        let id = Id::of::<P, K>();
+        assert!(
+            self.identity
+                .holding(&id, &self.identity.name().encode())
+                .is_some(),
+            "handshake holds no signer of {} with {} whose public key its name encodes",
+            id.key,
+            id.kem
+        );
+        Keyed {
+            version,
+            types: PhantomData,
+        }
+    }
+}
+
+/// A local name and the signing keys registered for each [Sake] configuration.
+///
+/// Clones share the keys. Adding a key to a clone leaves the original identity unchanged.
+/// [Sake] commits its namespace to the handshake transcript and signs the summary in the
+/// empty namespace. Application signatures use a nonempty namespace so a caller cannot
+/// obtain a handshake signature by passing a transcript summary as the message.
+/// Use [`NonEmptyBytes!`] for constants or [`NonEmptyBytes::new`] for runtime input.
+///
+/// ```text
+///                         Identity
+///                        /        \
+///         SAKE transcript          Discovery address record
+///         connection suite         connection or peer-set suite
+/// ```
+#[derive(Clone)]
+pub struct Identity<N> {
+    name: N,
+    signers: Arc<Vec<(TypeId, Arc<dyn Mode>)>>,
+}
+
+impl<N> Identity<N> {
+    /// Creates an identity with no keys.
+    pub fn new(name: N) -> Self {
+        Self {
+            name,
+            signers: Arc::new(Vec::new()),
+        }
+    }
+
+    /// The name claimed under every configuration.
+    pub const fn name(&self) -> &N {
+        &self.name
+    }
+
+    /// Returns an identity that also holds `signer` in the configuration that authenticates the
+    /// local peer with its public key type and exchanges keys with the KEM `K`. The KEM value
+    /// only names its type.
+    ///
+    /// A configuration holds any number of signers, so a node can hold several signing keys of
+    /// one algorithm at once. The signer added last is the default signer of its configuration.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a signer with the same public key was already added to the configuration.
+    pub fn with<S: Signer, K: Kem>(mut self, signer: S, _kem: K) -> Self {
+        let (id, signer) = Pair::<S, K>::erased(signer);
+        let key = signer.key();
+        assert!(
+            self.holding(&id, key.encoded.as_ref()).is_none(),
+            "signer of {} for {} with {} must be added at most once",
+            hex(key.encoded.as_ref()),
+            id.key,
+            id.kem
+        );
+        Arc::make_mut(&mut self.signers).push((id.types, signer));
+        self
+    }
+
+    /// Returns the width of the largest encoded signature of any added configuration.
+    pub fn max_signature_size(&self) -> usize {
+        self.signers
+            .iter()
+            .map(|(_, mode)| mode.signature_size())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Returns the signers of the configuration `id` names, in the order added.
     fn of(&self, id: &Id) -> impl DoubleEndedIterator<Item = &Arc<dyn Mode>> {
         let types = id.types;
-        self.0
+        self.signers
             .iter()
             .filter(move |(added, _)| *added == types)
             .map(|(_, mode)| mode)
@@ -844,7 +971,7 @@ impl Signers {
 
     /// Returns the default signer of the configuration `id` names, the one added last, if the
     /// configuration was added.
-    fn default(&self, id: &Id) -> Option<&Arc<dyn Mode>> {
+    fn default_signer(&self, id: &Id) -> Option<&Arc<dyn Mode>> {
         self.of(id).next_back()
     }
 
@@ -852,18 +979,6 @@ impl Signers {
     /// it was added.
     fn holding(&self, id: &Id, key: &[u8]) -> Option<&Arc<dyn Mode>> {
         self.of(id).find(|mode| mode.key().encoded.as_ref() == key)
-    }
-
-    /// Adds `signer` to the configuration `id` names, last in its order. Returns `false` and
-    /// adds nothing if the configuration holds a signer with the same public key.
-    ///
-    /// The list is copied first if a clone shares it, so the clone keeps its signers.
-    fn insert(&mut self, id: &Id, signer: Arc<dyn Mode>) -> bool {
-        if self.holding(id, signer.key().encoded.as_ref()).is_some() {
-            return false;
-        }
-        Arc::make_mut(&mut self.0).push((id.types, signer));
-        true
     }
 
     /// Returns the signer that authenticates the local peer named `name` to a peer under `peer`,
@@ -895,7 +1010,7 @@ impl Signers {
                 Ok((signer, Suite { id, kind }))
             }
             Kind::Named { scheme, .. } => {
-                let signer = self.default(&id).ok_or(Error::Unsupported)?;
+                let signer = self.default_signer(&id).ok_or(Error::Unsupported)?;
                 let key = signer.key().clone();
                 let kind = Kind::Named { key, scheme };
                 Ok((signer, Suite { id, kind }))
@@ -904,142 +1019,34 @@ impl Signers {
     }
 }
 
-impl<N> Sake<N> {
-    /// Returns a handshake with no configurations, in which the local peer claims `name`.
-    ///
-    /// `synchrony_bound` is the maximum time drift allowed for future timestamps, and
-    /// `max_handshake_age` the maximum age of handshake messages before rejection.
-    pub fn new(name: N, synchrony_bound: Duration, max_handshake_age: Duration) -> Self {
-        Self {
-            name,
-            synchrony_bound,
-            max_handshake_age,
-            signers: Signers(Arc::new(Vec::new())),
-        }
-    }
-
-    /// Returns a handshake that also holds `signer` in the configuration that authenticates the
-    /// local peer with its public key type and exchanges keys with the KEM `K`. The KEM value
-    /// only names its type.
-    ///
-    /// A configuration holds any number of signers, so a node can hold several signing keys of
-    /// one algorithm at once. The signer added last is the default signer of its configuration.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a signer with the same public key was already added to the configuration.
-    pub fn with<S: Signer, K: Kem>(mut self, signer: S, _kem: K) -> Self {
-        let (id, signer) = Pair::<S, K>::erased(signer);
-        let key = signer.key().clone();
-        assert!(
-            self.signers.insert(&id, signer),
-            "signer of {} for {} with {} must be added at most once",
-            hex(key.encoded.as_ref()),
-            id.key,
-            id.kem
-        );
-        self
-    }
-
-    /// Returns the [Entry](crate::Entry) of a protocol in which a peer's name is a label for its
-    /// key of type `P`, run with the KEM `K` at SAKE V2 with `scheme`. The KEM value only names
-    /// its type.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the handshake holds no signer of `P` with `K`: the node was not started with
-    /// the entry.
-    pub fn named<P: PublicKey, K: Kem>(&self, _kem: K, scheme: u8) -> Named<P, K> {
-        self.assert_configured::<P, K>();
-        Named {
-            scheme,
-            types: PhantomData,
-        }
-    }
-
-    /// Panics unless the handshake holds a signer of `P` with `K`.
-    fn assert_configured<P: PublicKey, K: Kem>(&self) {
-        let id = Id::of::<P, K>();
-        assert!(
-            self.signers.default(&id).is_some(),
-            "handshake holds no signer of {} with {}",
-            id.key,
-            id.kem
-        );
-    }
-
-    /// Returns the width of the largest encoded signature of any added configuration.
-    pub fn max_signature_size(&self) -> usize {
-        self.signers
-            .0
-            .iter()
-            .map(|(_, mode)| mode.signature_size())
-            .max()
-            .unwrap_or(0)
-    }
-}
-
-impl<N: Array> Sake<N> {
-    /// Returns the [Entry](crate::Entry) of a protocol in which a peer is named by its key of
-    /// type `P`, run with the KEM `K` at the legacy `version`. The KEM value only names its
-    /// type. Under SAKE V2 a peer named by its key takes a [Self::named] entry with that key.
-    ///
-    /// The name type `N` need not be `P`. A name of another type runs the entry when its bytes
-    /// are the encoding of a key of type `P`.
-    ///
-    /// # Panics
-    ///
-    /// Panics unless the handshake holds the signer of `P` with `K` whose public key the local
-    /// name encodes. A legacy version authenticates the node as that key and no other, so a
-    /// node whose name is a label, or the encoding of a key it holds no signer for, cannot run
-    /// the entry.
-    pub fn keyed<P: PublicKey, K: Kem>(&self, _kem: K, version: Legacy) -> Keyed<P, K> {
-        let id = Id::of::<P, K>();
-        assert!(
-            self.signers.holding(&id, &self.name.encode()).is_some(),
-            "handshake holds no signer of {} with {} whose public key its name encodes",
-            id.key,
-            id.kem
-        );
-        Keyed {
-            version,
-            types: PhantomData,
-        }
-    }
-
+impl<N: EncodeShared + 'static> Identity<N> {
     /// Signs `message` in `namespace` with the signer whose public key `own` names for the
     /// local name, returning the encoded signature bytes.
     ///
-    /// `own` is an own suite of the local peer. A keyed suite names the key the local name
-    /// encodes, and a named suite names its own key. Returns `None` if no signer of the
-    /// configuration `own` selects holds that key, or if `own` is a keyed suite and the public
-    /// key type of its configuration is not `N`.
-    pub fn sign(&self, own: &Suite, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
-        let signer = self
-            .signers
-            .holding(&own.id, own.key(&self.name.encode()))?;
+    /// Returns `None` for an unheld key or a legacy suite whose public key type differs from `N`.
+    pub fn sign(&self, own: &Suite, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
+        let signer = self.holding(&own.id, own.key(&self.name.encode()))?;
         if own.scheme().is_none() && signer.key_type() != TypeId::of::<N>() {
             return None;
         }
-        Some(signer.sign(namespace, message))
+        Some(signer.sign(namespace.get(), message))
     }
 
     /// Returns whether `signature` verifies `message` in `namespace` under the key `suite` gives
     /// the peer named `name`.
     ///
     /// The signature is checked under the configuration the suite selects and no other. Returns
-    /// `false` if no configuration was added for the suite, if `signature` is not a valid
-    /// encoding for its scheme, or if the suite is keyed and `name` is not the encoding of a key
-    /// of its type or that type is not `N`.
+    /// `false` for a missing configuration or an invalid signature.
+    /// A legacy suite also requires a name of its public key type.
     pub fn verify(
         &self,
         name: &N,
         suite: &Suite,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
-        let Some(mode) = self.signers.default(&suite.id) else {
+        let Some(mode) = self.default_signer(&suite.id) else {
             return false;
         };
         if suite.scheme().is_none() && mode.key_type() != TypeId::of::<N>() {
@@ -1047,17 +1054,16 @@ impl<N: Array> Sake<N> {
         }
         suite
             .peer_key(mode.as_ref(), &name.encode())
-            .is_ok_and(|key| mode.verify(key.as_ref(), namespace, message, signature))
+            .is_ok_and(|key| mode.verify(key.as_ref(), namespace.get(), message, signature))
     }
 
     /// Returns a signer whose public key type is `N`, if one was added.
-    fn keyed_mode(&self) -> Option<Arc<dyn Mode>> {
+    fn keyed_mode(&self) -> Option<&dyn Mode> {
         let name_type = TypeId::of::<N>();
         self.signers
-            .0
             .iter()
             .find(|(_, mode)| mode.key_type() == name_type)
-            .map(|(_, mode)| mode.clone())
+            .map(|(_, mode)| mode.as_ref())
     }
 
     /// Returns the width of a signature made by a key of type `N`, or `None` if no added
@@ -1069,19 +1075,19 @@ impl<N: Array> Sake<N> {
     /// Returns whether `signature` verifies `message` in `namespace` under the key `name`
     /// itself is, using an added configuration whose public key type is `N`.
     ///
-    /// Returns `false` if no added configuration uses `N` as its public key type, if `signature`
-    /// is not a valid encoding for its scheme, or if it does not verify.
+    /// Returns `false` for an invalid signature or a name type that no configuration
+    /// uses as its public key type.
     pub fn verify_keyed(
         &self,
         name: &N,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
         let Some(mode) = self.keyed_mode() else {
             return false;
         };
-        mode.verify(name, namespace, message, signature)
+        mode.verify(name, namespace.get(), message, signature)
     }
 }
 
@@ -1165,7 +1171,7 @@ impl Read for Claim {
 /// Sends the cleartext prelude of a dial: the local name, followed under V2 by `claim`.
 fn send_claim<N, T>(
     sink: &mut T,
-    name: N,
+    name: &N,
     claim: Option<Claim>,
 ) -> impl Future<Output = Result<(), FrameError>> + Send
 where
@@ -1236,13 +1242,13 @@ fn frame_size(size: usize) -> u32 {
     u32::try_from(size).expect("handshake frame size must fit in u32")
 }
 
-impl<N: Array> crate::Handshake for Sake<N> {
+impl<N: CodecFixedShared + Clone + 'static> crate::Handshake for Sake<N> {
     type Name = N;
     type Suite = Suite;
     type Error = Error;
 
     fn name(&self) -> Self::Name {
-        self.name.clone()
+        self.identity.name().clone()
     }
 
     fn pairs(own: &Self::Suite, peer: &Self::Suite) -> bool {
@@ -1273,14 +1279,16 @@ impl<N: Array> crate::Handshake for Sake<N> {
 
         // SAKE V2 commits the name the peer is dialed under and the local name, each as its
         // encoding.
-        let (dialer, listener) = (self.name.encode(), peer.encode());
+        let (dialer, listener) = (self.identity.name().encode(), peer.encode());
 
         // Select the configuration and resolve the key the peer must hold, the local signer, and
         // the version before writing, so a suite that cannot run sends nothing.
-        let signers = self.signers;
-        let config = signers.default(&suite.id).ok_or(Error::Unsupported)?;
+        let config = self
+            .identity
+            .default_signer(&suite.id)
+            .ok_or(Error::Unsupported)?;
         let key = suite.peer_key(config.as_ref(), &listener)?;
-        let (mode, own) = signers.local(&suite, own.as_ref(), &dialer)?;
+        let (mode, own) = self.identity.local(&suite, own.as_ref(), &dialer)?;
         let version = suite.kind.version();
 
         // Send the local name as a cleartext prelude, followed under V2 by the scheme byte and
@@ -1291,7 +1299,7 @@ impl<N: Array> crate::Handshake for Sake<N> {
             dialer: mode.key().hash,
             listener: key.hash,
         });
-        send_claim(sink, self.name, claim).await?;
+        send_claim(sink, self.identity.name(), claim).await?;
         let (current_time, ok_timestamps) =
             window(&context, self.synchrony_bound, self.max_handshake_age);
         let session = Session {
@@ -1343,8 +1351,7 @@ impl<N: Array> crate::Handshake for Sake<N> {
             "own suite of an admitted pair does not pair with its peer suite"
         );
 
-        let signers = self.signers;
-        let (dialer, listener) = (peer.encode(), self.name.encode());
+        let (dialer, listener) = (peer.encode(), self.identity.name().encode());
         let (suite, value, own, (state, syn_ack)) = if let Some(claim) = claim {
             // SAKE V2 names the scheme byte and both keys in the prelude. Find the first admitted
             // pair with the claimed byte whose peer suite carries the key with the claimed hash,
@@ -1383,10 +1390,11 @@ impl<N: Array> crate::Handshake for Sake<N> {
             // Only the configuration of that pair must be held. Find its signer that holds the
             // key the dialer dialed. A pair that leaves the own key open takes a suite that
             // names the key of that signer.
-            if signers.default(&suite.id).is_none() {
+            if self.identity.default_signer(&suite.id).is_none() {
                 return Err(Error::Unsupported);
             }
-            let Some(mode) = signers
+            let Some(mode) = self
+                .identity
                 .of(&suite.id)
                 .find(|signer| signer.key().hash == claim.listener)
             else {
@@ -1429,11 +1437,12 @@ impl<N: Array> crate::Handshake for Sake<N> {
                 if suite.scheme().is_some() {
                     continue;
                 }
-                let resolved = signers
-                    .default(&suite.id)
+                let resolved = self
+                    .identity
+                    .default_signer(&suite.id)
                     .ok_or(Error::Unsupported)
                     .and_then(|config| suite.peer_key(config.as_ref(), &dialer))
-                    .and_then(|key| Ok((key, signers.local(&suite, None, &listener)?)));
+                    .and_then(|key| Ok((key, self.identity.local(&suite, None, &listener)?)));
                 match resolved {
                     Ok((key, (mode, own))) => matching.push((mode, suite, value, own, key)),
                     Err(err) => {
@@ -1644,7 +1653,11 @@ mod test {
 
     /// Returns the X25519 handshake of `signer` under `name`.
     fn sake_handshake<N>(name: N, signer: PrivateKey) -> Sake<N> {
-        Sake::new(name, Duration::from_secs(1), Duration::from_secs(1)).with(signer, X25519)
+        Sake::new(
+            Identity::new(name).with(signer, X25519),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
     }
 
     /// Returns an upgrader for `signer`.
@@ -2247,7 +2260,7 @@ mod test {
         let other = PrivateKey::from_seed(2).public_key();
         let handshake = sake_handshake(key.clone(), signer);
         let peer_key = |suite: &Suite, name: &[u8]| {
-            let mode = handshake.signers.default(&suite.id).unwrap();
+            let mode = handshake.identity.default_signer(&suite.id).unwrap();
             suite
                 .peer_key(mode.as_ref(), name)
                 .map(|key| key.downcast_ref::<PublicKey>().unwrap().clone())
@@ -2307,7 +2320,12 @@ mod test {
             let dialer = PrivateKey::from_seed(42);
             let listener = PrivateKey::from_seed(24);
             let dialer_sake = sake_handshake(key_name(&dialer), dialer.clone());
-            assert!(dialer_sake.sign(&keyed, NAMESPACE, b"msg").is_none());
+            assert!(
+                dialer_sake
+                    .identity()
+                    .sign(&keyed, NonEmptyBytes!(NAMESPACE), b"msg")
+                    .is_none()
+            );
             let (dialed, listened) = handshake(
                 dialer_sake,
                 key_name(&listener),

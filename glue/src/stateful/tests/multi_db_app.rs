@@ -769,6 +769,7 @@ impl EngineDefinition for MultiDbEngine {
             mailbox_size: NZUsize!(100),
             epoch: Epoch::zero(),
             floor: simplex::config::Floor::Genesis(genesis_block.digest()),
+            views_per_section: NZU64!(16),
             replay_buffer: IO_BUFFER_SIZE,
             write_buffer: IO_BUFFER_SIZE,
             page_cache,

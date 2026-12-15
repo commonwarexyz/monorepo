@@ -58,19 +58,17 @@ impl<N: Array, S: Send + 'static, O: Sender, I: Receiver> Mailbox<Message<O, I, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticated::discovery::actors::tracker::{self, Metadata};
+    use crate::authenticated::{
+        discovery::actors::tracker::{self, Metadata},
+        stream::test_upgrader,
+    };
     use commonware_actor::mailbox;
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer as _,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
-    use commonware_stream::{
-        SakeCups, SakeCupsSuite, Upgrader,
-        cups::{self, Cups},
-        sake::{self, Sake},
-        utils::Timeout,
-    };
+    use commonware_stream::{SakeCups, SakeCupsSuite, Upgrader, cups, sake, utils::Timeout};
     use commonware_utils::{NZDuration, NZUsize};
     use futures::FutureExt as _;
     use std::time::Duration;
@@ -85,14 +83,7 @@ mod tests {
     type Connection = (Sender, Receiver);
 
     fn handshake(signer: PrivateKey) -> Timeout<SakeCups<PublicKey, ChaCha20Poly1305>> {
-        let handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                signer.public_key(),
-                Duration::from_secs(10),
-                Duration::from_secs(10),
-            )
-            .with(signer, sake::X25519),
-        );
+        let handshake = test_upgrader(signer, Duration::from_secs(10), Duration::from_secs(10));
         Timeout::new(handshake, NZDuration!(Duration::from_secs(10)))
     }
 
