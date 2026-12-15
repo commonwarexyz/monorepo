@@ -285,13 +285,16 @@ where
         // graft root. A boundary that moves forward writes the metadata first, as Db::prune does.
         // One that moves back writes the frontier first, which restores access to the earlier roots
         // before the metadata needs them.
-        if self.any.log.merkle.bounds().start < self.any.log.frontier.boundary().0 {
+        if self.any.log.merkle.bounds().start < self.any.log.frontier.location() {
             self.any.log = self.any.log.persist_boundary().await?;
             self = self.sync_metadata().await?;
         } else {
             self = self.sync_metadata().await?;
             self.any.log = self.any.log.persist_boundary().await?;
         }
+
+        // Recording the boundary releases blobs, which the retained gauge counts.
+        self.any.update_metrics();
         Ok(self)
     }
 

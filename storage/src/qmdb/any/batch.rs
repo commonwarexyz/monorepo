@@ -3345,7 +3345,8 @@ where
     /// Nodes appended by unapplied ancestors come from the records this batch retained when it
     /// was merkleized. Nodes below the chain are read from `db`'s
     /// [Merkle store][crate::merkle::mem::Mem], which retains them at least until this batch's
-    /// changes are flushed (by a commit or sync after apply).
+    /// changes are flushed after apply, by a commit, a sync, a start_sync, or a prune that raises
+    /// the pruning boundary.
     ///
     /// # Errors
     ///
@@ -3377,7 +3378,8 @@ where
     /// Nodes appended by unapplied ancestors come from the records this batch retained when it
     /// was merkleized. Nodes below the chain are read from `db`'s
     /// [Merkle store][crate::merkle::mem::Mem], which retains them at least until this batch's
-    /// changes are flushed (by a commit or sync after apply).
+    /// changes are flushed after apply, by a commit, a sync, a start_sync, or a prune that raises
+    /// the pruning boundary.
     ///
     /// # Errors
     ///
@@ -6673,7 +6675,7 @@ pub(crate) mod tests {
 
     /// Holds the floor and drops the handles it owns when merkleization asks for its limits. By
     /// then the batch has collected its ancestors, and it has yet to merkleize its journal batch.
-    struct ReleaseAtLimits<T>(Cell<Vec<T>>);
+    pub(crate) struct ReleaseAtLimits<T>(pub(crate) Cell<Vec<T>>);
 
     impl<F: Family, K, V, T> Policy<F, K, V> for ReleaseAtLimits<T> {
         fn evicts(&self) -> bool {

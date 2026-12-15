@@ -39,7 +39,7 @@ use commonware_runtime::{
 use commonware_stream::{
     Entry as _, SakeCups, SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Identity, Sake},
 };
 use commonware_utils::{
     NZDuration, NZU32, NZUsize,
@@ -157,14 +157,14 @@ struct Net {
 /// Returns the handshake of a node named `name` that holds each key of `keys`, added in order.
 /// The key added last is the default key of its configuration.
 fn handshake(name: Name, keys: &[(Kem, u64)]) -> Handshake {
-    let mut handshake = Sake::new(name, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
+    let mut identity = Identity::new(name);
     for &(kem, seed) in keys {
-        handshake = match kem {
-            Kem::X25519 => handshake.with(key(seed), sake::X25519),
-            Kem::MlKem768 => handshake.with(key(seed), MlKem768),
+        identity = match kem {
+            Kem::X25519 => identity.with(key(seed), sake::X25519),
+            Kem::MlKem768 => identity.with(key(seed), MlKem768),
         };
     }
-    Cups::new(handshake)
+    Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))
 }
 
 /// Returns a node named by the label of `seed` that holds the Ed25519 keys of `seeds` with
@@ -1694,6 +1694,54 @@ fn bootstrapper_link_moves_without_a_gap_when_a_set_names_another_key() {
         let start = context.current();
         net.quiet(v, BOOT).await;
         net.flowing(v, BOOT, start);
+    });
+}
+
+/// The new holder of a bootstrapper name started first. Its signed startup time is
+/// earlier than the old holder's, even after it takes over the connection.
+#[test_traced]
+fn bootstrapper_replacement_stops_refreshing_a_current_record() {
+    run(34, |context| async move {
+        let (old, new) = (B, C);
+        let mut net = Net::new(
+            context.child("net"),
+            vec![
+                labeled(120, &[10]),
+                labeled(121, &[20]),
+                labeled(121, &[21]),
+            ],
+        );
+
+        // The replacement knows how to reach A, but A only accepts the old key.
+        net.start(new, &[(A, x(10))], 1);
+        context.sleep(Duration::from_secs(1)).await;
+        net.start(old, &[], 1);
+        net.start(A, &[(old, x(20))], 1);
+        net.track_all(&[A, old], 0, Entry::X(1), &[(old, 20)], &[(A, 10)]);
+        net.linked(A, old, &x(10), &x(20)).await;
+        net.wait("A must verify the old greeting", || {
+            net.verified(0, A, old, &x(20)).is_some()
+        })
+        .await;
+
+        // The replacement dials A under the new key before the old link closes.
+        let since = net.mark();
+        net.track_all(&[A, new], 1, Entry::X(1), &[(new, 21)], &[(A, 10)]);
+        net.linked(A, new, &x(10), &x(21)).await;
+        net.never_down(since, A, new);
+        net.wait("A must verify the replacement's greeting", || {
+            net.verified(since, A, new, &x(21)).is_some()
+        })
+        .await;
+
+        // Let the first exchange finish, then watch several rounds of gossip.
+        context.sleep(Duration::from_secs(2)).await;
+        let since = net.mark();
+        let vectors = || net.counter(new, r#"message="bit_vec""#, A);
+        let before = vectors();
+        net.wait("gossip must continue", || vectors() >= before + 6)
+            .await;
+        assert!(net.verified(since, A, new, &x(21)).is_none());
     });
 }
 

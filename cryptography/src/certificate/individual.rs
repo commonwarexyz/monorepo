@@ -11,7 +11,9 @@ pub mod mocks;
 
 use crate::{
     BatchEntry, BatchVerifier, Signature, Signer, Verifier as _,
-    certificate::{AssemblyError, Attestation, Namespace, Scheme, Signers, Subject, Verification},
+    certificate::{
+        AssemblyError, Attestation, Namespace, Scheme, Signers, Subject, Verification, Verifier,
+    },
 };
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
@@ -21,7 +23,7 @@ use commonware_codec::{
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{
-    Array, Participant, Widen,
+    Array, Faults, Participant, Widen,
     iter::NonEmpty,
     ordered::{BiMap, Quorum, Set},
 };
@@ -226,7 +228,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         Ok(Certificate::new(signers, signatures))
     }
 
-    /// Verifies a certificate by checking each signature individually.
+    /// Checks the quorum required by `S` and verifies each signature individually.
     pub fn verify_certificate<S, R>(
         &self,
         _rng: &mut R,
@@ -234,11 +236,11 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         certificate: &Certificate<K::Signature>,
     ) -> bool
     where
-        S: Scheme,
+        S: Verifier,
         R: CryptoRng,
     {
         // Check the signer count and quorum before decoding signatures.
-        if !certificate.valid_for::<S>(self.participants()) {
+        if !certificate.valid_for::<S::Faults>(self.participants()) {
             return false;
         }
 
@@ -365,14 +367,14 @@ where
     ///
     /// Returns `None` if the certificate structure or a signature encoding is invalid. Earlier
     /// signatures may already have been staged.
-    fn stage_certificate<'a, S: Scheme>(
+    fn stage_certificate<'a, F: Faults>(
         &'a self,
         subject: impl Subject<Namespace = N>,
         certificate: &'a Certificate<K::Signature>,
         mut stage: impl FnMut(&'a K::PublicKey, &'a K::Signature),
     ) -> Option<(&'a [u8], Bytes)> {
         // Check the signer count and quorum before decoding signatures.
-        if !certificate.valid_for::<S>(self.participants()) {
+        if !certificate.valid_for::<F>(self.participants()) {
             return None;
         }
 
@@ -393,13 +395,13 @@ where
         strategy: &impl Strategy,
     ) -> bool
     where
-        S: Scheme,
+        S: Verifier,
         R: CryptoRng,
     {
         // Stage every key and signature before drawing verification randomness.
         let mut entries = Vec::with_capacity(certificate.signatures().len());
         let Some((namespace, message)) =
-            self.stage_certificate::<S>(subject, certificate, |public_key, signature| {
+            self.stage_certificate::<S::Faults>(subject, certificate, |public_key, signature| {
                 entries.push((public_key, signature));
             })
         else {
@@ -423,8 +425,7 @@ where
     /// Returns `true` only if every certificate meets the quorum required by `S` and verifies
     /// for its subject. A failed batch does not identify which certificates failed.
     ///
-    /// Use [`Verifier::verify_certificates`](crate::certificate::Verifier::verify_certificates)
-    /// on the protocol's scheme for one result per certificate.
+    /// For one result per certificate, use [`Verifier::verify_certificates`].
     pub fn verify_certificates_batch<'a, S, R, T, I>(
         &self,
         rng: &mut R,
@@ -432,7 +433,7 @@ where
         strategy: &impl Strategy,
     ) -> bool
     where
-        S: Scheme,
+        S: Verifier,
         T: Subject<Namespace = N>,
         R: CryptoRng,
         I: Iterator<Item = (T, &'a Certificate<K::Signature>)>,
@@ -445,11 +446,13 @@ where
             Vec::with_capacity(certificates.size_hint().0.saturating_mul(per_certificate));
         for (subject, certificate) in certificates {
             let index = messages.len();
-            let Some(message) =
-                self.stage_certificate::<S>(subject, certificate, |public_key, signature| {
+            let Some(message) = self.stage_certificate::<S::Faults>(
+                subject,
+                certificate,
+                |public_key, signature| {
                     entries.push((index, public_key, signature));
-                })
-            else {
+                },
+            ) else {
                 return false;
             };
             messages.push(message);
@@ -500,11 +503,11 @@ pub struct Certificate<S: Signature> {
 
 impl<S: Signature> Certificate<S> {
     /// Returns whether the bitmap spans the committee, the signature and signer counts match,
-    /// and the signer count meets the quorum required by `T`.
-    fn valid_for<T: Scheme>(&self, participants: &Set<impl Ord>) -> bool {
+    /// and the signer count meets the quorum required by `F`.
+    fn valid_for<F: Faults>(&self, participants: &Set<impl Ord>) -> bool {
         self.signers().len() == participants.len()
             && self.signers().count() == self.signatures().len()
-            && self.signers().count() >= Widen::widen(participants.quorum::<T::Faults>())
+            && self.signers().count() >= Widen::widen(participants.quorum::<F>())
     }
 
     /// Pairs signatures with signers in the order of [`Signers::iter`].
@@ -666,10 +669,9 @@ macro_rules! impl_certificate_individual {
         where
             R: rand_core::CryptoRng,
             D: $crate::Digest,
-            Self::Subject<'a, D>: Copy,
         {
             $crate::certificate::bisect(certificates, |range| {
-                let range = commonware_utils::iter::NonEmpty::try_new(range.iter().copied())
+                let range = commonware_utils::iter::NonEmpty::try_new(range.iter().cloned())
                     .expect("bisection ranges are non-empty");
                 self.generic
                     .verify_certificates_batch::<Self, _, _, _>(rng, range, strategy)

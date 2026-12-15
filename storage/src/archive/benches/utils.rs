@@ -18,7 +18,7 @@ use std::num::{NonZeroU16, NonZeroUsize};
 /// [commonware_runtime::Blob].
 const WRITE_BUFFER: usize = 8 * 1024 * 1024; // 8MB
 
-/// Number of items per section (the granularity of pruning).
+/// Number of items per section. Pruning deletes whole sections.
 const ITEMS_PER_SECTION: u64 = 16_384;
 
 /// Number of bytes to buffer when replaying a [commonware_runtime::Blob].

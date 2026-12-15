@@ -72,7 +72,7 @@ use commonware_runtime::{
 };
 use commonware_stream::{Admission, Entry as _, SakeCups, Upgrader};
 use commonware_utils::{
-    NZDuration, NZU32, NZUsize,
+    NZDuration, NZU32, NZUsize, NonEmptyBytes,
     ordered::{Map, Set},
     sync::Mutex,
 };
@@ -207,30 +207,50 @@ where
     }
 }
 
+impl<U: discovery::Upgrader> discovery::HasIdentity for Observed<U>
+where
+    U::Suite: Clone,
+{
+    type Identity = Self;
+
+    fn identity(&self) -> &Self {
+        self
+    }
+}
+
 /// Signs and verifies address records as the recorded upgrader does.
 impl<U: discovery::Upgrader> discovery::Records<U::Name, U::Suite> for Observed<U>
 where
     U::Suite: Clone + Send + Sync + 'static,
 {
     fn max_signature_size(&self) -> usize {
-        self.recorded.inner.max_signature_size()
+        self.recorded.inner.identity().max_signature_size()
     }
 
-    fn sign(&self, suite: &U::Suite, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
-        self.recorded.inner.sign(suite, namespace, message)
+    fn sign(
+        &self,
+        suite: &U::Suite,
+        namespace: NonEmptyBytes<'_>,
+        message: &[u8],
+    ) -> Option<IoBuf> {
+        self.recorded
+            .inner
+            .identity()
+            .sign(suite, namespace, message)
     }
 
     fn verify(
         &self,
         name: &U::Name,
         suite: &U::Suite,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
         let verified = self
             .recorded
             .inner
+            .identity()
             .verify(name, suite, namespace, message, signature);
         if verified {
             let entry = (self.recorded.name(), name.clone(), suite.clone());
@@ -240,23 +260,24 @@ where
     }
 
     fn scheme(&self, suite: &U::Suite) -> Option<u8> {
-        self.recorded.inner.scheme(suite)
+        self.recorded.inner.identity().scheme(suite)
     }
 
     fn keyed_signature_size(&self) -> Option<usize> {
-        self.recorded.inner.keyed_signature_size()
+        self.recorded.inner.identity().keyed_signature_size()
     }
 
     fn verify_keyed(
         &self,
         name: &U::Name,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
         let verified = self
             .recorded
             .inner
+            .identity()
             .verify_keyed(name, namespace, message, signature);
         if verified {
             self.keyed.lock().push((self.recorded.name(), name.clone()));
