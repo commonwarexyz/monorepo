@@ -17,7 +17,7 @@ Commonware is a Rust workspace of high-performance distributed-systems primitive
 
 All public APIs need a stability annotation. Use `#[stability(LEVEL)]`, `stability_scope!`, or `stability_mod!`. For `#[macro_export]` macros, use the manual `cfg` form under `# Limitation` in the [`stability` docs](macros/src/lib.rs).
 
-- New code is `ALPHA` unless a maintainer asks for `WIP`. By default, repository builds include `WIP` and consumer builds omit it. If you override `RUSTDOCFLAGS`, include `--cfg commonware_stability_WIP`; only `commonware-macros` rejects a missing stability cfg, so rustdoc can omit `WIP` items from other crates without an error.
+- New code is `ALPHA` unless a maintainer asks for `WIP`. By default, repository builds include `WIP` and consumer builds omit it. If you override `RUSTDOCFLAGS`, include `--cfg commonware_stability_WIP`. Only `commonware-macros` rejects a missing stability cfg, so rustdoc can omit `WIP` items from other crates without an error.
 - Below `BETA`, you may break APIs and wire or storage formats, so do not add compatibility shims. At `BETA` and above, wire and storage changes require a migration path.
 - Add codec conformance coverage for new encoded public types, and regenerate fixtures only for deliberate format changes.
 
@@ -47,7 +47,7 @@ Async protocol tests must use the deterministic runtime. Use `commonware_utils::
 - Label runtime actors with `context.child(...)`. Use `context.shared(true).spawn(...)` for short blocking work and `context.dedicated().spawn(...)` for long-lived blocking work.
 - Remove a peer's gauge entry when the state it tracks ends (for example, when the peer leaves the tracked set, disconnects, or is unblocked). Keep per-peer counter entries because they record history.
 - When diagnosing a bug, add a failing test before claiming the cause.
-- Storage handles and runtime buffer writers take `self` on async mutations so an error or cancellation drops the owned handle. Return the handle on success unless the operation closes it. A method may borrow only if errors and cancellation leave the receiver unchanged or permanently failed. Synchronous methods that perform no I/O borrow. If a database mutation fails, discard that database instance and do not report its inconsistent state as a defect.
+- Storage handles and runtime buffer writers take `self` on async mutations so an error or cancellation drops the owned handle. They return the handle on success unless the operation closes it. A method may borrow only if errors and cancellation leave the receiver unchanged or permanently failed. Synchronous methods that perform no I/O borrow. If a database mutation fails, discard that database instance and do not report its inconsistent state as a defect.
 
 ## Task-specific guides
 
