@@ -37,7 +37,7 @@ Before making a PR, to run all lints and tests, run:
 $ just pre-pr
 ```
 
-Use `just test -p <crate>` for routine development and reserve workspace-wide tests for changes that need them. Reserve the root [agent guidance](AGENTS.md) for rules that apply across crates. Omit a rule when a local lint (rustc, Clippy, or Dylint) rejects violations with a clear fix, and link to crate documentation or a task-specific guide instead of repeating its details.
+Use `just test -p <crate>` for routine development and reserve workspace-wide tests for changes that need them. The root [agent guidance](AGENTS.md) holds only rules that apply across crates. Omit a rule when rustc, Clippy, or Dylint rejects a violation locally with a clear fix. When crate documentation or a task-specific guide gives the details of a rule, link to it and do not repeat the details.
 
 When creating a new crate, follow the `lib.rs` header conventions used across the workspace: crates that support `no_std` gate `std` behind a feature flag or `cfg(test)` (e.g. `#![cfg_attr(not(any(feature = "std", test)), no_std)]`), and every crate sets the Commonware logos:
 
@@ -63,9 +63,9 @@ For component-specific test and conformance guidance, see:
 - Miri, unused dependency checks, the unmarked-public-API scan, coverage, and fuzzing use a pinned nightly. Dylint uses a separate compiler pin.
 - The repository pins Clippy and `rustfmt` to avoid unexpected lint and formatting changes.
 
-Floating `stable` and `nightly` builds test new Rust releases as they ship to catch compatibility regressions early.
+Builds on the latest stable and nightly compilers test new Rust releases as they ship to catch compatibility regressions early.
 
-By default, `just` recipes and CI read the Rust toolchain pins for Clippy, `rustfmt`, nightly tools, and Dylint from [`.github/toolchains.toml`](.github/toolchains.toml). [`.github/dylints/rust-toolchain`](.github/dylints/rust-toolchain) symlinks to that file so rustup discovers Dylint's compiler automatically. Set `NIGHTLY_VERSION` to override the tooling nightly, or to an empty value to use `cargo` from `PATH`.
+Keep the Rust toolchain pins for Clippy, `rustfmt`, nightly tools, and Dylint in [`.github/toolchains.toml`](.github/toolchains.toml). By default, `just` recipes and CI read those pins from that file. [`.github/dylints/rust-toolchain`](.github/dylints/rust-toolchain) symlinks to that file so rustup discovers Dylint's compiler automatically. Set `NIGHTLY_VERSION` to override the tooling nightly, or to an empty value to use `cargo` from `PATH`.
 
 Without rustup (for example, Nix), set `COMMONWARE_NO_RUSTUP=1` to use tools from `PATH` without toolchain selectors or installs. `RUSTFMT` can select a standalone formatter. Match the documented pins when running checks for CI, including Dylint's compiler.
 
