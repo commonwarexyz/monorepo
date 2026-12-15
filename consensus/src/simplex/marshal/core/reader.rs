@@ -21,12 +21,10 @@
 //!
 //! - The actor is the only writer of the finalized stores. It enqueues messages here
 //!   without waiting for this task.
-//! - A hit is the value the actor would return for that height.
-//! - A lookup this task does not answer goes to the actor, behind the caller's earlier
-//!   messages. That is a miss, a failed read, a lookup behind an unfinished prune or floor,
-//!   and any lookup once this task is gone.
-//! - A lookup first polled after `prune` or `set_floor` returned is never answered here with
-//!   a value that request deletes.
+//! - A hit reflects the store's published view. A prune can remove that height while
+//!   the read is in flight.
+//! - The mailbox sends a lookup to the actor on a miss, a failed read, an outstanding
+//!   floor request or loss of the reader task. It queues behind the caller's earlier messages.
 //! - Each read is its own future, so reads overlap each other and none holds the actor. Two
 //!   reads of one cold page can share one fetch in the storage layer.
 //! - A read in flight runs to completion when its caller leaves. A caller that left is
@@ -47,50 +45,42 @@
 //!
 //! # Lookups
 //!
-//! A lookup the stores' readers can answer is a hit. Otherwise the reader task drops
-//! the response and the [Mailbox](super::Mailbox) sends the lookup to the actor.
-//! This covers a height the readers do not see yet, a failed read, and a lookup behind a prune
-//! or floor the actor has not finished.
-//!
-//! # Prunes and floors
-//!
-//! A prune or floor deletes stored heights, and a lookup first polled after one returned must
-//! not be answered from the readers before the actor has handled it. Two messages and one
-//! count preserve this order.
-//!
-//! - The mailbox enqueues [Message::Start] here and then sends the request to the actor. Both
-//!   are enqueued when `prune` or `set_floor` returns. The start of a floor configured at
-//!   startup is enqueued before the mailbox is handed out.
-//! - The actor enqueues [Message::Finish] here once it applied or discarded the request. One
-//!   finish covers requests merged in the actor's mailbox and floors superseded while
-//!   waiting for their blocks.
-//! - The task checks the count of unfinished requests when it admits a lookup. It declines
-//!   the lookup if the count is positive. An earlier lookup may still finish here.
+//! Dropping a lookup's response sends the caller back through the actor's mailbox.
+//! Ordinary pruning needs no coordination here. Each store publishes its own changes.
 //!
 //! ```text
-//!  caller         prune(5)               get_block(3)
-//!  reader queue   [.., Start]            [.., Start, GetBlock(3)]
-//!  reader task    Start: count 1         GetBlock(3): "not here"
-//!  actor queue    [.., Prune(5)]         [.., Prune(5), GetBlock(3)]
-//!  actor          Prune(5): prunes the stores, then enqueues Finish(1). GetBlock(3): answers.
-//!  reader task    Finish(1): count 0
+//!  caller    prune(5) ---- get_block(3) ---------------- get_block(3)
+//!  store     [3 present] ---------------- publish -----> [3 removed]
+//!  reader                  hit                           miss -> actor
 //! ```
 //!
-//! The start of a request is in this task's queue before the actor can see the request, so it
-//! precedes the finish that counts it. This relies on the mailbox delivering two enqueues in
-//! order when one returned before the other began, even across sender clones. A
-//! lookup first polled after the call returned therefore sits behind that start, is declined
-//! while the request is unfinished, and reaches the actor behind the request, where only
-//! overflow can drop it as stale. The count returns to zero only after a finish the actor
-//! enqueued once it had applied or discarded every request counted. An actor that is gone
-//! sends no finish, so lookups stay declined and end at the closed actor mailbox.
+//! # Floor requests
+//!
+//! A floor changes the starting point for application delivery. Until the actor applies
+//! or discards it, the actor handles local height lookups, even while waiting for the
+//! anchor block. A lookup already admitted here can finish.
+//!
+//! ```text
+//!  reader queue    FloorStarted --> GetBlock(3) ------------> FloorsFinished(1)
+//!                      |                |                             ^
+//!  actor queue         +-> SetFloor     +-> GetBlock(3)               |
+//!  actor                   apply or discard the floor ----------------+
+//! ```
+//!
+//! The mailbox enqueues [Message::FloorStarted] before sending the floor to the actor.
+//! A configured floor starts before the mailbox is handed out. This relies on the queue
+//! preserving the order of non-overlapping sends, even across sender clones.
+//!
+//! [Message::FloorsFinished] counts every request the actor applied or discarded, including
+//! floors merged in overflow or replaced while waiting for a block. If the actor exits
+//! without finishing a floor, later lookups fall back to its closed mailbox.
 //!
 //! # Peer requests
 //!
 //! The actor forwards each peer request for a finalized height without waiting for it. A
 //! request reads its finalization and its block at the same time. A request the readers cannot
 //! answer is dropped, which the requester sees as a retryable miss. A peer request the actor
-//! forwarded is not held back by an unfinished prune or floor.
+//! forwarded can proceed while a floor is pending.
 
 use super::Variant;
 use crate::{
@@ -151,11 +141,11 @@ pub(crate) enum Message<S: Verifier, V: Variant> {
         /// A channel that receives a hit and is dropped otherwise.
         response: oneshot::Sender<Finalization<S, V::Commitment>>,
     },
-    /// A prune or floor request is about to be sent to the actor.
-    Start,
-    /// The actor applied or discarded prune or floor requests.
-    Finish {
-        /// The number of requests finished. Each was announced by one [Message::Start].
+    /// A floor request is about to be sent to the actor.
+    FloorStarted,
+    /// The actor applied or discarded one or more floor requests.
+    FloorsFinished {
+        /// Number of [Message::FloorStarted] messages covered.
         requests: u64,
     },
     /// A peer's request for the finalization and block at a height.
@@ -169,8 +159,7 @@ pub(crate) enum Message<S: Verifier, V: Variant> {
     },
 }
 
-/// Overflowed messages keep their order. A lookup must stay behind the start sent before it,
-/// and a finish behind the starts it counts.
+/// Overflow preserves the order of floor notifications and lookups.
 impl<S: Verifier, V: Variant> Policy for Message<S, V> {
     type Overflow = VecDeque<Self>;
 
@@ -262,9 +251,8 @@ where
     ///
     /// Every read is its own future, so reads overlap and no admission waits for a read.
     async fn run(mut self) {
-        // Prune and floor requests that started and that the actor has not finished. While
-        // any is outstanding, no lookup is answered from the readers.
-        let mut unfinished = 0u64;
+        // Only the actor can answer local lookups while a floor is pending.
+        let mut pending_floors = 0u64;
 
         // Lookups and peer requests in flight.
         let mut reads = Pool::<()>::default();
@@ -282,7 +270,7 @@ where
                 debug!("mailbox closed, shutting down");
                 break;
             } => {
-                readers.handle_message(message, &mut unfinished, &mut reads);
+                readers.handle_message(message, &mut pending_floors, &mut reads);
             },
         }
     }
@@ -294,14 +282,11 @@ where
     B: BlockReader,
     T: Strategy,
 {
-    /// Starts the read a message asks for, or counts the start or finish it announces.
-    ///
-    /// Whether a lookup may use the readers is decided here, in arrival order, so a lookup
-    /// behind the start of an unfinished prune or floor never reaches them.
+    /// Admit reads in arrival order so a lookup cannot bypass an earlier floor request.
     fn handle_message<'a, V>(
         &'a self,
         message: Message<C::Verifier, V>,
-        unfinished: &mut u64,
+        pending_floors: &mut u64,
         reads: &mut Pool<'a, ()>,
     ) where
         V: Variant<Commitment = C::Commitment, StoredBlock = B::Block>,
@@ -315,15 +300,15 @@ where
             )
         };
         match message {
-            Message::Start => {
-                *unfinished = unfinished
+            Message::FloorStarted => {
+                *pending_floors = pending_floors
                     .checked_add(1)
-                    .expect("prune and floor requests must fit a u64");
+                    .expect("floor requests must fit a u64");
             }
-            Message::Finish { requests } => {
-                *unfinished = unfinished
+            Message::FloorsFinished { requests } => {
+                *pending_floors = pending_floors
                     .checked_sub(requests)
-                    .expect("the actor finished a prune or floor request that never started");
+                    .expect("the actor finished a floor request that never started");
             }
             Message::Serve {
                 span,
@@ -337,8 +322,8 @@ where
                 );
                 reads.push(self.serve::<V>(height, response).instrument(span));
             }
-            // Dropping a lookup behind an unfinished removal sends it back to the actor.
-            _ if *unfinished > 0 => {}
+            // Only local lookups fall back to the actor.
+            _ if *pending_floors > 0 => {}
             Message::GetInfo {
                 span,
                 height,
@@ -853,8 +838,8 @@ mod tests {
         assert_eq!(actor.await, Some((Height::new(height as u64), digest)));
     }
 
-    /// All three lookups of height five must wait for the prune and then miss.
-    /// Both store gates must be closed before the request that starts the prune.
+    /// All three lookups of height five wait for the floor to take effect and then miss.
+    /// Close both prune gates before triggering the floor change.
     async fn lookups_miss_after_the_pruning<const N: usize>(run: &Run<N>, kept: usize) {
         let five = Height::new(5);
         let mut block = pin!(run.mailbox().get_block(five));
@@ -895,66 +880,53 @@ mod tests {
         assert_eq!(run.reads(), (before.0, before.1 + 1));
     }
 
-    /// Holds the actor inside the pruning that `remove` requests and checks that lookups of
-    /// height five, which that pruning deletes, wait for it and then miss.
-    async fn lookups_wait_for_removal<const N: usize>(run: &Run<N>, remove: impl FnOnce()) {
+    /// Hold the actor while it applies the floor and check that local lookups wait.
+    async fn lookups_wait_for_floor<const N: usize>(run: &Run<N>, trigger: impl FnOnce()) {
         run.close(|controls| &controls.prune);
-        remove();
+        trigger();
         lookups_miss_after_the_pruning(run, 25).await;
     }
 
-    /// A lookup first polled after a prune request misses the heights the prune deletes.
+    /// A height stays readable until the store publishes its removal.
     #[test]
-    fn lookup_after_prune_waits_for_it() {
+    fn lookups_follow_published_views_during_pruning() {
         runner().start(|mut context| async move {
-            let run = Run::<25>::start(
+            // Hold the actor in a sync so the first prune fills the mailbox and the
+            // others coalesce in overflow.
+            let run = Run::<26>::start(
                 &mut context,
                 "reader-prune",
                 25,
                 Application::default(),
-                |_, _, _, _| {},
+                |config, _, _, _| config.mailbox_size = NZUsize!(1),
             )
             .await;
             run.processed(25).await;
-            assert_read(&run, 5).await;
-            lookups_wait_for_removal(&run, || run.mailbox().prune(Height::new(20))).await;
-        });
-    }
-
-    /// A lookup first polled after a prune returned is not answered from the readers while the
-    /// prune still waits in the actor's mailbox.
-    #[test]
-    fn lookup_after_prune_waits_for_a_prune_the_actor_has_not_handled() {
-        runner().start(|mut context| async move {
-            let run = Run::<26>::start(
-                &mut context,
-                "reader-prune-queued",
-                25,
-                Application::default(),
-                |_, _, _, _| {},
-            )
-            .await;
-            run.processed(25).await;
-            assert_read(&run, 5).await;
-
-            // Hold the actor in the sync that follows the write of block twenty six, and
-            // request a prune. The prune waits in the actor's mailbox.
             run.close(|controls| &controls.sync);
             run.finalize(26);
             run.held(|controls| &controls.sync).await;
-            run.mailbox().prune(Height::new(20));
+            for height in [10, 15, 20, 18] {
+                run.mailbox().prune(Height::new(height));
+            }
 
-            // The reader task knows of the prune. The readers still hold height five, but
-            // the lookup is not answered from them.
-            let mut lookup = pin!(run.mailbox().get_block(Height::new(5)));
-            run.declined(&mut lookup, 25).await;
+            // All three height lookups can hit while the first prune is queued.
+            run.assert_stored(5).await;
 
-            // Once the sync is released, the actor prunes and then answers the lookup.
+            // Hold both stores before they publish their new views.
+            run.close(|controls| &controls.prune);
             run.open(|controls| &controls.sync);
-            assert!(lookup.await.is_none());
+            run.held(|controls| &controls.prune).await;
+            run.assert_stored(5).await;
+            run.assert_stored(19).await;
 
-            // With the prune finished, lookups of a kept height return to the readers.
-            assert_read(&run, 25).await;
+            // Wait for the actor to handle both prunes before checking the new boundary.
+            run.open(|controls| &controls.prune);
+            run.processed(26).await;
+            let removed = Height::new(19);
+            assert!(run.mailbox().get_block(removed).await.is_none());
+            assert!(run.mailbox().get_info(removed).await.is_none());
+            assert!(run.mailbox().get_finalization(removed).await.is_none());
+            run.assert_stored(20).await;
         });
     }
 
@@ -974,7 +946,7 @@ mod tests {
             .await;
             let floor = run.chain[19].1.clone();
             assert_read(&run, 5).await;
-            lookups_wait_for_removal(&run, || run.mailbox().set_floor(floor)).await;
+            lookups_wait_for_floor(&run, || run.mailbox().set_floor(floor)).await;
         });
     }
 
@@ -1009,7 +981,7 @@ mod tests {
             assert_eq!(run.reads(), before);
 
             // The block arrives and the floor is applied.
-            lookups_wait_for_removal(&run, || {
+            lookups_wait_for_floor(&run, || {
                 let (ack, _) = oneshot::channel();
                 run.mailbox()
                     .verified_deferred(floor.round(), block.clone(), ack);
@@ -1041,59 +1013,6 @@ mod tests {
             // Poll the lookups before the actor has run. They sit behind the start of the
             // configured floor, which was enqueued before the mailbox was handed out.
             lookups_miss_after_the_pruning(&run, 25).await;
-        });
-    }
-
-    /// Prunes coalesced in the actor's mailbox keep lookups away from the readers until the
-    /// surviving prune is applied, which finishes all of them.
-    #[test]
-    fn lookups_wait_for_coalesced_prunes() {
-        runner().start(|mut context| async move {
-            // A mailbox of one message overflows as soon as the actor is busy.
-            let run = Run::<36>::start(
-                &mut context,
-                "reader-coalesced",
-                35,
-                Application::default(),
-                |config, _, _, _| config.mailbox_size = NZUsize!(1),
-            )
-            .await;
-            run.processed(35).await;
-
-            // Hold the actor in a sync. The first prune fills its mailbox, the second
-            // overflows, the third replaces the second and the fourth is discarded.
-            run.close(|controls| &controls.sync);
-            run.finalize(36);
-            run.held(|controls| &controls.sync).await;
-            for height in [10, 20, 30, 25] {
-                run.mailbox().prune(Height::new(height));
-            }
-
-            // Let the actor reach the first prune and hold it there. No lookup is answered
-            // from the readers, including one of a height no prune deletes.
-            run.close(|controls| &controls.prune);
-            run.open(|controls| &controls.sync);
-            run.held(|controls| &controls.prune).await;
-            let mut first = pin!(run.mailbox().get_block(Height::new(32)));
-            run.declined(&mut first, 35).await;
-
-            // Release the first prune and hold the actor in the surviving one. Lookups still
-            // wait.
-            run.open(|controls| &controls.prune);
-            run.close(|controls| &controls.prune);
-            run.held(|controls| &controls.prune).await;
-            let mut second = pin!(run.mailbox().get_block(Height::new(33)));
-            run.declined(&mut second, 35).await;
-
-            // Release the surviving prune. The actor answers the waiting lookups.
-            run.open(|controls| &controls.prune);
-            assert!(first.await.is_some());
-            assert!(second.await.is_some());
-
-            // The surviving prune finished the replaced and the discarded one with it. Nothing
-            // is pending, so the next lookup is answered from the readers.
-            assert_read(&run, 34).await;
-            assert!(run.mailbox().get_block(Height::new(25)).await.is_none());
         });
     }
 
@@ -1169,7 +1088,7 @@ mod tests {
 
             // The block arrives and the floor is applied. Lookups return to the readers only
             // once both floors are finished.
-            lookups_wait_for_removal(&run, || {
+            lookups_wait_for_floor(&run, || {
                 let (ack, _) = oneshot::channel();
                 run.mailbox()
                     .verified_deferred(waiting.round(), block.clone(), ack);
@@ -1381,10 +1300,9 @@ mod tests {
         });
     }
 
-    /// A prune above the processed height and a floor below it delete nothing, and lookups
-    /// return to the readers once the actor has handled each.
+    /// A floor below the processed height stops diverting lookups once discarded.
     #[test]
-    fn lookups_return_to_the_readers_after_discarded_requests() {
+    fn lookups_return_to_the_readers_after_a_discarded_floor() {
         runner().start(|mut context| async move {
             let run = Run::<25>::start(
                 &mut context,
@@ -1395,10 +1313,6 @@ mod tests {
             )
             .await;
             run.processed(25).await;
-
-            // The actor ignores a prune above the processed height.
-            run.mailbox().prune(Height::new(30));
-            assert_read(&run, 5).await;
 
             // A floor at a block the application already processed moves nothing.
             run.mailbox().set_floor(run.chain[9].1.clone());
@@ -1430,6 +1344,7 @@ mod tests {
             while application.acknowledged().await != Height::new(10) {}
             run.processed(10).await;
             run.mailbox().prune(Height::new(10));
+            run.processed(10).await;
             assert!(run.mailbox().get_block(Height::new(5)).await.is_none());
 
             // A floor at block five waits for its block, which no store holds any more.
@@ -1592,9 +1507,13 @@ mod tests {
                 }
             };
 
-            // A prune or floor the actor never finishes keeps lookups by height away from the
-            // readers, so each one reaches the actor.
-            assert!(run.mailbox().reader().enqueue(Message::Start).accepted());
+            // An outstanding floor sends every local height lookup to the actor.
+            assert!(
+                run.mailbox()
+                    .reader()
+                    .enqueue(Message::FloorStarted)
+                    .accepted()
+            );
 
             // Send two requests and observe the views whenever either caller is woken.
             run.blocks.block_lookup.close();

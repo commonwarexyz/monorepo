@@ -430,7 +430,7 @@ where
         // the reader task receives, so no lookup by height is answered from the readers before
         // the floor is applied or discarded.
         if configured.is_some() {
-            let _ = reader.enqueue(reader::Message::Start);
+            let _ = reader.enqueue(reader::Message::FloorStarted);
         }
         let floor_state = FloorState::new(
             configured,
@@ -1241,21 +1241,14 @@ where
                     )
                     .await?;
             }
-            Message::Prune {
-                height, requests, ..
-            } => {
+            Message::Prune { height, .. } => {
                 // Only allow pruning at or below the current floor.
                 if height > self.floor.processed_height() {
                     warn!(%height, floor = %self.floor.processed_height(), "prune height above floor, ignoring");
-                    self.finish_removals(requests);
                     return Some(self);
                 }
 
-                // The requests are finished only once the stores are pruned, so the reader
-                // task answers no lookup by height from a store that still holds the pruned
-                // heights.
                 self = self.prune_finalized_archives(height).await;
-                self.finish_removals(requests);
             }
         }
         Some(self)
@@ -1502,13 +1495,12 @@ where
             .insert(span, key, response, waiters, buffer);
     }
 
-    /// Tells the reader task that `requests` prune or floor requests were applied or discarded.
-    ///
-    /// Call this only after the stores reflect the requests, because the reader task answers
-    /// lookups by height from the stores' readers once every request it heard of is finished.
-    /// The message is enqueued without waiting, and a reader task that is gone ignores it.
-    fn finish_removals(&self, requests: u64) {
-        let _ = self.reader.enqueue(reader::Message::Finish { requests });
+    /// Releases the floor requests the actor has applied or discarded. One floor
+    /// can stand for several requests after coalescing or replacement.
+    fn finish_floors(&self, requests: u64) {
+        let _ = self
+            .reader
+            .enqueue(reader::Message::FloorsFinished { requests });
     }
 
     /// Verifies and installs a floor, awaiting the anchor block from the buffer or peers if needed.
@@ -1537,7 +1529,7 @@ where
                 floor = %self.floor.cutoff(),
                 "floor not updated, covered by existing round floor"
             );
-            self.finish_removals(requests);
+            self.finish_floors(requests);
             return Some(self);
         }
 
@@ -1563,7 +1555,7 @@ where
         if let Some(pending) = self.floor.pending()
             && pending.round() >= round
         {
-            self.finish_removals(requests);
+            self.finish_floors(requests);
             return Some(self);
         }
 
@@ -1649,7 +1641,7 @@ where
         self = self
             .apply_floor(finalization, block, buffer, application, resolver)
             .await?;
-        self.finish_removals(requests);
+        self.finish_floors(requests);
         Some((self, true))
     }
 
@@ -3118,7 +3110,7 @@ where
         let Some(requests) = self.floor.take_covered(cutoff) else {
             return Some(self);
         };
-        self.finish_removals(requests);
+        self.finish_floors(requests);
         let repaired;
         (self, repaired) = self.try_repair_gaps(buffer, resolver, application).await?;
         if repaired {

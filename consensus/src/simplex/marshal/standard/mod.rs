@@ -1516,6 +1516,10 @@ mod tests {
             StandardHarness::report_finalization(&mut mailbox, finalize(20)).await;
             assert!(mailbox.get_finalization(Height::new(20)).await.is_some());
             mailbox.prune(Height::new(20));
+            assert_eq!(
+                mailbox.get_processed().await,
+                Some(Processed::Block(Height::new(20)))
+            );
             assert!(mailbox.get_finalization(Height::new(10)).await.is_none());
             schemes
         });
@@ -13624,9 +13628,9 @@ mod tests {
                 context.sleep(Duration::from_millis(10)).await;
             }
 
-            // Prune above the floor must be a no-op, not an error.
+            // Wait for the actor to reject the prune above the processed height.
             mailbox.prune(Height::new(100));
-            context.sleep(Duration::from_millis(50)).await;
+            let _ = mailbox.get_processed().await;
 
             // The finalized block and its finalization must still be retrievable.
             assert!(mailbox.get_block(Height::new(1)).await.is_some());
@@ -14156,6 +14160,10 @@ mod tests {
                 Some(Processed::Block(Height::new(20)))
             );
             mailbox.prune(Height::new(20));
+            assert_eq!(
+                mailbox.get_processed().await,
+                Some(Processed::Block(Height::new(20)))
+            );
             assert!(mailbox.get_block(Height::new(10)).await.is_none());
             handle.abort();
             let _ = handle.await;
@@ -14476,11 +14484,11 @@ mod tests {
             let application = Application::<B>::manual_ack();
             let handle = actor.start_unbuffered(application.clone(), (resolver_rx, resolver));
             mailbox.prune(Height::new(20));
-            assert!(mailbox.get_block(Height::new(10)).await.is_none());
             assert_eq!(
                 mailbox.get_processed().await,
                 Some(Processed::Block(Height::new(20)))
             );
+            assert!(mailbox.get_block(Height::new(10)).await.is_none());
             handle.abort();
             let _ = handle.await;
 

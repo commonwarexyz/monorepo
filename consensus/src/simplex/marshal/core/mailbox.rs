@@ -243,9 +243,6 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
         span: Span,
         /// The minimum height to keep (blocks below this are pruned).
         height: Height,
-        /// Count this prune and every prune coalesced into it. The actor reports the
-        /// total to the reader task after applying or discarding the prune.
-        requests: u64,
     },
     /// A notarization from the consensus engine.
     Notarization {
@@ -393,7 +390,7 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
 
     fn stale(&self, current: Option<Height>) -> bool {
         match self {
-            // Height-targeted reads below the floor can never be served
+            // A prune lets overflow drop queued lookups below the requested height.
             Self::GetInfo {
                 identifier: Identifier::Height(height),
                 ..
@@ -461,7 +458,7 @@ impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
 
 pub(crate) struct Pending<S: Verifier, V: Variant, N: Array> {
     floor: Option<(Span, Finalization<S, V::Commitment>, u64)>,
-    prune: Option<(Span, Height, u64)>,
+    prune: Option<(Span, Height)>,
     hints: BTreeMap<Height, (Span, NonEmptyVec<N>)>,
     messages: VecDeque<PendingMessage<S, V, N>>,
 }
@@ -486,7 +483,7 @@ impl<S: Verifier, V: Variant, N: Array> Pending<S, V, N> {
     // Only prune advances are usable for height staleness checks. A pending
     // floor finalization does not carry the block height until the block is decoded.
     fn height(&self) -> Option<Height> {
-        self.prune.as_ref().map(|(_, height, _)| *height)
+        self.prune.as_ref().map(|(_, height)| *height)
     }
 
     fn retain(&mut self) {
@@ -502,14 +499,8 @@ impl<S: Verifier, V: Variant, N: Array> Pending<S, V, N> {
         });
     }
 
-    // Only the floor with the newest round and the highest prune are retained. The retained
-    // request takes over the count of every request that loses to it, so the actor reports all
-    // of them to the reader task together once it is done with the retained one.
-    //
-    //  request                prune(4)    prune(7) replaces it    prune(5) is discarded
-    //  retained (height, n)   (4, 1)      (7, 2)                  (7, 3)
-    //
-    // The actor then receives one prune at height 7 that stands for 3 requests.
+    // The newest floor carries the count of all requests it supersedes. The actor
+    // finishes them together so the reader can resume height lookups.
     fn set_floor(
         &mut self,
         span: Span,
@@ -533,22 +524,13 @@ impl<S: Verifier, V: Variant, N: Array> Pending<S, V, N> {
         self.floor = Some((span, finalization, requests));
     }
 
-    fn prune(&mut self, span: Span, height: Height, mut requests: u64) {
-        if let Some((_, current, retained)) = &mut self.prune
-            && *current >= height
-        {
-            *retained = retained
-                .checked_add(requests)
-                .expect("prune requests must fit a u64");
+    fn prune(&mut self, span: Span, height: Height) {
+        let current = self.height();
+        if current >= Some(height) {
             return;
         }
 
-        if let Some((_, _, replaced)) = self.prune.take() {
-            requests = requests
-                .checked_add(replaced)
-                .expect("prune requests must fit a u64");
-        }
-        self.prune = Some((span, height, requests));
+        self.prune = Some((span, height));
         self.retain();
     }
 
@@ -608,11 +590,7 @@ impl<S: Verifier, V: Variant, N: Array> Pending<S, V, N> {
                 finalization,
                 requests,
             } => self.set_floor(span, finalization, requests),
-            Message::Prune {
-                span,
-                height,
-                requests,
-            } => self.prune(span, height, requests),
+            Message::Prune { span, height } => self.prune(span, height),
             Message::HintFinalized {
                 span,
                 height,
@@ -650,15 +628,8 @@ impl<S: Verifier, V: Variant, N: Array> Overflow<Message<S, V, N>> for Pending<S
         {
             return;
         }
-        if let Some((span, height, requests)) = self.prune.take()
-            && !self.drain_one(
-                Message::Prune {
-                    span,
-                    height,
-                    requests,
-                },
-                &mut push,
-            )
+        if let Some((span, height)) = self.prune.take()
+            && !self.drain_one(Message::Prune { span, height }, &mut push)
         {
             return;
         }
@@ -711,8 +682,7 @@ impl<S: Verifier, V: Variant, N: Array> Policy for Message<S, V, N> {
             } => {
                 overflow.hint_finalized(span, height, targets);
             }
-            // Floors collapse to the highest round seen; prune collapses to
-            // the highest height seen.
+            // Keep the newest floor and the highest prune.
             Self::SetFloor {
                 span,
                 finalization,
@@ -720,13 +690,7 @@ impl<S: Verifier, V: Variant, N: Array> Policy for Message<S, V, N> {
             } => {
                 overflow.set_floor(span, finalization, requests);
             }
-            Self::Prune {
-                span,
-                height,
-                requests,
-            } => {
-                overflow.prune(span, height, requests);
-            }
+            Self::Prune { span, height } => overflow.prune(span, height),
             message => {
                 if message.stale(overflow.height()) {
                     return;
@@ -805,11 +769,10 @@ impl<S: Verifier, V: Variant, N: Array> Policy for Message<S, V, N> {
 ///   but not yet made durable. [`Update::Block`](crate::simplex::marshal::Update::Block)
 ///   remains the signal of durable delivery.
 /// - Any other lookup goes to the actor, behind the messages already sent.
-/// - A lookup first polled after [prune](Self::prune) or [set_floor](Self::set_floor) returned
-///   gets a hit from the reader task only once the actor applied or discarded that request.
-///   Until then the actor answers every lookup by height, also while a floor waits for its
-///   block. An overflowed lookup below a queued prune can return `None` before the prune
-///   runs. A lookup concurrent with either call may observe either order.
+/// - [Pruning](Self::prune) takes effect as each store publishes its updated view. A lookup
+///   can still return a value that a queued or running prune will remove.
+/// - After [set_floor](Self::set_floor) returns, the actor handles height lookups until it
+///   applies or discards the floor, including while it waits for the anchor block.
 ///
 /// # Order
 ///
@@ -867,16 +830,6 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         let (response, receiver) = oneshot::channel();
         let _ = self.reader.enqueue(request(response));
         receiver.await.ok()
-    }
-
-    /// Announces a prune or floor to the reader task, then sends it to the actor.
-    ///
-    /// The start is enqueued before the actor can see the request, so it precedes the finish
-    /// that counts the request. A lookup first polled after this returns sits behind the
-    /// start and, if the reader task declines it, reaches the actor behind the request.
-    fn remove(&self, request: Message<S, V, N>) {
-        let _ = self.reader.enqueue(reader::Message::Start);
-        let _ = self.sender.enqueue(request);
     }
 
     /// Returns the maximum number of application blocks marshal can dispatch before
@@ -1275,7 +1228,9 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// [Self::prune] instead.
     /// Use [`crate::simplex::marshal::Config::start`] to provide the startup anchor.
     pub fn set_floor(&self, finalization: Finalization<S, V::Commitment>) {
-        self.remove(Message::SetFloor {
+        // Announce the floor before the actor can finish it or a later lookup can bypass it.
+        let _ = self.reader.enqueue(reader::Message::FloorStarted);
+        let _ = self.sender.enqueue(Message::SetFloor {
             span: info_span!("marshal.mailbox.set_floor", round = %finalization.round()),
             finalization,
             requests: 1,
@@ -1289,11 +1244,13 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// pruned. The newest finalization at or below the processed height is also kept, so its
     /// height stays queryable after its block is gone. Unlike [Self::set_floor], this does not
     /// affect the sync starting point.
+    ///
+    /// This queues the request. Height lookups can still read the previous view until
+    /// each store publishes the result.
     pub fn prune(&self, height: Height) {
-        self.remove(Message::Prune {
+        let _ = self.sender.enqueue(Message::Prune {
             span: info_span!("marshal.mailbox.prune", height = height.traced()),
             height,
-            requests: 1,
         });
     }
 
@@ -1553,7 +1510,6 @@ mod tests {
         TestMessage::Prune {
             span: Span::none(),
             height: Height::new(height),
-            requests: 1,
         }
     }
 
@@ -1631,7 +1587,7 @@ mod tests {
     }
 
     fn has_prune(overflow: &TestPending, height: u64) -> bool {
-        overflow.prune.as_ref().map(|(_, height, _)| *height) == Some(Height::new(height))
+        overflow.height() == Some(Height::new(height))
     }
 
     fn has_subscription(overflow: &TestPending, height: u64) -> bool {
@@ -1895,41 +1851,7 @@ mod tests {
 
     #[test]
     fn policy_keeps_highest_floor_and_prune() {
-        let mut overflow = pending();
-
-        <TestMessage as Policy>::handle(&mut overflow, set_floor(5));
-        <TestMessage as Policy>::handle(&mut overflow, set_floor(3));
-        <TestMessage as Policy>::handle(&mut overflow, set_floor(8));
-        <TestMessage as Policy>::handle(&mut overflow, prune(4));
-        <TestMessage as Policy>::handle(&mut overflow, prune(2));
-        <TestMessage as Policy>::handle(&mut overflow, prune(7));
-
-        assert_eq!(
-            overflow.floor.as_ref().map(|(_, floor, _)| floor.round()),
-            Some(round(8))
-        );
-        assert_eq!(
-            overflow.prune.as_ref().map(|(_, height, _)| *height),
-            Some(Height::new(7))
-        );
-        assert!(overflow.messages.is_empty());
-
-        let drained = drain(&mut overflow);
-        assert_eq!(drained.len(), 2);
-        assert!(matches!(
-            &drained[0],
-            TestMessage::SetFloor { finalization, .. } if finalization.round() == round(8)
-        ));
-        assert!(matches!(
-            &drained[1],
-            TestMessage::Prune { height, .. } if *height == Height::new(7)
-        ));
-    }
-
-    #[test]
-    fn policy_sums_the_requests_of_coalesced_floors_and_prunes() {
-        // Overflow three floors and three prunes. The highest floor and the highest prune are
-        // retained, each standing for the request it replaced and the one discarded for it.
+        // Queue a lower request and then a higher one for both floors and prunes.
         let mut overflow = pending();
         for height in [5, 3, 8] {
             <TestMessage as Policy>::handle(&mut overflow, set_floor(height));
@@ -1937,21 +1859,9 @@ mod tests {
         for height in [4, 2, 7] {
             <TestMessage as Policy>::handle(&mut overflow, prune(height));
         }
-        let counts = |overflow: &TestPending| {
-            (
-                overflow.floor.as_ref().map(|(_, _, requests)| *requests),
-                overflow.prune.as_ref().map(|(_, _, requests)| *requests),
-            )
-        };
-        assert_eq!(counts(&overflow), (Some(3), Some(3)));
 
-        // A drain the receiver rejects at the floor restores the floor with its count and
-        // leaves the prune in place.
+        // A rejected drain preserves the newest floor and its full count.
         overflow.drain(Some);
-        assert_eq!(counts(&overflow), (Some(3), Some(3)));
-
-        // A drain that accepts the floor and rejects the prune hands over the floor with every
-        // request and restores the prune with its count.
         let mut accepted = Vec::new();
         overflow.drain(|message| match message {
             TestMessage::SetFloor { .. } => {
@@ -1965,16 +1875,13 @@ mod tests {
             [TestMessage::SetFloor { finalization, requests: 3, .. }]
                 if finalization.round() == round(8)
         ));
-        assert_eq!(counts(&overflow), (None, Some(3)));
 
-        // A prune that arrives afterwards is added, and the next drain hands over one prune
-        // that carries every request.
+        // The rejected prune still takes precedence over a later, lower request.
         <TestMessage as Policy>::handle(&mut overflow, prune(6));
-        assert_eq!(counts(&overflow), (None, Some(4)));
         let mut drained = drain(&mut overflow);
         assert!(matches!(
             drained.make_contiguous(),
-            [TestMessage::Prune { height, requests: 4, .. }] if *height == Height::new(7)
+            [TestMessage::Prune { height, .. }] if *height == Height::new(7)
         ));
     }
 
@@ -2030,7 +1937,7 @@ mod tests {
         ));
 
         let mut overflow = pending();
-        overflow.prune = Some((Span::none(), Height::new(5), 1));
+        overflow.prune = Some((Span::none(), Height::new(5)));
         let (get_finalization_4, _get_finalization_4_rx) = get_finalization(4);
         let (get_block_6, _get_block_6_rx) = get_block(6);
         let (get_block_7, _get_block_7_rx) = get_block(7);
@@ -2049,10 +1956,7 @@ mod tests {
             .messages
             .push_back(PendingMessage::Message(get_block_7));
         <TestMessage as Policy>::handle(&mut overflow, prune(7));
-        assert_eq!(
-            overflow.prune.as_ref().map(|(_, height, _)| *height),
-            Some(Height::new(7))
-        );
+        assert_eq!(overflow.height(), Some(Height::new(7)));
         assert_eq!(overflow.messages.len(), 1);
         assert!(!has_get_finalization(&overflow, 4));
         assert!(!has_get_block(&overflow, 6));

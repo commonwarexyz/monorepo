@@ -3853,9 +3853,12 @@ pub fn prune_finalized_archives<H: TestHarness>() {
             );
         }
 
+        // Each processed query runs on the actor after the preceding prune.
+        let processed = Some(Processed::Block(Height::new(20)));
+
         // Requests above the processed height are ignored.
         mailbox.prune(Height::new(25));
-        context.sleep(Duration::from_millis(50)).await;
+        assert_eq!(mailbox.get_processed().await, processed);
         for i in 1..=20u64 {
             assert!(
                 mailbox.get_block(Height::new(i)).await.is_some(),
@@ -3865,7 +3868,7 @@ pub fn prune_finalized_archives<H: TestHarness>() {
 
         // Pruning keeps the requested height and removes older sections.
         mailbox.prune(Height::new(10));
-        context.sleep(Duration::from_millis(100)).await;
+        assert_eq!(mailbox.get_processed().await, processed);
         for i in 1..10u64 {
             assert!(
                 mailbox.get_block(Height::new(i)).await.is_none(),
@@ -3890,7 +3893,7 @@ pub fn prune_finalized_archives<H: TestHarness>() {
 
         // Pruning at the processed height keeps the processed block.
         mailbox.prune(Height::new(20));
-        context.sleep(Duration::from_millis(100)).await;
+        assert_eq!(mailbox.get_processed().await, processed);
         for i in 10..20u64 {
             assert!(
                 mailbox.get_block(Height::new(i)).await.is_none(),

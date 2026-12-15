@@ -211,17 +211,21 @@
 //! ```text
 //!  lookup by height --> reader task --hit--------------------------> caller
 //!                            |
-//!                            +--miss, failed read, pending prune or floor--> actor --> caller
+//!                            +--miss, failed read, pending floor--> actor --> caller
 //!
 //!  peer request     --> actor --> reader task --hit--> peer    (anything else is dropped)
 //! ```
 //!
 //! A reader sees a write once its store publishes it to readers. That is no later than the sync
 //! that covers the write and may be before the write is durable. A lookup the reader task cannot
-//! answer goes to the actor, behind the caller's earlier messages. A lookup first polled after a
-//! prune or floor request returned gets a hit from the reader task only once the actor applied
-//! or discarded that request. Until then the actor answers every lookup by height, also while a
-//! floor waits for its block. An overflowed lookup below a queued prune can miss immediately.
+//! answer goes to the actor, behind the caller's earlier messages.
+//!
+//! A prune request leaves the published views available. Each store removes heights from
+//! its view as it prunes. A read that already loaded a view may still return a removed
+//! height. An overflowed lookup below a queued prune can miss immediately.
+//!
+//! After a floor request returns, the actor handles local height lookups until it applies
+//! or discards the floor, including while it waits for the anchor block.
 //!
 //! ## Durability
 //!
