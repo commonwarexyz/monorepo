@@ -29,12 +29,14 @@ impl tree::Backend for Blake3 {
     fn subtree<'a>(offset: u64, parts: impl Iterator<Item = &'a [u8]>) -> ChainingValue {
         // A contiguous subtree needs only one SIMD dispatch.
         let mut parts = parts.peekable();
-        let first = parts.next().expect("a subtree spans at least one chunk");
+        let first = parts
+            .next()
+            .expect("a subtree must contain at least one input part");
         if parts.peek().is_none() {
             return hash_subtree_non_root(first, offset, Mode::Hash);
         }
 
-        // Stream fragments at their original offset without copying the input.
+        // Stream the fragments at their original offset without concatenating them first.
         let mut hasher = NativeHasher::new();
         hasher.set_input_offset(offset).update(first);
         for part in parts {
@@ -159,7 +161,7 @@ mod tests {
             assert_eq!(
                 Blake3::hash_across(&[&big], &strategy),
                 RefBlake3::hash_across(&[&big], &strategy),
-                "single-part mismatch at len={len}"
+                "single-part hash must match the reference for {len} bytes"
             );
             let split1 = len / 3;
             let split2 = (2 * len) / 3;
@@ -172,7 +174,7 @@ mod tests {
                     &[&big[..split1], &big[split1..split2], &big[split2..]],
                     &strategy
                 ),
-                "multi-part mismatch at len={len}"
+                "multipart hash must match the reference for {len} bytes"
             );
         }
 

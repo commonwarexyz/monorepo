@@ -106,28 +106,50 @@ pub(super) unsafe fn blend<const MASK: i32>(a: __m128i, b: __m128i) -> __m128i {
     )
 }
 
+/// Loads four little-endian words from the first 16 bytes.
+///
+/// # Safety
+///
+/// The CPU must support SSE2.
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(super) unsafe fn load_le(input: &[u8]) -> __m128i {
     assert!(input.len() >= 16);
+
     // SAFETY: This entry enables SSE2. Slice bounds establish 16 readable bytes.
     unsafe { _mm_loadu_si128(input.as_ptr().cast()) }
 }
 
+/// Stores four little-endian words in the first 16 bytes.
+///
+/// # Safety
+///
+/// The CPU must support SSE2.
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(super) unsafe fn store_le(value: __m128i, output: &mut [u8]) {
     assert!(output.len() >= 16);
+
     // SAFETY: This entry enables SSE2. Slice bounds establish 16 writable bytes.
     unsafe { _mm_storeu_si128(output.as_mut_ptr().cast(), value) }
 }
 
+/// Combines two four-word vectors with a bitwise XOR.
+///
+/// # Safety
+///
+/// The CPU must support SSE2.
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(super) unsafe fn xor(a: __m128i, b: __m128i) -> __m128i {
     _mm_xor_si128(a, b)
 }
 
+/// Rotates each 32-bit word right by `N` bits.
+///
+/// # Safety
+///
+/// The CPU must support SSSE3.
 #[inline]
 #[target_feature(enable = "ssse3")]
 pub(super) unsafe fn rotate_right<const N: u32>(value: __m128i) -> __m128i {
@@ -157,30 +179,55 @@ pub(super) unsafe fn rotate_right<const N: u32>(value: __m128i) -> __m128i {
     )
 }
 
+/// Interleaves the low pair of words from each input.
+///
+/// # Safety
+///
+/// The CPU must support SSE2.
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(super) unsafe fn zip_lo(a: __m128i, b: __m128i) -> __m128i {
     _mm_unpacklo_epi32(a, b)
 }
 
+/// Interleaves the high pair of words from each input.
+///
+/// # Safety
+///
+/// The CPU must support SSE2.
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(super) unsafe fn zip_hi(a: __m128i, b: __m128i) -> __m128i {
     _mm_unpackhi_epi32(a, b)
 }
 
+/// Joins the low 64 bits of each input.
+///
+/// # Safety
+///
+/// The CPU must support SSE2.
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(super) unsafe fn zip64_lo(a: __m128i, b: __m128i) -> __m128i {
     _mm_unpacklo_epi64(a, b)
 }
 
+/// Joins the high 64 bits of each input.
+///
+/// # Safety
+///
+/// The CPU must support SSE2.
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(super) unsafe fn zip64_hi(a: __m128i, b: __m128i) -> __m128i {
     _mm_unpackhi_epi64(a, b)
 }
 
+/// Collects even words from the first input followed by the second.
+///
+/// # Safety
+///
+/// The CPU must support SSE2.
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(super) unsafe fn unzip_lo(a: __m128i, b: __m128i) -> __m128i {
@@ -190,6 +237,11 @@ pub(super) unsafe fn unzip_lo(a: __m128i, b: __m128i) -> __m128i {
     ))
 }
 
+/// Collects odd words from the first input followed by the second.
+///
+/// # Safety
+///
+/// The CPU must support SSE2.
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(super) unsafe fn unzip_hi(a: __m128i, b: __m128i) -> __m128i {
@@ -199,6 +251,11 @@ pub(super) unsafe fn unzip_hi(a: __m128i, b: __m128i) -> __m128i {
     ))
 }
 
+/// Prefetches the start of a nonempty slice for reading.
+///
+/// # Safety
+///
+/// The CPU must support SSE2.
 #[inline]
 #[target_feature(enable = "sse2")]
 pub(super) unsafe fn prefetch_read(data: &[u8]) {

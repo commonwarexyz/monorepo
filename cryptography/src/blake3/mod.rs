@@ -332,7 +332,9 @@ mod tests {
     /// subtree boundaries, including a partial last chunk and empty parts.
     #[test]
     fn test_hash_long_messages() {
+        /// Size in bytes of a complete 16-chunk subtree.
         const GROUP: usize = 16 * CHUNK_LEN;
+
         let data = random((1 << 20) + 5000, 0);
         for len in [
             0,
@@ -376,7 +378,7 @@ mod tests {
                 assert_eq!(
                     explore(|strategy| native::Blake3::hash_across(parts, strategy)),
                     expected,
-                    "native len={len}"
+                    "native hash must match the reference for {len} bytes"
                 );
             }
         }

@@ -1,11 +1,7 @@
-//! Multi-lane SIMD BLAKE3 kernels built strictly on commonware-simd.
+//! BLAKE3 kernels for subtrees, independent messages, hash chains and extendable output.
 //!
-//! - X86V4C (AVX-512): statically unrolled 16-way and 32-way interleaved compression with
-//!   in-register 16x16 transposes, fused single-dispatch tree walking, 32-way pairs/many,
-//!   and 16-block parallel XOF output.
-//! - ArmV9 (SVE2): statically unrolled 4-way SVE2 32-bit XAR + round-by-round interleaved
-//!   scalar integer-pipe hybrid compression with in-register 4x4 transposes.
-//! - Neon / AVX2 / scalar: portable commonware-simd kernels matching the same contract.
+//! AVX-512 groups up to 32 inputs in two sets of 16 lanes. Armv9 interleaves four-lane SVE2
+//! operations with scalar compression. The portable kernels use the active SIMD width.
 
 use crate::compress::{
     CHUNK_END, CHUNK_START, HashSingleChunkOp, IV, PARENT, ROOT,
@@ -16,7 +12,10 @@ use crate::compress::{
 };
 use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch};
 
+/// Maximum number of 32-bit lanes in one vector.
 const MAX_LANES: usize = 16;
+
+/// One pending left child per level for up to 2^54 chunks of 1024 bytes.
 const MAX_STACK_DEPTH: usize = 54;
 
 #[repr(C, align(64))]
@@ -28,8 +27,8 @@ struct Aligned32<T>(T);
 #[repr(C, align(16))]
 struct Aligned16<T>(T);
 
-// Closure-free array constructors: Rust closures (including core::array::from_fn) do not inherit
-// #[target_feature] from their enclosing SIMD entry point and can emit out-of-line vzeroupper calls.
+// Spell out the vector loads to keep them in the selected target-feature scope. A closure in
+// `array::from_fn` can introduce a call across that boundary.
 #[inline(always)]
 fn splat_cv8<S: Simd>(simd: S, w: &[u32; 8]) -> [S::U32; 8] {
     [
@@ -160,7 +159,8 @@ fn load_16_slices_64<S: X86V4C>(simd: S, inputs: &[&[u8]], boff: usize) -> [S::U
     ]
 }
 
-/// Branchless overlapping 2xN-byte load for slices with N <= len <= 2N (zero memcpy, zero panics).
+/// Zero-pads a row of `N..=2*N` bytes. The first and last `N` bytes cover the row even when they
+/// overlap.
 #[inline(always)]
 fn load_row_overlap<S: X86V4C, const N: usize>(simd: S, src: &[u8]) -> S::U32 {
     let mut tmp = [0u8; 64];
@@ -198,7 +198,7 @@ fn load_row_4_to_8<S: X86V4C>(simd: S, src: &[u8]) -> S::U32 {
     load_row_overlap::<_, 4>(simd, src)
 }
 
-/// Branchless padded load for slices with 0 <= len < 4.
+/// Zero-pads a row of up to three bytes. For shorter rows, the indices can coincide.
 #[inline(always)]
 fn load_row_0_to_3<S: X86V4C>(simd: S, src: &[u8]) -> S::U32 {
     let mut tmp = [0u8; 64];
@@ -227,9 +227,9 @@ fn load_padded_row_64<S: X86V4C>(simd: S, src: &[u8]) -> S::U32 {
     }
 }
 
-/// Stages 16 slices of length `blen` (`32 <= blen <= 64`) into caller-supplied zero-tailed
-/// cache lines `buf` before transposing into `m_ab[BASE..BASE+256]`, avoiding both
-/// store-to-load forwarding stalls and repeated zero-initialization.
+/// Stages 16 rows of 32 to 64 bytes before transposing them into `m_ab[BASE..BASE + 256]`. Each
+/// input must cover the requested range. The caller supplies zeros after `blen` in each row of
+/// `buf`.
 #[inline(always)]
 fn stage_transpose_16_32_to_64<S: X86V4C, const BASE: usize>(
     simd: S,
@@ -290,8 +290,8 @@ fn stage_transpose_16_32_to_64<S: X86V4C, const BASE: usize>(
     finish4_store_512::<_, 3, BASE>(simd, ga0[3], ga1[3], ga2[3], ga3[3], m_ab);
 }
 
-/// Packs 32 slices of length `blen <= 8` directly into transposed words 0 and 1 (`m_ab: [u32; 64]`)
-/// without any 16x16 SIMD transpose or store-forwarding stalls.
+/// Packs up to eight bytes from each of 32 inputs into two transposed words per input. Each input
+/// must cover the requested range.
 #[inline(always)]
 fn load_transpose_32_lo2_into(inp: &[&[u8]; 32], boff: usize, blen: usize, m_ab: &mut [u32; 64]) {
     if blen == 8 {
@@ -327,8 +327,8 @@ fn load_transpose_32_lo2_into(inp: &[&[u8]; 32], boff: usize, blen: usize, m_ab:
     }
 }
 
-/// Stages and transposes 32 slices (length `blen <= 32`) into `m_ab` (1 KiB, words 0..8 only)
-/// via 16 distinct 64-byte cache lines per half to avoid store-forwarding stalls.
+/// Transposes up to 32 bytes per input into the first eight words of each block. Each half uses 16
+/// staging rows. Every input must cover the requested range.
 #[inline(always)]
 fn load_transpose_32_lo8_into<S: X86V4C>(
     simd: S,
@@ -439,11 +439,7 @@ fn load_padded_slices<S: X86V4C>(
     r
 }
 
-// ============================================================================
-// Statically unrolled portable Simd G / round / compress helpers
-// ============================================================================
-
-/// 4-column lockstep G-step: exposes 4-way ALU ILP across Zen 5's four 512-bit vector pipes.
+/// Interleave four independent columns so an addition can overlap a rotation in another column.
 macro_rules! g4_vec {
     ($simd:expr, $v:expr,
      $a0:literal, $a1:literal, $a2:literal, $a3:literal,
@@ -511,10 +507,7 @@ macro_rules! round_vec_m {
     };
 }
 
-/// Statically unrolled 16-lane (AVX-512) / 8-lane (AVX2) compression.
-///
-/// With all 7 rounds unrolled, 16 state ZMMs + 16 message ZMMs fit 100% in ZMM0..ZMM31 with
-/// zero stack spills and zero dynamic schedule indexing.
+/// Unrolls seven rounds with fixed message indices for all lanes.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn compress_vec<S: Simd>(
@@ -602,8 +595,7 @@ macro_rules! round_vec_mem_m {
     };
 }
 
-/// Statically unrolled 16-lane compression reading message vectors from a 1 KiB packed buffer
-/// so LLVM folds memory operands instead of spilling state or message vectors across ZMM0..31.
+/// Reads message vectors from a packed 1 KiB buffer as needed to limit register pressure.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn compress_vec_mem<S: X86V4C>(
@@ -721,9 +713,8 @@ macro_rules! round_vec_mem8_mut {
     }};
 }
 
-/// 8-way compression that materializes IV/counter/len/flags lazily inside Round 0 and places
-/// a per-round read barrier on m so aligned stack loads fold directly into vpaddd without
-/// duplicating message words into spill slots in Round 0.
+/// Delays loading the IV, counters, length and flags until their first use. The barrier between
+/// rounds encourages the compiler to read message words from memory as it adds them.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn compress_vec_mem_8_lazy<S: Simd>(
@@ -765,7 +756,8 @@ fn compress_vec_mem_8_lazy<S: Simd>(
     g2_vec_mem8!(simd, v, m, 2, 3, 6, 7, 10, 11, 14, 15, 4, 6, 5, 7);
     g2_vec_mem8!(simd, v, m, 0, 1, 5, 6, 10, 11, 15, 12, 8, 10, 9, 11);
     g2_vec_mem8!(simd, v, m, 2, 3, 7, 4, 8, 9, 13, 14, 12, 14, 13, 15);
-    // Rounds 1..=6
+
+    // The remaining six rounds use the full state.
     round_vec_mem8_mut!(simd, &mut v ; m, 2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8);
     round_vec_mem8_mut!(simd, &mut v ; m, 3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1);
     round_vec_mem8_mut!(simd, &mut v ; m, 10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6);
@@ -1130,8 +1122,8 @@ enum Off4Lo8 {
     Z = 32,
 }
 
-/// BLAKE3 message schedule pre-scaled by 16 u32 words (64 bytes per ZMM vector).
-/// Typed enum discriminants carry range bounds 0..=240 with zero masking or bounds checks.
+/// Message offsets in `u32` words for 16 lanes. Each vector starts at a multiple of 16 from 0 to
+/// 240.
 const MSG_SCHEDULE_OFF16: [[Off16; 16]; 7] = {
     use Off16::*;
     [
@@ -1159,8 +1151,8 @@ const MSG_SCHEDULE_OFF16: [[Off16; 16]; 7] = {
     ]
 };
 
-/// BLAKE3 message schedule pre-scaled by 4 u32 words (16 bytes per 128-bit vector).
-/// Typed enum discriminants carry range bounds 0..=60 with zero masking or bounds checks.
+/// Message offsets in `u32` words for four lanes. Each vector starts at a multiple of four from 0
+/// to 60.
 const MSG_SCHEDULE_OFF4: [[Off4; 16]; 7] = {
     use Off4::*;
     [
@@ -1188,6 +1180,7 @@ const MSG_SCHEDULE_OFF4: [[Off4; 16]; 7] = {
     ]
 };
 
+/// For 32-byte blocks, all references to words 8 through 15 select the same zero vector.
 const MSG_SCHEDULE_OFF4_LO8: [[Off4Lo8; 16]; 7] = {
     use Off4Lo8::*;
     [
@@ -1201,8 +1194,8 @@ const MSG_SCHEDULE_OFF4_LO8: [[Off4Lo8; 16]; 7] = {
     ]
 };
 
-/// Rolled 2x16-way G-group keeping (a + b) + m ordering for both half-Gs so rolled loops
-/// with live loop-carried state stay within the 32-ZMM register budget with minimal spills.
+/// Add the two state words before loading the message word in each half of G. This shortens the
+/// lifetime of the message vector across rounds.
 macro_rules! g8_vec_2x_mem_rolled {
     ($simd:expr, $va:expr, $vb:expr, $m_ab:expr, $b_off:literal,
      $a0:literal, $a1:literal, $a2:literal, $a3:literal,
@@ -1433,8 +1426,7 @@ fn g1_vec_mem_compact<S: X86V4C>(
     v[b] = s.u32_rotate_right::<7>(s.u32_xor(v[b], v[c]));
 }
 
-/// Compact rolled 7-round 32-lane compression (~5 KiB) for parent tree reduction so it stays
-/// L1i-resident alongside the unrolled chunk streaming kernel.
+/// Shares one round body across seven rounds to keep the 32-parent reduction compact.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn compress_vec_2x_rolled_compact<S: X86V4C>(
@@ -1662,8 +1654,8 @@ fn compress_vec_2x_rolled_compact<S: X86V4C>(
     }
 }
 
-/// Compact rolled 7-round 32-lane AVX-512 compression with explicit chunk counters for
-/// prefetching L3/DRAM streaming (`PF = true`), keeping the entire 16-block loop op-cache resident.
+/// Compresses 32 blocks with independent chunk counters. The loop shares one round body across the
+/// seven rounds.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn compress_vec_2x_rolled_ctr<S: X86V4C>(
@@ -1926,11 +1918,7 @@ fn compress_vec_2x_rolled_ctr<S: X86V4C>(
     }
 }
 
-/// Unrolled 7-round 2x16-way (32-lane) AVX-512 compression for chunk streaming.
-///
-/// The opaque 1-trip loop anchors all 32 state vectors as loop-carried PHIs in ZMM0..ZMM31
-/// and prevents LLVM from forwarding stack stores from `m_ab` into virtual registers, so all
-/// 224 message adds fold directly into memory-operand `vpaddd`.
+/// Compresses two groups of 16 chunks with a fixed schedule for all seven rounds.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn compress_vec_2x_rolled<S: X86V4C>(
@@ -1987,6 +1975,9 @@ fn compress_vec_2x_rolled<S: X86V4C>(
         vlen,
         vfl,
     ];
+
+    // The single iteration keeps the state live across the loop boundary. This encourages the
+    // compiler to fold message loads into additions under register pressure.
     for _ in 0..core::hint::black_box(1usize) {
         unroll_rounds!(round_vec_2x_mem, simd, va, vb ; m_ab);
     }
@@ -1996,8 +1987,7 @@ fn compress_vec_2x_rolled<S: X86V4C>(
     }
 }
 
-/// Unrolled 7-round 2x16-way (32-lane) AVX-512 compression keeping all 32 state vectors
-/// (va[0..16] + vb[0..16]) in registers with constant-displacement memory-folded message adds.
+/// Interleaves two sets of 16 lanes with fixed offsets into the message buffer.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn compress_vec_2x<S: X86V4C>(
@@ -2035,9 +2025,8 @@ fn compress_vec_2x<S: X86V4C>(
     }
 }
 
-/// Unrolled 7-round 2x16-way (32-block) AVX-512 XOF compression reading duplicated splatted
-/// message words from a 2 KiB aligned stack buffer so every load is single-use and folds into
-/// `vpaddd`, keeping all 32 state vectors in ZMM0..ZMM31.
+/// Produces 32 output blocks in two groups. Duplicating the root message in a 2 KiB buffer lets
+/// each group load its own copy as needed.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn compress_vec_2x_xof<S: X86V4C>(
@@ -2208,7 +2197,7 @@ macro_rules! round_vec_2x_mem_8b {
     }};
 }
 
-/// Unrolled 7-round 32-lane AVX-512 compression for tails with blen <= 8 (elides words 2..15).
+/// Compresses 32 tails of up to eight bytes. Only the first two words can be nonzero.
 #[inline(always)]
 fn compress_vec_2x_8b_general<S: X86V4C>(
     simd: S,
@@ -2373,8 +2362,7 @@ macro_rules! round_vec_2x_mem_32b {
     }};
 }
 
-/// Unrolled 7-round 32-lane AVX-512 compression for 32-byte root messages with compile-time
-/// zero-word elision over a 1 KiB aligned message buffer.
+/// Hashes 32 independent 32-byte root messages from a packed 1 KiB buffer.
 #[inline(always)]
 fn compress_vec_2x_32b_root_len<S: X86V4C>(
     simd: S,
@@ -2417,8 +2405,7 @@ fn compress_vec_2x_32b<S: X86V4C>(simd: S, m_ab: &[u32; 256]) -> ([S::U32; 8], [
     compress_vec_2x_32b_root_len(simd, m_ab, 32)
 }
 
-/// Unrolled 7-round 32-lane AVX-512 compression for messages or tails with blen <= 32
-/// (elides all message words 8..15).
+/// Compresses 32 blocks of up to 32 bytes each. Words 8 through 15 are zero.
 #[inline(always)]
 fn compress_vec_2x_32b_general<S: X86V4C>(
     simd: S,
@@ -2452,8 +2439,7 @@ fn compress_vec_2x_32b_general<S: X86V4C>(
     }
 }
 
-/// Unrolled 7-round 32-lane AVX-512 compression for 64-byte root messages over a 2 KiB
-/// aligned message buffer.
+/// Hashes 32 independent 64-byte root messages from a packed 2 KiB buffer.
 #[inline(always)]
 fn compress_vec_2x_64b_root_len<S: X86V4C>(
     simd: S,
@@ -2496,7 +2482,7 @@ fn compress_vec_2x_64b_root<S: X86V4C>(simd: S, m_ab: &[u32; 512]) -> ([S::U32; 
     compress_vec_2x_64b_root_len(simd, m_ab, 64)
 }
 
-/// Compile-time zero-word elision for <= 32-byte messages (words 8..15 are statically zero).
+/// Skip additions of words 8 through 15. The input occupies at most 32 bytes.
 #[inline(always)]
 fn add_vec_lo8<S: Simd, const IDX: usize>(simd: S, acc: S::U32, m: &[S::U32; 8]) -> S::U32 {
     if IDX < 8 {
@@ -2596,10 +2582,6 @@ fn compress_vec_32b<S: Simd>(
     }
 }
 
-// ============================================================================
-// Statically unrolled ArmV9 SVE2 32-bit XAR (4-lane & true hybrid) + Neon 4-lane
-// ============================================================================
-
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn g_arm_v9<S: ArmV9>(
@@ -2639,10 +2621,8 @@ macro_rules! round_arm_v9_m {
     };
 }
 
-/// Round-by-round interleaved 4-lane SVE2 XAR + 1 scalar GPR integer chunk.
-///
-/// Interleaves each scalar round inside the corresponding SVE2 vector round so AArch64's
-/// separate integer ALU pipes execute the scalar chunk concurrently with SVE2 vector pipes.
+/// Interleaves four SVE2 lanes with a fifth chunk in scalar registers. Independent rounds can use
+/// the vector and integer units concurrently.
 macro_rules! round_arm_v9_hybrid1_m {
     ($simd:expr, $v:expr, $sv:expr, $sm:expr ; $m:expr,
      $s0:literal, $s1:literal, $s2:literal, $s3:literal,
@@ -2920,9 +2900,14 @@ macro_rules! g8_arm_v9_dyn {
     }};
 }
 
-/// Rolled 7-round 9-lane hybrid Armv9 SVE2 (2x4 SVE2 XAR + 1 scalar GPR lane) for 32-byte messages.
-/// Buffer layout: 0..32 = group A words 0..7, 32..36 = zero vector, 36..68 = group B words 0..7,
-/// 68..72 = zero vector, and `sm[8] = 0`.
+/// Compresses nine 32-byte messages. Two groups of four share a schedule with one scalar message.
+/// Each group ends with a zero vector for the upper eight words.
+///
+/// ```text
+/// word offset   0       32     36      68     72
+///               |   A   | zero |   B   | zero |
+/// scalar        sm[0..8] followed by sm[8] = 0
+/// ```
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn compress_9x_hybrid_arm_v9_32b<S: ArmV9>(
@@ -3040,8 +3025,8 @@ fn compress_9x_hybrid_arm_v9_32b<S: ArmV9>(
     }
 }
 
-/// Rolled 7-round 9-lane hybrid Armv9 SVE2 (2x4 SVE2 XAR + 1 scalar GPR lane) for 64-byte blocks.
-/// Buffer layout: 0..64 = group A words 0..15, 64..128 = group B words 0..15.
+/// Compresses nine 64-byte blocks. Two groups of four occupy `0..64` and `64..128` in the word
+/// buffer. A scalar lane handles the ninth block.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn compress_9x_hybrid_arm_v9<S: ArmV9>(
@@ -3390,10 +3375,6 @@ fn compress_4x_u32x4_lockstep<S: Simd>(
     }
 }
 
-// ============================================================================
-// In-register transposes (zero inner-loop bounds checks via &[u8; 64])
-// ============================================================================
-
 #[inline(always)]
 fn transpose_4x4<S: Simd>(simd: S, r: [S::U32x4; 4]) -> [S::U32x4; 4] {
     let t0 = simd.u32x4_zip_lo(r[0], r[1]);
@@ -3452,7 +3433,7 @@ fn load_transpose_4x16<S: Simd>(simd: S, blocks: [&[u8; 64]; 4]) -> [S::U32x4; 1
     ]
 }
 
-/// Fast 4x8 transpose for 32-byte messages (words 8..15 are statically omitted).
+/// Transposes four 32-byte messages. The upper eight words of each block are zero.
 #[inline(always)]
 fn load_transpose_4x8<S: Simd>(simd: S, blocks: [&[u8; 32]; 4]) -> [S::U32x4; 8] {
     let s0 = transpose_4x4(
@@ -3558,7 +3539,7 @@ fn transpose_16x16<S: X86V4C>(simd: S, r: [S::U32; 16]) -> [S::U32; 16] {
     ]
 }
 
-/// 8-row transpose into lanes 0..8 of 16 ZMM vectors (skips dead half of stages 1 and 2).
+/// Transposes eight rows into the low half of 16 vectors. The upper lanes are unused.
 #[inline(always)]
 fn transpose_8x16<S: X86V4C>(simd: S, r: [S::U32; 8]) -> [S::U32; 16] {
     let a_lo = [
@@ -3610,27 +3591,30 @@ fn transpose_8x16<S: X86V4C>(simd: S, r: [S::U32; 8]) -> [S::U32; 16] {
     ]
 }
 
-/// Fast 16x8 transpose for 32-byte messages packed into 8 ZMMs (two 32B messages per ZMM).
-///
-/// Each input `p[k]` holds `[msg[2k][0..32], msg[2k+1][0..32]]`, halving loads and transpose
-/// work relative to zero-padded 64-byte blocks.
+/// Transposes 16 messages of 32 bytes. Packing two messages per vector avoids loading 32 bytes of
+/// padding for each message.
 #[inline(always)]
 fn transpose_16x8_packed32<S: X86V4C>(simd: S, p: [S::U32; 8]) -> [S::U32; 8] {
-    // Each p[k] holds 4x128b lanes [m(2k).lo, m(2k).hi, m(2k+1).lo, m(2k+1).hi].
-    // Group the low halves (words 0..4) and high halves (words 4..8) before in-lane transpose.
-    let q0 = simd.u32_shuffle_groups::<0x88>(p[0], p[1]); // [m0.lo, m1.lo, m2.lo, m3.lo]
-    let q1 = simd.u32_shuffle_groups::<0x88>(p[2], p[3]); // [m4.lo, m5.lo, m6.lo, m7.lo]
-    let q2 = simd.u32_shuffle_groups::<0x88>(p[4], p[5]); // [m8.lo, m9.lo, m10.lo, m11.lo]
-    let q3 = simd.u32_shuffle_groups::<0x88>(p[6], p[7]); // [m12.lo, m13.lo, m14.lo, m15.lo]
+    // Separate the low and high halves of each message before transposing within 128-bit lanes.
+    //
+    //     p[0]  [m0.lo m0.hi m1.lo m1.hi]       lo = words 0..4
+    //     p[1]  [m2.lo m2.hi m3.lo m3.hi]       hi = words 4..8
+    //     q0    [m0.lo m1.lo m2.lo m3.lo]       q1..q3 cover m4..m15
+    //     h0    [m0.hi m1.hi m2.hi m3.hi]       h1..h3 cover m4..m15
+    let q0 = simd.u32_shuffle_groups::<0x88>(p[0], p[1]);
+    let q1 = simd.u32_shuffle_groups::<0x88>(p[2], p[3]);
+    let q2 = simd.u32_shuffle_groups::<0x88>(p[4], p[5]);
+    let q3 = simd.u32_shuffle_groups::<0x88>(p[6], p[7]);
 
-    let h0 = simd.u32_shuffle_groups::<0xDD>(p[0], p[1]); // [m0.hi, m1.hi, m2.hi, m3.hi]
-    let h1 = simd.u32_shuffle_groups::<0xDD>(p[2], p[3]); // [m4.hi, m5.hi, m6.hi, m7.hi]
-    let h2 = simd.u32_shuffle_groups::<0xDD>(p[4], p[5]); // [m8.hi, m9.hi, m10.hi, m11.hi]
-    let h3 = simd.u32_shuffle_groups::<0xDD>(p[6], p[7]); // [m12.hi, m13.hi, m14.hi, m15.hi]
+    let h0 = simd.u32_shuffle_groups::<0xDD>(p[0], p[1]);
+    let h1 = simd.u32_shuffle_groups::<0xDD>(p[2], p[3]);
+    let h2 = simd.u32_shuffle_groups::<0xDD>(p[4], p[5]);
+    let h3 = simd.u32_shuffle_groups::<0xDD>(p[6], p[7]);
 
-    // Zero-vpermd transpose leaving SIMD lanes in the involution order
-    // [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]. Paired with
-    // store_transpose_16x8_permuted so zero vpermd instructions execute on either end.
+    // Keep the transposed lane order through compression. The store applies the same permutation to
+    // restore message order.
+    //
+    //     0 4 8 12 | 1 5 9 13 | 2 6 10 14 | 3 7 11 15
     #[inline(always)]
     fn transpose_4x4_inlane<S: X86V4C>(simd: S, r: [S::U32; 4]) -> [S::U32; 4] {
         let t0 = simd.u32_unpacklo32(r[0], r[1]);
@@ -3650,8 +3634,7 @@ fn transpose_16x8_packed32<S: X86V4C>(simd: S, p: [S::U32; 8]) -> [S::U32; 8] {
     [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
 }
 
-/// Inverse of transpose_16x8_packed32: writes 16 digests directly in [0..16] order from lanes
-/// in the involution order [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15].
+/// Inverts `transpose_16x8_packed32` and stores all 16 digests in message order.
 #[inline(always)]
 fn store_transpose_16x8_permuted<S: X86V4C>(simd: S, cv: &[S::U32; 8], out: &mut [u8]) {
     let t0 = simd.u32_unpacklo32(cv[0], cv[1]);
@@ -3770,17 +3753,20 @@ fn pack_32_cvs_to_16_pairs<S: X86V4C>(
     ]
 }
 
-/// Re-packs 32 CVs already in interleaved-AB lane order into 16 parent pairs in the same
-/// interleaved-AB lane order using 16 two-source permutes (vpermt2d), avoiding any
-/// intermediate deinterleave pass.
+/// Packs 32 interleaved chaining values into 16 parent blocks. The lane indices preserve the same
+/// order for the next level.
 #[inline(always)]
 fn pack_32_interleaved_cvs_to_16_pairs<S: X86V4C>(
     simd: S,
     cv_a: &[S::U32; 8],
     cv_b: &[S::U32; 8],
 ) -> [S::U32; 16] {
+    /// Lane indices of left children in the two interleaved inputs.
     const LEFT_IDX: [u32; 16] = [0, 4, 16, 20, 8, 12, 24, 28, 2, 6, 18, 22, 10, 14, 26, 30];
+
+    /// Lane indices of the matching right children.
     const RIGHT_IDX: [u32; 16] = [1, 5, 17, 21, 9, 13, 25, 29, 3, 7, 19, 23, 11, 15, 27, 31];
+
     let left_idx = simd.u32_load(&LEFT_IDX);
     let right_idx = simd.u32_load(&RIGHT_IDX);
     [
@@ -3803,7 +3789,7 @@ fn pack_32_interleaved_cvs_to_16_pairs<S: X86V4C>(
     ]
 }
 
-/// Direct 8-lane transpose store (256 bytes) avoiding a 512-byte temporary stack buffer.
+/// Writes eight digests directly from the transposed vectors.
 #[inline(always)]
 fn store_transpose_8x8<S: X86V4C>(simd: S, cv: &[S::U32; 8], out: &mut [u8]) {
     let t0 = simd.u32_unpacklo32(cv[0], cv[1]);
@@ -3979,8 +3965,8 @@ fn transpose_16x16_pairs_into<S: X86V4C>(simd: S, pairs: &[[u8; 64]; 16], dst: &
     finish4_store_256::<_, 3>(simd, g0[3], g1[3], g2[3], g3[3], dst);
 }
 
-/// Low-pressure 16x16 chunk transpose from a flat 16 KiB slice at block b (0..16),
-/// writing directly into a 1 KiB [u32; 256] buffer with optional lookahead prefetch.
+/// Transposes block `b` from 16 consecutive chunks into a 1 KiB buffer. With `PF` set, also
+/// prefetches upcoming blocks.
 #[inline(always)]
 fn load_transpose_16x16_flat_into<S: X86V4C, const PF: bool, const BASE: usize>(
     simd: S,
@@ -4031,10 +4017,6 @@ fn load_transpose_16x16_flat_into<S: X86V4C, const PF: bool, const BASE: usize>(
     finish4_store_512::<_, 2, BASE>(simd, g0[2], g1[2], g2[2], g3[2], dst);
     finish4_store_512::<_, 3, BASE>(simd, g0[3], g1[3], g2[3], g3[3], dst);
 }
-
-// ============================================================================
-// Single-dispatch in-profile chunk + parent tree helpers (zero repeated dispatch!)
-// ============================================================================
 
 #[inline(always)]
 fn hash_16_chunks_x86_v4c<S: X86V4C>(
@@ -4437,8 +4419,8 @@ fn exec_reduce_packed_inplace<S: X86V4C>(
     );
 }
 
-/// Out-of-line entry point for [Compress32ParentsOp] taking two 16-pair halves directly so
-/// callers can compress 32 64-byte parent/pair blocks with zero intermediate copies or memset.
+/// Runs [Compress32ParentsOp] in a separate frame. Borrowing both halves avoids joining them in a
+/// temporary buffer.
 #[inline(never)]
 fn exec_compress_32_parents<S: X86V4C>(
     simd: S,
@@ -4522,7 +4504,7 @@ fn hash_chunks_in_x86_v4c<S: X86V4C>(
     let n_chunks = chunks.len();
     let mut idx = 0usize;
 
-    // 16-chunk in-register unrolled AVX-512 step (16 state + 16 msg = 32 ZMMs).
+    // Process full groups of 16 chunks in parallel.
     while idx + 16 <= n_chunks {
         hash_16_chunks_x86_v4c(
             simd,
@@ -4535,7 +4517,7 @@ fn hash_chunks_in_x86_v4c<S: X86V4C>(
         idx += 16;
     }
 
-    // 8-chunk in-register unrolled AVX-512 step using the reduced 8-row transpose and direct store.
+    // An eight-chunk group needs only the low half of each transposed vector.
     if idx + 8 <= n_chunks {
         hash_8_chunks_x86_v4c(
             simd,
@@ -4548,7 +4530,7 @@ fn hash_chunks_in_x86_v4c<S: X86V4C>(
         idx += 8;
     }
 
-    // 4-chunk in-register unrolled 128-bit U32x4 step (16 state + 16 msg = 32 XMMs).
+    // Use four 32-bit lanes for the next complete group.
     if idx + 4 <= n_chunks {
         hash_4_chunks_x86_v4c(
             simd,
@@ -4561,7 +4543,7 @@ fn hash_chunks_in_x86_v4c<S: X86V4C>(
         idx += 4;
     }
 
-    // 2..=3 remaining chunks via 4-lane U32x4 (if >= 2) or single-chunk.
+    // Two or three remaining chunks share a partially filled four-lane group.
     if n_chunks - idx >= 2 {
         let take = n_chunks - idx;
         let mut cv = splat_cv8_u32x4(simd, key);
@@ -4683,7 +4665,7 @@ fn compress_parents_in_x86_v4c<S: X86V4C, const ALLOW_32: bool>(
     let count = pairs.len();
     let mut idx = 0usize;
 
-    // 32-pair AVX-512 step via out-of-line Compress32ParentsOp so all 32 ZMMs interleave cleanly.
+    // Process 32 parents at a time in a separate stack frame.
     if ALLOW_32 {
         while idx + 32 <= count {
             let pa: &[[u8; 64]; 16] = (&pairs[idx..idx + 16]).try_into().unwrap();
@@ -4837,8 +4819,8 @@ fn hash_chunks_in_arm_v9<S: ArmV9>(
     let blk_len = simd.u32x4_load(&[64u32; 4]);
     let mut idx = 0usize;
 
-    // 5-chunk zero-spill hybrid: 4-lane SVE2 32-bit XAR + 1 scalar GPR chunk.
-    // Leaves exact 4/8/12 remainders for 4-lane SVE2 so 4/8/32/64 have zero scalar tail.
+    // Interleave four SVE2 lanes with one scalar chunk. Leave groups of 8 or 12 for the four-lane
+    // loop so they need no scalar tail.
     while n_chunks - idx >= 5 && !matches!(n_chunks - idx, 8 | 12) {
         let mut cv = splat_cv8_u32x4(simd, key);
         let mut scv = *key;
@@ -4884,7 +4866,7 @@ fn hash_chunks_in_arm_v9<S: ArmV9>(
         idx += 5;
     }
 
-    // 4-chunk SVE2 XAR.
+    // Finish complete four-lane groups with SVE2 XAR.
     while idx + 4 <= n_chunks {
         let mut cv = splat_cv8_u32x4(simd, key);
         let mut t_lo = [0u32; 4];
@@ -4919,7 +4901,7 @@ fn hash_chunks_in_arm_v9<S: ArmV9>(
         idx += 4;
     }
 
-    // Tail 1..=3 chunks via fast scalar GPR compression.
+    // Hash the remaining one to three chunks individually.
     while idx < n_chunks {
         out_cvs[idx] =
             hash_single_chunk_scalar(key, &chunks[idx], base_counter + idx as u64, flags, false);
@@ -4938,7 +4920,7 @@ fn compress_parents_in_arm_v9<S: ArmV9>(
     let count = pairs.len();
     let mut idx = 0usize;
 
-    // 9-way rolled hybrid (2x4 SVE2 XAR + 1 scalar GPR lane) keeping all 32 Q regs for state.
+    // Interleave two four-lane groups with one scalar block.
     while idx + 9 <= count {
         let mut m_ab = Aligned16([0u32; 128]);
         let m_a = load_transpose_4x16(
@@ -5344,13 +5326,8 @@ fn hash_chunks_in_portable<S: Simd>(
     }
 }
 
-// ============================================================================
-// Single-dispatch full-buffer Merkle tree hash (one-shot root & non-root subtree!)
-// ============================================================================
-
-/// Hashes any multi-chunk (or single-chunk) contiguous slice inside ONE single `dispatch`,
-/// compressing ALL full chunks in maximum power-of-two SIMD batches (including the final chunk
-/// when `input.len() % 1024 == 0`!) and fusing parent merges in the same target-feature scope.
+/// Hashes a contiguous message or subtree. The selected backend handles both the chunks and their
+/// parent nodes.
 pub(crate) fn hash_slice_single_dispatch(
     key: &[u32; 8],
     input: &[u8],
@@ -5847,8 +5824,8 @@ fn compress_parents_scalar(key: &[u32; 8], pairs: &[[u8; 64]], flags: u32, out: 
     }
 }
 
-/// Expands the single-dispatch BLAKE3 Merkle tree walker directly inside the caller's
-/// `#[target_feature]` scope with ZERO closures (Rust closures do not inherit target features).
+/// Expand the tree walk inside the selected target-feature scope so each stage can use the same
+/// SIMD operations.
 macro_rules! walk_tree_in_profile {
     (
         batch_chunks: $batch_chunks:expr,
@@ -5862,7 +5839,9 @@ macro_rules! walk_tree_in_profile {
         compress_parents: |$cp_pairs:ident, $cp_fl:ident, $cp_out:ident| $cp_body:expr,
         compress_parent_one: |$po_blk:ident, $po_fl:ident| $po_body:expr $(,)?
     ) => {{
+        /// Maximum number of chunks to reduce before merging with the stack.
         const BATCH: usize = $batch_chunks;
+
         let (all_full_chunks, tail) = $input.as_chunks::<1024>();
         let n_full = all_full_chunks.len();
 
@@ -5871,6 +5850,7 @@ macro_rules! walk_tree_in_profile {
         let mut cv_stack = [[0u8; 32]; MAX_STACK_DEPTH];
         let mut cv_stack_len = 0usize;
 
+        // Take the largest aligned subtree that fits the remaining full chunks and the batch limit.
         let mut done_chunks = 0usize;
         while done_chunks < n_full {
             let rem = n_full - done_chunks;
@@ -5930,6 +5910,7 @@ macro_rules! walk_tree_in_profile {
                 }
             };
 
+            // Merge once per trailing zero in the number of completed subtrees at this height.
             done_chunks += aligned;
             let mut new_cv = subtree_cv;
             let is_last_overall = done_chunks == n_full && tail.is_empty();
@@ -5955,6 +5936,7 @@ macro_rules! walk_tree_in_profile {
             cv_stack_len += 1;
         }
 
+        // A partial chunk is the rightmost leaf.
         if !tail.is_empty() {
             let tail_cv = {
                 let $hs_chunk: &[u8] = tail;
@@ -5965,6 +5947,8 @@ macro_rules! walk_tree_in_profile {
             cv_stack_len += 1;
         }
 
+        // Fold the remaining left children into the rightmost subtree. Only the last merge can set
+        // ROOT.
         let mut right = cv_stack[cv_stack_len - 1];
         cv_stack_len -= 1;
         while cv_stack_len > 0 {
@@ -5996,9 +5980,8 @@ fn round_rowwise_zmm_pre_b0<S: X86V4C>(
     r3: &mut S::U32,
     b: [S::U32; 4],
 ) {
-    // Caller has already added b[0] into *r0 in parallel with r1's prior rotation,
-    // preventing LLVM from reassociating (r0 + b[0]) + r1 into r0 + (b[0] + r1) on
-    // the critical path.
+    // The first message word is already in `r0`. Adding it early lets the addition overlap the
+    // previous rotation of `r1`.
     *r0 = simd.u32_add(*r0, *r1);
     *r3 = simd.u32_rotate_right::<16>(simd.u32_xor(*r3, *r0));
     *r2 = simd.u32_add(*r2, *r3);
@@ -6045,8 +6028,8 @@ fn permute_rowwise_zmm<S: X86V4C>(simd: S, b: &mut [S::U32; 4]) {
     b[3] = nb3;
 }
 
-/// Packs 4 64-byte blocks into four 512-bit row-wise message vectors (each lane g holds one
-/// block's quad q) using 4 loads + 8 vshufi32x4 instructions (zero word-level transpose).
+/// Packs four blocks by row. Each 128-bit lane of a vector holds the same four word positions from
+/// a different block.
 #[inline(always)]
 fn load_4_blocks_rowwise_zmm<S: X86V4C>(
     simd: S,
@@ -6075,8 +6058,8 @@ fn load_4_blocks_rowwise_zmm<S: X86V4C>(
     ]
 }
 
-/// Compresses 4 independent blocks simultaneously in four 128-bit lanes of 512-bit ZMMs.
-/// Uses only 8 ZMM registers (4 state + 4 message) with zero transpose and zero spills.
+/// Compresses four blocks in parallel, one per 128-bit lane. The row layout avoids a word
+/// transpose.
 #[inline(always)]
 fn compress_4_rowwise_zmm<S: X86V4C>(
     simd: S,
@@ -6087,8 +6070,8 @@ fn compress_4_rowwise_zmm<S: X86V4C>(
     mut b: [S::U32; 4],
     seven: usize,
 ) -> (S::U32, S::U32) {
-    // Pre-add b[0] before each round and keep one rolled 7-round body so r0 + b[0]
-    // overlaps with r1's rotation without duplicating round 7 in the op cache.
+    // Add `b[0]` early so it can overlap the rotation of `r1`. All seven rounds share the loop
+    // body.
     let mut r0 = simd.u32_add(cv0, b[0]);
     let mut r1 = cv1;
     let mut r2 = iv0;
@@ -6106,8 +6089,7 @@ fn compress_4_rowwise_zmm<S: X86V4C>(
     (simd.u32_xor(r0, r2), simd.u32_xor(r1, r3))
 }
 
-/// Compresses 8 independent blocks simultaneously as 2 interleaved 4-way row-wise ZMM streams
-/// (16 ZMM registers total: 8 state + 8 message -> zero transpose, zero spills, 2x ALU ILP).
+/// Interleaves two groups of four blocks, each laid out in 128-bit rows.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn compress_8_rowwise_zmm<S: X86V4C>(
@@ -6220,8 +6202,15 @@ fn pack_msg_rowwise_zmm<S: X86V4C>(
     ]
 }
 
-/// Reduces a 4-CV register pair (cv0, cv1) holding [c0, c1, c2, c3] through 2 ZMM parents and
-/// 1 final 128-bit XMM root block (lower serial latency than 512-bit ZMM for the single root).
+/// Reduces four chaining values with two parallel parent compressions and one final block.
+///
+/// ```text
+///   c0  c1  c2  c3
+///    \  /    \  /
+///     p0      p1
+///       \    /
+///        root
+/// ```
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn reduce_4_cvs_rowwise_zmm<S: X86V4C>(
@@ -6236,7 +6225,7 @@ fn reduce_4_cvs_rowwise_zmm<S: X86V4C>(
     final_flags: u32,
     seven: usize,
 ) -> [u8; 32] {
-    // 2 parent pairs in lanes 0 and 1: pair0 = (c0, c1), pair1 = (c2, c3).
+    // Pack the two sibling pairs into lanes 0 and 1.
     let m0 = simd.u32_shuffle_groups::<0x08>(cv0, cv0);
     let m1 = simd.u32_shuffle_groups::<0x08>(cv1, cv1);
     let m2 = simd.u32_shuffle_groups::<0x0D>(cv0, cv0);
@@ -6251,8 +6240,8 @@ fn reduce_4_cvs_rowwise_zmm<S: X86V4C>(
         pack_msg_rowwise_zmm(simd, m0, m1, m2, m3),
         seven,
     );
-    // Final single root pair (P0, P1): pack [P0[0..4], P0[4..8], P1[0..4], P1[4..8]] into one
-    // 64-byte aligned buffer and compress with 128-bit XMM (lower latency than 512-bit ZMM).
+
+    // Store the two parent values as one 64-byte block for row-wise compression.
     let lo = simd.u32_shuffle_groups::<0x00>(p0, p1);
     let hi = simd.u32_shuffle_groups::<0x55>(p0, p1);
     let pair = simd.u32_shuffle_groups::<0x88>(lo, hi);
@@ -6274,7 +6263,7 @@ fn reduce_4_cvs_rowwise_zmm<S: X86V4C>(
     out
 }
 
-/// Reduces 8 chaining values held in two 4-lane row-wise ZMM pairs down to 1 CV in registers.
+/// Reduces two groups of four chaining values to one parent.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn reduce_8_cvs_rowwise_zmm<S: X86V4C>(
@@ -6319,8 +6308,7 @@ fn reduce_8_cvs_rowwise_zmm<S: X86V4C>(
     )
 }
 
-/// Reduces 16 contiguous chaining values down to 1 CV via in-register 8 -> 4 -> 2 -> 1 row-wise
-/// ZMM parent compression with zero intermediate stack stores.
+/// Reduces 16 contiguous chaining values in four levels of row-wise compression.
 #[inline(always)]
 fn reduce_16_cvs_rowwise_zmm<S: X86V4C>(
     simd: S,
@@ -6357,14 +6345,15 @@ fn reduce_16_cvs_rowwise_zmm<S: X86V4C>(
     )
 }
 
-/// Maximum power-of-two subtree reduced iteratively by [hash_pow2_to_cv_x86_v4c]
-/// (16 MiB = 2^14 chunks = 256 leaf blocks of 64 chunks -> max 8 pending 32-CV stack entries).
+/// Largest subtree for [hash_pow2_to_cv_x86_v4c]. A tree of 64 tiles with 256 chunks per tile needs
+/// at most six pending left children.
 const MAX_REC_CHUNKS_X86_V4C: usize = 16_384;
+
+/// Base-two logarithm of the largest subtree size in chunks. Caps the alignment shift.
 const MAX_REC_LOG2_X86_V4C: u32 = 14;
 
-/// Reduces any power-of-two subtree of n >= 32 chunks (32 KiB..=16 MiB) down to a single
-/// CV using exclusively 32-way chunk hashing, in-place packed parent reduction, and one final
-/// 16-pair packed reduction with zero intermediate byte transposes.
+/// Reduces a power-of-two subtree of 32 to 16,384 chunks. Groups of 32 stay in packed parent order
+/// until the final reduction.
 fn hash_pow2_to_cv_x86_v4c<S: X86V4C>(
     simd: S,
     key: &[u32; 8],
@@ -6433,8 +6422,12 @@ fn hash_pow2_to_cv_x86_v4c<S: X86V4C>(
         return exec_reduce_16_packed_to_cv(simd, key, &packed.0[0], parent_flags, final_flags);
     }
 
-    // 512..=16384 chunks (512 KiB..=16 MiB): reduce each 256 KiB tile in-place to 1 packed
-    // block and fold across a depth-6 packed stack using packed[0..2] as the merge scratch.
+    // Reduce each 256-chunk tile to 16 packed pairs. A carry in the tile count joins two equal
+    // subtrees using the first two slots of `packed`.
+    //
+    //     3 tiles     stack [0..2, 2..3]
+    //     4 tiles     2..3 + 3..4 -> 2..4
+    //                 0..2 + 2..4 -> 0..4
     let num_tiles = blocks32.len() / 8;
     let mut packed = Aligned64([[0u32; 256]; 8]);
     let mut left_stack = Aligned64([[0u32; 256]; 6]);
@@ -6486,11 +6479,10 @@ fn hash_pow2_to_cv_x86_v4c<S: X86V4C>(
             packed.0[1] = packed.0[0];
         }
     }
-    unreachable!("num_tiles is a power of two >= 2")
+    unreachable!("the final tile must complete a power-of-two subtree of at least two tiles")
 }
 
-/// Dedicated 4-chunk (4 KiB) row-wise ZMM tree hash: one compact 16-block loop, one rolled
-/// 7-round body, zero transpose, zero spills, and in-register 4 -> 2 -> 1 parent reduction.
+/// Hashes four chunks in 128-bit rows. Each lane follows one chunk through its 16 blocks.
 #[inline(always)]
 fn hash_4_chunks_tree_x86_v4c<S: X86V4C>(
     simd: S,
@@ -6517,7 +6509,9 @@ fn hash_4_chunks_tree_x86_v4c<S: X86V4C>(
     let mut cv0 = key0_z;
     let mut cv1 = key1_z;
     let r3_base = if (base_counter as u32) <= u32::MAX - 3 {
+        /// Offsets for the low counter word of each chunk when no carry is possible.
         const LANE_INC: [u32; 16] = [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0];
+
         let base_q = broadcast_quad_zmm(
             simd,
             &[base_counter as u32, (base_counter >> 32) as u32, 64, flags],
@@ -6579,8 +6573,7 @@ fn hash_4_chunks_tree_x86_v4c<S: X86V4C>(
     )
 }
 
-/// Dedicated 8-chunk (8 KiB) interleaved 2x4-way row-wise ZMM tree hash (16 ZMMs, zero
-/// transpose, zero spills, in-register 8 -> 4 -> 2 -> 1 parent reduction).
+/// Hashes eight chunks as two interleaved groups of four, then combines their parents.
 #[inline(always)]
 fn hash_8_chunks_tree_x86_v4c<S: X86V4C>(
     simd: S,
@@ -6891,8 +6884,7 @@ impl<S: Simd> Operation<S> for HashSliceOp<'_> {
         let n_full = all_full_chunks.len();
         let parent_flags = self.flags | PARENT;
 
-        // Exact power-of-two fast path (32 KiB..=16 MiB): returns before allocating the 1.7 KiB
-        // cv_stack so power-of-two inputs pay zero stack zeroing overhead.
+        // A single complete packed subtree needs no stack of partial results.
         if tail.is_empty()
             && (32..=MAX_REC_CHUNKS_X86_V4C).contains(&n_full)
             && n_full.is_power_of_two()
@@ -6918,6 +6910,7 @@ impl<S: Simd> Operation<S> for HashSliceOp<'_> {
         let key0 = simd.u32x4_load(&self.key[0..4]);
         let key1 = simd.u32x4_load(&self.key[4..8]);
 
+        // Take the largest aligned subtree that fits the remaining full chunks and the batch limit.
         let mut done_chunks = 0usize;
         while done_chunks < n_full {
             let rem = n_full - done_chunks;
@@ -6989,6 +6982,7 @@ impl<S: Simd> Operation<S> for HashSliceOp<'_> {
                 return subtree_cv;
             }
 
+            // Merge once per trailing zero in the number of completed subtrees at this height.
             done_chunks += aligned;
             let mut new_cv = subtree_cv;
             let is_last_overall = done_chunks == n_full && tail.is_empty();
@@ -7010,6 +7004,7 @@ impl<S: Simd> Operation<S> for HashSliceOp<'_> {
             cv_stack_len += 1;
         }
 
+        // A partial chunk is the rightmost leaf.
         if !tail.is_empty() {
             let tail_cv = hash_single_chunk_u32x4(
                 simd,
@@ -7023,6 +7018,8 @@ impl<S: Simd> Operation<S> for HashSliceOp<'_> {
             cv_stack_len += 1;
         }
 
+        // Fold the remaining left children into the rightmost subtree. Only the last merge can set
+        // ROOT.
         let mut right = cv_stack[cv_stack_len - 1];
         cv_stack_len -= 1;
         while cv_stack_len > 0 {
@@ -7082,7 +7079,8 @@ impl<S: Simd> Operation<S> for HashSliceOp<'_> {
                 self.is_root,
             );
         }
-        // 64 chunks (64 KiB) fits in Neoverse V2 L1D and schedules as 12x5 + 1x4 (zero scalar tail).
+
+        // A batch of 64 chunks fills twelve groups of five and one group of four.
         walk_tree_in_profile!(
             batch_chunks: 64,
             batch_log2: 6,
@@ -7097,10 +7095,6 @@ impl<S: Simd> Operation<S> for HashSliceOp<'_> {
         )
     }
 }
-
-// ============================================================================
-// Batched independent messages, Merkle pairs, XOF, and WOTS+ chains
-// ============================================================================
 
 struct HashPairs64BulkOp<'a> {
     pairs: &'a [[u8; 64]],
@@ -7396,7 +7390,7 @@ impl<S: Simd> Operation<S> for HashMany32BulkOp<'_> {
     }
 }
 
-/// Fast zero-copy batched hashing of contiguous 32-byte messages (&[[u8; 32]]).
+/// Hashes a contiguous array of 32-byte messages.
 pub(crate) fn hash_many_32(inputs: &[[u8; 32]], outputs: &mut [[u8; 32]]) {
     assert_eq!(inputs.len(), outputs.len());
     if inputs.is_empty() {
@@ -7527,7 +7521,7 @@ impl<S: Simd> Operation<S> for HashMany32Op<'_> {
             }
         }
 
-        // 16-way zero-spill AVX-512 remainder.
+        // Process a remaining group of 16 messages.
         if idx + 16 <= count {
             let iv = [
                 simd.u32_splat(IV[0]),
@@ -7567,7 +7561,8 @@ impl<S: Simd> Operation<S> for HashMany32Op<'_> {
         let fl = CHUNK_START | CHUNK_END | ROOT;
         let mut idx = 0usize;
 
-        // 9-way rolled hybrid (2x4 SVE2 XAR + 1 scalar GPR lane) with zero slots at 32..36 & 68..72.
+        // For each group of four, the upper eight words use one shared zero vector. These vectors
+        // start at word offsets 32 and 68.
         while idx + 9 <= count {
             let mut m_ab = Aligned16([0u32; 72]);
             let mut cv_a = splat_cv8_u32x4(simd, core::hint::black_box(&IV));
@@ -7638,7 +7633,7 @@ impl<S: Simd> Operation<S> for HashMany32Op<'_> {
         let blk_len = simd.u32x4_load(&[32u32; 4]);
         let vflags = simd.u32x4_load(&[fl; 4]);
 
-        // 5-way zero-spill hybrid (4 SVE2 XAR + 1 scalar GPR) with zero-word elision.
+        // Combine four vector lanes with a scalar message, skipping the zero words.
         while count - idx >= 5 && !matches!(count - idx, 8 | 12) {
             let mut cv = splat_cv8_u32x4(simd, &IV);
             let mut scv = IV;
@@ -7715,7 +7710,10 @@ impl<S: Simd, T: AsRef<[u8]>> Operation<S> for HashMany64AsRefOp<'_, T> {
                     break;
                 };
                 load_transpose_8x16_into(simd, [b0, b1, b2, b3, b4, b5, b6, b7], &mut m_buf.0);
+
+                /// All eight independent messages start at chunk zero.
                 const ZEROS8: [u32; 8] = [0u32; 8];
+
                 let mut cv = splat_cv8(simd, core::hint::black_box(&IV));
                 compress_vec_mem_8_lazy(simd, &mut cv, &mut m_buf.0, &ZEROS8, &ZEROS8, 64, fl);
                 store_transpose_8x8_portable(simd, &cv, dst);
@@ -7972,8 +7970,12 @@ impl<S: Simd, T: AsRef<[u8]>> Operation<S> for HashMany4kAsRefOp<'_, T> {
     where
         S: X86V4C,
     {
+        /// Four chunk counters per 4 KiB message, repeated across four messages.
         const T_LO_4K: [u32; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
+
+        /// All chunk counters within one message fit in the low word.
         const T_HI_4K: [u32; 16] = [0u32; 16];
+
         let len = self.inputs.len().min(self.outputs.len());
         if len < 8 {
             return 0;
@@ -8922,8 +8924,8 @@ impl<S: Simd> Operation<S> for HashManyShortOp<'_> {
         let zero = simd.u32_splat(0);
         let mut idx = 0usize;
 
-        // Out-of-line 32-way AVX-512 bulk frames preserve clean 32-ZMM register allocation and
-        // 64-byte stack alignment without code-bloat or tail-path interference.
+        // Keep the aligned 32-message buffers in separate stack frames so smaller batches can skip
+        // them.
         if count >= 32 {
             let bulk = (count / 32) * 32;
             if num_blocks == 1 {
@@ -8953,7 +8955,7 @@ impl<S: Simd> Operation<S> for HashManyShortOp<'_> {
             idx = bulk;
         }
 
-        // 16-lane AVX-512 step.
+        // Process the next group of 16 messages.
         while idx < count {
             let rem = count - idx;
             if rem < 4 {
@@ -9023,7 +9025,7 @@ impl<S: Simd> Operation<S> for HashManyShortOp<'_> {
         };
         let mut idx = 0usize;
 
-        // 9-way rolled hybrid (2x4 SVE2 XAR + 1 scalar GPR lane) across blocks.
+        // Process nine messages per group across all blocks.
         while idx + 9 <= count {
             let mut cv_a = splat_cv8_u32x4(simd, core::hint::black_box(&IV));
             let mut cv_b = splat_cv8_u32x4(simd, core::hint::black_box(&IV));
@@ -9109,7 +9111,7 @@ impl<S: Simd> Operation<S> for HashManyShortOp<'_> {
         ];
         let zero = simd.u32x4_load(&[0u32; 4]);
 
-        // 5-way zero-spill hybrid (4 SVE2 XAR + 1 scalar GPR) across blocks.
+        // Interleave four SVE2 lanes with one scalar message across all blocks.
         while count - idx >= 5 && !matches!(count - idx, 8 | 12) {
             let mut cv = splat_cv8_u32x4(simd, &IV);
             let mut scv = IV;
@@ -9210,8 +9212,8 @@ impl<S: Simd> Operation<S> for HashManyShortOp<'_> {
     }
 }
 
-/// Fills out (must be a multiple of 64 bytes) with consecutive XOF blocks starting at
-/// base_counter, compressing U32_LANES blocks per SIMD call (statically unrolled).
+/// Fills `out` with consecutive output blocks starting at `base_counter`. The output length must be
+/// a multiple of 64 bytes.
 pub(crate) fn fill_xof_blocks(
     cv: &[u32; 8],
     block: &[u8; 64],
@@ -9704,7 +9706,7 @@ impl<S: Simd> Operation<S> for FillXofBlocksOp<'_> {
     }
 }
 
-/// Runs independent 1-block 64-byte hash chains in lockstep in SIMD registers.
+/// Advances independent hash chains in lockstep. Each step hashes one 64-byte block.
 pub(crate) fn hash_chains_64_16(
     prefix: &[u8; 16],
     adrs: &mut [[u8; 32]],
@@ -9960,7 +9962,7 @@ mod tests {
 
     #[test]
     fn all_profiles_agree_on_hash_slice() {
-        // Exact 4/8/16-chunk specialized ops
+        // Check the dedicated paths for complete subtrees of 4, 8 and 16 chunks.
         {
             let data4 = pattern(4096);
             struct Run4<'a>(&'a [[u8; 1024]; 4]);
@@ -10035,7 +10037,7 @@ mod tests {
             (262_144, 0, true),
             (263_000, 0, true),
             (524_288, 0, true),
-            // High chunk counter crossing the 32-bit boundary tests counter_hi propagation.
+            // Cross the 32-bit boundary so a low counter word carries into the high word.
             (35_000, (1u64 << 32) - 3, false),
         ] {
             let data = pattern(len);
@@ -10052,7 +10054,7 @@ mod tests {
 
     #[test]
     fn all_profiles_agree_on_batch_and_xof_ops() {
-        // CompressPairsOp & HashPairs64BulkOp & Compress32ParentsOp
+        // Compare batched root hashes with independent hashes of the same 64-byte pairs.
         for count in [1usize, 4, 5, 8, 16, 17, 32, 33, 64] {
             let pairs: Vec<[u8; 64]> = (0..count)
                 .map(|i| core::array::from_fn(|j| ((i * 29 + j * 7) & 0xff) as u8))
@@ -10093,7 +10095,7 @@ mod tests {
             }
         }
 
-        // Compress32ParentsOp directly
+        // Check the parent kernel directly, including its portable path.
         {
             let pairs: Vec<[u8; 64]> = (0..32)
                 .map(|i| core::array::from_fn(|j| ((i * 37 + j * 11) & 0xff) as u8))
@@ -10120,7 +10122,7 @@ mod tests {
             assert_eq!(backends::run!(&RunParents32(pa, pb)), expected);
         }
 
-        // HashMany32Op & HashMany32BulkOp
+        // Check packed 32-byte messages across full groups and tails.
         for count in [1usize, 4, 5, 8, 16, 17, 32, 33, 64] {
             let inputs: Vec<[u8; 32]> = (0..count)
                 .map(|i| core::array::from_fn(|j| ((i * 31 + j * 13) & 0xff) as u8))
@@ -10158,7 +10160,7 @@ mod tests {
             }
         }
 
-        // HashMany64AsRefOp (full 32-element multiples plus early break on length mismatch)
+        // Interrupt a run of 64-byte inputs with a shorter message.
         for (count, mismatch_at) in [(32usize, None), (64, None), (64, Some(40))] {
             let mut msgs: Vec<Vec<u8>> = (0..count)
                 .map(|i| (0..64).map(|j| ((i * 19 + j * 5) & 0xff) as u8).collect())
@@ -10178,9 +10180,9 @@ mod tests {
                     (done, out)
                 }
             }
-            // Note: portable processes one-by-one up to the first mismatch while x86_v4c/arm_v9
-            // process in 32-lane/9-lane groups, so check every produced prefix against blake3
-            // and verify exact agreement across all backends when all inputs are 64 bytes.
+
+            // A backend can stop before the mismatched input to avoid a partial group. Check the
+            // returned prefix on that path. A uniform batch must agree across all backends.
             if let Some(mismatch) = mismatch_at {
                 let (done, out) = dispatch(&RunMany64(&msgs));
                 assert!(done <= mismatch);
@@ -10196,8 +10198,8 @@ mod tests {
             }
         }
 
-        // HashManyShortOp (35 items exercises both 32-way AVX-512 bulk frames and tail paths
-        // across every length-bucket boundary: <=3, 4..7, 8..15, 16..31, 32..63, 64, and multi-block).
+        // Use 35 messages so the 32-lane path has a tail. Vary the length across the padding
+        // boundaries and into multi-block inputs.
         for len in [
             0usize, 1, 3, 4, 7, 8, 9, 15, 16, 31, 32, 33, 36, 40, 63, 64, 65, 72, 73, 96, 100, 128,
             256, 1024,
@@ -10228,7 +10230,7 @@ mod tests {
             assert_eq!(backends::run!(&RunManyShort(&refs, len)), expected);
         }
 
-        // HashPair1BlockOp and HashPair2BlocksOp across all profiles
+        // Check paired inputs that use one or two blocks each.
         for (l_len, r_len) in [(0usize, 0usize), (32, 32), (36, 40), (64, 64), (0, 64)] {
             let mut l_blk = [0u8; 64];
             let mut r_blk = [0u8; 64];
@@ -10303,7 +10305,7 @@ mod tests {
             );
         }
 
-        // FillXofBlocksOp (32-block bulk + tail paths, including 32-bit counter carry)
+        // Cross the low counter boundary in both complete output groups and tails.
         let block: [u8; 64] = core::array::from_fn(|i| (i * 7 + 3) as u8);
         for (out_len, base_counter) in [
             (64usize, 0u64),
@@ -10336,7 +10338,7 @@ mod tests {
             assert_eq!(got, expected);
         }
 
-        // HashChainsOp
+        // Compare both the addresses and values after five steps from a nonzero counter.
         let prefix = [0xA5u8; 16];
         let adrs: Vec<[u8; 32]> = (0..19)
             .map(|i| core::array::from_fn(|j| ((i * 11 + j * 3) & 0xff) as u8))
@@ -10432,7 +10434,7 @@ mod tests {
                     *blake3::hash(&data).as_bytes()
                 );
 
-                // Randomized 64-byte pair batch (exercises 32-lane bulk + remainder).
+                // Vary the number of full groups and trailing pairs.
                 let count = u.int_in_range(1usize..=66)?;
                 let pairs: Vec<[u8; 64]> = (0..count)
                     .map(|i| core::array::from_fn(|j| seed.wrapping_add((i * 17 + j * 13) as u8)))

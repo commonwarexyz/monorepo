@@ -1,4 +1,4 @@
-//! BLAKE3 chunk state and tree helpers built on single-dispatch SIMD routines.
+//! Incremental BLAKE3 chunks, parent nodes and root output.
 
 use crate::{
     BLOCK_LEN,
@@ -14,7 +14,7 @@ use zeroize::Zeroize;
 /// Maximum Merkle tree depth for a 2^64-byte input (54 chaining values).
 pub(crate) const MAX_STACK_DEPTH: usize = 54;
 
-/// Final root compression input (used for both 32-byte digest and arbitrary-length XOF).
+/// The last compression input. A root can produce any output block by varying its counter.
 #[derive(Clone, Zeroize)]
 pub(crate) struct Output {
     pub input_cv: [u32; 8],
@@ -63,6 +63,8 @@ impl Output {
         if dest.is_empty() {
             return (block_counter, offset);
         }
+
+        // Resume inside the block where the previous read or seek stopped.
         let lead_off = usize::from(offset);
         if lead_off != 0 {
             let mut blk = [0u8; 64];
@@ -87,6 +89,7 @@ impl Output {
             }
         }
 
+        // Write whole blocks directly into the destination.
         let full_blocks = dest.len() / BLOCK_LEN;
         if full_blocks > 0 {
             let next_counter = block_counter
@@ -105,6 +108,7 @@ impl Output {
             block_counter = next_counter;
         }
 
+        // Save the byte offset for the next read if this read ends inside a block.
         if !dest.is_empty() {
             let mut blk = [0u8; 64];
             fill_xof_blocks(
@@ -199,6 +203,7 @@ impl ChunkState {
     }
 
     pub(crate) fn update(&mut self, mut input: &[u8]) {
+        // Finish a buffered block only when more input follows.
         if usize::from(self.buf_len) > 0 {
             let want = BLOCK_LEN - usize::from(self.buf_len);
             let take = want.min(input.len());
@@ -220,6 +225,7 @@ impl ChunkState {
             }
         }
 
+        // Leave the last block for the CHUNK_END flag, even if it is full.
         while input.len() > BLOCK_LEN {
             let blk: &[u8; BLOCK_LEN] = input[..BLOCK_LEN].try_into().unwrap();
             self.cv = compress_cv_scalar(
@@ -233,6 +239,7 @@ impl ChunkState {
             input = &input[BLOCK_LEN..];
         }
 
+        // Buffer the bytes that may end this chunk.
         if !input.is_empty() {
             self.buf[..input.len()].copy_from_slice(input);
             self.buf_len = input.len() as u8;
@@ -254,8 +261,7 @@ impl ChunkState {
     }
 }
 
-/// Computes the non-root subtree chaining value of any aligned contiguous slice starting at
-/// `base_counter` chunks, in ONE single `dispatch`.
+/// Hashes an aligned subtree starting at chunk `base_counter` in one dispatch.
 #[inline]
 pub(crate) fn compress_subtree_non_root(
     key: &[u32; 8],
@@ -266,13 +272,13 @@ pub(crate) fn compress_subtree_non_root(
     hash_slice_single_dispatch(key, input, base_counter, flags, false)
 }
 
-/// One-shot root hash for any slice input in ONE single `dispatch`.
+/// Hashes a complete message in one dispatch.
 #[inline]
 pub(crate) fn hash_one_shot(key: &[u32; 8], input: &[u8], flags: u32) -> [u8; 32] {
     hash_slice_single_dispatch(key, input, 0, flags, true)
 }
 
-/// Fast path for short multi-part inputs (total_len <= 128), covering QMDB leaf/node shapes.
+/// Packs at most 128 input bytes into one or two compression blocks.
 #[inline]
 pub(crate) fn hash_parts_short(parts: &[&[u8]], total_len: usize) -> [u8; 32] {
     debug_assert!(total_len <= 128);

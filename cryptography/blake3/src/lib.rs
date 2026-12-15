@@ -1,10 +1,7 @@
-//! BLAKE3 cryptographic hash function built on commonware-simd.
+//! BLAKE3 hashing, key derivation and extendable output.
 //!
-//! SIMD kernels cover AVX-512 (32-way/16-way), AVX2 (8-way), Armv9 SVE2 (XAR), NEON
-//! (4-way), and 128-bit single-chunk paths.
-//!
-//! Multi-threaded execution is left to callers (for example through
-//! commonware_parallel::Strategy and the hazmat subtree API).
+//! The SIMD kernels process multiple chunks or independent messages on one thread. Callers can
+//! split work across threads with the `hazmat` subtree API.
 #![doc(
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",
     html_favicon_url = "https://commonware.xyz/favicon.ico"
@@ -47,8 +44,8 @@ commonware_macros::stability_scope!(ALPHA {
 
     /// A 32-byte BLAKE3 digest.
     ///
-    /// Equality compares all 32 bytes in constant time so [keyed_hash] MAC tags can be checked
-    /// directly with `==`.
+    /// To compare [keyed_hash] tags without stopping at the first mismatch, `==` accumulates
+    /// differences across all 32 bytes.
     #[derive(Clone, Copy, Eq, Hash, Zeroize)]
     #[allow(clippy::derived_hash_with_manual_eq)]
     #[repr(transparent)]
@@ -134,13 +131,10 @@ commonware_macros::stability_scope!(ALPHA {
         Hash(hash_one_shot(&IV, input, 0))
     }
 
-    /// Computes the BLAKE3 hash of the concatenation of parts.
-    ///
-    /// Specializes hot QMDB Merkle leaf and node shapes (36, 40, 64, and 72 bytes) with
-    /// constant-offset copies and single-dispatch fixed-block compression, and falls back to
-    /// a zero-allocation stack path for other inputs up to 128 bytes.
+    /// Hashes the concatenation of `parts` in order.
     #[inline]
     pub fn hash_parts(parts: &[&[u8]]) -> Hash {
+        // The common Merkle node layouts fit in one or two compression blocks.
         match parts {
             [single] => hash(single),
             [p, l, r] if p.len() == 8 && l.len() == 32 && r.len() == 32 => {
@@ -189,6 +183,8 @@ commonware_macros::stability_scope!(ALPHA {
 
     #[inline(never)]
     fn hash_parts_general(parts: &[&[u8]]) -> Hash {
+        // Count only to choose the short path. Repeated slices can overflow usize even when
+        // streaming is possible.
         let mut total = 0usize;
         let mut overflow = false;
         for p in parts {
@@ -210,12 +206,10 @@ commonware_macros::stability_scope!(ALPHA {
         hasher.finalize()
     }
 
-    /// Computes the BLAKE3 hashes of two independent multi-part messages simultaneously.
-    ///
-    /// Uses 2-way SIMD compression when both messages are single-block (<= 64 bytes) or both
-    /// are two-block (65..=128 bytes), including 64-byte BMT and 72-byte MMR node pairs.
+    /// Hashes two independent messages and returns their digests in left-to-right order.
     #[inline]
     pub fn hash_pair_parts(left: &[&[u8]], right: &[&[u8]]) -> (Hash, Hash) {
+        // Two messages with matching block counts can share a compression pass.
         match (left, right) {
             ([la, lb], [ra, rb])
                 if la.len() == 32 && lb.len() == 32 && ra.len() == 32 && rb.len() == 32 =>
@@ -312,22 +306,21 @@ commonware_macros::stability_scope!(ALPHA {
         (b0, b1)
     }
 
-    /// Computes the keyed BLAKE3 hash (MAC / PRF) of input under key.
+    /// Computes a BLAKE3 authentication tag for `input` under `key`.
     #[inline]
     pub fn keyed_hash(key: &[u8; KEY_LEN], input: &[u8]) -> Hash {
         let key_words = words_from_le_bytes_32(key);
         Hash(hash_one_shot(&key_words, input, KEYED_HASH))
     }
 
-    /// Derives a 32-byte key from context and key_material.
+    /// Derives a 32-byte key from `key_material`. Use a unique `context` for each purpose.
     #[inline]
     pub fn derive_key(context: &str, key_material: &[u8]) -> [u8; OUT_LEN] {
         let ctx_key = derive_context_key(context);
         hash_one_shot(&ctx_key, key_material, DERIVE_KEY_MATERIAL)
     }
 
-    /// Hashes inputs in order, batching adjacent equal-length single-chunk messages
-    /// (<= 1024 bytes) across SIMD lanes.
+    /// Hashes each input independently and writes the digests in input order.
     ///
     /// # Panics
     ///
@@ -338,6 +331,8 @@ commonware_macros::stability_scope!(ALPHA {
         while i < inputs.len() {
             let first = inputs[i].as_ref();
             let len = first.len();
+
+            // Try runs of full blocks and four-chunk messages before gathering shorter inputs.
             if len == BLOCK_LEN && inputs.len() - i >= 8 {
                 let done = hash_many_64_as_ref(&inputs[i..], &mut outputs[i..]);
                 if done > 0 {
@@ -352,6 +347,9 @@ commonware_macros::stability_scope!(ALPHA {
                     continue;
                 }
             }
+
+            // Group adjacent messages with the same length so all lanes use the same final block
+            // length.
             if len <= CHUNK_LEN && inputs.len() - i >= 4 {
                 let max_take = (inputs.len() - i).min(64);
                 let mut ptrs = [&[][..]; 64];
@@ -381,8 +379,7 @@ commonware_macros::stability_scope!(ALPHA {
         }
     }
 
-    /// Hashes inputs where every slice has at least len bytes (len <= 1024), hashing
-    /// the first len bytes of each slice across SIMD lanes.
+    /// Hashes the first `len` bytes of each input and writes the digests in input order.
     ///
     /// # Panics
     ///
@@ -397,7 +394,7 @@ commonware_macros::stability_scope!(ALPHA {
         hash_many_equal_single_chunk(inputs, len, outputs);
     }
 
-    /// Hashes contiguous 32-byte messages across SIMD lanes without copying.
+    /// Hashes a contiguous array of 32-byte messages in order.
     ///
     /// # Panics
     ///
@@ -406,8 +403,7 @@ commonware_macros::stability_scope!(ALPHA {
         hash_many_32(inputs, outputs);
     }
 
-    /// Hashes pairs.len() independent 64-byte messages (such as Merkle node pairs
-    /// left || right) across SIMD lanes.
+    /// Hashes each 64-byte message independently. Each message can hold a pair of Merkle children.
     ///
     /// # Panics
     ///
@@ -416,15 +412,16 @@ commonware_macros::stability_scope!(ALPHA {
         hash_pairs_64_root(pairs, outputs);
     }
 
-    /// Runs independent 64-byte iterated BLAKE3 chains in SIMD registers.
+    /// Advances each hash chain by `steps` and updates its address and value in place.
     ///
-    /// For each lane `i` and each step in `start_step..start_step + steps`, sets
-    /// `adrs[i][28..32] = step.to_be_bytes()` and replaces `vals[i]` with the first 16 bytes
-    /// of `hash(prefix || adrs[i] || vals[i])`.
+    /// Step numbers start at `start_step`. Each step writes its big-endian number to
+    /// `adrs[i][28..32]`, then replaces `vals[i]` with the first 16 bytes of
+    /// `hash(prefix || adrs[i] || vals[i])`.
     ///
     /// # Panics
     ///
-    /// Panics if adrs.len() != vals.len(), or if steps > 0 and start_step + (steps - 1) overflows u32.
+    /// Panics if `adrs` and `vals` differ in length or if the last step number exceeds `u32::MAX`,
+    /// even when both slices are empty.
     pub fn hash_chains(
         prefix: &[u8; 16],
         adrs: &mut [[u8; 32]],
@@ -552,7 +549,7 @@ commonware_macros::stability_scope!(ALPHA {
                 return self;
             }
 
-            // If a partial chunk is in progress, finish it before taking bulk SIMD subtrees.
+            // Finish the buffered chunk before hashing aligned subtrees.
             if self.chunk_state.len() > 0 {
                 let want = CHUNK_LEN - self.chunk_state.len();
                 let take = want.min(input.len());
@@ -572,7 +569,8 @@ commonware_macros::stability_scope!(ALPHA {
                 }
             }
 
-            // Bulk SIMD subtrees of up to 32 chunks (32 KiB) whenever at least 1 byte remains.
+            // Take aligned subtrees of up to 32 chunks. Reserve at least one byte for the final
+            // chunk.
             while input.len() > CHUNK_LEN {
                 let remaining_full = (input.len() - 1) / CHUNK_LEN;
                 let ctr = self.chunk_state.chunk_counter;
@@ -593,6 +591,8 @@ commonware_macros::stability_scope!(ALPHA {
                 input = &input[subtree_bytes..];
                 self.chunk_state.chunk_counter += aligned as u64;
 
+                // Each trailing zero in the subtree count closes another pair of equal-sized
+                // subtrees.
                 let rel_after = self.chunk_state.chunk_counter - self.initial_chunk_counter;
                 let mut new_cv = subtree_cv;
                 let mut shifted = rel_after >> aligned.trailing_zeros();
@@ -604,7 +604,7 @@ commonware_macros::stability_scope!(ALPHA {
                 self.push_stack(new_cv);
             }
 
-            // Remaining 1..=1024 bytes go into the active ChunkState.
+            // Keep the last chunk, even when full, until we know whether it is the root.
             if !input.is_empty() {
                 self.chunk_state.update(input);
             }
@@ -627,7 +627,7 @@ commonware_macros::stability_scope!(ALPHA {
         ///
         /// # Panics
         ///
-        /// Panics if a non-zero input offset was configured via [hazmat::HasherExt::set_input_offset].
+        /// Panics if [hazmat::HasherExt::set_input_offset] set a nonzero offset.
         #[inline]
         pub fn finalize(&self) -> Hash {
             assert_eq!(
@@ -641,7 +641,7 @@ commonware_macros::stability_scope!(ALPHA {
         ///
         /// # Panics
         ///
-        /// Panics if a non-zero input offset was configured via [hazmat::HasherExt::set_input_offset].
+        /// Panics if [hazmat::HasherExt::set_input_offset] set a nonzero offset.
         #[inline]
         pub fn finalize_xof(&self) -> OutputReader {
             assert_eq!(
@@ -736,8 +736,7 @@ commonware_macros::stability_scope!(ALPHA {
         }
     }
 
-    /// Low-level BLAKE3 Merkle subtree primitives enabling caller-driven parallel tree hashing
-    /// (for example through commonware_parallel::Strategy).
+    /// Primitives for splitting a BLAKE3 tree across workers and merging their results.
     pub mod hazmat {
         use super::*;
 
@@ -749,8 +748,10 @@ commonware_macros::stability_scope!(ALPHA {
         pub enum Mode<'a> {
             /// Standard unkeyed BLAKE3 hashing.
             Hash,
+
             /// Keyed BLAKE3 hashing.
             KeyedHash(&'a [u8; KEY_LEN]),
+
             /// Key derivation from a context string.
             DeriveKeyContext(&'a str),
         }
@@ -781,8 +782,8 @@ commonware_macros::stability_scope!(ALPHA {
         pub trait HasherExt {
             /// Sets the byte offset of this subtree within the overall message.
             ///
-            /// Non-zero offsets must be finalized with [HasherExt::finalize_non_root],
-            /// not [Hasher::finalize] or [Hasher::finalize_xof].
+            /// Use [HasherExt::finalize_non_root] at nonzero offsets. Only the subtree at offset
+            /// zero can be the root for [Hasher::finalize] or [Hasher::finalize_xof].
             ///
             /// # Panics
             ///
@@ -822,8 +823,8 @@ commonware_macros::stability_scope!(ALPHA {
             }
         }
 
-        /// Hashes a contiguous subtree starting at `input_offset` (a multiple of [CHUNK_LEN])
-        /// into a non-root [ChainingValue] in one single SIMD dispatch.
+        /// Computes the non-root [ChainingValue] for a contiguous subtree at byte position
+        /// `input_offset`.
         ///
         /// # Panics
         ///
@@ -910,12 +911,12 @@ commonware_macros::stability_scope!(ALPHA {
             for len in lengths {
                 let data = pattern(len);
                 let expected = blake3::hash(&data);
-                assert_eq!(hash(&data).as_bytes(), expected.as_bytes(), "one-shot len={len}");
+                assert_eq!(hash(&data).as_bytes(), expected.as_bytes(), "one-shot hash must match the reference for {len} bytes");
 
                 let mut h = Hasher::new();
                 h.update(&data);
                 assert_eq!(h.count(), len as u64);
-                assert_eq!(h.finalize().as_bytes(), expected.as_bytes(), "streaming len={len}");
+                assert_eq!(h.finalize().as_bytes(), expected.as_bytes(), "streaming hash must match the reference for {len} bytes");
             }
         }
 
@@ -928,7 +929,7 @@ commonware_macros::stability_scope!(ALPHA {
                 for slice in data.chunks(step) {
                     h.update(slice);
                 }
-                assert_eq!(h.finalize().as_bytes(), expected.as_bytes(), "step={step}");
+                assert_eq!(h.finalize().as_bytes(), expected.as_bytes(), "digest must be independent of update size {step}");
             }
         }
 
@@ -940,13 +941,13 @@ commonware_macros::stability_scope!(ALPHA {
                 assert_eq!(
                     keyed_hash(&key, &data).as_bytes(),
                     blake3::keyed_hash(&key, &data).as_bytes(),
-                    "keyed len={len}"
+                    "keyed hash must match the reference for {len} bytes"
                 );
                 let ctx = "commonware-cryptography-blake3 test context";
                 assert_eq!(
                     derive_key(ctx, &data),
                     blake3::derive_key(ctx, &data),
-                    "derive_key len={len}"
+                    "derived key must match the reference for {len} bytes"
                 );
 
                 let mut h = Hasher::new_keyed(&key);
@@ -978,7 +979,7 @@ commonware_macros::stability_scope!(ALPHA {
                     let mut our_buf = vec![0u8; 2500];
                     ref_r.fill(&mut ref_buf);
                     our_r.fill(&mut our_buf);
-                    assert_eq!(our_buf, ref_buf, "xof len={len} pos={pos}");
+                    assert_eq!(our_buf, ref_buf, "output must match the reference for {len} bytes at position {pos}");
                 }
             }
         }
@@ -1018,14 +1019,14 @@ commonware_macros::stability_scope!(ALPHA {
             let merged = merge_subtrees_root(&left_cv, &right_cv, Mode::Hash);
             assert_eq!(merged.as_bytes(), blake3::hash(&data).as_bytes());
 
-            // Direct single-dispatch subtree helper matches streaming HasherExt.
+            // Hashing a contiguous subtree must agree with streaming its parts.
             assert_eq!(hash_subtree_non_root(&data[..split], 0, Mode::Hash), left_cv);
             assert_eq!(
                 hash_subtree_non_root(&data[split..], split as u64, Mode::Hash),
                 right_cv
             );
 
-            // Keyed and derive-key subtree modes match reference blake3.
+            // Compare both keyed modes with the reference implementation.
             let key = [0x33u8; 32];
             let k_left = hash_subtree_non_root(&data[..split], 0, Mode::KeyedHash(&key));
             let k_right =
@@ -1047,7 +1048,7 @@ commonware_macros::stability_scope!(ALPHA {
                 &blake3::derive_key(ctx, &data)
             );
 
-            // High input_offset aligned to 4 chunks near 2^32 and above 2^32 matches reference.
+            // Exercise the high half of the chunk counter around the 32-bit boundary.
             use blake3::hazmat::HasherExt as _;
             for hi_chunks in [(1u64 << 32) - 4, 1u64 << 32] {
                 let hi_offset = hi_chunks * (CHUNK_LEN as u64);
@@ -1091,10 +1092,11 @@ commonware_macros::stability_scope!(ALPHA {
                 let mut outs = vec![[0u8; 32]; msgs.len()];
                 hash_many(&msgs, &mut outs);
                 for (m, o) in msgs.iter().zip(&outs) {
-                    assert_eq!(o, blake3::hash(m).as_bytes(), "hash_many len={len}");
+                    assert_eq!(o, blake3::hash(m).as_bytes(), "batched hash must match the reference for {len} bytes");
                 }
             }
-            // Mixed-length batch exercising early breaks out of 64-byte and 4 KiB fast paths.
+
+            // A change in length ends a run of 64-byte or 4 KiB messages.
             let mixed: Vec<Vec<u8>> = [64, 64, 4096, 4096, 4096, 32, 64, 4096, 17, 64, 64, 64, 64, 64, 64, 64, 64, 5]
                 .into_iter()
                 .enumerate()
@@ -1103,7 +1105,7 @@ commonware_macros::stability_scope!(ALPHA {
             let mut mixed_outs = vec![[0u8; 32]; mixed.len()];
             hash_many(&mixed, &mut mixed_outs);
             for (m, o) in mixed.iter().zip(&mixed_outs) {
-                assert_eq!(o, blake3::hash(m).as_bytes(), "hash_many mixed");
+                assert_eq!(o, blake3::hash(m).as_bytes(), "mixed lengths must preserve digest order");
             }
 
             let pairs: Vec<[u8; 64]> = (0..67)
@@ -1124,7 +1126,8 @@ commonware_macros::stability_scope!(ALPHA {
                 assert_eq!(o, blake3::hash(p).as_bytes());
             }
 
-            // hash_pair_parts: BMT 64 B, MMR 72 B, asymmetric short, boundary, and multi-chunk.
+            // Cover matching and mismatched block counts, including 64-byte and 72-byte Merkle
+            // nodes.
             let p4 = [0x11u8; 4];
             let p8_a = [0x22u8; 8];
             let p8_b = [0x33u8; 8];
@@ -1151,7 +1154,8 @@ commonware_macros::stability_scope!(ALPHA {
                 assert_eq!(got_r.as_bytes(), blake3::hash(&r_flat).as_bytes());
             }
 
-            // Edge cases: empty inputs, steps == 0, and start_step == u32::MAX with steps == 1.
+            // A single step can use the final counter value. Empty inputs and zero steps leave
+            // values alone.
             hash_many::<&[u8]>(&[], &mut []);
             hash_many_packed_32(&[], &mut []);
             hash_pairs(&[], &mut []);
@@ -1324,7 +1328,7 @@ commonware_macros::stability_scope!(ALPHA {
             ref_reader.fill(&mut expected);
             assert_eq!(got, expected);
 
-            // A subsequent read continues past the boundary instead of replaying the final block.
+            // The next read must continue past the byte position limit without repeating a block.
             let mut got_next = [0u8; 64];
             reader.fill(&mut got_next);
             let mut expected_next = [0u8; 64];

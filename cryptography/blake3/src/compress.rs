@@ -1,9 +1,8 @@
-//! Scalar and 128-bit row-wise SIMD single-block / single-chunk BLAKE3 compression.
-//!
-//! All routines operate through `commonware-simd`.
+//! Scalar and row-wise SIMD compression for individual BLAKE3 blocks and chunks.
 
 use commonware_simd::{ArmV9, Neon, Operation, Simd};
 
+/// Initial chaining value for unkeyed hashing and context key derivation.
 pub(crate) const IV: [u32; 8] = [
     0x6A09_E667,
     0xBB67_AE85,
@@ -15,12 +14,25 @@ pub(crate) const IV: [u32; 8] = [
     0x5BE0_CD19,
 ];
 
+/// Marks the first block of a chunk.
 pub(crate) const CHUNK_START: u32 = 1 << 0;
+
+/// Marks the last block of a chunk.
 pub(crate) const CHUNK_END: u32 = 1 << 1;
+
+/// Identifies a block made from two child chaining values.
 pub(crate) const PARENT: u32 = 1 << 2;
+
+/// Marks a compression that produces root output bytes.
 pub(crate) const ROOT: u32 = 1 << 3;
+
+/// Selects keyed hashing.
 pub(crate) const KEYED_HASH: u32 = 1 << 4;
+
+/// Selects the context string stage of key derivation.
 pub(crate) const DERIVE_KEY_CONTEXT: u32 = 1 << 5;
+
+/// Selects the key material stage of key derivation.
 pub(crate) const DERIVE_KEY_MATERIAL: u32 = 1 << 6;
 
 /// Statically unrolls all 7 BLAKE3 rounds with compile-time message word indices.
@@ -266,8 +278,7 @@ pub(crate) fn compress_cv_scalar_32b(
     ]
 }
 
-/// Single-chunk (<= 1024 B) scalar GPR compression, fastest single-chunk path on AArch64
-/// where 1-cycle integer ADD/EOR/ROR beats 128-bit vector latency for a single serial chain.
+/// Compresses up to one chunk (1024 bytes) with scalar integer operations.
 #[inline(always)]
 pub(crate) fn hash_single_chunk_scalar(
     key: &[u32; 8],
@@ -610,7 +621,7 @@ pub(crate) fn compress_2_interleaved_u32x4_neon<S: Neon>(
     )
 }
 
-/// Compresses two independent 64-byte blocks as interleaved 128-bit ArmV9 SVE2 XAR streams.
+/// Interleaves two independent 64-byte blocks with Armv9 SVE2 XAR.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compress_2_interleaved_u32x4_arm_v9<S: ArmV9>(
@@ -787,10 +798,8 @@ pub(crate) fn compress_xof_u32x4_arm_v9<S: ArmV9>(
     simd.u32x4_store_le(simd.u32x4_xor(r3, cv1), &mut out[48..64]);
 }
 
-/// One-shot single-chunk (input.len() <= 1024) compression.
-///
-/// Uses zero-copy 128-bit U32x4 row-wise SIMD on x86-64 (avoiding stack copies and 4 KiB
-/// store-forwarding aliasing on 32B/64B inputs), and integer GPR scalar compression on AArch64.
+/// Hashes one chunk of up to 1024 bytes. The x86 path works on rows of four words. Arm uses scalar
+/// arithmetic for the serial chain of blocks.
 pub(crate) struct HashSingleChunkOp<'a> {
     pub key: &'a [u32; 8],
     pub input: &'a [u8],
@@ -939,9 +948,7 @@ impl<S: Simd> Operation<S> for HashSingleChunkOp<'_> {
     }
 }
 
-/// Specialized multi-block aligned single-chunk root hash (2..=16 full 64-byte blocks,
-/// key == IV, counter == 0, flags == 0, is_root == true) with zero tail-padding buffers
-/// and zero memcpy/memset calls.
+/// Hashes an unkeyed root chunk of 2 to 16 full blocks. No block needs padding.
 pub(crate) struct HashSingleChunkBlocksRootOp<'a> {
     pub blocks: &'a [[u8; 64]],
 }
@@ -955,8 +962,9 @@ impl<S: Simd> Operation<S> for HashSingleChunkBlocksRootOp<'_> {
         let mut cv0 = iv0;
         let mut cv1 = simd.u32x4_load(&IV[4..8]);
         let last = self.blocks.len() - 1;
-        // Keep the first six rounds in a compact single-branch rolled loop so the block body
-        // stays op-cache-resident instead of unrolling all seven rounds.
+
+        // Keep the loop body small by sharing it across the first six rounds. The last round can
+        // skip the message permutation.
         let six = core::hint::black_box(6usize).max(1);
         for (idx, blk) in self.blocks.iter().enumerate() {
             let bf = if idx == 0 { CHUNK_START } else { 0 }
@@ -998,8 +1006,7 @@ impl<S: Simd> Operation<S> for HashSingleChunkBlocksRootOp<'_> {
     }
 }
 
-/// Specialized single-chunk root hash (key == IV, counter == 0, flags == 0, is_root == true)
-/// so LLVM constant-folds IV[0..4] + IV[4..8] and eliminates key/counter/flag branches.
+/// Hashes a single unkeyed root chunk with the initial chaining value and counter fixed.
 pub(crate) struct HashSingleChunkRootOp<'a> {
     pub input: &'a [u8],
 }
@@ -1068,8 +1075,7 @@ impl<S: Simd> Operation<S> for CompressBlockOp<'_> {
     }
 }
 
-/// Compresses a single 64-byte root block (key == IV, counter == 0, len == 64) with
-/// compile-time constant folding and zero length branches.
+/// Hashes one full 64-byte block as an unkeyed root.
 pub(crate) struct CompressBlock64RootOp<'a> {
     pub block: &'a [u8; 64],
 }
@@ -1112,7 +1118,7 @@ impl<S: Simd> Operation<S> for CompressBlock64RootOp<'_> {
     }
 }
 
-/// Compresses two 32-byte slices directly into a standard root hash without copying to a stack block.
+/// Hashes the concatenation of two 32-byte slices as an unkeyed root.
 pub(crate) struct CompressPairRootOp<'a> {
     pub left: &'a [u8; 32],
     pub right: &'a [u8; 32],
@@ -1166,8 +1172,7 @@ impl<S: Simd> Operation<S> for CompressPairRootOp<'_> {
     }
 }
 
-/// Compresses a two-block (65..=128 byte) standard unkeyed root message (such as a 72-byte
-/// MMR internal node) in one dispatch without loop overhead.
+/// Hashes an unkeyed root of 65 to 128 bytes in one dispatch.
 pub(crate) struct CompressRoot2BlocksOp<'a> {
     pub block0: &'a [u8; 64],
     pub block1: &'a [u8; 64],
@@ -1241,7 +1246,7 @@ mod tests {
             assert_eq!(got, *blake3::hash(&blk[..block_len as usize]).as_bytes());
         }
 
-        // CompressBlock64RootOp
+        // A full block needs no padding.
         struct RunBlock64([u8; 64]);
         impl<S: Simd> Operation<S> for &RunBlock64 {
             type Output = [u8; 32];
@@ -1254,7 +1259,7 @@ mod tests {
             *blake3::hash(&block0).as_bytes()
         );
 
-        // CompressRoot2BlocksOp
+        // Vary the length of the second block independently of the first.
         struct RunTwoBlock([u8; 64], [u8; 64], u32);
         impl<S: Simd> Operation<S> for &RunTwoBlock {
             type Output = [u8; 32];
@@ -1274,7 +1279,7 @@ mod tests {
             *blake3::hash(&msg72).as_bytes()
         );
 
-        // CompressPairRootOp
+        // Two contiguous digests form one root block.
         let left: [u8; 32] = block0[..32].try_into().unwrap();
         let right: [u8; 32] = block0[32..64].try_into().unwrap();
         struct RunPair([u8; 32], [u8; 32]);
@@ -1292,7 +1297,7 @@ mod tests {
             *blake3::hash(&block0).as_bytes()
         );
 
-        // HashSingleChunkOp & HashSingleChunkRootOp
+        // The general and unkeyed root paths must agree on a single chunk.
         let mut buf = [0u8; 1024];
         for (i, byte) in buf.iter_mut().enumerate() {
             *byte = (i.wrapping_mul(29) ^ 0x5a) as u8;
@@ -1330,7 +1335,7 @@ mod tests {
             );
         }
 
-        // HashSingleChunkBlocksRootOp
+        // Exercise full-block roots up to the chunk limit.
         let blocks: [[u8; 64]; 16] =
             core::array::from_fn(|b| core::array::from_fn(|i| ((b * 64 + i) * 31 + 7) as u8));
         for n_blocks in [2usize, 4, 16] {

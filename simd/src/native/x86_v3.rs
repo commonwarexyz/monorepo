@@ -27,14 +27,20 @@ static ROTR8_128: Align16 = Align16([1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 1
 
 static ROTR16_128: Align16 = Align16([2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13]);
 
+/// Shuffles bytes independently in each 128-bit half.
+///
+/// # Safety
+///
+/// The CPU must support AVX2 and `mask` must point to 32 readable, initialized bytes.
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn vpshufb_256_mem(value: __m256i, mask: *const u8) -> __m256i {
     let out: __m256i;
-    // Emit 3-address vpshufb directly against the aligned static mask so LLVM neither
-    // distributes byte-rotates across XORs nor lowers rot16 into vpshuflw + vpshufhw,
-    // while keeping freedom to reuse `value` or pick a fresh destination register.
-    // SAFETY: Caller established AVX2 and `mask` points to 32-byte-aligned static bytes.
+
+    // A memory operand keeps the rotation in one shuffle without reserving a register for the mask.
+    // The destination can reuse the input register.
+    // SAFETY: The caller provides AVX2 and a readable 32-byte mask. The instruction reads the input
+    // before writing the destination.
     unsafe {
         asm!(
             "vpshufb {out}, {v}, ymmword ptr [{mask}]",
@@ -47,11 +53,15 @@ unsafe fn vpshufb_256_mem(value: __m256i, mask: *const u8) -> __m256i {
     out
 }
 
+/// Rotates each 32-bit lane using one scratch register.
+///
+/// # Safety
+///
+/// The CPU must support AVX2.
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn rotr_256_shift<const K: i32, const REV: i32>(mut value: __m256i) -> __m256i {
-    // Rotate in-place using a single scratch YMM so LLVM does not overlap shift pairs
-    // across independent lanes and trigger register spills under 16-YMM pressure.
+    // Keep the complementary shifts together so only one temporary is live per rotation.
     // SAFETY: Caller established AVX2 support and 0 < K < 32, REV = 32 - K.
     unsafe {
         asm!(
@@ -68,11 +78,18 @@ unsafe fn rotr_256_shift<const K: i32, const REV: i32>(mut value: __m256i) -> __
     value
 }
 
+/// Shuffles one 128-bit group using a mask in memory.
+///
+/// # Safety
+///
+/// The CPU must support AVX2 and `mask` must point to 16 readable, initialized bytes.
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn vpshufb_128_mem(value: __m128i, mask: *const u8) -> __m128i {
     let out: __m128i;
-    // SAFETY: Caller established AVX2 and `mask` points to 16-byte-aligned static bytes.
+
+    // SAFETY: The caller provides AVX2 and a readable 16-byte mask. The instruction reads the input
+    // before writing the destination.
     unsafe {
         asm!(
             "vpshufb {out}, {v}, xmmword ptr [{mask}]",
@@ -109,6 +126,11 @@ impl NativeX86V3 {
         supported.then_some(Self(()))
     }
 
+    /// Runs the portable operation with the instructions enabled by this token.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX2 and PCLMULQDQ.
     #[inline]
     #[target_feature(enable = "avx2,pclmulqdq")]
     unsafe fn execute_portable<O: Operation<Self>>(self, operation: O) -> O::Output {
@@ -198,7 +220,8 @@ impl Simd for NativeX86V3 {
     #[inline]
     fn u32x4_rotate_right<const N: u32>(self, value: __m128i) -> __m128i {
         assert!(N < 32);
-        // SAFETY: Token construction established AVX2 (and SSE4.1).
+
+        // SAFETY: The token establishes AVX2 and SSSE3. Both shuffle masks are 16-byte statics.
         unsafe {
             match N {
                 8 => vpshufb_128_mem(value, ROTR8_128.0.as_ptr()),
@@ -706,7 +729,8 @@ impl Simd for NativeX86V3 {
         assert!(N < 32);
         macro_rules! rot_imm {
             ($($k:literal => $rev:literal),* $(,)?) => {
-                // SAFETY: Token construction established AVX2 support.
+                // SAFETY: The token establishes AVX2. Each mask is a 32-byte static and every shift
+                // pair is complementary.
                 unsafe {
                     match N {
                         0 => value,
