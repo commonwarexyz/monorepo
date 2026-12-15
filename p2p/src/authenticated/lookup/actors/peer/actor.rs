@@ -198,7 +198,7 @@ mod tests {
         mocks, telemetry::metrics::MetricsExt as _,
     };
     use commonware_stream::{SakeCups, SakeCupsSuite, Upgrader as _, cups, sake, utils::Timeout};
-    use commonware_utils::{NZDuration, NZUsize};
+    use commonware_utils::{NZDuration, NZU32, NZUsize};
     use std::{
         num::NonZeroU32,
         sync::{
@@ -693,8 +693,7 @@ mod tests {
                             remote_sink,
                         )
                         .await
-                        .map(|(peer, suite, _, sender, receiver)| (peer, suite, sender, receiver))
-                        .map(|(_, _, sender, receiver)| (sender, receiver))
+                        .map(|(_, _, _, sender, receiver)| (sender, receiver))
                 }
             });
             let (mut local_sender, _local_receiver) = local_handshake
@@ -726,11 +725,8 @@ mod tests {
             let (peer_actor, _mailbox, _relay) =
                 Actor::<deterministic::Context, PublicKey>::new(context.child("actor"), cfg);
             let mut channels = create_channels(context.child("channels"));
-            let (_sender, mut receiver) = channels.register(
-                0,
-                Quota::per_second(NonZeroU32::new(1).unwrap()),
-                context.child("channel"),
-            );
+            let (_sender, mut receiver) =
+                channels.register(0, Quota::per_second(NZU32!(1)), context.child("channel"));
             let peer = local_pk.clone();
             let _handle = context
                 .child("peer")
