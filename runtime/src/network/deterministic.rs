@@ -362,7 +362,7 @@ struct FabricRuntime {
 
 /// Mutable state shared across all hosts and `Oracle` handles in one runtime run.
 struct FabricInner {
-    /// Monotonic counter for listener, connection, pipe, and timer waiter IDs.
+    /// Monotonic counter for network resources and notification batches.
     next_id: u64,
     /// Optional connect timeout for `Network::dial`.
     connect_timeout: Option<Duration>,
@@ -397,6 +397,8 @@ struct FabricInner {
     io_deadlines: BTreeMap<u64, IoDeadlineWaiter>,
     /// Pending `Network::dial` attempts keyed by unique waiter ID.
     pending_dials: BTreeMap<u64, PendingDial>,
+    /// A worker claims one callback at a time. The clock can take the rest of each batch.
+    notifying: BTreeMap<u64, std::vec::IntoIter<Waker>>,
     /// Cumulative network activity counters.
     stats: Statistics,
 }
@@ -422,6 +424,7 @@ impl Default for FabricInner {
             deadlines: BTreeSet::new(),
             io_deadlines: BTreeMap::new(),
             pending_dials: BTreeMap::new(),
+            notifying: BTreeMap::new(),
             stats: Statistics::default(),
         }
     }
@@ -839,33 +842,62 @@ impl Fabric {
         }
     }
 
-    /// The executor owns every wake due when the clock moves. A worker cannot
-    /// take one and pause before notifying the task that lets the run proceed.
+    /// Collect due events and any notifications still waiting behind a worker callback.
+    /// An idle executor must dispatch those notifications before skipping time.
     ///
     /// ```text
-    ///   lock -> choose time -> publish -> collect due wakes -> unlock -> wake
+    /// worker     publish X, Y -> claim X -> wake X ...
+    /// executor                                claim Y -> wake Y -> check ready tasks
     /// ```
     pub(crate) fn advance_time(
         &self,
         advance: impl FnOnce(Option<SystemTime>) -> Result<SystemTime, &'static str>,
     ) -> Result<SystemTime, &'static str> {
-        self.change(|inner, wakers| {
-            let next = inner.next_event();
-            let now = advance(next)?;
-            if next.is_some_and(|at| at <= now) {
-                inner.drive(now, wakers);
-            }
-            Ok(now)
-        })
-    }
+        // Keep the schedule and unclaimed callbacks stable through the clock decision.
+        let mut inner = self.inner.lock();
+        let next = if inner.notifying.is_empty() {
+            inner.next_event()
+        } else {
+            Some(inner.now())
+        };
+        let now = advance(next)?;
 
-    /// A wake can issue another command, so finish the change before notifying anyone.
-    fn change<T>(&self, apply: impl FnOnce(&mut FabricInner, &mut Vec<Waker>) -> T) -> T {
+        // Only the executor dispatches the events made due by this clock step.
+        let pending = mem::take(&mut inner.notifying);
         let mut wakers = Vec::new();
-        let result = apply(&mut self.inner.lock(), &mut wakers);
-        for waker in wakers {
+        if next.is_some_and(|at| at <= now) {
+            inner.drive(now, &mut wakers);
+        }
+        drop(inner);
+        for waker in pending.into_values().flatten().chain(wakers) {
             waker.wake();
         }
+        Ok(now)
+    }
+
+    /// Publish a change and its notifications together. Callbacks can reenter the fabric.
+    fn change<T>(&self, apply: impl FnOnce(&mut FabricInner, &mut Vec<Waker>) -> T) -> T {
+        // A single wake has no sibling to strand. Standalone sockets have no virtual clock.
+        let mut wakers = Vec::new();
+        let mut inner = self.inner.lock();
+        let result = apply(&mut inner, &mut wakers);
+        if wakers.len() <= 1 || inner.runtime.is_none() {
+            drop(inner);
+            for waker in wakers {
+                waker.wake();
+            }
+            return result;
+        }
+
+        // Keep batches separate so a reentrant command never runs its caller's callbacks.
+        let id = inner.next_id();
+        inner.notifying.insert(id, wakers.into_iter());
+        while let Some(waker) = inner.notifying.get_mut(&id).and_then(Iterator::next) {
+            drop(inner);
+            waker.wake();
+            inner = self.inner.lock();
+        }
+        inner.notifying.remove(&id);
         result
     }
 
@@ -881,6 +913,9 @@ impl Fabric {
         };
 
         // Listeners and wakers may reenter the fabric from their destructors.
+        for waker in retired.notifying.into_values().flatten() {
+            waker.wake();
+        }
         drop(retired.listeners);
         for pipe in retired.pipes.into_values() {
             if let Some(waker) = pipe.send_waker.notification() {
@@ -916,23 +951,18 @@ impl Fabric {
     /// Tears down listeners, pipes, pending dials, and ephemeral ports owned by any revoked
     /// incarnation on `ip`.
     pub(crate) fn revoke_host(&self, ip: IpAddr) {
-        let mut wakers = Vec::new();
         let mut dropped_listeners = Vec::new();
         let mut dropped_pipes = Vec::new();
-        {
-            let mut inner = self.inner.lock();
+        self.change(|inner, wakers| {
+            // Claim accept notifications before dropping listeners and their queued sockets.
+            for (_, mut entry) in inner.listeners.extract_if(.., |addr, _| addr.ip() == ip) {
+                wakers.extend(entry.accept_waker.take());
+                dropped_listeners.push(entry);
+            }
 
             // A crash cuts both directions and discards the buffers at both ends.
             let now = inner.now();
-            inner.cut_links_where(now, |_, from, to| from == ip || to == ip, &mut wakers);
-
-            // Listener destruction may wake acceptors, so detach under the fabric lock.
-            dropped_listeners.extend(
-                inner
-                    .listeners
-                    .extract_if(.., |addr, _| addr.ip() == ip)
-                    .map(|(_, entry)| entry),
-            );
+            inner.cut_links_where(now, |_, from, to| from == ip || to == ip, wakers);
 
             // The dialer can release its port before the listener drains its last bytes.
             // Find every surviving pipe by endpoint, including pipes already cut.
@@ -942,10 +972,7 @@ impl Fabric {
                     .extract_if(.., |_, p| p.from == ip || p.to == ip)
                     .map(|(_, p)| p),
             );
-        }
+        });
         drop((dropped_listeners, dropped_pipes));
-        for waker in wakers {
-            waker.wake();
-        }
     }
 }
