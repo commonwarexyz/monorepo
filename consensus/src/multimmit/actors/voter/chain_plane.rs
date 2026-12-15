@@ -49,6 +49,7 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, Histogram, HistogramExt as _},
 };
 use commonware_utils::{channel::oneshot, futures::Pool};
+use futures::FutureExt as _;
 use std::{
     collections::{BTreeMap, VecDeque},
     num::NonZeroUsize,
@@ -504,8 +505,17 @@ where
                 .eligibility
                 .observe::<H>(id, observation, block, custodied),
             ChainPlaneCommand::Validator(ValidatorCommand::AnchorAdvanced(anchor)) => {
-                for id in self.eligibility.advance_anchor(anchor) {
+                let settled = self.eligibility.advance_anchor(anchor);
+                if settled.is_empty() {
+                    return;
+                }
+                for id in settled {
                     cancels.remove(&id);
+                }
+                // Reap the cancelled validations now: the command-first select would leave them
+                // in the pool, beyond `validation_items`, for as long as commands keep arriving.
+                while let Some(done) = verifies.next_completed().now_or_never() {
+                    self.handle_verified(done, cancels);
                 }
             }
             ChainPlaneCommand::Validator(ValidatorCommand::Chosen(choices)) => {
@@ -625,7 +635,6 @@ mod tests {
         telemetry::metrics::{MetricsExt as _, histogram},
     };
     use commonware_utils::TestRng;
-    use futures::FutureExt as _;
     use rand::TryRng as _;
     use std::{
         future::pending,
@@ -1072,11 +1081,8 @@ mod tests {
         });
     }
 
-    // Settling a block cancels its validation, and the cancelled future should leave the pool
-    // so it stays within `validation_items`. It instead stays until the pool is polled, which a
-    // run of ready commands defers.
     #[test]
-    fn a_ready_command_run_retains_cancelled_validation_futures() {
+    fn a_ready_command_run_keeps_validation_futures_bounded() {
         deterministic::Runner::default().start(|context| async move {
             let (mut plane, _commands) = running(&context, MockApplication::new(), anchor_at(0));
             let mut verifies = Pool::default();
@@ -1090,7 +1096,7 @@ mod tests {
                 plane.dispatch(&mut verifies, &mut cancels);
             }
             assert!(cancels.is_empty());
-            assert_eq!(verifies.len(), 16);
+            assert!(verifies.len() <= plane.config.validation_items);
         });
     }
 }
