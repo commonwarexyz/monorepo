@@ -659,6 +659,10 @@ pub(crate) enum Finished<D: Digest> {
 pub(crate) struct Proofs<E: Context, S: Scheme, D: Digest> {
     index: Index<D>,
     log: PartLog<E, S, D>,
+    /// First verified close, including while queued or missing history. All
+    /// closing leaders share the same final history, so no later floor can
+    /// prune it: an earlier floor keeps newer views, a closing floor keeps its base.
+    closing: Option<CertificateId<D>>,
     /// Parts waiting for the log, with their rows.
     queued: Vec<(Row<D>, Part<S, D>)>,
     /// Keys of records and L-QCs queued or being appended.
@@ -689,6 +693,7 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
         )
         .await?;
         let mut index = Index::new(base);
+        let mut closing = None;
         // Records are indexed before L-QCs and cut entries only for clarity; nothing depends on
         // the order. Parents may follow children in the log (walks store newest first).
         for (position, row) in rows {
@@ -696,6 +701,11 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
                 .map_err(|_| Error::Inconsistent("stored history forks"))?;
             if indexed.is_none() {
                 log.release(position);
+            } else if closing.is_none()
+                && row.kind == Kind::Lqc
+                && config.codec.closing(View::new(row.number))
+            {
+                closing = Some(CertificateId::new(row.key));
             }
         }
         let floor_view = floor
@@ -708,6 +718,7 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
         Ok(Self {
             index,
             log,
+            closing,
             queued: Vec::new(),
             pending: HashSet::new(),
             pending_cuts: HashSet::new(),
@@ -717,6 +728,11 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
     /// Returns the index of stored parts.
     pub(crate) const fn index(&self) -> &Index<D> {
         &self.index
+    }
+
+    /// Returns a closing proof ID as soon as its write is queued.
+    pub(crate) const fn closing(&self) -> Option<CertificateId<D>> {
+        self.closing
     }
 
     /// Returns whether the part at `stored` is durable.
@@ -748,6 +764,9 @@ impl<E: Context, S: Scheme, D: Digest> Proofs<E, S, D> {
             return false;
         }
         let leader = proof.lqc().leader();
+        if leader.frozen().is_some() {
+            self.closing.get_or_insert(id);
+        }
         let row = Row::new(Kind::Lqc, id.get(), leader.history(), leader.view().get());
         self.enqueue(id.get(), row, Part::lqc(proof));
         true

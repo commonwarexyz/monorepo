@@ -10,7 +10,7 @@ use crate::{
     Reporter,
     multimmit::{
         scheme::Scheme,
-        types::{Activity, BlockRef, Body, CertificateId, Lqc},
+        types::{Activity, BlockRef, Body, CertificateId, FinalityFact, Lqc, LqcProof},
     },
 };
 use commonware_actor::Feedback;
@@ -127,6 +127,25 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
     /// commitment still identifies the original producer's block.
     pub async fn put_block(&self, block: impl Into<Block<H, B>>) -> Result<(), Error> {
         self.stage_block(block).await?.wait().await
+    }
+
+    /// Wait for any verified closing L-QC of this finite epoch. Prefer a durable
+    /// local proof and ask peers for their newest proof if the live close was missed.
+    /// Dropping the future withdraws this caller's demand.
+    ///
+    /// A closing L-QC supplies a candidate. Only a successor L-QC selects one.
+    pub async fn fetch_closing(&self) -> Result<Arc<Lqc<S, H::Digest>>, Error> {
+        let id = self.request(|reply| Message::Closing { reply }).await?;
+        self.fetch_certificate(id).await
+    }
+
+    pub(super) async fn retain_closing(
+        &self,
+        proof: LqcProof<S, H::Digest>,
+        fact: FinalityFact<H::Digest>,
+    ) -> Result<(), Error> {
+        self.request_waiting(|reply| Message::RetainClosing { proof, fact, reply })
+            .await
     }
 
     /// Returns the retained L-QC with exactly `id`, without asking peers.

@@ -146,7 +146,7 @@ fn certified_report<S: Fixture>(cert: &DaCertificate<S, D>, suffix: &[Header]) -
     report::<S>(ReportBase::Certified(cert.clone()), suffix)
 }
 
-fn empty_report<S: Fixture>(c: &Committee<S>) -> Bytes {
+pub(crate) fn empty_report<S: Fixture>(c: &Committee<S>) -> Bytes {
     let chains = c
         .codec()
         .chain_ids()
@@ -181,7 +181,11 @@ fn vote_body<S: Fixture>(
     body
 }
 
-fn quorum<S: Fixture>(c: &Committee<S>, leader: LeaderBlock<S, D>, reports: &[Bytes]) -> Lqc<S, D> {
+pub(crate) fn quorum<S: Fixture>(
+    c: &Committee<S>,
+    leader: LeaderBlock<S, D>,
+    reports: &[Bytes],
+) -> Lqc<S, D> {
     let subject = DigestedLeader::new::<Sha256>(&leader);
     let votes = c
         .signers

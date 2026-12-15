@@ -115,7 +115,7 @@ pub(super) enum Verify<D: commonware_cryptography::Digest> {
     /// A proof answering a `Proofs` request, with its leader's history record and the verdict
     /// on the peer's response.
     Proof {
-        after: D,
+        after: Option<D>,
         record: Arc<TipRecord<D>>,
         verdict: oneshot::Sender<Outcome>,
     },
@@ -307,6 +307,10 @@ where
     install: Option<floor::Install<S, H::Digest>>,
     /// Floor and prune requests waiting for answers.
     floor_waiters: Vec<floor::Waiter<S, H::Digest>>,
+    /// All bootstrap callers want the same thing: any durable closing L-QC.
+    closing_waiters: Waiters<(), CertificateId<H::Digest>>,
+    /// Acknowledgements for exact closing proofs awaiting sync.
+    closing_sync: Waiters<CertificateId<H::Digest>, ()>,
     /// Certificate requests waiting for answers.
     certificate_waiters: CertificateWaiters<S, H::Digest>,
     /// Progress subscriptions waiting for progress to differ from theirs.
@@ -427,6 +431,8 @@ where
             writing: None,
             install: None,
             floor_waiters: Vec::new(),
+            closing_waiters: Waiters::new(limits.mailbox_size.get()),
+            closing_sync: Waiters::new(limits.mailbox_size.get()),
             certificate_waiters: Waiters::new(limits.mailbox_size.get()),
             progress_waiters: Vec::new(),
             limits,
@@ -580,6 +586,8 @@ where
             self.waiting.counts(),
             self.subscribers.counts(),
             self.certificate_waiters.counts(),
+            self.closing_waiters.counts(),
+            self.closing_sync.counts(),
         ];
         let capacity = limits.mailbox_size.get().saturating_mul(classes.len());
         let keys = classes.iter().map(|(keys, _)| keys).sum::<usize>();
