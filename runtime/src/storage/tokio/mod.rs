@@ -1,28 +1,29 @@
 use super::{
-    Layout, Pending, create_header, hold::Hold, open_partition_dir, resolve_header, sync_dir,
-    sync_open_dir,
+    Layout, Pending, create_header,
+    directory::{Queues, Turn},
+    hold::Hold,
+    open_partition_dir, resolve_header, sync_dir, sync_open_dir,
 };
 use crate::{BlobVersion, Error, Removal};
 use commonware_formatting::hex;
-use commonware_utils::{
-    channel::oneshot,
-    sync::{AsyncMutex, Mutex, OwnedAsyncMutexGuard},
-};
+use commonware_utils::channel::oneshot;
+#[cfg(any(test, not(target_os = "linux")))]
+use commonware_utils::sync::Mutex;
 #[cfg(not(target_os = "linux"))]
 use std::collections::HashSet;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     fs,
-    future::Future as _,
     io::{self, ErrorKind},
     ops::RangeInclusive,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
-    task::{Context, Poll, Waker},
+    sync::Arc,
 };
 #[cfg(test)]
 use std::{sync::mpsc, thread};
+#[cfg(test)]
+use {super::directory::Queue, commonware_utils::sync::AsyncMutex};
 
 mod blob;
 
@@ -101,35 +102,6 @@ pub struct Storage {
     pending: Arc<Pending>,
 }
 
-/// The exclusive use of one partition's directory, held by the operation at the head of the
-/// partition's queue until it has finished.
-type Turn = OwnedAsyncMutexGuard<Queue>;
-
-/// One partition's queue of directory operations, which serves them in the order they joined.
-///
-/// It lives while an operation waits or runs on the partition and retires its entry in
-/// [Partitions::queues] with the last of them.
-struct Queue {
-    /// The partition's key in [Partitions::queues].
-    partition: String,
-    /// The registry holding this queue's entry.
-    partitions: Arc<Partitions>,
-}
-
-impl Drop for Queue {
-    fn drop(&mut self) {
-        // An operation that joined the partition after this queue emptied has replaced the
-        // entry with a live one, which stays.
-        let mut queues = self.partitions.queues.lock();
-        if queues
-            .get(&self.partition)
-            .is_some_and(|queue| queue.strong_count() == 0)
-        {
-            queues.remove(&self.partition);
-        }
-    }
-}
-
 /// The blobs a removal batch has unlinked and still holds open.
 ///
 /// Closing an unlinked blob can free its blocks, which takes time, so the batch chooses where
@@ -160,7 +132,7 @@ struct Partitions {
     /// The queue of each partition with a waiting or running directory operation. A removal
     /// batch joins every queue it needs under one acquisition of this lock, so any two batches
     /// take the same relative order in every partition they share and cannot deadlock.
-    queues: Mutex<HashMap<String, Weak<AsyncMutex<Queue>>>>,
+    queues: Arc<Queues>,
     /// Partitions whose inherited directory changes are durable. Only the operation holding a
     /// partition's [Turn] reads or changes its entry. Removal retires the entry before
     /// unlinking, and a blob removal restores it once the partition directory is synced.
@@ -174,24 +146,6 @@ struct Partitions {
 }
 
 impl Partitions {
-    /// Return `partition`'s queue from `queues`, starting one if no operation waits or runs on
-    /// the partition.
-    fn queue(
-        self: &Arc<Self>,
-        queues: &mut HashMap<String, Weak<AsyncMutex<Queue>>>,
-        partition: &str,
-    ) -> Arc<AsyncMutex<Queue>> {
-        if let Some(queue) = queues.get(partition).and_then(Weak::upgrade) {
-            return queue;
-        }
-        let queue = Arc::new(AsyncMutex::new(Queue {
-            partition: partition.to_string(),
-            partitions: self.clone(),
-        }));
-        queues.insert(partition.to_string(), Arc::downgrade(&queue));
-        queue
-    }
-
     /// Makes storage root entry changes durable, with test hooks to pause or fail
     /// before the filesystem sync.
     fn sync_root(&self, root: &Path) -> Result<(), Error> {
@@ -321,8 +275,7 @@ impl Storage {
     /// Return `partition`'s queue, starting one if no operation waits or runs on the partition.
     #[cfg(test)]
     fn queue(&self, partition: &str) -> Arc<AsyncMutex<Queue>> {
-        self.partitions
-            .queue(&mut self.partitions.queues.lock(), partition)
+        self.partitions.queues.queue(partition)
     }
 
     /// Pause the next blob removal after it has delivered its result and released its turns,
@@ -362,16 +315,7 @@ impl Storage {
     /// turns may still be closing the blobs it unlinked. The runtime joins the blocking thread
     /// doing so when it is dropped.
     pub(crate) async fn drain(&self) {
-        let queues: Vec<_> = self
-            .partitions
-            .queues
-            .lock()
-            .values()
-            .filter_map(Weak::upgrade)
-            .collect();
-        for queue in queues {
-            drop(queue.lock().await);
-        }
+        self.partitions.queues.drain().await;
     }
 
     /// Queue `f` in each of the distinct `partitions` before returning, and run it to completion
@@ -436,37 +380,14 @@ impl Storage {
             }
         };
 
-        // Poll under the registry lock so batches join shared queues in the same order.
-        // Ignore the caller's cooperative budget so an uncontended lock returns its guard
-        // on the first poll. Only contention or an `after` dependency needs a separate task.
-        let mut turns = Vec::with_capacity(partitions.len());
-        let mut waiting = Vec::new();
-        {
-            let mut queues = self.partitions.queues.lock();
-            let mut context = Context::from_waker(Waker::noop());
-            for partition in partitions {
-                let queue = self.partitions.queue(&mut queues, partition.as_ref());
-                let mut acquire = Box::pin(tokio::task::unconstrained(queue.lock_owned()));
-                match acquire.as_mut().poll(&mut context) {
-                    Poll::Ready(turn) => turns.push(turn),
-                    Poll::Pending => waiting.push(acquire),
-                }
-            }
-        }
-        match (waiting.is_empty(), after) {
-            (true, None) => run(turns, Ok(())),
-            (_, after) => {
-                tokio::spawn(async move {
-                    for acquire in waiting {
-                        turns.push(acquire.await);
-                    }
-                    let after = match after {
-                        Some(after) => after.await,
-                        None => Ok(()),
-                    };
-                    run(turns, after);
-                });
-            }
+        // A depleted task budget must not postpone joining a contended queue.
+        if let Some(wait) = self.partitions.queues.submit(
+            partitions,
+            after,
+            |queue| tokio::task::unconstrained(queue.lock_owned()),
+            run,
+        ) {
+            tokio::spawn(wait);
         }
         receiver
     }
@@ -1275,7 +1196,7 @@ mod tests {
 
             // A finished operation releases its queue on its blocking thread, shortly after its
             // result is delivered.
-            while !storage.partitions.queues.lock().is_empty() {
+            while !storage.partitions.queues.is_empty() {
                 tokio::task::yield_now().await;
             }
             drop(storage);
@@ -1283,23 +1204,6 @@ mod tests {
         })
         .await
         .unwrap();
-    }
-
-    /// A queue whose destructor runs after a newer queue replaced its entry leaves the newer
-    /// entry in place.
-    #[test]
-    fn test_retired_queue_keeps_replacement_entry() {
-        let partitions = Arc::new(Partitions::default());
-
-        // Take the only reference out of its Arc, so the entry is dead but the queue lives.
-        let queue = partitions.queue(&mut partitions.queues.lock(), "partition");
-        let old = Arc::try_unwrap(queue).ok().unwrap().into_inner();
-        let replacement = partitions.queue(&mut partitions.queues.lock(), "partition");
-
-        // Retiring the old queue keeps the replacement registered.
-        drop(old);
-        let found = partitions.queue(&mut partitions.queues.lock(), "partition");
-        assert!(Arc::ptr_eq(&found, &replacement));
     }
 
     /// An uncontended batch goes straight to the blocking pool and precedes a later scan

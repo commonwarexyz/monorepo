@@ -15,6 +15,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         path::Path,
     };
 
+    mod directory;
     mod pending;
     pub(crate) use pending::{Generation, Pending, Sender};
     mod tracker;
