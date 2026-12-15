@@ -3871,17 +3871,17 @@ mod tests {
     /// IPs) over the runtime's simulated network with link latency and bandwidth caps.
     #[test_traced]
     fn test_multihead_simulated_network() {
-        deterministic::Runner::timed(Duration::from_secs(60)).simulate(|context| async move {
+        deterministic::Runner::timed(Duration::from_secs(60)).simulate(|world| async move {
             let ips = [
                 IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1)),
                 IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)),
                 IpAddr::V4(Ipv4Addr::new(10, 0, 1, 3)),
             ];
             let addrs: Vec<SocketAddr> = ips.iter().map(|&ip| SocketAddr::new(ip, 9000)).collect();
-            let hosts: Vec<_> = ips.iter().map(|&ip| context.host(ip)).collect();
+            let hosts: Vec<_> = ips.iter().map(|&ip| world.host(ip)).collect();
 
             // Configure full-mesh links with 15ms latency and a 200 KB/s cap on host 0.
-            let oracle = context.network();
+            let oracle = world.network();
             let link = deterministic::network::Link::new(Duration::from_millis(15));
             for &from in &ips {
                 for &to in &ips {
@@ -3917,6 +3917,7 @@ mod tests {
             for (i, receiver) in receivers.iter_mut().enumerate() {
                 hear_from(receiver, &others(&names, i), 0).await;
             }
+
             // Each active host exports its own socket counters, whichever side dialed.
             for host in &hosts {
                 let metrics = host.context().encode();

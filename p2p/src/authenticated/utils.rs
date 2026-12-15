@@ -1,4 +1,4 @@
-//! Shared helpers for multi-headed authenticated network chaos and Byzantine tests.
+//! Peer fixtures and connection probes shared by lookup and discovery tests.
 
 use crate::{
     Receiver as _, Recipients, Sender,
@@ -54,6 +54,7 @@ impl StreamSender for StalledSender {
     }
 }
 
+/// Feeds frames from a test channel into the peer actor.
 pub(super) struct ChannelReceiver(pub(super) mpsc::UnboundedReceiver<IoBufs>);
 
 impl StreamReceiver for ChannelReceiver {
@@ -67,10 +68,12 @@ impl StreamReceiver for ChannelReceiver {
 type SendHalf = cups::Sender<ChaCha20Poly1305, SinkOf<Context>>;
 type ReceiveHalf = cups::Receiver<ChaCha20Poly1305, StreamOf<Context>>;
 
+/// Build a stream upgrader for a peer controlled by the test.
 fn upgrader(signer: ed25519::PrivateKey) -> SakeCups<ed25519::PublicKey, ChaCha20Poly1305> {
     test_upgrader(signer, Duration::from_secs(5), Duration::from_secs(10))
 }
 
+/// Use the same handshake and framing versions on both ends of the connection.
 fn suite() -> SakeCupsSuite {
     SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1)
 }

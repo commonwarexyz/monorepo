@@ -62,19 +62,19 @@ fn test_multihead_chaos_shaky_network_and_bootstrapper_crash() {
         let cfg = deterministic::Config::default()
             .with_seed(seed)
             .with_timeout(Some(Duration::from_secs(240)));
-        deterministic::Runner::new(cfg).simulate(|mut context| async move {
+        deterministic::Runner::new(cfg).simulate(|mut world| async move {
             let ips: Vec<IpAddr> = (1..=N)
                 .map(|i| IpAddr::V4(Ipv4Addr::new(10, 3, 0, i as u8)))
                 .collect();
             let addrs: Vec<SocketAddr> = ips.iter().map(|&ip| SocketAddr::new(ip, 9000)).collect();
-            let hosts: Vec<_> = ips.iter().map(|&ip| context.host(ip)).collect();
+            let hosts: Vec<_> = ips.iter().map(|&ip| world.host(ip)).collect();
             let signers: Vec<_> = (0..N)
                 .map(|i| ed25519::PrivateKey::from_seed(3_000 + seed * 16 + i as u64))
                 .collect();
             let names: Vec<_> = signers.iter().map(|s| s.public_key()).collect();
             let full_set = Set::try_from(names.clone()).unwrap();
 
-            let net = context.network();
+            let net = world.network();
             net.set_default_link(None);
             let base_link =
                 NetLink::new(Duration::from_millis(20)).with_jitter(Duration::from_millis(12));
@@ -169,9 +169,9 @@ fn test_multihead_chaos_shaky_network_and_bootstrapper_crash() {
                     let _ = sender.send(Recipients::All, bulk, round % 2 == 0);
                 }
 
-                let a = (context.next_u32() as usize) % N;
-                let b = (a + 1 + ((context.next_u32() as usize) % (N - 1))) % N;
-                match context.next_u32() % 6 {
+                let a = (world.next_u32() as usize) % N;
+                let b = (a + 1 + ((world.next_u32() as usize) % (N - 1))) % N;
+                match world.next_u32() % 6 {
                     0 => {
                         let _ = net.update_link(
                             ips[a],
@@ -219,7 +219,7 @@ fn test_multihead_chaos_shaky_network_and_bootstrapper_crash() {
                     // Crash and restart bootstrapper (0) at round 5 and peer (3) at round 10.
                     let victim = if round == 5 { 0 } else { 3 };
                     hosts[victim].crash();
-                    context.sleep(Duration::from_millis(200)).await;
+                    world.sleep(Duration::from_millis(200)).await;
                     let restarted_ctx = hosts[victim].restart();
                     set_idx += 1;
                     let (o, s, r) = start_node(restarted_ctx, victim, set_idx, full_set.clone());
@@ -238,7 +238,7 @@ fn test_multihead_chaos_shaky_network_and_bootstrapper_crash() {
                     }
                 }
 
-                context.sleep(Duration::from_millis(300)).await;
+                world.sleep(Duration::from_millis(300)).await;
             }
 
             // Heal network and track final peer set on all hosts.
@@ -263,7 +263,7 @@ fn test_multihead_chaos_shaky_network_and_bootstrapper_crash() {
 
             // Every honest peer must discover and receive a fresh probe from every other peer.
             assert_mesh(
-                &context,
+                &world,
                 &mut senders,
                 &seen_probes,
                 PROBE_TAG,
@@ -273,7 +273,7 @@ fn test_multihead_chaos_shaky_network_and_bootstrapper_crash() {
             )
             .await;
 
-            context.auditor().state()
+            world.auditor().state()
         })
     };
 
@@ -298,7 +298,7 @@ fn test_multihead_byzantine_gossip_flood_and_slow_peers() {
     let cfg = deterministic::Config::default()
         .with_seed(91)
         .with_timeout(Some(Duration::from_secs(120)));
-    deterministic::Runner::new(cfg).simulate(|context| async move {
+    deterministic::Runner::new(cfg).simulate(|world| async move {
         let honest_ips: Vec<IpAddr> = (1..=HONEST)
             .map(|i| IpAddr::V4(Ipv4Addr::new(10, 4, 0, i as u8)))
             .collect();
@@ -306,16 +306,16 @@ fn test_multihead_byzantine_gossip_flood_and_slow_peers() {
             .iter()
             .map(|&ip| SocketAddr::new(ip, 9000))
             .collect();
-        let honest_hosts: Vec<_> = honest_ips.iter().map(|&ip| context.host(ip)).collect();
+        let honest_hosts: Vec<_> = honest_ips.iter().map(|&ip| world.host(ip)).collect();
 
-        let slowloris_host = context.host(IpAddr::V4(Ipv4Addr::new(10, 4, 0, 10)));
-        let garbage_host = context.host(IpAddr::V4(Ipv4Addr::new(10, 4, 0, 11)));
+        let slowloris_host = world.host(IpAddr::V4(Ipv4Addr::new(10, 4, 0, 10)));
+        let garbage_host = world.host(IpAddr::V4(Ipv4Addr::new(10, 4, 0, 11)));
         let byz_ip = IpAddr::V4(Ipv4Addr::new(10, 4, 0, 12));
         let slow_ip = IpAddr::V4(Ipv4Addr::new(10, 4, 0, 13));
-        let byz_host = context.host(byz_ip);
-        let slow_host = context.host(slow_ip);
+        let byz_host = world.host(byz_ip);
+        let slow_host = world.host(slow_ip);
 
-        let net = context.network();
+        let net = world.network();
         let base_link =
             NetLink::new(Duration::from_millis(20)).with_jitter(Duration::from_millis(10));
         net.set_default_link(Some(base_link));
@@ -570,7 +570,7 @@ fn test_multihead_byzantine_gossip_flood_and_slow_peers() {
                 bulk.resize(8_192, round ^ (i as u8));
                 let _ = sender.send(Recipients::All, bulk, false);
             }
-            context.sleep(Duration::from_millis(250)).await;
+            world.sleep(Duration::from_millis(250)).await;
         }
         sl_handle.await.unwrap();
         gb_handle.await.unwrap();
@@ -579,7 +579,7 @@ fn test_multihead_byzantine_gossip_flood_and_slow_peers() {
 
         // Every honest peer must discover every other honest peer and exchange fresh probes.
         assert_mesh(
-            &context,
+            &world,
             &mut senders,
             &seen_probes,
             PROBE_TAG,
@@ -598,14 +598,14 @@ fn test_multihead_block_kills_stalled_slow_reader() {
     let cfg = deterministic::Config::default()
         .with_seed(102)
         .with_timeout(Some(Duration::from_secs(30)));
-    deterministic::Runner::new(cfg).simulate(|context| async move {
+    deterministic::Runner::new(cfg).simulate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 6, 0, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 6, 0, 2));
         let addr_a = SocketAddr::new(ip_a, 9000);
         let addr_b = SocketAddr::new(ip_b, 9000);
-        let host_a = context.host(ip_a);
-        let host_b = context.host(ip_b);
-        let net = context.network();
+        let host_a = world.host(ip_a);
+        let host_b = world.host(ip_b);
+        let net = world.network();
 
         let signer_a = ed25519::PrivateKey::from_seed(6001);
         let signer_b = ed25519::PrivateKey::from_seed(6002);
@@ -731,12 +731,12 @@ fn test_multihead_block_kills_stalled_slow_reader() {
         //
         // tracker    block B -> peer set reply
         // probe                           -> send until closed
-        let block_time = context.current();
+        let block_time = world.current();
         block_peer(&mut oracle_a, pk_b.clone());
         let _ = oracle_a.peer_set(0).await;
         let _ = blocked_tx.send(());
         assert_closed_without_peer_payload(
-            &context,
+            &world,
             &mut receiver_a,
             &pk_b,
             closed_rx,
@@ -759,7 +759,7 @@ fn test_multihead_discovery_ip_migration_under_blackhole() {
     let cfg = deterministic::Config::default()
         .with_seed(103)
         .with_timeout(Some(Duration::from_secs(90)));
-    deterministic::Runner::new(cfg).simulate(|context| async move {
+    deterministic::Runner::new(cfg).simulate(|world| async move {
         let ips = [
             IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)),
@@ -768,10 +768,10 @@ fn test_multihead_discovery_ip_migration_under_blackhole() {
         let migrated_ip = IpAddr::V4(Ipv4Addr::new(10, 7, 0, 103));
         let addrs: Vec<SocketAddr> = ips.iter().map(|&ip| SocketAddr::new(ip, 9000)).collect();
         let migrated_addr = SocketAddr::new(migrated_ip, 9000);
-        let hosts: Vec<_> = ips.iter().map(|&ip| context.host(ip)).collect();
-        let migrated_host = context.host(migrated_ip);
+        let hosts: Vec<_> = ips.iter().map(|&ip| world.host(ip)).collect();
+        let migrated_host = world.host(migrated_ip);
 
-        let net = context.network();
+        let net = world.network();
         net.set_default_link(Some(
             NetLink::new(Duration::from_millis(15)).with_jitter(Duration::from_millis(5)),
         ));
@@ -822,7 +822,7 @@ fn test_multihead_discovery_ip_migration_under_blackhole() {
                         break;
                     }
                 },
-                _ = context.sleep(Duration::from_millis(50)) => {},
+                _ = world.sleep(Duration::from_millis(50)) => {},
             }
         }
 
@@ -835,7 +835,7 @@ fn test_multihead_discovery_ip_migration_under_blackhole() {
             net.add_link(ips[2], ip, NetLink::ZERO.with_behavior(NetBehavior::Blackhole))
                 .unwrap();
         }
-        context.sleep(Duration::from_secs(2)).await;
+        world.sleep(Duration::from_secs(2)).await;
         assert!(
             net.statistics().blackholes >= 1,
             "expected peer 0/1 to hit blackholed dials to peer 2's stale IP before migration"
@@ -853,7 +853,7 @@ fn test_multihead_discovery_ip_migration_under_blackhole() {
 
         // Bidirectional traffic between peer 1 and migrated peer 2 must recover despite peer 2's
         // old IP remaining blackholed.
-        let deadline = context.current() + Duration::from_secs(30);
+        let deadline = world.current() + Duration::from_secs(30);
         let mut heard_1_to_2 = false;
         let mut heard_2_to_1 = false;
         while !(heard_1_to_2 && heard_2_to_1) {
@@ -872,10 +872,10 @@ fn test_multihead_discovery_ip_migration_under_blackhole() {
                         heard_2_to_1 = true;
                     }
                 },
-                _ = context.sleep(Duration::from_millis(100)) => {},
+                _ = world.sleep(Duration::from_millis(100)) => {},
             }
             assert!(
-                context.current() < deadline,
+                world.current() < deadline,
                 "discovery failed to migrate peer across blackholed old IP (1->2={heard_1_to_2}, 2->1={heard_2_to_1})"
             );
         }
@@ -893,7 +893,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
     let cfg = deterministic::Config::default()
         .with_seed(203)
         .with_timeout(Some(Duration::from_secs(90)));
-    deterministic::Runner::new(cfg).simulate(|context| async move {
+    deterministic::Runner::new(cfg).simulate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 11, 0, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 11, 0, 2));
         let ip_c = IpAddr::V4(Ipv4Addr::new(10, 11, 0, 3));
@@ -908,13 +908,13 @@ fn test_multihead_byzantine_protocol_edge_cases() {
         let addr_byz = SocketAddr::new(ip_byz, 9000);
         let addr_bh = SocketAddr::new(ip_blackhole, 9000);
 
-        let host_a = context.host(ip_a);
-        let host_b = context.host(ip_b);
-        let host_c = context.host(ip_c);
-        let host_byz = context.host(ip_byz);
-        let host_rogue_1 = context.host(ip_rogue_1);
-        let host_rogue_2 = context.host(ip_rogue_2);
-        let net = context.network();
+        let host_a = world.host(ip_a);
+        let host_b = world.host(ip_b);
+        let host_c = world.host(ip_c);
+        let host_byz = world.host(ip_byz);
+        let host_rogue_1 = world.host(ip_rogue_1);
+        let host_rogue_2 = world.host(ip_rogue_2);
+        let net = world.network();
 
         // Blackhole only ip_a -> ip_blackhole so blackhole counter deltas strictly observe
         // host A dialing Byz's newer blackholed PeerInfo without masking by B or C.
@@ -992,7 +992,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
                         break;
                     }
                 },
-                _ = context.sleep(Duration::from_millis(30)) => {},
+                _ = world.sleep(Duration::from_millis(30)) => {},
             }
         }
 
@@ -1021,7 +1021,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
                     assert!(matches!(greeting, discovery_types::Payload::Greeting(info) if info.name == pk_a));
                     break (tx, rx);
                 }
-                context.sleep(Duration::from_millis(60)).await;
+                world.sleep(Duration::from_millis(60)).await;
             }
         };
 
@@ -1076,13 +1076,13 @@ fn test_multihead_byzantine_protocol_edge_cases() {
         ] {
             let (mut tx, rx) = admitted(tag).await;
             tx.send(first_frame).await.unwrap();
-            wait_closed(&context, rx, tag).await;
+            wait_closed(&world, rx, tag).await;
             drop(tx);
-            context.sleep(Duration::from_millis(60)).await;
+            world.sleep(Duration::from_millis(60)).await;
         }
 
         // Check the signature, namespace, identity and timestamp independently.
-        let now_ms = context.current().epoch_millis();
+        let now_ms = world.current().epoch_millis();
         let mut forged = sign_info(&ip_ns, &signer_byz, pk_byz.clone(), addr_byz, now_ms);
         let mut sig_bytes = forged.signature.0.as_ref().to_vec();
         sig_bytes[0] ^= 0xFF;
@@ -1111,9 +1111,9 @@ fn test_multihead_byzantine_protocol_edge_cases() {
             tx.send(discovery_types::Payload::Greeting(bad_info).encode())
                 .await
                 .unwrap();
-            wait_closed(&context, rx, tag).await;
+            wait_closed(&world, rx, tag).await;
             drop(tx);
-            context.sleep(Duration::from_millis(60)).await;
+            world.sleep(Duration::from_millis(60)).await;
         }
 
         // Duplicate greeting must disconnect.
@@ -1123,7 +1123,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
             &signer_byz,
             pk_byz.clone(),
             addr_byz,
-            context.current().epoch_millis(),
+            world.current().epoch_millis(),
         );
         tx.send(discovery_types::Payload::Greeting(valid_g.clone()).encode())
             .await
@@ -1131,13 +1131,13 @@ fn test_multihead_byzantine_protocol_edge_cases() {
         tx.send(discovery_types::Payload::Greeting(valid_g).encode())
             .await
             .unwrap();
-        wait_closed(&context, rx, "dup_g").await;
+        wait_closed(&world, rx, "dup_g").await;
         drop(tx);
-        context.sleep(Duration::from_millis(60)).await;
+        world.sleep(Duration::from_millis(60)).await;
 
         // Four peer records exceed the configured limit of three.
         let (mut tx, rx) = admitted("too_many_peers").await;
-        let ts = context.current().epoch_millis();
+        let ts = world.current().epoch_millis();
         let g = sign_info(&ip_ns, &signer_byz, pk_byz.clone(), addr_byz, ts);
         tx.send(discovery_types::Payload::Greeting(g.clone()).encode())
             .await
@@ -1146,13 +1146,13 @@ fn test_multihead_byzantine_protocol_edge_cases() {
         tx.send(discovery_types::Payload::Peers(too_many).encode())
             .await
             .unwrap();
-        wait_closed(&context, rx, "too_many_peers").await;
+        wait_closed(&world, rx, "too_many_peers").await;
         drop(tx);
-        context.sleep(Duration::from_millis(60)).await;
+        world.sleep(Duration::from_millis(60)).await;
 
         // Mixed valid + forged Peers batch must disconnect.
         let (mut tx, rx) = admitted("mixed_forged_peers").await;
-        let ts = context.current().epoch_millis();
+        let ts = world.current().epoch_millis();
         let g = sign_info(&ip_ns, &signer_byz, pk_byz.clone(), addr_byz, ts);
         let mut bad_c = sign_info(&ip_ns, &signer_c, pk_c.clone(), addr_c, ts);
         let mut bad_sig = bad_c.signature.0.as_ref().to_vec();
@@ -1164,13 +1164,13 @@ fn test_multihead_byzantine_protocol_edge_cases() {
         tx.send(discovery_types::Payload::Peers(vec![g, bad_c]).encode())
             .await
             .unwrap();
-        wait_closed(&context, rx, "mixed_forged_peers").await;
+        wait_closed(&world, rx, "mixed_forged_peers").await;
         drop(tx);
-        context.sleep(Duration::from_millis(60)).await;
+        world.sleep(Duration::from_millis(60)).await;
 
         // A valid greeting establishes the connection for the gossip checks.
         let (mut tx, rx) = admitted("edge_combo").await;
-        let ts = context.current().epoch_millis();
+        let ts = world.current().epoch_millis();
         let g = sign_info(&ip_ns, &signer_byz, pk_byz.clone(), addr_byz, ts);
         tx.send(discovery_types::Payload::Greeting(g).encode())
             .await
@@ -1237,12 +1237,13 @@ fn test_multihead_byzantine_protocol_edge_cases() {
         )
         .await
         .unwrap();
-        wait_closed(&context, rx, "wrong_len_bv").await;
+        wait_closed(&world, rx, "wrong_len_bv").await;
         drop(tx);
+
         // Give A's dialer time past cooldown to dial the injected blackholed PeerInfo without
         // wedging.
         let bh_before = net.statistics().blackholes;
-        context.sleep(Duration::from_millis(200)).await;
+        world.sleep(Duration::from_millis(200)).await;
         assert!(
             net.statistics().blackholes > bh_before,
             "expected A to adopt and dial Byz's newer blackholed PeerInfo (ts + 1)"
@@ -1284,15 +1285,15 @@ fn test_multihead_byzantine_protocol_edge_cases() {
                 &signer_byz,
                 pk_byz.clone(),
                 addr_byz,
-                context.current().epoch_millis(),
+                world.current().epoch_millis(),
             );
             tx.send(discovery_types::Payload::Greeting(g).encode())
                 .await
                 .unwrap();
             tx.send(frame).await.unwrap();
-            wait_closed(&context, rx, tag).await;
+            wait_closed(&world, rx, tag).await;
             drop(tx);
-            context.sleep(Duration::from_millis(60)).await;
+            world.sleep(Duration::from_millis(60)).await;
         }
 
         // Fill all inbound slots across two subnets and verify their timeout independently
@@ -1328,7 +1329,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
                         a_to_c = true;
                     }
                 },
-                _ = context.sleep(Duration::from_millis(30)) => {},
+                _ = world.sleep(Duration::from_millis(30)) => {},
             }
         }
         drop(slow_held);
@@ -1336,7 +1337,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
         // Verify application delivery on the slow connection before withholding reads.
         let (mut tx, mut rx) = admitted("evict_slow").await;
         let greeting = sign_info(
-            &ip_ns, &signer_byz, pk_byz.clone(), addr_byz, context.current().epoch_millis(),
+            &ip_ns, &signer_byz, pk_byz.clone(), addr_byz, world.current().epoch_millis(),
         );
         tx.send(discovery_types::Payload::Greeting(greeting).encode()).await.unwrap();
         tx.send(discovery_types::Payload::<ed25519::PublicKey>::Data(Data {
@@ -1367,7 +1368,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
             &net, &host_a, &mut sender_a, &pk_byz, vec![0x77; LIMIT as usize], 100,
         ).await;
 
-        let evict_time = context.current();
+        let evict_time = world.current();
         for oracle in [&mut oracle_a, &mut oracle_b, &mut oracle_c2] {
             oracle.track(1, keyed_peers(honest_set.clone()));
             oracle.track(2, keyed_peers(honest_set.clone()));
@@ -1384,7 +1385,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
             probe_closed(tx, rx, after, closed_tx).await;
         });
         assert_closed_without_peer_payload(
-            &context,
+            &world,
             &mut receiver_a,
             &pk_byz,
             closed_rx,
@@ -1432,7 +1433,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
                         a_to_c = true;
                     }
                 },
-                _ = context.sleep(Duration::from_millis(30)) => {},
+                _ = world.sleep(Duration::from_millis(30)) => {},
             }
         }
     });

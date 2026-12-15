@@ -3321,17 +3321,17 @@ mod tests {
     /// and isolated per-host metrics.
     #[test_traced]
     fn test_multihead_simulated_network() {
-        deterministic::Runner::timed(Duration::from_secs(60)).simulate(|context| async move {
+        deterministic::Runner::timed(Duration::from_secs(60)).simulate(|world| async move {
             let ips = [
                 IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
                 IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
                 IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
             ];
             let addrs: Vec<SocketAddr> = ips.iter().map(|&ip| SocketAddr::new(ip, 8080)).collect();
-            let hosts: Vec<_> = ips.iter().map(|&ip| context.host(ip)).collect();
+            let hosts: Vec<_> = ips.iter().map(|&ip| world.host(ip)).collect();
 
             // Configure full-mesh links with 20ms latency and a 100 KB/s cap on host 0.
-            let oracle = context.network();
+            let oracle = world.network();
             let link = deterministic::network::Link::new(Duration::from_millis(20));
             for &from in &ips {
                 for &to in &ips {
@@ -3377,9 +3377,10 @@ mod tests {
                         assert_eq!(payload.as_ref(), b"warmup");
                         break;
                     },
-                    _ = context.sleep(Duration::from_millis(25)) => {},
+                    _ = world.sleep(Duration::from_millis(25)) => {},
                 }
             }
+
             // Drain any duplicate warmup frames that were already in flight.
             loop {
                 select! {
@@ -3388,19 +3389,19 @@ mod tests {
                         assert_eq!(from, pks[0]);
                         assert_eq!(payload.as_ref(), b"warmup");
                     },
-                    _ = context.sleep(Duration::from_millis(50)) => break,
+                    _ = world.sleep(Duration::from_millis(50)) => break,
                 }
             }
 
             // Measure one-way delivery latency and bandwidth pacing (16 KB @ 100 KB/s >= 160ms + 20ms).
             let payload = vec![7u8; 16_000];
-            let sent_at = context.current();
+            let sent_at = world.current();
             let sent = s0.send(Recipients::One(pks[1].clone()), payload.clone(), false);
             assert_eq!(sent, vec![pks[1].clone()]);
             let (from, msg) = r1.recv().await.unwrap();
             assert_eq!(from, pks[0]);
             assert_eq!(msg.as_ref(), payload.as_slice());
-            let elapsed = context.current().duration_since(sent_at).unwrap();
+            let elapsed = world.current().duration_since(sent_at).unwrap();
             assert!(
                 elapsed >= Duration::from_millis(180),
                 "expected at least 180ms (160ms tx + 20ms latency), got {elapsed:?}"
@@ -3408,7 +3409,7 @@ mod tests {
 
             // Partition host 0 and host 1, verify traffic drops, then heal and verify recovery.
             oracle.partition(ips[0], ips[1]);
-            context.sleep(Duration::from_millis(50)).await;
+            world.sleep(Duration::from_millis(50)).await;
             let _ = s0.send(
                 Recipients::One(pks[1].clone()),
                 b"during-partition".as_slice(),
@@ -3416,7 +3417,7 @@ mod tests {
             );
             select! {
                 msg = r1.recv() => panic!("unexpected message during partition: {msg:?}"),
-                _ = context.sleep(Duration::from_millis(200)) => {},
+                _ = world.sleep(Duration::from_millis(200)) => {},
             }
 
             oracle.heal(ips[0], ips[1]);
@@ -3429,7 +3430,7 @@ mod tests {
                         assert_eq!(payload.as_ref(), b"healed");
                         break;
                     },
-                    _ = context.sleep(Duration::from_millis(100)) => {},
+                    _ = world.sleep(Duration::from_millis(100)) => {},
                 }
             }
 

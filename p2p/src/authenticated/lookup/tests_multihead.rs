@@ -52,12 +52,12 @@ fn test_multihead_chaos_shaky_network_and_crash_recovery() {
         let cfg = deterministic::Config::default()
             .with_seed(seed)
             .with_timeout(Some(Duration::from_secs(180)));
-        deterministic::Runner::new(cfg).simulate(|mut context| async move {
+        deterministic::Runner::new(cfg).simulate(|mut world| async move {
             let ips: Vec<IpAddr> = (1..=N)
                 .map(|i| IpAddr::V4(Ipv4Addr::new(10, 1, 0, i as u8)))
                 .collect();
             let addrs: Vec<SocketAddr> = ips.iter().map(|&ip| SocketAddr::new(ip, 8080)).collect();
-            let hosts: Vec<_> = ips.iter().map(|&ip| context.host(ip)).collect();
+            let hosts: Vec<_> = ips.iter().map(|&ip| world.host(ip)).collect();
             let signers: Vec<_> = (0..N)
                 .map(|i| ed25519::PrivateKey::from_seed(1_000 + seed * 16 + i as u64))
                 .collect();
@@ -69,7 +69,7 @@ fn test_multihead_chaos_shaky_network_and_crash_recovery() {
             );
 
             // Configure realistic jittery full-mesh links with asymmetric bandwidth caps.
-            let net = context.network();
+            let net = world.network();
             net.set_default_link(None);
             let base_link =
                 NetLink::new(Duration::from_millis(25)).with_jitter(Duration::from_millis(15));
@@ -156,9 +156,9 @@ fn test_multihead_chaos_shaky_network_and_crash_recovery() {
                     let _ = sender.send(Recipients::All, bulk, false);
                 }
 
-                let a = (context.next_u32() as usize) % N;
-                let b = (a + 1 + ((context.next_u32() as usize) % (N - 1))) % N;
-                match context.next_u32() % 7 {
+                let a = (world.next_u32() as usize) % N;
+                let b = (a + 1 + ((world.next_u32() as usize) % (N - 1))) % N;
+                match world.next_u32() % 7 {
                     0 => {
                         // Asymmetric link failure (a -> b fails while b -> a still delivers).
                         let _ = net.update_link(
@@ -226,7 +226,7 @@ fn test_multihead_chaos_shaky_network_and_crash_recovery() {
                 if round == 6 || round == 11 {
                     let victim = if round == 6 { 3 } else { 4 };
                     hosts[victim].crash();
-                    context.sleep(Duration::from_millis(150)).await;
+                    world.sleep(Duration::from_millis(150)).await;
                     let restarted_ctx = hosts[victim].restart();
                     set_idx += 1;
                     let (o, s, r) = start_node(restarted_ctx, victim, set_idx, full_map.clone());
@@ -245,7 +245,7 @@ fn test_multihead_chaos_shaky_network_and_crash_recovery() {
                     }
                 }
 
-                context.sleep(Duration::from_millis(250)).await;
+                world.sleep(Duration::from_millis(250)).await;
             }
 
             // Heal the entire network and track the final full peer set on all hosts.
@@ -270,7 +270,7 @@ fn test_multihead_chaos_shaky_network_and_crash_recovery() {
 
             // Require a fresh probe in each direction between every pair of honest peers.
             assert_mesh(
-                &context,
+                &world,
                 &mut senders,
                 &seen_probes,
                 PROBE_TAG,
@@ -280,7 +280,7 @@ fn test_multihead_chaos_shaky_network_and_crash_recovery() {
             )
             .await;
 
-            context.auditor().state()
+            world.auditor().state()
         })
     };
 
@@ -302,7 +302,7 @@ fn test_multihead_byzantine_adversaries_and_slow_peers() {
     let cfg = deterministic::Config::default()
         .with_seed(77)
         .with_timeout(Some(Duration::from_secs(120)));
-    deterministic::Runner::new(cfg).simulate(|context| async move {
+    deterministic::Runner::new(cfg).simulate(|world| async move {
         let honest_ips: Vec<IpAddr> = (1..=HONEST)
             .map(|i| IpAddr::V4(Ipv4Addr::new(10, 2, 0, i as u8)))
             .collect();
@@ -310,20 +310,21 @@ fn test_multihead_byzantine_adversaries_and_slow_peers() {
             .iter()
             .map(|&ip| SocketAddr::new(ip, 8080))
             .collect();
-        let honest_hosts: Vec<_> = honest_ips.iter().map(|&ip| context.host(ip)).collect();
+        let honest_hosts: Vec<_> = honest_ips.iter().map(|&ip| world.host(ip)).collect();
 
         // Use a distinct source IP for each adversary.
-        let slowloris_host = context.host(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 10)));
-        let garbage_host = context.host(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 11)));
+        let slowloris_host = world.host(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 10)));
+        let garbage_host = world.host(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 11)));
         let byz_ip = IpAddr::V4(Ipv4Addr::new(10, 2, 0, 12));
         let slow_ip = IpAddr::V4(Ipv4Addr::new(10, 2, 0, 13));
-        let byz_host = context.host(byz_ip);
-        let slow_host = context.host(slow_ip);
+        let byz_host = world.host(byz_ip);
+        let slow_host = world.host(slow_ip);
 
-        let net = context.network();
+        let net = world.network();
         let base_link =
             NetLink::new(Duration::from_millis(20)).with_jitter(Duration::from_millis(10));
         net.set_default_link(Some(base_link));
+
         // Choke the slow-reader's ingress to maximize outbound backpressure on honest senders.
         net.limit_bandwidth(slow_ip, Some(2_048), Some(2_048));
 
@@ -364,6 +365,7 @@ fn test_multihead_byzantine_adversaries_and_slow_peers() {
         for i in 0..HONEST {
             let mut cfg =
                 Config::test(honest_signers[i].clone(), honest_addrs[i], MAX_MESSAGE_SIZE);
+
             // Admit unauthenticated Slowloris and garbage hosts past the IP check so they
             // exercise the handshake parser and timeout paths. IP filtering is
             // exercised in test_multihead_byzantine_protocol_edge_cases.
@@ -539,10 +541,10 @@ fn test_multihead_byzantine_adversaries_and_slow_peers() {
                     block_peer(oracle, byz_pk.clone());
                     let _ = oracle.peer_set(0).await;
                 }
-                context.sleep(Duration::from_millis(200)).await;
+                world.sleep(Duration::from_millis(200)).await;
                 byz_blocked.store(true, Ordering::SeqCst);
             }
-            context.sleep(Duration::from_millis(250)).await;
+            world.sleep(Duration::from_millis(250)).await;
         }
         sl_handle.await.unwrap();
         gb_handle.await.unwrap();
@@ -551,7 +553,7 @@ fn test_multihead_byzantine_adversaries_and_slow_peers() {
 
         // Each honest peer must hear a fresh probe from every other honest peer.
         assert_mesh(
-            &context,
+            &world,
             &mut senders,
             &seen_probes,
             PROBE_TAG,
@@ -579,14 +581,14 @@ fn test_multihead_block_kills_stalled_slow_reader() {
     let cfg = deterministic::Config::default()
         .with_seed(101)
         .with_timeout(Some(Duration::from_secs(30)));
-    deterministic::Runner::new(cfg).simulate(|context| async move {
+    deterministic::Runner::new(cfg).simulate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 5, 0, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 5, 0, 2));
         let addr_a = SocketAddr::new(ip_a, 8080);
         let addr_b = SocketAddr::new(ip_b, 8080);
-        let host_a = context.host(ip_a);
-        let host_b = context.host(ip_b);
-        let net = context.network();
+        let host_a = world.host(ip_a);
+        let host_b = world.host(ip_b);
+        let net = world.network();
 
         let signer_a = ed25519::PrivateKey::from_seed(5001);
         let signer_b = ed25519::PrivateKey::from_seed(5002);
@@ -685,12 +687,12 @@ fn test_multihead_block_kills_stalled_slow_reader() {
         //
         // tracker    block B -> peer set reply
         // probe                           -> send until closed
-        let block_time = context.current();
+        let block_time = world.current();
         block_peer(&mut oracle_a, pk_b.clone());
         let _ = oracle_a.peer_set(0).await;
         let _ = blocked_tx.send(());
         assert_closed_without_peer_payload(
-            &context,
+            &world,
             &mut receiver_a,
             &pk_b,
             closed_rx,
@@ -715,7 +717,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
     let cfg = deterministic::Config::default()
         .with_seed(202)
         .with_timeout(Some(Duration::from_secs(60)));
-    deterministic::Runner::new(cfg).simulate(|context| async move {
+    deterministic::Runner::new(cfg).simulate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 8, 0, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 8, 0, 2));
         let ip_byz = IpAddr::V4(Ipv4Addr::new(10, 8, 0, 10));
@@ -726,12 +728,12 @@ fn test_multihead_byzantine_protocol_edge_cases() {
         let addr_byz = SocketAddr::new(ip_byz, 8080);
         let addr_sec = SocketAddr::new(ip_sec, 8080);
 
-        let host_a = context.host(ip_a);
-        let host_b = context.host(ip_b);
-        let host_byz = context.host(ip_byz);
-        let host_spoof = context.host(ip_spoof);
-        let host_sec = context.host(ip_sec);
-        let net = context.network();
+        let host_a = world.host(ip_a);
+        let host_b = world.host(ip_b);
+        let host_byz = world.host(ip_byz);
+        let host_spoof = world.host(ip_spoof);
+        let host_sec = world.host(ip_sec);
+        let net = world.network();
 
         let signer_a = ed25519::PrivateKey::from_seed(8001);
         let signer_b = ed25519::PrivateKey::from_seed(8002);
@@ -808,7 +810,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
                         got_b_from_a = true;
                     }
                 },
-                _ = context.sleep(Duration::from_millis(20)) => {},
+                _ = world.sleep(Duration::from_millis(20)) => {},
             }
         }
 
@@ -901,7 +903,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
         // A valid application probe proves admission on the connection under test.
         let admitted =
             async |label: &'static str, receiver: &mut super::Receiver<ed25519::PublicKey>| {
-                context.sleep(Duration::from_millis(60)).await;
+                world.sleep(Duration::from_millis(60)).await;
                 let (mut tx, rx) = dial_as(
                     ctx_byz.child(label),
                     signer_byz.clone(),
@@ -981,7 +983,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
         )
         .await
         .unwrap();
-        wait_closed(&context, rx, "oversized payload (LIMIT + 1)").await;
+        wait_closed(&world, rx, "oversized payload (LIMIT + 1)").await;
         drop(tx);
 
         // An unregistered channel ends the connection before the next message.
@@ -1004,7 +1006,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
                 .encode(),
             )
             .await;
-        wait_closed(&context, rx, "unregistered channel u64::MAX").await;
+        wait_closed(&world, rx, "unregistered channel u64::MAX").await;
         drop(tx);
 
         // Empty frames and unknown discriminants terminate the connection.
@@ -1014,12 +1016,12 @@ fn test_multihead_byzantine_protocol_edge_cases() {
         ] {
             let (mut tx, rx) = admitted("bad_disc", &mut receiver_a).await;
             tx.send(IoBuf::from(bad_frame)).await.unwrap();
-            wait_closed(&context, rx, tag).await;
+            wait_closed(&world, rx, tag).await;
             drop(tx);
         }
 
         // Ten dials compete for four handshakes and one routed connection.
-        context.sleep(Duration::from_millis(60)).await;
+        world.sleep(Duration::from_millis(60)).await;
         let mut race_handles = Vec::new();
         for k in 0..10usize {
             let ctx_k = ctx_byz.child("race").with_attribute("k", k);
@@ -1039,6 +1041,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
             race_conns.len() >= 2,
             "duplicate handshakes must reach the reservation race"
         );
+
         // A second routed probe would precede the next admission marker on receiver_a.
         for (tx, _) in &mut race_conns {
             let _ = tx
@@ -1090,7 +1093,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
         .await;
 
         // Two new sets evict the last set that contains the slow peer.
-        let evict_time = context.current();
+        let evict_time = world.current();
         oracle_a.track(1, keyed_peers(honest_only_map.clone()));
         oracle_a.track(2, keyed_peers(honest_only_map));
         assert!(oracle_a.peer_set(2).await.is_some());
@@ -1105,7 +1108,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
             probe_closed(tx, rx, after, closed_tx).await;
         });
         assert_closed_without_peer_payload(
-            &context,
+            &world,
             &mut receiver_a,
             &pk_byz,
             closed_rx,
