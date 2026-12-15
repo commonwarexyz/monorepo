@@ -18,8 +18,8 @@
 //!   the ordering), so an attacker can grind the key suffix to flood one partition with distinct
 //!   translated keys. Spilling bounds flooding M keys from O(M^2) to O(M log M).
 //! - *Honest high-occupancy growth at low `P`.* With few partitions a uniform workload fills them: a
-//!   `P=1` index (256 partitions) is guaranteed to spill once it holds more than 256*511 = 130,816
-//!   entries, `P=2` past ~33M, while `P=3`'s 16.8M partitions push this past ~8.5B (so P=3 is
+//!   `P=1` index (256 partitions) is guaranteed to spill once it holds more than 256*1023 = 261,888
+//!   entries, `P=2` past ~67M, while `P=3`'s 16.8M partitions push this past ~17B (so P=3 is
 //!   effectively unreachable under honest load).
 //!
 //! A partition also fills when one key collects many values, from keys that collide on the full
@@ -32,7 +32,9 @@
 //! A lookup scans every value of its key, so a key with `M` values costs O(M) per lookup whether or
 //! not its partition has spilled. Every index that resolves collisions pays this scan, including
 //! the flat `crate::index::ordered::Index`. `M` stays near 1 only when the indexed `P + N`-byte
-//! prefix is well-distributed, so use enough prefix bytes and high-entropy keys.
+//! prefix is well-distributed, so use enough prefix bytes and high-entropy keys. With `P=3`,
+//! [`FourCap`](crate::translator::FourCap) (3 + 4 = 7 bytes, stored as `u32`) is typically
+//! adequate and saves 4 bytes per entry over [`EightCap`](crate::translator::EightCap).
 //!
 //! A caller-held cursor can temporarily grow an inline partition to or past the spill threshold.
 //! The next index mutation of that partition spills it before access. `insert_and_retain` performs
@@ -67,10 +69,10 @@ use std::{
 
 /// Sorted-array length at which a partition converts to a `BTreeMap`, bounding the O(occupancy)
 /// insert memmove to O(log occupancy). A partition reaches this from adversarial distinct-key
-/// grinding or from honest growth once partitions fill: a spill is guaranteed past 256*511 = 130,816
-/// entries at `P=1`, past ~33M at `P=2`, and only past ~8.5B at `P=3` (so P=3 effectively never
-/// spills under honest load). See the module docs.
-pub(crate) const SPILL_THRESHOLD: usize = 512;
+/// grinding or from honest growth once partitions fill: a spill is guaranteed past 256*1023 =
+/// 261,888 entries at `P=1`, past ~67M at `P=2`, and only past ~17B at `P=3` (so P=3 effectively
+/// never spills under honest load). See the module docs.
+pub(crate) const SPILL_THRESHOLD: usize = 1024;
 
 /// The number of updates to each of a parallel-build worker's metrics that it batches into one
 /// update of the full index's metric. Until the worker's range is installed, the full index lacks

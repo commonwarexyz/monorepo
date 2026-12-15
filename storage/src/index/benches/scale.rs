@@ -24,7 +24,7 @@ use commonware_runtime::{
 };
 use commonware_storage::{
     index::{Unordered, ordered, partitioned, unordered},
-    translator::{Cap, EightCap},
+    translator::{Cap, EightCap, FourCap},
 };
 use commonware_utils::{TestRng, Widen};
 use rand::Rng;
@@ -176,9 +176,9 @@ fn main() {
 
         // Each variant is built once; insert is the timed build, lookup re-seeds and reuses the
         // populated index. P=3 ordered SoA (the structure under test) runs first, with byte-array
-        // keys and then with the integer keys QMDB's P=3 ordered config uses. The flat BTree is
-        // last because it is by far the slowest/heaviest baseline. (Ordered P=1/P=2 and unordered
-        // P=3 are omitted: pathological build, or 16.8M hashmaps.)
+        // keys and then with the `FourCap` integer keys QMDB's P=3 ordered config uses. The flat
+        // BTree is last because it is by far the slowest/heaviest baseline. (Ordered P=1/P=2 and
+        // unordered P=3 are omitted: pathological build, or 16.8M hashmaps.)
         macro_rules! run {
             ($name:literal, $index:expr) => {{
                 if only.is_empty() || only.iter().any(|v| v.as_str() == $name) {
@@ -199,8 +199,8 @@ fn main() {
             partitioned::ordered::Index::<_, _, 3>::new(DummyMetrics, Cap::<5>::new())
         );
         run!(
-            "partitioned_ordered_3_eightcap",
-            partitioned::ordered::Index::<_, _, 3>::new(DummyMetrics, EightCap)
+            "partitioned_ordered_3_fourcap",
+            partitioned::ordered::Index::<_, _, 3>::new(DummyMetrics, FourCap)
         );
         run!("unordered", unordered::Index::new(DummyMetrics, EightCap));
         run!(

@@ -47,8 +47,8 @@
 //! cache of that many pages instead.
 //!
 //! The optional index flavor (default `ordered`) selects the key index: `ordered` is the P=3
-//! partitioned ordered index (the inline-SoA config for large key sets), `unordered` the P=2
-//! (65,536 partition) hash index. Bench a database with the flavor it was generated with, since the
+//! partitioned ordered index with `FourCap` (the inline-SoA config for large key sets),
+//! `unordered` the P=2 (65,536 partition) hash index. Bench a database with the flavor it was generated with, since the
 //! two db variants write different operation logs.
 //!
 //! Each invocation does exactly one reopen, so `init` numbers are warm only if the OS file cache is
@@ -112,7 +112,7 @@ const KEY_ZIPF_EXPONENT: f64 = 1.0;
 /// The key index flavor a database is generated and benched with (see the module docs).
 #[derive(Clone, Copy)]
 enum IndexKind {
-    /// The P=3 partitioned ordered index.
+    /// The P=3 partitioned ordered index (with `FourCap`).
     Ordered,
     /// The P=2 (65,536 partition) unordered hash index.
     Unordered,
@@ -310,15 +310,16 @@ fn generate(
     let elapsed = Runner::new(cfg).start(|ctx| async move {
         // Generate with the same index flavor the bench reopens with (concurrency 1: generation
         // opens an empty db, so there is nothing to build in parallel).
-        let config = any_fix_cfg_full(&ctx, ITEMS_PER_BLOB, PAGE_CACHE_SIZE, NZUsize!(1));
         match index {
             IndexKind::Ordered => {
+                let config = any_fix_cfg_full(&ctx, ITEMS_PER_BLOB, PAGE_CACHE_SIZE, NZUsize!(1));
                 let db = AnyOFixP3Db::<Mmr>::init(ctx.child("storage"), config, None)
                     .await
                     .unwrap();
                 populate(db, keyspace, num_updates, zipf_exponent).await
             }
             IndexKind::Unordered => {
+                let config = any_fix_cfg_full(&ctx, ITEMS_PER_BLOB, PAGE_CACHE_SIZE, NZUsize!(1));
                 let db = AnyUFixP64kDb::<Mmr>::init(ctx.child("storage"), config, None)
                     .await
                     .unwrap();
@@ -383,7 +384,6 @@ fn get_bench(
         // production runs.
         let cache_pages = cache_pages.unwrap_or(MIN_PAGE_CACHE_SIZE);
         let cache_mode = format!("{cache_pages} pages");
-        let config = any_fix_cfg_full(&ctx, ITEMS_PER_BLOB, cache_pages, THREADS);
 
         let batch_mode = batch.map_or_else(|| "point".to_string(), |b| format!("get_many x{b}"));
         println!(
@@ -395,6 +395,7 @@ fn get_bench(
         let open_start = Instant::now();
         match index {
             IndexKind::Ordered => {
+                let config = any_fix_cfg_full(&ctx, ITEMS_PER_BLOB, cache_pages, THREADS);
                 let db = Arc::new(
                     AnyOFixP3Db::<Mmr>::init(ctx.child("db"), config, None)
                         .await
@@ -412,6 +413,7 @@ fn get_bench(
                 .await;
             }
             IndexKind::Unordered => {
+                let config = any_fix_cfg_full(&ctx, ITEMS_PER_BLOB, cache_pages, THREADS);
                 let db = Arc::new(
                     AnyUFixP64kDb::<Mmr>::init(ctx.child("db"), config, None)
                         .await
@@ -576,17 +578,22 @@ fn time_init(
     }
 
     Runner::new(cfg.clone()).start(|ctx| async move {
-        let mut config = any_fix_cfg_full(&ctx, ITEMS_PER_BLOB, PAGE_CACHE_SIZE, concurrency);
-        config.init_cache = cache_size;
-        let start = Instant::now();
         match index {
             IndexKind::Ordered => {
+                let mut config =
+                    any_fix_cfg_full(&ctx, ITEMS_PER_BLOB, PAGE_CACHE_SIZE, concurrency);
+                config.init_cache = cache_size;
+                let start = Instant::now();
                 let db = AnyOFixP3Db::<Mmr>::init(ctx.child("storage"), config, None)
                     .await
                     .unwrap();
                 measure(&db, start)
             }
             IndexKind::Unordered => {
+                let mut config =
+                    any_fix_cfg_full(&ctx, ITEMS_PER_BLOB, PAGE_CACHE_SIZE, concurrency);
+                config.init_cache = cache_size;
+                let start = Instant::now();
                 let db = AnyUFixP64kDb::<Mmr>::init(ctx.child("storage"), config, None)
                     .await
                     .unwrap();

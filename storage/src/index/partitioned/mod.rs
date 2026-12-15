@@ -19,9 +19,16 @@
 //! impractical and fail to compile.
 //!
 //! For the [`ordered`] variant a smaller prefix also lowers the point at which partitions spill to a
-//! `BTreeMap` (see its docs): a `P=1` index is guaranteed to spill once it holds more than 130,816
+//! `BTreeMap` (see its docs): a `P=1` index is guaranteed to spill once it holds more than 261,888
 //! entries, so prefer `P=2` or higher when keeping ordered access mostly inline matters at that
 //! scale.
+//!
+//! Because the `P` prefix bytes already distinguish partitions, the translator only needs enough
+//! suffix bytes to keep collisions rare within a partition (`P + N` total prefix bytes). With
+//! `P=3`, [`FourCap`](crate::translator::FourCap) already indexes a 7-byte (56-bit) key prefix
+//! while storing 4-byte `u32` keys instead of 8-byte `u64` keys under
+//! [`EightCap`](crate::translator::EightCap), saving 4 bytes per entry in the [`ordered`]
+//! struct-of-arrays key vectors.
 
 pub mod ordered;
 pub mod unordered;
