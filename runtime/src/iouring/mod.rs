@@ -17,15 +17,39 @@
 //! nothing to run can steal half of another worker's queued tasks, rounded
 //! down, so a task queued alone behind a long poll waits for it.
 //!
-//! Dedicated and blocking tasks each receive a supervised thread and io_uring
-//! ring. Their ordinary descendants execute on the pool. Task factories run
-//! synchronously on the thread that calls [`crate::Spawner::spawn`].
+//! Each dedicated task receives a supervised thread and io_uring ring. Blocking
+//! tasks run on up to [`Config::with_max_blocking_threads`] blocking threads,
+//! one task at a time on each. A blocking thread exits once it has waited idle
+//! for 10 seconds. Blocking tasks beyond the limit wait for a thread to finish
+//! its task, and blocking threads take them in the order their spawns queue
+//! them, once their task factories have returned. Thread-local values on a
+//! blocking thread outlive its tasks, and their destructors run when the thread
+//! exits. Ordinary descendants of dedicated and blocking tasks execute on the
+//! pool. Task factories run synchronously on the thread that calls
+//! [`crate::Spawner::spawn`].
+//!
+//! Blocking threads have no io_uring ring, so the kernel's io_uring resources
+//! do not grow with blocking concurrency. The runner starts one blocking I/O
+//! worker with its pool, a thread with a ring of its own outside the blocking
+//! thread limit, which performs the ring-backed I/O of every blocking task
+//! until the runner shuts down. Storage namespace operations (open, scan, and
+//! removal), binds, and accepts that find a connection waiting run
+//! synchronously on the blocking thread itself. Like a pool worker's failure, a
+//! failure of the blocking I/O worker fails the runner, and so does a panic in
+//! a waker or buffer destructor that it runs for a blocking task's I/O.
+//!
+//! Ring-backed I/O in a blocking task is slower than in an ordinary or
+//! dedicated task, since each operation crosses to the blocking I/O worker's
+//! thread (see [`Config`]).
 //!
 //! Sockets, blobs, and pending I/O and sleep futures can move between workers.
 //! Registrations stay on their original worker without keeping it alive. If it
 //! closes, pending I/O futures return errors, and pending sleeps whose deadline
-//! has not passed panic when polled. [`crate::Blob::start_sync`] handles can be
-//! awaited on another thread, even after the original runner shuts down.
+//! has not passed panic when polled. The worker of a dedicated task closes when
+//! the task ends. The I/O and sleeps a blocking task registered close when the
+//! task ends, even when its thread then runs another blocking task.
+//! [`crate::Blob::start_sync`] handles can be awaited on another thread, even
+//! after the original runner shuts down.
 //!
 //! # Ownership
 //!
@@ -51,26 +75,36 @@
 //!
 //! # Requirements and Progress
 //!
-//! The runtime requires Linux 7.0 or newer. Each worker's ring uses
-//! single-issuer mode with deferred task work and rewinds its submission queue
-//! on every enter. Task polls must return so their worker can service I/O and
-//! deadlines. I/O stays registered on the worker that first polled it, so a
-//! poll that blocks one worker also delays its results for tasks that have
-//! moved elsewhere. Sleeps stay registered there too, but a busy pool peer
-//! expires a blocked pool worker's sleeps once they are about a millisecond
-//! overdue. No peer expires a dedicated worker's sleeps, and while every other
-//! pool worker is parked, none expires a pool worker's either.
+//! The runtime requires Linux 7.0 or newer. Each ring uses single-issuer mode
+//! with deferred task work and rewinds its submission queue on every enter.
+//! Task polls must return so their worker can service I/O and deadlines. I/O
+//! stays registered on the worker that first polled it, or on the blocking I/O
+//! worker for a blocking task, so a poll that blocks one worker also delays its
+//! results for tasks that have moved elsewhere. The blocking I/O worker polls
+//! no task, so a blocking task's I/O is not held up this way. It runs the
+//! wakers and buffer destructors of every blocking task's I/O, though, so a
+//! waker or destructor that blocks delays the I/O of all blocking tasks. Sleeps
+//! stay registered on the worker that first polled them too, but a busy pool
+//! peer expires a blocked pool worker's sleeps once they are about a
+//! millisecond overdue. No peer expires the sleeps of a dedicated or blocking
+//! task's worker, and while every other pool worker is parked, none expires a
+//! pool worker's either.
 //!
 //! # I/O in Flight
 //!
-//! Open workers never refuse I/O or limit how much network I/O is in flight. A
-//! network request is submitted to the kernel as soon as its worker's
-//! submission queue has room and waits there for its socket, so a receive
-//! waiting on its peer cannot hold back the send that answers it. A network
-//! request whose deadline passes, and a network request or read whose future is
-//! dropped or whose worker closes before staging, end without reaching the
-//! kernel. Each worker keeps at most [`Config::with_storage_queue_depth`]
-//! storage requests in flight, and further ones wait on the worker in order.
+//! Open workers never refuse I/O or limit how much network I/O is in flight,
+//! except that a blocking task's I/O fails at once after the blocking I/O
+//! worker has failed, with its operation's error. A network request is
+//! submitted to the kernel as soon as its worker's submission queue has room
+//! and waits there for its socket, so a receive waiting on its peer cannot hold
+//! back the send that answers it. A network request whose deadline passes, and
+//! a network request or read whose worker closes, or whose future is dropped on
+//! that worker, before staging, end without reaching the kernel. A drop on
+//! another thread, including any drop of a blocking task's I/O, takes effect
+//! once the worker receives it, so the request may reach the kernel first,
+//! unless the blocking I/O worker had not admitted it yet. Each worker with a
+//! ring keeps at most [`Config::with_storage_queue_depth`] storage requests in
+//! flight, and further ones wait on the worker in order.
 //! [`Config::with_ring_size`] only bounds how many requests one submission
 //! passes to the kernel. Completions that do not fit in the completion queue
 //! wait in the kernel. A completion the kernel drops fails its worker, and the
@@ -78,15 +112,21 @@
 //!
 //! # Shutdown
 //!
-//! On shutdown, the runner rejects new tasks and I/O, aborts supervised tasks,
-//! and drains registered I/O before returning. The first poll registers an I/O
-//! request with its worker. Registered storage writes, syncs, and resizes run to
-//! completion even if their futures are dropped while still queued. For pending
-//! reads and network operations, dropping the future or closing the worker
-//! requests cancellation.
+//! On shutdown, the runner rejects new tasks and the I/O of pool tasks, aborts
+//! supervised tasks, and drains registered I/O before returning. Dedicated and
+//! blocking tasks still running can register I/O until they end. The first poll
+//! registers an I/O request with its worker. Registered storage writes, syncs,
+//! and resizes run to completion even if their futures are dropped while still
+//! queued. For pending reads and network operations, dropping the future or
+//! closing the worker requests cancellation.
 //!
-//! Shutdown waits for all workers to finish runtime cleanup and failure publication,
-//! with no timeout. No pool worker closes its mailbox or io_uring ring until
+//! Shutdown waits for all workers to finish runtime cleanup and failure
+//! publication, including the blocking I/O worker, with no timeout. The runner
+//! stops the blocking I/O worker only once every dedicated and blocking task
+//! has finished and every blocking thread has exited, and the worker finishes
+//! the writes, syncs, and resizes that blocking tasks registered before it
+//! exits. A blocking I/O worker that fails stops earlier, once it has finished
+//! those it holds. No pool worker closes its mailbox or io_uring ring until
 //! every pool task's future has been dropped, though dedicated and blocking
 //! tasks may still run and find a pool worker closed. Native thread-local
 //! destructors may run after the runner returns.

@@ -20,9 +20,12 @@
 //! through it, without a message. See the scheduler's [idle] module for parking
 //! order.
 //!
+//! A blocking task hands its I/O requests and releases to the blocking I/O
+//! worker through [`Message::Proxy`] (see [`super::proxy`]).
+//!
 //! [idle]: crate::iouring::sched::idle
 
-use super::{park::Unparker, request::RequestOutput, waiter::WaiterId};
+use super::{park::Unparker, proxy, request::RequestOutput, waiter::WaiterId};
 use crate::Error;
 use commonware_utils::channel::oneshot;
 use std::mem;
@@ -51,6 +54,8 @@ pub enum Message {
     /// Stop observing an admitted operation or retained result, for an
     /// operation dropped on another thread.
     Cancel(WaiterId),
+    /// A message of the blocking I/O handoff (see [`proxy`]).
+    Proxy(proxy::Message),
 }
 
 /// Queue state synchronized between producers and the owning worker.

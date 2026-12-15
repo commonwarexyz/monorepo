@@ -10,7 +10,7 @@ use super::{
                 tests::{fail_after_completion, in_flight, make_file, on_service_while_acquiring},
             },
             park::{Unparker, tests::waiting},
-            request::{RecvRequest, Request, RequestOutput, SyncRequest},
+            request::{RecvRequest, Request, RequestOutput, SendRequest, SyncRequest},
             waiter::{Observer, WaiterId},
         },
         operation::{Operation, start_sync},
@@ -30,13 +30,14 @@ use super::{
     *,
 };
 use crate::{
-    Blob as _, IoBufMut, IoBufsMut, Listener as _, Metrics as _, Network as _, ReadOptions,
-    Resolver as _, Runner as _, Sink as _, Storage as _, Strategizer as _, Stream as _,
-    WriteOptions,
+    Blob as _, IoBuf, IoBufMut, IoBufs, IoBufsMut, Listener as _, Metrics as _, Network as _,
+    ReadOptions, Resolver as _, Runner as _, Sink as _, Storage as _, Strategizer as _,
+    Stream as _, WriteOptions,
     utils::{extract_panic_message, reschedule},
 };
+use bytes::Bytes;
 use commonware_parallel::Strategy as _;
-use commonware_utils::{NZDuration, channel::oneshot, sync::OwnedAsyncMutexGuard};
+use commonware_utils::{NZDuration, NZUsize, channel::oneshot, sync::OwnedAsyncMutexGuard};
 use futures::{
     FutureExt,
     executor::block_on,
@@ -48,7 +49,7 @@ use std::{
     collections::HashSet,
     fs::{self, File},
     future::{Pending, Ready},
-    io::{self, Write as _},
+    io::{self, Read as _, Write as _},
     os::{fd::OwnedFd, unix::net::UnixStream},
     panic::panic_any,
     process::Command,
@@ -72,6 +73,10 @@ thread_local! {
     /// Index of the pool worker to fail, and whether it fails at thread launch
     /// (true) or at startup (false).
     static POOL_FAIL_AT: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
+
+    /// Whether the blocking I/O worker of the next runner started on this
+    /// thread fails at thread launch (true) or at startup (false).
+    static BLOCKING_IO_FAIL: Cell<Option<bool>> = const { Cell::new(None) };
 
     /// Whether the next native startup on this thread fails. Worker zero starts
     /// on the runner's thread, so this fails a runner's first worker.
@@ -132,6 +137,17 @@ pub fn before_pool_worker(shared: &Arc<Shared>, index: usize) -> Option<impl Dro
     Some(inject_worker_fault(&shared.workers, WorkerFault::Startup))
 }
 
+/// Once a test arms `BLOCKING_IO_FAIL`, record the runner's shared services
+/// and pool so the test can check that both are released, and fail the
+/// blocking I/O worker as armed, at thread launch or at startup.
+pub(super) fn before_blocking_io(shared: &Arc<Shared>) -> Option<impl Drop> {
+    let launch = BLOCKING_IO_FAIL.take()?;
+    POOL_SHARED.with(|slot| *slot.borrow_mut() = Arc::downgrade(shared));
+    POOL_KEPT.with(|slot| *slot.borrow_mut() = Some(shared.pool.clone()));
+    assert!(!launch, "injected blocking I/O thread launch failure");
+    Some(inject_worker_fault(&shared.workers, WorkerFault::Startup))
+}
+
 /// Clear the current thread's parking assertion when its test root finishes or unwinds.
 struct ParkGuard;
 
@@ -143,15 +159,17 @@ impl Drop for ParkGuard {
 
 /// One event intercepted within a selected runner's worker lifecycle.
 enum WorkerFault {
-    /// Reject thread creation after taking ownership of its launch payload.
+    /// Reject thread creation after taking ownership of its launch.
     Launch,
     /// Fail io_uring ring initialization on the newly created worker thread.
     Startup,
-    /// Pause a worker after it releases its registration.
+    /// Pause a worker after it releases its reservation.
     AfterRelease(Box<dyn FnOnce() + Send>),
+    /// Pause a blocking thread that has given up its slot, before it exits.
+    BeforeBlockingExit(Box<dyn FnOnce() + Send>),
 }
 
-/// Fault state shared between a test and its dedicated worker threads.
+/// Fault state shared between a test and the worker threads of its runner.
 struct WorkerFaultEntry {
     /// Worker registry identity without retaining the runtime's shared services.
     workers: Weak<Workers>,
@@ -198,13 +216,13 @@ fn inject_worker_fault(registry: &Arc<Workers>, fault: WorkerFault) -> WorkerFau
 
 /// Detach the selected event so it can run without holding the injection lock.
 fn take_worker_fault(
-    registry: &Arc<Workers>,
+    registry: &Workers,
     matches: impl FnOnce(&WorkerFault) -> bool,
 ) -> Option<WorkerFault> {
     let mut faults = WORKER_FAULTS.lock();
     let entry = faults
         .iter_mut()
-        .find(|entry| ptr::eq(entry.workers.as_ptr(), Arc::as_ptr(registry)))?;
+        .find(|entry| ptr::eq(entry.workers.as_ptr(), registry))?;
 
     if entry.fault.as_ref().is_some_and(matches) {
         entry.fault.take()
@@ -213,20 +231,41 @@ fn take_worker_fault(
     }
 }
 
-/// Model a rejected thread destroying its payload before reporting launch failure.
-pub(super) fn before_launch(payload: Launch) -> Launch {
-    if take_worker_fault(&payload.active.0, |fault| {
+/// Model a rejected thread destroying `launch` before reporting launch failure.
+pub(super) fn before_dedicated_launch(launch: Launch) -> Launch {
+    if take_worker_fault(&launch.shared.workers, |fault| {
         matches!(fault, WorkerFault::Launch)
     })
     .is_some()
     {
         // Dispose before raising the injected panic so a destructor can itself
         // panic without causing a second panic during unwinding.
-        drop(payload);
+        drop(launch);
         panic!("failed to spawn thread: injected worker launch failure");
     }
 
-    payload
+    launch
+}
+
+/// Reject the creation of a blocking thread, as a failed thread creation would,
+/// when a launch fault is installed for `registry`. Runs under the registry's
+/// lock, which the fault state does not take.
+pub(super) fn before_blocking_thread(registry: &Arc<Workers>) -> io::Result<()> {
+    if take_worker_fault(registry, |fault| matches!(fault, WorkerFault::Launch)).is_some() {
+        return Err(io::Error::other("injected worker launch failure"));
+    }
+
+    Ok(())
+}
+
+/// Run a one-shot callback on a blocking thread that has given up its slot,
+/// before it exits and stops counting in `registry`.
+pub(super) fn before_blocking_exit(registry: &Arc<Workers>) {
+    if let Some(WorkerFault::BeforeBlockingExit(callback)) = take_worker_fault(registry, |fault| {
+        matches!(fault, WorkerFault::BeforeBlockingExit(_))
+    }) {
+        callback();
+    }
 }
 
 /// Reject native initialization before the io_uring ring is created, on the
@@ -244,7 +283,8 @@ pub(super) fn before_startup(registry: &Arc<Workers>) -> io::Result<()> {
     Ok(())
 }
 
-/// Run a one-shot callback after the worker count and its lock have been released.
+/// Run a one-shot callback after a reservation has been released and the
+/// registry unlocked.
 pub(super) fn after_release(registry: &Arc<Workers>) {
     if let Some(WorkerFault::AfterRelease(callback)) = take_worker_fault(registry, |fault| {
         matches!(fault, WorkerFault::AfterRelease(_))
@@ -293,7 +333,7 @@ impl Drop for PanicPayload {
 
 /// Rejected future whose destructor checks that worker tracking still covers it.
 struct RejectedPayload {
-    /// Worker registry kept unlocked with one active worker during disposal.
+    /// Worker registry kept unlocked with one reservation during disposal.
     workers: Arc<Workers>,
     /// Number of times the rejected future was destroyed.
     drops: Arc<AtomicUsize>,
@@ -312,7 +352,7 @@ impl Future for RejectedPayload {
 impl Drop for RejectedPayload {
     fn drop(&mut self) {
         // Taking the lock also checks that launch released it before disposal.
-        assert_eq!(self.workers.state.lock().active, 1);
+        assert_eq!(self.workers.state().reservations, 1);
         self.drops.fetch_add(1, Ordering::SeqCst);
         assert!(!self.panic_on_drop, "rejected payload destructor failed");
     }
@@ -339,19 +379,13 @@ fn run_startup_failure_case(case: &str) {
             Runner::new(config().with_worker_threads(NZUsize!(2))).start(|_| async {});
         }
 
-        // A dedicated or blocking worker fails on its own thread while the
-        // root runs, which closes the task's handle.
-        "dedicated" | "dedicated_caught" | "blocking" => {
+        // A dedicated worker fails on its own thread while the root runs, which
+        // closes the task's handle.
+        "dedicated" | "dedicated_caught" => {
             let catch = case == "dedicated_caught";
             Runner::new(config().with_catch_panics(catch)).start(|context| async move {
                 let _fault = inject_worker_fault(&context.shared.workers, WorkerFault::Startup);
-                let worker = context.child("failed");
-                let worker = if case == "blocking" {
-                    worker.shared(true)
-                } else {
-                    worker.dedicated()
-                };
-                let failed = worker.spawn(|_| async {});
+                let failed = context.child("failed").dedicated().spawn(|_| async {});
                 assert!(matches!(failed.await, Err(Error::Closed)));
 
                 // Keep the root active until it observes an uncaught failure.
@@ -360,15 +394,23 @@ fn run_startup_failure_case(case: &str) {
                 }
             });
         }
+
+        // The blocking I/O worker fails on its own thread before the root is
+        // built.
+        "blocking_io" => {
+            BLOCKING_IO_FAIL.set(Some(false));
+            Runner::new(config()).start(|_| async {});
+        }
         _ => panic!("unknown startup failure case {case}"),
     }));
 
     // Only caught task panics keep the runner running. Otherwise its failure
     // carries the startup error.
+    let caught = case.ends_with("_caught");
     match result {
-        Ok(()) => assert_eq!(case, "dedicated_caught"),
+        Ok(()) => assert!(caught),
         Err(panic) => {
-            assert_ne!(case, "dedicated_caught");
+            assert!(!caught);
             assert!(
                 extract_panic_message(&*panic)
                     .contains("injected native worker initialization failure")
@@ -527,6 +569,7 @@ thread_local! {
     /// Callback run once by this thread's runner after the pool has closed and
     /// before the supervision tree is aborted.
     static BEFORE_ABORT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+
 }
 
 /// Whether worker `index` of `pool` is published idle and waits for a wake,
@@ -561,6 +604,21 @@ fn wait_until_every_worker_waits(pool: &Pool) {
 fn spin_until(done: impl Fn() -> bool, what: &str) {
     let deadline = Instant::now() + TEST_TIMEOUT;
     while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::hint::spin_loop();
+    }
+}
+
+/// Poll `future` with a waker that does nothing until it is ready, and return
+/// its output. Panics with `what` if it is not ready within [`TEST_TIMEOUT`].
+fn poll_until_ready<F: Future + Unpin>(future: &mut F, what: &str) -> F::Output {
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let mut cx = TaskContext::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(output) = Pin::new(&mut *future).poll(&mut cx) {
+            return output;
+        }
+
         assert!(Instant::now() < deadline, "{what}");
         std::hint::spin_loop();
     }
@@ -1219,6 +1277,7 @@ fn test_config_validation_before_startup() {
     // The documented defaults are valid.
     let mut defaults = Config::default();
     assert_eq!(defaults.worker_threads(), NZUsize!(2));
+    assert_eq!(defaults.max_blocking_threads().get(), 512);
     assert_eq!(defaults.global_queue_interval(), NZU32!(31));
     assert_eq!(defaults.storage_queue_depth(), NZU32!(1024));
     defaults.validate();
@@ -1660,7 +1719,7 @@ fn test_factories_execute_synchronously_on_the_caller() {
 }
 
 #[test]
-fn test_blocking_parents_can_wait_for_ordinary_descendants() {
+fn test_dedicated_and_blocking_parents_can_wait_for_ordinary_descendants() {
     let ordinary = thread::current().id();
     Runner::new(config()).start(|context| async move {
         for blocking in [false, true] {
@@ -1682,7 +1741,7 @@ fn test_blocking_parents_can_wait_for_ordinary_descendants() {
                         });
 
                         // The root awaits this parent asynchronously, leaving the ordinary
-                        // worker available while this dedicated thread blocks.
+                        // worker available while the parent's thread blocks.
                         assert_eq!(receiver.recv_timeout(TEST_TIMEOUT).unwrap(), ordinary);
                     }
                 })
@@ -1739,7 +1798,7 @@ fn test_aborted_context_skips_factories_for_every_placement() {
             assert!(matches!(handle.now_or_never(), Some(Err(Error::Closed))));
         }
 
-        assert_eq!(context.shared.workers.state.lock().active, 0);
+        assert_eq!(context.shared.workers.state().reservations, 0);
     });
 }
 
@@ -1769,7 +1828,7 @@ fn test_closed_task_set_skips_local_and_foreign_factories() {
 }
 
 #[test]
-fn test_closed_registry_skips_dedicated_factories() {
+fn test_closed_registry_skips_dedicated_and_blocking_factories() {
     Runner::new(config()).start(|context| async move {
         // Leave supervision open so rejection must come from worker registration.
         context.shared.workers.close();
@@ -1784,12 +1843,12 @@ fn test_closed_registry_skips_dedicated_factories() {
             assert!(matches!(handle.now_or_never(), Some(Err(Error::Closed))));
         }
 
-        assert_eq!(context.shared.workers.state.lock().active, 0);
+        assert_eq!(context.shared.workers.state().reservations, 0);
     });
 }
 
 #[test]
-fn test_closed_runner_rejects_dedicated_payload_without_invoking_closure() {
+fn test_closed_runner_rejects_blocking_spawn_before_factory() {
     let escaped = Runner::new(config()).start(|context| async { context });
     let drops = Arc::new(AtomicUsize::new(0));
     let payload = DropCount(drops.clone());
@@ -1810,21 +1869,21 @@ fn test_closed_runner_rejects_dedicated_payload_without_invoking_closure() {
 fn test_reservation_before_close_remains_counted_until_release() {
     let registry = Arc::new(Workers::default());
     let worker_registry = registry.clone();
-    let (reserved, reservation) = mpsc::channel();
+    let (reserved, reserving) = mpsc::channel();
     let (release, released) = mpsc::channel();
 
     let worker = thread::spawn(move || {
-        let active = worker_registry.reserve().unwrap();
+        let reservation = worker_registry.reserve().unwrap();
         reserved.send(()).unwrap();
         released.recv_timeout(TEST_TIMEOUT).unwrap();
-        drop(active);
+        drop(reservation);
     });
 
-    // Close only after the worker owns a lease. Closure rejects new reservations
-    // while retaining responsibility for this worker.
-    reservation.recv_timeout(TEST_TIMEOUT).unwrap();
+    // Close only after the worker owns a reservation. Closure rejects new
+    // reservations while retaining responsibility for this worker.
+    reserving.recv_timeout(TEST_TIMEOUT).unwrap();
     registry.close();
-    assert_eq!(registry.state.lock().active, 1);
+    assert_eq!(registry.state().reservations, 1);
     assert!(registry.reserve().is_none());
 
     let waiting_registry = registry.clone();
@@ -1839,13 +1898,13 @@ fn test_reservation_before_close_remains_counted_until_release() {
         Err(mpsc::TryRecvError::Empty)
     ));
 
-    // Releasing the last lease permits the registry wait to finish.
+    // Releasing the last reservation permits the registry wait to finish.
     release.send(()).unwrap();
     completion.recv_timeout(TEST_TIMEOUT).unwrap();
     worker.join().unwrap();
     waiter.join().unwrap();
 
-    assert_eq!(registry.state.lock().active, 0);
+    assert_eq!(registry.state().reservations, 0);
 }
 
 #[test]
@@ -1857,7 +1916,7 @@ fn test_closure_before_reservation_rejects_without_tracking() {
         .join()
         .unwrap();
 
-    assert_eq!(registry.state.lock().active, 0);
+    assert_eq!(registry.state().reservations, 0);
     registry.wait();
 }
 
@@ -1898,7 +1957,7 @@ fn test_shutdown_does_not_wait_for_an_unpublished_ordinary_factory() {
 }
 
 #[test]
-fn test_dedicated_reservation_covers_factory_construction_through_shutdown() {
+fn test_reservation_covers_factory_construction_through_shutdown() {
     /// Signal worker registration closure while ordinary tasks are destroyed.
     struct Closing(mpsc::Sender<()>);
 
@@ -1952,18 +2011,19 @@ fn test_dedicated_reservation_covers_factory_construction_through_shutdown() {
         // Worker registration is closed while the foreign factory remains blocked.
         let (registry, publisher) = received.recv_timeout(TEST_TIMEOUT).unwrap();
         closed.recv_timeout(TEST_TIMEOUT).unwrap();
-        assert!(registry.state.lock().closed);
-        assert_eq!(registry.state.lock().active, 1);
+        assert!(registry.state().closed);
+        assert_eq!(registry.state().reservations, 1);
         assert!(!runner.is_finished());
         assert_eq!(drops.load(Ordering::Relaxed), 0);
 
-        // The lease covers construction through rejected publication and disposal.
+        // The reservation covers construction through rejected publication and
+        // disposal.
         release.send(()).unwrap();
         let handle = publisher.join().unwrap();
         runner.join().unwrap();
 
         assert!(matches!(handle.now_or_never(), Some(Err(Error::Closed))));
-        assert_eq!(registry.state.lock().active, 0);
+        assert_eq!(registry.state().reservations, 0);
         assert_eq!(drops.load(Ordering::Relaxed), 1);
         assert!(!polled.load(Ordering::Relaxed));
     }
@@ -1994,7 +2054,7 @@ fn test_factory_panic_finishes_metrics_and_releases_reservation() {
                             execution,
                             Execution::Dedicated | Execution::Shared(true)
                         ));
-                        assert_eq!(registry.state.lock().active, reserved);
+                        assert_eq!(registry.state().reservations, reserved);
                         assert_eq!(factory_running.get(), 1);
                         panic!("factory failed");
                     })
@@ -2007,7 +2067,7 @@ fn test_factory_panic_finishes_metrics_and_releases_reservation() {
                 // Keep the attempted spawn counted, but finish its running metric immediately.
                 assert_eq!(spawned.get(), 1);
                 assert_eq!(running.get(), 0);
-                assert_eq!(context.shared.workers.state.lock().active, 0);
+                assert_eq!(context.shared.workers.state().reservations, 0);
 
                 assert_eq!(
                     context
@@ -2054,7 +2114,7 @@ fn test_retained_descendant_context_is_closed_before_parent_result() {
 }
 
 #[test]
-fn test_dedicated_completion_cancels_local_and_remote_descendants() {
+fn test_dedicated_and_blocking_parents_cancel_ordinary_and_dedicated_children() {
     for blocking in [false, true] {
         Runner::new(config()).start(|context| async move {
             let parent = context.child("parent");
@@ -2065,12 +2125,12 @@ fn test_dedicated_completion_cancels_local_and_remote_descendants() {
             };
             let descendants = parent
                 .spawn(|context| async move {
-                    let local = context.child("local").spawn(|_| pending::<()>());
-                    let remote = context
-                        .child("remote")
+                    let ordinary = context.child("ordinary").spawn(|_| pending::<()>());
+                    let dedicated = context
+                        .child("dedicated")
                         .dedicated()
                         .spawn(|_| pending::<()>());
-                    [local, remote]
+                    [ordinary, dedicated]
                 })
                 .await
                 .unwrap();
@@ -2146,7 +2206,7 @@ fn test_completed_dedicated_worker_does_not_close_sibling_registry() {
 }
 
 #[test]
-fn test_completed_workers_release_tracking_before_subsequent_launches() {
+fn test_blocking_tasks_release_their_reservations_between_spawns() {
     Runner::new(config()).start(|context| async move {
         for _ in 0..8 {
             context
@@ -2156,10 +2216,11 @@ fn test_completed_workers_release_tracking_before_subsequent_launches() {
                 .await
                 .unwrap();
 
-            // Handle completion can precede worker cleanup. Wait for the lease
-            // to retire before checking another launch for accumulated tracking.
+            // Handle completion can precede worker cleanup. Wait for the
+            // reservation to be released before checking another spawn for
+            // accumulated reservations.
             poll_fn(|cx| {
-                if context.shared.workers.state.lock().active == 0 {
+                if context.shared.workers.state().reservations == 0 {
                     Poll::Ready(())
                 } else {
                     cx.waker().wake_by_ref();
@@ -2171,6 +2232,99 @@ fn test_completed_workers_release_tracking_before_subsequent_launches() {
     });
 }
 
+/// Wait until `done` holds for the runner's worker registry, polling again
+/// after every other piece of work on the root's worker. Panics if it does not
+/// hold within [`TEST_TIMEOUT`].
+async fn until_workers(context: &Context, done: impl Fn(&blocking::State) -> bool) {
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    poll_fn(|cx| {
+        if done(&context.shared.workers.state()) {
+            Poll::Ready(())
+        } else {
+            assert!(Instant::now() < deadline, "the worker registry's state");
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+/// Wait until every dedicated and blocking task has released its reservation
+/// and every blocking thread that holds a slot waits idle.
+async fn until_blocking_idle(context: &Context) {
+    until_workers(context, |state| {
+        state.reservations == 0 && state.idle.len() == state.slots
+    })
+    .await;
+}
+
+/// A receive of one byte on `fd`, without a deadline, registered on the current
+/// worker.
+fn register_recv(fd: Arc<OwnedFd>) -> Operation {
+    Operation::register(Request::Recv(RecvRequest {
+        fd,
+        buf: IoBufMut::with_capacity(1),
+        offset: 0,
+        len: 1,
+        exact: true,
+        deadline: None,
+    }))
+}
+
+#[test]
+fn test_concurrent_blocking_tasks_perform_storage_io() {
+    let cfg = config().with_worker_threads(NZUsize!(2));
+    let directory = cfg.storage_directory().clone();
+    let (registry, shared) = Runner::new(cfg).start(|context| async move {
+        // Hold every task until all have started, so each runs on a thread of
+        // its own.
+        let tasks = 8;
+        let started = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..tasks as u8)
+            .map(|index| {
+                let started = started.clone();
+                context
+                    .child("blocking")
+                    .shared(true)
+                    .spawn(move |context| async move {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        spin_until(|| started.load(Ordering::SeqCst) == tasks, "every task");
+                        assert!(!Local::current().unwrap().borrow().has_driver());
+                        let (blob, _) = context.open("partition", &[index]).await.unwrap();
+                        for round in 0..16u64 {
+                            blob.write_at(round * 8, vec![index; 8], WriteOptions::default())
+                                .await
+                                .unwrap();
+                        }
+
+                        blob.sync().await.unwrap();
+                        let data = blob.read_at(8, 8, ReadOptions::default()).await.unwrap();
+                        assert_eq!(data.coalesce().as_ref(), &[index; 8]);
+                        thread::current().id()
+                    })
+            })
+            .collect();
+
+        let mut threads = HashSet::new();
+        for handle in handles {
+            threads.insert(handle.await.unwrap());
+        }
+
+        assert_eq!(threads.len(), tasks);
+        (
+            context.shared.workers.clone(),
+            Arc::downgrade(&context.shared),
+        )
+    });
+
+    // The blocking I/O worker stopped and released its services before the
+    // runner returned.
+    let state = registry.state();
+    assert_eq!((state.slots, state.threads, state.reservations), (0, 0, 0));
+    assert!(shared.upgrade().is_none());
+    fs::remove_dir_all(directory).unwrap();
+}
+
 /// The name of the current thread.
 fn thread_name() -> Option<String> {
     thread::current().name().map(str::to_string)
@@ -2178,6 +2332,19 @@ fn thread_name() -> Option<String> {
 
 #[test]
 fn test_runtime_threads_are_named() {
+    /// A waker that records the name of the thread that wakes it.
+    struct NameOnWake(Mutex<Option<Option<String>>>);
+
+    impl Wake for NameOnWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.lock().get_or_insert_with(thread_name);
+        }
+    }
+
     let caller = thread_name();
     Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
         // Worker zero runs on the runner's thread and keeps its name.
@@ -2194,11 +2361,1770 @@ fn test_runtime_threads_are_named() {
 
         assert_eq!(dedicated.as_deref(), Some("iou-dedicated"));
 
+        // The blocking I/O worker wakes the receive's waker on its thread.
+        let (blocking, io) = context
+            .child("blocking")
+            .shared(true)
+            .spawn(|_| async {
+                let (socket, mut peer) = UnixStream::pair().unwrap();
+                socket.set_nonblocking(true).unwrap();
+                let mut recv = register_recv(Arc::new(socket.into()));
+                let waker = Arc::new(NameOnWake(Mutex::new(None)));
+                let polled =
+                    Pin::new(&mut recv).poll(&mut TaskContext::from_waker(&waker.clone().into()));
+                assert!(polled.is_pending());
+                peer.write_all(b"x").unwrap();
+                spin_until(|| waker.0.lock().is_some(), "the wake");
+                let io = waker.0.lock().take().unwrap();
+                (thread_name(), io)
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(blocking.as_deref(), Some("iou-block-0"));
+        assert_eq!(io.as_deref(), Some("iou-block-io"));
+
         let (first, second) = context.strategy(NZUsize!(2)).join(thread_name, thread_name);
 
         for name in [first, second] {
             assert!(name.unwrap().starts_with("iou-rayon-"));
         }
+    });
+}
+
+/// Dropping a blocking operation after the blocking I/O worker admits it sends
+/// a release that cancels the request and drops its descriptor.
+#[test]
+fn test_release_queued_behind_admission_retires_the_request() {
+    Runner::new(config()).start(|context| async move {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let fd: Arc<OwnedFd> = Arc::new(socket.into());
+        let held = fd.clone();
+        context
+            .child("blocking")
+            .shared(true)
+            .spawn(move |context| async move {
+                let recv = register_recv(fd);
+                spin_until(
+                    || context.shared.pending_operations.get() == 1,
+                    "the admission",
+                );
+
+                drop(recv);
+            })
+            .await
+            .unwrap();
+
+        // The released request retires and drops the socket descriptor.
+        until_workers(&context, |_| {
+            Arc::strong_count(&held) == 1 && context.shared.pending_operations.get() == 0
+        })
+        .await;
+    });
+}
+
+#[test]
+fn test_receive_dropped_before_its_admission_reaches_no_socket() {
+    Runner::new(config()).start(|context| async move {
+        context
+            .child("blocking")
+            .shared(true)
+            .spawn(|_| async move {
+                // Hold the blocking I/O worker, so it takes the requests below
+                // in one batch and applies them over more than one turn.
+                let (_held, waking, release) = wake_blocking_io(true, false);
+                waking.recv_timeout(TEST_TIMEOUT).unwrap();
+
+                // Receives with a byte waiting, each dropped once the next has
+                // registered, so a turn ends between some admission and its
+                // release.
+                let mut sockets = Vec::new();
+                let mut previous = None;
+                for _ in 0..BATCH_SIZE {
+                    let (socket, mut peer) = UnixStream::pair().unwrap();
+                    socket.set_nonblocking(true).unwrap();
+                    peer.write_all(b"x").unwrap();
+                    sockets.push((socket.try_clone().unwrap(), peer));
+                    drop(previous.replace(register_recv(Arc::new(socket.into()))));
+                }
+
+                drop(previous);
+                drop(release);
+
+                // A later receive completes once the worker has applied every
+                // release, and none of the dropped receives took its byte.
+                let (socket, mut peer) = UnixStream::pair().unwrap();
+                socket.set_nonblocking(true).unwrap();
+                peer.write_all(b"x").unwrap();
+                register_recv(Arc::new(socket.into())).await.unwrap();
+                for (mut socket, _peer) in sockets {
+                    assert_eq!(socket.read(&mut [0; 1]).unwrap(), 1);
+                }
+            })
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn test_escaped_operation_closes_with_its_task_and_detached_sync_survives() {
+    let cfg = config();
+    let directory = cfg.storage_directory().clone();
+    Runner::new(cfg).start(|context| async move {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let fd: Arc<OwnedFd> = Arc::new(socket.into());
+        let (recv, sync) = context
+            .child("blocking")
+            .shared(true)
+            .spawn(move |context| async move {
+                let mut recv = register_recv(fd);
+                assert!(futures::poll!(&mut recv).is_pending());
+                let (blob, _) = context.open("partition", b"sync").await.unwrap();
+                blob.write_at(0, b"dirty", WriteOptions::default())
+                    .await
+                    .unwrap();
+
+                let sync = blob.start_sync().await;
+                (recv, sync)
+            })
+            .await
+            .unwrap();
+
+        // The receive that escaped its task reports closure here, on a pool
+        // worker, while the detached sync outlives the task.
+        assert!(matches!(recv.await, Err(Error::Closed)));
+        sync.await.unwrap();
+    });
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn test_ending_blocking_task_wakes_an_escaped_operations_observer() {
+    Runner::new(config()).start(|context| async move {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let fd: Arc<OwnedFd> = Arc::new(socket.into());
+        let observed = fd.clone();
+        let (escaped, escaping) = oneshot::channel();
+        let (end, ending) = mpsc::channel::<()>();
+        let task = context
+            .child("blocking")
+            .shared(true)
+            .spawn(move |_| async move {
+                assert!(escaped.send(register_recv(fd)).is_ok());
+                ending.recv_timeout(TEST_TIMEOUT).unwrap();
+            });
+
+        // The root waits for the receive while its task still runs, and waits
+        // until the blocking I/O worker has admitted it.
+        let mut recv = escaping.await.unwrap();
+        let (woken, waking) = mpsc::channel();
+        let waker = Waker::from(Arc::new(HoldingWaker {
+            woken: Mutex::new(Some(woken)),
+            release: None,
+            fail: false,
+        }));
+
+        let polled = recv.poll_unpin(&mut TaskContext::from_waker(&waker));
+        assert!(polled.is_pending());
+        until_workers(&context, |_| context.shared.pending_operations.get() == 1).await;
+
+        // Ending the task sends a release for the admitted receive, and the
+        // blocking I/O worker wakes its waker once it applies the release.
+        end.send(()).unwrap();
+        task.await.unwrap();
+        waking.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(matches!(recv.now_or_never(), Some(Err(Error::Closed))));
+        until_workers(&context, |_| {
+            Arc::strong_count(&observed) == 1 && context.shared.pending_operations.get() == 0
+        })
+        .await;
+    });
+}
+
+#[test]
+fn test_shutdown_drains_writes_handed_over_by_blocking_tasks() {
+    let cfg = config();
+    let directory = cfg.storage_directory().clone();
+    Runner::new(cfg).start(|context| async move {
+        let (entered, entering) = oneshot::channel();
+        context
+            .child("blocking")
+            .shared(true)
+            .spawn(move |context| async move {
+                let (blob, _) = context.open("partition", b"late").await.unwrap();
+                for index in 0..300u64 {
+                    // Dropped after registration, so the blocking I/O worker
+                    // finishes it without an observer, unless it already has.
+                    let write = blob.write_at(index * 7, b"durable", WriteOptions::SYNC);
+                    assert!(matches!(write.now_or_never(), None | Some(Ok(()))));
+                }
+
+                entered.send(()).unwrap();
+                pending::<()>().await;
+            });
+
+        entering.await.unwrap();
+    });
+
+    let bytes = fs::read(
+        directory
+            .join("partition")
+            .join(commonware_formatting::hex(b"late")),
+    )
+    .unwrap();
+    let data = &bytes[bytes.len() - 300 * 7..];
+    for chunk in data.chunks(7) {
+        assert_eq!(chunk, b"durable");
+    }
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+/// The blocking I/O worker continues serving non-retained reads and retained
+/// writes while the runner waits for running blocking tasks after pool cleanup.
+#[test]
+fn test_blocking_task_io_works_while_the_pool_shuts_down() {
+    /// Waker that signals once worker zero closes its I/O during pool cleanup.
+    struct ClosingWaker(Mutex<Option<mpsc::Sender<()>>>);
+
+    impl Wake for ClosingWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            if let Some(closing) = self.0.lock().take() {
+                let _ = closing.send(());
+            }
+        }
+    }
+
+    let cfg = config();
+    let directory = cfg.storage_directory().clone();
+    let kept = Arc::new(Mutex::new(None));
+    let slot = kept.clone();
+    let read_outcome = Arc::new(Mutex::new(None));
+    let observed = read_outcome.clone();
+    Runner::new(cfg).start(|context| async move {
+        let (entered, entering) = oneshot::channel();
+        let (closing, closed) = mpsc::channel();
+        context
+            .child("blocking")
+            .shared(true)
+            .spawn(move |context| async move {
+                let (blob, _) = context.open("partition", b"busy").await.unwrap();
+                blob.write_at(0, b"early", WriteOptions::default())
+                    .await
+                    .unwrap();
+
+                entered.send(()).unwrap();
+                closed.recv_timeout(TEST_TIMEOUT).unwrap();
+                assert!(context.shared.workers.state().closed && context.shared.pool.is_stopped());
+
+                // Give a runner that stops the blocking I/O worker before
+                // waiting for blocking tasks time to close its mailbox.
+                let deadline = Instant::now() + Duration::from_millis(50);
+                while context.shared.blocking_io.is_open() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+
+                // The task is aborted, so read without yielding to confirm the
+                // blocking I/O worker still serves non-retained requests.
+                let mut read = Box::pin(blob.read_at(0, 5, ReadOptions::default()));
+                let bytes = poll_until_ready(&mut read, "the read")
+                    .map(|buf| buf.coalesce().as_ref().to_vec());
+
+                *observed.lock() = Some(bytes);
+
+                // A later write is also admitted, and shutdown waits for it.
+                // The task is aborted, so it ends at its next poll.
+                let _ = blob.write_at(0, b"after", WriteOptions::SYNC).await;
+            });
+
+        entering.await.unwrap();
+
+        // Register a silent receive on worker zero and keep it outside the
+        // runner, so worker zero's cleanup wakes ClosingWaker right before
+        // waiting for blocking tasks.
+        let (socket, peer) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let mut recv = register_recv(Arc::new(socket.into()));
+        let waker = Waker::from(Arc::new(ClosingWaker(Mutex::new(Some(closing)))));
+        assert!(
+            recv.poll_unpin(&mut TaskContext::from_waker(&waker))
+                .is_pending()
+        );
+
+        *slot.lock() = Some((recv, peer));
+    });
+
+    drop(kept);
+    assert_eq!(
+        read_outcome.lock().take().and_then(Result::ok).as_deref(),
+        Some(b"early".as_slice()),
+        "the blocking I/O worker stopped while a blocking task still ran"
+    );
+
+    let bytes = fs::read(
+        directory
+            .join("partition")
+            .join(commonware_formatting::hex(b"busy")),
+    )
+    .unwrap();
+    assert!(bytes.ends_with(b"after"));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+/// Runner shutdown handles a completed blocking task with an escaped receive,
+/// active blocking tasks with live receives and dropped sync writes, and
+/// queued blocking tasks behind the thread limit at the same time.
+#[test]
+fn test_blocking_io_across_shutdown() {
+    let cfg = config()
+        .with_worker_threads(NZUsize!(2))
+        .with_max_blocking_threads(NZU32!(2));
+
+    let directory = cfg.storage_directory().clone();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let queued_drops = drops.clone();
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let fd: Arc<OwnedFd> = Arc::new(socket.into());
+    let (registry, shared) = Runner::new(cfg).start(move |context| async move {
+        // One task finishes before shutdown, leaving an escaped receive and a
+        // dropped sync write behind.
+        let completed_fd = fd.clone();
+        let (escaped_tx, escaped_rx) = oneshot::channel();
+        context
+            .child("completed")
+            .shared(true)
+            .spawn(move |context| async move {
+                let (blob, _) = context.open("partition", b"completed").await.unwrap();
+                blob.write_at(0, b"done", WriteOptions::default())
+                    .await
+                    .unwrap();
+
+                let write = blob.write_at(0, b"sync0", WriteOptions::SYNC);
+                assert!(matches!(write.now_or_never(), None | Some(Ok(()))));
+                drop(register_recv(completed_fd.clone()));
+                assert!(escaped_tx.send(register_recv(completed_fd)).is_ok());
+            })
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            escaped_rx.await.unwrap().await,
+            Err(Error::Closed)
+        ));
+
+        // Two tasks occupy both blocking threads during shutdown, one with a
+        // live receive and a dropped sync write in flight.
+        let (active_entered, active_entering) = oneshot::channel();
+        let active_fd = fd.clone();
+        context
+            .child("active")
+            .shared(true)
+            .spawn(move |context| async move {
+                let (blob, _) = context.open("partition", b"active").await.unwrap();
+                blob.write_at(0, b"live", WriteOptions::default())
+                    .await
+                    .unwrap();
+
+                let write = blob.write_at(0, b"sync1", WriteOptions::SYNC);
+                assert!(matches!(write.now_or_never(), None | Some(Ok(()))));
+                let _recv = register_recv(active_fd);
+                active_entered.send(()).unwrap();
+                pending::<()>().await;
+            });
+
+        let (holder_entered, holder_entering) = oneshot::channel();
+        context
+            .child("holder")
+            .shared(true)
+            .spawn(move |_| async move {
+                holder_entered.send(()).unwrap();
+                pending::<()>().await;
+            });
+
+        active_entering.await.unwrap();
+        holder_entering.await.unwrap();
+
+        // More tasks wait in the blocking queue when shutdown begins.
+        for _ in 0..64 {
+            let payload = DropCount(queued_drops.clone());
+            context
+                .child("queued")
+                .shared(true)
+                .spawn(move |_| async move {
+                    let _payload = payload;
+                    pending::<()>().await;
+                });
+        }
+
+        assert_eq!(context.shared.workers.state().queue.len(), 64);
+        (
+            context.shared.workers.clone(),
+            Arc::downgrade(&context.shared),
+        )
+    });
+
+    assert_eq!(drops.load(Ordering::SeqCst), 64);
+    let state = registry.state();
+    assert_eq!((state.slots, state.threads, state.reservations), (0, 0, 0));
+    assert!(state.idle.is_empty() && state.queue.is_empty());
+    assert!(shared.upgrade().is_none());
+
+    for (name, expected) in [(b"completed".as_slice(), b"sync0"), (b"active", b"sync1")] {
+        let bytes = fs::read(
+            directory
+                .join("partition")
+                .join(commonware_formatting::hex(name)),
+        )
+        .unwrap();
+        assert!(bytes.ends_with(expected));
+    }
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+/// A waker that the blocking I/O worker wakes with a receive's result. It
+/// reports the wake, holds the worker until released, if given a release, and
+/// then fails the worker, if asked to.
+struct HoldingWaker {
+    /// Reports the first wake.
+    woken: Mutex<Option<mpsc::Sender<()>>>,
+    /// Holds the waking worker until the test sends on it or drops it.
+    release: Option<Mutex<mpsc::Receiver<()>>>,
+    /// Whether the wake then fails the waking worker.
+    fail: bool,
+}
+
+impl Wake for HoldingWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let Some(woken) = self.woken.lock().take() else {
+            return;
+        };
+
+        let _ = woken.send(());
+        if let Some(release) = &self.release {
+            let _ = release.lock().recv_timeout(TEST_TIMEOUT);
+        }
+
+        assert!(!self.fail, "blocking I/O waker failed");
+    }
+}
+
+/// On a blocking task, register a receive on a new socket and poll it with a
+/// [`HoldingWaker`], then complete it, so the blocking I/O worker wakes that
+/// waker. Returns the pending receive, the channel that reports the wake, and
+/// the release of a holding waker.
+fn wake_blocking_io(
+    hold: bool,
+    fail: bool,
+) -> (Operation, mpsc::Receiver<()>, Option<mpsc::Sender<()>>) {
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let (woken, waking) = mpsc::channel();
+    let (release, released) = if hold {
+        let (release, released) = mpsc::channel();
+        (Some(release), Some(Mutex::new(released)))
+    } else {
+        (None, None)
+    };
+
+    let waker = Waker::from(Arc::new(HoldingWaker {
+        woken: Mutex::new(Some(woken)),
+        release: released,
+        fail,
+    }));
+
+    // Without data, the receive cannot complete before this poll installs the
+    // waker.
+    let mut recv = register_recv(Arc::new(socket.into()));
+    let polled = Pin::new(&mut recv).poll(&mut TaskContext::from_waker(&waker));
+    assert!(polled.is_pending());
+    peer.write_all(b"x").unwrap();
+    (recv, waking, release)
+}
+
+/// A first failure of the blocking I/O worker during shutdown cleanup, after
+/// the root and every blocking task have ended, still fails the runner even
+/// when task panics are caught.
+#[test]
+fn test_blocking_io_worker_cleanup_failure_fails_the_runner() {
+    /// Waker that registers a second receive on the blocking I/O worker itself,
+    /// with a panicking observer that only cleanup closure wakes.
+    struct Register(mpsc::Sender<(Operation, UnixStream)>);
+
+    impl Wake for Register {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let (socket, peer) = UnixStream::pair().unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let (woken, _) = mpsc::channel();
+            let waker = Waker::from(Arc::new(HoldingWaker {
+                woken: Mutex::new(Some(woken)),
+                release: None,
+                fail: true,
+            }));
+
+            let mut recv = register_recv(Arc::new(socket.into()));
+            assert!(
+                recv.poll_unpin(&mut TaskContext::from_waker(&waker))
+                    .is_pending()
+            );
+
+            assert!(self.0.send((recv, peer)).is_ok());
+        }
+    }
+
+    // Keep the second receive and its peer outside the runner so only driver
+    // closure during blocking::IoWorker::stop wakes its failing observer.
+    let kept = Arc::new(Mutex::new(None));
+    let slot = kept.clone();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        Runner::new(config().with_catch_panics(true)).start(|context| async move {
+            context
+                .child("blocking")
+                .shared(true)
+                .spawn(move |_| async move {
+                    let (send, signal) = mpsc::channel();
+                    let waker = Waker::from(Arc::new(Register(send)));
+                    let (socket, mut peer) = UnixStream::pair().unwrap();
+                    socket.set_nonblocking(true).unwrap();
+                    let mut recv = register_recv(Arc::new(socket.into()));
+                    assert!(
+                        recv.poll_unpin(&mut TaskContext::from_waker(&waker))
+                            .is_pending()
+                    );
+
+                    peer.write_all(b"x").unwrap();
+                    *slot.lock() = Some(signal.recv_timeout(TEST_TIMEOUT).unwrap());
+                })
+                .await
+                .unwrap();
+
+            42
+        })
+    }));
+
+    let panic = result.expect_err("a blocking I/O worker cleanup failure must fail the runner");
+    assert!(extract_panic_message(&*panic).contains("blocking I/O waker failed"));
+    let (recv, _peer) = kept.lock().take().unwrap();
+    assert!(matches!(recv.now_or_never(), Some(Err(Error::Closed))));
+}
+
+/// A failed blocking I/O worker admits writes already taken into its inbox
+/// before writes still queued in its mailbox, and in send order within each.
+/// It also finishes a queued resize and detached sync.
+#[test]
+fn test_failed_blocking_io_worker_finishes_queued_writes_in_send_order() {
+    // One storage request in flight, so writes to one offset land in the order
+    // the worker admits them.
+    let cfg = config()
+        .with_catch_panics(true)
+        .with_storage_queue_depth(NZU32!(1));
+
+    let directory = cfg.storage_directory().clone();
+    let partition = directory.join("partition");
+    let sized_path = partition.join(commonware_formatting::hex(b"sized"));
+    let task_path = sized_path.clone();
+
+    // Keep the detached sync's handle outside the runner, whose failure aborts
+    // the task.
+    let (synced, syncing) = mpsc::channel();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        Runner::new(cfg).start(|context| async move {
+            context
+                .child("blocking")
+                .shared(true)
+                .spawn(move |context| async move {
+                    let (blob, _) = context.open("partition", b"queued").await.unwrap();
+                    let (sized, _) = context.open("partition", b"sized").await.unwrap();
+                    let header_len = fs::metadata(&task_path).unwrap().len();
+
+                    // Hold the worker once so it takes the next batch together.
+                    let (_held, waking, release) = wake_blocking_io(true, false);
+                    waking.recv_timeout(TEST_TIMEOUT).unwrap();
+
+                    // Fill more than one turn's batch: a stale forward whose
+                    // drop pauses and then fails the worker, padding up to
+                    // BATCH_SIZE, and an older write that stays in the taken
+                    // inbox across that pause.
+                    let mailbox = &context.shared.blocking_io;
+                    let (woken, failing) = mpsc::channel();
+                    let (fail, failed) = mpsc::channel::<()>();
+                    let waker = Waker::from(Arc::new(HoldingWaker {
+                        woken: Mutex::new(Some(woken)),
+                        release: Some(Mutex::new(failed)),
+                        fail: true,
+                    }));
+
+                    let (sender, mut receiver) = oneshot::channel();
+                    assert!(
+                        receiver
+                            .poll_unpin(&mut TaskContext::from_waker(&waker))
+                            .is_pending()
+                    );
+
+                    assert!(
+                        mailbox
+                            .send(Message::Forward(stale_waiter(), sender))
+                            .is_ok()
+                    );
+
+                    for _ in 1..BATCH_SIZE {
+                        assert!(mailbox.send(Message::Cancel(stale_waiter())).is_ok());
+                    }
+
+                    assert!(
+                        blob.write_at(0, b"older", WriteOptions::default())
+                            .now_or_never()
+                            .is_none()
+                    );
+
+                    // Let the worker take the batch, apply BATCH_SIZE messages,
+                    // and pause in the failing waker with the older write still
+                    // in its inbox.
+                    drop(release);
+                    failing.recv_timeout(TEST_TIMEOUT).unwrap();
+                    assert!(!mailbox.has_mail());
+
+                    // Queue two distinguishable writes, a discarded read, a
+                    // resize, and a detached sync in the mailbox behind the
+                    // paused worker, then fail it.
+                    for data in [b"after", b"newer"] {
+                        let write = blob.write_at(0, data, WriteOptions::default());
+                        assert!(write.now_or_never().is_none());
+                    }
+
+                    let read = blob.read_at(0, 5, ReadOptions::default());
+                    assert!(read.now_or_never().is_none());
+                    assert!(sized.resize(12345).now_or_never().is_none());
+                    synced.send((header_len, blob.start_sync().await)).unwrap();
+                    drop(fail);
+                    pending::<()>().await;
+                });
+
+            pending::<()>().await;
+        })
+    }));
+
+    let panic = result.expect_err("a blocking I/O worker failure must fail the runner");
+    assert!(extract_panic_message(&*panic).contains("blocking I/O waker failed"));
+
+    // The failed worker's cleanup admitted the write left in its inbox before
+    // the writes queued in its mailbox, and those mailbox writes in send order.
+    let bytes = fs::read(partition.join(commonware_formatting::hex(b"queued"))).unwrap();
+    assert_eq!(&bytes[bytes.len() - 5..], b"newer");
+
+    // It also finished the resize and the sync.
+    let (header_len, sync) = syncing.recv_timeout(TEST_TIMEOUT).unwrap();
+    let sized_len = fs::metadata(&sized_path).unwrap().len();
+    assert_eq!(sized_len, header_len + 12345);
+    assert!(matches!(sync.now_or_never(), Some(Ok(()))));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn test_failed_blocking_io_worker_destroys_a_discarded_request_and_its_observer_separately() {
+    // Bytes whose destruction is recorded, then fails.
+    struct FailingBytes(Arc<AtomicBool>);
+
+    impl AsRef<[u8]> for FailingBytes {
+        fn as_ref(&self) -> &[u8] {
+            b"x"
+        }
+    }
+
+    impl Drop for FailingBytes {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            panic!("discarded request destructor failed");
+        }
+    }
+
+    // A waker that counts its wakes and fails each.
+    #[derive(Default)]
+    struct FailingWaker(AtomicUsize);
+
+    impl Wake for FailingWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("discarded observer waker failed");
+        }
+    }
+
+    // The send outlives its task, which the failure aborts, so its observer
+    // still has a receiver to wake when the worker's cleanup destroys it.
+    let waker = Arc::new(FailingWaker::default());
+    let kept = Arc::new(Mutex::new(None));
+    let destroyed = Arc::new(AtomicBool::new(false));
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let waker = waker.clone();
+        let kept = kept.clone();
+        let destroyed = destroyed.clone();
+        Runner::new(config().with_catch_panics(true)).start(|context| async move {
+            context
+                .child("blocking")
+                .shared(true)
+                .spawn(move |_| async move {
+                    let (_recv, waking, release) = wake_blocking_io(true, true);
+                    waking.recv_timeout(TEST_TIMEOUT).unwrap();
+
+                    // The worker is held, so this send queues in its mailbox,
+                    // and its failure discards the send before it takes it.
+                    let (socket, _peer) = UnixStream::pair().unwrap();
+                    let bytes = Bytes::from_owner(FailingBytes(destroyed));
+                    let bufs = IoBufs::from(IoBuf::from(bytes));
+                    let mut send = Operation::register(Request::Send(SendRequest {
+                        fd: Arc::new(socket.into()),
+                        write: bufs.into(),
+                        deadline: None,
+                    }));
+
+                    let waker = Waker::from(waker);
+                    let polled = Pin::new(&mut send).poll(&mut TaskContext::from_waker(&waker));
+                    assert!(polled.is_pending());
+                    *kept.lock() = Some(send);
+                    drop(release);
+                    pending::<()>().await;
+                });
+
+            pending::<()>().await;
+        })
+    }));
+
+    let panic = result.expect_err("a blocking I/O worker failure must fail the runner");
+    assert!(extract_panic_message(&*panic).contains("blocking I/O waker failed"));
+
+    // Destroying the request failed, and destroying its observer still woke the
+    // send, outside that failure's unwind.
+    assert!(destroyed.load(Ordering::SeqCst));
+    assert_eq!(waker.0.load(Ordering::SeqCst), 1);
+    drop(kept);
+}
+
+/// Discarded proxy messages are destroyed outside any borrow of `Local`, and a
+/// queued release for a discarded admission is dropped without panicking.
+#[test]
+fn test_failed_blocking_io_worker_disposes_discarded_proxy_messages_unborrowed() {
+    // Bytes whose destructor mutably borrows the closing worker's Local.
+    struct BorrowBytes(Arc<AtomicBool>);
+
+    impl AsRef<[u8]> for BorrowBytes {
+        fn as_ref(&self) -> &[u8] {
+            b"x"
+        }
+    }
+
+    impl Drop for BorrowBytes {
+        fn drop(&mut self) {
+            Local::with_current(|local| {
+                assert!(local.expect("worker TLS must stay installed").is_closing());
+            });
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // A waker whose wake mutably borrows the closing worker's Local.
+    struct BorrowWaker(Arc<AtomicBool>);
+
+    impl Wake for BorrowWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            Local::with_current(|local| {
+                assert!(local.expect("worker TLS must stay installed").is_closing());
+            });
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let kept = Arc::new(Mutex::new(None));
+    let destroyed = Arc::new(AtomicBool::new(false));
+    let woken = Arc::new(AtomicBool::new(false));
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let kept = kept.clone();
+        let destroyed = destroyed.clone();
+        let woken = woken.clone();
+        Runner::new(config().with_catch_panics(true)).start(|context| async move {
+            context
+                .child("blocking")
+                .shared(true)
+                .spawn(move |_| async move {
+                    let (_recv, waking, release) = wake_blocking_io(true, true);
+                    waking.recv_timeout(TEST_TIMEOUT).unwrap();
+
+                    // Queue a non-retained send whose request destructor and
+                    // observer waker both borrow Local mutably on disposal.
+                    let (socket, _peer) = UnixStream::pair().unwrap();
+                    let bytes = Bytes::from_owner(BorrowBytes(destroyed));
+                    let bufs = IoBufs::from(IoBuf::from(bytes));
+                    let mut send = Operation::register(Request::Send(SendRequest {
+                        fd: Arc::new(socket.into()),
+                        write: bufs.into(),
+                        deadline: None,
+                    }));
+
+                    let waker = Waker::from(Arc::new(BorrowWaker(woken)));
+                    let polled = Pin::new(&mut send).poll(&mut TaskContext::from_waker(&waker));
+                    assert!(polled.is_pending());
+                    *kept.lock() = Some(send);
+
+                    // Also queue a non-retained send and immediately drop it so
+                    // both its admission and its ticket release wait in the
+                    // mailbox behind the paused worker.
+                    let (other, _other_peer) = UnixStream::pair().unwrap();
+                    let dropped = Operation::register(Request::Send(SendRequest {
+                        fd: Arc::new(other.into()),
+                        write: IoBufs::from(IoBuf::from(b"y".as_slice())).into(),
+                        deadline: None,
+                    }));
+
+                    drop(dropped);
+                    drop(release);
+                    pending::<()>().await;
+                });
+
+            pending::<()>().await;
+        })
+    }));
+
+    let panic = result.expect_err("a blocking I/O worker failure must fail the runner");
+    assert!(extract_panic_message(&*panic).contains("blocking I/O waker failed"));
+    assert!(destroyed.load(Ordering::SeqCst));
+    assert!(woken.load(Ordering::SeqCst));
+    drop(kept);
+}
+
+/// A failed blocking I/O worker reports its drive failure before waiting for
+/// retained operations to finish during cleanup, so the root does not wait for
+/// an unbounded retained sync before learning of the failure.
+#[test]
+fn test_failed_blocking_io_worker_reports_before_its_cleanup_finishes() {
+    /// Signals when the runner's root is interrupted and dropped.
+    struct SignalOnDrop(mpsc::Sender<()>);
+
+    impl Drop for SignalOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    // Hold the file's permit so a retained sync blocks blocking I/O cleanup
+    // until the root is interrupted or the fallback timeout elapses.
+    let (directory, file) = make_file("report_before_cleanup");
+    let permit = file.gate().clone().try_lock_owned().unwrap();
+    let (armed, arming) = mpsc::channel::<()>();
+    let (ended, ending) = mpsc::channel::<()>();
+    let holder = thread::spawn(move || {
+        let _ = arming.recv_timeout(TEST_TIMEOUT);
+        let reported = ending.recv_timeout(TEST_TIMEOUT).is_ok();
+        drop(permit);
+        reported
+    });
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        Runner::new(config().with_catch_panics(true)).start(|context| async move {
+            let _notify = SignalOnDrop(ended);
+            context
+                .child("blocking")
+                .shared(true)
+                .spawn(move |_| async move {
+                    let sync = start_sync(SyncRequest::new(file));
+                    let (_recv, waking, _) = wake_blocking_io(false, true);
+                    waking.recv_timeout(TEST_TIMEOUT).unwrap();
+                    let _ = armed.send(());
+                    pending::<()>().await;
+                    drop(sync);
+                });
+
+            pending::<()>().await;
+        })
+    }));
+
+    let panic = result.expect_err("a blocking I/O worker failure must fail the runner");
+    assert!(extract_panic_message(&*panic).contains("blocking I/O waker failed"));
+    assert!(
+        holder.join().unwrap(),
+        "the root learned of the failure only after the worker's cleanup"
+    );
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+/// `fail_runner` contains panicking destruction of a secondary failure
+/// payload and still wakes worker zero.
+#[test]
+fn test_fail_runner_contains_secondary_failure_destruction_and_wakes_root() {
+    let (failures, _panicked) = Panicker::new(false);
+    failures.notify(Box::new("first"));
+    let (pool, _parkers) = Pool::new(1);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let panic = Box::new(PanicPayload {
+        drops: drops.clone(),
+        panics: true,
+    });
+
+    fail_runner(&failures, &pool, panic);
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+    assert!(pool.mailbox(0).has_mail());
+}
+
+#[test]
+fn test_runner_waits_for_the_blocking_io_worker() {
+    let (metadata, received) = mpsc::channel();
+    let runner = thread::spawn(move || {
+        Runner::new(config()).start(|context| async move {
+            // The blocking I/O worker stays held in a wake after the task ends.
+            let release = context
+                .child("blocking")
+                .shared(true)
+                .spawn(move |_| async move {
+                    let (recv, waking, release) = wake_blocking_io(true, false);
+                    waking.recv_timeout(TEST_TIMEOUT).unwrap();
+                    drop(recv);
+                    release
+                })
+                .await
+                .unwrap();
+
+            metadata
+                .send((
+                    release,
+                    context.shared.workers.clone(),
+                    Arc::downgrade(&context.shared),
+                ))
+                .unwrap();
+        });
+    });
+
+    // Every task and blocking thread is gone, but the runner cannot return
+    // while the blocking I/O worker lives.
+    let (release, registry, shared) = received.recv_timeout(TEST_TIMEOUT).unwrap();
+    spin_until(
+        || {
+            let state = registry.state();
+            state.closed && state.reservations == 0 && state.threads == 0
+        },
+        "the blocking threads' exit",
+    );
+
+    thread::sleep(Duration::from_millis(50));
+    assert!(!runner.is_finished());
+    assert!(shared.upgrade().is_some());
+
+    drop(release);
+    runner.join().unwrap();
+    assert!(shared.upgrade().is_none());
+}
+
+#[test]
+fn test_failed_blocking_io_worker_closes_blocking_tasks_io() {
+    let cfg = config().with_catch_panics(true);
+    let directory = cfg.storage_directory().clone();
+    let (observed, observe) = mpsc::channel();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        Runner::new(cfg).start(|context| async move {
+            // A blocking task that makes its first request only once the
+            // blocking I/O worker has failed.
+            let (socket, _peer) = UnixStream::pair().unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let fd: Arc<OwnedFd> = Arc::new(socket.into());
+            let (go, going) = mpsc::channel::<()>();
+            let (entered, entering) = oneshot::channel();
+            context
+                .child("late")
+                .shared(true)
+                .spawn(move |_| async move {
+                    entered.send(()).unwrap();
+                    going.recv_timeout(TEST_TIMEOUT).unwrap();
+                    let recv = register_recv(fd);
+                    let closed = matches!(recv.now_or_never(), Some(Err(Error::Closed)));
+                    observed.send(closed).unwrap();
+                });
+
+            entering.await.unwrap();
+
+            // Another blocking task fails the blocking I/O worker, and lets the
+            // first make its request once the worker has closed.
+            context
+                .child("failing")
+                .shared(true)
+                .spawn(move |context| async move {
+                    // A blob with a write to sync, and receives that wait.
+                    let (blob, _) = context.open("partition", b"failing").await.unwrap();
+                    blob.write_at(0, b"dirty", WriteOptions::default())
+                        .await
+                        .unwrap();
+
+                    let mut waiting = Vec::new();
+                    for _ in 0..2 {
+                        let (socket, peer) = UnixStream::pair().unwrap();
+                        socket.set_nonblocking(true).unwrap();
+                        waiting.push((register_recv(Arc::new(socket.into())), peer));
+                    }
+
+                    // The failed worker closes its mailbox and the receives it
+                    // observed, and dropping the other is harmless. Polling
+                    // without awaiting keeps the task from yielding to the
+                    // abort that the failure starts.
+                    let (_recv, _waking, _) = wake_blocking_io(false, true);
+                    let (mut closed, _peer) = waiting.pop().unwrap();
+                    let result = poll_until_ready(&mut closed, "the failed worker's closure");
+                    assert!(matches!(result, Err(Error::Closed)));
+                    drop(waiting);
+                    spin_until(
+                        || !context.shared.blocking_io.is_open(),
+                        "the failed worker's closed mailbox",
+                    );
+
+                    // Requests and syncs now report closure at once.
+                    let (socket, _peer) = UnixStream::pair().unwrap();
+                    let recv = register_recv(Arc::new(socket.into()));
+                    assert!(matches!(recv.now_or_never(), Some(Err(Error::Closed))));
+                    let synced = blob.start_sync().await.now_or_never();
+                    assert!(matches!(synced, Some(Err(Error::Closed))));
+
+                    go.send(()).unwrap();
+                    pending::<()>().await;
+                });
+
+            pending::<()>().await;
+        })
+    }));
+
+    let panic = result.expect_err("a blocking I/O worker failure must fail the runner");
+    assert!(extract_panic_message(&*panic).contains("blocking I/O waker failed"));
+    assert!(observe.recv_timeout(TEST_TIMEOUT).unwrap());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn test_released_ticket_reports_closure_before_the_worker_applies_it() {
+    Runner::new(config()).start(|context| async move {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let fd: Arc<OwnedFd> = Arc::new(socket.into());
+        let observed = fd.clone();
+        let (recv, held, release) = context
+            .child("blocking")
+            .shared(true)
+            .spawn(move |_| async move {
+                // Hold the blocking I/O worker, so it applies no release until
+                // it is let go.
+                let (held, waking, release) = wake_blocking_io(true, false);
+                waking.recv_timeout(TEST_TIMEOUT).unwrap();
+
+                // A receive that escapes the task.
+                let mut recv = register_recv(fd);
+                assert!(futures::poll!(&mut recv).is_pending());
+                (recv, held, release)
+            })
+            .await
+            .unwrap();
+
+        // The task's end released the receive's ticket, which reports closure
+        // at once, while the held worker has not applied the release. The
+        // handle can complete before the task's worker closes.
+        until_workers(&context, |state| state.reservations == 0).await;
+        let mut recv = recv;
+        assert!(matches!(
+            futures::poll!(&mut recv),
+            Poll::Ready(Err(Error::Closed))
+        ));
+
+        drop(release);
+        drop(held);
+
+        // The release flag set when the task ended retires the receive and its
+        // socket at admission, before the worker stages it.
+        until_workers(&context, |_| Arc::strong_count(&observed) == 1).await;
+    });
+}
+
+#[test]
+fn test_escaped_operation_discards_a_result_that_arrived_unobserved() {
+    Runner::new(config()).start(|context| async move {
+        let (recv, _waking) = context
+            .child("blocking")
+            .shared(true)
+            .spawn(move |_| async move {
+                // Wait until the result is in the operation's channel.
+                let (recv, waking, _) = wake_blocking_io(false, false);
+                waking.recv_timeout(TEST_TIMEOUT).unwrap();
+                (recv, waking)
+            })
+            .await
+            .unwrap();
+
+        // The task ended before the result was observed, so the operation
+        // reports closure, as one registered on a worker that closes does. The
+        // handle can complete before the task's worker closes.
+        until_workers(&context, |state| state.reservations == 0).await;
+        assert!(matches!(recv.await, Err(Error::Closed)));
+    });
+}
+
+/// A waker whose destruction records whether its thread was unwinding, then
+/// fails.
+struct FailingDropWaker(Arc<Mutex<Option<bool>>>);
+
+// The destructor performs the callback, which Waker::noop cannot model.
+#[allow(clippy::manual_noop_waker)]
+impl Wake for FailingDropWaker {
+    fn wake(self: Arc<Self>) {}
+}
+
+impl Drop for FailingDropWaker {
+    fn drop(&mut self) {
+        *self.0.lock() = Some(thread::panicking());
+        panic!("observer waker destructor failed");
+    }
+}
+
+/// Polls an operation once more when dropped, with a waker other than its
+/// last poll's, and records whether the operation reported closure.
+struct FinalPoll(Operation, Arc<AtomicBool>);
+
+impl Drop for FinalPoll {
+    fn drop(&mut self) {
+        let polled = self
+            .0
+            .poll_unpin(&mut TaskContext::from_waker(Waker::noop()));
+
+        let closed = matches!(polled, Poll::Ready(Err(Error::Closed)));
+        self.1.store(closed, Ordering::SeqCst);
+    }
+}
+
+/// A blocking task that panics drops its pending operations during the unwind,
+/// which destroys the wakers that observe them. A panic of such a waker's
+/// destructor must not abort the process.
+#[test]
+fn test_blocking_task_unwind_contains_a_pending_operations_waker_destructor() {
+    Runner::new(config().with_catch_panics(true)).start(|context| async move {
+        let unwinding = Arc::new(Mutex::new(None));
+        let observed = unwinding.clone();
+        let task = context
+            .child("blocking")
+            .shared(true)
+            .spawn(move |_| async move {
+                // Hold the blocking I/O worker until the unwind has dropped
+                // the receive below, so only this thread destroys its waker.
+                let (_held, waking, _release) = wake_blocking_io(true, false);
+                waking.recv_timeout(TEST_TIMEOUT).unwrap();
+
+                let (socket, _peer) = UnixStream::pair().unwrap();
+                socket.set_nonblocking(true).unwrap();
+                let mut recv = register_recv(Arc::new(socket.into()));
+
+                // Only the receive's channel holds the waker once the poll
+                // returns.
+                let waker = Waker::from(Arc::new(FailingDropWaker(observed)));
+                let polled = Pin::new(&mut recv).poll(&mut TaskContext::from_waker(&waker));
+                assert!(polled.is_pending());
+                drop(waker);
+                panic!("blocking task panicked");
+            });
+
+        // The task's unwind dropped the receive, and with it the waker.
+        assert!(matches!(task.await, Err(Error::Exited)));
+        assert_eq!(*unwinding.lock(), Some(true));
+    });
+}
+
+/// A destructor that polls a pending operation during its blocking task's
+/// unwind replaces the waker of the task's poll in the operation's channel,
+/// which destroys that waker. A panic of its destructor must not abort the
+/// process.
+#[test]
+fn test_blocking_task_unwind_contains_a_replaced_waker_destructor() {
+    Runner::new(config().with_catch_panics(true)).start(|context| async move {
+        let unwinding = Arc::new(Mutex::new(None));
+        let observed = unwinding.clone();
+        let closed = Arc::new(AtomicBool::new(false));
+        let reported = closed.clone();
+        let task = context
+            .child("blocking")
+            .shared(true)
+            .spawn(move |_| async move {
+                let (socket, _peer) = UnixStream::pair().unwrap();
+                socket.set_nonblocking(true).unwrap();
+                let mut recv = register_recv(Arc::new(socket.into()));
+                let waker = Waker::from(Arc::new(FailingDropWaker(observed)));
+                let polled = Pin::new(&mut recv).poll(&mut TaskContext::from_waker(&waker));
+                assert!(polled.is_pending());
+                drop(waker);
+
+                // The unwind polls the receive before the peer closes.
+                let _poll = FinalPoll(recv, reported);
+                panic!("blocking task panicked");
+            });
+
+        // The contained failure released the receive, which reported closure.
+        assert!(matches!(task.await, Err(Error::Exited)));
+        assert_eq!(*unwinding.lock(), Some(true));
+        assert!(closed.load(Ordering::SeqCst));
+    });
+}
+
+/// An operation that escaped its blocking task destroys the waker its channel
+/// holds when polled after the task has ended. A poll during an unwind, as a
+/// destructor makes, must not abort the process when that waker's destructor
+/// panics.
+#[test]
+fn test_escaped_operation_polled_during_an_unwind_contains_its_waker_destructor() {
+    let unwinding = Arc::new(Mutex::new(None));
+    let observed = unwinding.clone();
+    let (recv, _peer) = Runner::new(config()).start(|context| async move {
+        context
+            .child("blocking")
+            .shared(true)
+            .spawn(move |_| async move {
+                let (socket, peer) = UnixStream::pair().unwrap();
+                socket.set_nonblocking(true).unwrap();
+                let mut recv = register_recv(Arc::new(socket.into()));
+                let waker = Waker::from(Arc::new(FailingDropWaker(observed)));
+                let polled = Pin::new(&mut recv).poll(&mut TaskContext::from_waker(&waker));
+                assert!(polled.is_pending());
+                (recv, peer)
+            })
+            .await
+            .unwrap()
+    });
+
+    // The end of the task released the receive, and its channel still holds
+    // the waker.
+    assert_eq!(*unwinding.lock(), None);
+    let closed = Arc::new(AtomicBool::new(false));
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        let _poll = FinalPoll(recv, closed.clone());
+        panic!("unwinding");
+    }))
+    .unwrap_err();
+
+    assert_eq!(extract_panic_message(&*panic), "unwinding");
+    assert_eq!(*unwinding.lock(), Some(true));
+    assert!(closed.load(Ordering::SeqCst));
+}
+
+#[test]
+fn test_reused_blocking_thread_closes_registrations_of_earlier_tasks() {
+    let cfg = config();
+    let directory = cfg.storage_directory().clone();
+    Runner::new(cfg).start(|context| async move {
+        // The first task leaves a pending accept, a pending sleep, and a clone
+        // of its root's waker behind.
+        let (first, accept, sleep, root_waker) = context
+            .child("first")
+            .shared(true)
+            .spawn(|context| async move {
+                assert!(!Local::current().unwrap().borrow().has_driver());
+                let mut listener = context.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+                let mut accept = async move { listener.accept().await.map(|_| ()) }.boxed();
+                let mut sleep = context.sleep(Duration::from_secs(60)).boxed();
+                assert!(futures::poll!(&mut accept).is_pending());
+                assert!(futures::poll!(&mut sleep).is_pending());
+                let root_waker = poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
+                (thread::current().id(), accept, sleep, root_waker)
+            })
+            .await
+            .unwrap();
+
+        until_blocking_idle(&context).await;
+
+        // The next task runs on the same thread. The first task's accept must
+        // observe its closed worker rather than reach the new one.
+        let second = context
+            .child("second")
+            .shared(true)
+            .spawn(move |context| async move {
+                assert!(!Local::current().unwrap().borrow().has_driver());
+
+                // The first root's waker cannot mark this root ready, although
+                // the worker waits on the same word.
+                poll_fn(|cx| {
+                    assert!(!root_waker.will_wake(cx.waker()));
+                    root_waker.wake_by_ref();
+                    assert!(!Local::current().unwrap().borrow().is_ready());
+                    Poll::Ready(())
+                })
+                .await;
+
+                let (mut accept, mut sleep) = (accept, sleep);
+                assert!(matches!(futures::poll!(&mut accept), Poll::Ready(Err(_))));
+
+                // The first task's sleep, polled with this root's waker, finds
+                // its timers closed and cannot complete before its deadline.
+                let polled = poll_fn(|cx| {
+                    Poll::Ready(catch_unwind(AssertUnwindSafe(|| sleep.poll_unpin(cx))))
+                })
+                .await;
+                assert!(polled.is_err());
+
+                // The renewed worker serves this task's own I/O and sleeps.
+                let (blob, _) = context.open("partition", b"second").await.unwrap();
+                blob.write_at(0, b"second", WriteOptions::SYNC)
+                    .await
+                    .unwrap();
+
+                context.sleep(Duration::from_millis(1)).await;
+                thread::current().id()
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(first, second);
+        until_blocking_idle(&context).await;
+        let state = context.shared.workers.state();
+        assert_eq!((state.slots, state.threads), (1, 1));
+    });
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn test_blocking_io_worker_finishes_writes_of_ended_tasks() {
+    let cfg = config();
+    let directory = cfg.storage_directory().clone();
+    let partition = directory.join("partition");
+    Runner::new(cfg).start(|context| async move {
+        let mut threads = HashSet::new();
+        for round in 0..4u8 {
+            let (thread, release, write) = context
+                .child("durable")
+                .shared(true)
+                .spawn(move |context| async move {
+                    let (blob, _) = context.open("partition", &[round]).await.unwrap();
+
+                    // Hold the blocking I/O worker, so it admits the write only
+                    // once the task has ended.
+                    let (_held, waking, release) = wake_blocking_io(true, false);
+                    waking.recv_timeout(TEST_TIMEOUT).unwrap();
+
+                    // Register the write, then drop it or let it escape, so the
+                    // worker admits it released by its drop or by the end of
+                    // the task.
+                    let mut write =
+                        Box::pin(
+                            async move { blob.write_at(0, b"durable", WriteOptions::SYNC).await },
+                        );
+
+                    assert!(futures::poll!(&mut write).is_pending());
+                    let write = (round % 2 == 1).then_some(write);
+                    (thread::current().id(), release, write)
+                })
+                .await
+                .unwrap();
+
+            threads.insert(thread);
+            until_blocking_idle(&context).await;
+            drop(release);
+
+            // An escaped write reports closure, while its I/O continues.
+            if let Some(write) = write {
+                assert!(write.await.is_err());
+            }
+        }
+
+        assert_eq!(threads.len(), 1);
+    });
+
+    // Shutdown waited for every write.
+    for round in 0..4u8 {
+        let bytes = fs::read(partition.join(commonware_formatting::hex(&[round]))).unwrap();
+        assert!(bytes.ends_with(b"durable"));
+    }
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+/// A blocking thread woken while still listed idle withdraws its idle entry
+/// once it takes a task queued without popping it from the idle list.
+#[test]
+fn test_blocking_thread_that_takes_a_task_while_listed_withdraws() {
+    Runner::new(config()).start(|context| async move {
+        // One blocking thread, waiting idle.
+        context
+            .child("first")
+            .shared(true)
+            .spawn(|_| async {})
+            .await
+            .unwrap();
+
+        until_blocking_idle(&context).await;
+
+        // Queue a task without taking the thread from the idle list, as a spawn
+        // that took another thread leaves it, and wake the thread, as its
+        // keep-alive or a late notification does.
+        let workers = &context.shared.workers;
+        let (entered, entering) = oneshot::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let launch = Launch {
+            task: Box::pin(async move {
+                entered.send(()).unwrap();
+                released.recv_timeout(TEST_TIMEOUT).unwrap();
+            }),
+            shared: context.shared.clone(),
+            reservation: workers.reserve().unwrap(),
+        };
+
+        {
+            let mut state = workers.state();
+            assert_eq!(state.idle.len(), 1);
+            state.queue.push_back(launch);
+            state.idle[0].unpark();
+        }
+
+        // The thread runs the task, so it is no longer listed idle.
+        entering.await.unwrap();
+        assert!(workers.state().idle.is_empty());
+        release.send(()).unwrap();
+        until_blocking_idle(&context).await;
+    });
+}
+
+#[test]
+fn test_blocking_spawn_wakes_the_most_recently_idle_thread() {
+    Runner::new(config()).start(|context| async move {
+        // Hold two blocking tasks, so each runs on a thread of its own.
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let (entered, entering) = oneshot::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let handle = context
+                .child("held")
+                .shared(true)
+                .spawn(move |_| async move {
+                    entered.send(()).unwrap();
+                    released.recv_timeout(TEST_TIMEOUT).unwrap();
+                    thread::current().id()
+                });
+
+            entering.await.unwrap();
+            held.push((release, handle));
+        }
+
+        // Release them in order, so the second thread becomes idle last.
+        let mut threads = Vec::new();
+        for (idle, (release, handle)) in (1..).zip(held) {
+            release.send(()).unwrap();
+            threads.push(handle.await.unwrap());
+            until_workers(&context, |state| state.idle.len() == idle).await;
+        }
+
+        assert_ne!(threads[0], threads[1]);
+
+        let next = context
+            .child("next")
+            .shared(true)
+            .spawn(|_| async { thread::current().id() })
+            .await
+            .unwrap();
+
+        assert_eq!(next, threads[1]);
+    });
+}
+
+/// Queued blocking tasks run in submission order, and an aborted queued task
+/// stays pending with its captures intact until a thread takes and discards it
+/// without polling its future.
+#[test]
+fn test_blocking_tasks_beyond_the_limit_run_in_submission_order() {
+    let cfg = config().with_max_blocking_threads(NZU32!(1));
+    Runner::new(cfg).start(|context| async move {
+        let (entered, entering) = oneshot::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let first = context
+            .child("first")
+            .shared(true)
+            .spawn(move |_| async move {
+                entered.send(()).unwrap();
+                released.recv_timeout(TEST_TIMEOUT).unwrap();
+                thread::current().id()
+            });
+
+        entering.await.unwrap();
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let spawn_queued = |index| {
+            let order = order.clone();
+            context
+                .child("queued")
+                .shared(true)
+                .spawn(move |_| async move {
+                    order.lock().push(index);
+                    thread::current().id()
+                })
+        };
+
+        let first_queued = spawn_queued(0);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let capture = DropCount(drops.clone());
+        let polled = Arc::new(AtomicBool::new(false));
+        let ran = polled.clone();
+        let mut aborted = context
+            .child("aborted")
+            .shared(true)
+            .spawn(move |_| async move {
+                let _capture = capture;
+                ran.store(true, Ordering::SeqCst);
+            });
+
+        let second_queued = spawn_queued(1);
+        let third_queued = spawn_queued(2);
+        aborted.abort();
+
+        // A dedicated task does not wait for the occupied blocking thread.
+        context
+            .child("dedicated")
+            .dedicated()
+            .spawn(|_| async {})
+            .await
+            .unwrap();
+
+        // While the only blocking thread is occupied, the aborted queued task
+        // stays pending and keeps its captures alive.
+        assert!(futures::poll!(&mut aborted).is_pending());
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        {
+            let state = context.shared.workers.state();
+            assert_eq!((state.slots, state.threads, state.queue.len()), (1, 1, 4));
+        }
+
+        release.send(()).unwrap();
+        let thread = first.await.unwrap();
+        assert!(matches!(aborted.await, Err(Error::Closed)));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(!polled.load(Ordering::SeqCst));
+        for handle in [first_queued, second_queued, third_queued] {
+            assert_eq!(handle.await.unwrap(), thread);
+        }
+
+        assert_eq!(*order.lock(), [0, 1, 2]);
+    });
+}
+
+#[test]
+fn test_runner_waits_for_blocking_threads_to_exit() {
+    let (paused, pausing) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let (metadata, received) = mpsc::channel();
+    let runner = thread::spawn(move || {
+        Runner::new(config()).start(|context| async move {
+            context
+                .child("blocking")
+                .shared(true)
+                .spawn(|_| async {})
+                .await
+                .unwrap();
+
+            until_blocking_idle(&context).await;
+
+            // Hold the idle thread once closure wakes it to exit.
+            let fault = inject_worker_fault(
+                &context.shared.workers,
+                WorkerFault::BeforeBlockingExit(Box::new(move || {
+                    paused.send(()).unwrap();
+                    let _ = released.recv_timeout(TEST_TIMEOUT);
+                })),
+            );
+
+            metadata.send(context.shared.workers.clone()).unwrap();
+            fault
+        })
+    });
+
+    // The held thread has not exited, so the runner cannot return, although
+    // every task has finished.
+    let registry = received.recv_timeout(TEST_TIMEOUT).unwrap();
+    pausing.recv_timeout(TEST_TIMEOUT).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    assert!(!runner.is_finished());
+    {
+        let state = registry.state();
+        assert_eq!((state.reservations, state.slots, state.threads), (0, 0, 1));
+    }
+
+    release.send(()).unwrap();
+    drop(runner.join().unwrap());
+    assert_eq!(registry.state().threads, 0);
+}
+
+#[test]
+fn test_failed_blocking_worker_hands_queued_tasks_to_a_new_worker() {
+    /// A waker whose destruction, once released, fails the worker that runs it
+    /// with a payload whose own destruction panics.
+    struct FailingDrop {
+        /// Report the failing thread once destruction begins.
+        entered: Mutex<Option<oneshot::Sender<ThreadId>>>,
+        /// Keep destruction going until the test releases it.
+        release: Mutex<mpsc::Receiver<()>>,
+        /// Destructions of the failure's payloads.
+        drops: Arc<AtomicUsize>,
+    }
+
+    // The destructor performs the callback, which Waker::noop cannot model.
+    #[allow(clippy::manual_noop_waker)]
+    impl Wake for FailingDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for FailingDrop {
+        fn drop(&mut self) {
+            let entered = self.entered.get_mut().take().unwrap();
+            entered.send(thread::current().id()).unwrap();
+            let _ = self.release.get_mut().recv_timeout(TEST_TIMEOUT);
+            panic_any(PanicPayload {
+                drops: self.drops.clone(),
+                panics: true,
+            });
+        }
+    }
+
+    let cfg = config()
+        .with_max_blocking_threads(NZU32!(1))
+        .with_catch_panics(true);
+
+    Runner::new(cfg).start(|context| async move {
+        let (entered, entering) = oneshot::channel();
+        let (release, released) = mpsc::channel();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let waker = Waker::from(Arc::new(FailingDrop {
+            entered: Mutex::new(Some(entered)),
+            release: Mutex::new(released),
+            drops: drops.clone(),
+        }));
+
+        // The worker runs the deferred drop while it retires the task, with the
+        // only slot held.
+        let failed = context
+            .child("failed")
+            .shared(true)
+            .spawn(move |_| async move {
+                Local::current().unwrap().borrow_mut().defer_drop(waker);
+            });
+
+        let thread = entering.await.unwrap();
+        let queued = context
+            .child("queued")
+            .shared(true)
+            .spawn(|_| async { thread::current().id() });
+
+        assert_eq!(context.shared.workers.state().queue.len(), 1);
+        release.send(()).unwrap();
+        failed.await.unwrap();
+
+        // Reporting the failure destroys its payload, which panics again. The
+        // thread survives both and runs the queued task on a new worker.
+        select! {
+            ran = queued => assert_eq!(ran.unwrap(), thread),
+            _ = context.sleep(TEST_TIMEOUT) => panic!("the queued blocking task was stranded"),
+        }
+
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    });
+}
+
+/// A blocking worker callback failure with task panics uncaught still fails the
+/// runner even after the blocking task's own handle succeeded.
+#[test]
+fn test_uncaught_blocking_worker_callback_failure_fails_the_runner() {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        Runner::new(config().with_catch_panics(false)).start(|context| async move {
+            context
+                .child("blocking")
+                .shared(true)
+                .spawn(|_| async {
+                    Local::current()
+                        .unwrap()
+                        .borrow_mut()
+                        .defer_drop(waker(Arc::new(PanicOnDrop)));
+                })
+                .await
+                .unwrap();
+
+            // Wait for the blocking worker to report its failure before the
+            // root returns.
+            until_workers(&context, |state| state.reservations == 0).await;
+            42
+        })
+    }));
+
+    let panic = result.expect_err("an uncaught blocking worker failure must fail the runner");
+    assert!(
+        extract_panic_message(&*panic).contains("injected pool worker failure during shutdown")
+    );
+}
+
+/// A blocking thread keeps serving sleeps and I/O on the same OS thread after a
+/// caught task panic, which its worker survives, and after a worker callback
+/// failure, which replaces its worker.
+#[test]
+fn test_failed_blocking_worker_is_replaced_on_its_thread() {
+    Runner::new(config().with_catch_panics(true)).start(|context| async move {
+        // Each task's worker serves its sleeps and I/O.
+        let blocking = |label: &'static str| {
+            context
+                .child(label)
+                .shared(true)
+                .spawn(|context| async move {
+                    context.sleep(Duration::from_millis(1)).await;
+                    let (socket, mut peer) = UnixStream::pair().unwrap();
+                    socket.set_nonblocking(true).unwrap();
+                    peer.write_all(b"x").unwrap();
+                    register_recv(Arc::new(socket.into())).await.unwrap();
+                    thread::current().id()
+                })
+        };
+
+        let first = blocking("first").await.unwrap();
+        until_blocking_idle(&context).await;
+
+        // A task panic ends the task, and the thread runs the next one.
+        let panicked = context
+            .child("panicked")
+            .shared(true)
+            .spawn(|_| async { panic!("blocking task panicked") });
+
+        assert!(matches!(panicked.await, Err(Error::Exited)));
+        until_blocking_idle(&context).await;
+        assert_eq!(blocking("after_panic").await.unwrap(), first);
+        until_blocking_idle(&context).await;
+
+        // A failed callback fails the task's worker, and the thread runs the
+        // next task on a new one.
+        let failed = context.child("failed").shared(true).spawn(|_| async {
+            Local::current()
+                .unwrap()
+                .borrow_mut()
+                .defer_drop(waker(Arc::new(PanicOnDrop)));
+        });
+
+        failed.await.unwrap();
+        until_blocking_idle(&context).await;
+        assert_eq!(blocking("after_failure").await.unwrap(), first);
+        let state = context.shared.workers.state();
+        assert_eq!((state.slots, state.threads), (1, 1));
     });
 }
 
@@ -2282,7 +4208,7 @@ fn test_worker_closure_wakes_shared_observers_before_forwarding(#[case] timer: b
             // Task completion can precede worker cleanup. Wait for registrations
             // to retire before inspecting notifications.
             poll_fn(|cx| {
-                if context.shared.workers.state.lock().active == 0 {
+                if context.shared.workers.state().reservations == 0 {
                     Poll::Ready(())
                 } else {
                     cx.waker().wake_by_ref();
@@ -2318,7 +4244,7 @@ fn test_worker_closure_wakes_shared_observers_before_forwarding(#[case] timer: b
 
 #[test]
 fn test_creation_failure_destroys_payload_before_releasing_tracking() {
-    for panic_on_drop in [false, true] {
+    for (dedicated, panic_on_drop) in [(false, false), (false, true), (true, false), (true, true)] {
         Runner::new(config()).start(|context| async move {
             let drops = Arc::new(AtomicUsize::new(0));
             let payload = RejectedPayload {
@@ -2328,17 +4254,25 @@ fn test_creation_failure_destroys_payload_before_releasing_tracking() {
             };
             let _fault = inject_worker_fault(&context.shared.workers, WorkerFault::Launch);
             let result = catch_unwind(AssertUnwindSafe(|| {
-                drop(
-                    context
-                        .child("failed_launch")
-                        .shared(true)
-                        .spawn(move |_| payload),
-                );
+                let child = context.child("failed_launch");
+                let child = if dedicated {
+                    child.dedicated()
+                } else {
+                    child.shared(true)
+                };
+
+                drop(child.spawn(move |_| payload));
             }));
 
             assert!(result.is_err());
             assert_eq!(drops.load(Ordering::SeqCst), 1);
-            assert_eq!(context.shared.workers.state.lock().active, 0);
+
+            // The failed creation took no slot or number and left nothing
+            // queued.
+            let state = context.shared.workers.state();
+            assert_eq!(state.reservations, 0);
+            assert_eq!((state.slots, state.threads, state.queue.len()), (0, 0, 0));
+            assert!(state.numbers.iter().all(|taken| !taken));
         });
     }
 }
@@ -2364,27 +4298,74 @@ fn test_launch_failure_destroys_reentrant_payload_after_unlocking_registry() {
         }
     }
 
-    let drops = Arc::new(AtomicUsize::new(0));
-    let observed = drops.clone();
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        Runner::new(config()).start(move |context| async move {
-            let payload = ReentrantDrop {
-                context: Some(context.child("reentrant")),
-                drops,
-            };
-            let _fault = inject_worker_fault(&context.shared.workers, WorkerFault::Launch);
-            context
-                .child("failed_launch")
-                .shared(true)
-                .spawn(move |_| async move {
+    for dedicated in [false, true] {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let observed = drops.clone();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            Runner::new(config()).start(move |context| async move {
+                let payload = ReentrantDrop {
+                    context: Some(context.child("reentrant")),
+                    drops,
+                };
+
+                let _fault = inject_worker_fault(&context.shared.workers, WorkerFault::Launch);
+                let child = context.child("failed_launch");
+                let child = if dedicated {
+                    child.dedicated()
+                } else {
+                    child.shared(true)
+                };
+
+                child.spawn(move |_| async move {
                     let _payload = payload;
                 });
-        });
-    }));
+            });
+        }));
 
-    let panic = result.expect_err("thread creation failure must panic in its caller");
-    assert!(extract_panic_message(&*panic).contains("failed to spawn thread"));
-    assert_eq!(observed.load(Ordering::SeqCst), 1);
+        let panic = result.expect_err("thread creation failure must panic in its caller");
+        assert!(extract_panic_message(&*panic).contains("failed to spawn thread"));
+        assert_eq!(observed.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// A blocking spawn whose thread cannot be created panics in its caller even
+/// while another blocking thread runs, rather than queue its task behind a
+/// task that may never end.
+#[test]
+fn test_blocking_thread_creation_failure_panics_beside_a_running_thread() {
+    Runner::new(config()).start(|context| async move {
+        // One blocking thread runs a task.
+        let (entered, entering) = oneshot::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let running = context
+            .child("running")
+            .shared(true)
+            .spawn(move |_| async move {
+                entered.send(()).unwrap();
+                released.recv_timeout(TEST_TIMEOUT).unwrap();
+            });
+
+        entering.await.unwrap();
+
+        let _fault = inject_worker_fault(&context.shared.workers, WorkerFault::Launch);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            drop(context.child("failed").shared(true).spawn(|_| async {}));
+        }));
+
+        let panic = result.expect_err("thread creation failure must panic in its caller");
+        assert!(extract_panic_message(&*panic).contains("failed to spawn thread"));
+
+        // The failed spawn left nothing queued, and the running thread keeps
+        // its slot.
+        {
+            let state = context.shared.workers.state();
+            assert_eq!((state.reservations, state.queue.len()), (1, 0));
+            assert_eq!((state.slots, state.threads), (1, 1));
+        }
+
+        release.send(()).unwrap();
+        running.await.unwrap();
+    });
 }
 
 #[test]
@@ -2424,42 +4405,37 @@ fn test_creation_failure_in_caught_task_leaves_runner_usable() {
 
 #[test]
 fn test_worker_startup_failure_uses_configured_panic_policy() {
-    for blocking in [false, true] {
-        for catch in [false, true] {
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                Runner::new(config().with_catch_panics(catch)).start(|context| async move {
-                    let _fault = inject_worker_fault(&context.shared.workers, WorkerFault::Startup);
-                    let worker = context.child("failed_worker");
-                    let worker = if blocking {
-                        worker.shared(true)
-                    } else {
-                        worker.dedicated()
-                    };
-                    let failed = worker.spawn(|_| async {});
+    for catch in [false, true] {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            Runner::new(config().with_catch_panics(catch)).start(|context| async move {
+                let _fault = inject_worker_fault(&context.shared.workers, WorkerFault::Startup);
+                let failed = context
+                    .child("failed_worker")
+                    .dedicated()
+                    .spawn(|_| async {});
 
-                    assert!(matches!(failed.await, Err(Error::Closed)));
-                    if !catch {
-                        // Keep the root active until it observes the worker failure.
-                        pending::<()>().await;
-                    }
+                assert!(matches!(failed.await, Err(Error::Closed)));
+                if !catch {
+                    // Keep the root active until it observes the failure.
+                    pending::<()>().await;
+                }
 
-                    context
-                        .child("sibling")
-                        .spawn(|_| async { 11 })
-                        .await
-                        .unwrap()
-                })
-            }));
+                context
+                    .child("sibling")
+                    .spawn(|_| async { 11 })
+                    .await
+                    .unwrap()
+            })
+        }));
 
-            if catch {
-                assert_eq!(result.unwrap(), 11);
-            } else {
-                let panic = result.expect_err("an uncaught worker failure must interrupt the root");
-                assert!(
-                    extract_panic_message(&*panic)
-                        .contains("injected native worker initialization failure")
-                );
-            }
+        if catch {
+            assert_eq!(result.unwrap(), 11);
+        } else {
+            let panic = result.expect_err("an uncaught worker failure must interrupt the root");
+            assert!(
+                extract_panic_message(&*panic)
+                    .contains("injected native worker initialization failure")
+            );
         }
     }
 }
@@ -2479,7 +4455,7 @@ fn test_startup_failure_survives_rejected_payload_destructor_panic() {
             drop(
                 context
                     .child("failed_launch")
-                    .shared(true)
+                    .dedicated()
                     .spawn(move |_| payload),
             );
             pending::<()>().await;
@@ -2535,9 +4511,9 @@ fn test_startup_failure_is_reported_once() {
     for case in [
         "worker_zero",
         "pool_worker",
+        "blocking_io",
         "dedicated",
         "dedicated_caught",
-        "blocking",
     ] {
         let output = Command::new(env::current_exe().unwrap())
             .args([name.as_str(), "--exact", "--nocapture"])
@@ -3073,17 +5049,18 @@ fn test_shutdown_waits_for_dedicated_task_destruction() {
         });
     });
 
-    // Destruction has started, but shutdown still owes this worker's lease.
+    // Destruction has started, but shutdown still owes this worker's
+    // reservation.
     let registry = received.recv_timeout(TEST_TIMEOUT).unwrap();
     entering.recv_timeout(TEST_TIMEOUT).unwrap();
-    assert!(registry.state.lock().closed);
-    assert_eq!(registry.state.lock().active, 1);
+    assert!(registry.state().closed);
+    assert_eq!(registry.state().reservations, 1);
     assert!(!runner.is_finished());
 
     release.send(()).unwrap();
     runner.join().unwrap();
 
-    assert_eq!(registry.state.lock().active, 0);
+    assert_eq!(registry.state().reservations, 0);
 }
 
 #[test]
@@ -3120,7 +5097,7 @@ fn test_shutdown_waits_for_workers_without_observing_late_panics() {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 Runner::new(config().with_catch_panics(false)).start(move |context| {
                     let registry = context.shared.workers.clone();
-                    let active = registry.reserve().unwrap();
+                    let reservation = registry.reserve().unwrap();
                     let panicker = context.shared.panicker.clone();
                     let (dropped, root_dropped) = mpsc::channel();
                     let publisher = thread::spawn(move || {
@@ -3130,7 +5107,7 @@ fn test_shutdown_waits_for_workers_without_observing_late_panics() {
                         publishing.send(()).unwrap();
                         released.recv_timeout(TEST_TIMEOUT).unwrap();
                         panicker.notify(Box::new("delayed worker failure"));
-                        drop(active);
+                        drop(reservation);
                     });
                     metadata.send((registry, publisher)).unwrap();
 
@@ -3147,7 +5124,7 @@ fn test_shutdown_waits_for_workers_without_observing_late_panics() {
         // The root is finished, but its runner must wait for the late publisher.
         let (registry, publisher) = received.recv_timeout(TEST_TIMEOUT).unwrap();
         publication.recv_timeout(TEST_TIMEOUT).unwrap();
-        assert_eq!(registry.state.lock().active, 1);
+        assert_eq!(registry.state().reservations, 1);
         assert!(!runner.is_finished());
 
         // Publish after root execution ends. It must not replace the root result.
@@ -3162,7 +5139,8 @@ fn test_shutdown_waits_for_workers_without_observing_late_panics() {
                 Ok(7)
             }
         );
-        assert_eq!(registry.state.lock().active, 0);
+
+        assert_eq!(registry.state().reservations, 0);
     }
 }
 
@@ -3204,7 +5182,7 @@ fn test_worker_releases_storage_and_durable_io_before_tracking_ends() {
 
     // Tracking reached zero while thread-entry locals are deliberately held alive.
     after_release.recv_timeout(TEST_TIMEOUT).unwrap();
-    assert_eq!(registry.state.lock().active, 0);
+    assert_eq!(registry.state().reservations, 0);
     assert!(shared.upgrade().is_none());
 
     // Runtime cleanup must already have released both the lock and durable I/O.
@@ -3592,6 +5570,7 @@ fn test_cleanup_runs_released_wakers_before_waiting_for_retained_io() {
                     shared,
                     Role::Dedicated,
                     Parker::new(),
+                    None,
                     || async {
                         Local::current()
                             .unwrap()
@@ -4027,31 +6006,42 @@ fn test_shutdown_destroys_tasks_on_a_worker() {
     }
 }
 
-/// A pool whose third worker fails to launch or to start fails the runner
-/// without building its root, releases the shared services and the workers
-/// that started, and leaves no task cell and a clean idle state.
+/// A runner whose third pool worker, or whose blocking I/O worker, fails to
+/// launch or to start fails without building its root, releases the shared
+/// services and the workers that started, and leaves no task cell and a clean
+/// idle state.
 #[test]
 fn test_partial_startup_failure_releases_all_workers() {
-    for launch in [false, true] {
-        for catch in [false, true] {
+    let cases = [false, true]
+        .map(|io| [false, true].map(|launch| [false, true].map(|catch| (io, launch, catch))));
+    for (io, launch, catch) in cases.into_iter().flatten().flatten() {
+        if io {
+            BLOCKING_IO_FAIL.set(Some(launch));
+        } else {
             POOL_FAIL_AT.set(Some((2, launch)));
-            let called = Cell::new(false);
-            let cfg = config()
-                .with_worker_threads(NZUsize!(4))
-                .with_catch_panics(catch);
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                Runner::new(cfg).start(|_| {
-                    called.set(true);
-                    async {}
-                });
-            }));
-            let panic = result.expect_err("partial pool startup must fail");
-            assert!(extract_panic_message(&*panic).contains("injected"));
-            assert!(!called.get());
-            assert!(POOL_SHARED.with(|slot| slot.borrow().upgrade().is_none()));
-            assert!(Local::current().is_none());
-            check_pool(POOL_KEPT.with(RefCell::take).expect("a pool must be kept"));
         }
+
+        let called = Cell::new(false);
+        let state = Arc::new(Mutex::new(None));
+        let observer = UnwindObserver(state.clone());
+        let cfg = config()
+            .with_worker_threads(NZUsize!(4))
+            .with_catch_panics(catch);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let called = &called;
+            Runner::new(cfg).start(move |_| {
+                drop(observer);
+                called.set(true);
+                async {}
+            });
+        }));
+        let panic = result.expect_err("partial startup must fail");
+        assert!(extract_panic_message(&*panic).contains("injected"));
+        assert!(!called.get());
+        assert_eq!(*state.lock(), Some(false));
+        assert!(POOL_SHARED.with(|slot| slot.borrow().upgrade().is_none()));
+        assert!(Local::current().is_none());
+        check_pool(POOL_KEPT.with(RefCell::take).expect("a pool must be kept"));
     }
 }
 
@@ -6289,7 +8279,7 @@ fn test_paged_replay_survives_the_worker_that_issued_its_reads_closing(
         // Handle completion can precede worker cleanup. Wait for the worker to retire so its
         // registrations are gone before the replay is driven again.
         poll_fn(|cx| {
-            if context.shared.workers.state.lock().active == 0 {
+            if context.shared.workers.state().reservations == 0 {
                 Poll::Ready(())
             } else {
                 cx.waker().wake_by_ref();
@@ -6358,9 +8348,10 @@ fn test_direct_reads_outlive_their_origin_worker() {
             .await
             .unwrap();
 
-        // Wait until no worker is active, so the origin worker has finished its cleanup.
+        // Wait until no reservation remains, so the origin worker has finished
+        // its cleanup.
         poll_fn(|cx| {
-            if context.shared.workers.state.lock().active == 0 {
+            if context.shared.workers.state().reservations == 0 {
                 Poll::Ready(())
             } else {
                 cx.waker().wake_by_ref();

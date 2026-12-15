@@ -3389,7 +3389,7 @@ pub mod tests {
 
         // A park with a short deadline leaves its ring wait queued.
         let parker = Parker::new();
-        let local = Local::new(&parker, NZU32!(128), NZU32!(128), None).unwrap();
+        let local = Local::new(&parker, NZU32!(128), NZU32!(128), None, None).unwrap();
         let owner = Rc::new(RefCell::new(local));
         let _scope = Scope::install(owner.clone());
         assert!(

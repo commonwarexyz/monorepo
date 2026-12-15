@@ -3,14 +3,16 @@
 //!
 //! ## Architecture
 //!
-//! Reads, writes, syncs, and resizes register requests with the worker that first polls them.
-//! Requests stay on that worker, with completion forwarded when their futures are polled elsewhere.
-//! Storage and blob handles retain no ring identity and can move between workers. Moving a future
-//! does not keep its original worker alive. Empty reads and writes return without touching the
-//! ring. Metadata and flushing a dirty predecessor during reopen run synchronously on the calling
-//! worker. The kernel runs every resize on an io-wq thread. A later operation on the same open can
-//! complete before a pending resize. On XFS, for example, a write issued while a truncation is
-//! pending, or after its future was dropped, lands first and is then truncated.
+//! Reads, writes, syncs, and resizes register requests with the worker that first polls them. A
+//! blocking task's worker has no ring and hands them to the runtime's blocking I/O worker
+//! instead. Requests stay on that worker, which forwards completion through a channel when their
+//! futures are polled on another thread. The blocking I/O worker always forwards it. Storage and
+//! blob handles retain no ring identity and can move between workers. Moving a future does not keep
+//! its original worker alive. Empty reads and writes return without touching the ring. Metadata and
+//! flushing a dirty predecessor during reopen run synchronously on the calling worker. The kernel
+//! runs every resize on an io-wq thread. A later operation on the same open can complete before a
+//! pending resize. On XFS, for example, a write issued while a truncation is pending, or after its
+//! future was dropped, lands first and is then truncated.
 //!
 //! Registered requests retain the open they were issued through, with its file, directory hold, and
 //! durability debt. Dropping a caller never releases them while the kernel can still access the
@@ -114,8 +116,8 @@ pub struct Config {
     pub blob_layouts: RangeInclusive<Layout>,
 }
 
-/// Filesystem storage with one logical open per blob. Each request executes on the worker
-/// that registers it.
+/// Filesystem storage with one logical open per blob. Each request executes on the worker that
+/// registers it, or on the blocking I/O worker when a blocking task registers it.
 ///
 /// Namespace operations (open, scan, and removal) run synchronously on the calling worker, so
 /// [crate::Storage::start_remove_many] removes its whole batch before it returns.
@@ -477,8 +479,7 @@ impl Blob {
     /// Register a read of every physical range of a batch on the current worker, returning the
     /// reads in range order.
     ///
-    /// Every read is admitted to the worker before this returns, so none waits for its handle to
-    /// be polled.
+    /// Every read is registered before this returns, so none waits for its handle to be polled.
     fn register_all(&self, ranges: &[(u64, usize)], options: ReadOptions) -> Vec<RangeRead> {
         // An uncached batch opens the direct descriptor at most once, and only when it has a
         // range to read.

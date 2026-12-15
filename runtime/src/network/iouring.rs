@@ -3,9 +3,11 @@
 //!
 //! ## Architecture
 //!
-//! Ring-backed operations register requests with the worker that first polls them.
-//! Requests stay on that worker, with completion forwarded when their futures are
-//! polled elsewhere. Connected socket halves and listeners retain descriptors and
+//! Ring-backed operations register requests with the worker that first polls them. A
+//! blocking task's worker has no ring and hands them to the runtime's blocking I/O
+//! worker instead. Requests stay on that worker, which forwards completion through a
+//! channel when their futures are polled on another thread. The blocking I/O worker
+//! always forwards it. Connected socket halves and listeners retain descriptors and
 //! buffering policy. They own no ring and can move between workers. Moving a future
 //! does not keep its original worker alive.
 //!

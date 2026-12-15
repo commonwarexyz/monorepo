@@ -13,10 +13,17 @@
 //! An operation may be polled or dropped on any thread after registration.
 //! Dropping it releases its observer. The driver decides whether to cancel the
 //! request or finish retained work such as writes, syncs, and resizes.
+//!
+//! A blocking task's worker has no driver. Registration there hands the request
+//! to the blocking I/O worker, and the operation observes it through a
+//! [`Proxied`] (see [`proxy`]).
+//!
+//! [`proxy`]: super::engine::proxy
 
 use super::{
     engine::{
         mailbox::{Mailbox, Message},
+        proxy::{self, Proxied},
         request::{Request, RequestOutput, SyncRequest},
         waiter::{Observation, Observer, WaiterId},
     },
@@ -43,7 +50,10 @@ enum State {
         /// Permanent observation path once forwarding is requested.
         receiver: Option<oneshot::Receiver<Result<RequestOutput, Error>>>,
     },
-    /// Request rejected by a closing worker, with closure not yet observed.
+    /// Request handed to the blocking I/O worker.
+    Proxied(Proxied),
+    /// Request rejected by a closing worker, or by a blocking I/O worker that
+    /// has failed, with closure not yet observed.
     Closed,
     /// Observation completed or released, with no cancellation identity retained.
     Done,
@@ -59,8 +69,11 @@ impl Operation {
     /// Register on the current worker and return a handle to its result.
     ///
     /// Call this inside the adapter's async body so creating an I/O future
-    /// remains lazy. The request is transferred before this handle is awaited.
-    /// A closing worker returns a handle that resolves to [`Error::Closed`].
+    /// remains lazy. The current worker's driver takes the request before this
+    /// handle is awaited. A blocking task's worker has no driver and hands the
+    /// request to the blocking I/O worker. If the current worker is closing, or
+    /// the blocking I/O worker has failed, the handle resolves to
+    /// [`Error::Closed`].
     pub fn register(request: Request) -> Self {
         let owner = Local::current().expect("io_uring I/O requires a current worker");
         let mut local = owner.borrow_mut();
@@ -72,6 +85,16 @@ impl Operation {
                 state: State::Closed,
             };
         }
+
+        // An open worker without a driver runs a blocking task, whose root
+        // keeps the proxy that hands the request to the blocking I/O worker.
+        // The handoff runs user code, so the worker is not borrowed meanwhile.
+        if !local.has_driver() {
+            drop(local);
+            let state = Proxied::register(request).map_or(State::Closed, State::Proxied);
+            return Self { state };
+        }
+
         let mailbox = Arc::downgrade(local.mailbox());
 
         // The driver takes ownership even when the SQ is full. Polling installs
@@ -90,14 +113,18 @@ impl Operation {
     fn release(&mut self) {
         // Consume the identity before cleanup can unwind. Publish cancellation
         // before dropping the receiver, whose waker destructor may run user code.
-        if let State::Waiting {
-            mailbox,
-            id,
-            receiver,
-        } = mem::replace(&mut self.state, State::Done)
-        {
-            Local::release(&mailbox, id);
-            drop(receiver);
+        match mem::replace(&mut self.state, State::Done) {
+            State::Waiting {
+                mailbox,
+                id,
+                receiver,
+            } => {
+                Local::release(&mailbox, id);
+                drop(receiver);
+            }
+            // Its drop releases it.
+            State::Proxied(proxied) => drop(proxied),
+            State::Closed | State::Done => {}
         }
     }
 }
@@ -115,6 +142,11 @@ impl Future for Operation {
                 id,
                 receiver,
             } => (mailbox, *id, receiver),
+            State::Proxied(proxied) => {
+                let result = std::task::ready!(proxied.poll(cx));
+                this.state = State::Done;
+                return Poll::Ready(result);
+            }
             State::Closed => {
                 this.state = State::Done;
                 return Poll::Ready(Err(Error::Closed));
@@ -197,17 +229,23 @@ impl Drop for Operation {
 
 /// Transfer a sync to its worker and return its independent completion receiver.
 ///
-/// Dropping the receiver leaves the sync running. A closing worker rejects the
-/// request and publishes [`Error::Closed`] through the receiver.
+/// Dropping the receiver leaves the sync running. A closing worker, or a
+/// blocking I/O worker that has failed, rejects the request and disconnects
+/// the receiver.
 pub fn start_sync(request: SyncRequest) -> oneshot::Receiver<Result<(), Error>> {
     let owner = Local::current().expect("io_uring sync requires a current worker");
     let (sender, receiver) = oneshot::channel();
     let mut local = owner.borrow_mut();
     if local.is_closing() {
-        // Release the request and publish closure outside the local borrow.
+        // Release the request outside the local borrow. Dropping the sender
+        // then publishes closure by disconnecting the receiver.
         drop(local);
         drop(request);
-        let _ = sender.send(Err(Error::Closed));
+    } else if !local.has_driver() {
+        // A blocking task's proxy hands the sync over. Rejecting it, outside
+        // the local borrow, disconnects the receiver.
+        drop(local);
+        proxy::sync(request, sender);
     } else {
         // Registration needs no task waker. The worker publishes to this
         // channel when the sync finishes.
