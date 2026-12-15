@@ -2092,6 +2092,71 @@ mod tests {
         });
     }
 
+    // A leader that started from a finalized floor has no genesis payload. Once its own
+    // proposal finalizes and pruning drops the floor, building the notarize vote for that
+    // proposal must find no parent and skip the vote. It currently panics instead.
+    #[test]
+    #[should_panic(expected = "genesis must be set")]
+    fn leader_notarize_at_finalized_view_after_floor_start_panics() {
+        let runtime = deterministic::Runner::default();
+        runtime.start(|mut context| async move {
+            let Fixture {
+                schemes, verifier, ..
+            } = ed25519::fixture(&mut context, b"ns", 4);
+            let epoch = Epoch::new(1);
+            let me = Participant::new(1);
+            let scheme = schemes[1].clone();
+            let mut state = State::new(
+                context.child("state"),
+                Config {
+                    scheme: scheme.clone(),
+                    elector: round_robin(&scheme),
+                    epoch,
+                    view_retention: ViewDelta::new(0),
+                    leader_timeout: Duration::from_secs(1),
+                    certification_timeout: Duration::from_secs(2),
+                    timeout_retry: Duration::from_secs(3),
+                    skip_budget: 0,
+                },
+            );
+
+            // Start from a finalized floor at view 5 instead of genesis.
+            let floor_view = View::new(5);
+            let floor = Proposal::new(
+                Rnd::new(epoch, floor_view),
+                GENESIS_VIEW,
+                Sha256Digest::from([5u8; 32]),
+            );
+            let _ = state.set_floor(Floor::Finalized(build_finalization(
+                &verifier, &schemes, &floor,
+            )));
+
+            // Nullify views until we lead the current one.
+            while state.leader_index(state.current_view()) != Some(me) {
+                let round = Rnd::new(epoch, state.current_view());
+                assert!(state.add_nullification(build_nullification(&verifier, &schemes, round)));
+            }
+            let view = state.current_view();
+
+            // Build our proposal on the floor without voting for it yet.
+            let propose_context = state
+                .try_propose()
+                .expect("leader should propose")
+                .into_context();
+            assert_eq!(propose_context.parent, (floor_view, floor.payload));
+            let payload = Sha256Digest::from([6u8; 32]);
+            assert!(state.proposed(&propose_context, payload));
+
+            // Our proposal finalizes, and pruning drops every view below it.
+            let ours = Proposal::new(propose_context.round, floor_view, payload);
+            state.add_finalization(build_finalization(&verifier, &schemes, &ours));
+            assert_eq!(state.last_finalized(), view);
+            state.prune();
+
+            let _ = state.construct_notarize(view);
+        });
+    }
+
     type TestState = State<
         deterministic::Context,
         ed25519::Scheme<PublicKey>,

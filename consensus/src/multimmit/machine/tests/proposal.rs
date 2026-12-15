@@ -20,7 +20,7 @@ use crate::{
             durability::{
                 Change, DurableEffect, PersistDirective, SignEffect, SignRequest, SigningCompletion,
             },
-            input::Input,
+            input::{Input, Step},
             reducer::machine::Machine,
             scheduler,
             testing::{
@@ -1638,6 +1638,87 @@ fn pending_proposal_equivocation_blocks_direct_vote() {
                 if matches!(effect.as_ref().sign_one(), Some(SignRequest::Vote(_)))
         ))
     }));
+}
+
+/// Returns every signing request `step` durably queues.
+fn queued_sign_requests(step: &Step<Bls<MinPk>, Digest>) -> Vec<SignRequest<Bls<MinPk>, Digest>> {
+    let mut requests = Vec::new();
+    for effect in step.capabilities() {
+        let Capability::Journal(PersistDirective { job, .. }) = effect else {
+            continue;
+        };
+        for event in job.events() {
+            let Change::OutboxQueued { effect, .. } = event.change() else {
+                continue;
+            };
+            requests.extend(effect.as_ref().sign_one().cloned());
+            requests.extend(effect.as_ref().sign_many().into_iter().flatten().cloned());
+        }
+    }
+    requests
+}
+
+/// Returns a leader block that conflicts with `block` in the same view.
+fn conflicting_leader(
+    machine: &TestMachine,
+    block: &LeaderBlock<Bls<MinPk>, Digest>,
+    payload: &[u8],
+) -> LeaderBlock<Bls<MinPk>, Digest> {
+    let protocol = machine.profile().protocol();
+    let mut proposals = block.proposals().to_vec();
+    proposals[0] = ChainProposal::new(
+        ChainId::new(0),
+        Anchor::Tip(protocol.genesis().tips()[0]),
+        vec![digest(payload)],
+        protocol.codec_config().pipeline_depth(),
+    )
+    .unwrap();
+    LeaderBlock::new(
+        block.round(),
+        block.parent(),
+        block.history(),
+        proposals,
+        protocol.codec_config(),
+    )
+    .unwrap()
+}
+
+// A peer keeps one forged leader block for the current view awaiting verification at all times.
+// Each is observed after the leader's proposal and each fails verification, yet the validator
+// never votes for the only valid proposal it holds and signs a novote and nullify at the timeout.
+// The correct behaviour is to vote as soon as the leader's proposal verifies: only a proposal
+// observed no later than it can still precede it.
+#[test]
+fn forged_proposals_observed_later_suppress_direct_vote() {
+    let (mut machine, started) = start_profile(Harness::validator(0).participants(2).profile());
+    let timer = started
+        .find(|effect| match effect {
+            Capability::Timer(TimerCommand::View(timer)) => Some(*timer),
+            _ => None,
+        })
+        .unwrap();
+    let proposed = leader(&machine, 1);
+    let signed = |block| Artifact::LeaderBlock(SignedLeaderBlock::new(block, attestation(1)));
+    let forged = conflicting_leader(&machine, &proposed, &[0]);
+    let proposal = observe(&mut machine, signed(proposed.clone()));
+    let mut pending = observe(&mut machine, signed(forged));
+
+    let verified = machine.verify(&proposal, true, Until::Quiesce);
+    assert!(queued_sign_requests(&verified).is_empty());
+    for seed in 1..4 {
+        let forged = conflicting_leader(&machine, &proposed, &[seed]);
+        let next = observe(&mut machine, signed(forged));
+        let rejected = machine.verify(&pending, false, Until::Quiesce);
+        assert!(queued_sign_requests(&rejected).is_empty());
+        pending = next;
+    }
+
+    let elapsed = machine.step(Input::TimerFired(timer)).unwrap();
+    let elapsed = machine.settle(elapsed, Until::Quiesce);
+    assert!(matches!(
+        queued_sign_requests(&elapsed)[..],
+        [SignRequest::NoVote { .. }, SignRequest::Nullify { .. }]
+    ));
 }
 
 #[test]

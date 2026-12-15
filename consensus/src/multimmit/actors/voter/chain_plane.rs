@@ -608,7 +608,7 @@ mod tests {
     use crate::{
         multimmit::{
             machine::Observation,
-            mocks::Bls,
+            mocks::{Bls, MockApplication},
             types::{ArtifactId, Attestation, SignedTransactionBlock, TransactionBlockHeader},
         },
         types::{Epoch, Participant},
@@ -620,8 +620,17 @@ mod tests {
         sha256::Digest as Sha256Digest,
     };
     use commonware_math::algebra::Additive as _;
+    use commonware_runtime::{
+        Runner as _, Supervisor as _, deterministic,
+        telemetry::metrics::{MetricsExt as _, histogram},
+    };
     use commonware_utils::TestRng;
+    use futures::FutureExt as _;
     use rand::TryRng as _;
+    use std::{
+        future::pending,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     type Command = ChainPlaneCommand<Bls<MinPk>, Sha256Digest>;
     type Overflowed = PlaneOverflow<Bls<MinPk>, Sha256Digest>;
@@ -985,5 +994,106 @@ mod tests {
             apply(&mut stalled, received);
         }
         assert_eq!(stalled.snapshot_for_test(), expected.snapshot_for_test());
+    }
+
+    /// Builds a plane above `anchor` with one validation slot, and its command sender.
+    fn running<A>(
+        context: &deterministic::Context,
+        automaton: A,
+        anchor: BlockRef<Sha256Digest>,
+    ) -> (
+        Running<deterministic::Context, Sha256, A, Bls<MinPk>>,
+        mailbox::Sender<Command>,
+    )
+    where
+        A: Automaton<Context = Context<Sha256Digest>, Digest = Sha256Digest>,
+    {
+        let capacity = NonZeroUsize::new(2).unwrap();
+        let (commands, receiver) = mailbox::new(context.child("commands"), capacity);
+        let (updates, _) = mailbox::new(context.child("updates"), capacity);
+        let plane = Running {
+            context: ContextCell::new(context.child("plane")),
+            config: Config {
+                chain: CHAIN,
+                automaton,
+                pipeline_window: 2,
+                validation_items: 1,
+                validation_bytes: 1 << 20,
+                updates,
+                latency: context.histogram("latency", "", histogram::Buckets::CRYPTOGRAPHY),
+                invalid: context.counter("invalid", ""),
+                unavailable: context.counter("unavailable", ""),
+                mailbox_size: capacity,
+            },
+            commands: receiver,
+            eligibility: ChainEligibility::new(CHAIN, 2, 1, 1 << 20, anchor, Generation::new(1)),
+            last_offer: Vec::new(),
+        };
+        (plane, commands)
+    }
+
+    // A closed verification channel concludes the request (see `Automaton::verify`), so the
+    // plane should call verify once and leave the block without a verdict. It instead
+    // reschedules the block and calls verify again in the same poll.
+    #[test]
+    fn a_closed_verification_channel_is_retried() {
+        #[derive(Clone)]
+        struct ClosedVerification(Arc<AtomicUsize>);
+
+        impl Automaton for ClosedVerification {
+            type Context = Context<Sha256Digest>;
+            type Digest = Sha256Digest;
+
+            async fn propose(&mut self, _: Self::Context) -> oneshot::Receiver<Self::Digest> {
+                unreachable!("a chain plane never proposes")
+            }
+
+            async fn verify(
+                &mut self,
+                _: Self::Context,
+                _: Self::Digest,
+            ) -> oneshot::Receiver<bool> {
+                // Stay pending after 32 closures so a retry loop still yields the test poll.
+                if self.0.fetch_add(1, Ordering::Relaxed) == 32 {
+                    pending().await
+                } else {
+                    oneshot::channel().1
+                }
+            }
+        }
+
+        deterministic::Runner::default().start(|context| async move {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (plane, commands) = running(
+                &context,
+                ClosedVerification(Arc::clone(&calls)),
+                anchor_at(0),
+            );
+            assert!(commands.enqueue(observe(1, 0, 0)).accepted());
+            assert!(plane.run().now_or_never().is_none());
+            assert_eq!(calls.load(Ordering::Relaxed), 33);
+        });
+    }
+
+    // Settling a block cancels its validation, and the cancelled future should leave the pool
+    // so it stays within `validation_items`. It instead stays until the pool is polled, which a
+    // run of ready commands defers.
+    #[test]
+    fn a_ready_command_run_retains_cancelled_validation_futures() {
+        deterministic::Runner::default().start(|context| async move {
+            let (mut plane, _commands) = running(&context, MockApplication::new(), anchor_at(0));
+            let mut verifies = Pool::default();
+            let mut cancels = BTreeMap::new();
+            // Each height certifies while its validation is in flight, and the next command is
+            // handled before the plane polls the validations.
+            for height in 1..=16 {
+                plane.handle_command(observe(height, 0, 0), &mut verifies, &mut cancels);
+                plane.dispatch(&mut verifies, &mut cancels);
+                plane.handle_command(anchor(height), &mut verifies, &mut cancels);
+                plane.dispatch(&mut verifies, &mut cancels);
+            }
+            assert!(cancels.is_empty());
+            assert_eq!(verifies.len(), 16);
+        });
     }
 }

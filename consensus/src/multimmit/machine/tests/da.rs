@@ -116,6 +116,76 @@ fn da_choices_below_a_newer_certificate_still_endorse_proposed_positions() {
 }
 
 #[test]
+fn restart_drops_da_choices_below_a_newer_certificate() {
+    let (mut machine, start) = Harness::validator(0).participants(6).start();
+    machine.drain_persisting(start);
+    let chain = ChainId::new(1);
+    let header = da_run_headers(&machine, chain.get(), 1, "older anchor").remove(0);
+    let reserved = validate_block(&mut machine, header.clone(), chain.get());
+    let signing = machine.drain_persisting(reserved);
+    let signing = signing
+        .iter()
+        .find_map(|effect| match effect {
+            Capability::Released(job) if job.request().sign_one().is_some() => Some(job.issued()),
+            _ => None,
+        })
+        .expect("the DA choice releases one signing job");
+    let signed = machine
+        .step(Input::SigningCompleted(SigningCompletion::new(
+            signing,
+            vec![Arc::new(Artifact::DaVote(DaVote::new(
+                header.clone(),
+                threshold_share(0),
+            )))],
+        )))
+        .unwrap();
+    machine.drain_persisting(signed);
+
+    // The leader anchored at genesis and names the block this node DA-voted, which a certificate
+    // then retires as availability work.
+    let protocol = machine.profile().protocol().clone();
+    let depth = protocol.codec_config().pipeline_depth();
+    let proposals = protocol
+        .genesis()
+        .tips()
+        .iter()
+        .map(|tip| {
+            let payloads = if tip.chain() == chain {
+                vec![header.body_digest()]
+            } else {
+                Vec::new()
+            };
+            ChainProposal::new(tip.chain(), Anchor::Tip(*tip), payloads, depth).unwrap()
+        })
+        .collect();
+    let leader = LeaderBlock::new(
+        Round::new(protocol.epoch(), View::new(1)),
+        protocol.genesis().vqc(),
+        genesis_tip_history(&protocol),
+        proposals,
+        protocol.codec_config(),
+    )
+    .unwrap();
+    let certificate = Artifact::DaCertificate(symbolic_da_certificate(header.clone(), 0));
+    let job = observe(&mut machine, certificate);
+    let advanced = machine.verify(&job, true, Until::CursorAdvance);
+    machine.drain_persisting(advanced);
+    assert_eq!(machine.certified_height(chain), header.height());
+    let body = machine.chain.vote_body::<Sha256>(&leader).unwrap();
+    assert_eq!(body.positions()[chain.index()], Position::new(1));
+
+    // The retained choice is not durable, so a restart no longer endorses the payload. The
+    // restored machine should still endorse position 1.
+    let checkpoint = machine.checkpoint_cut().expect("transitions are acknowledged");
+    let mut restored = TestMachine::restore(machine.profile().clone(), checkpoint).unwrap();
+    let recovery = restored.step(Input::RecoveryComplete).unwrap();
+    restored.drain_persisting(recovery);
+    assert_eq!(restored.certified_height(chain), header.height());
+    let body = restored.chain.vote_body::<Sha256>(&leader).unwrap();
+    assert_eq!(body.positions()[chain.index()], Position::new(0));
+}
+
+#[test]
 fn da_certificate_atomically_replaces_the_block_and_vote_publications() {
     let role = Role::Validator(Participant::new(0));
     let (mut machine, mut step) = Harness::builder(role).participants(6).start();

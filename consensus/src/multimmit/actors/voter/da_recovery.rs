@@ -961,6 +961,7 @@ mod tests {
         ed25519::PrivateKey as Ed25519PrivateKey,
         sha256::Digest,
     };
+    use commonware_macros::select;
     use commonware_math::algebra::Additive as _;
     use commonware_parallel::Sequential;
     use commonware_runtime::{
@@ -970,7 +971,7 @@ mod tests {
     };
     use commonware_utils::{TestRng, ordered::Set, test_rng};
     use rand::TryRng as _;
-    use std::num::NonZeroUsize;
+    use std::{num::NonZeroUsize, time::Duration};
 
     const PARTICIPANTS: u32 = 6;
     const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_DA_TASK_TEST";
@@ -1205,6 +1206,74 @@ mod tests {
                 Some(receipt_quorum)
             );
             assert!(verify.verify_receipt(&mut test_rng(), &receipt, &Sequential));
+        });
+    }
+
+    /// A restarted producer whose certificates were lost before becoming durable bases its
+    /// pipeline window on the finalized height, so it can certify a header more than the receipt
+    /// window above the anchor its task started from.
+    ///
+    /// The mailbox drops the receipt pool of such a header, so the late `n - f`th share forms no
+    /// receipt. The correct behaviour is to assemble the receipt for every header the task
+    /// certified.
+    #[test]
+    fn a_header_certified_across_a_gap_forms_no_receipt() {
+        Runner::default().start(|context| async move {
+            let (signers, verifier) = payment_fixture();
+            let da_quorum = verifier.codec_config().da_quorum();
+            let receipt_quorum = verifier.receipt_quorum();
+            assert_eq!(receipt_quorum, da_quorum + 1);
+            // Finality at height two while the task starts from the genesis anchor.
+            let header = TransactionBlockHeader::new(
+                Epoch::new(9),
+                ChainId::new(0),
+                Height::new(3),
+                digest(b"finalized parent"),
+                digest(b"own body"),
+            )
+            .unwrap();
+            let capacity = NonZeroUsize::new(64).unwrap();
+            let (updates, mut update_rx) = mailbox::new(context.child("updates"), capacity);
+            let (actor, mut da) = Actor::<_, Sha256, Payments, _>::new(
+                context.child("da"),
+                Config {
+                    scheme: Arc::new(verifier),
+                    strategy: Sequential,
+                    chain: header.chain(),
+                    da_quorum,
+                    recovery_slots: 2,
+                    receipt_window: 2,
+                    updates,
+                    latency: latency(&context),
+                    fallbacks: context.counter("fallbacks", ""),
+                    mailbox_size: capacity,
+                },
+            );
+            let _task = actor.start(Generation::new(1), Height::zero());
+
+            for signer in &signers[..da_quorum] {
+                let vote = signer.sign_da_vote(header.clone()).unwrap();
+                assert!(da.command(ChainCommand::Observe(Arc::new(vote))).accepted());
+            }
+            let Some(ChainUpdate::Recovered(update)) = update_rx.recv().await else {
+                panic!("the task certifies the header");
+            };
+            assert_eq!(update.certificate.header(), &header);
+            da.recovered(update.certificate.header());
+            assert!(
+                da.command(ChainCommand::AnchorAdvanced(header.height()))
+                    .accepted()
+            );
+
+            let vote = signers[da_quorum].sign_da_vote(header.clone()).unwrap();
+            assert!(da.command(ChainCommand::Observe(Arc::new(vote))).accepted());
+            select! {
+                _ = update_rx.recv() => {
+                    panic!("the late share forms no receipt");
+                },
+                _ = context.sleep(Duration::from_secs(1)) => {},
+            }
+            assert!(da.receipts.is_empty());
         });
     }
 
