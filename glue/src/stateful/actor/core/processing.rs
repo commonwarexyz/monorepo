@@ -261,10 +261,13 @@ where
         select_loop! {
             self.context,
             on_start => {
-                if let Some(completion) = durability.completion().now_or_never()
-                    && !durability.complete(completion)
-                {
-                    break;
+                // A proposal can fail before its task finishes dropping the application.
+                // Check the recorded result before releasing any acknowledgements.
+                if let Some(completion) = durability.completion().now_or_never() {
+                    verifications.check_builds();
+                    if !durability.complete(completion) {
+                        break;
+                    }
                 }
 
                 // Run a prune as soon as its target is durable and the active barrier has finished.
@@ -332,6 +335,9 @@ where
                     block,
                     acknowledgement,
                 }) => {
+                    // A build may have failed while the actor waited for this block.
+                    verifications.check_builds();
+
                     // Redelivery waits for durability and leaves speculative work running.
                     if self.processor.redelivered(&block) {
                         durability.record_duplicate(block.height(), acknowledgement);
@@ -396,6 +402,7 @@ where
                     }
                 }
                 Step::Barrier(completion) => {
+                    verifications.check_builds();
                     if !durability.complete(completion) {
                         break;
                     }
@@ -2903,10 +2910,13 @@ mod tests {
         });
     }
 
-    /// A build can return a fatal error before its task can report completion.
-    /// Stopping the actor must preserve that error without waiting for cleanup.
-    #[test]
-    fn interrupted_flush_observes_failure_during_clone_cleanup() {
+    /// A returned fatal error stops the actor before it applies or acknowledges
+    /// another block, even while the build task is still dropping its clone.
+    #[rstest::rstest]
+    #[case::interrupted(false, false)]
+    #[case::durable(true, false)]
+    #[case::next_block(true, true)]
+    fn build_failure_during_clone_cleanup(#[case] durable: bool, #[case] report: bool) {
         commonware_runtime::tokio::Runner::default().start(|context| async move {
             // The worker cannot finish dropping the application clone until the actor exits.
             let (started, entered) = oneshot::channel();
@@ -2929,13 +2939,14 @@ mod tests {
             // Hold the first flush and propose on its applied state.
             let one = TestBlock::child(&TestBlock::new(0, 0), 1);
             let two = TestBlock::child(&one, 2);
-            let (ack, receipt) = Exact::handle();
+            let (ack, mut receipt) = Exact::handle();
             let _ = mailbox.report(Update::Block(digested(one.clone()), ack));
             let flush = select! {
                 release = control.next_flush() => release,
                 _ = &mut actor => panic!("actor ended before the flush"),
             };
-            let mut proposal = Box::pin(mailbox.propose(
+            let mut proposer = mailbox.clone();
+            let mut proposal = Box::pin(proposer.propose(
                 (context.child("propose"), two.context()),
                 ancestry::from_iter([digested(one)]),
                 (),
@@ -2946,10 +2957,26 @@ mod tests {
                 _ = &mut actor => panic!("actor ended before cleanup"),
             }
 
-            // The caller is still live. Only the storage worker has stopped.
-            drop(flush);
-            let result = actor.await;
+            // Wake the actor with a flush result or a new block while cleanup is parked.
+            let _next = report.then(|| {
+                let (ack, receipt) = Exact::handle();
+                let _ = mailbox.report(Update::Block(digested(two), ack));
+                receipt
+            });
+            if durable {
+                flush.send(Ok(())).unwrap();
+            } else {
+                drop(flush);
+            }
+            let result = select! {
+                result = &mut actor => Some(result),
+                _ = &mut receipt => None,
+            };
             release.send(()).expect("worker must still be in cleanup");
+
+            // Neither the pending acknowledgement nor a new apply may pass the failure.
+            assert_eq!(control.applied.load(Ordering::Relaxed), 1);
+            let result = result.expect("actor acknowledged a block after the build failed");
             assert!(receipt.await.is_err());
             assert!(proposal.await.is_none());
             let error = result.expect_err("actor lost the returned application error");
