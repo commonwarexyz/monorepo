@@ -1,73 +1,64 @@
 //! Per-connection rate limiting and metrics for inbound messages.
 
 use commonware_runtime::{
-    Clock, RateLimiter,
+    Clock, RateLimiter, reschedule,
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use std::hash::Hash;
 
-/// Rate limiter and counters for one inbound message type on one connection.
-pub(crate) struct Throttle<E: Clock> {
-    limiter: RateLimiter<E>,
-    received: Counter,
-    limited: Counter,
+/// Received and rate-limited counters for one inbound message type on one connection.
+pub(crate) struct Counters {
+    pub(crate) received: Counter,
+    pub(crate) limited: Counter,
 }
 
-impl<E: Clock> Throttle<E> {
+impl Counters {
     pub(crate) fn new<L: Clone + Hash + Eq>(
-        limiter: RateLimiter<E>,
         received: &CounterFamily<L>,
         limited: &CounterFamily<L>,
         label: &L,
     ) -> Self {
         Self {
-            limiter,
             received: received.get_or_create_owned(label),
             limited: limited.get_or_create_owned(label),
         }
     }
+}
 
-    /// Records a received message and waits until the rate limiter admits it.
-    pub(crate) async fn receive(&mut self) {
-        if !self.try_receive(true) {
+/// Rate limiter for inbound messages on one connection.
+pub(crate) struct Throttle<E: Clock> {
+    limiter: RateLimiter<E>,
+}
+
+impl<E: Clock> Throttle<E> {
+    pub(crate) const fn new(limiter: RateLimiter<E>) -> Self {
+        Self { limiter }
+    }
+
+    /// Counts a data message as received and waits until the rate limiter admits it. A
+    /// message that waits is counted as rate limited.
+    pub(crate) async fn receive(&mut self, counters: &Counters) {
+        counters.received.inc();
+        if self.limiter.check().is_err() {
+            counters.limited.inc();
             self.limiter.until_ready().await;
         }
     }
 
-    /// Records a received message and returns whether it is admitted. If `limit` is set, the
-    /// message is admitted only if the rate limiter has a cell for it, and a rejected message is
-    /// counted as rate limited.
-    pub(crate) fn try_receive(&mut self, limit: bool) -> bool {
-        admit(&mut self.limiter, &self.received, &self.limited, limit)
+    /// Returns whether the rate limiter has a cell for a control message, and takes the cell.
+    ///
+    /// An admitted message is not counted. A rejected message is counted as received and as
+    /// rate limited, and the task yields once. A read that the buffer of the stream can serve
+    /// does not yield, so without this yield a flood of rejected messages could hold the worker.
+    pub(crate) async fn admit(&mut self, counters: &Counters) -> bool {
+        if self.limiter.check().is_ok() {
+            return true;
+        }
+        counters.received.inc();
+        counters.limited.inc();
+        reschedule().await;
+        false
     }
-
-    /// Records a received message under `received` and returns whether it is admitted. If
-    /// `limit` is set, the message is admitted only if the rate limiter has a cell for it, and
-    /// a rejected message is counted under `limited`.
-    pub(crate) fn try_receive_as(
-        &mut self,
-        received: &Counter,
-        limited: &Counter,
-        limit: bool,
-    ) -> bool {
-        admit(&mut self.limiter, received, limited, limit)
-    }
-}
-
-/// Counts a message under `received` and returns whether it is admitted. If `limit` is set and
-/// `limiter` rejects the message, counts it under `limited` and returns false.
-fn admit<E: Clock>(
-    limiter: &mut RateLimiter<E>,
-    received: &Counter,
-    limited: &Counter,
-    limit: bool,
-) -> bool {
-    received.inc();
-    if !limit || limiter.check().is_ok() {
-        return true;
-    }
-    limited.inc();
-    false
 }
 
 #[cfg(test)]
@@ -77,7 +68,8 @@ mod tests {
         Quota, Runner as _, Supervisor as _, deterministic, telemetry::metrics::MetricsExt as _,
     };
     use commonware_utils::NZU32;
-    use std::time::Duration;
+    use futures::FutureExt as _;
+    use std::{pin::pin, time::Duration};
 
     type Label = [(&'static str, &'static str); 1];
     const LABEL: Label = [("message", "data_0")];
@@ -87,9 +79,9 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let received: CounterFamily<Label> = context.family("received", "received");
             let limited: CounterFamily<Label> = context.family("limited", "limited");
+            let counters = Counters::new(&received, &limited, &LABEL);
             let quota = Quota::per_second(NZU32!(1));
-            let limiter = RateLimiter::new(quota, context.child("limiter"));
-            let mut throttle = Throttle::new(limiter, &received, &limited, &LABEL);
+            let mut throttle = Throttle::new(RateLimiter::new(quota, context.child("limiter")));
             let count = |family: &CounterFamily<Label>| family.get(&LABEL).unwrap().get();
 
             // Both series exist at zero before any message
@@ -98,11 +90,11 @@ mod tests {
 
             // The first message consumes the burst without waiting
             let start = context.current();
-            throttle.receive().await;
+            throttle.receive(&counters).await;
             assert_eq!(context.current(), start);
 
             // A message over quota is counted and waits for the next cell
-            throttle.receive().await;
+            throttle.receive(&counters).await;
             assert_eq!(context.current(), start + Duration::from_secs(1));
             assert_eq!(count(&received), 2);
             assert_eq!(count(&limited), 1);
@@ -110,28 +102,34 @@ mod tests {
     }
 
     #[test]
-    fn test_try_receive() {
+    fn test_admit() {
         deterministic::Runner::default().start(|context| async move {
             let received: CounterFamily<Label> = context.family("received", "received");
             let limited: CounterFamily<Label> = context.family("limited", "limited");
+            let counters = Counters::new(&received, &limited, &LABEL);
             let quota = Quota::per_second(NZU32!(1));
-            let limiter = RateLimiter::new(quota, context.child("limiter"));
-            let mut throttle = Throttle::new(limiter, &received, &limited, &LABEL);
+            let mut throttle = Throttle::new(RateLimiter::new(quota, context.child("limiter")));
+            let count = |family: &CounterFamily<Label>| family.get(&LABEL).unwrap().get();
 
-            // The first message takes the only cell and the second is rejected
-            assert!(throttle.try_receive(true));
-            assert!(!throttle.try_receive(true));
-            assert_eq!(received.get(&LABEL).unwrap().get(), 2);
-            assert_eq!(limited.get(&LABEL).unwrap().get(), 1);
+            // The first message takes the only cell without a yield and is not counted
+            assert_eq!(throttle.admit(&counters).now_or_never(), Some(true));
+            assert_eq!(count(&received), 0);
+            assert_eq!(count(&limited), 0);
 
-            // An unlimited message skips the exhausted limiter
-            assert!(throttle.try_receive(false));
-            assert_eq!(limited.get(&LABEL).unwrap().get(), 1);
+            // The second message is counted and rejected after one yield
+            {
+                let mut admit = pin!(throttle.admit(&counters));
+                assert_eq!(admit.as_mut().now_or_never(), None);
+                assert_eq!(count(&received), 1);
+                assert_eq!(count(&limited), 1);
+                assert_eq!(admit.now_or_never(), Some(false));
+            }
 
             // The next cell admits a message
             context.sleep(Duration::from_secs(1)).await;
-            assert!(throttle.try_receive(true));
-            assert_eq!(limited.get(&LABEL).unwrap().get(), 1);
+            assert_eq!(throttle.admit(&counters).now_or_never(), Some(true));
+            assert_eq!(count(&received), 1);
+            assert_eq!(count(&limited), 1);
         });
     }
 
@@ -140,14 +138,14 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let received: CounterFamily<Label> = context.family("received", "received");
             let limited: CounterFamily<Label> = context.family("limited", "limited");
+            let counters = Counters::new(&received, &limited, &LABEL);
             let quota = Quota::per_second(NZU32!(1));
-            let limiter = RateLimiter::new(quota, context.child("limiter"));
-            let mut throttle = Throttle::new(limiter, &received, &limited, &LABEL);
+            let mut throttle = Throttle::new(RateLimiter::new(quota, context.child("limiter")));
 
             // Each delayed message takes its own cell, so a flood is admitted one per period
             let start = context.current();
             for i in 0..5 {
-                throttle.receive().await;
+                throttle.receive(&counters).await;
                 assert_eq!(context.current(), start + Duration::from_secs(i));
             }
             assert_eq!(received.get(&LABEL).unwrap().get(), 5);

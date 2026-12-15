@@ -4,7 +4,7 @@ use super::{
     channels::{self, Channels},
     data::{Data, EncodedData},
     relay::{self, Prioritized, Receivers},
-    throttle::Throttle,
+    throttle::{Counters, Throttle},
 };
 use crate::Channel;
 use commonware_actor::mailbox;
@@ -166,10 +166,19 @@ impl<N: Array, T: Control> Outbox<N, T> {
     }
 }
 
-/// Inbound rate limiters, application senders and the invalid counter for one connection.
+/// Inbound rate limiters, counters, application senders and the invalid counter for one
+/// connection.
 pub(crate) struct Inbox<E: Clock, N: Array> {
     peer: N,
-    channels: BTreeMap<Channel, (Throttle<E>, mailbox::UnreliableSender<channels::Inbound<N>>)>,
+    #[allow(clippy::type_complexity)]
+    channels: BTreeMap<
+        Channel,
+        (
+            Throttle<E>,
+            Counters,
+            mailbox::UnreliableSender<channels::Inbound<N>>,
+        ),
+    >,
     invalid: Counter,
 }
 
@@ -191,8 +200,8 @@ impl<E: Clock + Supervisor, N: Array> Inbox<E, N> {
                     .child("rate_limiter")
                     .with_attribute("channel", channel),
             );
-            let throttle = Throttle::new(limiter, received, limited, &label);
-            inbound.insert(channel, (throttle, sender));
+            let counters = Counters::new(received, limited, &label);
+            inbound.insert(channel, (Throttle::new(limiter), counters, sender));
         }
         let invalid = received.get_or_create_owned(&L::invalid(&peer));
         Self {
@@ -217,12 +226,12 @@ impl<E: Clock + Supervisor, N: Array> Inbox<E, N> {
     ///
     /// Returns [Error::InvalidChannel] if `data` names an unregistered channel.
     pub(crate) async fn deliver(&mut self, data: Data) -> Result<(), Error> {
-        let Some((throttle, sender)) = self.channels.get_mut(&data.channel) else {
+        let Some((throttle, counters, sender)) = self.channels.get_mut(&data.channel) else {
             debug!(peer = ?self.peer, channel = data.channel, "invalid channel");
             self.invalid.inc();
             return Err(Error::InvalidChannel);
         };
-        throttle.receive().await;
+        throttle.receive(counters).await;
 
         // Send message to application without blocking.
         //

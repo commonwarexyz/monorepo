@@ -11,7 +11,7 @@ use crate::authenticated::{
         types::{self, InfoVerifier},
     },
     relay::{Receivers, Relay},
-    throttle::Throttle,
+    throttle::{Counters, Throttle},
 };
 use commonware_actor::mailbox;
 use commonware_codec::Decode;
@@ -19,7 +19,6 @@ use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, IoBufs, Metrics, Quota, RateLimiter, Spawner,
     iobuf::EncodeExt,
-    reschedule,
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use commonware_stream::{Receiver, Sender};
@@ -159,14 +158,13 @@ where
         let half = (self.gossip_bit_vec_frequency / 2).max(SYSTEM_TIME_PRECISION);
         let rate = Quota::with_period(half).unwrap();
         let limiter = RateLimiter::new(rate, self.context.child("bit_vec_rate_limiter"));
-        let label = metrics::Message::new_bit_vec(&peer);
-        let mut bit_vec_throttle = Throttle::new(limiter, received, rate_limited, &label);
+        let mut bit_vec_throttle = Throttle::new(limiter);
         let limiter = RateLimiter::new(rate, self.context.child("peers_rate_limiter"));
-        let label = metrics::Message::new_peers(&peer);
-        let mut peers_throttle = Throttle::new(limiter, received, rate_limited, &label);
-        let named_peers_label = metrics::Message::new_named_peers(&peer);
-        let received_named_peers = received.get_or_create_owned(&named_peers_label);
-        let limited_named_peers = rate_limited.get_or_create_owned(&named_peers_label);
+        let mut peers_throttle = Throttle::new(limiter);
+        let counters = |label| Counters::new(received, rate_limited, &label);
+        let bit_vec_counters = counters(metrics::Message::new_bit_vec(&peer));
+        let peers_counters = counters(metrics::Message::new_peers(&peer));
+        let named_peers_counters = counters(metrics::Message::new_named_peers(&peer));
 
         // A bootstrapper's greeting can guide refreshes after its key retires.
         // Share its time only with the sender on this connection.
@@ -303,16 +301,15 @@ where
                         // message because they are expected immediately after the greeting exchange
                         // (we send BitVec right after our greeting, and they may respond with Peers
                         // or NamedPeers).
-                        //
-                        // Buffered reads can complete without yielding. Yield after each drop so a
-                        // flood cannot keep this loop on a worker for the whole batch.
                         types::Payload::BitVec(bit_vec) => {
                             // Drop a BitVec message that is over quota
-                            if !bit_vec_throttle.try_receive(first_bit_vec_received) {
-                                reschedule().await;
+                            if first_bit_vec_received
+                                && !bit_vec_throttle.admit(&bit_vec_counters).await
+                            {
                                 continue;
                             }
                             first_bit_vec_received = true;
+                            bit_vec_counters.received.inc();
 
                             // Gather useful peers
                             tracker.bit_vec(peer.clone(), id, bit_vec);
@@ -320,11 +317,12 @@ where
                         types::Payload::Peers(peers) => {
                             // Drop a message that is over the quota that Peers and NamedPeers
                             // share, before its records are verified
-                            if !peers_throttle.try_receive(first_peers_received) {
-                                reschedule().await;
+                            if first_peers_received && !peers_throttle.admit(&peers_counters).await
+                            {
                                 continue;
                             }
                             first_peers_received = true;
+                            peers_counters.received.inc();
 
                             // Verify each info under the key its name is
                             self.info_verifier
@@ -337,15 +335,13 @@ where
                         types::Payload::NamedPeers(peers) => {
                             // Drop a message that is over the quota that Peers and NamedPeers
                             // share, before its records are verified
-                            if !peers_throttle.try_receive_as(
-                                &received_named_peers,
-                                &limited_named_peers,
-                                first_peers_received,
-                            ) {
-                                reschedule().await;
+                            if first_peers_received
+                                && !peers_throttle.admit(&named_peers_counters).await
+                            {
                                 continue;
                             }
                             first_peers_received = true;
+                            named_peers_counters.received.inc();
 
                             // Verify each record under the suite the set of the message
                             // registers for its peer

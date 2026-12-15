@@ -5,12 +5,12 @@ use crate::authenticated::{
     data::EncodedData,
     lookup::{metrics, types},
     relay::{Receivers, Relay},
-    throttle::Throttle,
+    throttle::{Counters, Throttle},
 };
 use commonware_codec::Decode;
 use commonware_macros::select_loop;
 use commonware_runtime::{
-    Clock, IoBufs, Metrics, Quota, RateLimiter, Spawner, iobuf::EncodeExt, reschedule,
+    Clock, IoBufs, Metrics, Quota, RateLimiter, Spawner, iobuf::EncodeExt,
     telemetry::metrics::CounterFamily,
 };
 use commonware_stream::{Receiver, Sender};
@@ -97,8 +97,9 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
         let half = (self.ping_frequency / 2).max(SYSTEM_TIME_PRECISION);
         let ping_rate = Quota::with_period(half).unwrap();
         let limiter = RateLimiter::new(ping_rate, self.context.child("ping_rate_limiter"));
-        let label = metrics::Message::new_ping(&peer);
-        let mut ping_throttle = Throttle::new(limiter, received, rate_limited, &label);
+        let mut ping_throttle = Throttle::new(limiter);
+        let ping_counters =
+            Counters::new(received, rate_limited, &metrics::Message::new_ping(&peer));
         let mut outbox = Outbox::new(
             peer.clone(),
             self.control,
@@ -164,11 +165,9 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
                 match msg {
                     types::Message::Data(data) => inbox.deliver(data).await?,
                     types::Message::Ping => {
-                        // Pings keep the connection alive. The throttle counts excess pings.
-                        // Buffered reads can complete without yielding, so yield after each
-                        // drop to let the worker run other tasks.
-                        if !ping_throttle.try_receive(true) {
-                            reschedule().await;
+                        // Pings keep the connection alive. The throttle drops excess pings.
+                        if ping_throttle.admit(&ping_counters).await {
+                            ping_counters.received.inc();
                         }
                     }
                 }
@@ -197,7 +196,7 @@ mod tests {
     use commonware_macros::select;
     use commonware_runtime::{
         Error as RuntimeError, IoBuf, IoBufs, Runner, Spawner, Supervisor as _, deterministic,
-        mocks, telemetry::metrics::MetricsExt as _,
+        mocks, reschedule, telemetry::metrics::MetricsExt as _,
     };
     use commonware_stream::{SakeCups, SakeCupsSuite, Upgrader as _, cups, sake, utils::Timeout};
     use commonware_utils::{NZDuration, NZU32, NZUsize};
