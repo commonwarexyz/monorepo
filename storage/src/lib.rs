@@ -32,6 +32,7 @@ commonware_macros::stability_scope!(BETA, cfg(feature = "std") {
     pub mod metadata;
     pub mod ordinal;
     pub mod qmdb;
+    mod radix;
     pub mod rmap;
 
     /// Section selector for storage operations that act on one or more sections.
