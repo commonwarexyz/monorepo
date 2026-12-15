@@ -27,10 +27,9 @@ impl<E: Clock> Throttle<E> {
         }
     }
 
-    /// Records a received message and, if `limit` is set, waits until the rate limiter
-    /// admits it.
-    pub(crate) async fn receive(&mut self, limit: bool) {
-        if !self.try_receive(limit) {
+    /// Records a received message and waits until the rate limiter admits it.
+    pub(crate) async fn receive(&mut self) {
+        if !self.try_receive(true) {
             self.limiter.until_ready().await;
         }
     }
@@ -96,20 +95,15 @@ mod tests {
             assert_eq!(count(&received), 0);
             assert_eq!(count(&limited), 0);
 
-            // The first limited message consumes the burst without waiting
+            // The first message consumes the burst without waiting
             let start = context.current();
-            throttle.receive(true).await;
+            throttle.receive().await;
             assert_eq!(context.current(), start);
 
-            // An unlimited message skips the exhausted limiter
-            throttle.receive(false).await;
-            assert_eq!(context.current(), start);
-            assert_eq!(count(&limited), 0);
-
-            // A limited message over quota is counted and waits for the next cell
-            throttle.receive(true).await;
+            // A message over quota is counted and waits for the next cell
+            throttle.receive().await;
             assert_eq!(context.current(), start + Duration::from_secs(1));
-            assert_eq!(count(&received), 3);
+            assert_eq!(count(&received), 2);
             assert_eq!(count(&limited), 1);
         });
     }
@@ -123,12 +117,14 @@ mod tests {
             let limiter = RateLimiter::new(quota, context.child("limiter"));
             let mut throttle = Throttle::new(limiter, &received, &limited, &LABEL);
 
-            // The first message takes the only cell and the second is rejected without waiting
-            let start = context.current();
+            // The first message takes the only cell and the second is rejected
             assert!(throttle.try_receive(true));
             assert!(!throttle.try_receive(true));
-            assert_eq!(context.current(), start);
             assert_eq!(received.get(&LABEL).unwrap().get(), 2);
+            assert_eq!(limited.get(&LABEL).unwrap().get(), 1);
+
+            // An unlimited message skips the exhausted limiter
+            assert!(throttle.try_receive(false));
             assert_eq!(limited.get(&LABEL).unwrap().get(), 1);
 
             // The next cell admits a message
@@ -150,7 +146,7 @@ mod tests {
             // Each delayed message takes its own cell, so a flood is admitted one per period
             let start = context.current();
             for i in 0..5 {
-                throttle.receive(true).await;
+                throttle.receive().await;
                 assert_eq!(context.current(), start + Duration::from_secs(i));
             }
             assert_eq!(received.get(&LABEL).unwrap().get(), 5);
