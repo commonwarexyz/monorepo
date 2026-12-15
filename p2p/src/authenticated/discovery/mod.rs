@@ -217,7 +217,9 @@
 //!
 //! A greeting must match the connection's suite. A legacy suite uses `Greeting`. A named
 //! suite uses `NamedGreeting` with its scheme byte. The self-delimited gossip encoding lets a
-//! receiver decode named entries without consulting peer sets. A `NamedPeers` message carries the
+//! receiver decode named entries without consulting peer sets. The receiver drops `BitVec`,
+//! `Peers` and `NamedPeers` messages over quota after it decodes them. It checks records only in
+//! messages that pass the quota. A `NamedPeers` message carries the
 //! index of the peer set it answers and named records only, and the receiver verifies each one
 //! under the suite that set registers for the record's peer. A message for a set the receiver does
 //! not track is skipped as a whole, so peer-set skew closes nothing. A record whose peer that set
@@ -269,10 +271,11 @@
 //! use established connections, including discovery gossip. Nodes dial primary peers and
 //! configured bootstrappers, but only primary peers have a bit in a set's `BitVec`.
 //!
-//! Upon receiving a `BitVec` message, a peer compares it against its own knowledge for the same
-//! index. If the receiving peer knows addresses that the sender marked as '0' (unknown), it
-//! selects a random subset of these known records (up to `peer_gossip_max_count`) and sends them
-//! back in a `Payload::Peers` or `Payload::NamedPeers` message. To save bandwidth, peers will only
+//! When a peer admits a `BitVec` message within its quota, it compares the message with its own
+//! knowledge for the same index. If the receiving peer knows addresses that the sender marked as
+//! '0' (unknown), it selects a random subset of these known records (up to
+//! `peer_gossip_max_count`) and sends them back in a `Payload::Peers` or `Payload::NamedPeers`
+//! message. To save bandwidth, peers will only
 //! gossip records for peers that they currently have a connection with. This prevents them from
 //! repeatedly sending records that they cannot verify are still valid. A peer shares its own
 //! record without that condition, signed with the key the set gives it. It shares none for a set
@@ -320,6 +323,8 @@
 //!     |<---------------------------------- Peers --|   set i has a legacy entry (no scheme byte)
 //!     |<---------------- NamedPeers { index: i } --|   set i has an entry with a scheme byte
 //! ```
+//!
+//! The receiver applies the checks below only to replies that pass the quota.
 //!
 //! - `Payload::Peers` holds only legacy `Info` made under suites with no scheme byte (legacy
 //!   keyed suites). Each `Info` is verified under the key its name is, and one that fails closes
