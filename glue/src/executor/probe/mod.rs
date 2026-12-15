@@ -58,6 +58,7 @@ mod join;
 pub use join::join;
 mod mailbox;
 pub use mailbox::Mailbox;
+mod sample;
 mod source;
 pub use source::{Local, Source};
 mod types;

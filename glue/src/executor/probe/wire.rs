@@ -1,7 +1,7 @@
 //! Messages exchanged over the probe's channel.
 
 use super::Checkpoint;
-pub(super) use crate::probe::wire::Tag;
+pub(super) use crate::stateful::probe::Tag;
 use bytes::BufMut;
 use commonware_codec::{Buf, Codec, EncodeSize, Error, FixedSize, Read, ReadExt as _, Write};
 use commonware_consensus::{

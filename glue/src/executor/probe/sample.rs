@@ -1,4 +1,4 @@
-//! Committee reply sampling shared by the stateful, DKG, and executor probes.
+//! Select a checkpoint from verified committee replies.
 
 use commonware_utils::Faults;
 use std::collections::BTreeMap;
@@ -8,14 +8,14 @@ use std::collections::BTreeMap;
 /// Callers verify replies and enforce committee membership before recording them. With at most
 /// `f` faulty committee members, the selected reply ranks at least as high as an honest reply in
 /// the sample. Callers determine which recorded replies remain judgeable at selection time.
-pub(crate) struct Sample<P, R>
+pub(super) struct Sample<P, R>
 where
     P: Ord,
     R: Clone,
 {
     /// `None` reserves a peer while its reply is being verified.
     replies: BTreeMap<P, Option<R>>,
-    floor: Option<R>,
+    resolved: bool,
 }
 
 impl<P, R> Sample<P, R>
@@ -24,23 +24,18 @@ where
     R: Clone,
 {
     /// Creates an empty sample.
-    pub(crate) const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             replies: BTreeMap::new(),
-            floor: None,
+            resolved: false,
         }
-    }
-
-    /// Returns the selected floor, if the sample has resolved.
-    pub(crate) const fn floor(&self) -> Option<&R> {
-        self.floor.as_ref()
     }
 
     /// Returns whether `peer` has neither a pending nor a verified reply in an unresolved sample.
     ///
     /// Callers check this before decoding or verifying replies to avoid duplicate work.
-    pub(crate) fn awaits(&self, peer: &P) -> bool {
-        self.floor.is_none() && !self.replies.contains_key(peer)
+    pub(super) fn awaits(&self, peer: &P) -> bool {
+        !self.resolved && !self.replies.contains_key(peer)
     }
 
     /// Reserves `peer` for verification if its reply is still awaited.
@@ -48,7 +43,7 @@ where
     /// Pending replies are excluded from selection. Callers record a verified reply or release
     /// the reservation when verification fails. A reset discards all reservations; callers must
     /// discard verification results belonging to an earlier sample.
-    pub(crate) fn reserve(&mut self, peer: P) -> bool {
+    pub(super) fn reserve(&mut self, peer: P) -> bool {
         if !self.awaits(&peer) {
             return false;
         }
@@ -57,39 +52,39 @@ where
     }
 
     /// Releases `peer`'s pending reservation, retaining any verified reply.
-    pub(crate) fn release(&mut self, peer: &P) {
+    pub(super) fn release(&mut self, peer: &P) {
         if matches!(self.replies.get(peer), Some(None)) {
             self.replies.remove(peer);
         }
     }
 
     /// Records a verified reply, retaining the first verified reply from each peer.
-    pub(crate) fn record(&mut self, peer: P, reply: R) {
+    pub(super) fn record(&mut self, peer: P, reply: R) {
         self.replies.entry(peer).or_default().get_or_insert(reply);
     }
 
     /// Returns all verified replies, excluding pending reservations.
-    pub(crate) fn replies(&self) -> impl Iterator<Item = &R> {
+    pub(super) fn replies(&self) -> impl Iterator<Item = &R> {
         self.replies.values().filter_map(Option::as_ref)
     }
 
     /// Discards the selected floor, verified replies, and pending reservations.
-    pub(crate) fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         self.replies.clear();
-        self.floor = None;
+        self.resolved = false;
     }
 
     /// Selects the highest-ranked judgeable reply once `f + 1` replies are judgeable, where `f`
     /// is the fault model's maximum fault count for `committee_size`.
     ///
     /// Returns the floor exactly once, when it is first selected, and `None` otherwise.
-    pub(crate) fn select<F: Faults, Rank: Ord>(
+    pub(super) fn select<F: Faults, Rank: Ord>(
         &mut self,
         committee_size: usize,
         judgeable: impl Fn(&R) -> bool,
         rank: impl Fn(&R) -> Rank,
     ) -> Option<R> {
-        if self.floor.is_some() {
+        if self.resolved {
             return None;
         }
 
@@ -110,8 +105,9 @@ where
             return None;
         }
 
-        self.floor = Some(floor.clone());
-        self.floor.clone()
+        let selected = floor.clone();
+        self.resolved = true;
+        Some(selected)
     }
 }
 
@@ -154,7 +150,7 @@ mod tests {
 
         sample.record(2, 5);
         assert_eq!(sample.select::<N3f1, _>(4, |_| true, |r| *r), Some(10));
-        assert_eq!(sample.floor(), Some(&10));
+        assert!(sample.resolved);
         assert_eq!(sample.select::<N3f1, _>(4, |_| true, |r| *r), None);
         assert!(!sample.awaits(&3));
         assert!(!sample.reserve(3));
@@ -214,7 +210,7 @@ mod tests {
         sample.record(3, 15);
         assert_eq!(sample.select::<N3f1, _>(4, |_| true, |r| *r), Some(20));
         sample.reset();
-        assert!(sample.floor().is_none());
+        assert!(!sample.resolved);
         assert_eq!(sample.replies().count(), 0);
         assert!(sample.awaits(&1));
         assert!(sample.awaits(&2));

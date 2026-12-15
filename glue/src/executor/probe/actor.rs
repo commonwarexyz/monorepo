@@ -3,9 +3,10 @@
 use super::{
     Checkpoint, Sampled, Source,
     mailbox::{Mailbox, Message},
+    sample::Sample,
     wire,
 };
-use crate::{executor::checkpoints, probe::sample::Sample};
+use crate::executor::checkpoints;
 use bytes::{Buf as _, Bytes};
 use commonware_actor::mailbox::{self as actor_mailbox, Policy, Receiver as MailboxReceiver};
 use commonware_codec::{Codec, Copying, Decode as _, Encode as _, Read, ReadExt as _};
