@@ -18,7 +18,6 @@ use commonware_codec::Decode;
 use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, Metrics, Quota, RateLimiter, Spawner,
-    iobuf::EncodeExt,
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use commonware_stream::{Receiver, Sender};
@@ -180,13 +179,10 @@ where
             move |context| async move {
                 // Send the greeting before queued messages while the receiver runs concurrently.
                 let greeting = match greeting {
-                    types::Signed::Keyed(info) => types::Payload::Greeting(info).encode_iobufs(),
-                    types::Signed::Named(info) => {
-                        types::Payload::<U::Name>::NamedGreeting(info).encode_iobufs()
-                    }
+                    types::Signed::Keyed(info) => types::Payload::Greeting(info),
+                    types::Signed::Named(info) => types::Payload::NamedGreeting(info),
                 };
-                sent_greeting.inc();
-                outbox.append(greeting);
+                outbox.append(greeting, sent_greeting);
                 outbox.flush(&mut conn_sender, Error::SendFailed).await?;
 
                 // Set the initial deadline to now to start gossiping immediately
@@ -363,7 +359,7 @@ mod tests {
             discovery::actors::tracker,
             router,
             stream::test_upgrader,
-            utils::{ChannelReceiver, StalledSender},
+            utils::{ChannelReceiver, GatedSender},
         },
     };
     use commonware_codec::{Decode, Encode, FixedSize};
@@ -373,7 +369,7 @@ mod tests {
     };
     use commonware_macros::select;
     use commonware_runtime::{
-        Handle, IoBuf, IoBufs, Runner, Spawner, Supervisor as _, deterministic, mocks, reschedule,
+        Handle, IoBuf, Runner, Spawner, Supervisor as _, deterministic, mocks, reschedule,
         telemetry::metrics::MetricsExt as _,
     };
     use commonware_stream::{
@@ -383,14 +379,10 @@ mod tests {
         utils::Timeout,
     };
     use commonware_utils::{
-        NZDuration, NZU32, NZUsize, SystemTimeExt,
-        bitmap::BitMap,
-        channel::{mpsc, oneshot},
+        NZDuration, NZU32, NZUsize, SystemTimeExt, bitmap::BitMap, channel::mpsc,
     };
     use rstest::rstest;
     use std::{
-        convert::Infallible,
-        iter,
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
     };
@@ -1926,7 +1918,7 @@ mod tests {
             let (_sender, mut app_rx) =
                 channels.register(0, Quota::per_second(NZU32!(100)), context.child("channel"));
 
-            let (stalled_tx, stalled_rx) = oneshot::channel();
+            let (sender, mut batches, release) = GatedSender::new();
             let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
             let local_greeting = types::Signed::Keyed(record(&context, local.public_key(), &local));
             let handle = context.child("peer").spawn({
@@ -1937,21 +1929,19 @@ mod tests {
                         keyed_suite(),
                         0,
                         local_greeting,
-                        (
-                            StalledSender {
-                                allow: usize::from(!stall_on_greeting),
-                                stalled: Some(stalled_tx),
-                            },
-                            ChannelReceiver(inbound_rx),
-                        ),
+                        (sender, ChannelReceiver(inbound_rx)),
                         tracker,
                         channels,
                     )
                 }
             });
 
+            // Hold the greeting or release it and hold the next data write.
+            assert_eq!(batches.recv().await.unwrap().len(), 1);
             if !stall_on_greeting {
-                // Deliver greeting + data so receive_handler is live, then stall send_many().
+                release.send(()).unwrap();
+
+                // Check that inbound traffic still reaches the application.
                 let remote_greeting = record(&context, remote_pk.clone(), &remote);
                 inbound_tx
                     .send(types::Payload::Greeting(remote_greeting).encode().into())
@@ -1973,9 +1963,10 @@ mod tests {
                         )
                         .accepted()
                 );
+                assert_eq!(batches.recv().await.unwrap().len(), 1);
             }
 
-            stalled_rx.await.expect("sender must stall");
+            // A kill must pass even when gossip fills the next batch.
             for _ in 0..gossip_before_kill {
                 mailbox.bit_vec(bit_vec(0));
             }
@@ -2009,34 +2000,6 @@ mod tests {
 
     #[test]
     fn test_trickle_control_replies_do_not_starve_data_or_timer() {
-        struct GatedSender {
-            started: mpsc::UnboundedSender<Vec<Vec<u8>>>,
-            release: mpsc::UnboundedReceiver<()>,
-        }
-
-        impl Sender for GatedSender {
-            type Error = Infallible;
-
-            async fn send(&mut self, msg: impl Into<IoBufs> + Send) -> Result<(), Self::Error> {
-                self.send_many(iter::once(msg)).await
-            }
-
-            async fn send_many<I>(&mut self, messages: I) -> Result<(), Self::Error>
-            where
-                I: IntoIterator + Send,
-                I::Item: Into<IoBufs> + Send,
-                I::IntoIter: Send,
-            {
-                let batch: Vec<Vec<u8>> = messages
-                    .into_iter()
-                    .map(|m| m.into().coalesce().as_ref().to_vec())
-                    .collect();
-                let _ = self.started.send(batch);
-                let _ = self.release.recv().await;
-                Ok(())
-            }
-        }
-
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
             let local = PrivateKey::from_seed(10);
             let remote = PrivateKey::from_seed(11);
@@ -2054,8 +2017,7 @@ mod tests {
             let mut channels = create_channels(context.child("channels"));
             let _ = channels.register(0, Quota::per_second(NZU32!(100)), context.child("ch"));
 
-            let (started_tx, mut started_rx) = mpsc::unbounded_channel();
-            let (release_tx, release_rx) = mpsc::unbounded_channel();
+            let (sender, mut started_rx, release_tx) = GatedSender::new();
             let (_inbound_tx, inbound_rx) = mpsc::unbounded_channel();
             let local_greeting = types::Signed::Keyed(record(&context, local.public_key(), &local));
             let handle = context.child("peer").spawn({
@@ -2066,13 +2028,7 @@ mod tests {
                         keyed_suite(),
                         0,
                         local_greeting,
-                        (
-                            GatedSender {
-                                started: started_tx,
-                                release: release_rx,
-                            },
-                            ChannelReceiver(inbound_rx),
-                        ),
+                        (sender, ChannelReceiver(inbound_rx)),
                         tracker,
                         channels,
                     )
@@ -2162,8 +2118,7 @@ mod tests {
             let tracker1 = tracker::Mailbox::new(tracker_tx1);
             let mut channels1 = create_channels(context.child("channels1"));
             let _ = channels1.register(0, Quota::per_second(NZU32!(100)), context.child("ch1"));
-            let (started_tx1, mut started_rx1) = mpsc::unbounded_channel();
-            let (release_tx1, release_rx1) = mpsc::unbounded_channel();
+            let (sender1, mut started_rx1, release_tx1) = GatedSender::new();
             let (_inbound_tx1, inbound_rx1) = mpsc::unbounded_channel();
             let greeting1 = types::Signed::Keyed(record(&context, local.public_key(), &local));
             let handle1 = context.child("peer1").spawn({
@@ -2174,13 +2129,7 @@ mod tests {
                         keyed_suite(),
                         1,
                         greeting1,
-                        (
-                            GatedSender {
-                                started: started_tx1,
-                                release: release_rx1,
-                            },
-                            ChannelReceiver(inbound_rx1),
-                        ),
+                        (sender1, ChannelReceiver(inbound_rx1)),
                         tracker1,
                         channels1,
                     )

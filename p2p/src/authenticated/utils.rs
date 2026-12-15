@@ -27,30 +27,50 @@ use commonware_utils::{
 use std::{
     collections::HashSet,
     convert::Infallible,
-    future::pending,
+    iter,
     net::SocketAddr,
     sync::Arc,
     time::{Duration, SystemTime},
 };
 
-/// Lets `allow` writes through, then signals the first stalled write.
-pub(super) struct StalledSender {
-    pub(super) allow: usize,
-    pub(super) stalled: Option<oneshot::Sender<()>>,
+/// Records each submitted batch and waits for permission to finish the write.
+pub(super) struct GatedSender {
+    started: mpsc::UnboundedSender<Vec<Vec<u8>>>,
+    release: mpsc::UnboundedReceiver<()>,
 }
 
-impl StreamSender for StalledSender {
+impl GatedSender {
+    pub(super) fn new() -> (
+        Self,
+        mpsc::UnboundedReceiver<Vec<Vec<u8>>>,
+        mpsc::UnboundedSender<()>,
+    ) {
+        let (started, batches) = mpsc::unbounded_channel();
+        let (resume, release) = mpsc::unbounded_channel();
+        (Self { started, release }, batches, resume)
+    }
+}
+
+impl StreamSender for GatedSender {
     type Error = Infallible;
 
-    async fn send(&mut self, _: impl Into<IoBufs> + Send) -> Result<(), Self::Error> {
-        if self.allow > 0 {
-            self.allow -= 1;
-            return Ok(());
-        }
-        if let Some(tx) = self.stalled.take() {
-            let _ = tx.send(());
-        }
-        pending().await
+    async fn send(&mut self, msg: impl Into<IoBufs> + Send) -> Result<(), Self::Error> {
+        self.send_many(iter::once(msg)).await
+    }
+
+    async fn send_many<I>(&mut self, messages: I) -> Result<(), Self::Error>
+    where
+        I: IntoIterator + Send,
+        I::Item: Into<IoBufs> + Send,
+        I::IntoIter: Send,
+    {
+        let batch: Vec<Vec<u8>> = messages
+            .into_iter()
+            .map(|m| m.into().coalesce().as_ref().to_vec())
+            .collect();
+        let _ = self.started.send(batch);
+        let _ = self.release.recv().await;
+        Ok(())
     }
 }
 

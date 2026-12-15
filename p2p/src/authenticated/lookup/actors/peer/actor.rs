@@ -11,7 +11,6 @@ use commonware_codec::Decode;
 use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, Metrics, Quota, RateLimiter, Spawner,
-    iobuf::EncodeExt,
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use commonware_stream::{Receiver, Sender};
@@ -126,8 +125,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
                     _ = context.sleep_until(deadline) => {
                         // Periodically send a ping to the peer, batching
                         // any already-queued messages into the same batch.
-                        ping.inc();
-                        outbox.append(types::Message::Ping.encode_iobufs());
+                        outbox.append(types::Message::Ping, ping.clone());
                         outbox.fill()?;
                         outbox.flush(&mut conn_sender, Error::SendFailed).await?;
                         deadline = context.current() + self.ping_frequency;
@@ -186,7 +184,7 @@ mod tests {
             data::Data,
             router,
             stream::test_upgrader,
-            utils::{ChannelReceiver, StalledSender},
+            utils::{ChannelReceiver, GatedSender},
         },
     };
     use commonware_codec::Encode;
@@ -199,10 +197,8 @@ mod tests {
         mocks, reschedule, telemetry::metrics::MetricsExt as _,
     };
     use commonware_stream::{SakeCups, SakeCupsSuite, Upgrader as _, cups, sake, utils::Timeout};
-    use commonware_utils::{
-        NZDuration, NZUsize,
-        channel::{mpsc, oneshot},
-    };
+    use commonware_utils::{NZDuration, NZUsize, channel::mpsc};
+    use rstest::rstest;
     use std::{
         num::NonZeroU32,
         sync::{
@@ -665,12 +661,17 @@ mod tests {
         });
     }
 
-    #[test]
-    fn test_kill_aborts_stalled_sender() {
+    #[rstest]
+    #[case::write_stalled(false)]
+    #[case::write_completes(true)]
+    fn test_kill_aborts_stalled_sender(#[case] write_completes: bool) {
         deterministic::Runner::default().start(|context| async move {
             let start = context.current();
             let peer = PrivateKey::from_seed(1).public_key();
-            let cfg = default_peer_config(context.child("config"));
+            let mut cfg = default_peer_config(context.child("config"));
+            let period = Duration::from_millis(50);
+            cfg.ping_frequency = period;
+            let sent = cfg.sent_messages.clone();
             let (peer_actor, peer_mailbox, relay) =
                 Actor::<deterministic::Context, PublicKey>::new(context.child("actor"), cfg);
             let mut channels = create_channels(context.child("channels"));
@@ -680,26 +681,14 @@ mod tests {
                 context.child("channel"),
             );
 
-            let (stalled_tx, stalled_rx) = oneshot::channel();
+            let (sender, mut batches, release) = GatedSender::new();
             let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
             let peer_handle = context.child("peer").spawn({
                 let peer = peer.clone();
-                move |_| {
-                    peer_actor.run(
-                        peer,
-                        (
-                            StalledSender {
-                                allow: 0,
-                                stalled: Some(stalled_tx),
-                            },
-                            ChannelReceiver(inbound_rx),
-                        ),
-                        channels,
-                    )
-                }
+                move |_| peer_actor.run(peer, (sender, ChannelReceiver(inbound_rx)), channels)
             });
 
-            // Stall send_handler inside conn_sender.send_many().await.
+            // Hold the data write inside send_many.
             assert!(
                 relay
                     .send(
@@ -708,7 +697,7 @@ mod tests {
                     )
                     .accepted()
             );
-            stalled_rx.await.expect("sender must stall in send_many");
+            assert_eq!(batches.recv().await.unwrap().len(), 1);
 
             // Confirm receive_handler is still delivering while send_handler is stalled.
             let frame = types::Message::Data(Data {
@@ -720,8 +709,14 @@ mod tests {
             assert_eq!(from, peer);
             assert_eq!(payload.as_ref(), b"before-kill");
 
-            // A kill must end the peer without waiting for the stalled write.
+            // Let the ping fall due. Kill may race the write's completion in the same poll.
+            context.sleep(period).await;
             peer_mailbox.kill();
+            if write_completes {
+                release.send(()).unwrap();
+            }
+
+            // A kill must end the peer even when the writer stays blocked.
             let result = peer_handle.await.expect("peer task failed");
             assert!(
                 matches!(result, Err(Error::Connection(connection::Error::Killed(_)))),
@@ -730,6 +725,19 @@ mod tests {
             assert!(
                 context.current() < start + Duration::from_secs(1),
                 "killed peer took too long to terminate"
+            );
+
+            // Only the data batch reached the writer.
+            assert!(batches.recv().await.is_none());
+            assert_eq!(
+                sent.get(&metrics::Message::new_data(&peer, 0))
+                    .unwrap()
+                    .get(),
+                1
+            );
+            assert_eq!(
+                sent.get(&metrics::Message::new_ping(&peer)).unwrap().get(),
+                0
             );
 
             // Give the cancelled receive task a turn to drop its input.
