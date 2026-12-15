@@ -1732,7 +1732,17 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// no certified view below `view`, the parent is the genesis view and the
     /// genesis payload. A pipelined handoff may instead use the outgoing
     /// term's final view as an uncertified parent.
+    ///
+    /// A view at or below the last finalized view has no parent: every
+    /// candidate precedes the last finalized view (see
+    /// [`ParentPayloadError::ParentBeforeFinalized`]), so this returns the last
+    /// finalized view as missing.
     fn find_parent(&self, view: View) -> Result<(View, D), View> {
+        // Above the last finalized view, the retained finalized round (or the
+        // genesis payload) bounds the search below.
+        if view <= self.last_finalized {
+            return Err(self.last_finalized);
+        }
         if !view.is_term_start(self.term_length()) {
             let parent = view
                 .previous()
@@ -2094,10 +2104,9 @@ mod tests {
 
     // A leader that started from a finalized floor has no genesis payload. Once its own
     // proposal finalizes and pruning drops the floor, building the notarize vote for that
-    // proposal must find no parent and skip the vote. It currently panics instead.
+    // proposal finds no parent and skips the vote.
     #[test]
-    #[should_panic(expected = "genesis must be set")]
-    fn leader_notarize_at_finalized_view_after_floor_start_panics() {
+    fn leader_skips_notarize_at_finalized_view_after_floor_start() {
         let runtime = deterministic::Runner::default();
         runtime.start(|mut context| async move {
             let Fixture {
@@ -2153,7 +2162,7 @@ mod tests {
             assert_eq!(state.last_finalized(), view);
             state.prune();
 
-            let _ = state.construct_notarize(view);
+            assert!(state.construct_notarize(view).is_none());
         });
     }
 
