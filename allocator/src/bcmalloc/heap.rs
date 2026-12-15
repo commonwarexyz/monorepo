@@ -4072,6 +4072,36 @@ mod tests {
     }
 
     #[test]
+    fn trimming_reads_mail_inherited_between_release_and_rescue() {
+        let test = TestRegion::new(16, 2).with_spare_heaps(1);
+        let region = test.region();
+        let owner = region.heap().unwrap();
+        let sender = region.heap().unwrap();
+        let small = layout(HOMEBOUND, 8);
+        let blocks = alloc_many(&owner, small, 2);
+        owner.flush();
+
+        // The sender uses a block of the spare for its message to the owner.
+        let (_, spare) = region.borrow_spare(0).unwrap();
+        let message = layout(MESSAGE_BYTES, 8);
+        // SAFETY: the spare is borrowed and the sender frees its block once with its layout.
+        unsafe {
+            let envelope = NonNull::new(spare.alloc(message)).unwrap();
+            sender.dealloc(envelope, message);
+        }
+        region.release(spare);
+        free_all(&sender, small, blocks);
+        drop(sender);
+
+        // A fork in give_up after vacate but before rescue leaves the child with this inbox.
+        let owner = owner.leak();
+        assert!(owner.release_claim());
+        region.vacate();
+        region.trim();
+        assert_eq!(used(&region), 0, "the spare kept the returned message");
+    }
+
+    #[test]
     fn trimming_returns_a_message_that_travels_through_two_spares() {
         let test = TestRegion::new(16, 1).with_spare_heaps(3);
         let region = test.region();

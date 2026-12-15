@@ -955,6 +955,16 @@ impl<'a> Region<'a> {
     /// huge pages only whole huge pages. A purge pass that runs longer than the trim waits for it
     /// can leave the chunks that the trim freed for the next pass.
     pub fn trim(&self) {
+        // A fork between releasing a heap and rescuing its mail can leave the child with
+        // messages on an idle thread heap. Return their envelopes before flushing the spares.
+        let threads = 0..self.claimed_mark.load(Ordering::Acquire);
+        for id in threads.clone() {
+            let heap = self.heap_slot(id as u32);
+            if heap.has_mail() {
+                self.rescue(heap);
+            }
+        }
+
         // Only spares keep outboxes and bins while idle. The first pass posts their messages.
         // A spare that already had its turn can cache a message block, so the second pass sends
         // those blocks home as singles. The third empties the owners' bins and slabs. Rescue
@@ -966,7 +976,7 @@ impl<'a> Region<'a> {
         }
         // A heap given up by a thread takes returned blocks straight back to its slabs. Flush
         // it once, after the spares have sent everything home.
-        self.flush_idle(0..self.claimed_mark.load(Ordering::Acquire));
+        self.flush_idle(threads);
         if self.clock.keeps_pages.load(Ordering::Relaxed) {
             return;
         }
