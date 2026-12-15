@@ -39,8 +39,8 @@
 //! ancestor batches to still be alive.
 //!
 //! [`MerkleizedBatch::get_node`] reads from the retained ancestor data. A batch takes that
-//! data from its parent at merkleize: the parent's own record, and every record the parent
-//! retains except the ones committed to the base [`Mem`]. The record of an uncommitted
+//! data from its parent at merkleize: every record the parent holds (its own and its retained
+//! ancestors) that has not been committed to the base [`Mem`]. The record of an uncommitted
 //! ancestor is retained whether or not its batch is still alive.
 //!
 //! Each record stores the size and peaks immediately before its changes (which is also the
@@ -53,9 +53,9 @@
 //! An [`UnmerkleizedBatch`] holds its parent as a strong `Arc`. A [`MerkleizedBatch`] holds
 //! the retained records and no reference to its parent.
 //!
-//! In an append-only pipeline that builds each child and then applies its parent, each
-//! batch retains at most its immediate parent's record. A chain that is never applied
-//! retains one record per nonempty ancestor.
+//! In an append-only pipeline, each batch retains no ancestor records if its parent was
+//! applied before merkleize, and at most its parent's record if merkleized before its parent is
+//! applied. A chain that is never applied retains one record per nonempty ancestor.
 //!
 //! Overwrites can return the tree to an earlier size and set of peaks, for example when a
 //! batch rewrites a leaf with its existing value. Matching the earliest occurrence can then
@@ -68,10 +68,10 @@
 //!
 //! # Batch invalidation
 //!
-//! A batch retains its parent's nonempty record plus every older ancestor its base had not
-//! applied at merkleize time, even after those ancestors are dropped. Records before the
-//! earliest state matching `base` at merkleize time are omitted, so any structure the batch is
-//! applied to must already include their changes. Applying a sibling fork to the base
+//! A batch retains every nonempty ancestor its base had not applied at merkleize time, even
+//! after those ancestors are dropped. Records before the earliest state matching `base` at
+//! merkleize time (including `parent` when `base` matches only `parent`'s tip) are omitted, so
+//! any structure the batch is applied to must already include their changes. Applying a sibling fork to the base
 //! invalidates the chain, and applying a descendant can invalidate a batch's proofs by
 //! overwriting nodes those proofs read from the base. [`Mem::apply_batch`] returns an error
 //! unless the target structure matches the state before one of the retained ancestors or
@@ -777,33 +777,32 @@ impl<F: Family, D: Digest> BatchData<F, D> {
 /// Collect the records a child of `parent` retains, in root-to-tip order: the records `parent`
 /// retains, then `parent`'s own. Skips empty records (e.g. root batches from `from_mem`).
 ///
-/// Of the records `parent` retains, the child leaves out the ones that `base` has applied. What
-/// `base` has applied is read from its size and peaks, as the
-/// [module docs](crate::merkle::batch) describe.
+/// Leaves out every record (including `parent`'s own) that `base` has already applied, determined
+/// from `base`'s size and peaks as the [module docs](crate::merkle::batch) describe.
 fn collect_ancestor_batches<F: Family, D: Digest, S: Strategy>(
     parent: &Arc<MerkleizedBatch<F, D, S>>,
     base: &Mem<F, D>,
 ) -> Vec<Arc<BatchData<F, D>>> {
     let own = (!parent.data.is_empty()).then(|| Arc::clone(&parent.data));
-    if parent.ancestors.is_empty() {
-        return own.into_iter().collect();
+    if parent.ancestors.is_empty() && own.is_none() {
+        return Vec::new();
     }
 
-    // The earliest state of the chain that `base` matches decides what it has applied. A base
-    // that matches only `parent`'s tip has applied every record `parent` retains, and a base at no
-    // state of the chain is treated as having applied none.
-    let applied = base
-        .applied_ancestors(parent)
-        .or_else(|| {
-            base.is_at(parent.size(), &parent.tip_peaks)
-                .then_some(parent.ancestors.len())
-        })
-        .unwrap_or(0);
-    parent.ancestors[applied..]
-        .iter()
-        .cloned()
-        .chain(own)
-        .collect()
+    // The earliest matching pre-state decides how many retained ancestors `base` has applied.
+    // A base that matches none of those pre-states but is at `parent`'s tip has applied every
+    // retained ancestor and `parent` itself; a base at no state of the chain is treated as having
+    // applied none.
+    if let Some(applied) = base.applied_ancestors(parent) {
+        return parent.ancestors[applied..]
+            .iter()
+            .cloned()
+            .chain(own)
+            .collect();
+    }
+    if base.is_at(parent.size(), &parent.tip_peaks) {
+        return Vec::new();
+    }
+    parent.ancestors.iter().cloned().chain(own).collect()
 }
 
 /// A speculative batch whose dirty Merkle nodes have been computed, in contrast to
@@ -824,9 +823,8 @@ pub struct MerkleizedBatch<F: Family, D: Digest, S: Strategy> {
     /// unchanged by all descendants, like `base_size`.
     pruning_boundary: Location<F>,
 
-    /// Non-empty ancestor records retained at merkleize, in root-to-tip order: the parent's
-    /// record plus every older record the base had not applied. Each record holds only that
-    /// ancestor's own changes.
+    /// Non-empty ancestor records retained at merkleize, in root-to-tip order: every ancestor the
+    /// base had not applied. Each record holds only that ancestor's own changes.
     pub(super) ancestors: Vec<Arc<BatchData<F, D>>>,
 
     pub(crate) strategy: S,

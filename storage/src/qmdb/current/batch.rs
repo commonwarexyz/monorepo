@@ -789,7 +789,7 @@ fn build_chunk_overlay<F: Graftable, K: Ord, B: bitmap::Readable<N>, const N: us
     overlay
 }
 
-/// Merkleize grafted chunk digests as one job submitted through [`Strategy::spawn`].
+/// Hash and merkleize grafted chunk digests onto `grafted_parent`.
 async fn merkleize_grafted_batch<F, H, S, const N: usize>(
     strategy: &S,
     grafted_parent: Arc<GenericMerkleizedBatch<F, H::Digest, S>>,

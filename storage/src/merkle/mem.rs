@@ -1307,7 +1307,7 @@ mod tests {
                 .new_batch()
                 .add(&hasher, &i.to_be_bytes())
                 .merkleize(&mem, &hasher);
-            assert_eq!(child.ancestors.len(), 1);
+            assert!(child.ancestors.is_empty());
             tip = child;
         }
         mem.apply_batch(&tip).unwrap();
@@ -1356,12 +1356,23 @@ mod tests {
         );
 
         mem.apply_batch(&c).unwrap();
+
+        // A child merkleized after its direct parent is applied leaves out the parent too.
+        let d = c.new_batch().add(&hasher, b"d").merkleize(&mem, &hasher);
+        assert!(d.ancestors.is_empty());
+        assert!(matches!(
+            fork.apply_batch(&d),
+            Err(Error::AncestorDropped { expected, .. }) if expected == d.size()
+        ));
+        mem.apply_batch(&d).unwrap();
+
         let mut reference = Mem::<F, D>::new();
         let expected = reference
             .new_batch()
             .add(&hasher, b"a")
             .add(&hasher, b"b")
             .add(&hasher, b"c")
+            .add(&hasher, b"d")
             .merkleize(&reference, &hasher);
         reference.apply_batch(&expected).unwrap();
         assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
