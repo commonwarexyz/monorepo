@@ -620,11 +620,6 @@
 //! but pruning keeps the whole section containing the oldest active view. Startup can replay up
 //! to `views_per_section - 1` extra views. The journal keeps growing while finalization stalls.
 //!
-//! Existing per-view journals keep one section per view across restarts. Keep
-//! `views_per_section` fixed when reopening a batched journal. Only open a batched
-//! journal with a version that understands batching. A voter that prunes by raw view number can
-//! delete votes it still needs after a restart.
-//!
 //! Before broadcasting a vote or certificate, the voter syncs the `Journal` appends of that event
 //! loop iteration in a single sync, so a restart cannot sign a conflicting vote. The proposal
 //! payload relay (see [`Plan::Propose`]), a staged handoff candidate (see [`Plan::Prepare`]), and

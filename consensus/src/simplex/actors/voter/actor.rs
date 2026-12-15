@@ -283,6 +283,8 @@ impl<
         Some(elapsed.as_secs_f64())
     }
 
+    /// Groups consecutive views into sections. Replay recognizes legacy journals
+    /// because only a width of one maps a nonzero view to its own number.
     fn journal_section(&self, view: View) -> u64 {
         view.get() / self.views_per_section
     }
@@ -1120,8 +1122,8 @@ impl<
         // Rebuild from journal, nested under the startup span.
         let replayed;
         (self, replayed) = async {
-            // Genesis has no journal records, so only a per-view section can equal its
-            // view. Inspect the first record even if the configured floor covers it.
+            // Every recorded view is greater than zero, so batching always gives it a
+            // smaller section number. Check the first record even if the floor covers it.
             let mut next = replay
                 .next()
                 .await
