@@ -119,6 +119,9 @@ impl Oracle {
     ///
     /// The runtime starts with `Some(Link::ZERO)` so unconfigured tests communicate with zero
     /// latency and unlimited bandwidth. Pass `None` to require explicit [`Self::add_link`] calls.
+    /// On directions using the default, `None` or [`Behavior::Fail`] cuts open streams and
+    /// fails pending dials. Switching from [`Behavior::Blackhole`] to [`Behavior::Deliver`]
+    /// resumes held traffic.
     pub fn set_default_link(&self, link: Option<Link>) {
         self.change((), |inner, now, wakers| {
             inner.audit(b"net_set_default_link", |h| {
@@ -136,6 +139,10 @@ impl Oracle {
     }
 
     /// Adds a directed link from `src` to `dst`.
+    ///
+    /// Overriding the default with [`Behavior::Fail`] cuts open streams in this direction
+    /// and fails dials that need it. Overriding [`Behavior::Blackhole`] with
+    /// [`Behavior::Deliver`] resumes held traffic.
     ///
     /// Returns [`NetworkError::LinkExists`] if an explicit link already exists for `(src, dst)`.
     /// Returns `Ok(())` as a no-op after the run ends.
@@ -203,7 +210,8 @@ impl Oracle {
         })
     }
 
-    /// Partitions `a` and `b` bidirectionally without removing their configured links.
+    /// Cuts open streams in both directions between `a` and `b` and fails pending dials.
+    /// The partition preserves link settings and prevents new connections until [`Self::heal`].
     pub fn partition(&self, a: IpAddr, b: IpAddr) {
         self.change((), |inner, now, wakers| {
             inner.audit(b"net_partition", |h| {
@@ -220,7 +228,8 @@ impl Oracle {
         })
     }
 
-    /// Heals a bidirectional partition between `a` and `b`.
+    /// Removes the partition between `a` and `b` for future dials.
+    /// Streams cut by the partition stay closed and failed dials stay failed.
     pub fn heal(&self, a: IpAddr, b: IpAddr) {
         self.change((), |inner, _, _| {
             inner.audit(b"net_heal", |h| {

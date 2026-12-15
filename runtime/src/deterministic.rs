@@ -697,8 +697,8 @@ impl Executor {
 
     /// Jump to the next event when idle. An empty schedule means the run stalled.
     fn skip_idle_time(&self, current: SystemTime) -> Result<SystemTime, &'static str> {
-        // A worker can publish an earlier arrival or wake a reader after the
-        // first ready check. Keep all three sources stable through the jump.
+        // The fabric includes unclaimed socket notifications in the schedule.
+        // Hold it, the alarms and the ready queue stable through the jump.
         #[cfg(test)]
         tests::before_lock();
         let next = self.fabric.advance_time(|network| {
@@ -903,7 +903,8 @@ impl Runner {
     }
 
     /// Runs a simulation with no implicit hosts. The orchestration future keeps running
-    /// even when every host has crashed.
+    /// even when every host has crashed. Threads using run handles must finish by the
+    /// end of task teardown, as in [Self::orchestrate_and_recover].
     ///
     /// ```
     /// use commonware_runtime::{Clock, deterministic::Runner};
@@ -927,6 +928,10 @@ impl Runner {
 
     /// Like [Self::orchestrate], with a checkpoint of every host and the network configuration.
     /// On recovery, [World::host] activates each saved host on demand.
+    ///
+    /// Join threads that use [World], [Host] or [Context] before the controller returns
+    /// or from a task destructor during teardown. A worker running [Host::crash] must
+    /// finish publishing its host's state before the runner collects the checkpoint.
     pub fn orchestrate_and_recover<F, Fut>(self, f: F) -> (Fut::Output, Checkpoint)
     where
         F: FnOnce(World) -> Fut,
@@ -1378,6 +1383,9 @@ fn build_storage(
 
 /// Coordinates hosts and the network independently of any application task.
 /// The world shares the hosts' clock, seeded random source and audit log.
+///
+/// Sampling randomness panics once teardown starts. Avoid drawing from the world
+/// in destructors, where a panic can mask the failure that ended the run.
 #[derive(Clone)]
 pub struct World {
     executor: Weak<Executor>,
@@ -1485,8 +1493,11 @@ impl Host {
     ///
     /// Aborts all tasks owned by the host, closes all of its listeners and active network
     /// connections, and settles its storage per its configured [`FaultConfig`]. Calling
-    /// `crash` on a crashing or already-crashed host is a no-op. A caller on another
-    /// thread waits for any active poll on this host to finish.
+    /// `crash` on a crashing or already-crashed host is a no-op.
+    ///
+    /// A crash on another thread revokes the host before waiting for an active task
+    /// poll to finish. During that poll, new I/O fails, `stopped()` resolves and
+    /// sampling randomness from the revoked context panics.
     ///
     /// # Panics
     ///

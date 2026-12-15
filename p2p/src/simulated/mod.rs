@@ -234,7 +234,9 @@ mod tests {
         }
     }
 
-    fn simulate_messages(seed: u64, size: usize) -> (String, Vec<usize>) {
+    type Inbox = (usize, Vec<crate::Message<PublicKey>>);
+
+    fn simulate_messages(seed: u64, size: usize) -> (String, Vec<Inbox>) {
         let executor = deterministic::Runner::seeded(seed);
         executor.start(|context| async move {
             // Create simulated network
@@ -264,12 +266,14 @@ mod tests {
                 agents.insert(pk, sender);
                 let agent_sender = seen_sender.clone();
                 context.child("agent_receiver").spawn(move |_| async move {
+                    // Mailbox delivery bypasses the socket audit. Record the messages in order.
+                    let mut messages = Vec::with_capacity(size);
                     for _ in 0..size {
-                        receiver.recv().await.unwrap();
+                        messages.push(receiver.recv().await.unwrap());
                     }
-                    agent_sender.send(i).await.unwrap();
 
-                    // Exiting early here tests the case where the recipient end of an agent is dropped
+                    // Drop this receiver as soon as it reports its share of the traffic.
+                    agent_sender.send((i, messages)).await.unwrap();
                 });
             }
             track_peers(&oracle, agents.keys().cloned()).await;
@@ -307,11 +311,11 @@ mod tests {
                     // BTreeMap iteration gives deterministic sender selection.
                     let keys = agents.keys().cloned().collect::<Vec<_>>();
 
-                    loop {
+                    // Distinguish repeated broadcasts from the same sender.
+                    for sequence in 0u64.. {
                         let index = context.random_range(0..keys.len());
                         let sender = &keys[index];
-                        let msg = format!("hello from {sender:?}");
-                        let msg = IoBuf::from(msg.into_bytes());
+                        let msg = IoBuf::from(sequence.to_be_bytes().to_vec());
                         let message_sender = agents.get_mut(sender).unwrap();
                         let sent = message_sender.send(Recipients::All, msg, false);
                         assert_eq!(sent.len(), keys.len() - 1);
@@ -319,8 +323,8 @@ mod tests {
                     }
                 });
 
-            // Wait for all recipients
-            let mut results = Vec::new();
+            // Preserve both completion order and delivery order within each inbox.
+            let mut results = Vec::with_capacity(size);
             for _ in 0..size {
                 results.push(seen_receiver.recv().await.unwrap());
             }
@@ -1932,7 +1936,7 @@ mod tests {
                 success_rate: probability!(1.0),
             };
             oracle
-                .add_link(pk1.clone(), pk2.clone(), fast_link)
+                .add_link(pk1.clone(), pk2.clone(), fast_link.clone())
                 .await
                 .unwrap();
             sender.send(Recipients::One(pk2.clone()), IoBuf::from(b"open"), false);
@@ -1941,7 +1945,7 @@ mod tests {
             assert_eq!(count_running_tasks(&context, "network"), 1);
 
             oracle
-                .update_link(pk1.clone(), pk2.clone(), long_link.clone())
+                .update_link(pk1.clone(), pk2.clone(), long_link)
                 .await
                 .unwrap();
 
@@ -1953,18 +1957,9 @@ mod tests {
                 oracle.unblock(pk2.clone(), pk1.clone()).await.unwrap();
             }
 
-            // The same actor delivers over a fresh link without waiting for discarded traffic.
-            oracle.remove_link(pk1.clone(), pk2.clone()).await.unwrap();
+            // Updating preserves the queue. Any surviving day-long message would hold up "fresh".
             oracle
-                .add_link(
-                    pk1,
-                    pk2.clone(),
-                    Link {
-                        latency: Duration::ZERO,
-                        jitter: Duration::ZERO,
-                        success_rate: probability!(1.0),
-                    },
-                )
+                .update_link(pk1, pk2.clone(), fast_link)
                 .await
                 .unwrap();
             sender.send(Recipients::One(pk2), IoBuf::from(b"fresh"), false);
@@ -1973,14 +1968,13 @@ mod tests {
         });
     }
 
-    /// A message due to arrive when its link is removed still arrives. Here the link has no
-    /// latency and is removed right after the send.
+    /// A zero-delay send reaches the mailbox before the next command acknowledges removal.
     #[test]
-    fn message_due_at_removal_arrives() {
+    fn immediate_delivery_precedes_link_removal_ack() {
         deterministic::Runner::default().start(|context| async move {
             let (oracle, pk1, pk2, mut sender, mut receiver) = tracked_pair(&context).await;
 
-            // Verify the route before testing the cutoff.
+            // Establish the route and drain the first message.
             oracle
                 .add_link(
                     pk1.clone(),
@@ -1996,13 +1990,13 @@ mod tests {
             sender.send(Recipients::One(pk2.clone()), IoBuf::from(b"a"), false);
             assert_eq!(receiver.recv().await.unwrap().1.as_ref(), b"a");
 
-            // Removal cannot acknowledge the cut before releasing the already-due message.
+            // Queue both commands before reading the mailbox.
             sender.send(Recipients::One(pk2.clone()), IoBuf::from(b"b"), false);
             oracle.remove_link(pk1.clone(), pk2.clone()).await.unwrap();
             let (_, message) = receiver
                 .recv()
                 .now_or_never()
-                .expect("message due at the cut")
+                .expect("message ready when removal returns")
                 .unwrap();
             assert_eq!(message.as_ref(), b"b");
         });

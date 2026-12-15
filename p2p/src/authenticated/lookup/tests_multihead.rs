@@ -6,13 +6,15 @@ use super::{
     types as lookup_types,
 };
 use crate::{
-    Address, AddressableManager, Provider, Receiver, Recipients, Sender, TrackedPeers,
+    Address, AddressableManager, Blocker as _, Provider, Receiver, Recipients, Sender,
+    TrackedPeers,
     authenticated::{
         MAX_PAYLOAD_OVERHEAD,
         data::Data,
         utils::{
-            assert_attacks, assert_closed_without_peer_payload, assert_mesh, dial_as, listen_as,
-            probe_closed, slow_handshakes, stall_handshakes, stall_writer, wait_closed,
+            Attacks, assert_attacks, assert_closed_without_peer_payload, assert_mesh,
+            confirm_live_peer, dial_as, listen_as, probe_closed, slow_handshakes, stall_handshakes,
+            stall_writer, wait_closed, wait_for_release,
         },
     },
     block_peer,
@@ -297,7 +299,8 @@ fn test_multihead_chaos_shaky_network_and_crash_recovery() {
 fn test_multihead_byzantine_adversaries_and_slow_peers() {
     const HONEST: usize = 4;
     const CH: u64 = 0;
-    const PROBE_TAG: u8 = 0xDD;
+    const DURING: u8 = 0xDA;
+    const AFTER: u8 = 0xDD;
 
     let cfg = deterministic::Config::default()
         .with_seed(77)
@@ -354,9 +357,8 @@ fn test_multihead_byzantine_adversaries_and_slow_peers() {
 
         let mut oracles = Vec::new();
         let mut senders = Vec::new();
-        let seen_probes: Vec<Arc<Mutex<HashSet<usize>>>> = (0..HONEST)
-            .map(|_| Arc::new(Mutex::new(HashSet::new())))
-            .collect();
+        let during: [Arc<Mutex<HashSet<usize>>>; HONEST] = Default::default();
+        let after: [Arc<Mutex<HashSet<usize>>>; HONEST] = Default::default();
         let byz_msgs_before_block = Arc::new(AtomicUsize::new(0));
         let byz_msgs_after_block = Arc::new(AtomicUsize::new(0));
 
@@ -387,7 +389,8 @@ fn test_multihead_byzantine_adversaries_and_slow_peers() {
             let honest_pks_c = honest_pks.clone();
             let byz_pk_c = byz_pk.clone();
             let slow_pk_c = slow_pk.clone();
-            let probes = seen_probes[i].clone();
+            let during = during[i].clone();
+            let after = after[i].clone();
             let blocked_flag = byz_blocked.clone();
             let before_hits = byz_msgs_before_block.clone();
             let blocked_hits = byz_msgs_after_block.clone();
@@ -410,23 +413,31 @@ fn test_multihead_byzantine_adversaries_and_slow_peers() {
                         .expect("untracked attacker delivered an application message");
                     let bytes = payload.as_ref();
                     assert!(bytes.len() >= 2 && bytes[1] as usize == idx);
-                    if bytes[0] == PROBE_TAG {
-                        probes.lock().insert(idx);
+                    match bytes[0] {
+                        DURING => {
+                            during.lock().insert(idx);
+                        }
+                        AFTER => {
+                            after.lock().insert(idx);
+                        }
+                        _ => {}
                     }
                 }
             });
         }
 
         // Keep incomplete handshakes open while other clients send malformed frames.
-        let sl_handle = slow_handshakes(&slowloris_host, honest_addrs.clone());
+        let attacks = Attacks::default();
+        let sl_handle = slow_handshakes(&slowloris_host, honest_addrs.clone(), &attacks);
 
         // Mix malformed length prefixes with arbitrary wire data.
         let gb_targets = honest_addrs.clone();
+        let gb_rounds = attacks.rounds(12);
         let gb_handle = garbage_host
             .context()
             .child("garbage")
             .spawn(move |ctx| async move {
-                for round in 0..12u32 {
+                for round in gb_rounds {
                     for &target in &gb_targets {
                         if let Ok((mut sink, _stream)) = ctx.dial(target).await {
                             let payload: Vec<u8> = match round % 3 {
@@ -444,11 +455,12 @@ fn test_multihead_byzantine_adversaries_and_slow_peers() {
         // Alternate malformed frames with control floods on authenticated connections.
         let byz_targets = honest_addrs.clone();
         let byz_pks = honest_pks.clone();
+        let byz_rounds = attacks.rounds(8);
         let byz_handle = byz_host
             .context()
             .child("byzantine")
             .spawn(move |ctx| async move {
-                for round in 0..8usize {
+                for round in byz_rounds {
                     // Keep each receive half alive until replies to this round can arrive.
                     let mut readers = Vec::new();
                     for (i, &target) in byz_targets.iter().enumerate() {
@@ -533,7 +545,20 @@ fn test_multihead_byzantine_adversaries_and_slow_peers() {
                 bulk.resize(8_192, round ^ (i as u8));
                 let _ = sender.send(Recipients::All, bulk, false);
             }
+
             if round == 4 {
+                // Require fresh delivery in every honest direction while all attackers run.
+                assert_mesh(
+                    &world,
+                    &mut senders,
+                    &during,
+                    DURING,
+                    Duration::from_millis(200),
+                    Duration::from_secs(10),
+                    "lookup under attack",
+                )
+                .await;
+
                 // Block the Byzantine peer on all honest hosts mid-attack, barrier on each
                 // tracker's FIFO mailbox, and wait past link latency for any pre-block
                 // in-flight frame to settle before arming the post-block assertion.
@@ -546,6 +571,9 @@ fn test_multihead_byzantine_adversaries_and_slow_peers() {
             }
             world.sleep(Duration::from_millis(250)).await;
         }
+
+        // A delayed probe from the attack cannot satisfy the recovery round.
+        attacks.finish_probes();
         sl_handle.await.unwrap();
         gb_handle.await.unwrap();
         byz_handle.await.unwrap();
@@ -555,11 +583,11 @@ fn test_multihead_byzantine_adversaries_and_slow_peers() {
         assert_mesh(
             &world,
             &mut senders,
-            &seen_probes,
-            PROBE_TAG,
+            &after,
+            AFTER,
             Duration::from_millis(200),
             Duration::from_secs(20),
-            "lookup under attack",
+            "lookup after attacks",
         )
         .await;
         assert!(
@@ -575,7 +603,7 @@ fn test_multihead_byzantine_adversaries_and_slow_peers() {
 }
 
 /// Blocking a slow reader interrupts a pending write and releases its reservation.
-/// No application frame from the old connection may follow the block.
+/// The old connection must stop delivering application frames by the time it is released.
 #[test_traced]
 fn test_multihead_block_kills_stalled_slow_reader() {
     let cfg = deterministic::Config::default()
@@ -604,8 +632,8 @@ fn test_multihead_block_kills_stalled_slow_reader() {
         let ctx_b = host_b.context();
         let mut listener_b = ctx_b.bind(addr_b).await.unwrap();
 
-        let (armed_tx, armed_rx) = oneshot::channel::<()>();
-        let (blocked_tx, blocked_rx) = oneshot::channel::<()>();
+        let (armed_tx, armed_rx) = oneshot::channel();
+        let (blocked_tx, blocked_rx) = oneshot::channel();
         let (closed_tx, closed_rx) = oneshot::channel::<()>();
 
         let pk_a_c = pk_a.clone();
@@ -627,10 +655,10 @@ fn test_multihead_block_kills_stalled_slow_reader() {
             });
             tx_b.send(hello.encode()).await.unwrap();
             let _ = rx_b.recv().await.unwrap();
-            let _ = armed_tx.send(());
+            let _ = armed_tx.send(tx_b);
 
-            // Only probe the old connection after the tracker has processed the block.
-            blocked_rx.await.unwrap();
+            // Wait for the controller to observe the old connection's release.
+            let tx_b = blocked_rx.await.unwrap();
             let after = lookup_types::Message::Data(Data {
                 channel: 0,
                 message: IoBuf::from(b"after-block".as_slice()),
@@ -656,7 +684,8 @@ fn test_multihead_block_kills_stalled_slow_reader() {
         });
 
         let mut cfg_a = Config::test(signer_a, addr_a, MAX_MESSAGE_SIZE);
-        cfg_a.block_duration = Duration::from_millis(500);
+        let block_duration = Duration::from_millis(500);
+        cfg_a.block_duration = block_duration;
         cfg_a.peer_connection_cooldown = Duration::from_millis(50);
         cfg_a.dial_frequency = NZDuration!(Duration::from_millis(50));
         let (mut net_a, mut oracle_a) = Network::new(host_a.context().child("network"), cfg_a);
@@ -670,7 +699,7 @@ fn test_multihead_block_kills_stalled_slow_reader() {
         assert_eq!(payload.as_ref(), b"before-block");
         let sent = sender_a.send(Recipients::One(pk_b.clone()), b"arm".as_slice(), true);
         assert_eq!(sent, vec![pk_b.clone()]);
-        armed_rx.await.unwrap();
+        let mut tx_b = armed_rx.await.unwrap();
 
         // Hold one authenticated frame across the unread socket window.
         stall_writer(
@@ -683,14 +712,18 @@ fn test_multihead_block_kills_stalled_slow_reader() {
         )
         .await;
 
-        // Wait for the tracker to apply the block before probing the old connection.
-        //
-        // tracker    block B -> peer set reply
-        // probe                           -> send until closed
+        // The connection must still carry a fresh B-to-A frame after the window fills.
+        confirm_live_peer(&mut tx_b, &mut receiver_a, &pk_b).await;
+
+        // Subscribe after the block so the first snapshot confirms the tracker applied it.
         let block_time = world.current();
         block_peer(&mut oracle_a, pk_b.clone());
-        let _ = oracle_a.peer_set(0).await;
-        let _ = blocked_tx.send(());
+        let mut blocked = oracle_a.blocked();
+        assert!(blocked.recv().await.unwrap().position(&pk_b).is_some());
+
+        // Check the old socket within the same 50 ms budget as the release.
+        wait_for_release(&host_a, &pk_b, block_time).await;
+        let _ = blocked_tx.send(tx_b);
         assert_closed_without_peer_payload(
             &world,
             &mut receiver_a,
@@ -705,6 +738,7 @@ fn test_multihead_block_kills_stalled_slow_reader() {
         let (from, payload) = receiver_a.recv().await.unwrap();
         assert_eq!(from, pk_b);
         assert_eq!(payload.as_ref(), b"after-unblock");
+        assert!(world.current() >= block_time + block_duration);
     });
 }
 
@@ -873,8 +907,8 @@ fn test_multihead_byzantine_protocol_edge_cases() {
         .expect("the same peer must be accepted from its own IP");
         drop(sec_ok);
 
-        // Even with the actual signing keys, the registered attacker address
-        // cannot speak for B or for the listener itself.
+        // Only the disconnected secondary above isolates the source-IP check.
+        // B is already connected, and the listener always rejects its own key.
         assert!(
             dial_as(
                 ctx_byz.child("spoof_b_from_reg"),
@@ -885,7 +919,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
             )
             .await
             .is_none(),
-            "B's key must not authorize the attacker's source IP"
+            "a second session for B must be refused"
         );
         assert!(
             dial_as(
@@ -1073,7 +1107,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
         drop((sec_after_sl, slow_held));
 
         // Confirm the slow peer is routed before testing peer-set eviction.
-        let (tx, mut rx) = admitted("evict_slow", &mut receiver_a).await;
+        let (mut tx, mut rx) = admitted("evict_slow", &mut receiver_a).await;
 
         // Arm A->Byz, drain the single arm frame, then stop reading rx completely.
         assert_eq!(
@@ -1092,13 +1126,16 @@ fn test_multihead_byzantine_protocol_edge_cases() {
         )
         .await;
 
+        confirm_live_peer(&mut tx, &mut receiver_a, &pk_byz).await;
+
         // Two new sets evict the last set that contains the slow peer.
         let evict_time = world.current();
         oracle_a.track(1, keyed_peers(honest_only_map.clone()));
         oracle_a.track(2, keyed_peers(honest_only_map));
         assert!(oracle_a.peer_set(2).await.is_some());
 
-        // Probe the old connection only after the tracker has processed both sets.
+        // Check the old socket within the same 50 ms budget as the release.
+        wait_for_release(&host_a, &pk_byz, evict_time).await;
         let (closed_tx, closed_rx) = oneshot::channel::<()>();
         let _evict_probe = ctx_byz.child("evict_probe").spawn(move |_| async move {
             let after = lookup_types::Message::Data(Data {
