@@ -12,7 +12,7 @@ Install [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) with `cargo inst
 
 > [!NOTE]
 > `cargo fuzz` sets `RUSTFLAGS` itself, so Cargo drops the repository's stability flag.
-> Before you run `cargo fuzz` directly, add `--cfg commonware_stability_WIP` to `RUSTFLAGS`. `just fuzz` sets it automatically.
+> Before you run `cargo fuzz` directly, add `--cfg commonware_stability_WIP` to `RUSTFLAGS`. `just fuzz` sets it automatically. If `RUSTFLAGS` already sets another `commonware_stability_*` level, remove it first so `WIP` code stays enabled.
 
 Run the `roundtrip` target from `codec/fuzz`:
 
