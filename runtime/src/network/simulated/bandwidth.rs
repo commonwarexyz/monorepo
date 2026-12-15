@@ -1,31 +1,30 @@
 //! Max-min fair bandwidth planner.
 //!
-//! The planner progressively fills a set of active flows to compute per-flow
-//! transmission rates that respect both sender egress limits and receiver ingress limits
-//! (to provide max-min fairness). The caller is responsible for advancing flow progress
-//! according to the returned rates and invoking the planner whenever the active set
-//! changes (for example when a message finishes or a new message arrives).
+//! [allocate] raises all active rates equally until a sender or receiver reaches its limit.
+//! It freezes the flows using that capacity and repeats for the rest. Use [transfer] to charge
+//! elapsed time at the old rates before changing the active flows or their limits.
 
 use commonware_utils::{BigRationalExt, time::NANOS_PER_SEC};
 use num_rational::BigRational;
 use num_traits::Zero;
 use std::{cmp::Ordering, collections::BTreeMap, mem, time::Duration};
 
-/// Minimal description of a simulated transmission path.
-///
-/// `delivered == false` means the flow only exercises the sender egress path (for example,
-/// packets that will be dropped before they reach the recipient) so we avoid charging ingress
-/// capacity for it.
+/// One active transfer in a bandwidth allocation.
 pub struct Flow<P> {
+    /// Endpoint whose outbound capacity the transfer consumes.
     pub origin: P,
+    /// Intended destination.
     pub recipient: P,
+    /// Only delivered traffic consumes the recipient's inbound capacity.
     pub delivered: bool,
 }
 
 /// Resulting per-flow throughput expressed as bytes/second.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Rate {
+    /// Neither endpoint limits this transfer.
     Unlimited,
+    /// The exact share in bytes per second, including zero if blocked.
     Finite(BigRational),
 }
 
@@ -241,13 +240,9 @@ impl<P: Ord> Planner<P> {
     }
 }
 
-/// Computes a fair allocation for the provided `flows` in input order.
-///
-/// Each sender/receiver cap is modeled as a shared resource. Every flow registers
-/// with the resources it touches, after which we perform progressive filling: raise
-/// the rate of all unfrozen flows uniformly until a resource is depleted, freeze flows
-/// using that resource, and repeat. This yields a deterministic, starvation-free assignment
-/// that honors both ingress and egress limits.
+/// Returns max-min fair rates in input order. Each cap is in bytes per second,
+/// with `None` for unlimited capacity. Supply the same cap for each occurrence
+/// of an endpoint in a given direction.
 pub fn allocate<P: Ord>(
     flows: impl ExactSizeIterator<Item = Flow<P>>,
     egress_cap: impl FnMut(&P) -> Option<usize>,
@@ -258,8 +253,9 @@ pub fn allocate<P: Ord>(
     planner.rates
 }
 
-/// Time to finish the remaining bytes at a finite rate, rounded up to a nanosecond.
-/// Returns `None` for zero throughput or a result above [Duration::MAX].
+/// Time to finish the remaining bytes, rounded up to a nanosecond. Both the
+/// byte count and the rate in bytes per second must be nonnegative. Returns
+/// `None` for zero throughput or a result above [Duration::MAX].
 pub fn duration(rate: &BigRational, remaining: &BigRational) -> Option<Duration> {
     if rate.is_zero() {
         return None;
@@ -274,7 +270,8 @@ pub fn duration(rate: &BigRational, remaining: &BigRational) -> Option<Duration>
     Some(Duration::new(secs, subsec_nanos))
 }
 
-/// Carry fractional progress across rate changes until all bytes have been sent.
+/// Deduct bytes sent during `elapsed`, preserving fractional progress and
+/// stopping at zero. Supply a nonnegative byte count and rate in bytes per second.
 pub fn transfer(rate: &BigRational, elapsed: Duration, remaining: &mut BigRational) {
     if elapsed.is_zero() || rate.is_zero() || remaining.is_zero() {
         return;

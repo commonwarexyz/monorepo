@@ -63,7 +63,7 @@ fn test_multihead_chaos_shaky_network_and_bootstrapper_crash() {
         let cfg = deterministic::Config::default()
             .with_seed(seed)
             .with_timeout(Some(Duration::from_secs(240)));
-        deterministic::Runner::new(cfg).simulate(|mut world| async move {
+        deterministic::Runner::new(cfg).orchestrate(|mut world| async move {
             let ips: Vec<IpAddr> = (1..=N)
                 .map(|i| IpAddr::V4(Ipv4Addr::new(10, 3, 0, i as u8)))
                 .collect();
@@ -300,7 +300,7 @@ fn test_multihead_byzantine_gossip_flood_and_slow_peers() {
     let cfg = deterministic::Config::default()
         .with_seed(91)
         .with_timeout(Some(Duration::from_secs(120)));
-    deterministic::Runner::new(cfg).simulate(|world| async move {
+    deterministic::Runner::new(cfg).orchestrate(|world| async move {
         let honest_ips: Vec<IpAddr> = (1..=HONEST)
             .map(|i| IpAddr::V4(Ipv4Addr::new(10, 4, 0, i as u8)))
             .collect();
@@ -626,7 +626,7 @@ fn test_multihead_block_kills_stalled_slow_reader() {
     let cfg = deterministic::Config::default()
         .with_seed(102)
         .with_timeout(Some(Duration::from_secs(30)));
-    deterministic::Runner::new(cfg).simulate(|world| async move {
+    deterministic::Runner::new(cfg).orchestrate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 6, 0, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 6, 0, 2));
         let addr_a = SocketAddr::new(ip_a, 9000);
@@ -792,7 +792,7 @@ fn test_multihead_discovery_ip_migration_under_blackhole() {
     let cfg = deterministic::Config::default()
         .with_seed(103)
         .with_timeout(Some(Duration::from_secs(90)));
-    deterministic::Runner::new(cfg).simulate(|world| async move {
+    deterministic::Runner::new(cfg).orchestrate(|world| async move {
         let ips = [
             IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)),
@@ -927,7 +927,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
     let cfg = deterministic::Config::default()
         .with_seed(203)
         .with_timeout(Some(Duration::from_secs(90)));
-    deterministic::Runner::new(cfg).simulate(|world| async move {
+    deterministic::Runner::new(cfg).orchestrate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 11, 0, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 11, 0, 2));
         let ip_c = IpAddr::V4(Ipv4Addr::new(10, 11, 0, 3));

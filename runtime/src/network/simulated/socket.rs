@@ -1,6 +1,8 @@
-//! Deterministic in-memory network with simulated links, faults, timeouts, and bandwidth caps.
+//! In-memory sockets with simulated delays, outages, and bandwidth limits.
 //!
-//! Hosts on the same executor share one fabric. All links use the runtime scheduler.
+//! [Network::default] creates an isolated, zero-delay network. Clones share the same listeners
+//! and connections. For multiple hosts, use [crate::deterministic::Runner::orchestrate]. Each host
+//! gets its own sockets and [crate::deterministic::World::network] controls their links.
 //!
 //! ```text
 //!   World -> Oracle -> Fabric
@@ -14,25 +16,24 @@
 //! leaves arrived bytes readable. A host crash revokes its handles and clears its pipes.
 //! User wakers run outside the fabric lock.
 
+mod handles;
 mod oracle;
-mod socket;
 #[cfg(test)]
 mod tests;
 
+use super::scheduler::{Delivery, Item, Priority, Scheduler};
 use crate::{
     Error,
     deterministic::{AuditHasher, Auditor, BoxDynRng, Revocation, SocketTask},
-    network::scheduler::{Delivery, Item, Priority, Scheduler},
 };
 use bytes::Bytes;
 use commonware_utils::{
     DurationExt as _, SystemTimeExt as _,
     sync::{Mutex, MutexGuard},
 };
+pub use handles::{Listener, Network, Sink, Stream};
 pub use oracle::{Behavior, Link, NetworkError, Oracle, Statistics};
 use rand::Rng as _;
-pub use socket::Network;
-use socket::{Sink, Stream};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     mem,

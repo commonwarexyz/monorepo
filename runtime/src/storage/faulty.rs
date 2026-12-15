@@ -278,9 +278,20 @@ impl Config {
         Self::with_rates(probability!(0.0), probability!(0.0))
     }
 
+    #[track_caller]
+    pub(crate) const fn check_reorder_rate(rate: Probability) {
+        assert!(!rate.is_one(), "storage reorder rate must be less than one");
+    }
+
     /// Set the rate at which pending mutations are passed over, zero to apply them in call
     /// order. See [`Self::reorder_rate`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the rate is one, which would defer every mutation forever.
+    #[track_caller]
     pub const fn reorder(mut self, rate: Probability) -> Self {
+        Self::check_reorder_rate(rate);
         self.reorder_rate = rate;
         self
     }
@@ -294,19 +305,19 @@ impl Config {
 
     /// The reorder rate, if mutations are deferred at all. Panics on a rate of one, which would
     /// leave every mutation pending forever.
-    fn deferral(&self) -> Option<Probability> {
+    const fn deferral(&self) -> Option<Probability> {
         let rate = self.reorder_rate;
         if rate.is_zero() {
             return None;
         }
-        assert!(!rate.is_one(), "storage reorder rate must be less than one");
+        Self::check_reorder_rate(rate);
         Some(rate)
     }
 }
 
 /// Shared fault injection context.
 #[derive(Clone)]
-struct Oracle {
+struct Injector {
     rng: Arc<Mutex<BoxDynRng>>,
     config: Arc<RwLock<Config>>,
     /// The logical open registry and mutation queue share the host's revocation flag.
@@ -440,7 +451,7 @@ type AcceptedMutations = Arc<Mutex<Vec<Accepted>>>;
 #[must_use]
 fn settle(
     pending: &mut Vec<Accepted>,
-    ctx: &Oracle,
+    ctx: &Injector,
     only: Option<&Arc<FileGeneration>>,
 ) -> Vec<Accepted> {
     if pending.is_empty() {
@@ -538,12 +549,9 @@ fn resolve_pending_sync<B>(
     drop(retired);
 }
 
-impl Oracle {
+impl Injector {
     fn policy<T>(&self, read: impl FnOnce(&Config) -> T) -> T {
-        match &self.revoked {
-            Some(revoked) => revoked.with_settings(&self.config, read),
-            None => read(&self.config.read()),
-        }
+        read(&self.config.read())
     }
 
     /// Memory operations settle earlier mutations and sample faults in one transaction.
@@ -683,7 +691,7 @@ impl Oracle {
 #[derive(Clone)]
 pub struct Storage<S: crate::Storage> {
     inner: S,
-    ctx: Oracle,
+    ctx: Injector,
     pending: PendingMutations<S::Blob>,
     generations: FileGenerations,
     accepted: AcceptedMutations,
@@ -694,7 +702,7 @@ impl<S: crate::Storage> Storage<S> {
     pub fn new(inner: S, rng: Arc<Mutex<BoxDynRng>>, config: Arc<RwLock<Config>>) -> Self {
         Self {
             inner,
-            ctx: Oracle {
+            ctx: Injector {
                 rng,
                 config,
                 revoked: None,
@@ -710,9 +718,8 @@ impl<S: crate::Storage> Storage<S> {
         &self.inner
     }
 
-    /// Get access to the fault configuration for dynamic modification.
-    pub fn config(&self) -> Arc<RwLock<Config>> {
-        self.ctx.config.clone()
+    pub(crate) const fn config(&self) -> &Arc<RwLock<Config>> {
+        &self.ctx.config
     }
 
     /// Associates an open blob with the current generation for its file.
@@ -964,7 +971,7 @@ impl<S: crate::Storage> crate::Storage for Storage<S> {
 /// A blob wrapper that injects deterministic faults based on configuration.
 pub struct Blob<B: crate::Blob> {
     inner: Arc<B>,
-    ctx: Oracle,
+    ctx: Injector,
     pending: PendingMutations<B>,
     generation: Arc<FileGeneration>,
     /// Tracked size for partial resize support.
@@ -977,7 +984,7 @@ impl<B: crate::Blob> Blob<B> {
     /// A blob outside any storage, with its own list of accepted mutations.
     #[cfg(test)]
     fn new(
-        ctx: Oracle,
+        ctx: Injector,
         pending: PendingMutations<B>,
         generation: Arc<FileGeneration>,
         inner: B,
@@ -4144,8 +4151,18 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "storage reorder rate must be less than one")]
-    fn test_reorder_rate_of_one_is_rejected() {
-        let h = Harness::new(Config::default().reorder(probability!(1.0)));
+    fn test_invalid_reorder_rate_in_builder() {
+        Config::default().reorder(probability!(1.0));
+    }
+
+    #[test]
+    #[should_panic(expected = "storage reorder rate must be less than one")]
+    fn test_invalid_reorder_rate_in_raw_config() {
+        // A struct literal can bypass the builder.
+        let h = Harness::new(Config {
+            reorder_rate: probability!(1.0),
+            ..Default::default()
+        });
         let (blob, _) = block_on(h.storage.open("partition", b"blob")).unwrap();
         let _ = block_on(blob.resize(1));
     }

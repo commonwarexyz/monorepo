@@ -18,7 +18,7 @@ use commonware_actor::{Feedback, Unreliable};
 use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, ContextCell, Handle, IoBuf, IoBufs, Metrics, Quota, Spawner,
-    network::simulated::{Event, Network as Transport},
+    network::simulated::delivery::{Event, Network as Transport},
     reschedule, spawn_cell,
     telemetry::metrics::{CounterFamily, MetricsExt as _},
 };

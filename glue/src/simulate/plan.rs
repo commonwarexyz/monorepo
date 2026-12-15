@@ -539,7 +539,7 @@ impl<D: EngineDefinition> Plan<D> {
 
         let delayed = self.delayed_participants();
         if let Some(storage_fault) = &self.storage_fault {
-            *ctx.storage_fault_config().write() = storage_fault.clone();
+            ctx.storage().set_config(storage_fault.clone());
             info!(
                 target: "simulator",
                 ?storage_fault,
@@ -817,7 +817,7 @@ impl<D: EngineDefinition> Plan<D> {
             }
             match action {
                 Action::SetStorageFault(storage_fault) => {
-                    *fault_ctx.storage_fault_config().write() = storage_fault.clone();
+                    fault_ctx.storage().set_config(storage_fault.clone());
                     actions_applied.fetch_add(1, Ordering::Relaxed);
                     info!(target: "simulator", ?storage_fault, "storage faults updated");
                 }
@@ -1144,8 +1144,7 @@ mod tests {
             &self,
             ctx: super::super::engine::InitContext<'_, Self::Name>,
         ) -> impl Future<Output = (Self::Engine, Self::State)> + Send {
-            let saw_fault =
-                ctx.context.storage_fault_config().read().open_rate == Some(probability!(1.0));
+            let saw_fault = ctx.context.storage().config().open_rate == Some(probability!(1.0));
             async move {
                 (
                     FaultObservingNode {

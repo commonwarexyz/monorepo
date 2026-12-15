@@ -3322,7 +3322,7 @@ mod tests {
     /// and isolated per-host metrics.
     #[test_traced]
     fn test_multihead_simulated_network() {
-        deterministic::Runner::timed(Duration::from_secs(60)).simulate(|world| async move {
+        deterministic::Runner::timed(Duration::from_secs(60)).orchestrate(|world| async move {
             let ips = [
                 IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
                 IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),

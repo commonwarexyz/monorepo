@@ -54,7 +54,7 @@ fn test_multihead_chaos_shaky_network_and_crash_recovery() {
         let cfg = deterministic::Config::default()
             .with_seed(seed)
             .with_timeout(Some(Duration::from_secs(180)));
-        deterministic::Runner::new(cfg).simulate(|mut world| async move {
+        deterministic::Runner::new(cfg).orchestrate(|mut world| async move {
             let ips: Vec<IpAddr> = (1..=N)
                 .map(|i| IpAddr::V4(Ipv4Addr::new(10, 1, 0, i as u8)))
                 .collect();
@@ -305,7 +305,7 @@ fn test_multihead_byzantine_adversaries_and_slow_peers() {
     let cfg = deterministic::Config::default()
         .with_seed(77)
         .with_timeout(Some(Duration::from_secs(120)));
-    deterministic::Runner::new(cfg).simulate(|world| async move {
+    deterministic::Runner::new(cfg).orchestrate(|world| async move {
         let honest_ips: Vec<IpAddr> = (1..=HONEST)
             .map(|i| IpAddr::V4(Ipv4Addr::new(10, 2, 0, i as u8)))
             .collect();
@@ -612,7 +612,7 @@ fn test_multihead_block_kills_stalled_slow_reader() {
     let cfg = deterministic::Config::default()
         .with_seed(101)
         .with_timeout(Some(Duration::from_secs(30)));
-    deterministic::Runner::new(cfg).simulate(|world| async move {
+    deterministic::Runner::new(cfg).orchestrate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 5, 0, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 5, 0, 2));
         let addr_a = SocketAddr::new(ip_a, 8080);
@@ -754,7 +754,7 @@ fn test_multihead_byzantine_protocol_edge_cases() {
     let cfg = deterministic::Config::default()
         .with_seed(202)
         .with_timeout(Some(Duration::from_secs(60)));
-    deterministic::Runner::new(cfg).simulate(|world| async move {
+    deterministic::Runner::new(cfg).orchestrate(|world| async move {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 8, 0, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 8, 0, 2));
         let ip_byz = IpAddr::V4(Ipv4Addr::new(10, 8, 0, 10));

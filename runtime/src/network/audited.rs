@@ -192,7 +192,7 @@ mod tests {
         Stream as _,
         deterministic::Auditor,
         network::{
-            audited::Network as AuditedNetwork, deterministic::Network as DeterministicNetwork,
+            audited::Network as AuditedNetwork, simulated::socket::Network as SimulatedNetwork,
             tests,
         },
     };
@@ -237,10 +237,7 @@ mod tests {
     {
         runner.start(|context| async move {
             tests::test_network_trait(context, || {
-                AuditedNetwork::new(
-                    DeterministicNetwork::default(),
-                    Arc::new(Auditor::default()),
-                )
+                AuditedNetwork::new(SimulatedNetwork::default(), Arc::new(Auditor::default()))
             })
             .await;
         });
@@ -256,10 +253,7 @@ mod tests {
     {
         runner.start(|context| async move {
             tests::stress_test_network_trait(context, || {
-                AuditedNetwork::new(
-                    DeterministicNetwork::default(),
-                    Arc::new(Auditor::default()),
-                )
+                AuditedNetwork::new(SimulatedNetwork::default(), Arc::new(Auditor::default()))
             })
             .await;
         });
@@ -275,8 +269,8 @@ mod tests {
         // Create two identical deterministic networks with separate auditors
         let auditors = [Arc::new(Auditor::default()), Arc::new(Auditor::default())];
         let networks = [
-            AuditedNetwork::new(DeterministicNetwork::default(), auditors[0].clone()),
-            AuditedNetwork::new(DeterministicNetwork::default(), auditors[1].clone()),
+            AuditedNetwork::new(SimulatedNetwork::default(), auditors[0].clone()),
+            AuditedNetwork::new(SimulatedNetwork::default(), auditors[1].clone()),
         ];
 
         // Helper function to verify auditor states match
