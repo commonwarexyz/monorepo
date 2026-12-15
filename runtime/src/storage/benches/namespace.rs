@@ -1,6 +1,12 @@
 //! Linux storage latency and interference harness. Emits one JSON record per wave or probe.
-//! Run with a fresh root on a real filesystem. Large removals allocate up to 64 GiB.
+//! Times and wave spans are in nanoseconds. For example, run
+//! `cargo bench -p commonware-runtime --bench storage_namespace -- --root /mnt/ext4 --mode micro`.
+//! Use `--backend tokio` for the reference and `--worker-threads` to set concurrency.
+//! The optional `--large` wave requires Linux fallocate and up to 64 GiB free.
+//! Use an existing directory on a real device for the root.
+
 use commonware_allocator::mimalloc;
+
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc::new(mimalloc::Config::DEFAULT);
 
@@ -14,7 +20,7 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use clap::Parser;
+    use clap::{CommandFactory as _, Parser, ValueEnum};
     use commonware_formatting::hex;
     use commonware_runtime::{
         Blob, Clock, Listener, Network, ReadOptions, Runner as _, Sink, Spawner, Storage, Stream,
@@ -31,17 +37,38 @@ mod linux {
         time::{Duration, Instant},
     };
 
+    #[derive(Clone, Copy, ValueEnum)]
+    enum Backend {
+        Iouring,
+        Tokio,
+    }
+
+    #[derive(Clone, Copy, ValueEnum)]
+    enum Mode {
+        Micro,
+        Idle,
+        Churn,
+        Burst,
+    }
+
     #[derive(Parser)]
     struct Args {
         #[arg(long)]
         root: PathBuf,
-        #[arg(long)]
-        tokio: bool,
+
+        #[arg(long, value_enum, default_value = "iouring")]
+        backend: Backend,
+
         #[arg(long, default_value = "3")]
-        workers: NonZeroUsize,
-        /// micro, idle, churn or burst.
+        worker_threads: NonZeroUsize,
+
+        #[arg(long, value_enum)]
+        mode: Mode,
+
+        /// Include 1 GiB removals in micro mode. Requires fallocate and up to 64 GiB free.
         #[arg(long)]
-        mode: String,
+        large: bool,
+
         #[arg(long, default_value_t = 2)]
         seconds: u64,
         /// Minimum number of samples per microbenchmark, except large removals.
@@ -50,20 +77,27 @@ mod linux {
     }
 
     pub fn run() {
-        let mut args = Args::parse_from(std::env::args_os().filter(|a| a != "--bench"));
+        let args: Vec<_> = std::env::args_os().filter(|a| a != "--bench").collect();
+        // Cargo's harness smoke check must not allocate benchmark fixtures.
+        if args.len() == 1 || (args.len() == 2 && args[1] == "--verbose") {
+            Args::command().debug_assert();
+            return;
+        }
+
+        let mut args = Args::parse_from(args);
         args.root = args.root.join(format!("namespace-{}", std::process::id()));
         fs::create_dir(&args.root).unwrap();
-        if args.tokio {
+        if matches!(args.backend, Backend::Tokio) {
             tokio::Runner::new(
                 tokio::Config::default()
-                    .with_worker_threads(args.workers)
+                    .with_worker_threads(args.worker_threads)
                     .with_storage_directory(args.root.clone()),
             )
             .start(|ctx| measure(ctx, &args));
         } else {
             iouring::Runner::new(
                 iouring::Config::default()
-                    .with_worker_threads(args.workers)
+                    .with_worker_threads(args.worker_threads)
                     .with_storage_directory(args.root.clone()),
             )
             .start(|ctx| measure(ctx, &args));
@@ -81,9 +115,10 @@ mod linux {
             .unwrap();
         drop(template);
         println!("{}", json!({"cold_ns":cold_ns}));
-        match args.mode.as_str() {
-            "micro" => micro(&ctx, &args.root, args.samples).await,
-            "burst" => {
+
+        match args.mode {
+            Mode::Micro => micro(&ctx, &args.root, args.samples, args.large).await,
+            Mode::Burst => {
                 let start = Instant::now();
                 let tasks: Vec<_> = (0..640u64)
                     .map(|i| {
@@ -99,14 +134,18 @@ mod linux {
                 }
                 println!("{}", json!({"burst_ns":start.elapsed().as_nanos()}));
             }
-            "idle" | "churn" => {
-                probes(ctx, args.mode == "churn", Duration::from_secs(args.seconds)).await
+            Mode::Idle | Mode::Churn => {
+                probes(
+                    ctx,
+                    matches!(args.mode, Mode::Churn),
+                    Duration::from_secs(args.seconds),
+                )
+                .await
             }
-            _ => panic!("unknown mode"),
         }
     }
 
-    async fn micro<C: Storage + Spawner>(ctx: &C, root: &Path, samples: usize) {
+    async fn micro<C: Storage + Spawner>(ctx: &C, root: &Path, samples: usize, large: bool) {
         // Copy a valid fixture outside each wave. Each caller owns a distinct name.
         let seed = fs::read(root.join("seed/78")).unwrap();
         for entries in [10, 1000] {
@@ -128,6 +167,10 @@ mod linux {
             "scan1000",
             "direct",
         ] {
+            if op == "remove_1g" && !large {
+                continue;
+            }
+
             for n in [1usize, 8, 64] {
                 let waves = if op == "remove_1g" {
                     8usize.div_ceil(n)
@@ -135,7 +178,7 @@ mod linux {
                     samples.div_ceil(n)
                 };
                 let dir = root.join(op);
-                if !dir.exists() {
+                if !matches!(op, "new_partition" | "partition") && !dir.exists() {
                     fs::create_dir(&dir).unwrap();
                 }
                 for wave in 0..waves {
