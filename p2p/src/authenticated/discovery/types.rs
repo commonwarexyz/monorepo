@@ -355,9 +355,7 @@ pub struct NamedInfo<N: Array> {
     /// The name of the peer.
     pub name: N,
 
-    /// Application-chosen scheme byte naming the registry entry (key type, KEM, and record
-    /// protocol) of the suite this record was signed under. The signature binds it. It does not
-    /// identify a key.
+    /// Application-chosen byte identifying the registry entry. The signature covers this byte.
     pub scheme: u8,
 
     /// Length-prefixed encoded signature over `(name, ingress, timestamp, scheme)`.

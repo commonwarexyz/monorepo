@@ -18,8 +18,8 @@
 //! authenticates peers and supplies their message streams. The upgrader defines the
 //! type that names a peer and supplies the local identity.
 //!
-//! A name is how the application addresses a peer, what a peer set maps to an address and a
-//! suite, and what a dialer claims before it authenticates:
+//! The application addresses a peer by name. The listener uses the dialer's claimed name
+//! to look up the suites it accepts for that peer.
 //!
 //! ```text
 //!   name --(tracked peer sets)--> address, suites --(upgrader)--> authenticated connection
@@ -46,13 +46,11 @@
 //! are unique and verify a proof of possession for each before it calls
 //! [`track`](crate::AddressableManager::track).
 //!
-//! SAKE V0 and V1 leave names out of the handshake, so a connection completes under them only
-//! between two peers whose name bytes equal the encoding of their signing keys. A connection with
-//! a label on either side requires SAKE V2, which commits both names and the scheme byte
-//! ([`sake::Suite`](commonware_stream::sake::Suite)). Two peers connect only when the suites they
-//! hold for each other name the same configuration, SAKE version, and scheme byte. The one
-//! exception is two legacy entries over one key whose signatures convert into each other, across
-//! a party on the path that converts them ([Limits](commonware_stream::sake::Sake#limits)).
+//! With [SAKE](commonware_stream::sake::Sake), V0 and V1 leave names out of the signed
+//! transcript, so each peer's name must encode its signing key. SAKE V2 also commits both
+//! names and the scheme byte, allowing either peer to use a label. See
+//! [`sake::Suite`](commonware_stream::sake::Suite) for the matching rules and the
+//! [legacy exception](commonware_stream::sake::Sake#limits) for convertible signatures.
 //!
 //! ## Discovery
 //!
@@ -91,14 +89,11 @@
 //!
 //! ## Keys and Links
 //!
-//! A node holds every key when it starts, and may hold several keys of one entry. A key serves
-//! every entry of its key type and KEM. A set gives each member one key. A later set may give a
-//! peer a new key under the same scheme byte, or move it to another entry. A node starts using a
-//! key it holds once a tracked set gives it, with no restart. A key the node does not hold fails
-//! only the handshakes that need it. Each tracked set registers its members under one registry
-//! entry, through an [`Entry`](commonware_stream::Entry) value created from the node's
-//! handshake. The network keeps no peer set across a restart, so after a restart the
-//! application registers the sets it tracks again.
+//! When a network uses [registry entries](commonware_stream::Entry), each tracked set
+//! uses one entry and gives each member one key. A node can start with several keys for
+//! one entry. A later set can select another of those keys or move the peer to another
+//! entry without a restart. A missing key affects only the handshakes that need it. The
+//! network keeps no peer set across a restart, so the application must register its sets again.
 //!
 //! A link is identified by its pair: the own suite and the peer suite, the keys the two ends
 //! authenticated under. A peer is dialed under its candidate pairs in order:
@@ -132,10 +127,9 @@
 //!     dial (a0, b0)  --------------------------->           the next pair, not (a1, b1) again
 //! ```
 //!
-//! A node learns that the peer is dialing from the first frame of a connection, which only
-//! carries a name and proves nothing. If that frame could hold the dial order in place, anyone
-//! who sends it could stop a node from falling back, and the node would not reach a peer that is
-//! behind. So two nodes that dial each other at the same moment may connect under an older pair
+//! The transport may report a dialer's claimed name before authenticating it. If that claim
+//! could hold the dial order in place, anyone claiming the peer's name could prevent fallback.
+//! Two nodes that dial each other at the same time may therefore connect under an older pair
 //! first and then move to the preferred one.
 //!
 //! A replacement must rank ahead of the live link when chosen. If no tracked set names
@@ -172,7 +166,7 @@
 //!
 //! ### A Claim Writes No Tracker State
 //!
-//! A listener decides before the handshake which pairs it admits. Without a link, it admits every
+//! The listener chooses which pairs to admit before replying. With no link, it admits every
 //! suite a tracked set registers for the dialer, under any key it holds. With a link, it admits
 //! exactly the candidates ahead of the link's pair, the pairs that would replace it, and nothing
 //! during the cooldown or while a replacement is reserved. A dial it refuses never costs the
@@ -188,9 +182,9 @@
 //!   link under v1    admits v2
 //! ```
 //!
-//! The first frame of a dialer claims a name and is not authenticated, so the tracker answers it
-//! without writing anything. The decision travels with the handshake, and the listener hands it
-//! back when it reserves the connection:
+//! The tracker treats the dialer's claimed name as unverified. It returns the pairs it would
+//! admit without changing any state. The listener keeps that decision until it reserves the
+//! authenticated connection.
 //!
 //! ```text
 //!   listener                               tracker
@@ -294,28 +288,29 @@
 //!   after a restart register the tracked sets again, including the one that gives the peer
 //!   the next suite.
 //!
-//! A suite carries what the two ends of a connection must run alike. With `SakeCups`, the
-//! cipher is fixed by the upgrader type and the suite carries the key type, KEM, SAKE version
-//! (and V2 scheme byte), and CUPS version. Each end uses the suites it registers for the other:
+//! All peers sharing a peer set index must agree on its membership and suites.
+//! Each end uses the suites it registers for the other.
 //!
 //! ```text
 //!   X dials Y      X runs the suite X registers for Y
 //!                  Y accepts under a suite Y registers for X
 //! ```
 //!
-//! All peers sharing a peer set index must agree on its membership and suites, and any two peers
-//! connecting under a set must share the same configuration, version, and scheme byte. A listener
-//! runs the record version of the suite it selects, and it cannot tell apart two suites that
-//! differ only in CUPS version. Changing only the CUPS record version of a peer therefore also
-//! requires a different handshake suite, for example a new V2 scheme byte. Upgrade node software
-//! so every peer configures the new suite locally before registering a shared set that introduces
-//! it, using the overlap procedure above. A mismatch fails the handshake, often with the error a
-//! wrong key gives. The one exception is the mismatch [Authentication](#authentication) names:
-//! two legacy entries over one key whose signatures convert into each other, across a party on
-//! the path that converts them. Two ends that differ only in CUPS version complete the handshake
-//! and then fail to open each other's records. The listener logs a failed handshake with the
-//! claimed name and the suites it offered, and the dialer with the suite it ran, both at debug
-//! level.
+//! With [`SakeCups`](commonware_stream::SakeCups), the upgrader type fixes the cipher.
+//! Both ends must agree on the key type, KEM, SAKE version, V2 scheme byte if applicable,
+//! and CUPS version. A listener cannot distinguish two suites that differ only in CUPS
+//! version. To change the record version, also change the handshake suite, for example
+//! by assigning a new V2 scheme byte. Configure the new suite on every peer before
+//! registering a shared set that introduces it, using the overlap procedure above.
+//!
+//! A SAKE configuration mismatch can produce the same error as a wrong key.
+//! An intermediary that can convert signatures between two legacy entries
+//! over the same key can make the handshake succeed under different entries at each end
+//! ([SAKE limits](commonware_stream::sake::Sake#limits)). Peers that differ only in CUPS
+//! version complete the handshake and then fail to open each other's records.
+//!
+//! Both ends log handshake failures at debug level. The dialer logs the pair it tried.
+//! The listener logs the claimed name and admission decision if it received a claim.
 //!
 //! ## Known Limits
 //!
@@ -324,7 +319,7 @@
 //!   handshake frames have the same length, or when they differ only in their record protocol.
 //!   Their bytes are fixed and a listener cannot tell their handshakes apart. Such a change
 //!   needs a SAKE V2 entry with its own scheme byte.
-//! - A listener reads a first frame of up to the size of a SAKE V2 claim before it refuses one of
+//! - A SAKE listener reads a first frame of up to the size of a V2 claim before it refuses one of
 //!   any other length, even when it accepts only legacy suites. Valid V0 and V1 peers see no
 //!   difference.
 //! - Nothing checks that `peer_connection_cooldown` exceeds the replenish interval of the peers'

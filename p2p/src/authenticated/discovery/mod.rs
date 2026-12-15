@@ -21,11 +21,12 @@
 //! module's [`Upgrader`]. Its [identity](HasIdentity) signs and verifies address records
 //! with the same keys used to authenticate connections.
 //!
-//! The identity selects the key. Each protocol derives its namespace from the network prefix.
+//! The identity selects the key. The network uses [`Config::namespace`] as the prefix below.
+//! The transport binds the stream namespace to each authenticated connection.
 //!
 //! ```text
 //!   Identity               Namespace
-//!      +-- SAKE            <prefix>_STREAM in the handshake transcript
+//!      +-- Handshake       <prefix>_STREAM
 //!      +-- Discovery       <prefix>_TRACKER_IP for legacy records
 //!                          <prefix>_TRACKER_IP_NAMED for named records
 //! ```
@@ -41,9 +42,8 @@
 //! Links work as in [lookup](crate::authenticated::lookup#keys-and-links), whose documentation
 //! draws the link and the order of dials:
 //!
-//! - A node holds every key it will use when it starts, and may hold several keys of one entry.
-//!   A key serves every entry of its key type and KEM. A set may give a peer a new key under the
-//!   same scheme byte. A node starts using a key when a tracked set names it, without a restart.
+//! - A node can start with several keys for one entry. A later set can select a different
+//!   key under the same entry without restarting the node.
 //! - A link is identified by its pair of suites: the own suite the local node authenticates
 //!   under and the suite of the peer.
 //! - A node dials a peer under its candidate pairs in order. The preferred pair is the peer's
@@ -54,9 +54,9 @@
 //!   return the next dial to the preferred pair, and sets that leave them unchanged keep its
 //!   place. Each try is an ordinary dial, paced by `dial_frequency` and
 //!   `peer_connection_cooldown`.
-//! - A listener admits, before the handshake, exactly the pairs ahead of its link, or any suite
-//!   it accepts the peer under, with any key it holds, when it has no link. It refuses any other
-//!   dial before the handshake, so a refused dial never costs the link.
+//! - Before answering a dial, a listener with a link admits only pairs ahead of that link.
+//!   Without a link, it admits any accepted peer suite with any compatible key it holds.
+//!   Refusing a dial leaves the link intact.
 //! - A node that no tracked set names under the entry of a peer's suite, as a bootstrapper,
 //!   prefers no own key for that suite. With a link, it admits each such suite ahead of the
 //!   link's peer suite under any key it holds, so a validator that has not learned the newest
@@ -79,10 +79,9 @@
 //!     dial (a0, b0)  --------------------------->           the next pair, not (a1, b1) again
 //! ```
 //!
-//! A node learns that the peer is dialing from the first frame of a connection, which only
-//! carries a name and proves nothing. If that frame could hold the dial order in place, anyone
-//! who sends it could stop a node from falling back, and the node would not reach a peer that is
-//! behind. So two nodes that dial each other at the same moment may connect under an older pair
+//! The transport may report a dialer's claimed name before authenticating it. If that claim
+//! could hold the dial order in place, anyone claiming the peer's name could prevent fallback.
+//! Two nodes that dial each other at the same time may therefore connect under an older pair
 //! first and then move to the preferred one.
 //!
 //! A replacement must rank ahead of the live link when chosen. If no tracked set names
@@ -119,9 +118,9 @@
 //!
 //! ### A Claim Writes No Tracker State
 //!
-//! The first frame of a dialer claims a name and is not authenticated, so the tracker answers it
-//! without writing anything. The decision travels with the handshake, and the listener hands it
-//! back when it reserves the connection:
+//! The tracker treats the dialer's claimed name as unverified. It returns the pairs it would
+//! admit without changing any state. The listener keeps that decision until it reserves the
+//! authenticated connection.
 //!
 //! ```text
 //!   listener                               tracker
@@ -158,7 +157,7 @@
 //! When a replacement takes over, this end's router has installed it before the tracker asks the
 //! old connection to close, and the tracker asks only if the replacement is still pending then. A
 //! replacement that the tracker refused or withdrew before then, or that the listener refused
-//! before the handshake, leaves the old connection open. This does not cover a replacement that
+//! before answering, leaves the old connection open. This does not cover a replacement that
 //! ends on its own once installed, the far end closing the old connection first, or a block or a
 //! peer suite no tracked set registers any more, which close a connection at once. Through a
 //! replacement, an end's router keeps a connection to the peer as long as the replacement stays
@@ -206,20 +205,18 @@
 //!   gossip for tracked set i            the key set i gives the node, skipped if not held
 //! ```
 //!
-//! It signs once per own suite, on first use, and keeps the signature. A record made
-//! under a suite with no scheme byte ([`Records::scheme`] returns `None`, such as keyed SAKE V0
-//! or V1) is a legacy `Info` that verifies under the key the name itself is. A network using
-//! legacy records must keep the type of its names while nodes on older software remain, as that
-//! type is what reads and verifies their records.
+//! The node signs once per own suite, on first use, and keeps the signature.
+//! [`Records::scheme`] selects the record format. With `None`, the node signs a legacy
+//! `Info` and the receiver uses the peer's name as the verification key. While older
+//! nodes remain, keep the same name type so peers can read and verify their records.
 //!
-//! A record made under a suite with a scheme byte (a named SAKE V2 suite) is a named record
-//! (`NamedInfo`) carrying the suite's scheme byte ([`Records::scheme`]) and a length-prefixed
-//! signature over the peer name, address, timestamp, and scheme byte in a domain-separated
-//! namespace. The scheme byte names the registry entry (key type, KEM, and record protocol) the
-//! record was signed under, and the signature binds it. It does not identify a key: a later peer
-//! set may register a peer under the same byte with a new key. A greeting must match the
-//! connection's suite (legacy `Greeting` when the suite has no scheme byte, or `NamedGreeting`
-//! with the connection suite's scheme byte). For gossip, the self-delimited wire encoding lets a
+//! With `Some(scheme)`, the node signs a `NamedInfo` carrying the scheme byte and a
+//! length-prefixed signature over the peer name, address, timestamp, and scheme byte in a
+//! separate namespace. The byte identifies the registry entry. A later peer set may give
+//! the peer a new key under the same byte.
+//!
+//! A greeting must match the connection's suite. A legacy suite uses `Greeting`. A named
+//! suite uses `NamedGreeting` with its scheme byte. The self-delimited gossip encoding lets a
 //! receiver decode named entries without consulting peer sets. A `NamedPeers` message carries the
 //! index of the peer set it answers and named records only, and the receiver verifies each one
 //! under the suite that set registers for the record's peer. A message for a set the receiver does
@@ -409,12 +406,11 @@
 //!
 //! ## Known Limits
 //!
-//! - The limits of [lookup](crate::authenticated::lookup#known-limits) on legacy entries a
-//!   listener cannot tell apart, on the size of the first frame, and on a cooldown that does
-//!   not exceed the replenish interval of the peers' handshake quotas apply here too.
-//! - A legacy entry whose key type is not the type of the names is a wrong registration that
-//!   is not detected. Handshakes complete and every connection is then dropped, because the
-//!   node cannot sign its legacy record.
+//! - The [lookup limits](crate::authenticated::lookup#known-limits) on handshake quotas
+//!   apply here too. With SAKE, so do its limits on legacy entries and the first frame.
+//! - With SAKE, a legacy entry must use the peer name type as its public key type.
+//!   Otherwise the handshake can succeed but the node cannot sign its legacy greeting,
+//!   so discovery drops the connection.
 //! - A `NamedPeers` message for an untracked set is skipped. A tracked set with no members
 //!   registers no suites, so it accepts only an empty reply. A nonempty legacy set rejects
 //!   every `NamedPeers` reply.
@@ -631,7 +627,7 @@ pub use network::Network;
 /// Signs and verifies discovery address records under the key a suite `S` gives a peer `N`.
 ///
 /// Discovery uses nonempty namespaces. Implementations must keep record signatures separate
-/// from handshake signatures. SAKE reserves the empty namespace for its transcript summaries.
+/// from any signatures used to authenticate connections.
 pub trait Records<N: Array, S>: Send + Sync + 'static {
     /// Returns an upper bound on the encoded size of a signature under any suite.
     fn max_signature_size(&self) -> usize;

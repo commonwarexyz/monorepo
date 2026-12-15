@@ -891,7 +891,7 @@ impl<N: Array> Sake<N> {
     }
 }
 
-/// A local name and the signing keys registered for each configuration.
+/// A local name and the signing keys registered for each [Sake] configuration.
 ///
 /// Clones share the keys. Adding a key to a clone leaves the original identity unchanged.
 /// [Sake] commits its namespace to the handshake transcript and signs the summary in the

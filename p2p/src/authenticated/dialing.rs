@@ -101,8 +101,8 @@ impl Teardown {
 ///   own suite (key a)  <------- connection ------->   peer suite (key b)
 /// ```
 ///
-/// Both ends sign the handshake, so a connection is identified by the pair and not by the peer
-/// suite alone. Two pairs are equal when both suites are.
+/// Each end authenticates under its own suite. Two connections use the same pair only
+/// when both suites match.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pair<S> {
     /// Suite the local node authenticates under. `None` leaves the choice to the handshake,
@@ -291,10 +291,9 @@ fn rank<S: PartialEq>(candidates: &[Pair<S>], pair: &Pair<S>) -> usize {
 ///     reserve      ---- listen(pair, Decision) ---->  admits under the decision
 /// ```
 ///
-/// A claim is not authenticated, so it writes no tracker state. A party that only sends the name
-/// of a peer therefore cannot keep that peer from connecting, and a second claim with the same
-/// name cannot undo the decision of a handshake that is running. Peer sets registered meanwhile
-/// do not undo it either.
+/// The tracker treats the claimed name as unverified. Claiming a peer's name cannot keep
+/// that peer from connecting or undo a decision for a handshake already in progress.
+/// Peer sets registered meanwhile do not undo it either.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decision<S> {
     /// Reservation of the connection the peer had then, if it had connected.

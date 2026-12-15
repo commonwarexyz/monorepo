@@ -35,7 +35,7 @@ where
     /// Authenticates peers and supplies the identity used for discovery records.
     pub handshake: U,
 
-    /// Prefix for all signed messages to avoid replay attacks.
+    /// Namespace prefix for connection authentication and signed address records.
     pub namespace: Vec<u8>,
 
     /// Address to listen on.

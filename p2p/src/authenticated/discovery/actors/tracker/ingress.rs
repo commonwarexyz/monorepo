@@ -437,9 +437,8 @@ impl<N: Array, S: Suite> crate::Manager for Oracle<N, S> {
     ///   set 5 evicted      a connection under which P authenticated with A is closed
     /// ```
     ///
-    /// P is accepted under B or A, also when they share a SAKE V2 scheme byte and differ in key,
-    /// so P still on the key of A connects. The suite this set registers for the local node never
-    /// closes a connection.
+    /// P can connect under either suite even when A and B use different keys for the same
+    /// registry entry. The suite this set registers for the local node never closes a connection.
     ///
     /// A tracked peer set that names a bootstrapper replaces its suite. The bootstrapper keeps the
     /// suite of the latest set that named it after that set is evicted. Its configured suite
@@ -451,10 +450,9 @@ impl<N: Array, S: Suite> crate::Manager for Oracle<N, S> {
     /// above. It is shared only for a set that registers that suite. Named records bind the peer
     /// name, address, timestamp, and scheme byte in their signature.
     ///
-    /// A scheme byte names a registry entry (key type, KEM and record protocol), not a key. A later set may register a
-    /// peer under the same byte with a new key. Gossip names the set each record answers, so a
-    /// named record verifies under the suite that set registers for its peer, and a record held
-    /// under one suite is never taken for a record under another that shares its byte.
+    /// A scheme byte names a registry entry. A later set may give a peer a new key under
+    /// the same byte. Each gossip reply for named records identifies the set, so the receiver
+    /// checks each signature under the key that set gives the peer.
     ///
     /// Peer sets may map several names to one key, and p2p does not check this. An application
     /// that needs one name per key, or that takes keys from parties it does not trust, must check
