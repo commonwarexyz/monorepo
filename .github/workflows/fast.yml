@@ -936,15 +936,15 @@ jobs:
     - name: Check publish order
       run: python3 .github/scripts/check_publish_order.py
 
-  properties-evidence:
-    name: Check PROPERTIES Evidence Paths
+  multimmit-properties-evidence:
+    name: Check Multimmit Properties Evidence
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-    - name: Check PROPERTIES evidence paths
-      run: python3 .github/scripts/check_properties.py
+    - name: Check Multimmit properties evidence
+      run: python3 .github/scripts/check_multimmit_properties_evidence.py
 
   zepter:
     name: Feature Propagation

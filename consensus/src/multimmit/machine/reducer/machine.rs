@@ -34,7 +34,7 @@ use crate::{
             da::DaChoice,
             durability::{
                 BatchId, Cursor, DurableState, EffectId, ReplayError, SignRequest, Snapshot,
-                SnapshotReason, TransitionReason,
+                TransitionReason,
             },
             finality::FinalityState,
             input::{DaVotesOffer, StepStatus},
@@ -426,14 +426,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         profile: Profile<H::Digest>,
         snapshot: Snapshot<S, H::Digest>,
     ) -> Result<Self, ReplayError> {
-        let view = snapshot.validate::<H>(&profile)?;
+        let (view, safe_ordered) = snapshot.validate::<H>(&profile)?;
         let mut machine = Self::new(profile);
         machine.durable.state = snapshot.into_state();
-        machine.durable.safe_ordered_heights = machine
-            .durable
-            .state
-            .safe_ordered_heights::<H>(&machine.profile)
-            .ok_or(ReplayError::Snapshot(SnapshotReason::CarryLedger))?;
+        machine.durable.safe_ordered_heights = safe_ordered;
+        machine.refresh_carry_pressure();
         machine.pipeline.acked = machine.durable.state.cursor;
         machine.views.restore_slots(view.slots);
         machine
@@ -964,6 +961,38 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             return false;
         };
         height.get().saturating_sub(floor.get()) <= horizon as u64
+    }
+
+    /// Between floor advances, both DA and producer heights only increase.
+    /// Check the changed chain alone on each reservation or certificate.
+    pub(in crate::multimmit::machine) fn note_carry_height(
+        &mut self,
+        chain: ChainId,
+        height: Height,
+    ) {
+        if !self.durable.carry_full && self.carry_exhausted(chain, height) {
+            self.durable.carry_full = true;
+        }
+    }
+
+    fn carry_exhausted(&self, chain: ChainId, height: Height) -> bool {
+        self.profile.carry_horizon().is_some_and(|limit| {
+            height
+                .get()
+                .saturating_sub(self.safe_ordered_height(chain).get())
+                >= limit as u64
+                && !self.profile.protocol().payment_chain(chain)
+        })
+    }
+
+    /// A new floor can free some chains while others remain at capacity.
+    pub(in crate::multimmit::machine) fn refresh_carry_pressure(&mut self) {
+        self.durable.carry_full = self.profile.carry_horizon().is_some()
+            && (self.profile.ordinary_producer_chain().is_some_and(|chain| {
+                self.carry_exhausted(chain, self.durable.state.produced_height)
+            }) || self.profile.codec().chain_ids().any(|chain| {
+                self.carry_exhausted(chain, self.durable.state.da_safety_heights[chain.index()])
+            }));
     }
 
     /// Returns the durable current-epoch ordinary carry ledger.

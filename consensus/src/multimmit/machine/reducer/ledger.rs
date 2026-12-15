@@ -31,6 +31,8 @@ pub(crate) struct DurableLedger<S: Scheme, D: Digest> {
     pub(in crate::multimmit::machine) signing_reservations: usize,
     /// Per-chain durable safe ordered heights derived from genesis and `state.signing_floor`.
     pub(in crate::multimmit::machine) safe_ordered_heights: Vec<Height>,
+    /// At least one ordinary chain has reached its signing or production horizon.
+    pub(in crate::multimmit::machine) carry_full: bool,
 }
 
 impl<S: Scheme, D: Digest> DurableLedger<S, D> {
@@ -41,6 +43,7 @@ impl<S: Scheme, D: Digest> DurableLedger<S, D> {
             effect_ids: BTreeMap::new(),
             signing_reservations: 0,
             safe_ordered_heights,
+            carry_full: false,
         }
     }
 }
