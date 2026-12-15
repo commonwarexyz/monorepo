@@ -2,7 +2,7 @@
 
 use crate::{
     Receiver as _, Recipients, Sender,
-    authenticated::{channels, stream::test_upgrader},
+    authenticated::{channels, data::EncodedData, stream::test_upgrader},
 };
 use commonware_codec::{Encode, varint::UInt};
 use commonware_cryptography::{ChaCha20Poly1305, ed25519};
@@ -12,7 +12,7 @@ use commonware_runtime::{
     SinkOf, Spawner, Stream as _, StreamOf, Supervisor as _,
     deterministic::{Context, Host, network::Oracle as NetOracle},
     reschedule,
-    telemetry::metrics::{count_running_tasks, metric_sum},
+    telemetry::metrics::{count_running_tasks, metric_samples, metric_sum},
 };
 use commonware_stream::{
     Receiver as StreamReceiver, SakeCups, SakeCupsSuite, Sender as StreamSender, Upgrader, cups,
@@ -29,7 +29,10 @@ use std::{
     convert::Infallible,
     iter,
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -134,6 +137,33 @@ pub(super) async fn assert_mesh(
     }
 }
 
+fn connected(metrics: &str, peer: &ed25519::PublicKey) -> bool {
+    let label = format!("peer=\"{peer}\"");
+    metric_samples(metrics, "tracker_directory_connected")
+        .any(|(labels, _)| labels.contains(&label))
+}
+
+/// Each host in the mesh reports connections to its peers and none to itself.
+pub(super) fn assert_mesh_metrics(hosts: &[Host], names: &[ed25519::PublicKey]) {
+    assert_eq!(hosts.len(), names.len());
+    for (host, own) in hosts.iter().zip(names) {
+        // Either endpoint can initiate the connection.
+        let metrics = host.context().encode();
+        let connections = metric_sum(&metrics, "inbound_connections_total", &[])
+            + metric_sum(&metrics, "outbound_connections_total", &[]);
+        assert!(connections > 0.0);
+
+        // A shared registry would include this host as seen by the other peers.
+        for name in names {
+            assert_eq!(
+                connected(&metrics, name),
+                name != own,
+                "host {own}, peer {name}"
+            );
+        }
+    }
+}
+
 /// Accept a raw peer connection with the same suite and namespace as the test network.
 pub(super) async fn listen_as(
     ctx: Context,
@@ -206,13 +236,35 @@ pub(super) async fn wait_closed<R: StreamReceiver>(ctx: &impl Clock, mut rx: R, 
     }
 }
 
+/// Keep every attacker running through the probe round and its full set of cases.
+#[derive(Default)]
+pub(super) struct Attacks {
+    probes_done: Arc<AtomicBool>,
+}
+
+impl Attacks {
+    pub(super) fn rounds(&self, minimum: usize) -> impl Iterator<Item = usize> + use<> {
+        let done = self.probes_done.clone();
+        (0..).take_while(move |&round| round < minimum || !done.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn finish_probes(self) {
+        self.probes_done.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Keeps partial handshakes open past the timeout during a mesh liveness test.
-pub(super) fn slow_handshakes(host: &Host, targets: Vec<SocketAddr>) -> Handle<()> {
+pub(super) fn slow_handshakes(
+    host: &Host,
+    targets: Vec<SocketAddr>,
+    attacks: &Attacks,
+) -> Handle<()> {
+    let rounds = attacks.rounds(8);
     host.context()
         .child("slowloris")
         .spawn(move |ctx| async move {
             let mut held = Vec::new();
-            for round in 0..8 {
+            for round in rounds {
                 for &target in &targets {
                     if let Ok((mut sink, stream)) = ctx.dial(target).await {
                         if round % 2 == 0 {
@@ -298,7 +350,7 @@ pub(super) async fn stall_handshakes(
     held
 }
 
-/// With no link delay and a reader that has stopped, a partial write stays pending.
+/// Fill the unread window and check for submitted bytes with no completed socket write.
 ///
 /// ```text
 ///  peer submitted     >  all completed socket writes on this host
@@ -336,6 +388,7 @@ pub(super) async fn stall_writer(
         reschedule().await;
     }
     let after = server.encode();
+    assert!(connected(&after, peer));
     let queued = (submitted(&after) - submitted(&before)) * payload.len() as f64;
     let completed = metric_sum(&after, "outbound_bandwidth_total", &[])
         - metric_sum(&before, "outbound_bandwidth_total", &[]);
@@ -343,6 +396,43 @@ pub(super) async fn stall_writer(
         queued > completed,
         "submitted {queued} B, completed {completed} B"
     );
+}
+
+/// A failed write can also leave a gap in the byte counters. Require a fresh message
+/// on this connection's reverse path while the peer's read half remains idle.
+pub(super) async fn confirm_live_peer(
+    tx: &mut SendHalf,
+    receiver: &mut channels::Receiver<ed25519::PublicKey>,
+    peer: &ed25519::PublicKey,
+) {
+    const MARKER: &[u8] = b"window-full";
+    tx.send(EncodedData::new(0, MARKER.into()).payload)
+        .await
+        .unwrap();
+    let (from, body) = receiver.recv().await.unwrap();
+    assert_eq!(&from, peer);
+    assert_eq!(body.as_ref(), MARKER);
+}
+
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// The tracker sends Kill when it processes a block or eviction. It clears the
+/// connection gauge only after the peer actor releases its reservation.
+///
+/// ```text
+/// tracker    send Kill -----------------------------------> process release
+/// peer                 stop sender -> abort receiver -> release
+/// probe                                                       -> test socket
+/// ```
+pub(super) async fn wait_for_release(host: &Host, peer: &ed25519::PublicKey, start: SystemTime) {
+    let ctx = host.context();
+    while connected(&ctx.encode(), peer) {
+        assert!(
+            ctx.current() < start + CLOSE_TIMEOUT,
+            "peer still registered after 50 ms"
+        );
+        reschedule().await;
+    }
 }
 
 /// Require a failed write on the old connection within 50 ms of the controller
@@ -355,7 +445,7 @@ pub(super) async fn assert_closed_without_peer_payload<P: Array>(
     start: SystemTime,
     label: &str,
 ) {
-    let deadline = start + Duration::from_millis(50);
+    let deadline = start + CLOSE_TIMEOUT;
     loop {
         select! {
             msg = receiver.recv() => {

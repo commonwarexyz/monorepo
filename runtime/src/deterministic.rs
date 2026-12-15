@@ -386,7 +386,13 @@ impl Config {
     /// When set, the runtime will inject deterministic storage errors based on
     /// the provided configuration. Faults are drawn from the shared RNG, ensuring
     /// reproducible failure patterns for a given seed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`FaultConfig::reorder_rate`] is one.
+    #[track_caller]
     pub const fn with_storage_fault_config(mut self, faults: FaultConfig) -> Self {
+        FaultConfig::check_reorder_rate(faults.reorder_rate);
         self.storage_fault_cfg = faults;
         self
     }
@@ -719,8 +725,8 @@ impl Executor {
 
     /// Jump to the next event when idle. An empty schedule means the run stalled.
     fn skip_idle_time(&self, current: SystemTime) -> Result<SystemTime, &'static str> {
-        // A worker can publish an earlier arrival or wake a reader after the
-        // first ready check. Keep all three sources stable through the jump.
+        // The fabric includes unclaimed socket notifications in the schedule.
+        // Hold it, the alarms and the ready queue stable through the jump.
         #[cfg(test)]
         tests::before_lock();
         let next = self.fabric.advance_time(|network| {
@@ -926,7 +932,8 @@ impl Runner {
     }
 
     /// Runs a simulation with no implicit hosts. The orchestration future keeps running
-    /// even when every host has crashed.
+    /// even when every host has crashed. Threads using run handles must finish by the
+    /// end of task teardown, as in [Self::orchestrate_and_recover].
     ///
     /// ```
     /// use commonware_runtime::{Clock, deterministic::Runner};
@@ -950,6 +957,10 @@ impl Runner {
 
     /// Like [Self::orchestrate], with a checkpoint of every host and the network configuration.
     /// On recovery, [World::host] activates each saved host on demand.
+    ///
+    /// Join threads that use [World], [Host] or [Context] before the controller returns
+    /// or from a task destructor during teardown. A worker running [Host::crash] must
+    /// finish publishing its host's state before the runner collects the checkpoint.
     pub fn orchestrate_and_recover<F, Fut>(self, f: F) -> (Fut::Output, Checkpoint)
     where
         F: FnOnce(World) -> Fut,
@@ -1401,6 +1412,9 @@ fn build_storage(
 
 /// Coordinates hosts and the network independently of any application task.
 /// The world shares the hosts' clock, seeded random source and audit log.
+///
+/// Sampling randomness panics once teardown starts. Avoid drawing from the world
+/// in destructors, where a panic can mask the failure that ended the run.
 #[derive(Clone)]
 pub struct World {
     executor: Weak<Executor>,
@@ -1508,8 +1522,11 @@ impl Host {
     ///
     /// Aborts all tasks owned by the host, closes all of its listeners and active network
     /// connections, and settles its storage per its configured [`FaultConfig`]. Calling
-    /// `crash` on a crashing or already-crashed host is a no-op. A caller on another
-    /// thread waits for any active poll on this host to finish.
+    /// `crash` on a crashing or already-crashed host is a no-op.
+    ///
+    /// A crash on another thread revokes the host before waiting for an active task
+    /// poll to finish. During that poll, new I/O fails, `stopped()` resolves and
+    /// sampling randomness from the revoked context panics.
     ///
     /// # Panics
     ///
@@ -4075,6 +4092,45 @@ mod tests {
             blob.sync()
                 .await
                 .expect("sync should succeed with faults disabled");
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "storage reorder rate must be less than one")]
+    fn test_invalid_reorder_rate_at_startup() {
+        Config::default().with_storage_fault_config(FaultConfig {
+            reorder_rate: probability!(1.0),
+            ..Default::default()
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::rate(false)]
+    #[case::config(true)]
+    fn test_invalid_reorder_rate_on_live_and_retired_oracles(#[case] whole: bool) {
+        Runner::default().orchestrate(|world| async move {
+            // A rejected edit must leave the live policy intact.
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            let oracle = host.context().storage();
+            oracle.set_reorder_rate(probability!(0.25));
+            let install = || {
+                if whole {
+                    oracle.set_config(FaultConfig {
+                        reorder_rate: probability!(1.0),
+                        ..Default::default()
+                    });
+                } else {
+                    oracle.set_reorder_rate(probability!(1.0));
+                }
+            };
+            assert!(catch_unwind(AssertUnwindSafe(install)).is_err());
+            assert_eq!(oracle.config().reorder_rate, probability!(0.25));
+
+            // A retired oracle ignores all edits, including invalid ones.
+            let next = host.restart();
+            install();
+            assert_eq!(oracle.config().reorder_rate, probability!(0.25));
+            assert_eq!(next.storage().config().reorder_rate, probability!(0.25));
         });
     }
 

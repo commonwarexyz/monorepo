@@ -278,9 +278,20 @@ impl Config {
         Self::with_rates(probability!(0.0), probability!(0.0))
     }
 
+    #[track_caller]
+    pub(crate) const fn check_reorder_rate(rate: Probability) {
+        assert!(!rate.is_one(), "storage reorder rate must be less than one");
+    }
+
     /// Set the rate at which pending mutations are passed over, zero to apply them in call
     /// order. See [`Self::reorder_rate`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the rate is one, which would defer every mutation forever.
+    #[track_caller]
     pub const fn reorder(mut self, rate: Probability) -> Self {
+        Self::check_reorder_rate(rate);
         self.reorder_rate = rate;
         self
     }
@@ -299,7 +310,7 @@ impl Config {
         if rate.is_zero() {
             return None;
         }
-        assert!(!rate.is_one(), "storage reorder rate must be less than one");
+        Self::check_reorder_rate(rate);
         Some(rate)
     }
 }
@@ -4140,8 +4151,18 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "storage reorder rate must be less than one")]
-    fn test_reorder_rate_of_one_is_rejected() {
-        let h = Harness::new(Config::default().reorder(probability!(1.0)));
+    fn test_invalid_reorder_rate_in_builder() {
+        Config::default().reorder(probability!(1.0));
+    }
+
+    #[test]
+    #[should_panic(expected = "storage reorder rate must be less than one")]
+    fn test_invalid_reorder_rate_in_raw_config() {
+        // A struct literal can bypass the builder.
+        let h = Harness::new(Config {
+            reorder_rate: probability!(1.0),
+            ..Default::default()
+        });
         let (blob, _) = block_on(h.storage.open("partition", b"blob")).unwrap();
         let _ = block_on(blob.resize(1));
     }

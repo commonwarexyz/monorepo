@@ -323,36 +323,23 @@ struct Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        let mut wakers = Vec::new();
-        let pipe = {
-            // Once the reader is gone the pipe can never make progress.
-            let mut inner = self.fabric.inner.lock();
-            let pipe = inner.pipes.remove(&self.pipe_id);
-
+        let _retired = self.fabric.change(|inner, wakers| {
             // A cut already released its direction and discarded its scheduled work.
-            if let Some(pipe) = &pipe
-                && !pipe.failed
-            {
+            let pipe = inner.pipes.remove(&self.pipe_id)?;
+            if !pipe.failed {
                 let now = inner.now();
                 inner.end_direction(pipe.reservation);
                 inner
                     .scheduler
                     .cancel(now, &pipe.from, &pipe.to, self.pipe_id);
-                if let Some(waker) = pipe.send_waker.notification() {
-                    wakers.push(waker);
-                }
-                inner.drive(now, &mut wakers);
+                wakers.extend(pipe.send_waker.notification());
+                inner.drive(now, wakers);
             }
-            pipe
-        };
 
-        // Disarm the canceled read, but notify the writer before running
-        // the retired waker's destructor. Both callbacks can use the network.
-        let retired = pipe.and_then(|pipe| pipe.recv_waker.retire());
-        for waker in wakers {
-            waker.wake();
-        }
-        drop(retired);
+            // Disarm the canceled read but keep its waker alive until after dispatch.
+            let retired = pipe.recv_waker.retire();
+            Some((pipe, retired))
+        });
     }
 }
 
