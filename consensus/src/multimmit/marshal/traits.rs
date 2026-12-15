@@ -79,9 +79,9 @@ where
         Self::floor_at(self, at).await
     }
 
-    /// Delivery resumes after the durably acknowledged output, which an installed floor or an
-    /// acknowledgement advances. A marshal with no floor that acknowledged nothing has no
-    /// resume point. A floor at index zero is one: it is durable and excludes older floors.
+    /// Returns the global acknowledgement index, including outputs inherited
+    /// from previous segments. At zero, only a durable floor establishes a
+    /// resume point and excludes older floors.
     async fn resume_index(&self) -> Result<Option<OutputIndex>, Error> {
         let progress = self.progress().await?;
         let resumes = progress.floor.is_some() || progress.acknowledged.get() > 0;
