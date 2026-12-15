@@ -17,7 +17,7 @@ Commonware is a Rust workspace of high-performance distributed-systems primitive
 
 All public APIs need a stability annotation. Use `#[stability(LEVEL)]`, `stability_scope!`, or `stability_mod!`. For `#[macro_export]` macros, use the manual `cfg` form under `# Limitation` in the [`stability` docs](macros/src/lib.rs).
 
-- New code is `ALPHA` unless a maintainer asks for `WIP`. Repository builds include `WIP` by default; consumer builds omit it. If you override `RUSTDOCFLAGS`, include `--cfg commonware_stability_WIP` or rustdoc can omit `WIP` items without an error.
+- New code is `ALPHA` unless a maintainer asks for `WIP`. By default, repository builds include `WIP` and consumer builds omit it. If you override `RUSTDOCFLAGS`, include `--cfg commonware_stability_WIP` or rustdoc can omit `WIP` items without an error.
 - Below `BETA`, you may break APIs and wire or storage formats. Do not add compatibility shims. At `BETA` and above, wire and storage changes require a migration path.
 - Add codec conformance coverage for new encoded public types, and regenerate fixtures only for deliberate format changes.
 
@@ -36,7 +36,7 @@ just lint                         # workspace-wide lint, docs, and stability che
 just pre-pr                       # before opening a PR
 ```
 
-Avoid a workspace build or test unless the change needs it. For platform-specific runtime changes, also run the applicable io_uring checks on Linux. Run `just udeps` after dependency changes and `just test-no-std` after changes to crates with a `std` feature. Run each build in the `WASM` job of `.github/workflows/fast.yml` that uses a changed crate, directly or as a workspace dependency. For unsafe code, put `#[commonware_macros::test_group("miri")]` above every other test attribute on the test function or inline test module, and run `just miri -p <crate>` with the features that enable the code (see `.github/workflows/slow.yml` for `bcmalloc` and `parallel`).
+Avoid a workspace build or test unless the change needs it. For platform-specific runtime changes, also run the applicable io_uring checks on Linux. Run `just udeps` after dependency changes and `just test-no-std` after changes to crates with a `std` feature. Run each build in the `WASM` job of `.github/workflows/fast.yml` that uses a changed crate, directly or as a workspace dependency. For unsafe code, put `#[commonware_macros::test_group("miri")]` above all other test attributes on its test function or inline test module. Run `just miri -p <crate>` with the features that enable the code. For `bcmalloc` and `parallel`, use the Miri commands in `.github/workflows/slow.yml`.
 
 Async protocol tests must use the deterministic runtime. Use `commonware_utils::test_rng()` or `TestRng::new(seed)` rather than entropy-backed RNGs. Test recovery and malicious-input paths where they apply.
 
@@ -45,9 +45,9 @@ Async protocol tests must use the deterministic runtime. Use `commonware_utils::
 - Keep `mod.rs` minimal, use `cfg_if!` for platform-specific implementations, and put imports at module scope.
 - Use `thiserror` for error types.
 - Label runtime actors with `context.child(...)`. Use `context.shared(true).spawn(...)` for short blocking work and `context.dedicated().spawn(...)` for long-lived blocking work.
-- Per-peer gauges report current state: remove a peer's entry when that state ends (when a peer leaves the tracked set, disconnects, or is unblocked). Per-peer counters record history and keep their entries.
+- Remove a peer's gauge entry when the state it tracks ends (when the peer leaves the tracked set, disconnects, or is unblocked). Keep per-peer counter entries because they record history.
 - When diagnosing a bug, add a failing test before claiming the cause.
-- Storage handles and runtime buffer writers take `self` on async mutations and return it on success unless the operation ends the receiver's lifetime, so an error or a dropped future destroys it. A method may borrow when both errors and cancellation leave the receiver unchanged or permanently failed; synchronous non-I/O methods borrow. A failed database mutation is fatal: discard that database instance and do not report inconsistent state on it as a defect.
+- Storage handles and runtime buffer writers take `self` on async mutations. They return it on success unless the operation closes the handle. An error or cancellation drops the owned handle. Borrow only if errors and cancellation leave the receiver unchanged or permanently failed. Synchronous methods that perform no I/O borrow. If a database mutation fails, discard that database instance. Do not report inconsistent state on that instance as a defect.
 
 ## Task-specific guides
 

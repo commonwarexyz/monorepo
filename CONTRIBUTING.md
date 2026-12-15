@@ -57,15 +57,15 @@ For component-specific test and conformance guidance, see:
 
 ## Toolchain policy
 
-- Floating `stable`: builds and tests must pass before merging.
-- Pinned MSRV: builds must pass before merging (except `commonware-allocator/bcmalloc-allocator-api`); `Cargo.toml` sets `rust-version`.
-- Floating `nightly` builds: informational; report and investigate failures.
-- Pinned nightly tooling: Miri, unused-dependency checks, unmarked-public-API checks, coverage, and fuzzing use the pinned `nightly` toolchain; Dylint uses its own compiler pin.
-- Clippy and `rustfmt`: pinned to avoid lint and formatting churn.
+- Builds and tests must pass on the latest stable Rust before merge.
+- Builds must pass on the minimum supported Rust version (MSRV) in `Cargo.toml`. CI skips `commonware-allocator/bcmalloc-allocator-api` on the MSRV.
+- Report and investigate failures on the latest nightly. They do not block merges.
+- Miri, unused dependency checks, the unmarked-public-API scan, coverage, and fuzzing use a pinned nightly. Dylint uses a separate compiler pin.
+- The repository pins Clippy and `rustfmt` to avoid unexpected lint and formatting changes.
 
 Floating `stable` and `nightly` builds test new Rust releases as they ship to catch compatibility regressions early.
 
-The lint and nightly-tool `just` recipes and CI read all tooling pins from [`.github/toolchains.toml`](.github/toolchains.toml). [`.github/dylints/rust-toolchain`](.github/dylints/rust-toolchain) symlinks to that file so rustup discovers Dylint's compiler automatically. Set `NIGHTLY_VERSION` to override the tooling nightly, or to an empty value to use `cargo` from `PATH`.
+By default, `just` recipes and CI read the Rust toolchain pins for Clippy, `rustfmt`, nightly tools, and Dylint from [`.github/toolchains.toml`](.github/toolchains.toml). [`.github/dylints/rust-toolchain`](.github/dylints/rust-toolchain) symlinks to that file so rustup discovers Dylint's compiler automatically. Set `NIGHTLY_VERSION` to override the tooling nightly, or to an empty value to use `cargo` from `PATH`.
 
 Without rustup (for example, Nix), set `COMMONWARE_NO_RUSTUP=1` to use tools from `PATH` without toolchain selectors or installs. `RUSTFMT` can select a standalone formatter. Match the documented pins when running checks for CI, including Dylint's compiler.
 
