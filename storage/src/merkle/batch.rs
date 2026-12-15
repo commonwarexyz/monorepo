@@ -484,13 +484,34 @@ fn build_range<F: Family, D: Digest, Item: Write>(
     }
     let mut node_out = leaves.finish(hasher, nodes, first_pos);
 
-    // Phase 2: hash internal nodes bottom-up by height via `Hasher::node_digest_many`.
-    // Every child of a node at `height` lies at `height - 1` and was already populated above.
+    // Phase 2: hash internal nodes bottom-up by height, in groups via `Hasher::node_digest_many`
+    // when the hasher has a node layout and in pairs read straight from `nodes` otherwise. Every
+    // child of a node at `height` lies at `height - 1` and was already populated above.
     let max_level_len = local_levels.iter().map(Vec::len).max().unwrap_or(0);
     if max_level_len == 0 {
         return unhashed;
     }
-    let chunk_len = node_layout.map_or(STACK_NODES, |layout| layout.width.get());
+    let Some(layout) = node_layout else {
+        for (h, level) in local_levels.iter().enumerate() {
+            let height = h as u32;
+            let (pairs, rem) = level.as_chunks::<2>();
+            for &[a, b] in pairs {
+                let ((al, ar), (bl, br)) = (F::children(a, height), F::children(b, height));
+                let (da, db) = hasher.node_digest_pair([
+                    (a, &nodes[index(al)], &nodes[index(ar)]),
+                    (b, &nodes[index(bl)], &nodes[index(br)]),
+                ]);
+                nodes[index(a)] = da;
+                nodes[index(b)] = db;
+            }
+            if let [a] = rem {
+                let (l, r) = F::children(*a, height);
+                nodes[index(*a)] = hasher.node_digest(*a, &nodes[index(l)], &nodes[index(r)]);
+            }
+        }
+        return unhashed;
+    };
+    let chunk_len = layout.width.get();
     let scratch_len = chunk_len.min(max_level_len);
     let mut stack_req = [(Position::new(0), D::EMPTY, D::EMPTY); STACK_NODES];
     let mut heap_req;
