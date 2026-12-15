@@ -17,6 +17,7 @@ use futures::{
 use rand::Rng as _;
 use rstest::rstest;
 use std::{
+    cell::Cell,
     collections::HashSet,
     future::{Future as _, poll_fn},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
@@ -1543,11 +1544,18 @@ impl ArcWake for PauseWake {
 }
 
 thread_local! {
-    static AFTER_PUBLISH: std::cell::Cell<Option<Arc<PauseWake>>> = const { std::cell::Cell::new(None) };
+    static AFTER_PUBLISH: Cell<Option<Arc<PauseWake>>> = const { Cell::new(None) };
+    static AFTER_CLAIM: Cell<Option<Arc<PauseWake>>> = const { Cell::new(None) };
 }
 
 pub(super) fn after_publish() {
     if let Some(pause) = AFTER_PUBLISH.take() {
+        PauseWake::wake_by_ref(&pause);
+    }
+}
+
+pub(super) fn after_claim() {
+    if let Some(pause) = AFTER_CLAIM.take() {
         PauseWake::wake_by_ref(&pause);
     }
 }
@@ -1582,9 +1590,10 @@ async fn park_reader(
 }
 
 #[rstest]
-#[case::direct(false)]
-#[case::grouped(true)]
-fn test_worker_publishes_one_byte_before_dispatch(#[case] grouped: bool) {
+#[case::direct(false, false)]
+#[case::grouped_before_claim(true, false)]
+#[case::grouped_after_claim(true, true)]
+fn test_worker_socket_wake(#[case] grouped: bool, #[case] after_claim: bool) {
     let config = DeterministicConfig::default().with_read_write_timeout(None);
     DeterministicRunner::new(config).simulate(|world| async move {
         // With no read deadline, the byte is the only event that can resume the reader.
@@ -1594,30 +1603,46 @@ fn test_worker_publishes_one_byte_before_dispatch(#[case] grouped: bool) {
         let mut listener = b.bind(addr).await.unwrap();
         let (mut tx, _) = a.dial(addr).await.unwrap();
         let (_, _, rx) = listener.accept().await.unwrap();
-        let reader = park_reader(b.child("reader"), rx, 1, grouped).await;
+        let mut reader = park_reader(b.child("reader"), rx, 1, grouped).await;
 
-        // Suspend the worker immediately after it releases the fabric lock.
+        // Pause on either side of the handoff for a grouped read.
         //
-        // worker     deliver byte -> unlock ..........................> dispatch
-        // executor                         read byte -> release worker
+        // before claim    publish -> pause -> executor wakes reader
+        // after claim     publish -> claim -> pause -> timer fires -> worker wakes reader
         let (entered, entering) = std::sync::mpsc::channel();
         let pause = Arc::new(PauseWake(entered, std::sync::Barrier::new(2)));
         let gate = pause.clone();
         let worker = std::thread::spawn(move || {
-            AFTER_PUBLISH.set(Some(gate));
+            let point = if after_claim {
+                &AFTER_CLAIM
+            } else {
+                &AFTER_PUBLISH
+            };
+            point.set(Some(gate));
             tx.send(b"x").now_or_never().unwrap().unwrap();
+            tx
         });
         entering.recv().unwrap();
 
-        // Release the worker even if the clock jumps straight to the watchdog.
+        // Keep the writer open so EOF cannot provide a second wake.
         let result = select! {
-            result = reader => Some(result.unwrap()),
+            result = &mut reader => Some(result.unwrap()),
             _ = world.sleep(Duration::from_millis(10)) => None,
         };
         pause.1.wait();
-        worker.join().unwrap();
-        let data = result.expect("clock skipped a readable socket").unwrap();
-        assert_eq!(data.coalesce(), b"x");
+        let _tx = worker.join().unwrap();
+
+        // A claimed callback must wake the reader when the worker resumes.
+        let data = if after_claim {
+            assert!(
+                result.is_none(),
+                "reader ran before the worker dispatched its callback"
+            );
+            reader.await.unwrap()
+        } else {
+            result.expect("clock skipped a readable socket")
+        };
+        assert_eq!(data.unwrap().coalesce(), b"x");
     });
 }
 
