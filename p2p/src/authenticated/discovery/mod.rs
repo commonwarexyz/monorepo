@@ -700,7 +700,7 @@ impl<N: Clone> HasIdentity for Sake<N> {
     type Identity = Identity<N>;
 
     fn identity(&self) -> &Self::Identity {
-        Sake::identity(self)
+        Self::identity(self)
     }
 }
 
