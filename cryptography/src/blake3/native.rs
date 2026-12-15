@@ -132,9 +132,11 @@ impl Hasher for Blake3 {
             .iter()
             .try_fold(0usize, |len, part| len.checked_add(part.len()))
         {
-            Some(len) if len >= min_split_len => {
-                hash_subtrees(parts, len, min_subtree_len, max_subtree_len, strategy)
-            }
+            Some(len) if len >= min_split_len => strategy.run(
+                len,
+                || Self::hash(parts),
+                || hash_subtrees(parts, len, min_subtree_len, max_subtree_len, strategy),
+            ),
             _ => Self::hash(parts),
         }
     }

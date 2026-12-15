@@ -532,6 +532,11 @@ commonware_macros::stability_scope!(ALPHA {
         }
 
         /// Absorbs input into the hasher.
+        ///
+        /// # Panics
+        ///
+        /// At a nonzero [input offset](hazmat::HasherExt::set_input_offset), panics if the
+        /// total input exceeds the largest power of two that divides the byte offset.
         pub fn update(&mut self, mut input: &[u8]) -> &mut Self {
             if self.initial_chunk_counter != 0 {
                 let max_len = (CHUNK_LEN as u64)
@@ -740,7 +745,7 @@ commonware_macros::stability_scope!(ALPHA {
         pub type ChainingValue = [u8; OUT_LEN];
 
         /// Hashing mode for subtree merging.
-        #[derive(Clone, Copy, Debug)]
+        #[derive(Clone, Copy)]
         pub enum Mode<'a> {
             /// Standard unkeyed BLAKE3 hashing.
             Hash,
@@ -748,6 +753,16 @@ commonware_macros::stability_scope!(ALPHA {
             KeyedHash(&'a [u8; KEY_LEN]),
             /// Key derivation from a context string.
             DeriveKeyContext(&'a str),
+        }
+
+        impl fmt::Debug for Mode<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(match self {
+                    Self::Hash => "Hash",
+                    Self::KeyedHash(_) => "KeyedHash",
+                    Self::DeriveKeyContext(_) => "DeriveKeyContext",
+                })
+            }
         }
 
         impl Mode<'_> {
@@ -776,6 +791,10 @@ commonware_macros::stability_scope!(ALPHA {
             fn set_input_offset(&mut self, input_offset: u64) -> &mut Self;
 
             /// Finalizes this subtree as a non-root chaining value.
+            ///
+            /// # Panics
+            ///
+            /// Panics if the subtree is empty. Only the root can represent an empty message.
             fn finalize_non_root(&self) -> ChainingValue;
         }
 
@@ -798,6 +817,7 @@ commonware_macros::stability_scope!(ALPHA {
             }
 
             fn finalize_non_root(&self) -> ChainingValue {
+                assert_ne!(self.count(), 0, "non-root subtree must contain input");
                 self.final_output().chaining_value()
             }
         }
@@ -807,13 +827,16 @@ commonware_macros::stability_scope!(ALPHA {
         ///
         /// # Panics
         ///
-        /// Panics if `input_offset` is not a multiple of [CHUNK_LEN].
+        /// Panics if `input` is empty or `input_offset` is not a multiple of [CHUNK_LEN].
+        /// At a nonzero offset, the input length must also fit within the largest power
+        /// of two that divides the byte offset.
         #[inline]
         pub fn hash_subtree_non_root(
             input: &[u8],
             input_offset: u64,
             mode: Mode<'_>,
         ) -> ChainingValue {
+            assert!(!input.is_empty(), "non-root subtree must contain input");
             assert_eq!(
                 input_offset % (CHUNK_LEN as u64),
                 0,
@@ -965,6 +988,24 @@ commonware_macros::stability_scope!(ALPHA {
                     assert_eq!(our_buf, ref_buf, "xof len={len} pos={pos}");
                 }
             }
+        }
+
+        #[test]
+        fn hazmat_mode_debug_hides_key() {
+            let key = [0xa5; KEY_LEN];
+            assert_eq!(format!("{:?}", Mode::KeyedHash(&key)), "KeyedHash");
+        }
+
+        #[test]
+        #[should_panic(expected = "non-root subtree must contain input")]
+        fn hazmat_finalize_rejects_empty_subtree() {
+            let _ = Hasher::new().finalize_non_root();
+        }
+
+        #[test]
+        #[should_panic(expected = "non-root subtree must contain input")]
+        fn hazmat_hash_rejects_empty_subtree() {
+            let _ = hash_subtree_non_root(&[], CHUNK_LEN as u64, Mode::Hash);
         }
 
         #[test]
