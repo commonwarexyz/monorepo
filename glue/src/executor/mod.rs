@@ -68,15 +68,17 @@
 //!
 //! # Multimmit committee changes
 //!
-//! Open a separate executor partition for the successor with [`Start::Checkpoint`].
+//! Open a separate executor partition for the successor. Use [`Start::Genesis`]
+//! for a height-zero pin and [`Start::Checkpoint`] for a later base.
 //! Use [`Checkpoints::successor`] with the selected epoch checkpoint on every
 //! restart. It keeps the global schedule and skips positions in the old segment.
 //!
-//! After marshal persists the selection, [`Pin::seed`](crate::checkpoint::Pin::seed)
-//! can start state sync from the retained prefix. Replay the remaining inputs
-//! in order, including any payment tail. Acknowledge the boundary after the
-//! consumer applies them. Keep serving the pin and replay data until the
-//! successor can meet the same recovery obligations despite faults.
+//! After marshal persists the selection, call [`Executor::start_replay`] and
+//! [`Pin::seed`](crate::checkpoint::Pin::seed). Replay the remaining inputs
+//! in order, including any payment tail. Wait for the executor to acknowledge
+//! those inputs before acknowledging the boundary. Activate the successor,
+//! open its marshal and attach it to the executor. Keep serving the pin and
+//! replay data until the successor can meet the same obligations despite faults.
 //!
 //! # State Sync
 //!

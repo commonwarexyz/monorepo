@@ -44,7 +44,7 @@ use std::{
     hash::Hash,
     mem,
     num::NonZeroUsize,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use tracing::{debug, error, warn};
 
@@ -210,9 +210,8 @@ where
 {
     context: ContextCell<E>,
     execute: X,
-    /// The engine's marshal, which delivers the inputs and is pruned behind the consumer, once
-    /// the executor starts.
-    marshal: Option<L>,
+    /// The live marshal can start after the successor replays the predecessor's inputs.
+    marshal: Arc<OnceLock<L>>,
     consumer: R,
     store: Store<E, T, X::Block>,
     /// Inputs from the engine's marshal, until it drops every [`Inbox`].
@@ -356,7 +355,7 @@ where
         let mut executor = Self {
             context: ContextCell::new(context),
             execute,
-            marshal: None,
+            marshal: Arc::default(),
             consumer,
             store,
             inbox: Some(inbox),
@@ -397,8 +396,29 @@ where
             self.chain.ack_window(),
             "marshal's acknowledgement window is not the configured one"
         );
-        self.marshal = Some(marshal);
+        self.marshal.get_or_init(|| marshal);
         spawn_cell!(self.context, self.run())
+    }
+
+    /// Starts replay before the successor marshal can open. After the executor
+    /// acknowledges the last boundary input, activate the successor and pass its
+    /// marshal to the returned function. Pruning waits for attachment.
+    ///
+    /// # Panics
+    ///
+    /// Attaching a marshal with a different acknowledgement window panics.
+    pub fn start_replay(mut self) -> (Handle<Result<(), Halt>>, impl FnOnce(L)) {
+        let window = self.chain.ack_window();
+        let ledger = Arc::clone(&self.marshal);
+        let attach = move |marshal: L| {
+            assert_eq!(
+                marshal.ack_window(),
+                window,
+                "marshal acknowledgement window mismatch"
+            );
+            ledger.get_or_init(|| marshal);
+        };
+        (spawn_cell!(self.context, self.run()), attach)
     }
 
     async fn run(mut self) -> Result<(), Halt> {
@@ -1092,12 +1112,11 @@ where
         if below <= self.pruned {
             return;
         }
+        let Some(marshal) = self.marshal.get().cloned() else {
+            return;
+        };
         self.pruned = below;
         self.store.prune(below).await;
-        let marshal = self
-            .marshal
-            .clone()
-            .expect("a running executor has a marshal");
         self.context.child("prune").spawn(move |_| async move {
             if let Err(error) = marshal.prune(OutputIndex::new(below.get())).await {
                 warn!(%error, %below, "marshal did not prune");

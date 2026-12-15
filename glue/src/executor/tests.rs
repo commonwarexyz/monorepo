@@ -504,14 +504,15 @@ impl Parts {
         &self,
         context: &deterministic::Context,
     ) -> (Handle<Result<(), Halt>>, TestInbox, TestMailbox) {
-        self.start_in(context, Epoch::zero()).await
+        let (executor, inbox, chain) = self.init_in(context, Epoch::zero()).await;
+        (executor.start(self.marshal.clone()), inbox, chain)
     }
 
-    async fn start_in(
+    async fn init_in(
         &self,
         context: &deterministic::Context,
         epoch: Epoch,
-    ) -> (Handle<Result<(), Halt>>, TestInbox, TestMailbox) {
+    ) -> (TestExecutor, TestInbox, TestMailbox) {
         let config = Config {
             execute: self.adder.clone(),
             consumer: self.consumer.clone(),
@@ -534,9 +535,7 @@ impl Parts {
             mailbox_size: NZUsize!(16),
             strategy: Sequential,
         };
-        let (executor, inbox, mailbox) =
-            TestExecutor::init::<Report>(context.child("executor"), config).await;
-        (executor.start(self.marshal.clone()), inbox, mailbox)
+        TestExecutor::init::<Report>(context.child("executor"), config).await
     }
 }
 

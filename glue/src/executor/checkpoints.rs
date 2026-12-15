@@ -261,6 +261,8 @@ impl<E: Context, B: Block + Codec> Pin<E, B> {
     /// certificate from the pin until replacement custody is durable. Only a
     /// certificate from the new committee can enter its live checkpoint store.
     ///
+    /// For a height-zero pin, start from [super::Start::Genesis]. The local
+    /// genesis must match the pin. Other pins require [super::Start::Checkpoint].
     /// Returns whether the executor has recorded or applied at least this base.
     pub async fn seed(
         &self,
@@ -276,6 +278,12 @@ impl<E: Context, B: Block + Codec> Pin<E, B> {
         }
         let (block, _) = self.get().expect("custody requires a pinned block");
         let height = block.height();
+        if height.is_zero() {
+            return chain
+                .block_at(height)
+                .await
+                .is_some_and(|local| local.digest() == block.digest());
+        }
         chain
             .sync_to(Digested::precomputed(block.clone(), block.digest()))
             .await;
