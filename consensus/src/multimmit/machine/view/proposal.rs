@@ -471,13 +471,12 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         let Some((_, record)) = records.first() else {
             return Ok(None);
         };
-        // This node votes directly only when it holds exactly one proposal for the view. Proposals
-        // are ordered by observation, and verification may complete out of order, so a proposal
-        // still awaiting verification could turn out to be an equivocation: wait for it.
+        // Wait for claims that could precede or tie this proposal. Later unverified
+        // claims must not let a peer defer a direct vote until timeout.
         if self
             .claims
             .first_cohort(Claim::new(view, ClaimKind::Proposal))
-            .is_some()
+            .is_some_and(|pending| pending <= record.observation.cohort())
         {
             return Ok(None);
         }
