@@ -223,6 +223,7 @@ impl MarshalFixture {
         let (_, handle) = *guards;
         handle.abort();
         let _ = handle.await;
+        self.mailbox.reader_stopped().await;
     }
 }
 

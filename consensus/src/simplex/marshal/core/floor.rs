@@ -176,6 +176,10 @@ pub(super) fn retained_from<E: Epocher>(
 /// Dropping the pending floor aborts its buffer waiter, if one exists.
 struct Pending<S: Verifier, C: Digest> {
     finalization: Finalization<S, C>,
+    /// Count this request and all floors it replaced. The actor reports the total to
+    /// the reader task once this floor is applied or
+    /// discarded, so lookups by height keep going through the actor while it waits.
+    requests: u64,
     _aborter: Option<Aborter>,
 }
 
@@ -293,32 +297,45 @@ impl<S: Verifier, C: Digest> State<S, C> {
         self.pending.as_ref().map(|pending| &pending.finalization)
     }
 
-    /// Drops the pending floor and aborts any buffer waiter it holds.
-    pub(super) fn clear_pending(&mut self) {
-        self.pending = None;
+    /// Takes the pending floor if `cutoff` covers its round, which aborts any buffer waiter it
+    /// holds. Returns the number of floor requests it stood for.
+    #[must_use]
+    pub(super) fn take_covered(&mut self, cutoff: Cutoff) -> Option<u64> {
+        self.pending
+            .take_if(|pending| cutoff.covers(pending.finalization.round()))
+            .map(|pending| pending.requests)
     }
 
     /// Records a verified floor finalization whose block anchor still needs to arrive.
+    /// `requests` is the number of floor requests it stands for.
     ///
     /// Taking or replacing the pending floor drops `aborter`, which aborts its
-    /// buffer waiter.
+    /// buffer waiter. A floor that replaces the pending one also stands for its requests.
     pub(super) fn set_pending(
         &mut self,
         finalization: Finalization<S, C>,
+        mut requests: u64,
         aborter: Option<Aborter>,
     ) {
+        if let Some(replaced) = self.pending.take() {
+            requests = requests
+                .checked_add(replaced.requests)
+                .expect("floor requests must fit a u64");
+        }
         self.pending = Some(Pending {
             finalization,
+            requests,
             _aborter: aborter,
         });
     }
 
-    /// Takes the pending floor if `commitment` is its payload.
+    /// Takes the pending floor if `commitment` is its payload, with the number of floor
+    /// requests the caller reports once the floor is applied.
     #[must_use]
-    pub(super) fn take_matching(&mut self, commitment: C) -> Option<Finalization<S, C>> {
+    pub(super) fn take_matching(&mut self, commitment: C) -> Option<(Finalization<S, C>, u64)> {
         self.pending
             .take_if(|pending| pending.finalization.proposal.payload == commitment)
-            .map(|pending| pending.finalization)
+            .map(|pending| (pending.finalization, pending.requests))
     }
 
     /// Returns true when the resolver request is above all processed floors.
@@ -395,14 +412,23 @@ impl FetchAdmission {
 mod tests {
     use super::*;
     use crate::{
-        simplex::{marshal::resolver::handler::Finalized, scheme::ed25519 as simplex_ed25519},
+        simplex::{
+            marshal::{
+                mocks::harness::{StandardHarness, TestHarness as _},
+                resolver::handler::Finalized,
+            },
+            scheme::ed25519 as simplex_ed25519,
+            types::Proposal,
+        },
         types::{EpochInfo, FixedEpocher, View},
     };
     use commonware_actor::Feedback;
-    use commonware_cryptography::{Signer as _, ed25519 as crypto_ed25519, sha256::Sha256};
+    use commonware_cryptography::{
+        Signer as _, certificate::mocks::Fixture, ed25519 as crypto_ed25519, sha256::Sha256,
+    };
     use commonware_math::algebra::Random as _;
     use commonware_resolver::Fetch;
-    use commonware_utils::{NZU64, Widen, sync::Mutex};
+    use commonware_utils::{NZU64, Widen, sync::Mutex, test_rng};
     use rstest::rstest;
     use std::sync::Arc;
 
@@ -746,6 +772,40 @@ mod tests {
             ),
             round(5),
         )
+    }
+
+    /// Returns a finalization of the block with digest `view` in view `view`.
+    fn finalization(view: u8) -> Finalization<TestScheme, TestDigest> {
+        let Fixture { schemes, .. } = simplex_ed25519::fixture(&mut test_rng(), b"floor", 4);
+        let proposal = Proposal::new(
+            round(u64::from(view)),
+            View::new(u64::from(view) - 1),
+            digest(view),
+        );
+        StandardHarness::make_finalization(proposal, &schemes, 3)
+    }
+
+    #[test]
+    fn pending_floor_sums_the_requests_it_stands_for() {
+        let mut floor = floor();
+
+        // A floor waits and a newer one, which stands for two requests, replaces it. The newer
+        // floor stands for all three when it is taken to be applied.
+        floor.set_pending(finalization(6), 1, None);
+        floor.set_pending(finalization(7), 2, None);
+        let (taken, requests) = floor
+            .take_matching(digest(7))
+            .expect("the newer floor must be pending");
+        assert_eq!(taken.round(), round(7));
+        assert_eq!(requests, 3);
+
+        // A floor stays pending until a cutoff covers its round. It then returns the requests
+        // it stands for.
+        floor.set_pending(finalization(8), 2, None);
+        assert_eq!(floor.take_covered(Cutoff::Round(round(7))), None);
+        assert!(floor.pending().is_some());
+        assert_eq!(floor.take_covered(Cutoff::Round(round(8))), Some(2));
+        assert!(floor.pending().is_none());
     }
 
     #[test]

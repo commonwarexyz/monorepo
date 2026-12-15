@@ -1367,6 +1367,9 @@ mod tests {
                 StandardHarness::report_finalization(&mut mailbox, finalization.clone()).await;
                 assert!(mailbox.get_finalization(Height::new(2)).await.is_some());
             }
+
+            // The actor answers this request after it handled every report
+            let _ = mailbox.get_processed().await;
             assert_eq!(
                 sync_metrics(context.encode()),
                 before,
@@ -8036,7 +8039,7 @@ mod tests {
                     round: None,
                 },
             );
-            let _ = mailbox.get_block(Height::new(15)).await;
+            let _ = mailbox.get_processed().await;
             assert_eq!(
                 resolver.fetches().len(),
                 fetches_after_floor,
@@ -8122,7 +8125,7 @@ mod tests {
                     round: None,
                 },
             );
-            let _ = mailbox.get_block(Height::new(5)).await;
+            let _ = mailbox.get_processed().await;
             assert_eq!(
                 resolver.fetches().len(),
                 fetches_after_floor,
@@ -12400,7 +12403,8 @@ mod tests {
             for _ in 0..2 {
                 StandardHarness::report_finalization(&mut mailbox, finalization.clone()).await;
 
-                // A served read proves the preceding finalization arm has run
+                // The actor answers this request after the finalization arm has run
+                let _ = mailbox.get_processed().await;
                 let archived = mailbox.get_block(Height::new(1)).await.unwrap();
                 assert_eq!(archived.digest(), block.digest());
                 handed.push(
@@ -12505,7 +12509,8 @@ mod tests {
                 );
                 StandardHarness::report_finalization(&mut mailbox, finalization).await;
 
-                // A served read proves the preceding finalization arm has run
+                // The actor answers this request after the finalization arm has run
+                let _ = mailbox.get_processed().await;
                 assert!(mailbox.get_block(height).await.is_some());
                 handed.push(
                     buffer
@@ -12621,8 +12626,9 @@ mod tests {
             // The block is already in flight, so another finalization needs no retained copy
             StandardHarness::report_finalization(&mut mailbox, finalization).await;
 
-            // Mailbox messages are FIFO, so a served read proves the
-            // finalization arm has run.
+            // The actor handles its mailbox in order, so it answers this
+            // request after the finalization arm has run.
+            let _ = mailbox.get_processed().await;
             assert!(
                 mailbox.get_block(Height::new(1)).await.is_some(),
                 "finalized block must be stored"

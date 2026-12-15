@@ -1,7 +1,7 @@
 use crate::{
     Heightable,
     simplex::{
-        marshal::store::{Blocks, Certificates},
+        marshal::store::{BlockReader, Blocks, CertificateReader, Certificates},
         types::Finalization,
     },
     types::Height,
@@ -9,11 +9,12 @@ use crate::{
 use commonware_cryptography::Digestible;
 use commonware_runtime::{Clock as _, Handle, deterministic};
 use commonware_storage::archive::Identifier;
-use commonware_utils::sync::Mutex;
+use commonware_utils::{channel::oneshot, sync::Mutex};
 use std::{
+    error::Error,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -53,6 +54,11 @@ impl<T: Blocks> Recording<T> {
 impl<T: Blocks> Blocks for Recording<T> {
     type Block = T::Block;
     type Error = T::Error;
+    type Reader = T::Reader;
+
+    fn reader(&self) -> Self::Reader {
+        self.inner.reader()
+    }
 
     async fn put(
         mut self,
@@ -134,6 +140,11 @@ impl<T: Certificates> Certificates for WithheldSync<T> {
     type Commitment = T::Commitment;
     type Verifier = T::Verifier;
     type Error = T::Error;
+    type Reader = T::Reader;
+
+    fn reader(&self) -> Self::Reader {
+        self.inner.reader()
+    }
 
     async fn put(
         mut self,
@@ -201,6 +212,11 @@ pub(crate) struct PacedStore<T> {
 impl<T: Blocks> Blocks for PacedStore<T> {
     type Block = T::Block;
     type Error = T::Error;
+    type Reader = T::Reader;
+
+    fn reader(&self) -> Self::Reader {
+        self.inner.reader()
+    }
 
     async fn put(
         mut self,
@@ -260,6 +276,11 @@ impl<T: Certificates> Certificates for PacedStore<T> {
     type Commitment = T::Commitment;
     type Verifier = T::Verifier;
     type Error = T::Error;
+    type Reader = T::Reader;
+
+    fn reader(&self) -> Self::Reader {
+        self.inner.reader()
+    }
 
     async fn put(
         mut self,
@@ -302,6 +323,276 @@ impl<T: Certificates> Certificates for PacedStore<T> {
     }
 
     async fn prune(mut self, min: Height) -> Result<Self, Self::Error> {
+        self.inner = self.inner.prune(min).await?;
+        Ok(self)
+    }
+
+    fn last_index(&self) -> Option<Height> {
+        self.inner.last_index()
+    }
+
+    fn ranges_from(&self, from: Height) -> impl Iterator<Item = (Height, Height)> {
+        self.inner.ranges_from(from)
+    }
+}
+
+/// Holds its callers while closed, so a test can act while a store call is in flight.
+#[derive(Clone, Default)]
+pub(crate) struct Gate(Arc<Mutex<GateState>>);
+
+#[derive(Default)]
+struct GateState {
+    closed: bool,
+    held: Vec<oneshot::Sender<()>>,
+}
+
+impl Gate {
+    /// Holds every later caller until the gate opens.
+    pub(crate) fn close(&self) {
+        self.0.lock().closed = true;
+    }
+
+    /// Releases the held callers and lets later ones pass.
+    pub(crate) fn open(&self) {
+        let mut state = self.0.lock();
+        state.closed = false;
+        for held in state.held.drain(..) {
+            let _ = held.send(());
+        }
+    }
+
+    /// Returns the number of callers that arrived at the closed gate since it last opened. A
+    /// caller that was cancelled while it waited is still counted.
+    pub(crate) fn held(&self) -> usize {
+        self.0.lock().held.len()
+    }
+
+    /// Waits while the gate is closed.
+    async fn pass(&self) {
+        let released = {
+            let mut state = self.0.lock();
+            if !state.closed {
+                return;
+            }
+            let (held, released) = oneshot::channel();
+            state.held.push(held);
+            released
+        };
+        let _ = released.await;
+    }
+}
+
+/// The handles a test keeps to steer a [`Held`] store and its readers.
+#[derive(Clone, Default)]
+pub(crate) struct Controls {
+    /// Holds `sync` and `start_sync` before they reach the store.
+    pub(crate) sync: Gate,
+    /// Holds `prune` before it reaches the store.
+    pub(crate) prune: Gate,
+    /// Holds every reader `get` before it reaches the store's reader.
+    pub(crate) read: Gate,
+    /// Holds the actor's block lookup before it reaches the archive.
+    pub(crate) block_lookup: Gate,
+    /// Fails the next reader `get`.
+    pub(crate) fail_read: Arc<AtomicBool>,
+    /// Counts the reader `get` calls.
+    pub(crate) reads: Arc<AtomicUsize>,
+    /// Counts the readers that are alive.
+    pub(crate) readers: Arc<AtomicUsize>,
+}
+
+/// A finalized-store wrapper a test steers through its [`Controls`]. A test can hold the
+/// store's syncs, its prunes and the actor's block lookups, hold the reads of its readers,
+/// fail the next reader read, and count the reader reads and the readers that are alive.
+pub(crate) struct Held<T> {
+    inner: T,
+    controls: Controls,
+}
+
+impl<T> Held<T> {
+    /// Wraps the store with every gate open.
+    pub(crate) fn new(inner: T) -> Self {
+        Self {
+            inner,
+            controls: Controls::default(),
+        }
+    }
+
+    /// Returns the handles that steer this store and its readers.
+    pub(crate) fn controls(&self) -> Controls {
+        self.controls.clone()
+    }
+}
+
+/// The error of a [`HeldReader`] read.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ReadError<E: Error> {
+    #[error("injected read failure")]
+    Injected,
+    #[error(transparent)]
+    Store(E),
+}
+
+/// Reads through a [`Held`] store's reader under its [`Controls`].
+pub(crate) struct HeldReader<R> {
+    inner: R,
+    controls: Controls,
+}
+
+impl<R> HeldReader<R> {
+    fn new(inner: R, controls: Controls) -> Self {
+        controls.readers.fetch_add(1, Ordering::AcqRel);
+        Self { inner, controls }
+    }
+
+    /// Takes the injected failure, if one is armed.
+    fn fail<E: Error>(&self) -> Result<(), ReadError<E>> {
+        if self.controls.fail_read.swap(false, Ordering::AcqRel) {
+            return Err(ReadError::Injected);
+        }
+        Ok(())
+    }
+}
+
+impl<R> Drop for HeldReader<R> {
+    fn drop(&mut self) {
+        self.controls.readers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl<R: CertificateReader> CertificateReader for HeldReader<R> {
+    type Commitment = R::Commitment;
+    type Verifier = R::Verifier;
+    type Error = ReadError<R::Error>;
+
+    async fn get(
+        &self,
+        height: Height,
+    ) -> Result<Option<Finalization<Self::Verifier, Self::Commitment>>, Self::Error> {
+        self.controls.reads.fetch_add(1, Ordering::AcqRel);
+        self.controls.read.pass().await;
+        self.fail()?;
+        self.inner.get(height).await.map_err(ReadError::Store)
+    }
+}
+
+impl<R: BlockReader> BlockReader for HeldReader<R> {
+    type Block = R::Block;
+    type Error = ReadError<R::Error>;
+
+    async fn get(&self, height: Height) -> Result<Option<Self::Block>, Self::Error> {
+        self.controls.reads.fetch_add(1, Ordering::AcqRel);
+        self.controls.read.pass().await;
+        self.fail()?;
+        self.inner.get(height).await.map_err(ReadError::Store)
+    }
+}
+
+impl<T: Blocks> Blocks for Held<T> {
+    type Block = T::Block;
+    type Error = T::Error;
+    type Reader = HeldReader<T::Reader>;
+
+    fn reader(&self) -> Self::Reader {
+        HeldReader::new(self.inner.reader(), self.controls.clone())
+    }
+
+    async fn put(
+        mut self,
+        digest: <Self::Block as Digestible>::Digest,
+        block: &Self::Block,
+    ) -> Result<Self, Self::Error> {
+        self.inner = self.inner.put(digest, block).await?;
+        Ok(self)
+    }
+
+    async fn sync(mut self) -> Result<Self, Self::Error> {
+        self.controls.sync.pass().await;
+        self.inner = self.inner.sync().await?;
+        Ok(self)
+    }
+
+    async fn start_sync(mut self) -> Result<(Self, Handle<()>), Self::Error> {
+        self.controls.sync.pass().await;
+        let handle;
+        (self.inner, handle) = self.inner.start_sync().await?;
+        Ok((self, handle))
+    }
+
+    async fn get(
+        &self,
+        id: Identifier<'_, <Self::Block as Digestible>::Digest>,
+    ) -> Result<Option<Self::Block>, Self::Error> {
+        self.controls.block_lookup.pass().await;
+        self.inner.get(id).await
+    }
+
+    async fn prune(mut self, min: Height) -> Result<Self, Self::Error> {
+        self.controls.prune.pass().await;
+        self.inner = self.inner.prune(min).await?;
+        Ok(self)
+    }
+
+    fn missing_items(&self, start: Height, max: usize) -> Vec<Height> {
+        self.inner.missing_items(start, max)
+    }
+
+    fn next_gap(&self, value: Height) -> (Option<Height>, Option<Height>) {
+        self.inner.next_gap(value)
+    }
+
+    fn last_index(&self) -> Option<Height> {
+        self.inner.last_index()
+    }
+}
+
+impl<T: Certificates> Certificates for Held<T> {
+    type BlockDigest = T::BlockDigest;
+    type Commitment = T::Commitment;
+    type Verifier = T::Verifier;
+    type Error = T::Error;
+    type Reader = HeldReader<T::Reader>;
+
+    fn reader(&self) -> Self::Reader {
+        HeldReader::new(self.inner.reader(), self.controls.clone())
+    }
+
+    async fn put(
+        mut self,
+        height: Height,
+        digest: Self::BlockDigest,
+        finalization: &Finalization<Self::Verifier, Self::Commitment>,
+    ) -> Result<Self, Self::Error> {
+        self.inner = self.inner.put(height, digest, finalization).await?;
+        Ok(self)
+    }
+
+    async fn sync(mut self) -> Result<Self, Self::Error> {
+        self.controls.sync.pass().await;
+        self.inner = self.inner.sync().await?;
+        Ok(self)
+    }
+
+    async fn start_sync(mut self) -> Result<(Self, Handle<()>), Self::Error> {
+        self.controls.sync.pass().await;
+        let handle;
+        (self.inner, handle) = self.inner.start_sync().await?;
+        Ok((self, handle))
+    }
+
+    async fn get(
+        &self,
+        id: Identifier<'_, Self::BlockDigest>,
+    ) -> Result<Option<Finalization<Self::Verifier, Self::Commitment>>, Self::Error> {
+        self.inner.get(id).await
+    }
+
+    async fn has(&self, height: Height) -> Result<bool, Self::Error> {
+        self.inner.has(height).await
+    }
+
+    async fn prune(mut self, min: Height) -> Result<Self, Self::Error> {
+        self.controls.prune.pass().await;
         self.inner = self.inner.prune(min).await?;
         Ok(self)
     }
