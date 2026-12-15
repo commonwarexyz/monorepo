@@ -443,7 +443,17 @@ impl<D: Digest> Protocol<D> {
         &self,
         scheme: &Generic<S>,
     ) -> Result<AuthorityBinding<D>, Error> {
-        if !self.matches_committee(scheme) {
+        self.binding_for::<H, S>(scheme, scheme.me())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn binding_for<H: Hasher<Digest = D>, S: Scheme>(
+        &self,
+        scheme: &Generic<S>,
+        participant: Option<Participant>,
+    ) -> Result<AuthorityBinding<D>, Error> {
+        if !self.matches_committee(scheme) || scheme.me().is_some_and(|me| Some(me) != participant)
+        {
             return Err(Error::Configuration);
         }
 
@@ -457,7 +467,7 @@ impl<D: Digest> Protocol<D> {
             .update(self.namespace())
             .update(self.parameters().profile_commitment().as_ref())
             .update(scheme.suite_keys_commitment().as_ref())
-            .update(&scheme.me().encode())
+            .update(&participant.encode())
             .update(&(scheme.participants().len() as u64).to_be_bytes());
         for (index, identity) in scheme.participants().iter().enumerate() {
             let prior = self.prior_participation(Participant::from_usize(index))?;
