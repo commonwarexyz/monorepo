@@ -26,12 +26,11 @@
 //! each lane's block in memory.
 
 use super::{
-    Adrs,
+    Adrs, clear_rows,
     lanes::{self, LaneKernel, MAX_LANES, Msgs},
 };
 use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch};
 use core::marker::PhantomData;
-use zeroize::Zeroize as _;
 
 const SHA256_IV: [u32; 8] = [
     0x6a09_e667,
@@ -111,14 +110,25 @@ const SHA256_K: [u32; 64] = [
     0xc671_78f2,
 ];
 
-/// Single-block SHA-256 compression, used once per key to compute the `PK.seed || pad`
-/// midstate.
+/// The first block of every PRF, F and SHA-256 H call is the same for a given key.
 pub(super) fn sha256_midstate(pk_seed: &[u8], n: usize) -> [u32; 8] {
-    let mut block = [0u8; 64];
+    struct Midstate([u8; 64]);
+
+    impl<S: Simd> Operation<S> for Midstate {
+        type Output = [u32; 8];
+
+        fn portable(self, simd: S) -> Self::Output {
+            // Broadcast the common block and read one copy of the resulting state.
+            let (words, _) = self.0.as_chunks::<4>();
+            let block = core::array::from_fn(|i| simd.u32_splat(u32::from_be_bytes(words[i])));
+            Portable::compress(simd, &SHA256_IV, block)
+                .map(|word| simd.u64_extract::<0>(simd.u32_as_u64(word)) as u32)
+        }
+    }
+
+    let mut block = [0; 64];
     block[..n].copy_from_slice(&pk_seed[..n]);
-    let mut state = SHA256_IV;
-    sha2::block_api::compress256(&mut state, &[block]);
-    state
+    dispatch(Midstate(block))
 }
 
 /// Lane-parallel SHA-256 compression of one block per lane, starting from `mid`.
@@ -475,7 +485,7 @@ impl Sha256Jobs<'_> {
                     compress: PhantomData,
                 };
                 lanes::run(&mut kernel, self.steps);
-                kernel.msg.zeroize();
+                clear_rows(&mut kernel.msg);
             }};
         }
         match (self.n, self.msgs.is_pairs()) {
@@ -502,7 +512,7 @@ impl Sha256Jobs<'_> {
                     block: [[0; 64]; HW_LANES],
                 };
                 lanes::run(&mut kernel, self.steps);
-                kernel.block.zeroize();
+                clear_rows(&mut kernel.block);
             }};
         }
         match (self.n, self.msgs.is_pairs()) {

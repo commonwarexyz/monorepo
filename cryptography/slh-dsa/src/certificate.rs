@@ -70,7 +70,10 @@ mod tests {
     #[cfg(feature = "arbitrary")]
     mod conformance {
         use crate::{
-            SlhDsaBlake3_128f, SlhDsaBlake3_128s, SlhDsaSha2_128s, SlhDsaShake128s,
+            SlhDsaBlake3_128f, SlhDsaBlake3_128s, SlhDsaBlake3_192f, SlhDsaBlake3_192s,
+            SlhDsaBlake3_256f, SlhDsaBlake3_256s, SlhDsaSha2_128f, SlhDsaSha2_128s,
+            SlhDsaSha2_192f, SlhDsaSha2_192s, SlhDsaSha2_256f, SlhDsaSha2_256s, SlhDsaShake128f,
+            SlhDsaShake128s, SlhDsaShake192f, SlhDsaShake192s, SlhDsaShake256f, SlhDsaShake256s,
             certificate::Certificate,
         };
         use commonware_codec::conformance::CodecConformance;
@@ -78,8 +81,22 @@ mod tests {
         commonware_conformance::conformance_tests! {
             CodecConformance<Certificate<SlhDsaBlake3_128s>> => 64,
             CodecConformance<Certificate<SlhDsaBlake3_128f>> => 64,
+            CodecConformance<Certificate<SlhDsaBlake3_192s>> => 64,
+            CodecConformance<Certificate<SlhDsaBlake3_192f>> => 64,
+            CodecConformance<Certificate<SlhDsaBlake3_256s>> => 64,
+            CodecConformance<Certificate<SlhDsaBlake3_256f>> => 64,
             CodecConformance<Certificate<SlhDsaSha2_128s>> => 64,
+            CodecConformance<Certificate<SlhDsaSha2_128f>> => 64,
+            CodecConformance<Certificate<SlhDsaSha2_192s>> => 64,
+            CodecConformance<Certificate<SlhDsaSha2_192f>> => 64,
+            CodecConformance<Certificate<SlhDsaSha2_256s>> => 64,
+            CodecConformance<Certificate<SlhDsaSha2_256f>> => 64,
             CodecConformance<Certificate<SlhDsaShake128s>> => 64,
+            CodecConformance<Certificate<SlhDsaShake128f>> => 64,
+            CodecConformance<Certificate<SlhDsaShake192s>> => 64,
+            CodecConformance<Certificate<SlhDsaShake192f>> => 64,
+            CodecConformance<Certificate<SlhDsaShake256s>> => 64,
+            CodecConformance<Certificate<SlhDsaShake256f>> => 64,
         }
     }
 }

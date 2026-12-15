@@ -5,10 +5,9 @@
 //! 32 bytes of output.
 
 use super::{
-    ADRS_LEN, Adrs, MAX_N,
+    ADRS_LEN, Adrs, MAX_N, clear_rows,
     lanes::{self, LaneKernel, chunks},
 };
-use zeroize::Zeroize as _;
 
 /// Maximum input length handled by the SIMD multi-lane kernel (2 blocks = 128 bytes).
 pub(super) const MAX_SIMD_INPUT: usize = 128;
@@ -65,7 +64,7 @@ pub(super) fn f_chain_batch(
             adrs_list[lane].set_hash_address(start_step + steps - 1);
             vals[lane][..16].copy_from_slice(&vals16[lane]);
         }
-        vals16.zeroize();
+        clear_rows(&mut vals16);
         return;
     }
 
@@ -93,8 +92,8 @@ pub(super) fn f_chain_batch(
         adrs_list[lane].set_hash_address(start_step + steps - 1);
         vals[lane][..n].copy_from_slice(&inputs[lane][n + ADRS_LEN..in_len]);
     }
-    inputs.zeroize();
-    simd_out.zeroize();
+    clear_rows(&mut inputs);
+    clear_rows(&mut simd_out);
 }
 
 /// Advances every WOTS+ chain `j` by `steps[j]` steps in place, starting at the hash address in
@@ -130,7 +129,7 @@ pub(super) fn chains(pk_seed: &[u8], adrs: &[Adrs], steps: &[u8], vals: &mut [[u
             );
             vals.copy_from_slice(&lane_vals[..vals.len()]);
         }
-        lane_vals.zeroize();
+        clear_rows(&mut lane_vals);
         return;
     }
 
@@ -143,8 +142,8 @@ pub(super) fn chains(pk_seed: &[u8], adrs: &[Adrs], steps: &[u8], vals: &mut [[u
             out: [[0; 32]; 16],
         };
         lanes::run(&mut kernel, &steps[jobs]);
-        kernel.inputs.zeroize();
-        kernel.out.zeroize();
+        clear_rows(&mut kernel.inputs);
+        clear_rows(&mut kernel.out);
     }
 }
 

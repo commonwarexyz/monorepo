@@ -2328,6 +2328,7 @@ dependencies = [
  "commonware-conformance",
  "commonware-cryptography",
  "commonware-cryptography-blake3",
+ "commonware-cryptography-keccak",
  "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",

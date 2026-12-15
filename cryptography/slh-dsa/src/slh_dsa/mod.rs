@@ -10,7 +10,13 @@ mod shake_simd;
 use alloc::{vec, vec::Vec};
 use hashes::HashSuite;
 use lanes::{MAX_JOBS, ONE_STEP, chunks};
-use zeroize::Zeroize as _;
+
+/// Clear the batch in one pass. The barrier keeps the stores observable
+/// without requiring a separate volatile write for each byte or word.
+fn clear_rows<T: zeroize::DefaultIsZeroes, const N: usize>(rows: &mut [[T; N]]) {
+    rows.fill([T::default(); N]);
+    zeroize::optimization_barrier(rows);
+}
 
 /// Maximum hash output length `n` across all FIPS 205 parameter sets (Category 5 = 32 B).
 pub(crate) const MAX_N: usize = 32;
@@ -302,7 +308,7 @@ fn wots_pk_gen_many<H: HashSuite>(
         pk_adrs.set_key_pair_address(first + leaf as u32);
         H::t_l(ctx, &pk_adrs, &tmp[..len * n], n, &mut node[..n]);
     }
-    vals.zeroize();
+    clear_rows(&mut vals);
 }
 
 /// FIPS 205 Algorithm 7: `wots_sign`, writing `len * n` bytes into `sig_out`.
@@ -335,7 +341,7 @@ fn wots_sign<H: HashSuite>(
     for (dst, val) in sig_out.chunks_mut(n).zip(&vals[..len]) {
         dst.copy_from_slice(&val[..n]);
     }
-    vals.zeroize();
+    clear_rows(&mut vals);
 }
 
 /// FIPS 205 Algorithm 8: `wots_pkFromSig`.
@@ -554,7 +560,7 @@ fn fors_sign_and_pk<H: HashSuite>(
         );
         roots[i * n..(i + 1) * n].copy_from_slice(&root[..n]);
     }
-    leaves.zeroize();
+    clear_rows(&mut leaves);
 
     H::t_l(
         ctx,

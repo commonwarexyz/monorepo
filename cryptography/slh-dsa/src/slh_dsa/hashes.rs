@@ -4,15 +4,13 @@
 use super::{
     ADRS_COMPRESSED_LEN, ADRS_LEN, Adrs, MAX_N,
     blake3_simd::{self, MAX_SIMD_INPUT},
+    clear_rows,
     lanes::{Msgs, ONE_STEP, chunks},
     sha2_simd, shake_simd,
 };
+use commonware_cryptography_keccak::shake256;
 use core::fmt::Debug;
 use sha2::{Digest as _, Sha256, Sha512};
-use sha3::{
-    Shake256,
-    digest::{ExtendableOutput as _, XofReader as _},
-};
 use zeroize::Zeroize as _;
 
 /// Internal SLH-DSA tweakable hash suite.
@@ -66,9 +64,7 @@ pub trait HashSuite: Copy + Debug + Ord + Send + Sync + 'static {
         input: &[[u8; MAX_N]],
         n: usize,
         out: &mut [[u8; MAX_N]],
-    ) {
-        h_pairs_one_by_one::<Self>(ctx, adrs, input, n, out);
-    }
+    );
 }
 
 /// [HashSuite::h_pairs] with one [HashSuite::h] call per job.
@@ -393,12 +389,7 @@ impl HashSuite for Shake {
         n: usize,
         out: &mut [u8],
     ) {
-        let mut h = Shake256::default();
-        sha3::digest::Update::update(&mut h, &sk_prf[..n]);
-        sha3::digest::Update::update(&mut h, &opt_rand[..n]);
-        sha3::digest::Update::update(&mut h, prefix);
-        sha3::digest::Update::update(&mut h, msg);
-        h.finalize_xof().read(&mut out[..n]);
+        shake256(&[&sk_prf[..n], &opt_rand[..n], prefix, msg], &mut out[..n]);
     }
 
     fn h_msg(
@@ -410,41 +401,28 @@ impl HashSuite for Shake {
         n: usize,
         out: &mut [u8],
     ) {
-        let mut h = Shake256::default();
-        sha3::digest::Update::update(&mut h, &r[..n]);
-        sha3::digest::Update::update(&mut h, &pk_seed[..n]);
-        sha3::digest::Update::update(&mut h, &pk_root[..n]);
-        sha3::digest::Update::update(&mut h, prefix);
-        sha3::digest::Update::update(&mut h, msg);
-        h.finalize_xof().read(out);
+        shake256(&[&r[..n], &pk_seed[..n], &pk_root[..n], prefix, msg], out);
     }
 
     #[inline]
     fn f(ctx: &Self::Context, adrs: &Adrs, m1: &[u8], n: usize, out: &mut [u8]) {
-        let mut h = Shake256::default();
-        sha3::digest::Update::update(&mut h, &ctx.pk_seed[..n]);
-        sha3::digest::Update::update(&mut h, adrs.as_bytes());
-        sha3::digest::Update::update(&mut h, &m1[..n]);
-        h.finalize_xof().read(&mut out[..n]);
+        shake256(
+            &[&ctx.pk_seed[..n], adrs.as_bytes(), &m1[..n]],
+            &mut out[..n],
+        );
     }
 
     #[inline]
     fn h(ctx: &Self::Context, adrs: &Adrs, m1: &[u8], m2: &[u8], n: usize, out: &mut [u8]) {
-        let mut h = Shake256::default();
-        sha3::digest::Update::update(&mut h, &ctx.pk_seed[..n]);
-        sha3::digest::Update::update(&mut h, adrs.as_bytes());
-        sha3::digest::Update::update(&mut h, &m1[..n]);
-        sha3::digest::Update::update(&mut h, &m2[..n]);
-        h.finalize_xof().read(&mut out[..n]);
+        shake256(
+            &[&ctx.pk_seed[..n], adrs.as_bytes(), &m1[..n], &m2[..n]],
+            &mut out[..n],
+        );
     }
 
     #[inline]
     fn t_l(ctx: &Self::Context, adrs: &Adrs, m: &[u8], n: usize, out: &mut [u8]) {
-        let mut h = Shake256::default();
-        sha3::digest::Update::update(&mut h, &ctx.pk_seed[..n]);
-        sha3::digest::Update::update(&mut h, adrs.as_bytes());
-        sha3::digest::Update::update(&mut h, m);
-        h.finalize_xof().read(&mut out[..n]);
+        shake256(&[&ctx.pk_seed[..n], adrs.as_bytes(), m], &mut out[..n]);
     }
 
     fn prf_many(
@@ -508,7 +486,7 @@ impl HashSuite for Shake {
 /// PQC Suite B BLAKE3 hash suite (`SLH-DSA-B`).
 ///
 /// Mirrors the FIPS 205 SHAKE instantiation with unkeyed BLAKE3 XOF and full 32-byte addresses.
-/// On `x86_64`, batched WOTS+ and FORS hashing uses 16-lane AVX-512 or 8-lane AVX2 compression.
+/// Batches independent WOTS+ chains and Merkle tree nodes on `commonware-simd`.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Blake3;
 
@@ -524,6 +502,43 @@ fn blake3_short_into(parts: &[&[u8]], out: &mut [u8]) {
         h.update(p);
     }
     h.finalize_xof().fill(out);
+}
+
+/// Hash one or two nodes per address, with a common public seed.
+///
+/// ```text
+/// PRF  PK.seed || ADRS || SK.seed
+/// H    PK.seed || ADRS || left || right
+/// ```
+fn blake3_nodes(
+    pk_seed: &[u8],
+    adrs: &[Adrs],
+    node_bytes: usize,
+    out: &mut [[u8; MAX_N]],
+    write_nodes: impl Fn(usize, &mut [u8]),
+) {
+    let n = pk_seed.len();
+    let offset = n + ADRS_LEN;
+    let len = offset + node_bytes;
+    let mut inputs = [[0u8; MAX_SIMD_INPUT]; 16];
+    let mut digests = [[0u8; 32]; 16];
+
+    // Each group has the same input length, including a partial last group.
+    for (group, (addresses, outputs)) in adrs.chunks(16).zip(out.chunks_mut(16)).enumerate() {
+        for (lane, (input, a)) in inputs.iter_mut().zip(addresses).enumerate() {
+            input[..n].copy_from_slice(pk_seed);
+            input[n..offset].copy_from_slice(a.as_bytes());
+            write_nodes(group * 16 + lane, &mut input[offset..len]);
+        }
+        blake3_simd::hash_many_equal(&inputs, addresses.len(), len, &mut digests);
+        for (output, digest) in outputs.iter_mut().zip(&digests) {
+            output[..n].copy_from_slice(&digest[..n]);
+        }
+    }
+
+    // PRF inputs include the secret seed.
+    clear_rows(&mut inputs);
+    clear_rows(&mut digests);
 }
 
 impl HashSuite for Blake3 {
@@ -595,22 +610,26 @@ impl HashSuite for Blake3 {
         n: usize,
         out: &mut [[u8; MAX_N]],
     ) {
-        let in_len = n + ADRS_LEN + n;
-        let mut inputs = [[0u8; MAX_SIMD_INPUT]; 16];
-        let mut simd_out = [[0u8; 32]; 16];
-        for (adrs, out) in adrs.chunks(16).zip(out.chunks_mut(16)) {
-            for (input, a) in inputs.iter_mut().zip(adrs) {
-                input[..n].copy_from_slice(&ctx.pk_seed[..n]);
-                input[n..n + ADRS_LEN].copy_from_slice(a.as_bytes());
-                input[n + ADRS_LEN..in_len].copy_from_slice(&sk_seed[..n]);
-            }
-            blake3_simd::hash_many_equal(&inputs, adrs.len(), in_len, &mut simd_out);
-            for (o, digest) in out.iter_mut().zip(&simd_out) {
-                o[..n].copy_from_slice(&digest[..n]);
-            }
+        blake3_nodes(&ctx.pk_seed[..n], adrs, n, out, |_, bytes| {
+            bytes.copy_from_slice(&sk_seed[..n]);
+        });
+    }
+
+    fn h_pairs(
+        ctx: &Self::Context,
+        adrs: &[Adrs],
+        input: &[[u8; MAX_N]],
+        n: usize,
+        out: &mut [[u8; MAX_N]],
+    ) {
+        // The last two tree levels have too few parents to fill a batch.
+        if adrs.len() < 4 {
+            return h_pairs_one_by_one::<Self>(ctx, adrs, input, n, out);
         }
-        inputs.zeroize();
-        simd_out.zeroize();
+        blake3_nodes(&ctx.pk_seed[..n], adrs, 2 * n, out, |j, bytes| {
+            bytes[..n].copy_from_slice(&input[2 * j][..n]);
+            bytes[n..].copy_from_slice(&input[2 * j + 1][..n]);
+        });
     }
 
     fn chains(
