@@ -101,12 +101,12 @@ fn suite() -> SakeCupsSuite {
     SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1)
 }
 
-/// Readers record only authenticated probes with this tag. Each test reserves it for this phase.
-pub(super) async fn assert_mesh(
+/// Each phase reserves a tag for authenticated probes between the selected peers.
+pub(super) async fn assert_mesh<S: Sender>(
     clock: &impl Clock,
-    senders: &mut [impl Sender],
+    senders: &mut [S],
     seen: &[Arc<Mutex<HashSet<usize>>>],
-    tag: u8,
+    (tag, recipients): (u8, Recipients<S::Name>),
     interval: Duration,
     timeout: Duration,
     case: &str,
@@ -116,7 +116,7 @@ pub(super) async fn assert_mesh(
     loop {
         // Retry every direction while connections and peer discovery recover.
         for (i, sender) in senders.iter_mut().enumerate() {
-            let _ = sender.send(Recipients::All, vec![tag, i as u8], true);
+            let _ = sender.send(recipients.clone(), vec![tag, i as u8], true);
         }
         clock.sleep(interval).await;
 
@@ -280,7 +280,8 @@ pub(super) fn slow_handshakes(
 }
 
 /// Check that malformed frames and floods reached peer actors. Each slow reader dials a
-/// given server once and never reads, so eight 8 KiB payloads plus framing fill its window.
+/// given server once and never reads. Only 8 KiB bulk messages target it on channel 0,
+/// so eight payloads plus framing fill its window.
 pub(super) fn assert_attacks(
     hosts: &[Host],
     attacker: &ed25519::PublicKey,
