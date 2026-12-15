@@ -519,9 +519,9 @@ fn a_byzantine_producer_holds_at_most_its_height_window() {
 }
 
 #[test]
-fn a_deep_pipeline_producer_starves_other_chains_of_cache_slots() {
+fn a_deep_pipeline_producer_holds_at_most_its_height_window() {
     // Chain 1 runs a pipeline far deeper than the view retention, so its height window is wider
-    // than the block slots the derived cache sets aside for one chain.
+    // than the block slots the per-participant cache budget sets aside for one chain.
     let chain = ChainId::new(1);
     let mut limits = vec![PathLimits::new(2, 1); 6];
     limits[chain.index()] = PathLimits::new(2048, 1);
@@ -539,8 +539,7 @@ fn a_deep_pipeline_producer_starves_other_chains_of_cache_slots() {
 
     // The producer forks at every height of its window, as often as a position keeps. Nothing
     // certifies the forks, so only its own chain's progress could retire them.
-    let mut filled = ObservationStatus::Scheduled;
-    'window: for height in 1..=window {
+    for height in 1..=window {
         for marker in 0..VERIFIED_BLOCKS_PER_HEIGHT {
             let header = TransactionBlockHeader::new(
                 protocol.epoch(),
@@ -551,38 +550,15 @@ fn a_deep_pipeline_producer_starves_other_chains_of_cache_slots() {
             )
             .unwrap();
             let fork = SignedTransactionBlock::new(header, attestation(producer.get()));
-            (filled, _) = admit(&mut machine, Artifact::TransactionBlock(fork));
-            if filled != ObservationStatus::Scheduled {
-                break 'window;
-            }
+            let (status, _) = admit(&mut machine, Artifact::TransactionBlock(fork));
+            assert_eq!(status, ObservationStatus::Scheduled, "height {height}");
         }
     }
 
-    // The correct behavior is that the cache holds the chain's whole window and still admits
-    // another producer's block. Instead the window outgrows the cache, and the next chain's
-    // block finds no slot.
-    assert_eq!(
-        filled,
-        ObservationStatus::Rejected(Rejection::ArtifactCacheFull)
-    );
-    let honest_chain = ChainId::new(2);
-    let honest = TransactionBlockHeader::new(
-        protocol.epoch(),
-        honest_chain,
-        Height::new(1),
-        protocol.genesis().tips()[honest_chain.index()].digest(),
-        digest(b"honest body"),
-    )
-    .unwrap();
-    let honest = SignedTransactionBlock::new(
-        honest,
-        attestation(protocol.producer(honest_chain).unwrap().get()),
-    );
-    let (honest, _) = admit(&mut machine, Artifact::TransactionBlock(honest));
-    assert_eq!(
-        honest,
-        ObservationStatus::Rejected(Rejection::ArtifactCacheFull)
-    );
+    // The cache holds the chain's whole window and still admits the other chains' work.
+    let pinned = machine.inspect().cached_artifacts();
+    assert_eq!(pinned, VERIFIED_BLOCKS_PER_HEIGHT * window as usize);
+    assert_honest_progress(&mut machine, pinned);
 }
 
 #[test]

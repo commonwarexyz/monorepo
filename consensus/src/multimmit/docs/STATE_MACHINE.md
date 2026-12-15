@@ -1068,10 +1068,11 @@ derives every remaining ceiling before startup.
 - Remote producer blocks and DA votes are admitted only within twice their own chain's pipeline
   window `w` of heights of the chain's certified frontier, the higher of the durable certified tip
   and the newest held DA certificate. A chain position keeps at most two verified blocks, and the
-  derived remote cache partition holds every chain's full window of them while `w <= W + 13`; a
-  chain whose window is widened past both `W + 13` and `max(d, 1)` adds the slots beyond them to
-  the partition. Only a chain's producer keeps its DA votes: above the durable tip, one per signer
-  for a header it holds a verified block for. Rejected traffic is republished until certified.
+  derived remote cache partition holds every chain's full window of them: its per-participant
+  budget covers `w <= W + 13`, and a chain whose window is past `W + 13`, by its depth or by
+  widening, adds the slots beyond it to the partition. Only a chain's producer keeps its DA votes:
+  above the durable tip, one per signer for a header it holds a verified block for. Rejected
+  traffic is republished until certified.
 - A payment chain's recovery task keeps at most two pipeline windows of headers' pools, one above
   the anchor and one of certified headers awaiting receipts, each at most one share per signer.
   Receipt assemblies share the task's recovery slots, after certificate assemblies.
