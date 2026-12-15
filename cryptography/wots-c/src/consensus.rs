@@ -40,7 +40,7 @@
 //! ```text
 //!   LightClientVerifier stores ONLY:  EpochSuperRoot (32 B) + n
 //!                                              |
-//!                          deduplicated validator multiproof (<= n/2 hashes)
+//!                          deduplicated validator multiproof (at most half the padded leaf count)
 //!                                              |
 //!                        +---------------------+---------------------+
 //!                        v                                           v
@@ -113,7 +113,7 @@ use commonware_utils::{
 };
 #[cfg(not(feature = "std"))]
 use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
-use core::{fmt::Debug, hash::Hash, marker::PhantomData};
+use core::{fmt::Debug, hash::Hash, marker::PhantomData, ops::Range};
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
@@ -1585,26 +1585,34 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
             .all(|ok| ok)
     }
 
-    /// Batch-verifies multiple certificates in one pooled parallel SIMD pass.
+    /// Verifies the pooled votes once and returns one verdict per certificate in input order.
     pub fn verify_certificates<'a, F, S, I>(
         &self,
-        certificates: NonEmpty<I>,
+        certificates: I,
         strategy: &impl Strategy,
-    ) -> bool
+    ) -> Vec<bool>
     where
         F: Faults,
         S: Subject<Namespace = N>,
-        I: Iterator<Item = (S, &'a Certificate<V, E>)>,
+        I: IntoIterator<Item = (S, &'a Certificate<V, E>)>,
     {
-        let mut batch_inputs = Vec::new();
-        for (subject, certificate) in certificates {
-            if !self.collect_certificate_votes::<F>(subject, certificate, &mut batch_inputs) {
-                return false;
-            }
-        }
-        verify_votes_parallel::<V, E>(&batch_inputs, strategy)
+        // Preserve input order even when a certificate fails before signature verification.
+        let mut items = Vec::new();
+        let spans: Vec<_> = certificates
             .into_iter()
-            .all(|ok| ok)
+            .map(|(subject, certificate)| {
+                collect_vote_range(&mut items, |items| {
+                    self.collect_certificate_votes::<F>(subject, certificate, items)
+                })
+            })
+            .collect();
+
+        // Every vote has its own verdict, so a bad neighbor never requires a retry.
+        let valid = verify_votes_parallel::<V, E>(&items, strategy);
+        spans
+            .into_iter()
+            .map(|span| span.is_some_and(|range| valid[range].iter().all(|&ok| ok)))
+            .collect()
     }
 
     fn collect_certificate_votes<'a, F: Faults>(
@@ -1659,7 +1667,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
     /// Upper bound on the encoded size of a certificate for at most `participants` validators.
     pub fn max_certificate_size(participants: u32) -> usize {
         commonware_utils::bitmap::BitMap::<1>::max_encode_size(u64::from(participants))
-            .saturating_add((participants as usize).saturating_mul(VoteSignature::<V, E>::SIZE))
+            + participants as usize * VoteSignature::<V, E>::SIZE
     }
 
     /// Bounded certificate codec config matching this scheme's participant count.
@@ -1675,6 +1683,20 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
     /// Builds an [EpochSuperTree] committing all registered participants for light-client proofs.
     pub fn epoch_super_tree(&self, strategy: &impl Strategy) -> Option<EpochSuperTree<P, V, E>> {
         EpochSuperTree::build(&self.participants, strategy)
+    }
+}
+
+/// A malformed certificate contributes no votes, even if collection fails partway through.
+fn collect_vote_range<T>(
+    items: &mut Vec<T>,
+    collect: impl FnOnce(&mut Vec<T>) -> bool,
+) -> Option<Range<usize>> {
+    let start = items.len();
+    if collect(items) {
+        Some(start..items.len())
+    } else {
+        items.truncate(start);
+        None
     }
 }
 
@@ -1740,7 +1762,7 @@ const fn validator_tree_depth(participants: u32) -> usize {
     }
 }
 
-/// Tight upper bound on deduplicated multiproof siblings for `signers` leaves in a tree with
+/// Upper bound on deduplicated multiproof siblings for `signers` leaves in a tree with
 /// at most `max_participants` leaves.
 fn max_validator_proof_hashes(max_participants: usize, signers: usize) -> usize {
     if max_participants <= 1 || signers == 0 {
@@ -1899,13 +1921,13 @@ fn prove_validator_multiproof(tree: &[[u8; 32]], indices: &[u32]) -> Vec<[u8; 32
 /// root, returning `None` if the proof is malformed or has trailing nodes.
 fn verify_validator_multiproof<V: Variant>(
     depth: usize,
-    leaves: &[(u32, [u8; 32])],
+    leaves: &[Option<(u32, [u8; 32])>],
     proof: &[[u8; 32]],
 ) -> Option<[u8; 32]> {
     if leaves.is_empty() {
         return None;
     }
-    let mut cur: Vec<(u32, [u8; 32])> = leaves.to_vec();
+    let mut cur = leaves.iter().copied().collect::<Option<Vec<_>>>()?;
     let mut next = Vec::with_capacity(cur.len());
     let mut proof_iter = proof.iter();
     for h in 0..depth {
@@ -2487,13 +2509,13 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
             1usize << (validator_tree_depth(participants) - 1)
         };
         commonware_codec::util::max_items_size(n, SignerProof::<P, E>::SIZE)
-            .saturating_add(commonware_codec::util::max_items_size(max_hashes, 32))
+            + commonware_codec::util::max_items_size(max_hashes, 32)
     }
 
     /// Upper bound on the encoded size of a [LightCertificate] for `participants` validators.
     pub fn max_light_certificate_size(participants: u32) -> usize {
         Generic::<P, V, E, N>::max_certificate_size(participants)
-            .saturating_add(Self::max_proof_size(participants))
+            + Self::max_proof_size(participants)
     }
 
     /// Verifies an unmodified consensus [Certificate] and its upper [CertificateProof] against
@@ -2510,55 +2532,48 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
             return false;
         }
         let recovered = recover_validator_leaves_parallel(&items, strategy);
-        let Some(leaves) = recovered.into_iter().collect::<Option<Vec<_>>>() else {
-            return false;
-        };
-        let depth = validator_tree_depth(self.participants);
-        verify_validator_multiproof::<V>(depth, &leaves, &proof.validator_proof).is_some_and(
-            |root| hash_super_root::<V, E>(self.participants, &root) == self.super_root,
-        )
+        self.verify_leaves(&recovered, &proof.validator_proof)
     }
 
-    /// Batch-verifies multiple `(subject, certificate, proof)` tuples in one pooled parallel SIMD
-    /// pass.
+    /// Verifies the pooled votes once and checks each certificate against its own proof.
+    /// Results follow the input order.
     pub fn verify_certificates<'a, F, S, I>(
         &self,
-        certificates: NonEmpty<I>,
+        certificates: I,
         strategy: &impl Strategy,
-    ) -> bool
+    ) -> Vec<bool>
     where
         F: Faults,
         S: Subject<Namespace = N>,
-        I: Iterator<Item = (S, &'a Certificate<V, E>, &'a CertificateProof<P, E>)>,
+        I: IntoIterator<Item = (S, &'a Certificate<V, E>, &'a CertificateProof<P, E>)>,
     {
+        // Bind each vote range to the proof from the same certificate.
         let mut items = Vec::new();
-        let mut spans: Vec<(usize, &'a [[u8; 32]])> = Vec::new();
-        for (subject, certificate, proof) in certificates {
-            let start = items.len();
-            if !self.collect_light_votes::<F>(subject, certificate, proof, &mut items) {
-                return false;
-            }
-            spans.push((items.len() - start, &proof.validator_proof));
-        }
+        let spans: Vec<_> = certificates
+            .into_iter()
+            .map(|(subject, certificate, proof)| {
+                let span = collect_vote_range(&mut items, |items| {
+                    self.collect_light_votes::<F>(subject, certificate, proof, items)
+                });
+                (span, &proof.validator_proof)
+            })
+            .collect();
 
+        // A missing leaf invalidates only its own multiproof.
         let recovered = recover_validator_leaves_parallel(&items, strategy);
-        let Some(leaves) = recovered.into_iter().collect::<Option<Vec<_>>>() else {
-            return false;
-        };
+        spans
+            .into_iter()
+            .map(|(span, proof)| {
+                span.is_some_and(|range| self.verify_leaves(&recovered[range], proof))
+            })
+            .collect()
+    }
 
+    fn verify_leaves(&self, leaves: &[Option<(u32, [u8; 32])>], proof: &[[u8; 32]]) -> bool {
         let depth = validator_tree_depth(self.participants);
-        let mut offset = 0;
-        for (len, validator_proof) in spans {
-            let slice = &leaves[offset..offset + len];
-            offset += len;
-            let ok = verify_validator_multiproof::<V>(depth, slice, validator_proof).is_some_and(
-                |root| hash_super_root::<V, E>(self.participants, &root) == self.super_root,
-            );
-            if !ok {
-                return false;
-            }
-        }
-        true
+        verify_validator_multiproof::<V>(depth, leaves, proof).is_some_and(|root| {
+            hash_super_root::<V, E>(self.participants, &root) == self.super_root
+        })
     }
 
     fn collect_light_votes<'a, F: Faults>(
@@ -2732,12 +2747,9 @@ macro_rules! impl_certificate_wots_c {
                 R: rand_core::CryptoRng,
                 D: commonware_cryptography::Digest,
             {
-                commonware_cryptography::certificate::bisect(certificates, |range| {
-                    let range = commonware_utils::iter::NonEmpty::try_new(range.iter().cloned())
-                        .expect("bisection ranges are non-empty");
-                    self.generic
-                        .verify_certificates::<$faults, _, _>(range, strategy)
-                })
+                self.generic.verify_certificates::<$faults, _, _>(
+                    certificates.iter().cloned(), strategy,
+                )
             }
 
             fn max_certificate_size(participants: u32) -> usize {
@@ -2991,17 +3003,13 @@ macro_rules! impl_certificate_wots_c {
                 R: rand_core::CryptoRng,
                 D: commonware_cryptography::Digest,
             {
-                commonware_cryptography::certificate::bisect(certificates, |range| {
-                    let mapped = commonware_utils::iter::NonEmpty::try_new(
-                        range
-                            .iter()
-                            .cloned()
-                            .map(|(subject, cert)| (subject, &cert.certificate, &cert.proof)),
-                    )
-                    .expect("bisection ranges are non-empty");
-                    self.generic
-                        .verify_certificates::<$faults, _, _>(mapped, strategy)
-                })
+                self.generic.verify_certificates::<$faults, _, _>(
+                    certificates
+                        .iter()
+                        .cloned()
+                        .map(|(subject, cert)| (subject, &cert.certificate, &cert.proof)),
+                    strategy,
+                )
             }
 
             fn max_certificate_size(participants: u32) -> usize {
@@ -3383,8 +3391,18 @@ mod tests {
         assert!(!decoded.verify(&other_pk, b"reg-ns"));
     }
 
+    #[cfg(target_pointer_width = "32")]
     #[test]
-    fn verify_certificates_batch_and_bisect() {
+    #[should_panic(expected = "attempt to add with overflow")]
+    fn light_certificate_size_rejects_an_unrepresentable_sum() {
+        // Both components fit in 32 bits, but their sum exceeds the address space.
+        type Light = LightVerifier<ed25519::PublicKey, WotsCBlake3W512, Epoch2p4Roots2>;
+        let _ = Light::max_certificate_size(12_000_000);
+    }
+
+    #[test]
+    fn verify_certificates_isolates_invalid_votes_and_proofs() {
+        // Assemble a batch of certificates for distinct subjects.
         let mut rng = TestRng::new(77);
         let TestSetup {
             schemes, verifier, ..
@@ -3404,6 +3422,7 @@ mod tests {
             certs.push((view, cert));
         }
 
+        // Every certificate verifies before corrupting any vote.
         let items: Vec<_> = certs
             .iter()
             .map(|(view, cert)| {
@@ -3421,10 +3440,23 @@ mod tests {
             vec![true; 5]
         );
 
-        // Corrupt a single Merkle path node in certificate index 2; bisect pinpoints it.
-        let mut corrupted = certs.clone();
-        corrupted[2].1.signatures[0].path[0] = PublicKey::zero();
-        let bad_items: Vec<_> = corrupted
+        // The light verifier knows only the committee commitment and size.
+        let tree = verifier.epoch_super_tree(&Sequential).unwrap();
+        let light = LightVerifier::<ed25519::PublicKey, WotsCBlake3W512, Epoch2p6Roots4>::new(
+            b"test-wots-c-consensus",
+            tree.root(),
+            4,
+        )
+        .unwrap();
+        let mut proofs: Vec<_> = certs
+            .iter()
+            .map(|(_, cert)| tree.prove_certificate(cert.clone()).unwrap())
+            .collect();
+
+        // An invalid last slot fails after two votes have already entered the pool.
+        certs[1].1.signatures[2].slot = Epoch2p6Roots4::SLOTS as u32;
+        certs[2].1.signatures[0].path[0] = PublicKey::zero();
+        let full_items: Vec<_> = certs
             .iter()
             .map(|(view, cert)| {
                 (
@@ -3436,8 +3468,42 @@ mod tests {
                 )
             })
             .collect();
-        let results = verifier.verify_certificates(&mut rng, &bad_items, &Sequential);
-        assert_eq!(results, vec![true, true, false, true, true]);
+        assert_eq!(
+            verifier.verify_certificates(&mut rng, &full_items, &Sequential),
+            [true, false, false, true, true]
+        );
+
+        // Fail during collection, key recovery and upper proof verification respectively.
+        proofs[1].certificate.signatures[2].slot = Epoch2p6Roots4::SLOTS as u32;
+        proofs[3].proof.validator_proof.push([0; 32]);
+        let light_items: Vec<_> = proofs
+            .iter()
+            .enumerate()
+            .map(|(i, cert)| {
+                let view = if i == 2 { 99 } else { i as u64 + 1 };
+                (
+                    TestSubject::Notarize {
+                        view,
+                        payload: &payload,
+                    },
+                    cert,
+                )
+            })
+            .collect();
+        assert_eq!(
+            light.verify_certificates(&mut rng, &light_items, &Sequential),
+            [true, false, false, false, true]
+        );
+        assert!(
+            verifier
+                .verify_certificates(&mut rng, &full_items[..0], &Sequential)
+                .is_empty()
+        );
+        assert!(
+            light
+                .verify_certificates(&mut rng, &light_items[..0], &Sequential)
+                .is_empty()
+        );
     }
 
     #[test]

@@ -2354,6 +2354,7 @@ dependencies = [
  "commonware-conformance",
  "commonware-cryptography",
  "commonware-cryptography-blake3",
+ "commonware-cryptography-keccak",
  "commonware-cryptography-slh-dsa",
  "commonware-formatting",
  "commonware-invariants",

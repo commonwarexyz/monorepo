@@ -585,8 +585,9 @@
 //! WOTS+C one-time keys allocated from a monotonic slot counter. Signatures are attributable and
 //! cross-signature SIMD batchable, and certificates grow linearly with quorum size. Because keys
 //! are one-time, the voter persists the highest spent slot in `{partition}-metadata` alongside
-//! the journal before broadcasting each vote. Deployments must size `E::SLOTS` for the epoch's
-//! worst-case view count, because an exhausted signer stops emitting votes until the next epoch.
+//! the journal before broadcasting each vote. A signer with no slots left cannot vote.
+//! Timeouts can advance views indefinitely at one height. See [scheme::wots_c] for the
+//! signing budget and the consequences of exhaustion.
 //!
 //! ### [scheme::bls12381_threshold]
 //!

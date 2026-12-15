@@ -2,14 +2,15 @@
 //!
 //! All kernels are generic over `commonware_simd::Simd`, automatically dispatching
 //! to 16-lane AVX-512, 8-lane AVX2, 4-lane SVE2/NEON (or 8/4/2-lane `u64` for SHA3-256), and
-//! scalar fallbacks. SHA-256 runs on the Armv8 SHA2 instructions on Arm, and few x86 chains
-//! go through `sha2`'s SHA-NI compression.
+//! scalar fallbacks. Short SHA-256 batches use SHA-NI on x86v4c. Arm uses SHA2 instructions.
 
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
+use commonware_cryptography_keccak as keccak;
 use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch};
 use core::array;
-use sha2::block_api::compress256;
+#[cfg(test)]
+use sha3::{Digest as _, Sha3_256};
 #[cfg(feature = "std")]
 use std::vec::Vec;
 use zeroize::Zeroize as _;
@@ -2376,16 +2377,78 @@ fn sha256_neon_compress<S: Neon, const L: usize>(
     out
 }
 
-/// Chaining value after absorbing the zero-padded key block `key[32] || 0^{32}`.
+/// Interleave independent SHA-NI streams so one can issue while another waits for its state.
+///
+/// ```text
+/// SHA256RNDS2    [H G D C] [F E B A]  ->  [F' E' B' A']
+/// after 2 rounds [F E B A]            ->  [H' G' D' C']
+/// ```
 #[inline(always)]
-fn sha256_neon_key_midstate<S: Neon>(simd: S, key: &[u8; 32]) -> [S::U32x4; 2] {
+fn sha256_x86_compress<S: X86V4C, const L: usize>(
+    simd: S,
+    state: &[[S::U32x4; 2]; L],
+    blocks: &[[u32; 16]; L],
+) -> [[u32; 8]; L] {
+    // Each stream keeps the next sixteen schedule words in four registers.
+    let mut w: [[S::U32x4; 4]; L] =
+        array::from_fn(|s| array::from_fn(|q| simd.u32x4_load(&blocks[s][4 * q..])));
+    let mut abef: [S::U32x4; L] = array::from_fn(|s| state[s][0]);
+    let mut cdgh: [S::U32x4; L] = array::from_fn(|s| state[s][1]);
+
+    // Advance four rounds and replace the consumed words with their successors.
+    for g in 0..16 {
+        let k = simd.u32x4_load(&SHA256_K[4 * g..]);
+        for s in 0..L {
+            let wk = simd.u32x4_add(w[s][g % 4], k);
+            if g < 12 {
+                let first = simd.sha256_msg1(w[s][g % 4], w[s][(g + 1) % 4]);
+                let last = w[s][(g + 3) % 4];
+                let middle = simd.u32x4_align::<1>(w[s][(g + 2) % 4], last);
+                w[s][g % 4] = simd.sha256_msg2(simd.u32x4_add(first, middle), last);
+            }
+            cdgh[s] = simd.sha256_rounds2(cdgh[s], abef[s], wk);
+            abef[s] = simd.sha256_rounds2(abef[s], cdgh[s], simd.u32x4_shuffle::<0xee>(wk));
+        }
+    }
+
+    // Add the initial state before restoring the digest word order.
+    let mut out = [[0u32; 8]; L];
+    for s in 0..L {
+        let x = simd.u32x4_shuffle::<0x1b>(simd.u32x4_add(abef[s], state[s][0]));
+        let y = simd.u32x4_shuffle::<0x1b>(simd.u32x4_add(cdgh[s], state[s][1]));
+        simd.u32x4_store(simd.u32x4_zip64_lo(x, y), &mut out[s][..4]);
+        simd.u32x4_store(simd.u32x4_zip64_hi(x, y), &mut out[s][4..]);
+    }
+    out
+}
+
+#[inline(always)]
+fn sha256_key_block(key: &[u8; 32]) -> [u32; 16] {
     let mut block = [0u32; 16];
     for (word, bytes) in block.iter_mut().zip(key.as_chunks::<4>().0) {
         *word = u32::from_be_bytes(*bytes);
     }
+    block
+}
+
+#[inline(always)]
+fn sha256_neon_key_midstate<S: Neon>(simd: S, key: &[u8; 32]) -> [S::U32x4; 2] {
     let iv = sha256_neon_state(simd, &SHA256_IV);
-    let mid = sha256_neon_compress(simd, &[iv], &[block])[0];
+    let mid = sha256_neon_compress(simd, &[iv], &[sha256_key_block(key)])[0];
     sha256_neon_state(simd, &mid)
+}
+
+#[inline(always)]
+fn sha256_x86_key_midstate<S: X86V4C>(simd: S, key: &[u8; 32]) -> [S::U32x4; 2] {
+    let pack = |[a, b, c, d, e, f, g, h]: [u32; 8]| {
+        [
+            simd.u32x4_load(&[f, e, b, a]),
+            simd.u32x4_load(&[h, g, d, c]),
+        ]
+    };
+    let iv = pack(SHA256_IV);
+    let mid = sha256_x86_compress(simd, &[iv], &[sha256_key_block(key)])[0];
+    pack(mid)
 }
 
 /// Salt grinding on `L` interleaved SHA2 streams. Returns the smallest matching counter,
@@ -2435,13 +2498,14 @@ fn sha256_neon_grind<S: Neon, const L: usize>(
 /// as its chain ends, so unequal step counts waste no compressions. Table rows past a job's
 /// own `steps` are left untouched.
 #[inline(always)]
-fn sha256_neon_chains<S: Neon, const L: usize>(simd: S, op: Sha256ChainsOp<'_>) {
+fn sha256_interleaved_chains<S: Simd, const L: usize>(
+    simd: S,
+    op: Sha256ChainsOp<'_>,
+    key_midstate: impl Fn(&[u8; 32]) -> [S::U32x4; 2],
+    compress: impl Fn(&[[S::U32x4; 2]; L], &[[u32; 16]; L]) -> [[u32; 8]; L],
+) {
     const IDLE: usize = usize::MAX;
-    let Sha256ChainsOp {
-        jobs,
-        n,
-        mut table,
-    } = op;
+    let Sha256ChainsOp { jobs, n, mut table } = op;
     let val_words = n / 4;
 
     // Block 1: val[..n] || pos_le || 0x80 || zeros || bitlen
@@ -2451,7 +2515,7 @@ fn sha256_neon_chains<S: Neon, const L: usize>(simd: S, op: Sha256ChainsOp<'_>) 
     tail[14] = (total_bits >> 32) as u32;
     tail[15] = total_bits as u32;
 
-    let mut mids = [sha256_neon_state(simd, &SHA256_IV); L];
+    let mut mids = [[simd.u32x4_load(&[0; 4]); 2]; L];
     let mut blocks = [tail; L];
     let mut slots = [IDLE; L];
     let mut done = [0u32; L];
@@ -2479,7 +2543,7 @@ fn sha256_neon_chains<S: Neon, const L: usize>(simd: S, op: Sha256ChainsOp<'_>) 
                     mids[s] = match cached {
                         Some((key, mid)) if key == job.key => mid,
                         _ => {
-                            let mid = sha256_neon_key_midstate(simd, &job.key);
+                            let mid = key_midstate(&job.key);
                             cached = Some((job.key, mid));
                             mid
                         }
@@ -2502,7 +2566,7 @@ fn sha256_neon_chains<S: Neon, const L: usize>(simd: S, op: Sha256ChainsOp<'_>) 
                 blocks[s][val_words] = (jobs[slots[s]].start_pos + done[s]).swap_bytes();
             }
         }
-        let out = sha256_neon_compress(simd, &mids, &blocks);
+        let out = compress(&mids, &blocks);
         for s in 0..L {
             let j = slots[s];
             if j == IDLE {
@@ -2517,7 +2581,12 @@ fn sha256_neon_chains<S: Neon, const L: usize>(simd: S, op: Sha256ChainsOp<'_>) 
                 }
             }
             if done[s] == jobs[j].steps {
-                for (bytes, word) in jobs[j].val[..n].as_chunks_mut::<4>().0.iter_mut().zip(&out[s]) {
+                for (bytes, word) in jobs[j].val[..n]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(&out[s])
+                {
                     *bytes = word.to_be_bytes();
                 }
                 slots[s] = IDLE;
@@ -2532,62 +2601,6 @@ fn sha256_neon_chains<S: Neon, const L: usize>(simd: S, op: Sha256ChainsOp<'_>) 
     for block in &mut blocks {
         block.zeroize();
     }
-}
-
-/// Advances chains one at a time through `sha2`'s compression function, which uses the SHA
-/// extensions when present. Few chains leave most lanes of a wide kernel idle, and SHA-NI
-/// cannot run inside the AVX-512 kernels without a large state-transition penalty.
-fn sha256_serial_chains(op: Sha256ChainsOp<'_>) {
-    let Sha256ChainsOp {
-        jobs,
-        n,
-        mut table,
-    } = op;
-    let val_words = n / 4;
-
-    // Block 1: val[..n] || pos_le || 0x80 || zeros || bitlen
-    let mut block = [0u8; 64];
-    block[n + 4] = 0x80;
-    block[56..].copy_from_slice(&(((64 + n + 4) as u64) * 8).to_be_bytes());
-
-    let mut key_block = [0u8; 64];
-    let mut mid = SHA256_IV;
-    let mut cached = None;
-    for (j, job) in jobs.iter_mut().enumerate() {
-        block[..n].copy_from_slice(&job.val[..n]);
-        if let Some((ref mut tbl, total_jobs)) = table {
-            for (w, bytes) in block[..n].as_chunks::<4>().0.iter().enumerate() {
-                tbl[w * total_jobs + j] = u32::from_le_bytes(*bytes);
-            }
-        }
-        if job.steps == 0 {
-            continue;
-        }
-        if cached != Some(job.key) {
-            key_block[..32].copy_from_slice(&job.key);
-            mid = SHA256_IV;
-            compress256(&mut mid, &[key_block]);
-            cached = Some(job.key);
-        }
-        for step in 0..job.steps {
-            block[n..n + 4].copy_from_slice(&(job.start_pos + step).to_le_bytes());
-            let mut state = mid;
-            compress256(&mut state, &[block]);
-            for (bytes, word) in block[..n].as_chunks_mut::<4>().0.iter_mut().zip(&state) {
-                *bytes = word.to_be_bytes();
-            }
-            if let Some((ref mut tbl, total_jobs)) = table {
-                let row = (step + 1) as usize * val_words;
-                for (w, bytes) in block[..n].as_chunks::<4>().0.iter().enumerate() {
-                    tbl[(row + w) * total_jobs + j] = u32::from_le_bytes(*bytes);
-                }
-            }
-        }
-        job.val[..n].copy_from_slice(&block[..n]);
-        job.start_pos += job.steps;
-        job.steps = 0;
-    }
-    block.zeroize();
 }
 
 struct Sha256GrindOp<'a> {
@@ -2698,7 +2711,14 @@ impl<S: Simd> Operation<S> for Sha256ChainsOp<'_> {
     where
         S: Neon,
     {
-        sha256_neon_chains::<S, 4>(simd, self);
+        sha256_interleaved_chains::<S, 4>(
+            simd,
+            self,
+            #[inline(always)]
+            |key| sha256_neon_key_midstate(simd, key),
+            #[inline(always)]
+            |mids, blocks| sha256_neon_compress(simd, mids, blocks),
+        );
     }
 
     #[inline(always)]
@@ -2706,16 +2726,29 @@ impl<S: Simd> Operation<S> for Sha256ChainsOp<'_> {
     where
         S: X86V4C,
     {
-        // A 16-lane compression costs about 5.5 serial SHA-NI compressions, and each group
-        // of lanes runs as long as its longest chain.
-        let serial: u64 = self.jobs.iter().map(|job| u64::from(job.steps)).sum();
-        let wide: u64 = self
+        // Each wide group runs as long as its longest chain. Use interleaved
+        // SHA-NI when fewer than 5.5 lanes are active on average.
+        let steps: u64 = self.jobs.iter().map(|job| u64::from(job.steps)).sum();
+        let wide_steps: u64 = self
             .jobs
             .chunks(S::U32_LANES)
-            .map(|group| group.iter().map(|job| u64::from(job.steps)).max().unwrap_or(0))
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|job| u64::from(job.steps))
+                    .max()
+                    .unwrap_or(0)
+            })
             .sum();
-        if serial * 2 < wide * 11 {
-            sha256_serial_chains(self);
+        if steps * 2 < wide_steps * 11 {
+            sha256_interleaved_chains::<S, 2>(
+                simd,
+                self,
+                #[inline(always)]
+                |key| sha256_x86_key_midstate(simd, key),
+                #[inline(always)]
+                |mids, blocks| sha256_x86_compress(simd, mids, blocks),
+            );
         } else {
             self.portable(simd);
         }
@@ -2868,114 +2901,6 @@ pub(crate) fn sha256_run_chains(
 
 const SHA3_RATE: usize = 136;
 
-const KECCAK_RC: [u64; 24] = [
-    0x0000_0000_0000_0001,
-    0x0000_0000_0000_8082,
-    0x8000_0000_0000_808a,
-    0x8000_0000_8000_8000,
-    0x0000_0000_0000_808b,
-    0x0000_0000_8000_0001,
-    0x8000_0000_8000_8081,
-    0x8000_0000_0000_8009,
-    0x0000_0000_0000_008a,
-    0x0000_0000_0000_0088,
-    0x0000_0000_8000_8009,
-    0x0000_0000_8000_000a,
-    0x0000_0000_8000_808b,
-    0x8000_0000_0000_008b,
-    0x8000_0000_0000_8089,
-    0x8000_0000_0000_8003,
-    0x8000_0000_0000_8002,
-    0x8000_0000_0000_0080,
-    0x0000_0000_0000_800a,
-    0x8000_0000_8000_000a,
-    0x8000_0000_8000_8081,
-    0x8000_0000_0000_8080,
-    0x0000_0000_8000_0001,
-    0x8000_0000_8000_8008,
-];
-
-macro_rules! keccak_f1600 {
-    ($simd:expr, $a:expr, $xor_rotl:ident, $chi:ident) => {{
-        for &rc in &KECCAK_RC {
-            let c0 = $simd.u64_xor3($simd.u64_xor3($a[0], $a[5], $a[10]), $a[15], $a[20]);
-            let c1 = $simd.u64_xor3($simd.u64_xor3($a[1], $a[6], $a[11]), $a[16], $a[21]);
-            let c2 = $simd.u64_xor3($simd.u64_xor3($a[2], $a[7], $a[12]), $a[17], $a[22]);
-            let c3 = $simd.u64_xor3($simd.u64_xor3($a[3], $a[8], $a[13]), $a[18], $a[23]);
-            let c4 = $simd.u64_xor3($simd.u64_xor3($a[4], $a[9], $a[14]), $a[19], $a[24]);
-
-            let d0 = $simd.u64_xor(c4, $simd.u64_rotate_left::<1>(c1));
-            let d1 = $simd.u64_xor(c0, $simd.u64_rotate_left::<1>(c2));
-            let d2 = $simd.u64_xor(c1, $simd.u64_rotate_left::<1>(c3));
-            let d3 = $simd.u64_xor(c2, $simd.u64_rotate_left::<1>(c4));
-            let d4 = $simd.u64_xor(c3, $simd.u64_rotate_left::<1>(c0));
-
-            let mut b = [$a[0]; 25];
-            b[0] = $simd.u64_xor($a[0], d0);
-            b[10] = $xor_rotl!($simd, $a[1], d1, 1);
-            b[20] = $xor_rotl!($simd, $a[2], d2, 62);
-            b[5] = $xor_rotl!($simd, $a[3], d3, 28);
-            b[15] = $xor_rotl!($simd, $a[4], d4, 27);
-            b[16] = $xor_rotl!($simd, $a[5], d0, 36);
-            b[1] = $xor_rotl!($simd, $a[6], d1, 44);
-            b[11] = $xor_rotl!($simd, $a[7], d2, 6);
-            b[21] = $xor_rotl!($simd, $a[8], d3, 55);
-            b[6] = $xor_rotl!($simd, $a[9], d4, 20);
-            b[7] = $xor_rotl!($simd, $a[10], d0, 3);
-            b[17] = $xor_rotl!($simd, $a[11], d1, 10);
-            b[2] = $xor_rotl!($simd, $a[12], d2, 43);
-            b[12] = $xor_rotl!($simd, $a[13], d3, 25);
-            b[22] = $xor_rotl!($simd, $a[14], d4, 39);
-            b[23] = $xor_rotl!($simd, $a[15], d0, 41);
-            b[8] = $xor_rotl!($simd, $a[16], d1, 45);
-            b[18] = $xor_rotl!($simd, $a[17], d2, 15);
-            b[3] = $xor_rotl!($simd, $a[18], d3, 21);
-            b[13] = $xor_rotl!($simd, $a[19], d4, 8);
-            b[14] = $xor_rotl!($simd, $a[20], d0, 18);
-            b[24] = $xor_rotl!($simd, $a[21], d1, 2);
-            b[9] = $xor_rotl!($simd, $a[22], d2, 61);
-            b[19] = $xor_rotl!($simd, $a[23], d3, 56);
-            b[4] = $xor_rotl!($simd, $a[24], d4, 14);
-
-            for row in 0..5 {
-                let r = row * 5;
-                $a[r] = $chi!($simd, b[r], b[r + 1], b[r + 2]);
-                $a[r + 1] = $chi!($simd, b[r + 1], b[r + 2], b[r + 3]);
-                $a[r + 2] = $chi!($simd, b[r + 2], b[r + 3], b[r + 4]);
-                $a[r + 3] = $chi!($simd, b[r + 3], b[r + 4], b[r]);
-                $a[r + 4] = $chi!($simd, b[r + 4], b[r], b[r + 1]);
-            }
-            $a[0] = $simd.u64_xor($a[0], $simd.u64_splat(rc));
-        }
-    }};
-}
-
-macro_rules! k_xor_rotl_portable {
-    ($simd:expr, $x:expr, $d:expr, $r:expr) => {
-        $simd.u64_rotate_left::<$r>($simd.u64_xor($x, $d))
-    };
-}
-macro_rules! k_xor_rotl_arm_v9 {
-    ($simd:expr, $x:expr, $d:expr, $r:expr) => {
-        $simd.u64_xor_rotate_right::<{ 64 - $r }>($x, $d)
-    };
-}
-macro_rules! k_chi_portable {
-    ($simd:expr, $x:expr, $y:expr, $z:expr) => {
-        $simd.u64_xor($x, $simd.u64_andnot($z, $y))
-    };
-}
-macro_rules! k_chi_x86_v4c {
-    ($simd:expr, $x:expr, $y:expr, $z:expr) => {
-        $simd.u64_ternary::<0xD2>($x, $y, $z)
-    };
-}
-macro_rules! k_chi_arm_v9 {
-    ($simd:expr, $x:expr, $y:expr, $z:expr) => {
-        $simd.u64_bcax($x, $z, $y)
-    };
-}
-
 /// Scalar SHA3-256 chain step: `SHA3-256(key[32] || val[..n] || pos_le[4])[..n]`.
 #[cfg(test)]
 #[inline]
@@ -2986,7 +2911,6 @@ pub(crate) fn sha3_chain_step_scalar(
     n: usize,
     out: &mut [u8],
 ) {
-    use sha3::{Digest as _, Sha3_256};
     let mut h = Sha3_256::new();
     h.update(key);
     h.update(&val[..n]);
@@ -2998,67 +2922,85 @@ pub(crate) fn sha3_chain_step_scalar(
 /// Scalar SHA3-256 salt hash: `SHA3-256(base_key[32] || salt[..n])[..n]`.
 #[inline]
 pub(crate) fn sha3_salt_hash_scalar(base_key: &[u8; 32], salt: &[u8], n: usize, out: &mut [u8]) {
-    use sha3::{Digest as _, Sha3_256};
-    let mut h = Sha3_256::new();
-    h.update(base_key);
-    h.update(&salt[..n]);
-    let d = h.finalize();
+    let d = keccak::sha3_256(&[base_key, &salt[..n]]);
     out[..n].copy_from_slice(&d[..n]);
 }
 
-macro_rules! impl_sha3_grind_body {
-    ($self:expr, $simd:expr, $xor_rotl:ident, $chi:ident) => {{
-        let zero = $simd.u64_splat(0);
-        let lanes = S::U64_LANES;
-        let out_words = $self.n / 8;
-        let in_len = 32 + $self.n;
-        let mut base_block = [0u8; SHA3_RATE];
-        base_block[..32].copy_from_slice($self.base_key);
-        base_block[32..32 + $self.n - 4].copy_from_slice(&$self.salt_prefix[..$self.n - 4]);
-        base_block[in_len] = 0x06;
-        base_block[SHA3_RATE - 1] |= 0x80;
+/// SHA3-256 absorbs each chain step or salt candidate in a single block.
+/// On Armv9 one additional lane runs in integer registers.
+type Sha3Words = [u64; MAX_U64_LANES];
 
-        let mut base_words = [zero; 17];
-        for w in 0..17 {
-            base_words[w] = $simd.u64_splat(u64::from_le_bytes(
-                base_block[w * 8..w * 8 + 8].try_into().unwrap(),
-            ));
+struct Sha3Block([Sha3Words; SHA3_RATE / 8]);
+
+impl Sha3Block {
+    #[inline(always)]
+    fn vectors<S: Simd>(&self, simd: S) -> [S::U64; keccak::WORDS] {
+        let mut state = [simd.u64_splat(0); keccak::WORDS];
+        for (word, row) in state.iter_mut().zip(&self.0) {
+            *word = simd.u64_load(row);
         }
-        let ctr_word_idx = (32 + $self.n - 4) / 8;
-        let ctr_lo_half = u64::from(u32::from_le_bytes(
-            base_block[ctr_word_idx * 8..ctr_word_idx * 8 + 4]
-                .try_into()
-                .unwrap(),
-        ));
+        state
+    }
 
-        let mut ctr_base = 0u32;
-        loop {
-            let mut state = [zero; 25];
-            state[..17].copy_from_slice(&base_words);
-            let mut ctr_w = [0u64; MAX_U64_LANES];
-            for (lane, slot) in ctr_w.iter_mut().enumerate().take(lanes) {
-                *slot = ctr_lo_half | (u64::from(ctr_base + lane as u32) << 32);
-            }
-            state[ctr_word_idx] = $simd.u64_load(&ctr_w);
-
-            keccak_f1600!($simd, state, $xor_rotl, $chi);
-
-            let mut ow = [[0u64; MAX_U64_LANES]; 4];
-            for w in 0..out_words {
-                $simd.u64_store(state[w], &mut ow[w]);
-            }
-            for lane in 0..lanes {
-                let mut digest = [0u8; MAX_N];
-                for w in 0..out_words {
-                    digest[w * 8..w * 8 + 8].copy_from_slice(&ow[w][lane].to_le_bytes());
-                }
-                if digits_sum_matches(&digest, $self.n, $self.w, $self.target_sum) {
-                    return (ctr_base + lane as u32, digest);
-                }
-            }
-            ctr_base = ctr_base.wrapping_add(lanes as u32);
+    #[inline(always)]
+    fn digest<S: Simd>(simd: S, state: &[S::U64; keccak::WORDS]) -> [Sha3Words; 4] {
+        let mut out = [[0; MAX_U64_LANES]; 4];
+        for (word, digest) in state.iter().zip(&mut out) {
+            simd.u64_store(*word, digest);
         }
-    }};
+        out
+    }
+}
+
+impl<S: Simd> Operation<S> for &Sha3Block {
+    type Output = [Sha3Words; 4];
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> Self::Output {
+        let mut state = self.vectors(simd);
+        keccak::permute_many(simd, &mut state);
+        Sha3Block::digest(simd, &state)
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, simd: S) -> Self::Output
+    where
+        S: ArmV9,
+    {
+        // The third lane follows the two vector lanes in each row.
+        let mut state = self.vectors(simd);
+        let mut extra = [0; keccak::WORDS];
+        for (word, row) in extra.iter_mut().zip(&self.0) {
+            *word = row[S::U64_LANES];
+        }
+        keccak::permute_hybrid(simd, &mut state, &mut extra);
+
+        // Preserve lane order so grinding chooses the smallest matching counter.
+        let mut digest = Sha3Block::digest(simd, &state);
+        for (row, word) in digest.iter_mut().zip(extra) {
+            row[S::U64_LANES] = word;
+        }
+        digest
+    }
+}
+
+struct Sha3Width;
+
+impl<S: Simd> Operation<S> for Sha3Width {
+    type Output = usize;
+
+    #[inline(always)]
+    fn portable(self, _: S) -> usize {
+        S::U64_LANES
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, _: S) -> usize
+    where
+        S: ArmV9,
+    {
+        S::U64_LANES + 1
+    }
 }
 
 struct Sha3GrindOp<'a> {
@@ -3074,23 +3016,40 @@ impl<S: Simd> Operation<S> for Sha3GrindOp<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) -> Self::Output {
-        impl_sha3_grind_body!(self, simd, k_xor_rotl_portable, k_chi_portable)
-    }
+        // The counter occupies the top half of the last salt word.
+        let lanes = simd.execute(Sha3Width);
+        let out_words = self.n / 8;
+        let in_len = 32 + self.n;
+        let mut base = [0u8; SHA3_RATE];
+        base[..32].copy_from_slice(self.base_key);
+        base[32..in_len - 4].copy_from_slice(&self.salt_prefix[..self.n - 4]);
+        base[in_len] = 0x06;
+        base[SHA3_RATE - 1] = 0x80;
+        let mut block = Sha3Block([[0; MAX_U64_LANES]; SHA3_RATE / 8]);
+        for (row, bytes) in block.0.iter_mut().zip(base.as_chunks::<8>().0) {
+            row.fill(u64::from_le_bytes(*bytes));
+        }
+        let ctr_word = in_len / 8 - 1;
+        let low = block.0[ctr_word][0];
 
-    #[inline(always)]
-    fn x86_v4c(self, simd: S) -> Self::Output
-    where
-        S: X86V4C,
-    {
-        impl_sha3_grind_body!(self, simd, k_xor_rotl_portable, k_chi_x86_v4c)
-    }
-
-    #[inline(always)]
-    fn arm_v9(self, simd: S) -> Self::Output
-    where
-        S: ArmV9,
-    {
-        impl_sha3_grind_body!(self, simd, k_xor_rotl_arm_v9, k_chi_arm_v9)
+        // Wrapping keeps a three-lane group valid across the end of the counter space.
+        let mut ctr_base = 0u32;
+        loop {
+            for (lane, slot) in block.0[ctr_word][..lanes].iter_mut().enumerate() {
+                *slot = low | (u64::from(ctr_base.wrapping_add(lane as u32)) << 32);
+            }
+            let ow = simd.execute(&block);
+            for lane in 0..lanes {
+                let mut digest = [0u8; MAX_N];
+                for w in 0..out_words {
+                    digest[w * 8..w * 8 + 8].copy_from_slice(&ow[w][lane].to_le_bytes());
+                }
+                if digits_sum_matches(&digest, self.n, self.w, self.target_sum) {
+                    return (ctr_base.wrapping_add(lane as u32), digest);
+                }
+            }
+            ctr_base = ctr_base.wrapping_add(lanes as u32);
+        }
     }
 }
 
@@ -3110,114 +3069,6 @@ pub(crate) fn sha3_grind_salt(
     })
 }
 
-macro_rules! impl_sha3_chains_body {
-    ($self:expr, $simd:expr, $xor_rotl:ident, $chi:ident) => {{
-        let zero = $simd.u64_splat(0);
-        let lanes = S::U64_LANES;
-        let val_words = $self.n / 8;
-        let pos_word_idx = 4 + val_words;
-        let pad_hi_word = $simd.u64_splat(0x8000_0000_0000_0000u64);
-
-        let mut base = 0;
-        while base < $self.jobs.len() {
-            let active = lanes.min($self.jobs.len() - base);
-            let mut key_w = [[0u64; MAX_U64_LANES]; 4];
-            let mut val_w = [[0u64; MAX_U64_LANES]; 4];
-            let mut pos_cur = [0u32; MAX_U64_LANES];
-            let mut rem = [0u32; MAX_U64_LANES];
-            let mut max_steps = 0u32;
-
-            for lane in 0..active {
-                let job = &$self.jobs[base + lane];
-                for w in 0..4 {
-                    key_w[w][lane] = u64::from_le_bytes(job.key[w * 8..w * 8 + 8].try_into().unwrap());
-                }
-                for w in 0..val_words {
-                    val_w[w][lane] = u64::from_le_bytes(job.val[w * 8..w * 8 + 8].try_into().unwrap());
-                }
-                pos_cur[lane] = job.start_pos;
-                rem[lane] = job.steps;
-                if job.steps > max_steps {
-                    max_steps = job.steps;
-                }
-            }
-
-            let mut key_v = [zero; 4];
-            for w in 0..4 {
-                key_v[w] = $simd.u64_load(&key_w[w]);
-            }
-            let mut cur_val = [zero; 4];
-            for w in 0..val_words {
-                cur_val[w] = $simd.u64_load(&val_w[w]);
-            }
-
-            let u32_words = val_words * 2;
-            if let Some((ref mut tbl, total_jobs)) = $self.table {
-                for w in 0..val_words {
-                    let row_lo = (2 * w) * total_jobs + base;
-                    let row_hi = (2 * w + 1) * total_jobs + base;
-                    for lane in 0..active {
-                        tbl[row_lo + lane] = val_w[w][lane] as u32;
-                        tbl[row_hi + lane] = (val_w[w][lane] >> 32) as u32;
-                    }
-                }
-            }
-
-            for step in 0..max_steps {
-                let mut state = [zero; 25];
-                state[..4].copy_from_slice(&key_v);
-                state[4..4 + val_words].copy_from_slice(&cur_val[..val_words]);
-
-                // pos_le[4] followed immediately by SHA3 domain byte 0x06 at byte 4 of the u64 word.
-                let mut pos_pad = [0u64; MAX_U64_LANES];
-                let mut mask_arr = [0u64; MAX_U64_LANES];
-                for lane in 0..active {
-                    pos_pad[lane] = u64::from(pos_cur[lane] + step) | (0x06u64 << 32);
-                    if step < rem[lane] {
-                        mask_arr[lane] = u64::MAX;
-                    }
-                }
-                state[pos_word_idx] = $simd.u64_load(&pos_pad);
-                state[16] = pad_hi_word;
-
-                keccak_f1600!($simd, state, $xor_rotl, $chi);
-
-                let mask = $simd.u64_load(&mask_arr);
-                for w in 0..val_words {
-                    cur_val[w] = $simd.u64_select(mask, state[w], cur_val[w]);
-                }
-
-                if let Some((ref mut tbl, total_jobs)) = $self.table {
-                    let step_base = (step + 1) as usize * u32_words;
-                    let mut ow = [0u64; MAX_U64_LANES];
-                    for w in 0..val_words {
-                        $simd.u64_store(cur_val[w], &mut ow);
-                        let row_lo = (step_base + 2 * w) * total_jobs + base;
-                        let row_hi = (step_base + 2 * w + 1) * total_jobs + base;
-                        for lane in 0..active {
-                            tbl[row_lo + lane] = ow[lane] as u32;
-                            tbl[row_hi + lane] = (ow[lane] >> 32) as u32;
-                        }
-                    }
-                }
-            }
-
-            for w in 0..val_words {
-                $simd.u64_store(cur_val[w], &mut val_w[w]);
-            }
-            for lane in 0..active {
-                let job = &mut $self.jobs[base + lane];
-                for w in 0..val_words {
-                    job.val[w * 8..w * 8 + 8].copy_from_slice(&val_w[w][lane].to_le_bytes());
-                }
-                job.start_pos += job.steps;
-                job.steps = 0;
-            }
-            base += lanes;
-        }
-    }};
-}
-
 struct Sha3ChainsOp<'a> {
     jobs: &'a mut [ChainJob],
     n: usize,
@@ -3229,23 +3080,60 @@ impl<S: Simd> Operation<S> for Sha3ChainsOp<'_> {
 
     #[inline(always)]
     fn portable(mut self, simd: S) {
-        impl_sha3_chains_body!(self, simd, k_xor_rotl_portable, k_chi_portable)
-    }
+        let lanes = simd.execute(Sha3Width);
+        let words = self.n / 8;
+        let pos = 4 + words;
+        for (group, jobs) in self.jobs.chunks_mut(lanes).enumerate() {
+            // All steps share the key and the last padding bit.
+            let mut block = Sha3Block([[0; MAX_U64_LANES]; SHA3_RATE / 8]);
+            for (lane, job) in jobs.iter().enumerate() {
+                for (row, bytes) in block.0.iter_mut().zip(job.key.as_chunks::<8>().0) {
+                    row[lane] = u64::from_le_bytes(*bytes);
+                }
+                for (row, bytes) in block.0[4..pos].iter_mut().zip(job.val.as_chunks::<8>().0) {
+                    row[lane] = u64::from_le_bytes(*bytes);
+                }
+                block.0[16][lane] = 1 << 63;
+            }
 
-    #[inline(always)]
-    fn x86_v4c(mut self, simd: S)
-    where
-        S: X86V4C,
-    {
-        impl_sha3_chains_body!(self, simd, k_xor_rotl_portable, k_chi_x86_v4c)
-    }
+            // Record the initial node and every successor, freezing completed chains.
+            let steps = jobs.iter().map(|job| job.steps).max().unwrap_or(0);
+            for step in 0..=steps {
+                if let Some((ref mut table, total)) = self.table {
+                    for (i, row) in block.0[4..pos].iter().enumerate() {
+                        let offset = 2 * (step as usize * words + i) * total + group * lanes;
+                        for (lane, &word) in row[..jobs.len()].iter().enumerate() {
+                            table[offset + lane] = word as u32;
+                            table[offset + total + lane] = (word >> 32) as u32;
+                        }
+                    }
+                }
+                if step == steps {
+                    break;
+                }
+                for (lane, job) in jobs.iter().enumerate() {
+                    block.0[pos][lane] = u64::from(job.start_pos + step) | (0x06 << 32);
+                }
+                let digest = simd.execute(&block);
+                for (lane, job) in jobs.iter().enumerate() {
+                    if step < job.steps {
+                        for (row, word) in block.0[4..pos].iter_mut().zip(&digest) {
+                            row[lane] = word[lane];
+                        }
+                    }
+                }
+            }
 
-    #[inline(always)]
-    fn arm_v9(mut self, simd: S)
-    where
-        S: ArmV9,
-    {
-        impl_sha3_chains_body!(self, simd, k_xor_rotl_arm_v9, k_chi_arm_v9)
+            // Return the last live node of each chain in the original byte order.
+            for (lane, job) in jobs.iter_mut().enumerate() {
+                for (row, bytes) in block.0[4..pos].iter().zip(job.val.as_chunks_mut::<8>().0) {
+                    *bytes = row[lane].to_le_bytes();
+                }
+                job.start_pos += job.steps;
+                job.steps = 0;
+            }
+            block.0.as_flattened_mut().zeroize();
+        }
     }
 }
 
@@ -3766,7 +3654,14 @@ mod tests {
                 with_table: true,
             });
 
-            // Few chains take the serial path on x86.
+            // Short batches exercise SHA-NI on x86, including an idle final stream.
+            for len in 1..=5 {
+                backends::run!(&RunSha256Chains {
+                    jobs: &init[..len],
+                    n,
+                    with_table: false,
+                });
+            }
             backends::run!(&RunSha256Chains {
                 jobs: &tbl_jobs[..3],
                 n,

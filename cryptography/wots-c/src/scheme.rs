@@ -7,6 +7,7 @@ use commonware_codec::{
     FixedSize, Read, ReadExt, Write, varint::UInt,
 };
 use commonware_cryptography::Secret;
+use commonware_cryptography_keccak::{sha3_256, shake256};
 use commonware_formatting::Hex;
 use commonware_utils::{Array, Span, sequence::FixedBytes};
 use core::{
@@ -343,12 +344,7 @@ pub struct Sha3;
 
 impl private::HashSuite for Sha3 {
     fn hash_32(parts: &[&[u8]]) -> [u8; 32] {
-        use sha3::{Digest as _, Sha3_256 as H};
-        let mut h = H::new();
-        for p in parts {
-            h.update(p);
-        }
-        h.finalize().into()
+        sha3_256(parts)
     }
 
     fn salt_hash(base_key: &[u8; 32], salt: &[u8], n: usize) -> [u8; MAX_N] {
@@ -376,17 +372,14 @@ impl private::HashSuite for Sha3 {
         n: usize,
         out: &mut [[u8; MAX_N]],
     ) {
-        use sha3::{
-            Shake256,
-            digest::{ExtendableOutput as _, Update as _, XofReader as _},
-        };
-        let mut h = Shake256::default();
-        h.update(domain);
-        h.update(seed);
-        h.update(label);
-        h.update(&counter.to_le_bytes());
+        // Derive every start in one SHAKE256 stream.
         let mut buf = [0u8; MAX_L * MAX_N];
-        h.finalize_xof().read(&mut buf[..l * n]);
+        shake256(
+            &[domain, seed, label, &counter.to_le_bytes()],
+            &mut buf[..l * n],
+        );
+
+        // Store the active bytes of each node and erase the contiguous copy.
         for (i, slot) in out.iter_mut().enumerate().take(l) {
             slot[..n].copy_from_slice(&buf[i * n..(i + 1) * n]);
         }

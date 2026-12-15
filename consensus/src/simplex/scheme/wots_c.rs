@@ -3,9 +3,14 @@
 //! [`Scheme`] is **attributable** and **batchable**. Each validator registers an epoch Merkle
 //! tree (`EpochRoots<V, E>`) covering `E::SLOTS` one-time WOTS+C keys partitioned across
 //! `E::NUM_ROOTS` subtrees. Each vote (`Notarize`, `Nullify`, or `Finalize`) signs with the
-//! next monotonic slot and includes its `E::SUBTREE_HEIGHT`-hash authentication path. Size
-//! `E::SLOTS` for worst-case view-based vote count across the epoch (up to two votes per view
-//! plus nullifies); once exhausted, the signer stops emitting votes for the rest of the epoch.
+//! next monotonic slot and includes its `E::SUBTREE_HEIGHT`-hash authentication path.
+//!
+//! Budget `E::SLOTS` for all signing attempts, including slots spent before a crash.
+//! Retrying a journaled nullify reuses its signature. A timeout can advance the view
+//! without advancing the height, so an epoch length in blocks gives no finite bound.
+//! If too many signers run out, a quorum cannot finalize the next epoch boundary.
+//! Use this scheme only with a bound on attempts or a way to authenticate new trees
+//! independently of progress in the current epoch.
 
 use crate::simplex::{scheme::Namespace, types::Subject};
 use commonware_cryptography_wots_c::impl_certificate_wots_c;
