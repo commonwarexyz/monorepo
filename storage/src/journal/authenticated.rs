@@ -131,17 +131,19 @@ impl<F: Family, H: Hasher, Item: Encode + Send + Sync, S: Strategy>
         let items = Arc::new(items);
         let merkle = inner.merkleize(base, &hasher);
 
-        // The inner batch retains its parent's record and the records the parent retains that
-        // `base` had not applied. A batch has a record exactly when it has items, so keeping the
-        // items of the same ancestors pairs the two lists one for one.
+        // The inner batch retains the newest of its parent's retained records, then the parent's
+        // own record, or none of them once `base` has applied the parent. A batch has a record
+        // exactly when it has items, so keeping the items of the same ancestors pairs the two
+        // lists one for one.
         let ancestor_items = parent.map_or_else(Vec::new, |parent| {
-            let own = (!parent.items.is_empty()).then(|| Arc::clone(&parent.items));
-            let inherited = merkle.ancestor_count() - usize::from(own.is_some());
-            let first = parent.ancestor_items.len() - inherited;
-            parent.ancestor_items[first..]
+            let own = (!parent.items.is_empty()).then_some(&parent.items);
+            let candidates = parent.ancestor_items.len() + usize::from(own.is_some());
+            parent
+                .ancestor_items
                 .iter()
-                .cloned()
                 .chain(own)
+                .skip(candidates - merkle.ancestor_count())
+                .cloned()
                 .collect()
         });
         Arc::new(MerkleizedBatch {
@@ -715,8 +717,8 @@ where
     /// - Returns [`Error::Merkle`] with [`merkle::Error::StaleBatch`] if the journal is not at
     ///   the chain's base or an ancestor's tip (for example, after a different fork or `batch`
     ///   itself was applied).
-    /// - Returns [`Error::Merkle`] with [`merkle::Error::AncestorDropped`] if an unapplied
-    ///   ancestor's items or Merkle record are missing from `batch`.
+    /// - Returns [`Error::Merkle`] with [`merkle::Error::AncestorDropped`] if the journal lacks
+    ///   changes from an ancestor that `batch` does not retain.
     /// - Returns [`Error::Journal`] if appending the items fails.
     pub async fn apply_batch(
         mut self,

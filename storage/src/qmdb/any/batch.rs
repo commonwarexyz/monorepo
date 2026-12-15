@@ -3203,8 +3203,7 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H,
     }
 
     /// The operation chunks this batch holds, newest first, each with the location of its first
-    /// operation: this batch's own operations, then its ancestors'. The ancestors' chunks are
-    /// those of the retained ancestors, and the parent's when the database had applied it.
+    /// operation: this batch's own operations, then its retained ancestors'.
     fn chunks(&self) -> impl Iterator<Item = (u64, &[Operation<F, U>])> {
         let mut base = *self.bounds.tip.size;
         iter::once(self.journal_batch.items())

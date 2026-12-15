@@ -85,8 +85,8 @@ where
 /// Read the operation at `loc` from this batch's items or its retained ancestor items, or return
 /// `None` when the caller must read from the database.
 ///
-/// `loc` must be at or above the chain's recorded database boundary. The journal batch holds the
-/// retained ancestors' chunks, and the parent's when the database had applied it.
+/// `loc` must be at or above the chain's recorded database boundary. The journal batch holds
+/// exactly the retained ancestors' chunks.
 fn read_chain_op<'a, F: Family, H: Hasher, V: ValueEncoding, S: Strategy>(
     batch: &'a MerkleizedBatch<F, H, V, S>,
     loc: u64,
