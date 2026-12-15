@@ -81,8 +81,10 @@
 //! It requires Linux kernel 7.0 or newer. See [crate::iouring] for details.
 
 use super::{
-    Generation, Layout, Pending, create_header, hold::Hold, open_partition_dir, resolve_header,
-    sync_dir, sync_open_dir,
+    Generation, Layout, Pending, create_header,
+    directory::{Queues, Turn},
+    hold::Hold,
+    open_partition_dir, resolve_header, sync_dir, sync_open_dir,
 };
 use crate::{
     BlobVersion, Buf, Error, Handle, IoBufMut, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
@@ -98,11 +100,7 @@ use crate::{
     },
 };
 use commonware_formatting::hex;
-use commonware_utils::{
-    Widen,
-    channel::oneshot,
-    sync::{AsyncMutex, OwnedAsyncMutexGuard},
-};
+use commonware_utils::{Widen, channel::oneshot, sync::AsyncMutex};
 use futures::{
     FutureExt as _, Stream, StreamExt as _,
     stream::{self, FuturesUnordered},
@@ -134,8 +132,11 @@ pub struct Config {
 /// Filesystem storage with one logical open per blob. Each request executes on the worker that
 /// registers it, or on the blocking I/O worker when a blocking worker registers it.
 ///
-/// Namespace operations are serialized. [crate::Storage::start_remove_many] awaits each
-/// durable removal in order before it returns. Dropping the call can leave a removed prefix.
+/// Opens, scans and removals submit on first poll. They run in submission order within
+/// each partition, concurrently across partitions. A submitted operation progresses even
+/// if the caller stops polling or drops it. Reopens wait for outstanding mutations and
+/// flush debt outside the turn. Shutdown can abandon a waiter with [Error::Closed] but
+/// finishes work already handed to the blocking pool.
 ///
 /// A blob removal completes once the name is durably gone. The worker then releases the
 /// namespace and closes the file it held across the unlink. The directory hold lasts through
@@ -147,9 +148,9 @@ pub struct Config {
 /// complete.
 #[derive(Clone)]
 pub struct Storage {
-    /// One turn per directory operation, assigned in submission order.
-    turns: Arc<AsyncMutex<()>>,
-    /// Schedules waits without retaining the runner.
+    /// Shared by all contexts of this runtime.
+    queues: Arc<Queues>,
+    /// Lets a blocking or foreign caller submit a wait without retaining the runner.
     runtime: OnceLock<Weak<Runtime>>,
     /// Root directory containing blob partitions.
     storage_directory: Arc<PathBuf>,
@@ -175,7 +176,7 @@ impl Storage {
             )
         });
         Self {
-            turns: Arc::new(AsyncMutex::new(())),
+            queues: Arc::new(Queues::default()),
             runtime: OnceLock::new(),
             storage_directory: Arc::new(storage_directory),
             blob_layouts,
@@ -194,7 +195,7 @@ impl Storage {
         self.runtime.get().map_or_else(storage_pool, Weak::upgrade)
     }
 
-    /// Reserve the next namespace turn on the first poll and run `job` once
+    /// Reserve the partition's next turn on the first poll and run `job` once
     /// the preceding operation releases its turn.
     ///
     /// The caller waits only for the result. The scheduler owns a queued wait
@@ -205,6 +206,7 @@ impl Storage {
     /// the second argument afterwards, while still holding the directory.
     async fn dispatch<T: Send + 'static>(
         &self,
+        partition: &str,
         job: impl FnOnce(&Self, &mut Option<File>) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let storage = self.clone();
@@ -212,20 +214,21 @@ impl Storage {
 
         // Only a job that owns the turn needs a blocking thread. Keep the
         // storage directory held until the whole sequence finishes.
-        let run = move |turn: OwnedAsyncMutexGuard<()>| {
+        let run = move |turns: Vec<Turn>, ready: Result<(), Error>| {
             let work = move |admitted: Result<(), Error>| {
                 // Rejection runs this closure on the submitting thread.
                 // Return the admission error without touching the filesystem.
                 let mut unlinked = None;
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     admitted?;
+                    ready?;
                     job(&storage, &mut unlinked)
                 }));
 
                 // A failed send drops the undelivered blob here. Release
                 // its claim on the name before another open can see it.
                 let _ = send.send(result);
-                drop(turn);
+                drop(turns);
 
                 // Reclaiming the file's blocks can be slow. The durable
                 // removal and the next operation need not wait for it.
@@ -248,20 +251,12 @@ impl Storage {
             }
         };
 
-        // Avoid allocating a waiter on the uncontended path.
-        if let Ok(turn) = self.turns.clone().try_lock_owned() {
-            run(turn);
-        } else {
-            // The first poll enters the mutex's FIFO. Deferring it to the
-            // scheduler would let a later submission take this turn.
-            let mut turn = Box::pin(self.turns.clone().lock_owned());
-            match futures::poll!(&mut turn) {
-                Poll::Ready(turn) => run(turn),
-                Poll::Pending => {
-                    let runtime = self.runtime().ok_or(Error::Closed)?;
-                    runtime.wait_for_turn(async move { run(turn.await) });
-                }
-            }
+        if let Some(wait) = self
+            .queues
+            .submit(&[partition], None, AsyncMutex::lock_owned, run)
+            && let Some(runtime) = self.runtime()
+        {
+            runtime.wait_for_turn(wait);
         }
 
         // Shutdown can discard a queued wait. A job that ran delivers its
@@ -273,7 +268,7 @@ impl Storage {
     }
 
     /// Remove a blob or a partition and make the removal durable. The caller holds the
-    /// namespace lock. A removed blob is left open in `unlinked` on success and on a failed
+    /// partition turn. A removed blob is left open in `unlinked` on success and on a failed
     /// directory sync, so the caller decides where it is closed.
     fn remove_locked(
         &self,
@@ -311,9 +306,9 @@ impl Storage {
             _ => Error::Io(error.into()),
         })?;
 
+        // Retire the removed names before the directory sync makes the removal durable.
         #[cfg(test)]
         self.pending.checkpoint("before_forget");
-        // Retire the removed names before the directory sync makes the removal durable.
         self.pending.forget(partition, None);
 
         #[cfg(test)]
@@ -334,9 +329,10 @@ impl crate::Storage for Storage {
     ) -> Result<(Blob, u64, BlobVersion), Error> {
         super::validate_names(partition, Some(name))?;
 
+        let queued = partition;
         let partition = partition.to_owned();
         let name = name.to_vec();
-        let open = self.dispatch(move |storage, _| {
+        let open = self.dispatch(queued, move |storage, _| {
             let partition = partition.as_str();
             let name = name.as_slice();
 
@@ -457,9 +453,10 @@ impl crate::Storage for Storage {
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
         super::validate_names(partition, name)?;
 
+        let queued = partition;
         let partition = partition.to_owned();
         let name = name.map(<[u8]>::to_vec);
-        self.dispatch(move |storage, unlinked| {
+        self.dispatch(queued, move |storage, unlinked| {
             let result = storage.remove_locked(&partition, name.as_deref(), unlinked);
 
             #[cfg(test)]
@@ -473,8 +470,9 @@ impl crate::Storage for Storage {
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
         super::validate_names(partition, None)?;
 
+        let queued = partition;
         let partition = partition.to_owned();
-        self.dispatch(move |storage, _| {
+        self.dispatch(queued, move |storage, _| {
             let partition = partition.as_str();
 
             let path = storage.storage_directory.join(partition);
@@ -3411,6 +3409,57 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A slow unlink serializes its own partition only. An open abandoned
+    /// behind it still runs after the unlink and before a later scan.
+    #[test]
+    fn test_partition_progress_and_submission_order() {
+        let (storage, dir) = create_test_storage();
+        let cfg = iouring::Config::default()
+            .with_worker_threads(NZUsize!(1))
+            .with_max_blocking_threads(NZU32!(2));
+        iouring::Runner::new(cfg).start(|_| async {
+            drop(storage.open("a", b"old").await.unwrap());
+            let (entered, release) = storage.pending.pause_at("unlink");
+            let mut remove = Box::pin(storage.remove("a", Some(b"old")));
+            commonware_macros::select! {
+                result = entered => result.unwrap(),
+                _ = &mut remove => panic!("unlink did not pause"),
+            }
+            drop(remove);
+            let mut scan = Box::pin(storage.scan("a"));
+            assert!(futures::poll!(&mut scan).is_pending());
+            assert!(storage.open("a", b"new").now_or_never().is_none());
+
+            drop(storage.open("b", b"other").await.unwrap());
+            assert_eq!(storage.scan("b").await.unwrap(), [b"other".to_vec()]);
+            storage.remove("b", None).await.unwrap();
+            assert!(!dir.join("a").join(hex(b"new")).exists());
+            release.send(()).unwrap();
+
+            // The successor finishes before anyone polls the first scan again.
+            assert_eq!(storage.scan("a").await.unwrap(), [b"new".to_vec()]);
+            assert!(scan.await.unwrap().is_empty());
+            drop(storage.open("a", b"new").await.unwrap());
+        });
+        assert!(storage.queues.is_empty());
+        drop(storage);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_unobserved_directory_operations() {
+        let (storage, dir) = create_test_storage();
+        let cfg = iouring::Config::default()
+            .with_worker_threads(NZUsize!(1))
+            .with_max_blocking_threads(NZU32!(1));
+        iouring::Runner::new(cfg).start(|_| async {
+            shared::check_unobserved_directory(&storage, &storage.queues).await;
+        });
+        assert!(storage.queues.is_empty());
+        drop(storage);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A dedicated worker cannot keep opening files ahead of its queued
     /// closes, even if the only blocking task never yields.
     #[test]
@@ -3517,7 +3566,7 @@ mod tests {
     fn test_directory_job_panic_releases_turn() {
         let (storage, dir) = create_test_storage();
         iouring::Runner::default().start(|_| async {
-            let job = storage.dispatch::<()>(|_, _| panic!("directory job"));
+            let job = storage.dispatch::<()>("p", |_, _| panic!("directory job"));
 
             assert!(AssertUnwindSafe(job).catch_unwind().await.is_err());
 

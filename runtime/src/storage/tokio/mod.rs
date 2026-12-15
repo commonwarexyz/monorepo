@@ -1095,31 +1095,7 @@ mod tests {
             let storage_directory =
                 env::temp_dir().join(format!("storage_tokio_unpolled_{}", random_suffix()));
             let storage = Storage::new(Config::new(storage_directory.clone(), Layout::ALL));
-            drop(storage.open("partition", b"a").await.unwrap());
-
-            // A scan queues behind a held turn and is not polled again.
-            let turn = storage.queue("partition").lock_owned().await;
-            let mut scan = Box::pin(storage.scan("partition"));
-            assert!(futures::poll!(&mut scan).is_pending());
-            drop(turn);
-
-            // A later open on the partition completes while the scan stays unpolled.
-            drop(storage.open("partition", b"b").await.unwrap());
-
-            // The scan ran in its turn, before the open created its blob.
-            assert_eq!(scan.await.unwrap(), vec![b"a".to_vec()]);
-
-            // A removal of the partition queues behind a held turn and is dropped. It still runs
-            // before the scan that follows it.
-            let turn = storage.queue("partition").lock_owned().await;
-            let mut removal = Box::pin(storage.remove("partition", None));
-            assert!(futures::poll!(&mut removal).is_pending());
-            drop(removal);
-            drop(turn);
-            assert!(matches!(
-                storage.scan("partition").await,
-                Err(Error::PartitionMissing(_))
-            ));
+            shared::check_unobserved_directory(&storage, &storage.partitions.queues).await;
             drop(storage);
             fs::remove_dir_all(storage_directory).unwrap();
         })
