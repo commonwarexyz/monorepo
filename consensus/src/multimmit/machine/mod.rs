@@ -67,8 +67,10 @@ mod accountability;
 mod artifact;
 mod capability;
 mod chain;
+#[cfg(any(test, feature = "fuzz"))]
+pub(crate) use chain::ChainState;
 #[cfg(test)]
-pub(crate) use {chain::ChainState, vote_body::VoteBodyProgress};
+pub(crate) use vote_body::VoteBodyProgress;
 mod core_state;
 mod da;
 mod durability;

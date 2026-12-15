@@ -24,7 +24,8 @@ use crate::{
         mocks::{
             Committee, Ed25519, Fixture, FnDsa, RecordingReporter,
             cluster::{
-                BOUNDED_QUOTA, Cluster, ClusterOptions, LaunchSpec, link_all, start_network,
+                BOUNDED_QUOTA, Cluster, ClusterOptions, LaunchSpec, link_all, page_cache,
+                start_network,
             },
         },
         types::{Activity, ClosingReport, Context as BlockContext, PaymentReport, ReportBase},
@@ -38,11 +39,9 @@ use commonware_cryptography_fn_dsa::FnDsa512;
 use commonware_p2p::simulated::{Link, Oracle};
 use commonware_parallel::Sequential;
 use commonware_resolver::p2p::{self, Producer};
-use commonware_runtime::{
-    Clock as _, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic::Context,
-};
+use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic::Context};
 use commonware_utils::{
-    NZDuration, NZU16, NZUsize, channel::oneshot, probability, sequence::U64, sync::Mutex, test_rng,
+    NZDuration, NZUsize, channel::oneshot, probability, sequence::U64, sync::Mutex, test_rng,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -525,7 +524,7 @@ fn offline_validator_catches_up_across_bls_fn_dsa_bls_and_ed25519() {
                 protocol: &old.config,
                 scheme: &old.verifier,
                 tuning: Tuning::default(),
-                page_cache: CacheRef::new(NZU16!(4096), NZUsize!(8)),
+                page_cache: page_cache(),
                 max_choices: NZUsize!(64),
                 max_bytes: NZUsize!(65536),
             },
