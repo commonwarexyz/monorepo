@@ -1,11 +1,10 @@
-//! Vectorized 32.32 signed fixed-point (`FXR`) FFT and polynomial operations for keygen.
-//!
-//! Matches `crate::fn_dsa::kgen::{fxp, vect}` bit-for-bit on every backend using pure integer
-//! `commonware-simd` 64-bit and 32-bit lanes.
+//! Signed 32.32 fixed-point arithmetic for key generation. The vector FFT and polynomial products
+//! preserve the rounding of the scalar `FXR` operations.
 
 use crate::fn_dsa::kgen::fxp::{FXC, FXR, GM_TAB};
 use commonware_simd::Simd;
 
+/// Sign bit of a signed 32.32 value.
 const SIGN_BIT: u64 = 1u64 << 63;
 
 #[inline(always)]
@@ -273,6 +272,7 @@ mod tests {
         }
     }
 
+    /// A product taken through the FFT and its inverse must agree with the scalar coefficients.
     #[test]
     fn fxp_fft_matches_scalar_bit_for_bit() {
         for logn in [9u32, 10] {
@@ -286,6 +286,8 @@ mod tests {
             check_consistent(|| FxpFftOp { logn, a, b });
             let got = dispatch(FxpFftOp { logn, a, b });
 
+            // Recompute the same product with the scalar operations and compare the raw fixed-point
+            // words.
             let mut ra = [FXR::ZERO; 1024];
             let mut rb = [FXR::ZERO; 1024];
             for i in 0..n {
@@ -297,7 +299,10 @@ mod tests {
             ref_mul_fft(logn, &mut ra[..n], &rb[..n]);
             vect_iFFT(logn, &mut ra[..n]);
             for i in 0..n {
-                assert_eq!(got[i], ra[i].0, "mismatch at logn={logn} i={i}");
+                assert_eq!(
+                    got[i], ra[i].0,
+                    "the fixed-point product must match at logn={logn}, coefficient {i}"
+                );
             }
         }
     }

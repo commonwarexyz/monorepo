@@ -20,8 +20,10 @@ pub(crate) struct Sampler<T: PRNG> {
     logn: u32,
 }
 
-// Binary64 significands of 1/(2 * 1.8205^2) and log(2), scaled by 2^55 and 2^53.
+/// Binary64 significand of 1/(2 * 1.8205^2), scaled by 2^55.
 const INV_2SQRSIGMA0: u64 = 5435486223186882;
+
+/// Binary64 significand of log(2), scaled by 2^53.
 const LOG2: u64 = 6243314768165359;
 
 // For logn = 1 to 10, n = 2^logn:
@@ -94,9 +96,8 @@ const GAUSS0: [[u32; 3]; 18] = [
 // 1/log(2)
 const INV_LOG2: FLR = FLR::scaled(6497320848556798, -52);
 
-// Derive the sampler parameters that depend only on the inverse standard
-// deviation isigma for degree logn: dss = isigma^2/2, and ccs =
-// sigma_min*isigma in the fixed-point form of FLR::expm_scale().
+// Precompute the two values that stay fixed across samples from a leaf. The inverse variance
+// contributes `dss` and the ratio `sigma_min / sigma` supplies the fixed-point scale.
 #[inline]
 pub(crate) fn leaf_params(logn: u32, isigma: FLR) -> (FLR, u64) {
     // dss = 1/(2*sigma^2) = 0.5*(isigma^2)
@@ -238,16 +239,11 @@ impl<T: PRNG> Sampler<T> {
         let sw = s as u32;
         let s = (sw | (63u32.wrapping_sub(sw) >> 16)) & 63;
 
-        // Scale ccs*exp(-r) up from 63 bits, then divide by 2^s.
+        // Scale ccs*exp(-r) up from 63 bits, then divide by 2^s. Subtracting one maps the upper
+        // endpoint 2^64 to 2^64 - 1 with a bias below the precision of the approximation.
         //
-        // The "-1" operation makes sure that the value fits on 64 bits
-        // (i.e. if r = 0 then we may get 2^64 and we prefer 2^64-1 in
-        // that case). This bias is below the precision of the exponential.
-        //
-        // Since the shift is over a 64-bit value and the shift count is
-        // nominally secret, we should use a special shift process because
-        // some 32-bit architecture employ a non-constant-time routine
-        // in that case.
+        // The exponent is secret. Split off the shift by 32 so the remaining count fits in five
+        // bits on targets with variable-time wide shift helpers.
         let z = (FLR::expm_p63_scaled(r, ccs) << 1).wrapping_sub(1);
         let z = (z ^ ((z ^ (z >> 32)) & ((s >> 5) as u64).wrapping_neg())) >> (s & 31);
 
@@ -437,6 +433,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::fn_dsa::{shake::SHAKE256_PRNG, sign::flr::FLR};
 
+    /// Integer products must preserve the rounded sampler correction and the reduced exponent.
     #[test]
     fn sampler_products_match_rounded_operations() {
         // Cover every integer in the half-Gaussian support.
@@ -453,7 +450,11 @@ pub(crate) mod tests {
             let s = (x * INV_LOG2).trunc();
             let r = x - FLR::from_i64(s) * log2;
             let scaled = x.expm_remainder(mul_small(s as u32, LOG2));
-            assert_eq!(scaled, FLR::expm_scale(r), "x = {x:?}");
+            assert_eq!(
+                scaled,
+                FLR::expm_scale(r),
+                "the fixed-point remainder must match the rounded reduction for x = {x:?}"
+            );
         };
         for s in 1..=260 {
             let boundary = (FLR::from_i64(s) * log2).0;

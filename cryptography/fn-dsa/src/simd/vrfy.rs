@@ -49,6 +49,8 @@ macro_rules! vrfy_key_impl {
 
         impl VerifyingKey for $typename {
             fn decode(src: &[u8]) -> Option<Self> {
+                // Check the degree and decode the coefficients before preparing the key for
+                // multiplication.
                 if src.len() != vrfy_key_size($logn) || src[0] != ($logn as u8) {
                     return None;
                 }
@@ -77,6 +79,8 @@ macro_rules! vrfy_key_impl {
                 hv: &[u8],
             ) -> bool {
                 if sig.len() != signature_size($logn) || sig[0] != (0x30 + $logn) as u8 {
+                    // Reject an incorrect size, degree or noncanonical second component before
+                    // polynomial arithmetic.
                     return false;
                 }
                 let n = 1usize << $logn;
@@ -84,6 +88,9 @@ macro_rules! vrfy_key_impl {
                 if !codec::comp_decode(&sig[41..], &mut s2i[..n]) {
                     return false;
                 }
+
+                // Use the external message representative if supplied. Otherwise hash the message
+                // with the key and context.
                 let mu = if id.0.len() == 1 && id.0[0] == 0xFE {
                     assert!(hv.len() == 64);
                     let mut mubuf = [0u8; 64];
@@ -93,6 +100,7 @@ macro_rules! vrfy_key_impl {
                     compute_mu(&self.hashed_key, ctx, id, hv)
                 };
 
+                // Recover the target from the nonce and compute the two squared norms.
                 let mut c_ext = [0u16; 1 << $logn];
                 hash_to_point(&sig[1..41], &mu, &mut c_ext[..n]);
 
@@ -104,6 +112,8 @@ macro_rules! vrfy_key_impl {
                     h_mont: &self.h_mont[..n],
                     t2: &mut t2[..n],
                 });
+
+                // Reject an overflowing sum before comparing it with the bound for this degree.
                 norm1 < norm2.wrapping_neg() && (norm1 + norm2) <= SQBETA[$logn]
             }
         }

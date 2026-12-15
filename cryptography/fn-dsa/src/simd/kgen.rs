@@ -1,10 +1,8 @@
-//! `commonware-simd` FN-DSA key pair generators using integer-only SIMD.
+//! Integer-only FN-DSA key generation.
 //!
-//! Each 31-bit prime NTT/iNTT and root table (`simd::mp31`), big-integer CRT reconstruction,
-//! modular reduction and scaled subtraction (`simd::zint31`), 32.32 fixed-point FFT/iFFT
-//! (`simd::fxp`) and division, and mod-q invertibility check (`simd::mq`) is structured as a
-//! small `Operation` with `#[inline(always)]` helpers. Every output byte is bit-for-bit identical to
-//! `crate::fn_dsa::kgen::KeyPairGenerator512` and `KeyPairGenerator1024`.
+//! The NTRU solver uses transforms over 31-bit primes for exact products and a 32.32 fixed-point
+//! FFT for reduction. Candidate sampling and rejection order must agree with the scalar generator
+//! so a seed expands to the same key on every backend.
 
 use super::{
     fxp::{vect_fft, vect_ifft, vect_mul_fft, vect_mul_realconst, vect_mul_selfadj_fft},
@@ -33,12 +31,25 @@ use crate::fn_dsa::{
 use commonware_simd::{Operation, Simd, dispatch};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+/// Modulus on the right of `f G - g F = q`.
 const Q: u32 = 12289;
+
+/// Number of 31-bit words per coefficient of `f`, `g` and the reduced solution at each depth.
 const MOD_SMALL_BL: [usize; 11] = [1, 1, 2, 3, 4, 8, 14, 27, 53, 104, 207];
+
+/// Number of 31-bit words per coefficient of the lifted solution before reduction.
 const MOD_LARGE_BL: [usize; 10] = [1, 2, 3, 6, 11, 21, 40, 78, 155, 308];
+
+/// First depth whose intermediate `f` and `g` are saved, indexed by the original log degree.
 const MIN_SAVE_FG: [u32; 11] = [0, 0, 1, 2, 2, 2, 2, 2, 3, 3, 4];
+
+/// Minimum log degree for subtracting scaled products in the transform domain below depth one.
 const MIN_LOGN_FGNTT: u32 = 4;
+
+/// Number of high words in each coefficient approximation during reduction.
 const WORD_WIN: [usize; 10] = [1, 1, 2, 2, 2, 3, 3, 4, 5, 7];
+
+/// Bits removed from the scale per reduction step, indexed by the original log degree.
 const REDUCE_BITS: [u32; 11] = [10, 10, 10, 10, 10, 10, 10, 10, 10, 9, 8];
 
 /// Largest `U64_LANES` of any backend.
@@ -177,8 +188,8 @@ impl<S: Simd> Operation<S> for Depth0ReduceOp<'_> {
     }
 }
 
-/// `out[i] = (Q + g[i] * big_f[i]) / f[i] mod p` for NTT values, which solves
-/// `f G - g F = Q` for `G` pointwise.
+/// Solves `f G - g F = q` pointwise in the transform domain. For nonzero `f[i]`,
+/// `G[i] = (q + g[i] * F[i]) / f[i] mod p`.
 struct SolveGOp<'a> {
     n: usize,
     g: &'a [u32],
@@ -249,7 +260,7 @@ fn mp_root(logn: u32, mut g: u32, p: u32, p0i: u32) -> u32 {
     g
 }
 
-/// Dispatched `poly::mp_mkgm`.
+/// Builds the forward transform roots in bit-reversed order.
 fn dispatch_mkgm(logn: u32, g: u32, p: u32, p0i: u32, gm: &mut [u32]) {
     dispatch(RevPowersOp {
         logn,
@@ -261,7 +272,7 @@ fn dispatch_mkgm(logn: u32, g: u32, p: u32, p0i: u32, gm: &mut [u32]) {
     });
 }
 
-/// Dispatched `poly::mp_mkigm`.
+/// Builds the inverse transform roots in bit-reversed order.
 fn dispatch_mkigm(logn: u32, ig: u32, p: u32, p0i: u32, igm: &mut [u32]) {
     dispatch(RevPowersOp {
         logn,
@@ -273,7 +284,7 @@ fn dispatch_mkigm(logn: u32, ig: u32, p: u32, p0i: u32, igm: &mut [u32]) {
     });
 }
 
-/// Dispatched `poly::mp_mkgmigm`.
+/// Builds both root tables for the same prime and degree.
 fn dispatch_mkgmigm(logn: u32, g: u32, ig: u32, p: u32, p0i: u32, gm: &mut [u32], igm: &mut [u32]) {
     dispatch_mkgm(logn, g, p, p0i, gm);
     dispatch_mkigm(logn, ig, p, p0i, igm);
@@ -453,8 +464,8 @@ fn vect_adj_fft_u64(logn: u32, a: &mut [u64]) {
     }
 }
 
-/// One quotient bit of [`fxr_div_vec`]: `b` is 1 when `num - y` has a clear sign bit, then
-/// `q = 2 q + b` and `num = 2 (num - b y)`.
+/// Produces one quotient bit for [`fxr_div_vec`]. If `num >= y`, subtract `y` and append a one to
+/// `q`. Otherwise append a zero. Double the remainder for the next bit.
 #[inline(always)]
 fn fxr_div_step<S: Simd>(simd: S, q: S::U64, num: S::U64, y: S::U64) -> (S::U64, S::U64) {
     let b = simd.u64_xor(simd.u64_shr::<63>(simd.u64_sub(num, y)), simd.u64_splat(1));
@@ -463,10 +474,8 @@ fn fxr_div_step<S: Simd>(simd: S, q: S::U64, num: S::U64, y: S::U64) -> (S::U64,
     (q, simd.u64_shl::<1>(num))
 }
 
-/// `FXR::inner_div` in every `U64` lane: the rounded fixed-point quotient `x / y`.
-///
-/// Follows the reference bit by bit: a restoring division that produces one quotient bit
-/// per step from the top, with the 31 low bits of `|x|` fed into the remainder as it shifts.
+/// Computes the rounded 32.32 quotient in each lane. Restoring division consumes the high bits
+/// first, feeding the low 31 bits of `|x|` into the remainder as it shifts.
 #[inline(always)]
 fn fxr_div_vec<S: Simd>(simd: S, x: S::U64, y: S::U64) -> S::U64 {
     let zero = simd.u64_splat(0);
@@ -476,6 +485,7 @@ fn fxr_div_vec<S: Simd>(simd: S, x: S::U64, y: S::U64) -> S::U64 {
     let sy = simd.u64_sub(zero, simd.u64_shr::<63>(y));
     let y = simd.u64_sub(simd.u64_xor(y, sy), sy);
 
+    // Generate the integer and fractional bits from the unsigned magnitudes.
     let mut q = zero;
     let mut num = simd.u64_shr::<31>(x);
     let mut feed = simd.u64_shl::<33>(x);
@@ -487,15 +497,16 @@ fn fxr_div_vec<S: Simd>(simd: S, x: S::U64, y: S::U64) -> S::U64 {
     for _ in 0..33 {
         (q, num) = fxr_div_step(simd, q, num, y);
     }
+
+    // Round from the doubled remainder before restoring the sign.
     let b = simd.u64_xor(simd.u64_shr::<63>(simd.u64_sub(num, y)), one);
     let q = simd.u64_add(q, b);
     let s = simd.u64_xor(sx, sy);
     simd.u64_sub(simd.u64_xor(q, s), s)
 }
 
-/// Returns whether [`fxr_div_vec`] runs on `S`, rather than the scalar division.
-///
-/// Its 65 serial steps on two `u64` lanes do not beat the scalar division.
+/// Selects [`fxr_div_vec`] for four or more independent quotients per vector. Each quotient has a
+/// serial dependency across all 64 bits.
 #[inline(always)]
 const fn fxr_div_vectorized<S: Simd>() -> bool {
     S::U64_LANES >= 4
@@ -884,12 +895,14 @@ fn make_fg_step(logn_top: u32, depth: u32, work: &mut [u32]) {
     let slen = MOD_SMALL_BL[depth as usize];
     let tlen = MOD_SMALL_BL[(depth + 1) as usize];
 
+    // Reserve the front of the buffer for the reduced pair at half the degree.
     let data = work;
     data.copy_within(0..(2 * n * slen), 2 * hn * tlen);
     let (fd, data) = data.split_at_mut(hn * tlen);
     let (gd, data) = data.split_at_mut(hn * tlen);
     let (fgs, data) = data.split_at_mut(2 * n * slen);
 
+    // Adjacent transform points correspond to opposite roots. Their product halves the degree.
     {
         let (fs, gs) = fgs.split_at_mut(n * slen);
         let (igm, _) = data.split_at_mut(n);
@@ -919,6 +932,7 @@ fn make_fg_step(logn_top: u32, depth: u32, work: &mut [u32]) {
         }
     }
 
+    // Reconstruct coefficients only when the next level needs additional primes.
     if tlen > slen {
         zint_rebuild_crt(fgs, slen, n, 2, true, data);
 
@@ -982,6 +996,7 @@ fn solve_ntru_deepest(logn: u32, f: &[i8], g: &[i8], tmp: &mut [u32]) -> bool {
     zint_rebuild_crt(fgp, slen, 1, 2, false, t1);
     let (fp, gp) = fgp.split_at_mut(slen);
 
+    // A Bezout relation for the two resultants gives a solution after scaling by q.
     if zint_bezout(gp_out, fp_out, fp, gp, t1) != 0xFFFFFFFF {
         return false;
     }
@@ -1007,6 +1022,7 @@ fn solve_ntru_intermediate(
     let llen = MOD_LARGE_BL[depth as usize];
     let tlen = MOD_SMALL_BL[(depth + 1) as usize];
 
+    // Reload this level if the descent saved it. Recompute shallower levels from the original key.
     let min_sav = MIN_SAVE_FG[logn_top as usize];
     if depth < min_sav {
         make_fg_intermediate(logn_top, f, g, depth, &mut tmp_u32[(tlen * hn)..]);
@@ -1018,6 +1034,7 @@ fn solve_ntru_intermediate(
         tmp_u32.copy_within(sav_off..(sav_off + 2 * slen * n), tlen * hn);
     }
 
+    // Move the deeper solution past f and g before expanding it into residues.
     tmp_u32.copy_within(0..(tlen * hn), (llen + 2 * slen) * n);
     tmp_u32.copy_within((tlen * hn)..(tlen * hn + 2 * slen * n), llen * n);
 
@@ -1035,6 +1052,8 @@ fn solve_ntru_intermediate(
         }
     }
 
+    // Lift F at the paired roots for each prime. Once all original residues are consumed, the
+    // coefficient form supplies the remaining primes.
     {
         let (big_ft, work) = tmp_u32[..].split_at_mut(llen * n);
         let (fgt, work) = work.split_at_mut(2 * slen * n);
@@ -1082,6 +1101,7 @@ fn solve_ntru_intermediate(
         zint_rebuild_crt(big_ft, llen, n, 1, true, work);
     }
 
+    // Use the high words of f to approximate its inverse at the precision needed for reduction.
     let use_sub_ntt = depth > 1 && logn >= MIN_LOGN_FGNTT;
     let slen_adj = if use_sub_ntt { slen + 1 } else { slen };
     let rlen = WORD_WIN[depth as usize];
@@ -1118,6 +1138,7 @@ fn solve_ntru_intermediate(
         let (rt3, work) = tmp_fxr.split_at_mut(n);
         let (rt1, _) = work.split_at_mut(n);
 
+        // Reuse the transforms of f across all reductions at this depth.
         if use_sub_ntt {
             let (gm, tn) = t2.split_at_mut(n);
             for (i, prime) in PRIMES.iter().enumerate().take(slen_adj) {
@@ -1132,6 +1153,7 @@ fn solve_ntru_intermediate(
             ft.copy_from_slice(&tn[..(slen_adj * n)]);
         }
 
+        // Subtract scaled multiples of f until F fits the target word length.
         let mut fg_len = llen;
         let reduce_bits = REDUCE_BITS[logn_top as usize];
         loop {
@@ -1168,6 +1190,8 @@ fn solve_ntru_intermediate(
             } else {
                 scale_big_fg -= reduce_bits;
             }
+
+            // Only discard a high word if it extends the sign of the retained coefficient.
             while fg_len > slen && 31 * ((fg_len - slen) as u32) > scale_big_fg - scale_fg + 30 {
                 fg_len -= 1;
                 let off = (fg_len - 1) << logn;
@@ -1205,6 +1229,7 @@ fn solve_ntru_depth0(
     let (t4, work) = work.split_at_mut(n);
     let (t5, _) = work.split_at_mut(n);
 
+    // Lift the half-degree solution with the values of g at opposite roots.
     dispatch_mkgm(logn, P0.g, p, p0i, t4);
     poly_mp_set(logn - 1, t1, p);
     dispatch_mp_ntt(logn - 1, t1, t4, p, p0i);
@@ -1220,6 +1245,7 @@ fn solve_ntru_depth0(
         t1[(i << 1) + 1] = mp_mmul(ga, mf, p, p0i);
     }
 
+    // Every transformed coefficient of f must be invertible to recover G at this prime.
     poly_mp_set_small(logn, f, p, t3);
     dispatch_mp_ntt(logn, t3, t4, p, p0i);
     for &v in &t3[..n] {
@@ -1238,6 +1264,8 @@ fn solve_ntru_depth0(
         p0i,
         r2,
     });
+
+    // Pair conjugate points to form the numerator and real denominator of the reduction quotient.
     for i in 0..hn {
         let tf0 = t3[i];
         let tf1 = t3[n - 1 - i];
@@ -1276,7 +1304,9 @@ fn solve_ntru_depth0(
         t3[i] = mp_norm(t3[i], p) as u32;
     }
 
+    /// Scale both inputs by 2^-10 in 32.32 format. The common factor cancels in their quotient.
     const SCALE: u32 = 32 - 10;
+
     for i in 0..n {
         let x = ((t3[i] as i32) as i64) << SCALE;
         tmp_fxr[i] = x as u64;
@@ -1298,6 +1328,7 @@ fn solve_ntru_depth0(
         t2[i] = mp_set(FXR(rt3[i]).round(), p);
     }
 
+    // Apply the rounded quotient in the transform domain and solve again for G.
     dispatch_mkgm(logn, PRIMES[0].g, p, p0i, t5);
     poly_mp_set_small(logn, f, p, t3);
     poly_mp_set_small(logn, g, p, t4);
@@ -1348,6 +1379,7 @@ fn solve_ntru(
     assert!(f.len() == n && g.len() == n);
     assert!(big_f.len() == n && big_g.len() == n);
 
+    // Solve at degree one, then lift the solution back to the full degree.
     if !solve_ntru_deepest(logn, f, g, tmp_u32) {
         return false;
     }
@@ -1360,6 +1392,7 @@ fn solve_ntru(
         return false;
     }
 
+    // Check all coefficients of F and G before narrowing either polynomial.
     for &v in &tmp_u32[..(2 * n)] {
         let z = v as i32;
         if !(-127..=127).contains(&z) {
@@ -1396,6 +1429,7 @@ fn keygen_inner(
     let (big_g, _) = tmp_i8.split_at_mut(n);
     let (h, t16) = tmp_u16.split_at_mut(n);
 
+    // Sample f first. A rejected f must consume no randomness for g.
     let mut rng = <shake::SHAKE256_PRNG as PRNG>::new(seed);
     loop {
         gauss::sample_f(logn, &mut rng, f);
@@ -1420,12 +1454,14 @@ fn keygen_inner(
         }
     }
 
+    // Encode the public polynomial h = g / f in transform order.
     mq::mqpoly_div_small_nttx(logn, f, g, h, t16);
 
     vrfy_key[0] = logn as u8;
     let j = 1 + codec::modq_encode(h, &mut vrfy_key[1..]);
     assert!(j == vrfy_key.len());
 
+    // The private encoding includes f, g, F and the public key hash. Decoding recovers G.
     sign_key[0] = 0x50 + (logn as u8);
     let nbits_fg = match logn {
         2..=5 => 8,
@@ -1451,7 +1487,7 @@ mod tests {
         *state
     }
 
-    /// FFT-like fixed-point values: mostly moderate magnitudes, some extremes.
+    /// Mix extreme values into a sample of moderate fixed-point FFT inputs.
     fn fxr_values(seed: u64) -> [u64; 1024] {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut out = [0u64; 1024];
@@ -1503,6 +1539,8 @@ mod tests {
         }
     }
 
+    /// Fixed-point division must agree with scalar rounding for the inverse norm, inverse and
+    /// quotient.
     #[test]
     fn fxr_division_matches_scalar_across_profiles() {
         for logn in 1..=10u32 {
@@ -1518,20 +1556,36 @@ mod tests {
                 for i in 0..hn {
                     let z1 = FXR(a[i]).sqr() + FXR(a[i + hn]).sqr();
                     let z2 = FXR(b[i]).sqr() + FXR(b[i + hn]).sqr();
-                    assert_eq!(norm[i], (r / (z1 + z2)).0, "invnorm logn={logn} i={i}");
+                    assert_eq!(
+                        norm[i],
+                        (r / (z1 + z2)).0,
+                        "the inverse norm must match scalar division at logn={logn}, index {i}"
+                    );
 
                     let re = FXR(a[i]);
                     let im = -FXR(a[i + hn]);
                     let z = re.sqr() + FXR(a[i + hn]).sqr();
-                    assert_eq!(inv[i], (re.mul2e(e) / z).0, "inv re logn={logn} i={i}");
-                    assert_eq!(inv[i + hn], (im.mul2e(e) / z).0, "inv im logn={logn} i={i}");
+                    assert_eq!(
+                        inv[i],
+                        (re.mul2e(e) / z).0,
+                        "the real part of the inverse must match scalar division at logn={logn}, index {i}"
+                    );
+                    assert_eq!(
+                        inv[i + hn],
+                        (im.mul2e(e) / z).0,
+                        "the imaginary part of the inverse must match scalar division at logn={logn}, index {i}"
+                    );
 
                     let c = FXR(b[i]);
-                    assert_eq!(quo[i], (FXR(a[i]) / c).0, "div re logn={logn} i={i}");
+                    assert_eq!(
+                        quo[i],
+                        (FXR(a[i]) / c).0,
+                        "the real part of the quotient must match scalar division at logn={logn}, index {i}"
+                    );
                     assert_eq!(
                         quo[i + hn],
                         (FXR(a[i + hn]) / c).0,
-                        "div im logn={logn} i={i}"
+                        "the imaginary part of the quotient must match scalar division at logn={logn}, index {i}"
                     );
                 }
             }
@@ -1565,6 +1619,7 @@ mod tests {
         }
     }
 
+    /// Recover `G` as in scalar modular division, including zero divisors and short final groups.
     #[test]
     fn solve_g_matches_scalar_across_profiles() {
         let p = P0.p;
@@ -1589,7 +1644,10 @@ mod tests {
             for i in 0..n {
                 let mg = mp_mmul(g[i], P0.R2, p, P0.p0i);
                 let want = mp_div(mp_add(Q, mp_mmul(mg, big_f[i], p, P0.p0i), p), f[i], p);
-                assert_eq!(out[i], want, "n={n} i={i}");
+                assert_eq!(
+                    out[i], want,
+                    "G must match scalar division for n={n}, index {i}"
+                );
             }
         }
     }

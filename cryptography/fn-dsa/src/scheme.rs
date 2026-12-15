@@ -125,9 +125,13 @@ pub struct PrivateKey<V: Variant> {
 
 /// Keys expanded from one seed.
 struct Keys<V: Variant> {
+    /// Seed retained for private key encoding.
     seed: Secret<[u8; SEED_LENGTH]>,
-    /// fn-dsa signer with the basis and LDL tree it precomputes from the key, zeroized on drop.
+
+    /// Expanded signing state. The production signer clears the basis and LDL tree on drop.
     signer: Box<V::SigningKey>,
+
+    /// Derived public key shared by all clones.
     public_key: PublicKey<V>,
 }
 
@@ -165,8 +169,8 @@ impl<V: Variant> Signer for PrivateKey<V> {
     fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature {
         let mu = compute_union_mu(self.keys.public_key.verifier.hashed_key(), namespace, msg);
 
-        // Signing works in scratch buffers of its own that zeroize when they drop. fn-dsa's
-        // derived seeds can leave traces on the stack.
+        // Each signature has its own scratch buffers. They are wiped on drop, but the compiler may
+        // leave copies of derived seeds on the stack.
         let mut signature = vec![0u8; Signature::<V>::SIZE];
         self.keys
             .signer
@@ -1038,6 +1042,7 @@ mod tests {
 
     fn assert_backends_bit_identical<Ref: Variant, SimdVar: Variant>() {
         for seed_idx in 0u8..4 {
+            // Expand the same seed with both implementations and compare the encoded public keys.
             let seed = [seed_idx.wrapping_mul(37).wrapping_add(1); SEED_LENGTH];
             let ref_sk = PrivateKey::<Ref>::decode(Copying(seed.as_slice())).unwrap();
             let simd_sk = PrivateKey::<SimdVar>::decode(Copying(seed.as_slice())).unwrap();
@@ -1047,9 +1052,10 @@ mod tests {
             assert_eq!(
                 ref_pk.as_ref(),
                 simd_pk.as_ref(),
-                "public key mismatch for seed {seed_idx}"
+                "public keys must agree for seed {seed_idx}"
             );
 
+            // Check exact signature bytes before testing verification.
             for msg_idx in 0u8..3 {
                 let msg = [msg_idx.wrapping_mul(19).wrapping_add(seed_idx); 48];
                 let ref_sig = ref_sk.sign(NAMESPACE, &msg);
@@ -1057,17 +1063,17 @@ mod tests {
                 assert_eq!(
                     ref_sig.as_ref(),
                     simd_sig.as_ref(),
-                    "signature mismatch for seed {seed_idx} msg {msg_idx}"
+                    "signatures must agree for seed {seed_idx} and message {msg_idx}"
                 );
                 assert!(ref_pk.verify(NAMESPACE, &msg, &ref_sig));
                 assert!(simd_pk.verify(NAMESPACE, &msg, &simd_sig));
 
-                // Cross-decode and verify.
+                // Verify the scalar key and signature after decoding both through the SIMD variant.
                 let simd_pk_from_ref = PublicKey::<SimdVar>::decode(ref_pk.encode()).unwrap();
                 let simd_sig_from_ref = Signature::<SimdVar>::decode(ref_sig.encode()).unwrap();
                 assert!(simd_pk_from_ref.verify(NAMESPACE, &msg, &simd_sig_from_ref));
 
-                // Single-bit corruption is rejected.
+                // A bit flip in the compressed second component must invalidate the signature.
                 let mut bad = simd_sig.to_vec();
                 bad[S2_OFFSET] ^= 1;
                 let bad_sig = Signature::<SimdVar>::decode(bad).unwrap();
@@ -1076,11 +1082,13 @@ mod tests {
         }
     }
 
+    /// FN-DSA-512 must match the scalar public keys and deterministic signatures.
     #[test]
     fn fn_dsa_512_bit_identical_to_portable() {
         assert_backends_bit_identical::<PortableFnDsa512, FnDsa512>();
     }
 
+    /// FN-DSA-1024 must match the scalar public keys and deterministic signatures.
     #[test]
     fn fn_dsa_1024_bit_identical_to_portable() {
         assert_backends_bit_identical::<PortableFnDsa1024, FnDsa1024>();

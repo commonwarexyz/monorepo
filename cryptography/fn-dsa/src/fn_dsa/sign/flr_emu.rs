@@ -72,19 +72,12 @@ const fn norm64(m: u64, e: i32) -> (u64, i32) {
     (ulsh(m, c), e - (c as i32))
 }
 
-// Shifts by a 64-bit value, with a possibly secret shift count. We
-// assume the presence of a barrel shifter, so that the shift count
-// remains secret. On 64-bit architectures, we can make that
-// assumption for all shift counts from 0 to 63, but on a 32-bit
-// system, a 64-bit shift will typically invoke a subroutine which
-// may be non-constant-time (this has been observed on 32-bit ARM
-// and PowerPC, though it depends on the compiler). We use the ursh,
-// irsh and ulsh functions to implement such shifts (irsh is an
-// arithmetic right shift; ursh and ulsh are logical shifts).
+// The shift count can be secret. Native shifts assume a barrel shifter with count-independent
+// timing. On narrower targets a compiler may lower a variable 64-bit shift to a helper that
+// branches on the count.
 //
-// A 64-bit architecture shifts 64-bit words in one instruction for every
-// count, so these functions use the native shifts there. Both forms give
-// the same result for every count from 0 to 63.
+// On narrower targets, first select the shift by 32 with a mask, then shift by the low five bits.
+// `irsh` preserves the sign. `ursh` and `ulsh` shift in zeros.
 #[cfg(not(target_pointer_width = "64"))]
 #[inline(always)]
 const fn ursh(x: u64, n: u32) -> u64 {
@@ -124,12 +117,9 @@ const fn irsh(x: i64, n: u32) -> i64 {
     x >> (n & 63)
 }
 
-// Return the high 64 bits of the 128-bit product x*y.
-// Every x86-64 CPU computes a 64x64->128 product in constant time. Other
-// targets use 32-bit multiplications instead, because some 64-bit CPUs
-// (e.g. ARM Cortex-A53 and A55) and all 32-bit platforms may shortcut
-// the wide product depending on the operands. Both forms return the same
-// value.
+// Return the high half of x*y. On x86-64 the wide multiply assumes operand-independent timing.
+// Elsewhere, combine products of 32-bit halves because wide multipliers and compiler helpers can
+// take shortcuts based on the operands.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 const fn umulh(x: u64, y: u64) -> u64 {
@@ -150,9 +140,8 @@ const fn umulh(x: u64, y: u64) -> u64 {
         + (x1 as u64) * (y1 as u64)
 }
 
-// For x and y lower than 2^53, return floor(x*y / 2^50), with the lowest
-// bit set to 1 if any of the dropped bits is non-zero (sticky bit).
-// As in umulh(), only x86-64 uses the 64x64->128 product.
+// For x and y below 2^53, return floor(x*y / 2^50) with bit 0 set if any discarded bit was nonzero.
+// The wide product has the same timing requirements as umulh().
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 const fn mul_sticky50(x: u64, y: u64) -> u64 {
@@ -725,8 +714,7 @@ impl FLR {
         Self::make_z(0, e, q)
     }
 
-    // Convert the scaling factor ccs (0 <= ccs <= 1) of expm_p63_scaled()
-    // into its fixed-point form.
+    // Convert the sampler scale to the fixed-point word consumed by expm_p63_scaled().
     #[inline]
     pub(crate) fn expm_scale(ccs: Self) -> u64 {
         (ccs.mul2p63().trunc() as u64) << 1
@@ -761,23 +749,19 @@ impl FLR {
         scaled.wrapping_sub(rounded << 10) << 1
     }
 
-    // Computes 2^63*ccs*exp(-r) for 0 <= r < log(2) and 0 <= ccs <= 1.
-    // The inputs are the fixed-point words from expm_remainder and expm_scale.
+    // Approximate 2^63 * ccs * exp(-r) using the words from expm_remainder and expm_scale. The
+    // sampler reduces the exponent modulo log(2).
     pub(crate) fn expm_p63_scaled(z: u64, ccs: u64) -> u64 {
-        // The polynomial approximation of exp(-x) is from FACCT:
-        //   https://eprint.iacr.org/2018/1234
-        // Specifically, the values are extracted from the implementation
-        // referenced by FACCT, available at:
-        //   https://github.com/raykzhao/gaussian
+        // Evaluate the FACCT polynomial for exp(-r) from highest degree to lowest.
+        //     https://eprint.iacr.org/2018/1234
+        //     https://github.com/raykzhao/gaussian
         let mut y = Self::EXPM_COEFFS[0];
         for i in 1..Self::EXPM_COEFFS.len() {
             // Compute z*y over 128 bits, but keep only the top 64 bits.
             y = Self::EXPM_COEFFS[i].wrapping_sub(umulh(z, y));
         }
 
-        // The scaling factor must be applied at the end. Since y is now
-        // in fixed-point notation, we have to convert the factor to the
-        // same format, and we do an extra integer multiplication.
+        // Apply the precomputed fixed-point scale only after evaluating the polynomial.
         umulh(ccs, y)
     }
 

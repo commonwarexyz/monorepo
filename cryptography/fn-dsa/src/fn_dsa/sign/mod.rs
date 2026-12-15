@@ -114,11 +114,8 @@ pub trait SigningKey: Sized {
         sig: &mut [u8],
     ) -> Option<()>;
 
-    /// Generate a signature without modifying the instance, so that
-    /// several threads can sign with one shared key.
-    ///
-    /// Parameters and output are the same as for `sign()`. The default
-    /// implementation signs with a copy of the instance.
+    /// Signs with the same inputs and output as `sign()` while allowing concurrent use of a shared
+    /// key. The default implementation signs with a clone.
     fn sign_shared(
         &self,
         rnd: &[u8; 40],

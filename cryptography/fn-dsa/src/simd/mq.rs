@@ -1,10 +1,8 @@
-//! Arithmetic modulo `q = 12289` for FN-DSA verification and keygen inside `commonware-simd` scopes.
+//! Polynomial arithmetic modulo `q = 12289` for key generation and verification.
 //!
-//! Uses the same internal `[1, q]` representation and `R = 2^32` Montgomery reduction as
-//! `crate::fn_dsa::mq`, so every output is bit-for-bit identical across all backends.
-//! Twiddle factors are pre-multiplied by `Q1I mod 2^32` at compile time so each butterfly uses
-//! two 32-bit multiplies instead of three, and runs inside `commonware-simd`'s target-feature
-//! dispatch scope.
+//! The internal representation uses `q` for zero. Precomputing the product of each twiddle factor
+//! and `Q1I` leaves two 32-bit multiplications per butterfly. The loops run within the selected
+//! target-feature scope.
 
 use crate::fn_dsa::{
     codec::B_INF,
@@ -12,8 +10,13 @@ use crate::fn_dsa::{
 };
 use commonware_simd::Simd;
 
+/// FN-DSA coefficient modulus.
 const Q: u32 = 12289;
+
+/// Negative inverse of `Q` modulo 2^32 for Montgomery reduction.
 const Q1I: u32 = 4143984639;
+
+/// Square of the Montgomery radix modulo `Q`.
 const R2: u32 = 5664;
 
 const fn make_precomp_table(src: &[u16; 1024]) -> [u32; 1024] {
@@ -28,6 +31,7 @@ const fn make_precomp_table(src: &[u16; 1024]) -> [u32; 1024] {
 
 /// Pre-multiplied twiddle factors `GM[i] * Q1I mod 2^32` so each butterfly uses 2 multiplies.
 const GM_Q1I: [u32; 1024] = make_precomp_table(&GM);
+
 /// Pre-multiplied inverse twiddle factors `iGM[i] * Q1I mod 2^32`.
 const IGM_Q1I: [u32; 1024] = make_precomp_table(&iGM);
 
@@ -173,8 +177,8 @@ pub(crate) fn mqpoly_ntt_to_int<S: Simd>(_simd: S, logn: u32, a: &mut [u16]) {
     }
 }
 
-/// Converts a decoded verifying-key polynomial `h` (external NTT `u16`) into pre-multiplied
-/// Montgomery form: the `[1, q]` representative of `h[i] * R mod q`, multiplied by `Q1I mod 2^32`.
+/// Prepares each public key coefficient for Montgomery multiplication. Encode `h[i] * R mod q` in
+/// `1..=q`, then multiply by `Q1I` modulo `2^32`.
 #[inline(always)]
 pub(crate) fn mqpoly_ext_to_mont_u32<S: Simd>(_simd: S, logn: u32, src: &[u16], dst: &mut [u32]) {
     let n = 1usize << logn;
@@ -199,6 +203,8 @@ pub(crate) fn mqpoly_small_is_invertible<S: Simd>(
         let x = (-(v as i32)) as u32;
         *d = Q.wrapping_sub(x.wrapping_add((x >> 16) & Q)) as u16;
     }
+
+    // A zero at any transform point makes the polynomial noninvertible. Its internal value is q.
     mqpoly_int_to_ntt(simd, logn, tmp);
     let mut r = 0xFFFF_FFFFu32;
     for &v in &tmp[..n] {
@@ -207,8 +213,8 @@ pub(crate) fn mqpoly_small_is_invertible<S: Simd>(
     (r >> 16) != 0
 }
 
-/// Fused polynomial verification kernel returning `(norm1, norm2)` for `s1 = c - s2 * h` given
-/// pre-multiplied Montgomery `h_mont_q1i`.
+/// Returns both squared norms for `s1 = c - s2 * h`. The first saturates if its running sum reaches
+/// 2^31 or any coefficient exceeds the magnitude bound.
 #[inline(always)]
 pub(crate) fn mqpoly_verify_poly<S: Simd>(
     simd: S,
@@ -224,7 +230,7 @@ pub(crate) fn mqpoly_verify_poly<S: Simd>(
     let h_mont_q1i = &h_mont_q1i[..n];
     let t2 = &mut t2[..n];
 
-    // Pass 1: fused signed_to_int(s2i -> t2) and squared norm of s2i.
+    // Accumulate the squared norm while converting s2 to the internal representation.
     let mut norm2 = 0u32;
     for (&v, dst) in s2i.iter().zip(t2.iter_mut()) {
         let vi = i32::from(v);
@@ -234,18 +240,14 @@ pub(crate) fn mqpoly_verify_poly<S: Simd>(
         *dst = ext.wrapping_add(Q & (ext.wrapping_sub(1) >> 16)) as u16;
     }
 
-    // Forward NTT of s2.
+    // Multiply by the prepared public key in the transform domain to obtain s2 * h.
     mqpoly_int_to_ntt(simd, logn, t2);
-
-    // Pointwise multiply by pre-multiplied verifying key h_mont_q1i.
     for (p, &hm) in t2.iter_mut().zip(h_mont_q1i.iter()) {
         *p = mq_mmul_precomp_scalar(u32::from(*p), hm) as u16;
     }
-
-    // Inverse NTT of s2 * h.
     mqpoly_ntt_to_int(simd, logn, t2);
 
-    // Pass 2: fused (c_ext - t2_int) -> ext, squared norm, and L-infinity check.
+    // Center each coefficient of s1 before checking its magnitude and adding its square.
     let mut norm1 = 0u32;
     let mut sat = 0u32;
     for (&ce, &s2h) in c_ext.iter().zip(t2.iter()) {
@@ -290,6 +292,7 @@ mod tests {
         }
     }
 
+    /// The fused verifier must return the same pair of squared norms as the scalar implementation.
     #[test]
     fn mq_verify_matches_scalar_across_profiles() {
         for logn in [9u32, 10] {

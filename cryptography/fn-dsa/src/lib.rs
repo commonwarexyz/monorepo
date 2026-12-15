@@ -1,6 +1,6 @@
-//! FN-DSA (Falcon) implementation of the [commonware_cryptography::Verifier] and
-//! [commonware_cryptography::Signer] traits, using integer-only `commonware-simd` kernels
-//! bit-compatible with [fn-dsa](https://crates.io/crates/fn-dsa) 0.4.0.
+//! FN-DSA (Falcon) implementations of [commonware_cryptography::Signer] and
+//! [commonware_cryptography::Verifier] compatible with [fn-dsa](https://crates.io/crates/fn-dsa)
+//! 0.4.0.
 //!
 //! Every type takes its parameter set as a [Variant]. Sizes are in bytes:
 //!
@@ -43,12 +43,12 @@
 //! This crate passes 40 zero bytes as `rnd`, as `commonware_cryptography_ml_dsa` passes 32, so
 //! a key always produces the same signature for a message.
 //!
-//! FN-DSA signs with floating-point arithmetic. If one key ever signs the same message with two
-//! signers that do not compute identical results, the two signatures can reveal the private key
-//! (see [Do Not Disturb a Sleeping Falcon](https://eprint.iacr.org/2024/1709)). The
-//! signer therefore computes floating-point values with integer operations only (bit-identical to
-//! the vendored scalar reference), which gives the same result on every target. No hardware
-//! floating point or rounding mode takes part.
+//! Two signers that round differently can expose the private key when they sign the same message
+//! with the same coins. See [Do Not Disturb a Sleeping Falcon](https://eprint.iacr.org/2024/1709).
+//!
+//! The signer implements binary64 arithmetic with integer operations. Its rounding is independent
+//! of the hardware floating-point mode and must match the vendored scalar implementation bit for
+//! bit.
 //!
 //! # Warning
 //!

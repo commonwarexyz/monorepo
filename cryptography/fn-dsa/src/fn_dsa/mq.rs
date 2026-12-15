@@ -348,8 +348,8 @@ pub fn mqpoly_NTT_to_int(logn: u32, a: &mut [u16]) {
     }
 }
 
-/// Fused polynomial verification kernel returning `(norm1, norm2)` for `s1 = c - s2 * h` given
-/// pre-Montgomery `h_mont`.
+/// Returns the squared norms of `s1 = c - s2 * h` and `s2`. The public key `h_mont` is in
+/// Montgomery form.
 pub fn mqpoly_verify_poly(
     logn: u32,
     s2i: &[i16],
@@ -760,7 +760,7 @@ mod tests {
             mqpoly_int_to_ext(logn, &mut t1_ref);
             let ref_norm1 = mqpoly_sqnorm_binf(logn, &t1_ref);
 
-            // Fused verification kernel must match the reference multi-pass pipeline.
+            // The fused path must preserve both norms, including the coefficient bound on s1.
             let mut h_mont = h.clone();
             mqpoly_to_mont(logn, &mut h_mont);
             let mut t2 = vec![0u16; n];

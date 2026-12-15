@@ -1,9 +1,12 @@
-//! Vectorized big-integer kernels of key generation over `commonware-simd` 32-bit lanes.
+//! Key generation with interleaved 31-bit words.
 //!
-//! Integers use the layout of `crate::fn_dsa::kgen::zint31`: in a set of `n` integers, word
-//! `j` of integer `k` sits at index `j * n + k`. CRT reconstruction, reduction modulo small
-//! primes, and scaled polynomial subtraction match `zint31::zint_rebuild_CRT`,
-//! `zint31::zint_mod_small_signed` and `poly::poly_sub_scaled` bit for bit on every backend.
+//! For `n` integers, position `j * n + k` holds word `j` of integer `k`. One vector can cover the
+//! same word of several integers or consecutive words of an entire narrow set.
+//!
+//! ```text
+//!     n = 2      word 0   word 1   word 2
+//!                a0 b0    a1 b1    a2 b2
+//! ```
 
 use super::mp31::{mp_add_vec, mp_mmul_vec, mp_sub_vec, tbmask_vec};
 use crate::fn_dsa::kgen::{
@@ -16,6 +19,7 @@ use crate::fn_dsa::kgen::{
 };
 use commonware_simd::{Operation, Simd, dispatch};
 
+/// Mask for the 31 data bits of each word.
 const W31: u32 = 0x7FFF_FFFF;
 
 /// Largest `U32_LANES` of any backend.
@@ -279,10 +283,8 @@ pub(crate) fn zint_mod_small_signed_many(
 
 /// `F -= f * k * 2^sc` over `Z[X]/(X^n + 1)`, like `poly::poly_sub_scaled`.
 ///
-/// The reference adds the `n^2` scaled products one at a time, each with its own carry
-/// chain. Their sum modulo `2^(31 * flen_big)` is the same, so here all products for one
-/// coefficient word are summed exactly before a single carry pass. With `n` dividing
-/// `U32_LANES`, one vector covers whole words of all coefficients:
+/// Addition modulo `2^(31 * flen_big)` lets each word accumulate the contributions of all `n` terms
+/// before a single carry pass. When `n` divides `U32_LANES`, each vector spans all coefficients.
 ///
 /// ```text
 ///   position m = v * n + j          (word v of coefficient j)
@@ -349,15 +351,18 @@ fn sub_scaled_words<S: Simd, const N: usize>(
         *s = (f[fend - N + c] >> 30).wrapping_neg() >> 1;
     }
 
-    // Per term i: lane permutation, |a(j, i)|, and the sign mask and bias of each product.
-    // Adding B = 2^62 keeps every product nonnegative without changing its low 31 bits.
+    /// Bias each signed product by `2^62`. This keeps it nonnegative and preserves its low 31 bits.
     const BIAS: u64 = 1 << 62;
+
     let mut perm = [[0u32; MAX_LANES]; N];
     let mut abs_a = [[0u32; MAX_LANES]; N];
     let mut sign_e = [[0u64; MAX_LANES / 2]; N];
     let mut sign_o = [[0u64; MAX_LANES / 2]; N];
     let mut bias_e = [[0u64; MAX_LANES / 2]; N];
     let mut bias_o = [[0u64; MAX_LANES / 2]; N];
+
+    // Only the public indices choose the rotation and the negacyclic sign. Extract the sign of the
+    // secret coefficient with a mask, including for i32::MIN.
     for i in 0..N {
         let kpos = k[i] as i32;
         let kneg = kpos.wrapping_neg();
@@ -617,8 +622,8 @@ fn rebuild_wide<S: Simd>(
 
 /// CRT reconstruction for `n < U32_LANES`, with `n` dividing `U32_LANES`.
 ///
-/// One vector spans `U32_LANES / n` consecutive words of all `n` integers of a set, in
-/// their memory order. Garner's step then runs across words instead of integers:
+/// A vector holds `U32_LANES / n` consecutive words of all `n` integers. This layout evaluates
+/// independent terms of the same residue in parallel.
 ///
 /// ```text
 ///   residue:  x mod p = sum_j w[j] * 2^(31 j) mod p     (dot product with a table)
@@ -626,10 +631,8 @@ fn rebuild_wide<S: Simd>(
 ///             w'[j] = (z[j] mod 2^31) + (z[j - 1] >> 31) (one-word carry, no chain)
 /// ```
 ///
-/// Words stay below `2^32` without full carry propagation, which a single pass at the end
-/// performs. Since every intermediate represents the same integer as the scalar reference,
-/// the final words match it exactly. Returns false, leaving all buffers untouched, when the
-/// sizes exceed the local buffers.
+/// Each intermediate word fits in 32 bits. One final pass propagates the carries. If the inputs
+/// exceed the local buffers, return `false` without modifying them.
 #[inline(always)]
 fn rebuild_narrow<S: Simd>(
     simd: S,
@@ -835,6 +838,7 @@ mod tests {
     use crate::fn_dsa::kgen::{mp31::mp_Rx31, zint31::zint_rebuild_CRT};
     use commonware_simd::check_consistent;
 
+    /// Capacity in words of the fixed test buffers.
     const CAP: usize = 4096;
 
     struct CrtOp {
@@ -919,6 +923,7 @@ mod tests {
         }
     }
 
+    /// Signed reduction must agree with the scalar result for short and long inputs.
     #[test]
     fn mod_small_signed_matches_scalar_across_profiles() {
         let mut seed = 1000u64;
@@ -953,7 +958,10 @@ mod tests {
                 let rx = mp_Rx31(dlen as u32, pr.p, pr.p0i, pr.R2);
                 for k in 0..n {
                     let want = zint_mod_small_signed(&src[k..], dlen, n, pr.p, pr.p0i, pr.R2, rx);
-                    assert_eq!(got[k], want, "dlen={dlen} n={n} k={k}");
+                    assert_eq!(
+                        got[k], want,
+                        "the residue must agree at dlen={dlen}, n={n}, index {k}"
+                    );
                 }
             }
         }
@@ -990,6 +998,7 @@ mod tests {
         }
     }
 
+    /// Scaled subtraction must preserve signed carries at limb and vector boundaries.
     #[test]
     fn poly_sub_scaled_matches_scalar_across_profiles() {
         let mut state = 0x1234_5678_9ABC_DEF1u64;
@@ -1079,13 +1088,14 @@ mod tests {
                     );
                     assert_eq!(
                         got, want,
-                        "logn={logn} flen_big={flen_big} flen={flen} sc={sc}"
+                        "scaled subtraction must agree at logn={logn}, flen_big={flen_big}, flen={flen}, sc={sc}"
                     );
                 }
             }
         }
     }
 
+    /// Compare CRT reconstruction with the scalar result before and after signed normalization.
     #[test]
     fn rebuild_crt_matches_scalar_across_profiles() {
         let mut seed = 0;
@@ -1119,7 +1129,7 @@ mod tests {
                         );
                         assert_eq!(
                             got, want,
-                            "xlen={xlen} n={n} sets={num_sets} signed={normalize_signed}"
+                            "CRT reconstruction must agree for xlen={xlen}, n={n}, sets={num_sets}, signed={normalize_signed}"
                         );
                         assert_eq!(got_tmp[..xlen], want_tmp[..xlen]);
                     }

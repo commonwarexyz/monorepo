@@ -1,13 +1,8 @@
-//! FN-DSA signing keys on `commonware-simd`, using integer-only `FLR` arithmetic.
+//! Integer-only FN-DSA signing with a precomputed LDL tree.
 //!
-//! The Gram matrix `G = B*adj(B)` and its LDL tree depend only on the key. Decoding expands
-//! the tree once. Each signature samples its leaves with the same rounding and random bytes
-//! as the scalar signer. Two fixed passes, one per byte of the sampled coefficients, recover
-//! the two signature components with integer polynomial products.
-//!
-//! Every tree node runs inside a `commonware-simd` operation. Its helpers compute in scalar `FLR`
-//! when the node is narrower than a vector, or when the backend lacks vector leading-zero
-//! counts for 64-bit lanes.
+//! Key decoding factors the Gram matrix `B * adj(B)` once. Sampling must preserve the scalar order
+//! of random bytes and rounding. Two passes over the sampled coefficients, one per byte,
+//! reconstruct both signed components with integer polynomial products.
 
 use super::{
     mp31::{mp_intt, mp_ntt},
@@ -37,6 +32,7 @@ use alloc::vec;
 use commonware_simd::{Operation, Simd, dispatch};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+/// Rounded binary64 representation of `1 / 12289`.
 const INV_Q: FLR = FLR::scaled(6004310871091074, -66);
 
 // Bit reversal puts the roots for degree n in the first n entries.
@@ -54,9 +50,8 @@ static ROOTS: ([u32; 1024], [u32; 1024]) = {
 ///   leaf (logn == 1):  [ l10_re, l10_im, dss1, ccs1, dss0, ccs0 ]
 /// ```
 ///
-/// `size(1) = 6` and `size(logn) = 2^logn + 2 * size(logn - 1)`, which is `(logn + 2) * 2^logn`.
-/// A leaf stores the sampler parameters of `sampler::leaf_params` for both of its standard
-/// deviations, the one sampling `t1` (from `d11`) first.
+/// The recurrence `size(1) = 6` and `size(logn) = 2^logn + 2 * size(logn - 1)` gives
+/// `(logn + 2) * 2^logn` words. A leaf holds the sampling parameters for `t1` first, then `t0`.
 pub(crate) const fn tree_size(logn: u32) -> usize {
     ((logn as usize) + 2) << logn
 }
@@ -66,7 +61,7 @@ const fn scratch_size(logn: u32) -> usize {
     6 << logn
 }
 
-/// Scratch `u64` words of tree expansion: the Gram matrix and one polynomial.
+/// Tree expansion needs three Gram matrix entries and one scratch polynomial, in `u64` words.
 const fn expand_scratch_size(logn: u32) -> usize {
     4 << logn
 }
@@ -163,8 +158,8 @@ impl<S: Simd> Operation<S> for ExpandTreeOp<'_> {
     }
 }
 
-/// LDL-decomposes one tree node: writes `l10` and leaves the split `d00` in `g00`, the split
-/// `d11` in `g11`, and their first halves in `g01`, as the children's Gram matrices.
+/// Factors a Gram matrix in place. Store `l10` in the tree, split `d00` and `d11` into `g00` and
+/// `g11`, and reuse `g01` for the two child diagonals.
 struct LdlSplitOp<'a> {
     logn: u32,
     g00: &'a mut [u64],
@@ -229,6 +224,7 @@ fn expand_tree<S: Simd>(
         return;
     }
 
+    // Split the matrix once, then give each subtree its own diagonal terms.
     let n = 1usize << logn;
     let hn = n >> 1;
     let (l10, children) = tree.split_at_mut(n);
@@ -331,20 +327,20 @@ impl<S: Simd> Operation<S> for MergeOp<'_> {
     }
 }
 
-/// Records the sampled integers in bit-reversed order within each polynomial.
-/// Each split visits even and odd coefficients in separate children. A right child
-/// must also return its FFT values to adjust the left target. A left child only
-/// needs them when its parent does.
+/// Records each polynomial's sampled integers in bit-reversed order. Splitting even and odd
+/// coefficients at every level gives this order.
 ///
-/// The scratch space holds four polynomials of degree below `n = 2^logn`.
+/// The right child returns its FFT values to adjust the left target. The left child only returns
+/// FFT values when its parent needs them. This decision depends on the position in the tree.
+///
+/// For `n = 2^logn` the scratch space needs `4n - 4` words. The two children use it in sequence.
 ///
 /// ```text
-///   tmp:  | t0_split (n) | t1_split (n) | right child's tmp, then z1 (n) ... |
-///                        | left child's tmp ...                              |
+///     offset    0              n              2n                  4n - 4
+///     right     | t0_split     | t1_split     | child scratch         |
+///     adjust    | t0_split     | t1_split     | z1 (n words) |
+///     left      | t0_split     | child scratch         |
 /// ```
-///
-/// The right child samples the split `t1` before `z1` is merged, and the left child samples
-/// the split `t0` after `t1_split` is consumed, so a node needs `4n - 4` words.
 #[allow(clippy::too_many_arguments)]
 fn ffsamp_tree<S: Simd, P: PRNG>(
     simd: S,
@@ -427,7 +423,7 @@ fn ffsamp_tree<S: Simd, P: PRNG>(
         t0_split,
     });
 
-    // Save the parent's FFT input before the left child reuses the scratch space.
+    // Preserve z1 only if the parent needs it. The left child reuses this scratch space.
     if merge {
         t1.copy_from_slice(z1);
     }
@@ -448,6 +444,8 @@ fn ffsamp_tree<S: Simd, P: PRNG>(
             merge,
         );
     }
+
+    // Return the merged left samples only when an ancestor consumes them in FFT form.
     if merge {
         simd.execute(MergeOp {
             logn,
@@ -603,6 +601,8 @@ fn sign_inner<P: PRNG>(
         seed2[40] = counter;
         let mut samp = Sampler::<P>::new(logn, &seed2[..]);
 
+        // The nonce binds the target point to this attempt before the sampler draws any
+        // coefficients.
         let mut nonce = [0u8; 40];
         samp.next_bytes(&mut nonce);
 
@@ -664,7 +664,8 @@ fn sign_inner<P: PRNG>(
 
 macro_rules! sign_key_impl {
     ($typename:ident, $logn:literal) => {
-        /// Decoded signing key with both bases and the expanded LDL tree, zeroized on drop.
+        /// Decoded signing key. It retains the second FFT column, the full integer basis and the
+        /// LDL tree, and clears them on drop.
         #[derive(Clone, Zeroize, ZeroizeOnDrop)]
         pub struct $typename {
             vrfy_key: [u8; vrfy_key_size($logn)],
@@ -705,7 +706,8 @@ macro_rules! sign_key_impl {
                     src,
                 )?;
 
-                // Expand the full basis and build the tree before discarding its first column.
+                // Both FFT columns enter the Gram matrix. Sampling needs only the second column
+                // after expansion.
                 let n = 1usize << $logn;
                 let mut scratch = Zeroizing::new(vec![0u64; 4 * n + expand_scratch_size($logn)]);
                 let (basis, tmp) = scratch.split_at_mut(4 * n);
@@ -748,6 +750,8 @@ macro_rules! sign_key_impl {
                 hv: &[u8],
                 sig: &mut [u8],
             ) -> Option<()> {
+                // An external message representative is already bound to the verifying key and
+                // context.
                 let mu = if id.0.len() == 1 && id.0[0] == 0xFE {
                     assert_eq!(hv.len(), 64);
                     let mut mubuf = [0u8; 64];
@@ -757,6 +761,7 @@ macro_rules! sign_key_impl {
                     compute_mu(&self.hashed_vrfy_key, ctx, id, hv)
                 };
 
+                // Derive one seed for all attempts. Each attempt appends its own counter.
                 let mut sh = SHAKE256::new();
                 sh.inject(&self.hashed_sign_key);
                 sh.inject(&mu);
@@ -808,7 +813,7 @@ mod tests {
     };
     use commonware_simd::check_consistent;
 
-    /// Runs key expansion and one sampling attempt on the backend it executes on.
+    /// Runs key expansion and one sampling attempt with the selected backend.
     struct PipelineOp<'a> {
         logn: u32,
         f: &'a [i8],
@@ -927,6 +932,8 @@ mod tests {
         });
     }
 
+    /// Reconstruction must match integer convolution even when a full product exceeds the transform
+    /// modulus.
     #[test]
     fn reconstruction_matches_integer_convolution() {
         // At full degree, a product of unsplit samples can exceed the NTT modulus.
@@ -982,11 +989,18 @@ mod tests {
             s2: &mut s2,
         });
         for i in 0..n {
-            assert_eq!(s1[i], expected1[i] as u16, "s1[{i}]");
-            assert_eq!(s2[i], expected2[i] as i16, "s2[{i}]");
+            assert_eq!(
+                s1[i], expected1[i] as u16,
+                "s1[{i}] must match integer convolution"
+            );
+            assert_eq!(
+                s2[i], expected2[i] as i16,
+                "s2[{i}] must match integer convolution"
+            );
         }
     }
 
+    /// Compare expansion and one sampling attempt across profiles at both degrees.
     #[test]
     fn expand_and_sample_consistent_across_backends() {
         for logn in [2, 3, 4, 7] {

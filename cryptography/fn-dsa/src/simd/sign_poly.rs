@@ -1,14 +1,14 @@
-//! Vectorized FFT and polynomial operations for FN-DSA signing over integer-only `FLR` lanes.
+//! FFT operations over `u64` words that encode binary64 values.
 //!
-//! Operates directly on `u64` slices holding IEEE-754 `binary64` bit patterns, using
-//! `simd::flr` for bit-identical results to `crate::fn_dsa::sign::poly`. [UseVectorFlr]
-//! selects vector arithmetic on profiles with a 64-bit leading-zero count per lane.
+//! [UseVectorFlr] selects profiles with a leading-zero count per 64-bit lane. Both paths must round
+//! each intermediate value as in the scalar signing polynomial operations.
 
 use super::flr::{UseVectorFlr, flc_mul, flr_add, flr_div, flr_half, flr_mul, flr_neg, flr_sub};
 use crate::fn_dsa::sign::{flr::FLR, poly::GM};
 use commonware_simd::Simd;
 use zeroize::Zeroize;
 
+/// Maximum number of butterflies gathered into a single vector.
 const MAX_U64_LANES: usize = 8;
 
 /// Forward FFT in place on `f[..1 << logn]` (normal -> FFT representation).
@@ -47,8 +47,8 @@ pub(crate) fn fft<S: Simd>(simd: S, logn: u32, f: &mut [u64]) {
                 j0 += t;
             }
         } else if vector && hm * ht >= lanes {
-            // Pack `lanes` independent butterflies across adjacent blocks so small-stride
-            // stages still execute full-width integer-FLR SIMD.
+            // Adjacent blocks supply enough butterflies to fill a vector when the stride within a
+            // block is too small.
             const { assert!(S::U64_LANES <= MAX_U64_LANES) };
             let blocks_per_vec = lanes / ht;
             let mut x_re_b = [0u64; MAX_U64_LANES];
@@ -593,6 +593,7 @@ mod tests {
         }
     }
 
+    /// Compare multiplication and split followed by merge with the scalar FFT at both degrees.
     #[test]
     fn sign_poly_fft_split_merge_matches_scalar_bit_for_bit() {
         for logn in [9u32, 10] {
@@ -606,6 +607,7 @@ mod tests {
             check_consistent(|| SignPolyOp { logn, a, b });
             let (prod, merged) = dispatch(SignPolyOp { logn, a, b });
 
+            // Compute the product and round trip independently with scalar arithmetic.
             let mut ra = [FLR::ZERO; 1024];
             let mut rb = [FLR::ZERO; 1024];
             ref_poly::poly_set_small(logn, &mut ra, &a);
@@ -620,10 +622,13 @@ mod tests {
             ref_poly::poly_split_fft(logn, &mut rf0, &mut rf1, &ra[..n]);
             ref_poly::poly_merge_fft(logn, &mut rmerged[..n], &rf0, &rf1);
             for i in 0..n {
-                assert_eq!(prod[i], rprod[i].0, "prod mismatch at logn={logn} i={i}");
+                assert_eq!(
+                    prod[i], rprod[i].0,
+                    "the FFT product must agree at logn={logn}, index {i}"
+                );
                 assert_eq!(
                     merged[i], rmerged[i].0,
-                    "merged mismatch at logn={logn} i={i}"
+                    "the merged polynomial must agree at logn={logn}, index {i}"
                 );
             }
         }

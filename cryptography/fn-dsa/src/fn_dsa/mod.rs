@@ -5,58 +5,49 @@
 //!
 //! # Changes vs. Upstream
 //!
-//! - Merged the `fn-dsa-comm`, `fn-dsa-kgen`, `fn-dsa-sign`, and `fn-dsa-vrfy` crates into this
-//!   module. The items of `fn-dsa-comm` are at its root and the other crates are the [`kgen`],
-//!   [`sign`], and [`vrfy`] submodules. Rewrote `fn_dsa_comm::` and `crate::` paths accordingly
-//!   and replaced the re-exports of `fn-dsa-comm` items with imports. The `fn-dsa` crate
-//!   re-exports the other four, and its tests are in `tests.rs`.
-//! - Added the `LICENSE` file of the upstream repository.
-//! - SHA-3 and SHAKE use the shared `commonware-cryptography-keccak` permutation.
-//! - Signing always uses the integer backend for floating point (`sign/flr_emu.rs`). Removed the
-//!   hardware backend (`flr_native.rs`) with its `div_emu` and `sqrt_emu` features, and the SSE2
-//!   and NEON code paths of signing.
-//! - Removed the AVX2 implementations (`mq_avx2.rs`, `shake256x4_avx2.rs`, `ntru_avx2.rs`,
-//!   `poly_avx2.rs`, `vect_avx2.rs`, `zint31_avx2.rs`, `sampler_avx2.rs`, `sign_avx2.rs`), the
-//!   runtime check for AVX2, and the `no_avx2` feature.
-//! - Resolved every other choice by `target_arch` or `target_feature` to the branch upstream
-//!   compiles for a target it does not name. The exceptions are in `sign/flr_emu.rs`, and each
-//!   branch returns the same values as the portable one:
-//!   - `lzcnt_nz` keeps upstream's choice between the CPU's count of leading zeros and a
-//!     portable search.
-//!   - `ursh`, `ulsh` and `irsh` shift natively on 64-bit targets, which shift a 64-bit word
-//!     in constant time for every count.
-//!   - `umulh` and `mul_sticky50` (the mantissa product of `FLR::set_mul`) use a 64x64->128
-//!     product on x86-64, whose multiplier runs in constant time, and 32-bit products elsewhere.
-//! - Marked `FLR::set_add` and `FLR::set_mul` as `#[inline(always)]`. They dominate signing.
-//! - Removed the `small_context` feature. A signing key always holds its precomputed basis.
-//! - Key generation takes its 32 byte seed and signing its 40 byte `rnd` as arguments rather
-//!   than reading them from a `rand_core` generator. Removed the `rand_core` re-exports.
-//! - Signing keys implement `Clone`, so a caller can sign with a copy of a decoded key.
-//! - Dropped the `Clone` bound of the `PRNG` trait, which its `Copy` bound implies.
-//! - Removed the usage examples of the crates and the disabled test that compares the integer
-//!   backend with `f64`.
-//! - Uses [`commonware_formatting::from_hex`] rather than `hex` in tests.
-//! - Added a test that the reference and assignment forms of the `FLR` operators return what
-//!   the by-value forms return.
-//! - Allows the lints below for the whole module in place of `flr_emu.rs`'s own `dead_code`
-//!   allowance. Trimmed the comments about removed branches and removed the tests that compare
-//!   the AVX2 implementations with the portable ones.
-//! - Widened `kgen`/`sign` submodules, `decode_inner`, `FLR.0`, and `INV_SIGMA` to `pub(crate)`
-//!   so the `commonware-simd` kernels can share vendored helpers and test bit-identity
-//!   against the scalar reference.
-//! - Split `sign::sampler::leaf_params` and `Sampler::next_with` out of `Sampler::next`, and
-//!   replaced `FLR::expm_p63` with `FLR::expm_p63_scaled`, which takes `ccs` in the fixed-point
-//!   form of `FLR::expm_scale`. A signer that keeps the LDL tree of its key computes these
-//!   per-leaf values once.
-//! - The sampler multiplies the small integer factors of the Gaussian
-//!   correction and the log(2) reduction before rounding to 53 bits.
-//!   The exponential consumes the reduced argument in fixed-point form.
-//! - The roots for integer signature reconstruction use the same generator
-//!   as key generation, evaluated at compile time.
-//! - Added `SigningKey::sign_shared`, which signs without modifying the key.
-//! - `SHAKE::extract` copies aligned output words whole, and the `SHAKE256_PRNG` reads are
-//!   `#[inline]`.
-//! - Formatted with the workspace `rustfmt` configuration.
+//! The root contains `fn-dsa-comm`. The [`kgen`], [`sign`] and [`vrfy`] modules contain the
+//! corresponding upstream crates. The crate paths and imports are local to this module. The
+//! upstream tests live in `tests.rs` and the license is in `LICENSE`.
+//!
+//! # Arithmetic
+//!
+//! The scalar implementation supplies the reference for `commonware-simd`. Both use the shared
+//! `commonware-cryptography-keccak` permutation for SHA-3 and SHAKE. This module omits the upstream
+//! hardware floating-point and architecture-specific SIMD backends, their feature switches and
+//! their comparison tests.
+//!
+//! The arithmetic in `sign/flr_emu.rs` has three target-specific choices. Each must preserve the
+//! same bit patterns.
+//!
+//! - `lzcnt_nz` uses a native leading-zero count or a portable search.
+//! - `ursh`, `ulsh` and `irsh` use native shifts on 64-bit targets and split larger shifts on
+//!   narrower targets.
+//! - `umulh` and `mul_sticky50` use a full-width product on x86-64 and 32-bit factors elsewhere.
+//!
+//! # Key generation and signing
+//!
+//! Key generation accepts a 32-byte seed and signing accepts 40 bytes of `rnd`. The module takes
+//! these bytes directly and has no `rand_core` interface. Signing keys retain a precomputed basis.
+//! The default `SigningKey::sign_shared` signs with a clone.
+//!
+//! The SIMD kernels share the key decoder, `kgen` and `sign` helpers, the bits of `FLR` and the
+//! `INV_SIGMA` table through crate-local visibility. The transform roots for signature
+//! reconstruction use the key generator's root calculation at compile time.
+//!
+//! `leaf_params` computes the fixed values for `Sampler::next_with` once per leaf of the cached LDL
+//! tree. The sampler multiplies the integer factors of the Gaussian correction and the log(2)
+//! reduction before rounding to 53 bits. `FLR::expm_p63_scaled` consumes the fixed-point remainder
+//! and scale.
+//!
+//! # Local conventions
+//!
+//! The small `FLR` add and multiply routines request inlining. `SHAKE::extract` copies aligned
+//! output in whole words and the `SHAKE256_PRNG` reads are inline. The PRNG trait's `Copy` bound
+//! also implies `Clone`.
+//!
+//! Tests use [`commonware_formatting::from_hex`] and compare the value, reference and assignment
+//! forms of `FLR` operators. The vendored code follows workspace formatting with the lint
+//! exceptions below.
 //!
 //! [`fn-dsa`]: https://crates.io/crates/fn-dsa
 

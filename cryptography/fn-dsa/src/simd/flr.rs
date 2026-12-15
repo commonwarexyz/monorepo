@@ -1,15 +1,23 @@
-//! Integer-only vectorized IEEE-754 `binary64` (`FLR`) arithmetic on `commonware-simd`.
+//! Integer arithmetic on lanes of binary64 bit patterns.
 //!
-//! Uses only 64-bit and 32-bit integer SIMD instructions (zero hardware floating point) and
-//! matches `crate::fn_dsa::sign::flr::FLR` bit-for-bit across the FN-DSA normal/zero domain
-//! (excluding subnormals, infinities, and NaNs, which FN-DSA inputs never produce).
+//! The signing domain contains normal values and signed zeros. Each lane must round exactly like
+//! the scalar `FLR` operations. Subnormals, infinities and NaNs are outside this domain.
 
 use commonware_simd::{ArmV9, Operation, Simd, X86V4C};
 
+/// Clears the sign bit for magnitude comparisons.
 const M63: u64 = 0x7FFF_FFFF_FFFF_FFFF;
+
+/// Selects the 52 stored fraction bits.
 const M52: u64 = 0x000F_FFFF_FFFF_FFFF;
+
+/// Sign bit of a binary64 value.
 const SIGN_BIT: u64 = 1u64 << 63;
+
+/// Implicit leading bit of a normal significand.
 const BIT52: u64 = 1u64 << 52;
+
+/// Low limb of a significand split into 25 and 28 bits.
 const M25: u64 = 0x01FF_FFFF;
 
 /// Use vector arithmetic on profiles that count leading zeros in each 64-bit lane.
@@ -80,22 +88,20 @@ pub(crate) fn flr_half<S: Simd>(simd: S, x: S::U64) -> S::U64 {
     simd.u64_add(y, fix)
 }
 
-/// Branchless right-shift of `yu` by `n` (with `yu == 0` whenever `n >= 60`) with sticky bit in bit 0.
+/// Shifts right and folds discarded bits into bit 0. The input must be zero for `n >= 60`.
 #[inline(always)]
 fn sticky_shr_6bit<S: Simd>(simd: S, yu: S::U64, n: S::U64) -> S::U64 {
     let zero = simd.u64_splat(0);
     let shifted = simd.u64_shr_var(yu, n);
-    // When n == 0, 64 - n == 64 so u64_shl_var produces 0 and sticky is 0.
-    // When n >= 60, callers pre-zero yu so both shifted and dropped are 0.
+
+    // At n = 0 the left shift by 64 produces zero, so the sticky bit stays clear.
     let dropped = simd.u64_shl_var(yu, simd.u64_sub(simd.u64_splat(64), n));
     let sticky = simd.u64_shr::<63>(simd.u64_or(dropped, simd.u64_sub(zero, dropped)));
     simd.u64_or(shifted, sticky)
 }
 
-/// Normalizes each non-zero lane left so bit 63 is 1, returning `(normalized, shift_count)`.
-///
-/// For zero lanes, returns `normalized == 0` and an arbitrary shift count (callers mask off
-/// zero-lane exponents in `flr_make_z`).
+/// Shifts each nonzero lane left until bit 63 is set and returns the shift count. Zero lanes stay
+/// zero. Their shift counts are unspecified because `flr_make_z` discards their exponents.
 struct Norm64Op<S: Simd>(S::U64);
 
 impl<S: Simd> Operation<S> for Norm64Op<S> {
@@ -157,7 +163,7 @@ pub(crate) fn flr_add<S: Simd>(simd: S, x: S::U64, y: S::U64) -> S::U64 {
     add_or_sub::<S, false>(simd, x, y)
 }
 
-/// An FFT butterfly can share operand ordering and alignment across both results.
+/// Addition and subtraction use the same magnitude ordering and exponent alignment.
 #[inline(always)]
 fn add_or_sub<S: Simd, const SUB: bool>(simd: S, x: S::U64, y: S::U64) -> S::U64 {
     let zero = simd.u64_splat(0);
@@ -263,7 +269,7 @@ pub(crate) fn flr_mul<S: Simd>(simd: S, x: S::U64, y: S::U64) -> S::U64 {
     let zu_shifted = simd.u64_or(simd.u64_shr::<1>(zu), simd.u64_and(zu, one));
     let zu = simd.u64_select(es_mask, zu_shifted, zu);
 
-    // Biased exponent: ex + ey - 2100 + es + 1076 = ex + ey + es - 1024.
+    // The biased exponent is `ex + ey - 2100 + es + 1076 = ex + ey + es - 1024`.
     let ex = simd.u64_and(simd.u64_shr::<52>(x), mask11);
     let ey = simd.u64_and(simd.u64_shr::<52>(y), mask11);
     let e_biased = simd.u64_sub(simd.u64_add(simd.u64_add(ex, ey), es), simd.u64_splat(1024));
@@ -293,6 +299,8 @@ pub(crate) fn flr_div<S: Simd>(simd: S, x: S::U64, y: S::U64) -> S::U64 {
     let yu = simd.u64_or(simd.u64_and(y, m52), bit52);
 
     let mut q = zero;
+
+    // Generate 55 quotient bits with the same number of steps in every lane.
     for _ in 0..55 {
         let b = simd.u64_sub(simd.u64_shr::<63>(simd.u64_sub(xu, yu)), one);
         xu = simd.u64_sub(xu, simd.u64_and(b, yu));
@@ -301,6 +309,7 @@ pub(crate) fn flr_div<S: Simd>(simd: S, x: S::U64, y: S::U64) -> S::U64 {
         q = simd.u64_shl::<1>(q);
     }
 
+    // A nonzero remainder contributes the sticky bit before normalization.
     q = simd.u64_or(
         q,
         simd.u64_shr::<63>(simd.u64_or(xu, simd.u64_sub(zero, xu))),
@@ -311,12 +320,14 @@ pub(crate) fn flr_div<S: Simd>(simd: S, x: S::U64, y: S::U64) -> S::U64 {
     let q_shifted = simd.u64_or(simd.u64_shr::<1>(q), simd.u64_and(q, one));
     let q = simd.u64_select(es_mask, q_shifted, q);
 
+    // Rebias the quotient exponent. The 55 shifts give
+    // `ex - ey - 55 + es + 1076 = ex - ey + 1021 + es`.
     let ex = simd.u64_and(simd.u64_shr::<52>(x), mask11);
     let ey = simd.u64_and(simd.u64_shr::<52>(y), mask11);
-    // Biased exponent: ex - ey - 55 + es + 1076 = ex - ey + 1021 + es.
     let e_biased = simd.u64_add(simd.u64_add(simd.u64_sub(ex, ey), simd.u64_splat(1021)), es);
     let s = simd.u64_shr::<63>(simd.u64_xor(x, y));
 
+    // A zero numerator has no implicit leading bit. Clear the entire quotient in that lane.
     let dz = sign_mask(simd, simd.u64_sub(ex, one));
     let e_biased = simd.u64_andnot(e_biased, dz);
     let s = simd.u64_andnot(s, dz);
@@ -376,6 +387,7 @@ mod tests {
         }
     }
 
+    /// Scalar and vector operations must agree bit for bit on cancellation, rounding and alignment.
     #[test]
     fn flr_simd_bit_exact_against_scalar_emulation() {
         // Edge-case values spanning zeros, signs, rounding ties, and wide exponent gaps.
@@ -408,11 +420,31 @@ mod tests {
         for i in 0..16 {
             let x = FLR(specials[i]);
             let y = FLR(ys[i]);
-            assert_eq!(add[i], (x + y).0, "add special {i}");
-            assert_eq!(sub[i], (x - y).0, "sub special {i}");
-            assert_eq!(mul[i], (x * y).0, "mul special {i}");
-            assert_eq!(div[i], (x / y).0, "div special {i}");
-            assert_eq!(half[i], x.half().0, "half special {i}");
+            assert_eq!(
+                add[i],
+                (x + y).0,
+                "addition must match scalar rounding for case {i}"
+            );
+            assert_eq!(
+                sub[i],
+                (x - y).0,
+                "subtraction must match scalar rounding for case {i}"
+            );
+            assert_eq!(
+                mul[i],
+                (x * y).0,
+                "multiplication must match scalar rounding for case {i}"
+            );
+            assert_eq!(
+                div[i],
+                (x / y).0,
+                "division must match scalar rounding for case {i}"
+            );
+            assert_eq!(
+                half[i],
+                x.half().0,
+                "halving must match scalar rounding for case {i}"
+            );
         }
 
         // Opposite signs exercise exact cancellation in addition as well as subtraction.
@@ -427,7 +459,8 @@ mod tests {
             assert_eq!(sub[i], (x - y).0);
         }
 
-        // Pseudo-random sweep across 256 batches (4,096 pairs) covering all FN-DSA exponents.
+        // Sample 4,096 pairs with biased exponents from 800 to 1099, allowing signed zero in the
+        // numerator.
         let mut st = 0x1234_5678_9abc_def0u64;
         let mut next_u64 = || {
             st = st

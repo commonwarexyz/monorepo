@@ -1,9 +1,8 @@
-//! Integer-only `commonware-simd` FN-DSA backend.
+//! Integer-only FN-DSA key generation, signing and verification.
 //!
-//! Uses integer-only `u32` and `u64` arithmetic with explicit `commonware-simd` kernels for
-//! signing and key generation and mod-q verification inside `commonware-simd` dispatch scopes,
-//! with no hardware floating point. Every public key and signature matches the portable scalar
-//! reference bit for bit.
+//! The vector kernels must reproduce the scalar key and signature bytes. Arithmetic modulo `q` runs
+//! in the selected `commonware-simd` target-feature scope so the compiler can vectorize the
+//! butterflies.
 
 pub(crate) mod flr;
 pub(crate) mod fxp;
