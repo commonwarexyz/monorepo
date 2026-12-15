@@ -5,6 +5,7 @@
 use commonware_utils::sync::{AsyncRwLock, AsyncRwLockWriteGuard, OwnedAsyncRwLockReadGuard};
 use std::{
     future::Future,
+    marker::PhantomData,
     ops::Deref,
     sync::{Arc, Weak},
 };
@@ -120,7 +121,7 @@ impl<T> Reader<T> {
     /// Returns [`Closed`] once the writer is gone or a mutation was interrupted, including to a
     /// read that was waiting for that mutation.
     #[tracing::instrument(name = "stateful.db.cell.read", level = "info", skip_all, fields(lock = self.label))]
-    pub async fn read(&self) -> Result<ReadGuard<T>, Closed> {
+    pub async fn read(&self) -> Result<ReadGuard<'_, T>, Closed> {
         let slot = self.slot.upgrade().ok_or(Closed)?;
         self.guard(slot.read_owned().await)
     }
@@ -139,7 +140,7 @@ impl<T> Reader<T> {
             return Err(Closed);
         }
         OwnedAsyncRwLockReadGuard::try_map(guard, Option::as_ref)
-            .map(ReadGuard)
+            .map(|guard| ReadGuard(guard, PhantomData))
             .map_err(|_| Closed)
     }
 }
@@ -150,17 +151,29 @@ impl<T> Reader<T> {
 /// delayed by at most one call. A merkleize counts as one call and holds its guard for the whole
 /// merkleization. The guard keeps the database alive until it drops.
 ///
+/// A guard borrows its reader. Returning it from a capture hook would keep
+/// the database locked across the write that follows capture.
+///
+/// ```compile_fail
+/// use commonware_glue::stateful::db::Reader;
+/// use std::ops::Deref;
+///
+/// async fn capture(reader: Reader<u64>) -> impl Deref<Target = u64> + 'static {
+///     reader.read().await.unwrap()
+/// }
+/// ```
+///
 /// The guard exposes the database only, never the lock behind it, so a reader cannot take the
 /// writer's place.
 ///
 /// ```compile_fail,E0599
-/// fn lock<T>(guard: &commonware_glue::stateful::db::ReadGuard<T>) {
+/// fn lock<T>(guard: &commonware_glue::stateful::db::ReadGuard<'_, T>) {
 ///     let _ = commonware_glue::stateful::db::ReadGuard::<T>::rwlock(guard);
 /// }
 /// ```
-pub struct ReadGuard<T>(OwnedAsyncRwLockReadGuard<Option<T>, T>);
+pub struct ReadGuard<'a, T>(OwnedAsyncRwLockReadGuard<Option<T>, T>, PhantomData<&'a ()>);
 
-impl<T> Deref for ReadGuard<T> {
+impl<T> Deref for ReadGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
