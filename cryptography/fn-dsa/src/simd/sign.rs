@@ -285,8 +285,8 @@ impl<S: Simd> Operation<S> for SplitOp<'_> {
     }
 }
 
-/// Between the two children of a node: `z1 = merge(t1 sample)`, `t0 += l10 * (t1 - z1)`,
-/// `t1 = z1`, then splits `t0` into `t0_split`.
+/// Merges the right child's samples into `z1` and splits the adjusted left
+/// target `t0 + l10 * (t1 - z1)`.
 struct FfsampMidOp<'a> {
     logn: u32,
     t0: &'a mut [u64],
@@ -302,15 +302,11 @@ impl<S: Simd> Operation<S> for FfsampMidOp<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        let n = 1usize << self.logn;
-        let hn = n >> 1;
-        let z1 = &mut self.z1[..n];
-
+        let hn = 1usize << (self.logn - 1);
         let (w0, w1) = self.t1_split.split_at(hn);
-        poly_merge_fft(simd, self.logn, z1, w0, w1);
-        poly_sub(simd, self.logn, self.t1, z1);
+        poly_merge_fft(simd, self.logn, self.z1, w0, w1);
+        poly_sub(simd, self.logn, self.t1, self.z1);
         poly_add_mul_fft(simd, self.logn, self.t0, self.l10, self.t1);
-        self.t1[..n].copy_from_slice(z1);
 
         let (w0, w1) = self.t0_split.split_at_mut(hn);
         poly_split_fft(simd, self.logn, w0, w1, self.t0);
@@ -420,15 +416,21 @@ fn ffsamp_tree<S: Simd, P: PRNG>(
     }
 
     // Move the first half's target by the second half's error.
+    let z1 = &mut rest[..n];
     simd.execute(FfsampMidOp {
         logn,
         t0,
         t1,
         l10,
         t1_split,
-        z1: rest,
+        z1,
         t0_split,
     });
+
+    // Save the parent's FFT input before the left child reuses the scratch space.
+    if merge {
+        t1.copy_from_slice(z1);
+    }
 
     // Sample the first half against d00.
     let (t0_split, rest) = tmp.split_at_mut(n);
@@ -455,7 +457,7 @@ fn ffsamp_tree<S: Simd, P: PRNG>(
     }
 }
 
-/// Maps the integer samples to the two signed components in Z[X]/(X^n + 1).
+/// Maps the integer samples to the two signed components in `Z[X]/(X^n + 1)`.
 ///
 /// ```text
 /// B = [ g  -f ]    s1 = hm - (z0*g + z1*G)
