@@ -802,9 +802,11 @@ impl Shared {
         #[cfg(test)]
         let payload = tests::before_launch(payload);
 
-        utils::thread::spawn(self.cfg.thread_stack_size, move || {
-            Worker::run_task(payload)
-        });
+        thread::Builder::new()
+            .name("iou-dedicated".into())
+            .stack_size(self.cfg.thread_stack_size)
+            .spawn(move || Worker::run_task(payload))
+            .expect("failed to spawn thread");
     }
 }
 
@@ -935,7 +937,9 @@ impl crate::Spawner for Context {
 impl crate::Strategizer for Context {
     fn strategy(&self, parallelism: NonZeroUsize) -> Rayon {
         Rayon::new(
-            ThreadPoolBuilder::new(parallelism).stack_size(self.shared.cfg.thread_stack_size),
+            ThreadPoolBuilder::new(parallelism)
+                .thread_name(|position| format!("iou-rayon-{}", position.index))
+                .stack_size(self.shared.cfg.thread_stack_size),
         )
         .expect("the io_uring Rayon thread pool must build")
     }
@@ -1993,7 +1997,7 @@ impl Threads {
         let shared = shared.clone();
         let failures = failures.clone();
         let handle = thread::Builder::new()
-            .name(format!("iouring-pool-{index}"))
+            .name(format!("iou-worker-{index}"))
             .stack_size(shared.cfg.thread_stack_size())
             .spawn(move || run_pool_worker(shared, index as u32, parker, ready, failures))
             .expect("pool worker thread must spawn");
@@ -2171,9 +2175,13 @@ impl crate::Runner for Runner {
         // waiting", merged for 7.4 and backported to 6.18.60, 7.2.14 and
         // 7.3.2) fixes the kernel. Remove this once the documented kernel
         // target excludes every release without that fix.
-        let hash = thread::Builder::new().spawn(|| {}).unwrap_or_else(|error| {
-            panic!("failed to create the io_uring futex hash thread: {error}")
-        });
+        let hash = thread::Builder::new()
+            .name("iou-futex".into())
+            .spawn(|| {})
+            .unwrap_or_else(|error| {
+                panic!("failed to create the io_uring futex hash thread: {error}")
+            });
+
         hash.join().expect("an empty thread cannot panic");
 
         let mut registry = Registry::new();

@@ -31,9 +31,11 @@ use super::{
 };
 use crate::{
     Blob as _, IoBufMut, IoBufsMut, Listener as _, Metrics as _, Network as _, ReadOptions,
-    Resolver as _, Runner as _, Sink as _, Storage as _, Stream as _, WriteOptions,
+    Resolver as _, Runner as _, Sink as _, Storage as _, Strategizer as _, Stream as _,
+    WriteOptions,
     utils::{extract_panic_message, reschedule},
 };
+use commonware_parallel::Strategy as _;
 use commonware_utils::{NZDuration, channel::oneshot, sync::OwnedAsyncMutexGuard};
 use futures::{
     FutureExt,
@@ -965,7 +967,7 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
         let (socket, peer) = UnixStream::pair().unwrap();
         socket.set_nonblocking(true).unwrap();
         let _ = spawn_elsewhere(&context, async move {
-            assert_eq!(thread::current().name(), Some("iouring-pool-1"));
+            assert_eq!(thread::current().name(), Some("iou-worker-1"));
             let fd: Arc<OwnedFd> = Arc::new(socket.into());
             let _ = Operation::register(Request::Recv(RecvRequest {
                 fd,
@@ -2165,6 +2167,37 @@ fn test_completed_workers_release_tracking_before_subsequent_launches() {
                 }
             })
             .await;
+        }
+    });
+}
+
+/// The name of the current thread.
+fn thread_name() -> Option<String> {
+    thread::current().name().map(str::to_string)
+}
+
+#[test]
+fn test_runtime_threads_are_named() {
+    let caller = thread_name();
+    Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
+        // Worker zero runs on the runner's thread and keeps its name.
+        assert_eq!(thread_name(), caller);
+        let (pool, _) = spawn_elsewhere(&context, async { thread_name() });
+        assert_eq!(pool.await.unwrap().as_deref(), Some("iou-worker-1"));
+
+        let dedicated = context
+            .child("dedicated")
+            .dedicated()
+            .spawn(|_| async { thread_name() })
+            .await
+            .unwrap();
+
+        assert_eq!(dedicated.as_deref(), Some("iou-dedicated"));
+
+        let (first, second) = context.strategy(NZUsize!(2)).join(thread_name, thread_name);
+
+        for name in [first, second] {
+            assert!(name.unwrap().starts_with("iou-rayon-"));
         }
     });
 }
@@ -5921,7 +5954,7 @@ fn test_callback_waiting_for_a_stolen_task_makes_progress() {
             let expiry = expiry.clone();
             let trigger = trigger.clone();
             async move {
-                assert_eq!(thread::current().name(), Some("iouring-pool-1"));
+                assert_eq!(thread::current().name(), Some("iou-worker-1"));
                 let sleep = sleep.sleep(Duration::from_millis(20));
                 let mut sleep = pin!(sleep);
                 let waker = waker(trigger);
