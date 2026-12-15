@@ -55,7 +55,7 @@ use std::{
     process::Command,
     ptr,
     sync::{
-        OnceLock, Weak,
+        Barrier, OnceLock, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -81,6 +81,14 @@ thread_local! {
     /// Whether the next native startup on this thread fails. Worker zero starts
     /// on the runner's thread, so this fails a runner's first worker.
     static FAIL_STARTUP: Cell<bool> = const { Cell::new(false) };
+
+    /// Number of blocking threads this thread creates before creating one
+    /// fails. The runner's thread creates the minimum blocking threads.
+    static BLOCKING_FAIL_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+
+    /// Registry of the runner in which `BLOCKING_FAIL_AFTER` last failed a
+    /// blocking thread's creation, kept past the runner.
+    static WORKERS_KEPT: RefCell<Option<Arc<Workers>>> = const { RefCell::new(None) };
 
     /// Shared services of the runner whose pool last started, to observe their release.
     static POOL_SHARED: RefCell<Weak<Shared>> = const { RefCell::new(Weak::new()) };
@@ -248,10 +256,21 @@ pub(super) fn before_dedicated_launch(launch: Launch) -> Launch {
 }
 
 /// Reject the creation of a blocking thread, as a failed thread creation would,
-/// when a launch fault is installed for `registry`. Runs under the registry's
-/// lock, which the fault state does not take.
+/// when a launch fault is installed for `registry` or `BLOCKING_FAIL_AFTER`
+/// selects it. Runs under the registry's lock, which the fault state does not
+/// take.
 pub(super) fn before_blocking_thread(registry: &Arc<Workers>) -> io::Result<()> {
-    if take_worker_fault(registry, |fault| matches!(fault, WorkerFault::Launch)).is_some() {
+    let armed = BLOCKING_FAIL_AFTER.get().is_some_and(|remaining| {
+        BLOCKING_FAIL_AFTER.set(remaining.checked_sub(1));
+        remaining == 0
+    });
+
+    if armed {
+        WORKERS_KEPT.set(Some(registry.clone()));
+    }
+
+    if armed || take_worker_fault(registry, |fault| matches!(fault, WorkerFault::Launch)).is_some()
+    {
         return Err(io::Error::other("injected worker launch failure"));
     }
 
@@ -1278,6 +1297,12 @@ fn test_config_validation_before_startup() {
     let mut defaults = Config::default();
     assert_eq!(defaults.worker_threads(), NZUsize!(2));
     assert_eq!(defaults.max_blocking_threads().get(), 512);
+    assert_eq!(defaults.min_blocking_threads(), 0);
+    assert_eq!(
+        defaults.blocking_keep_alive().get(),
+        Duration::from_secs(10)
+    );
+
     assert_eq!(defaults.global_queue_interval(), NZU32!(31));
     assert_eq!(defaults.storage_queue_depth(), NZU32!(1024));
     defaults.validate();
@@ -1308,11 +1333,15 @@ fn test_config_validation_before_startup() {
         ..SpinnerConfig::default()
     });
     let invalid_workers = config().with_worker_threads(NZUsize!(MAX_WORKERS + 1));
+    let invalid_blocking = config()
+        .with_min_blocking_threads(2)
+        .with_max_blocking_threads(NZU32!(1));
 
     for invalid in [
         config().with_read_write_timeout(too_long),
         invalid_spinner,
         invalid_workers,
+        invalid_blocking,
     ] {
         let directory = invalid.storage_directory().clone();
         let called = AtomicBool::new(false);
@@ -3845,12 +3874,15 @@ fn test_blocking_spawn_wakes_the_most_recently_idle_thread() {
     });
 }
 
-/// Queued blocking tasks run in submission order, and an aborted queued task
-/// stays pending with its captures intact until a thread takes and discards it
-/// without polling its future.
+/// Queued blocking tasks run in submission order when min equals max, and an
+/// aborted queued task stays pending with its captures intact until a thread
+/// takes and discards it without polling its future.
 #[test]
 fn test_blocking_tasks_beyond_the_limit_run_in_submission_order() {
-    let cfg = config().with_max_blocking_threads(NZU32!(1));
+    let cfg = config()
+        .with_min_blocking_threads(1)
+        .with_max_blocking_threads(NZU32!(1));
+
     Runner::new(cfg).start(|context| async move {
         let (entered, entering) = oneshot::channel();
         let (release, released) = mpsc::channel::<()>();
@@ -3922,6 +3954,230 @@ fn test_blocking_tasks_beyond_the_limit_run_in_submission_order() {
 
         assert_eq!(*order.lock(), [0, 1, 2]);
     });
+}
+
+#[test]
+fn test_idle_blocking_thread_exits_after_its_keep_alive() {
+    let keep_alive = Duration::from_millis(20);
+    let cfg = config().with_blocking_keep_alive(NZDuration!(keep_alive));
+    Runner::new(cfg).start(|context| async move {
+        let mut threads = HashSet::new();
+        for _ in 0..2 {
+            let (thread, last_busy) = context
+                .child("blocking")
+                .shared(true)
+                .spawn(|_| async { (thread::current().id(), Instant::now()) })
+                .await
+                .unwrap();
+
+            threads.insert(thread);
+
+            // The thread exits only once it has waited idle for its keep-alive.
+            until_workers(&context, |state| {
+                state.reservations == 0 && state.threads == 0
+            })
+            .await;
+            let elapsed = last_busy.elapsed();
+            assert!(
+                elapsed >= keep_alive,
+                "idle blocking thread exited after {elapsed:?}, before {keep_alive:?}"
+            );
+
+            let state = context.shared.workers.state();
+            assert_eq!((state.slots, state.idle.len()), (0, 0));
+        }
+
+        // Each task found no idle thread and started one.
+        assert_eq!(threads.len(), 2);
+    });
+}
+
+/// Thread-local values on a blocking thread persist across tasks without
+/// dropping between them, and their destructors run with no worker installed
+/// once the thread exits.
+#[test]
+fn test_blocking_thread_tls_persists_across_tasks_and_drops_on_thread_exit() {
+    /// Records the exiting thread and whether worker TLS is already cleared.
+    struct TlsGuard {
+        dropped: Arc<AtomicBool>,
+        done: mpsc::Sender<(ThreadId, bool)>,
+    }
+
+    impl Drop for TlsGuard {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+            let _ = self
+                .done
+                .send((thread::current().id(), Local::current().is_none()));
+        }
+    }
+
+    thread_local! {
+        static TLS: RefCell<Option<(usize, TlsGuard)>> = const { RefCell::new(None) };
+    }
+
+    let cfg = config()
+        .with_max_blocking_threads(NZU32!(1))
+        .with_blocking_keep_alive(NZDuration!(Duration::from_millis(10)));
+
+    Runner::new(cfg).start(|context| async move {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard_dropped = dropped.clone();
+        let (drop_tx, drop_rx) = mpsc::channel();
+        let (entered, entering) = oneshot::channel();
+        let (release, released) = mpsc::channel::<()>();
+
+        // Hold the only blocking thread while queuing the second task so
+        // keep-alive cannot expire between them.
+        let first = context
+            .child("first")
+            .shared(true)
+            .spawn(move |_| async move {
+                TLS.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    assert!(slot.is_none());
+                    *slot = Some((
+                        1,
+                        TlsGuard {
+                            dropped: guard_dropped,
+                            done: drop_tx,
+                        },
+                    ));
+                });
+
+                entered.send(()).unwrap();
+                released.recv_timeout(TEST_TIMEOUT).unwrap();
+                thread::current().id()
+            });
+
+        entering.await.unwrap();
+        let second = context
+            .child("second")
+            .shared(true)
+            .spawn(move |_| async move {
+                assert!(!dropped.load(Ordering::SeqCst));
+                TLS.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    let (count, _) = slot.as_mut().expect("TLS value must persist across tasks");
+                    *count += 1;
+                    (thread::current().id(), *count)
+                })
+            });
+
+        release.send(()).unwrap();
+        let first_id = first.await.unwrap();
+        let (second_id, count) = second.await.unwrap();
+        assert_eq!(second_id, first_id);
+        assert_eq!(count, 2);
+
+        // Once the surplus thread reaches its keep-alive and exits, the native
+        // TLS destructor runs with no worker installed.
+        until_workers(&context, |state| state.threads == 0).await;
+        let (exited_id, worker_cleared) = drop_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert_eq!(exited_id, first_id);
+        assert!(worker_cleared);
+    });
+}
+
+#[test]
+fn test_keep_alive_past_the_clock_never_expires() {
+    // The keep-alive cannot be added to the clock, and the only thread above
+    // the minimum waits idle without a deadline.
+    let cfg = config()
+        .with_max_blocking_threads(NZU32!(1))
+        .with_blocking_keep_alive(NZDuration!(Duration::MAX));
+    Runner::new(cfg).start(|context| async move {
+        let mut threads = HashSet::new();
+        for _ in 0..2 {
+            let thread = context
+                .child("blocking")
+                .shared(true)
+                .spawn(|_| async { thread::current().id() })
+                .await
+                .unwrap();
+
+            threads.insert(thread);
+            until_blocking_idle(&context).await;
+            let state = context.shared.workers.state();
+            assert_eq!((state.slots, state.threads), (1, 1));
+        }
+
+        // The idle thread ran the second task.
+        assert_eq!(threads.len(), 1);
+    });
+}
+
+/// An idle blocking thread beyond the minimum keeps its original keep-alive
+/// deadline when woken early without a task.
+#[test]
+fn test_woken_idle_blocking_thread_keeps_its_first_deadline() {
+    let keep_alive = Duration::from_millis(60);
+    let cfg = config().with_blocking_keep_alive(NZDuration!(keep_alive));
+    Runner::new(cfg).start(|context| async move {
+        let last_busy = context
+            .child("blocking")
+            .shared(true)
+            .spawn(|_| async { Instant::now() })
+            .await
+            .unwrap();
+
+        until_blocking_idle(&context).await;
+
+        // Wake the idle thread repeatedly without queuing a task, as a
+        // spurious wake or a wake whose task another thread took does.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            let unparker = {
+                let state = context.shared.workers.state();
+                if state.threads == 0 {
+                    break;
+                }
+
+                state.idle.first().cloned()
+            };
+
+            if let Some(unparker) = unparker {
+                unparker.unpark();
+            }
+
+            context.sleep(Duration::from_millis(5)).await;
+        }
+
+        let state = context.shared.workers.state();
+        assert_eq!(state.threads, 0, "the thread outlived its keep-alive");
+        assert!(last_busy.elapsed() >= keep_alive);
+    });
+}
+
+#[test]
+fn test_runner_stops_idle_blocking_threads_at_shutdown() {
+    // An idle thread that closure did not wake would hold up shutdown until its
+    // keep-alive passed.
+    let cfg = config().with_blocking_keep_alive(NZDuration!(Duration::from_secs(60)));
+    let start = Instant::now();
+    let (registry, shared) = Runner::new(cfg).start(|context| async move {
+        let handles: Vec<_> = (0..4)
+            .map(|_| context.child("blocking").shared(true).spawn(|_| async {}))
+            .collect();
+
+        for handle in handles {
+            handle.await.unwrap();
+        }
+
+        until_blocking_idle(&context).await;
+        assert!(context.shared.workers.state().threads > 0);
+        (
+            context.shared.workers.clone(),
+            Arc::downgrade(&context.shared),
+        )
+    });
+
+    // Every blocking thread released its services before the runner returned.
+    assert!(start.elapsed() < Duration::from_secs(30));
+    let state = registry.state();
+    assert_eq!((state.slots, state.threads, state.reservations), (0, 0, 0));
+    assert!(state.idle.is_empty() && state.queue.is_empty());
+    assert!(shared.upgrade().is_none());
 }
 
 #[test]
@@ -4126,6 +4382,195 @@ fn test_failed_blocking_worker_is_replaced_on_its_thread() {
         let state = context.shared.workers.state();
         assert_eq!((state.slots, state.threads), (1, 1));
     });
+}
+
+#[test]
+fn test_blocking_threads_reuse_the_lowest_free_number() {
+    let cfg = config()
+        .with_min_blocking_threads(1)
+        .with_blocking_keep_alive(NZDuration!(Duration::from_millis(10)));
+
+    Runner::new(cfg).start(|context| async move {
+        // Tasks that run at once, each on a thread of its own, report their
+        // threads' names.
+        let spawner = &context;
+        let names = |tasks| async move {
+            let barrier = Arc::new(Barrier::new(tasks));
+            let handles: Vec<_> = (0..tasks)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    spawner
+                        .child("blocking")
+                        .shared(true)
+                        .spawn(move |_| async move {
+                            barrier.wait();
+                            thread_name().unwrap()
+                        })
+                })
+                .collect();
+
+            let mut names = HashSet::new();
+            for handle in handles {
+                names.insert(handle.await.unwrap());
+            }
+            names
+        };
+
+        let name = |number: usize| format!("iou-block-{number}");
+
+        // The minimum took the first number, and two more threads the next.
+        assert_eq!(names(3).await, (0..3).map(name).collect());
+
+        // Two threads exit after their keep-alive, and the one left waits idle.
+        until_workers(&context, |state| {
+            state.reservations == 0 && state.threads == 1 && state.idle.len() == 1
+        })
+        .await;
+
+        let left = {
+            let state = context.shared.workers.state();
+            state.numbers.iter().position(|taken| taken).unwrap()
+        };
+
+        // Two tasks take the idle thread and start one, which takes the lowest
+        // free number.
+        let lowest = if left == 0 { 1 } else { 0 };
+        assert_eq!(names(2).await, HashSet::from([name(left), name(lowest)]));
+    });
+}
+
+#[test]
+fn test_minimum_blocking_threads_start_with_the_runner_and_stay_idle() {
+    let cfg = config()
+        .with_min_blocking_threads(2)
+        .with_blocking_keep_alive(NZDuration!(Duration::from_millis(10)));
+
+    let (registry, shared) = Runner::new(cfg).start(|context| async move {
+        // The runner started the minimum before its root, and it waits idle
+        // before any blocking task is spawned.
+        assert_eq!(context.shared.workers.state().slots, 2);
+        until_workers(&context, |state| state.idle.len() == 2).await;
+
+        // Four tasks that run at once take the two idle threads and start two
+        // more.
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let barrier = barrier.clone();
+                context
+                    .child("blocking")
+                    .shared(true)
+                    .spawn(move |_| async move {
+                        barrier.wait();
+                        thread::current().id()
+                    })
+            })
+            .collect();
+
+        let mut threads = HashSet::new();
+        for handle in handles {
+            threads.insert(handle.await.unwrap());
+        }
+
+        assert_eq!(threads.len(), 4);
+
+        // Two threads exit after their keep-alive, and the other two stay idle
+        // for many more.
+        until_workers(&context, |state| {
+            state.reservations == 0 && state.threads == 2
+        })
+        .await;
+        context.sleep(Duration::from_millis(100)).await;
+        {
+            let state = context.shared.workers.state();
+            assert_eq!((state.slots, state.threads, state.idle.len()), (2, 2, 2));
+        }
+
+        (
+            context.shared.workers.clone(),
+            Arc::downgrade(&context.shared),
+        )
+    });
+
+    // Shutdown stopped the idle minimum, which released the runner's services.
+    let state = registry.state();
+    assert_eq!((state.slots, state.threads, state.reservations), (0, 0, 0));
+    assert!(state.idle.is_empty());
+    assert!(shared.upgrade().is_none());
+}
+
+/// The configured minimum blocking threads are already created and listed idle
+/// before the root factory runs, so a synchronous spawn in the factory takes
+/// one immediately.
+#[test]
+fn test_minimum_blocking_threads_take_tasks_spawned_by_the_root_factory() {
+    let cfg = config().with_min_blocking_threads(1);
+    Runner::new(cfg).start(|context| {
+        {
+            let state = context.shared.workers.state();
+            assert_eq!((state.slots, state.threads, state.idle.len()), (1, 1, 1));
+        }
+
+        // The minimum is listed idle before the root factory runs, so a task it
+        // spawns at once goes to the minimum's thread, even before that thread
+        // gets to wait.
+        let handle = context
+            .child("blocking")
+            .shared(true)
+            .spawn(|_| async { thread_name().unwrap() });
+
+        async move {
+            assert_eq!(handle.await.unwrap(), "iou-block-0");
+            let state = context.shared.workers.state();
+            assert_eq!((state.slots, state.threads), (1, 1));
+        }
+    });
+}
+
+#[test]
+fn test_minimum_blocking_thread_creation_failure_fails_the_runner() {
+    // Record the thread's unwind state when the unbuilt root is destroyed, and
+    // fail that destruction unless it unwinds.
+    struct FailingObserver(Arc<Mutex<Option<bool>>>);
+
+    impl Drop for FailingObserver {
+        fn drop(&mut self) {
+            let panicking = thread::panicking();
+            *self.0.lock() = Some(panicking);
+            if !panicking {
+                panic!("root builder destructor failed");
+            }
+        }
+    }
+
+    let called = Cell::new(false);
+    let state = Arc::new(Mutex::new(None));
+    let observer = FailingObserver(state.clone());
+
+    // The second of three minimum blocking threads fails to be created.
+    BLOCKING_FAIL_AFTER.set(Some(1));
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let called = &called;
+        Runner::new(config().with_min_blocking_threads(3)).start(move |_| {
+            drop(observer);
+            called.set(true);
+            async {}
+        });
+    }));
+
+    // The failure fails the runner without building its root, which was
+    // destroyed outside any unwind.
+    let panic = result.expect_err("minimum blocking thread creation failure must fail the runner");
+    assert!(extract_panic_message(&*panic).contains("injected worker launch failure"));
+    assert!(!called.get());
+    assert_eq!(*state.lock(), Some(false));
+
+    // Shutdown stopped the thread that started and freed every number.
+    let registry = WORKERS_KEPT.take().expect("a registry must be kept");
+    let state = registry.state();
+    assert_eq!((state.slots, state.threads, state.reservations), (0, 0, 0));
+    assert!(state.idle.is_empty());
+    assert!(state.numbers.iter().all(|taken| !taken));
 }
 
 #[rstest::rstest]

@@ -19,14 +19,16 @@
 //!
 //! Each dedicated task receives a supervised thread and io_uring ring. Blocking
 //! tasks run on up to [`Config::with_max_blocking_threads`] blocking threads,
-//! one task at a time on each. A blocking thread exits once it has waited idle
-//! for 10 seconds. Blocking tasks beyond the limit wait for a thread to finish
-//! its task, and blocking threads take them in the order their spawns queue
-//! them, once their task factories have returned. Thread-local values on a
-//! blocking thread outlive its tasks, and their destructors run when the thread
-//! exits. Ordinary descendants of dedicated and blocking tasks execute on the
-//! pool. Task factories run synchronously on the thread that calls
-//! [`crate::Spawner::spawn`].
+//! one task at a time on each. The runner starts
+//! [`Config::with_min_blocking_threads`] of them, none by default, and keeps
+//! that many while idle. Any others exit once they have waited idle for
+//! [`Config::with_blocking_keep_alive`], 10 seconds by default. Blocking tasks
+//! beyond the limit wait for a thread to finish its task, and blocking threads
+//! take them in the order their spawns queue them, once their task factories
+//! have returned. Thread-local values on a blocking thread outlive its tasks,
+//! and their destructors run when the thread exits. Ordinary descendants of
+//! dedicated and blocking tasks execute on the pool. Task factories run
+//! synchronously on the thread that calls [`crate::Spawner::spawn`].
 //!
 //! Blocking threads have no io_uring ring, so the kernel's io_uring resources
 //! do not grow with blocking concurrency. The runner starts one blocking I/O

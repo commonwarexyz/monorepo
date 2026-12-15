@@ -424,6 +424,12 @@ pub struct Config {
     worker_threads: NonZeroUsize,
     /// Threads that run blocking tasks at once, defaulting to 512.
     max_blocking_threads: NonZeroU32,
+    /// Blocking threads started with the runner and kept while idle, defaulting
+    /// to 0.
+    min_blocking_threads: u32,
+    /// How long a blocking thread beyond the minimum waits idle for another
+    /// task before it exits, defaulting to 10 seconds.
+    blocking_keep_alive: NonZeroDuration,
     /// Every Nth poll of a busy pool worker looks at the global queue first,
     /// defaulting to 31.
     global_queue_interval: NonZeroU32,
@@ -464,6 +470,8 @@ impl Config {
         Self {
             worker_threads: NZUsize!(2),
             max_blocking_threads: NZU32!(512),
+            min_blocking_threads: 0,
+            blocking_keep_alive: NZDuration!(Duration::from_secs(10)),
             global_queue_interval: NZU32!(31),
             ring_size: if cfg!(test) {
                 NZU32!(128)
@@ -503,12 +511,14 @@ impl Config {
     /// finish its task. Blocking threads take waiting tasks in the order their
     /// spawns queue them, once their task factories have returned. A task
     /// aborted while it waits ends, and destroys its captures, only once a
-    /// thread takes it. A blocking thread exits once it has waited idle for 10
-    /// seconds. A blocking task that waits for another blocking task, including
-    /// the one that [`crate::Resolver::resolve`] spawns, keeps its thread while
-    /// it waits, so this many such waits at once deadlock. Dedicated tasks, and
-    /// the blocking I/O worker that performs the ring-backed I/O of blocking
-    /// tasks (see [`Config`]), run on threads of their own outside this limit.
+    /// thread takes it. Idle blocking threads beyond
+    /// [`Self::with_min_blocking_threads`] exit after
+    /// [`Self::with_blocking_keep_alive`]. A blocking task that waits for
+    /// another blocking task, including the one that
+    /// [`crate::Resolver::resolve`] spawns, keeps its thread while it waits, so
+    /// this many such waits at once deadlock. Dedicated tasks, and the blocking
+    /// I/O worker that performs the ring-backed I/O of blocking tasks (see
+    /// [`Config`]), run on threads of their own outside this limit.
     ///
     /// A spawn panics in its caller if the thread it needs cannot be created,
     /// as a dedicated spawn does. It does so even while other blocking threads
@@ -516,6 +526,32 @@ impl Config {
     /// tasks may never end or may wait for this one.
     pub const fn with_max_blocking_threads(mut self, threads: NonZeroU32) -> Self {
         self.max_blocking_threads = threads;
+        self
+    }
+
+    /// Set how many blocking threads the runner keeps while they are idle.
+    /// Defaults to 0.
+    ///
+    /// Must not exceed [`Self::with_max_blocking_threads`]. The runner starts
+    /// this many blocking threads before it builds its root, and an idle
+    /// blocking thread exits after [`Self::with_blocking_keep_alive`] only
+    /// while more than this many exist, so up to this many blocking tasks can
+    /// start at once without creating a thread. Shutdown stops them like any
+    /// other blocking thread.
+    pub const fn with_min_blocking_threads(mut self, threads: u32) -> Self {
+        self.min_blocking_threads = threads;
+        self
+    }
+
+    /// Set how long a blocking thread waits idle for another task before it
+    /// exits, while more than [`Self::with_min_blocking_threads`] blocking
+    /// threads exist. Defaults to 10 seconds.
+    ///
+    /// The wait starts when the thread finds no queued task. A spawn wakes the
+    /// most recently idle thread first, so the threads idle longest are the
+    /// ones that reach this keep-alive and exit.
+    pub const fn with_blocking_keep_alive(mut self, keep_alive: NonZeroDuration) -> Self {
+        self.blocking_keep_alive = keep_alive;
         self
     }
 
@@ -677,6 +713,17 @@ impl Config {
         self.max_blocking_threads
     }
 
+    /// Return how many blocking threads the runner keeps while they are idle.
+    pub const fn min_blocking_threads(&self) -> u32 {
+        self.min_blocking_threads
+    }
+
+    /// Return how long a blocking thread beyond the minimum waits idle for
+    /// another task before it exits.
+    pub const fn blocking_keep_alive(&self) -> NonZeroDuration {
+        self.blocking_keep_alive
+    }
+
     /// Return how often a busy pool worker looks at the global queue first:
     /// every Nth poll.
     pub const fn global_queue_interval(&self) -> NonZeroU32 {
@@ -751,6 +798,12 @@ impl Config {
             self.worker_threads.get() <= MAX_WORKERS,
             "worker threads ({}) must be at most {MAX_WORKERS}",
             self.worker_threads,
+        );
+        assert!(
+            self.min_blocking_threads <= self.max_blocking_threads.get(),
+            "min blocking threads ({}) must not exceed max blocking threads ({})",
+            self.min_blocking_threads,
+            self.max_blocking_threads,
         );
         self.ring_size = self
             .ring_size
@@ -2456,10 +2509,11 @@ impl crate::Runner for Runner {
         let mut io = None;
 
         // The root factory needs TLS installed so it can synchronously spawn or
-        // register work, and it runs only once every pool worker and the
-        // blocking I/O worker have started. Task panics interrupt the root
-        // inside the worker failure check, so they are observed only until the
-        // root completes, before its state is destroyed.
+        // register work, and it runs only once every pool worker, the blocking
+        // I/O worker, and the minimum blocking threads have started. Task
+        // panics interrupt the root inside the worker failure check, so they
+        // are observed only until the root completes, before its state is
+        // destroyed.
         let output = Worker::run(
             shared.clone(),
             Role::Pool(0),
@@ -2474,6 +2528,7 @@ impl crate::Runner for Runner {
                     }
 
                     io = Some(blocking::IoWorker::start(&shared, &failures, io_parker));
+                    shared.workers.start_minimum(&shared);
                 })) {
                     Panics::contain(|| drop(f));
                     resume_unwind(panic);

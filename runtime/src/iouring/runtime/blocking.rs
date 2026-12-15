@@ -8,7 +8,9 @@
 //!
 //! A blocking thread that finds no queued task waits idle on its worker's
 //! parker, listed in [`Workers`]. A spawn wakes the most recently idle thread,
-//! so surplus threads reach their keep-alive and exit. A new thread takes the
+//! so surplus threads reach their keep-alive and exit, down to the configured
+//! minimum. The runner starts that minimum before its root, and the threads
+//! that remain at the minimum wait without a deadline. A new thread takes the
 //! lowest number that no thread holding a slot uses for its name.
 //!
 //! A blocking thread runs each task as the root of its worker, as a dedicated
@@ -30,9 +32,7 @@
 //!
 //! [`proxy`]: crate::iouring::engine::proxy
 
-#[cfg(test)]
-use super::tests;
-use super::{EssentialWorker, Launch, Shared, TaskRoot, Worker};
+use super::{Config, EssentialWorker, Launch, Shared, TaskRoot, Worker};
 use crate::{
     iouring::{
         engine::{
@@ -60,11 +60,8 @@ use std::{
     },
     task::{Context, Poll},
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Instant,
 };
-
-/// How long a blocking thread waits idle for another task before it exits.
-const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
 /// Registration and cleanup barrier for dedicated and blocking tasks and the
 /// threads that run blocking tasks.
@@ -222,7 +219,7 @@ impl Workers {
 
         let max = launch.shared.cfg.max_blocking_threads.get() as usize;
         if state.slots < max
-            && let Err(error) = Self::start_thread(&mut state, &launch.shared)
+            && let Err(error) = Self::start_thread(&mut state, &launch.shared, Parker::new(), false)
         {
             drop(state);
             drop(launch);
@@ -232,11 +229,36 @@ impl Workers {
         state.queue.push_back(launch);
     }
 
-    /// Start a blocking thread for the runner of `shared` and count it in
+    /// Start the configured minimum of blocking threads for the runner of
+    /// `shared`, which wait idle until a blocking task is spawned. Panics if
+    /// thread creation fails.
+    pub(super) fn start_minimum(&self, shared: &Arc<Shared>) {
+        let mut state = self.state.lock();
+        while state.slots < shared.cfg.min_blocking_threads as usize {
+            // Each is listed idle from the start, so a spawn before it gets to
+            // wait hands it the task rather than starting another thread.
+            let parker = Parker::new();
+            let unparker = parker.unparker();
+            if let Err(error) = Self::start_thread(&mut state, shared, parker, true) {
+                drop(state);
+                panic!("failed to spawn thread: {error}");
+            }
+
+            state.idle.push(unparker);
+        }
+    }
+
+    /// Start a blocking thread for the runner of `shared`, waiting through
+    /// `parker` and already listed idle if `listed_idle`, and count it in
     /// `state`, the registry's locked state, unless thread creation fails.
-    fn start_thread(state: &mut State, shared: &Arc<Shared>) -> std::io::Result<()> {
+    fn start_thread(
+        state: &mut State,
+        shared: &Arc<Shared>,
+        parker: Parker,
+        listed_idle: bool,
+    ) -> std::io::Result<()> {
         #[cfg(test)]
-        tests::before_blocking_thread(&shared.workers)?;
+        super::tests::before_blocking_thread(&shared.workers)?;
 
         let number = state.next_number();
         let thread_shared = shared.clone();
@@ -245,7 +267,7 @@ impl Workers {
             .stack_size(shared.cfg.thread_stack_size)
             .spawn(move || {
                 let _thread = ThreadGuard(thread_shared.workers.clone());
-                run_thread(thread_shared, number);
+                run_thread(thread_shared, number, parker, listed_idle);
             })?;
 
         state.claim_number(number);
@@ -255,16 +277,31 @@ impl Workers {
     }
 
     /// Take the oldest queued blocking task for the blocking thread named with
-    /// `number`. With no task queued, the thread lists itself idle and waits on
-    /// `parker` until a spawn or closure notifies it, for at most
-    /// [`KEEP_ALIVE`] in all.
+    /// `number`, already listed idle if `listed_idle`. With no task queued, the
+    /// thread lists itself idle and waits on `parker` until a spawn or closure
+    /// notifies it. While more threads than `cfg`'s minimum hold slots, it
+    /// waits for at most `cfg`'s keep-alive in all.
     ///
     /// Returns `None`, after giving up the thread's slot and its number, once
     /// the registry has closed or the keep-alive has passed. The thread must
     /// then exit.
-    fn next(&self, parker: &Parker, number: u64) -> Option<Launch> {
+    fn next(
+        &self,
+        parker: &Parker,
+        number: u64,
+        listed_idle: bool,
+        cfg: &Config,
+    ) -> Option<Launch> {
         let mut state = self.state.lock();
         let mut expiry = None;
+
+        // A thread is listed idle only while it waits below, or, when
+        // [`Self::start_minimum`] listed it, before its first call, so it
+        // withdraws a listing that no spawn or closure took.
+        if listed_idle {
+            state.withdraw(parker);
+        }
+
         loop {
             if let Some(launch) = state.queue.pop_front() {
                 return Some(launch);
@@ -274,14 +311,29 @@ impl Workers {
                 break;
             }
 
-            // A thread keeps the deadline of its first wait, also after a wait
-            // that ended without a task because another thread took it first
-            // or the wake was spurious.
-            let now = Instant::now();
-            let deadline = *expiry.get_or_insert(now + KEEP_ALIVE);
-            if now >= deadline {
-                break;
-            }
+            // A thread beyond the minimum keeps the deadline of its first wait,
+            // also after a wait that ended without a task because another
+            // thread took it first or the wake was spurious. A thread at the
+            // minimum waits without a deadline, and takes a new deadline once
+            // the count is above the minimum. A spawn starts a thread only when
+            // none is listed idle, and the runner starts its minimum before any
+            // spawn, so the count cannot exceed the minimum while such a thread
+            // waits. A keep-alive beyond what the clock can represent means no
+            // deadline.
+            let deadline = if state.slots > cfg.min_blocking_threads as usize {
+                let now = Instant::now();
+                let deadline =
+                    *expiry.get_or_insert_with(|| now.checked_add(cfg.blocking_keep_alive.get()));
+
+                if deadline.is_some_and(|deadline| now >= deadline) {
+                    break;
+                }
+
+                deadline
+            } else {
+                expiry = None;
+                None
+            };
 
             // A spawn or closure that pops this thread from the list after the
             // lock is released notifies after this observation, so the wait
@@ -298,7 +350,7 @@ impl Workers {
             // wakes it starts no thread, and its task can wait until the
             // subscriber returns.
             MutexGuard::unlocked(&mut state, || {
-                Panics::contain(|| parker.park(seen, Some(deadline)));
+                Panics::contain(|| parker.park(seen, deadline));
             });
 
             state.withdraw(parker);
@@ -333,19 +385,26 @@ impl Drop for Reservation {
         self.0.notify(state);
 
         #[cfg(test)]
-        tests::after_release(&self.0);
+        super::tests::after_release(&self.0);
     }
 }
 
 /// Run blocking tasks of the runner of `shared` on this thread, named with
 /// `number`, oldest queued first, until none is queued and the runner's
-/// registry has closed, or the thread has waited idle for its keep-alive. The
-/// thread waits idle on its worker's parker. Each task runs as the root of the
-/// thread's worker, which has no ring, closes the task's registrations, and is
-/// renewed before the thread takes the next task, or replaced if it failed.
-fn run_thread(shared: Arc<Shared>, number: u64) {
-    let mut worker = Worker::ringless(shared.clone(), Parker::new());
-    while let Some(launch) = shared.workers.next(worker.parker(), number) {
+/// registry has closed, or the thread has waited idle for its keep-alive while
+/// more than the minimum exist. The thread waits idle on its worker's parker,
+/// first `parker`, where it is already listed idle if `listed_idle`. Each task
+/// runs as the root of the thread's worker, which has no ring, closes the
+/// task's registrations, and is renewed before the thread takes the next task,
+/// or replaced if it failed.
+fn run_thread(shared: Arc<Shared>, number: u64, parker: Parker, mut listed_idle: bool) {
+    let mut worker = Worker::ringless(shared.clone(), parker);
+    while let Some(launch) = shared.workers.next(
+        worker.parker(),
+        number,
+        mem::take(&mut listed_idle),
+        &shared.cfg,
+    ) {
         // The thread survives a panic that escapes the task's own boundaries,
         // such as one of a payload destructor while its failure is reported.
         // The worker runs the next task only if it ended this one without a
@@ -373,7 +432,7 @@ fn run_thread(shared: Arc<Shared>, number: u64) {
     }
 
     #[cfg(test)]
-    tests::before_blocking_exit(&shared.workers);
+    super::tests::before_blocking_exit(&shared.workers);
 }
 
 /// A blocking task as the root of its worker, with the proxy that hands its
@@ -428,7 +487,7 @@ impl IoWorker {
     /// startup failure, after joining the thread that failed.
     pub(super) fn start(shared: &Arc<Shared>, failures: &Panicker, parker: Parker) -> Self {
         #[cfg(test)]
-        let _fault = tests::before_blocking_io(shared);
+        let _fault = super::tests::before_blocking_io(shared);
         let stop = Arc::new(AtomicBool::new(false));
         let thread = EssentialWorker::BlockingIo(stop.clone()).start(shared, failures, parker);
         Self {
@@ -462,5 +521,50 @@ impl Drop for IoWorker {
         // An unwind can bypass explicit shutdown. The join's panic must
         // neither replace that unwind nor run its payload destructor.
         mem::forget(self.halt());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::iouring::engine::park::tests::waiting;
+    use commonware_utils::NZDuration;
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        time::Duration,
+    };
+
+    /// A panic in a blocking thread's idle wait, as a failing tracing
+    /// subscriber raises when the wait reports an unexpected futex error, must
+    /// not end the thread with its slot, its number, and its listing still
+    /// held. A ring wait that stays armed makes every park of the thread panic.
+    #[test]
+    fn test_blocking_thread_survives_a_panic_in_its_idle_wait() {
+        let cfg = Config::new().with_blocking_keep_alive(NZDuration!(Duration::from_micros(100)));
+        let registry = Workers::default();
+        {
+            let mut state = registry.state.lock();
+            state.claim_number(0);
+            state.slots = 1;
+            state.threads = 1;
+        }
+
+        let parker = Parker::new();
+        let unparker = parker.unparker();
+        let _arm = parker.arm_ring(parker.observe());
+
+        // The thread waits again after each failed wait, until its keep-alive
+        // passes and it gives up its slot.
+        let next = catch_unwind(AssertUnwindSafe(|| registry.next(&parker, 0, false, &cfg)));
+        assert!(matches!(next, Ok(None)));
+
+        // A failed park leaves its thread bit set, which a notification clears
+        // before the ring bit.
+        unparker.unpark();
+        assert!(waiting(&unparker));
+
+        let state = registry.state.lock();
+        assert_eq!((state.slots, state.idle.len()), (0, 0));
+        assert!(state.numbers.iter().all(|taken| !taken));
     }
 }
