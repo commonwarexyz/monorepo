@@ -12,7 +12,7 @@ use commonware_storage::{
 };
 use commonware_utils::{NZU8, NZU32, NZU64, NZUsize, sequence::FixedBytes, test_rng};
 use rand::Rng;
-use std::num::{NonZeroU16, NonZeroUsize};
+use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 
 /// Number of bytes that can be buffered in a section before being written to a
 /// [commonware_runtime::Blob].
@@ -53,6 +53,26 @@ impl Variant {
     }
 }
 
+/// Prunable archive configuration with the given section size.
+pub fn prunable_config(
+    items_per_section: NonZeroU64,
+    compression: Option<u8>,
+) -> prunable::Config<TwoCap, (RangeCfg<usize>, ())> {
+    prunable::Config {
+        translator: TwoCap,
+        metadata_partition: "archive-bench-metadata".into(),
+        key_partition: "archive-bench-key".into(),
+        key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+        value_partition: "archive-bench-value".into(),
+        compression,
+        codec_config: (RangeCfg::new(..), ()),
+        items_per_section,
+        key_write_buffer: NZUsize!(WRITE_BUFFER),
+        value_write_buffer: NZUsize!(WRITE_BUFFER),
+        replay_buffer: NZUsize!(REPLAY_BUFFER),
+    }
+}
+
 /// Concrete archive types
 pub enum Archive {
     Immutable(immutable::Archive<Context, Key, Val>),
@@ -86,19 +106,7 @@ impl Archive {
                 Self::Immutable(immutable::Archive::init(ctx, cfg).await.unwrap())
             }
             Variant::Prunable => {
-                let cfg = prunable::Config {
-                    translator: TwoCap,
-                    metadata_partition: "archive-bench-metadata".into(),
-                    key_partition: "archive-bench-key".into(),
-                    key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
-                    value_partition: "archive-bench-value".into(),
-                    compression,
-                    codec_config: (RangeCfg::new(..), ()),
-                    items_per_section: NZU64!(ITEMS_PER_SECTION),
-                    key_write_buffer: NZUsize!(WRITE_BUFFER),
-                    value_write_buffer: NZUsize!(WRITE_BUFFER),
-                    replay_buffer: NZUsize!(REPLAY_BUFFER),
-                };
+                let cfg = prunable_config(NZU64!(ITEMS_PER_SECTION), compression);
                 Self::Prunable(prunable::Archive::init(ctx, cfg).await.unwrap())
             }
         }

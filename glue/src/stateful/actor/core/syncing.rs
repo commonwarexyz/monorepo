@@ -32,7 +32,7 @@ use commonware_utils::{
     channel::{fallible::OneshotExt, oneshot},
 };
 use std::{collections::VecDeque, mem};
-use tracing::{Instrument as _, debug, error, info_span};
+use tracing::{Instrument as _, debug, info_span};
 
 /// A retained finalization classified against the converged sync anchor.
 ///
@@ -126,7 +126,7 @@ where
                 debug!("processor received shutdown signal");
             },
             Ok(artifact) = &mut self.completion else {
-                error!("syncer stopped before publishing state sync artifact");
+                debug!("state sync stopped before confirming its floor");
                 break;
             } => {
                 let handoffs =
@@ -172,6 +172,12 @@ where
                         .finalized(block, acknowledgement)
                         .instrument(process)
                         .await;
+
+                    // Only interruption leaves the window full. A live floor can
+                    // already have queued a replacement for a retained receipt.
+                    if self.pending_finalizations.len() == self.marshal.max_pending_acks() {
+                        return;
+                    }
                     if let Some((artifact, handoffs)) = handoff {
                         self.transition(artifact, handoffs).await;
                         return;
@@ -194,7 +200,7 @@ where
     /// A full window records its newest block as the sync target and then acknowledges every
     /// retained block. Returns the converged [`Artifact`] with the classified handoffs if state
     /// sync finished first, and no handoff otherwise (including when the actor stops while
-    /// retargeting). Panics if marshal delivers more blocks than its window.
+    /// retargeting). The caller must stop if the window remains full.
     async fn finalized(
         mut self,
         block: Digested<A::Block>,
@@ -218,7 +224,7 @@ where
         assert_eq!(
             self.pending_finalizations.len(),
             max_pending_acks,
-            "marshal exceeded its configured pending acknowledgement window",
+            "retained more finalizations than the acknowledgement window",
         );
         let newest = self
             .pending_finalizations
@@ -233,6 +239,9 @@ where
                 Anchor::from_block(&newest),
                 A::sync_targets(newest.inner()),
             ) => artifact,
+        };
+        let Ok(artifact) = artifact else {
+            return (self, None);
         };
         if let Some(artifact) = artifact {
             let handoffs = classify(artifact.anchor, mem::take(&mut self.pending_finalizations));
@@ -1419,6 +1428,57 @@ mod tests {
                 plan.marshal_start(()),
                 marshal::Start::Floor(ref selected) if selected == &floor
             ));
+        });
+    }
+
+    /// A floor can retire a receipt and queue a fresh one for the same block.
+    /// A lost retarget reply must not admit that copy into a full window.
+    #[rstest::rstest]
+    fn interrupted_retarget_does_not_extend_the_window(
+        #[values(false, true)] completion_first: bool,
+    ) {
+        deterministic::Runner::default().start(|mut context| async move {
+            // Start with a persisted floor and one slot for a pending delivery.
+            let fixture = scheme_mocks::fixture(&mut context, b"retarget", 1);
+            let selected = fixtures::finalization(&fixture, 1, Sha256::fill(1));
+            let marshal = harness_marshal(context.child("marshal")).await;
+            let (mut harness, mut mailbox, syncer, completion) =
+                TestHarness::new_syncing(context.child("state"), marshal).await;
+            harness.syncing.plan = harness.syncing.plan.set_floor(selected.clone()).await;
+            let one = TestBlock::child(&TestBlock::new(0, 0), 1);
+            let two = digested(TestBlock::child(&one, 2));
+
+            // Hold the retarget while the floor replaces the first receipt.
+            let (first, mut retired) = Exact::handle();
+            assert!(mailbox.report(Update::Block(two.clone(), first)).accepted());
+            let mut actor = Box::pin(harness.syncing.run());
+            assert!(poll!(&mut actor).is_pending());
+            assert!(poll!(&mut retired).is_pending());
+            drop(retired);
+            let (second, replacement) = Exact::handle();
+            assert!(mailbox.report(Update::Block(two, second)).accepted());
+
+            // A stopped syncer can close the pending reply before its artifact sender.
+            let mut completion = Some(completion);
+            if completion_first {
+                drop(completion.take());
+            }
+            drop(syncer);
+            let progress = poll!(&mut actor);
+            drop(completion);
+            if progress.is_pending() {
+                actor.await;
+            }
+            assert!(replacement.await.is_err());
+
+            // Neither delivery can complete the persisted plan.
+            let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
+                context.child("reopen"),
+                "syncing-test",
+                (),
+            )
+            .await;
+            assert_eq!(plan.floor(), Some(&selected));
         });
     }
 

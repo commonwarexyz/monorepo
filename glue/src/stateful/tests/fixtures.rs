@@ -377,15 +377,45 @@ pub(crate) async fn prunable_marshal_fixture(
         max_pending_acks,
         reporter: Some(FixtureReporter::new(acknowledge)),
     };
+    let storage = context.child("archives");
+    prunable_fixture(context, storage, prefix, scheme, options).await
+}
+
+/// Starts a fresh floor with a separate worker for its two finalized stores.
+pub(crate) async fn pending_floor_fixture(
+    context: deterministic::Context,
+    storage: impl commonware_storage::Context,
+    prefix: &str,
+    scheme: TestScheme,
+    floor: Finalization<TestScheme, Sha256Digest>,
+) -> MarshalFixture {
+    let options = Options {
+        seed: None,
+        block: None,
+        floor: Some(floor),
+        max_pending_acks: NZUsize!(1),
+        reporter: Some(FixtureReporter::new(false)),
+    };
+    prunable_fixture(context, storage, prefix, scheme, options).await
+}
+
+/// Opens both archives on `storage` while marshal keeps its own runtime.
+async fn prunable_fixture(
+    context: deterministic::Context,
+    storage: impl commonware_storage::Context,
+    prefix: &str,
+    scheme: TestScheme,
+    options: Options<'_, FixtureReporter>,
+) -> MarshalFixture {
     let page_cache = CacheRef::new(NZU16!(1024), NZUsize!(8));
     let finalizations_by_height = prunable::Archive::init(
-        context.child("finalizations_by_height"),
+        storage.child("finalizations_by_height"),
         prunable_archive_config(page_cache.clone(), &format!("{prefix}-finalizations")),
     )
     .await
     .expect("failed to initialize finalizations archive");
     let mut finalized_blocks = prunable::Archive::init(
-        context.child("finalized_blocks"),
+        storage.child("finalized_blocks"),
         prunable_archive_config(page_cache.clone(), &format!("{prefix}-blocks")),
     )
     .await

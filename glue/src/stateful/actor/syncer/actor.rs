@@ -115,7 +115,9 @@ where
 
     async fn run(mut self) {
         let (marshal, floor) = &self.marshal;
-        let block = resolve(marshal, *floor, &self.finalization).await;
+        let Some(block) = resolve(marshal, *floor, &self.finalization).await else {
+            return;
+        };
 
         let (tip_updates_tx, tip_updates_rx) = ring::channel(NZUsize!(1));
         let mut tip_updates_tx = Some(tip_updates_tx);
@@ -242,7 +244,9 @@ mod tests {
     };
     use commonware_parallel::Sequential;
     use commonware_runtime::{
-        Clock as _, Runner as _, Spawner as _, Supervisor as _, deterministic, reschedule,
+        Clock as _, Handle, Runner as _, Spawner as _, Supervisor as _, deterministic,
+        mocks::{DelayedSyncContext, PendingSyncs},
+        reschedule,
     };
     use commonware_utils::{
         NZU64, NZUsize,
@@ -252,7 +256,7 @@ mod tests {
 
     /// Database set whose sync holds the tip-update ring receiver without draining it, then
     /// completes once the actor has parked a forwarded update in the ring buffer.
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct WedgeSet(u64);
 
     impl DatabaseSet<deterministic::Context> for WedgeSet {
@@ -318,7 +322,7 @@ mod tests {
             _config: Self::Config,
             _resolvers: (),
             anchor: Anchor<D>,
-            _targets: Self::SyncTargets,
+            targets: Self::SyncTargets,
             tip_updates: ring::Receiver<TipUpdate<D, Self::SyncTargets>>,
             _sync_config: SyncEngineConfig,
         ) -> Result<(Self, Anchor<D>), Self::Error> {
@@ -328,7 +332,7 @@ mod tests {
             // Completing then drops the receiver with the update still queued.
             context.sleep(Duration::from_secs(1)).await;
             drop(tip_updates);
-            Ok((Self::default(), anchor))
+            Ok((Self(targets), anchor))
         }
     }
 
@@ -433,7 +437,9 @@ mod tests {
 
             // The selected finalization is below the processed height, so state sync starts from
             // block one.
-            let resolved = resolve(&marshal, floor, &selected).await;
+            let resolved = resolve(&marshal, floor, &selected)
+                .await
+                .expect("marshal must confirm the floor");
             assert_eq!(
                 Anchor::from_block(&resolved),
                 Anchor::from_block(&digested(processed_block.clone()))
@@ -444,14 +450,15 @@ mod tests {
     /// Resuming state sync after a floor install resolves to the retained floor block only when
     /// it is the selected finalization.
     #[rstest::rstest]
-    #[case::selected_successor_within_section(3, 3, 3)]
-    #[case::selected_successor_at_section_boundary(4, 4, 4)]
-    #[case::selected_predecessor(4, 3, 3)]
-    #[case::selected_older(4, 2, 3)]
+    #[case::selected_successor_within_section(3, 3, Some(3))]
+    #[case::selected_successor_at_section_boundary(4, 4, Some(4))]
+    #[case::selected_predecessor(4, 3, Some(3))]
+    #[case::selected_older(4, 2, Some(3))]
+    #[case::interrupted(3, 3, None)]
     fn resolve_selects_only_matching_retained_successor(
         #[case] height: u64,
         #[case] selected_height: u64,
-        #[case] expected_height: u64,
+        #[case] expected_height: Option<u64>,
     ) {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
             let mut signing = context.child("signing");
@@ -559,8 +566,26 @@ mod tests {
                 selected
             };
 
+            // Lose contact between the two lookups. A missing reply cannot
+            // establish that the selected floor was already processed.
+            let mailbox = third.mailbox.clone();
+            let mut lookup = Box::pin(resolve(&mailbox, third.floor, &selected));
+            let Some(expected_height) = expected_height else {
+                assert!(futures::poll!(&mut lookup).is_pending());
+                assert_eq!(
+                    mailbox.get_processed().await,
+                    Some(Processed::Block(predecessor))
+                );
+                third.abort().await;
+                assert!(
+                    lookup.await.is_none(),
+                    "lost the reply for the selected successor"
+                );
+                return;
+            };
+
             // Only a selection of F resolves to F. Older selections resolve to F-1.
-            let resolved = resolve(&third.mailbox, third.floor, &selected).await;
+            let resolved = lookup.await.expect("marshal must confirm the floor");
             assert_eq!(
                 Anchor::from_block(&resolved),
                 Anchor::from_block(&digested(blocks[expected_height as usize].clone())),
@@ -678,7 +703,9 @@ mod tests {
                 context.sleep(Duration::from_millis(1)).await;
             }
 
-            let resolved = resolve(&marshal, third.floor, &finalized(selected_height)).await;
+            let resolved = resolve(&marshal, third.floor, &finalized(selected_height))
+                .await
+                .expect("marshal must confirm the floor");
             assert_eq!(
                 Anchor::from_block(&resolved),
                 Anchor::from_block(&digested(blocks[expected_height as usize].clone())),
@@ -736,6 +763,106 @@ mod tests {
         });
     }
 
+    /// Runs the one-second database sync against the floor in `plan`.
+    fn start_syncing(
+        context: &deterministic::Context,
+        marshal: &MarshalFixture,
+        plan: SyncPlan<deterministic::Context, TestScheme, TestVariant>,
+    ) -> (
+        Handle<()>,
+        crate::stateful::Mailbox<deterministic::Context, WedgeApp>,
+    ) {
+        let (stateful, mailbox) = Stateful::new(
+            context.child("stateful"),
+            StatefulConfig {
+                application: WedgeApp,
+                db_config: 0,
+                provider: (),
+                marshal: (marshal.mailbox.clone(), marshal.floor),
+                mailbox_size: NZUsize!(1),
+                plan,
+                resolvers: (),
+                sync_config: SyncEngineConfig {
+                    fetch_batch_size: NZU64!(1),
+                    apply_batch_size: NZU64!(1),
+                    max_outstanding_requests: NZUsize!(1),
+                },
+                prune_config: None,
+                strategy: Sequential,
+            },
+        );
+        (stateful.start(), mailbox)
+    }
+
+    /// A commitment subscription can deliver the floor before its flush ends.
+    /// Losing that flush must leave the floor available for a retry after a crash.
+    #[test]
+    fn interrupted_floor_keeps_state_sync_in_progress() {
+        let prefix = "interrupted-floor";
+        let runner = deterministic::Runner::timed(Duration::from_secs(10));
+        let ((selected, stopped), checkpoint) =
+            runner.start_and_recover(|mut context| async move {
+                // Start both actors from a persisted floor with no local block.
+                let fixture = scheme_mocks::fixture(&mut context, prefix.as_bytes(), 1);
+                let block = TestBlock::child(&TestBlock::child(&TestBlock::new(0, 0), 1), 2);
+                let selected = fixtures::finalization(&fixture, 2, block.digest());
+                let plan =
+                    SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
+                        .await
+                        .set_floor(selected.clone())
+                        .await;
+                let writes = PendingSyncs::default();
+                let storage = DelayedSyncContext {
+                    inner: context.child("marshal"),
+                    pending: writes.clone(),
+                };
+                let marshal = fixtures::pending_floor_fixture(
+                    context.child("actor"),
+                    storage,
+                    prefix,
+                    fixture.schemes[0].clone(),
+                    plan.floor().cloned().unwrap(),
+                )
+                .await;
+                assert_eq!(marshal.mailbox.get_processed().await, None);
+                let (mut actor, _mailbox) = start_syncing(&context, &marshal, plan);
+
+                // At quiescence the syncer is waiting for the block. Supply it and
+                // close just the four index and value completions of the floor flush.
+                context.sleep(Duration::from_millis(100)).await;
+                let completed = writes.completions();
+                let mut supplied = Box::pin(
+                    marshal
+                        .mailbox
+                        .verified(selected.proposal.round, digested(block)),
+                );
+                assert!(futures::poll!(&mut supplied).is_pending());
+                while writes.starts() < 4 {
+                    reschedule().await;
+                }
+                assert_eq!(writes.lock().len(), 4);
+                writes.lock().clear();
+                assert!(!supplied.await);
+                assert_eq!(writes.completions(), completed);
+
+                // Allow enough virtual time for an incorrectly started sync to finish.
+                let stopped = commonware_macros::select! {
+                    result = &mut actor => result.is_ok(),
+                    _ = context.sleep(Duration::from_secs(2)) => false,
+                };
+                (selected, stopped)
+            });
+
+        // Recovery must still request the missing block from peers.
+        deterministic::Runner::from(checkpoint).start(|context| async move {
+            let plan =
+                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
+                    .await;
+            assert_eq!(plan.floor(), Some(&selected));
+            assert!(stopped, "Stateful must stop with its floor unresolved");
+        });
+    }
+
     /// A floor selected before a stop resumes state sync on a restart without a request, even
     /// when marshal installed it before Stateful started.
     #[test]
@@ -783,26 +910,7 @@ mod tests {
                 false,
             )
             .await;
-            let (stateful, mailbox) = Stateful::new(
-                context.child("stateful"),
-                StatefulConfig {
-                    application: WedgeApp,
-                    db_config: 0,
-                    provider: (),
-                    marshal: (marshal.mailbox.clone(), marshal.floor),
-                    mailbox_size: NZUsize!(1),
-                    plan,
-                    resolvers: (),
-                    sync_config: SyncEngineConfig {
-                        fetch_batch_size: NZU64!(1),
-                        apply_batch_size: NZU64!(1),
-                        max_outstanding_requests: NZUsize!(1),
-                    },
-                    prune_config: None,
-                    strategy: Sequential,
-                },
-            );
-            let actor = stateful.start();
+            let (actor, mailbox) = start_syncing(&context, &marshal, plan);
 
             // State sync resumes and completes at the installed floor.
             mailbox.subscribe_databases().await;
@@ -859,7 +967,10 @@ mod tests {
                     .await
             );
 
-            let resolved = resolver.await.expect("floor resolution failed");
+            let resolved = resolver
+                .await
+                .expect("floor resolution failed")
+                .expect("marshal must confirm the floor");
             assert_eq!(
                 Anchor::from_block(&resolved),
                 Anchor::from_block(&digested(floor_block.clone()))
@@ -963,7 +1074,7 @@ mod tests {
             );
 
             let resolved = commonware_macros::select! {
-                resolved = resolve(&marshal, floor, &selected_finalization) => resolved,
+                resolved = resolve(&marshal, floor, &selected_finalization) => resolved.expect("marshal must confirm the floor"),
                 _ = context.sleep(Duration::from_millis(100)) => {
                     panic!("a superseded floor must not wait for its pruned block");
                 },
@@ -1071,7 +1182,7 @@ mod tests {
             );
 
             let resolved = commonware_macros::select! {
-                resolved = resolve(&marshal, floor, &selected_finalization) => resolved,
+                resolved = resolve(&marshal, floor, &selected_finalization) => resolved.expect("marshal must confirm the floor"),
                 _ = context.sleep(Duration::from_millis(100)) => {
                     panic!("a superseded floor must not wait for its pruned block");
                 },
@@ -1129,7 +1240,7 @@ mod tests {
                 .spawn(move |_| async move { mailbox.retarget(anchor(1, 1), 1).await });
             let result = update.await.expect("update task failed");
             assert!(
-                matches!(&result, Some(artifact) if artifact.anchor.height == Height::zero()),
+                matches!(&result, Ok(Some(artifact)) if artifact.anchor.height == Height::zero()),
                 "stranded update must resolve to the completed artifact",
             );
 

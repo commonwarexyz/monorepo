@@ -58,6 +58,9 @@ pub trait Certificates: Send + Sync + Sized + 'static {
     ) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 
     /// Flush all buffered writes to durable storage.
+    ///
+    /// Returns the error of an earlier sync that failed, including one started by
+    /// [start_sync](Self::start_sync).
     fn sync(self) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 
     /// Request that all buffered writes are flushed to durable storage.
@@ -65,6 +68,10 @@ pub trait Certificates: Send + Sync + Sized + 'static {
     /// The returned handle completes once every write accepted before this call is durable,
     /// including writes covered by a sync that is still in flight. Implementations without a
     /// non-blocking sync path may complete the sync before returning an already-finished handle.
+    ///
+    /// The error of an earlier sync that failed is returned by this call before it starts a
+    /// new sync, or reported by the returned handle. [put](Self::put) and [prune](Self::prune)
+    /// need not report a failed earlier sync.
     ///
     /// An error reported by the returned [Handle] is fatal to the store: the caller must
     /// stop using the returned store.
@@ -149,6 +156,9 @@ pub trait Blocks: Send + Sync + Sized + 'static {
     ) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 
     /// Flush all buffered writes to durable storage.
+    ///
+    /// Returns the error of an earlier sync that failed, including one started by
+    /// [start_sync](Self::start_sync).
     fn sync(self) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 
     /// Request that all buffered writes are flushed to durable storage.
@@ -156,6 +166,10 @@ pub trait Blocks: Send + Sync + Sized + 'static {
     /// The returned handle completes once every write accepted before this call is durable,
     /// including writes covered by a sync that is still in flight. Implementations without a
     /// non-blocking sync path may complete the sync before returning an already-finished handle.
+    ///
+    /// The error of an earlier sync that failed is returned by this call before it starts a
+    /// new sync, or reported by the returned handle. [put](Self::put) and [prune](Self::prune)
+    /// need not report a failed earlier sync.
     ///
     /// An error reported by the returned [Handle] is fatal to the store: the caller must
     /// stop using the returned store.

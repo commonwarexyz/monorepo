@@ -113,8 +113,10 @@
 //! [`Stateful`] panics on invalid proposal state, on a finalized block that cannot be processed
 //! or reproduced, on skipped heights, on a successor whose parent is not the applied tip, or on
 //! a conflicting block at the tip's height. It also panics on state sync, storage, or metadata
-//! failures, or if marshal cannot return a block needed for startup. See [database
-//! failures](db#failures) for the storage contract.
+//! failures, or if marshal cannot return a block needed for local recovery.
+//! If marshal stops before confirming the state sync floor, the actor exits
+//! with the plan still in progress. See [database failures](db#failures) for
+//! the storage contract.
 //!
 //! # Compatibility
 //!

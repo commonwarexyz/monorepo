@@ -243,8 +243,11 @@ mod tests {
             drive_pending_syncs, fail_pending_syncs, release_next_pending_syncs,
             release_pending_syncs,
         },
+        reschedule,
         telemetry::metrics::has_metric_value,
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    use commonware_runtime::{Handle, mocks::with_last_budget_unit};
     use commonware_utils::{
         NZU16, NZU64, NZUsize, probability,
         sequence::{FixedBytes, U64},
@@ -769,7 +772,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_put_start_sync_after_prune_drops_pruned_sync_requests() {
+    fn test_put_start_sync_after_prune() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let pending = PendingSyncs::default();
@@ -791,8 +794,7 @@ mod tests {
 
             let archive = archive.prune(2).await.expect("Failed to prune");
 
-            // If pruning left section 1 in the retained sync-request set, these calls would trip
-            // the journal's prune guard.
+            // Both syncs must succeed without requesting the pruned section again.
             let (archive, second) = archive
                 .put_start_sync(2, test_key("bbb"), &20)
                 .await
@@ -922,8 +924,7 @@ mod tests {
                 .await
                 .expect("write should be accepted before observing the failed sync");
 
-            // The next start_sync flushes the buffered write, so it first observes the failed
-            // in-flight sync.
+            // The next start_sync returns the failed batch before it starts a flush.
             let Err(err) = archive.start_sync().await else {
                 panic!("next start_sync should return the failed in-flight sync");
             };
@@ -1657,6 +1658,461 @@ mod tests {
             // generation and surfaces the failure as a metadata error.
             fail_pending_syncs(&pending);
             assert!(matches!(archive.sync().await, Err(Error::Metadata(_))));
+        });
+    }
+
+    /// Submit one section and leave both data writes under the test's control.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn pending_section(
+        context: deterministic::Context,
+    ) -> (
+        Archive<FourCap, DelayedSyncContext<deterministic::Context>, U64, i32>,
+        PendingSyncs,
+        Handle<()>,
+    ) {
+        let pending = PendingSyncs::default();
+        let delayed = DelayedSyncContext {
+            inner: context,
+            pending: pending.clone(),
+        };
+        let archive = Archive::init(
+            delayed.child("archive"),
+            test_config("yield", NZU64!(1), FourCap),
+        )
+        .await
+        .unwrap();
+        let (archive, first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+        (archive, pending, first)
+    }
+
+    /// A stopped batch prevents a new section from being flushed or published.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stopped_batch_prevents_submission_after_cooperative_yield() {
+        deterministic::Runner::default().start(|context| async move {
+            // Lose the observer and stop the first batch before submitting the second.
+            let (archive, pending, first) = pending_section(context).await;
+            drop(first);
+            let archive = archive.put(1, U64::new(1), &20).await.unwrap();
+            for op in pending.lock().drain(..) {
+                op.release.send(Err(RError::Closed)).unwrap();
+            }
+            let starts = pending.starts();
+
+            // Spend the last budget unit before the archive checks earlier writes.
+            let (_archive, receipt) = with_last_budget_unit(async {
+                Handle::ready(Ok(())).await.unwrap();
+                archive.start_sync().await.unwrap()
+            });
+            assert_eq!(pending.starts(), starts);
+            assert!(matches!(receipt.await, Err(RError::Closed)));
+        });
+    }
+
+    /// A completed marker failure remains visible at submission and on a detached receipt,
+    /// even if another completion has spent the task's cooperative budget.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[rstest::rstest]
+    // A failed marker takes precedence over a stopped batch at entry.
+    #[case::submission(false)]
+    // A detached receipt checks the marker after its data completes.
+    #[case::receipt(true)]
+    fn completed_marker_survives_cooperative_yield(#[case] detached: bool) {
+        deterministic::Runner::default().start(|context| async move {
+            // Leave the marker for a durable section in flight.
+            let (archive, pending, first) = pending_section(context).await;
+            release_pending_syncs(&pending);
+            first.await.unwrap();
+            let (archive, receipt) = archive.start_sync().await.unwrap();
+            let marker = pending.lock().pop().unwrap();
+
+            // A detached receipt can be polled after the marker has failed.
+            if detached {
+                marker.release.send(Err(RError::WriteFailed)).unwrap();
+                let result = with_last_budget_unit(async {
+                    Handle::ready(Ok(())).await.unwrap();
+                    receipt.await
+                });
+                assert!(matches!(result, Err(RError::WriteFailed)));
+                return;
+            }
+
+            // A stopped data batch can consume the last unit on the next submission.
+            drop(receipt);
+            let (archive, data) = archive.put_start_sync(1, U64::new(1), &20).await.unwrap();
+            drop(data);
+            marker.release.send(Err(RError::WriteFailed)).unwrap();
+            for op in pending.lock().drain(..) {
+                op.release.send(Err(RError::Closed)).unwrap();
+            }
+            let result = with_last_budget_unit(archive.sync());
+            assert!(matches!(
+                result,
+                Err(Error::Metadata(metadata::Error::Runtime(
+                    RError::WriteFailed
+                )))
+            ));
+        });
+    }
+
+    /// The next sync observes a failed marker even if a later data batch also failed.
+    #[rstest::rstest]
+    #[case::start(false)]
+    #[case::blocking(true)]
+    #[test_traced]
+    fn dropped_marker_failure_survives_data_error(
+        #[case] blocking: bool,
+        #[values(RError::Closed, RError::Aborted, RError::WriteFailed)] data_error: RError,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let archive = Archive::init(
+                delayed.child("archive"),
+                test_config("marker-then-data-error", NZU64!(1), FourCap),
+            )
+            .await
+            .unwrap();
+
+            // Leave the recovery marker for section 0 in flight.
+            let (archive, first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+            release_pending_syncs(&pending);
+            first.await.unwrap();
+            let (archive, marker) = archive.start_sync().await.unwrap();
+            marker.await.unwrap();
+            assert_eq!(pending.lock().len(), 1);
+            let marker = pending.lock().remove(0);
+
+            // Lose the observer of the second batch before either error is visible.
+            let (archive, second) = archive.put_start_sync(1, U64::new(1), &20).await.unwrap();
+            drop(second);
+            marker.release.send(Err(RError::WriteFailed)).unwrap();
+            for op in pending.lock().drain(..) {
+                op.release.send(Err(data_error.clone())).unwrap();
+            }
+
+            // The next observer must see the write failure without starting another sync.
+            let starts = pending.starts();
+            let result = if blocking {
+                archive.sync().await.map(|_| ())
+            } else {
+                archive.start_sync().await.map(|_| ())
+            };
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Metadata(metadata::Error::Runtime(
+                        RError::WriteFailed
+                    )))
+                ),
+                "lost the failed marker: {result:?}"
+            );
+            assert_eq!(pending.starts(), starts);
+        });
+    }
+
+    #[test_traced]
+    fn test_start_sync_submits_each_section_once_and_advances_markers_under_overlap() {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context.child("delayed"),
+                pending: pending.clone(),
+            };
+            let cfg = test_config("overlap", NZU64!(1), FourCap);
+            let mut archive = Archive::init(delayed.child("archive"), cfg.clone())
+                .await
+                .unwrap();
+            let mut previous = None;
+            for index in 0..16 {
+                let older = pending.lock().len();
+                let sync;
+                (archive, sync) = archive
+                    .put_start_sync(index, U64::new(index), &10)
+                    .await
+                    .unwrap();
+                release_next_pending_syncs(&pending, older);
+                if let Some(handle) = previous.replace(sync) {
+                    handle.await.unwrap();
+                }
+            }
+            let metrics = context.encode();
+
+            // Reopen the marker store with the last section's data sync still held.
+            drop(previous);
+            drop(archive);
+            let markers = Metadata::<_, U64, u64>::init(
+                context.child("markers"),
+                metadata::Config {
+                    partition: cfg.metadata_partition,
+                    codec_config: (),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(markers.get(&U64::new(0)), Some(&1));
+            assert_eq!(markers.get(&U64::new(15)), None);
+
+            // Each section was submitted once.
+            assert!(has_metric_value(
+                &metrics,
+                "oversized_index_synced_total",
+                16
+            ));
+            assert!(has_metric_value(
+                &metrics,
+                "oversized_values_synced_total",
+                16
+            ));
+        });
+    }
+
+    #[test_traced]
+    fn test_start_sync_observes_dropped_batch_failure_before_submission() {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let archive = Archive::init(
+                delayed.child("archive"),
+                test_config("dropped", NZU64!(1), FourCap),
+            )
+            .await
+            .unwrap();
+            let (archive, first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+            drop(first);
+            fail_pending_syncs(&pending);
+            let starts = pending.starts();
+            assert!(matches!(
+                archive.put_start_sync(1, U64::new(1), &20).await,
+                Err(Error::Journal(JournalError::Runtime(RError::Io(_))))
+            ));
+            // The put ran first, but the call started no new sync.
+            assert_eq!(pending.starts(), starts);
+        });
+    }
+
+    /// A batch the runtime ended stays outstanding when the next write lands in its section.
+    /// The request submits nothing and its handle reports the batch.
+    #[rstest::rstest]
+    #[case::closed(RError::Closed)]
+    #[case::aborted(RError::Aborted)]
+    #[test_traced]
+    fn test_start_sync_keeps_ended_batch_outstanding(#[case] ended: RError) {
+        deterministic::Runner::default().start(|context| async move {
+            let reports =
+                |err: &RError| std::mem::discriminant(err) == std::mem::discriminant(&ended);
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let archive = Archive::init(
+                delayed.child("archive"),
+                test_config("ended", NZU64!(DEFAULT_ITEMS_PER_SECTION), FourCap),
+            )
+            .await
+            .unwrap();
+
+            // The runtime ends the first batch after its handle was dropped.
+            let (archive, first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+            drop(first);
+            for op in pending.lock().drain(..) {
+                op.release.send(Err(ended.clone())).unwrap();
+            }
+
+            // A write to the same section is accepted. Its request starts no sync and reports
+            // the ended batch.
+            let starts = pending.starts();
+            let (archive, second) = archive
+                .put_start_sync(1, U64::new(1), &20)
+                .await
+                .expect("an ended batch must not fail the next start_sync");
+            assert_eq!(pending.starts(), starts);
+
+            // A request with nothing new reports it too, and a blocking sync returns it.
+            let (archive, third) = archive.start_sync().await.unwrap();
+            assert_eq!(pending.starts(), starts);
+            assert!(matches!(
+                archive.sync().await,
+                Err(Error::Journal(JournalError::Runtime(err))) if reports(&err)
+            ));
+            assert!(second.await.is_err_and(|err| reports(&err)));
+            assert!(third.await.is_err_and(|err| reports(&err)));
+        });
+    }
+
+    /// A recovery marker the runtime ended does not fail the next request. The request leaves
+    /// the markers alone and its handle reports the marker. A blocking sync returns it.
+    #[rstest::rstest]
+    #[case::closed(RError::Closed)]
+    #[case::aborted(RError::Aborted)]
+    #[test_traced]
+    fn test_start_sync_reports_ended_marker_by_handle(#[case] ended: RError) {
+        deterministic::Runner::default().start(|context| async move {
+            let reports =
+                |err: &RError| std::mem::discriminant(err) == std::mem::discriminant(&ended);
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let archive = Archive::init(
+                delayed.child("archive"),
+                test_config("ended-marker", NZU64!(1), FourCap),
+            )
+            .await
+            .unwrap();
+
+            // Section 0 is durable, so the request for section 1 starts its marker after the
+            // index and value syncs.
+            let (archive, first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+            release_pending_syncs(&pending);
+            first.await.unwrap();
+            let (archive, second) = archive.put_start_sync(1, U64::new(1), &20).await.unwrap();
+            assert_eq!(pending.lock().len(), 3);
+            drop(second);
+
+            // The runtime ends the marker while section 1's data is in flight.
+            let marker = pending.lock().remove(2);
+            marker.release.send(Err(ended.clone())).unwrap();
+
+            // A later write stays buffered. The handle still waits for section 1's data
+            // before reporting the ended marker.
+            let archive = archive.put(2, U64::new(2), &30).await.unwrap();
+            let starts = pending.starts();
+            let (archive, mut third) = archive
+                .start_sync()
+                .await
+                .expect("an ended marker must not fail the next start_sync");
+            assert_eq!(pending.starts(), starts);
+            assert!(futures::poll!(&mut third).is_pending());
+            release_pending_syncs(&pending);
+            assert!(matches!(
+                archive.sync().await,
+                Err(Error::Metadata(metadata::Error::Runtime(err))) if reports(&err)
+            ));
+            assert_eq!(pending.starts(), starts);
+            assert!(third.await.is_err_and(|err| reports(&err)));
+        });
+    }
+
+    #[test_traced]
+    fn test_start_sync_reports_later_failure_while_first_batch_is_held() {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let archive = Archive::init(
+                delayed.child("archive"),
+                test_config("held", NZU64!(1), FourCap),
+            )
+            .await
+            .unwrap();
+            let (archive, _first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+            let (_archive, second) = archive.put_start_sync(1, U64::new(1), &20).await.unwrap();
+            let failed = pending.lock().remove(2);
+            failed.release.send(Err(RError::WriteFailed)).unwrap();
+            assert!(matches!(second.await, Err(RError::WriteFailed)));
+        });
+    }
+
+    #[test_traced]
+    fn test_blocking_sync_checks_marker_after_all_covered_data() {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let archive = Archive::init(
+                delayed.child("archive"),
+                test_config("late-marker", NZU64!(1), FourCap),
+            )
+            .await
+            .unwrap();
+            let (archive, first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+            release_pending_syncs(&pending);
+            first.await.unwrap();
+            let (archive, _held) = archive.put_start_sync(1, U64::new(1), &20).await.unwrap();
+            let archive = archive.put(2, U64::new(2), &30).await.unwrap();
+
+            // Drive the sync until it has started section 2's index and value syncs. They park
+            // behind section 1's data and section 0's marker.
+            let mut sync = std::pin::pin!(archive.sync());
+            while pending.lock().len() < 5 {
+                assert!(futures::poll!(&mut sync).is_pending());
+                reschedule().await;
+            }
+            let section_2 = pending.lock().drain(3..).collect::<Vec<_>>();
+            assert_eq!(section_2.len(), 2);
+
+            // Section 2 becomes durable while section 1's data is held, and the sync keeps
+            // waiting.
+            let completions = pending.completions();
+            for op in section_2 {
+                op.release.send(Ok(())).unwrap();
+            }
+            while pending.completions() < completions + 2 {
+                assert!(futures::poll!(&mut sync).is_pending());
+                reschedule().await;
+            }
+
+            // The marker fails before section 1's data completes.
+            let marker = pending.lock().remove(2);
+            marker.release.send(Err(RError::WriteFailed)).unwrap();
+            release_pending_syncs(&pending);
+            assert!(matches!(
+                sync.await,
+                Err(Error::Metadata(metadata::Error::Runtime(
+                    RError::WriteFailed
+                )))
+            ));
+        });
+    }
+
+    #[test_traced]
+    fn test_start_sync_observes_marker_failure_at_data_completion() {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let cfg = test_config("marker-failure", NZU64!(1), FourCap);
+            let archive = Archive::init(delayed.child("archive"), cfg).await.unwrap();
+            let (archive, first) = archive
+                .put_start_sync(0, test_key("zero"), &10)
+                .await
+                .unwrap();
+            release_pending_syncs(&pending);
+            first.await.unwrap();
+
+            let (_archive, mut second) = archive
+                .put_start_sync(1, test_key("one"), &20)
+                .await
+                .unwrap();
+
+            // Start waiting while the marker and both data syncs are still pending.
+            assert_eq!(pending.lock().len(), 3);
+            assert!(futures::poll!(&mut second).is_pending());
+
+            // The marker starts last but fails before either data sync completes.
+            pending
+                .lock()
+                .remove(2)
+                .release
+                .send(Err(RError::WriteFailed))
+                .unwrap();
+            release_pending_syncs(&pending);
+            assert!(matches!(second.await, Err(RError::WriteFailed)));
         });
     }
 
