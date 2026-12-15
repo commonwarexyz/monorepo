@@ -711,7 +711,8 @@ impl<S: Simd, const RK: usize> Operation<S> for TraceOp<'_, RK> {
             simd.u32_as_u8(simd.u32_broadcast_u32x4(simd.u32x4_load(&self.round_keys[i])))
         };
         let mut state = simd.u8_xor(simd.u8_load_partial(self.plaintext), key(0));
-        for (i, out) in self.even_states.chunks_exact_mut(BLOCK_SIZE).enumerate() {
+        let (states, _) = self.even_states.as_chunks_mut::<BLOCK_SIZE>();
+        for (i, out) in states.iter_mut().enumerate() {
             state = simd.aes_enc_round(state, key(2 * i + 1));
             simd.u8_store_partial(simd.aes_enc_last(state, simd.u8_splat(0)), out);
             state = simd.aes_enc_round(state, key(2 * i + 2));
@@ -733,7 +734,8 @@ impl<S: Simd, const RK: usize> Operation<S> for TraceOp<'_, RK> {
         // AESE adds the preceding key before SubBytes and ShiftRows.
         let key = |i: usize| simd.u32_as_u8(simd.u32_load(&self.round_keys[i]));
         let mut state = simd.u8_load(self.plaintext);
-        for (i, out) in self.even_states.chunks_exact_mut(BLOCK_SIZE).enumerate() {
+        let (states, _) = self.even_states.as_chunks_mut::<BLOCK_SIZE>();
+        for (i, out) in states.iter_mut().enumerate() {
             state = simd.aes_mix_columns(simd.aes_enc(state, key(2 * i)));
             state = simd.aes_enc(state, key(2 * i + 1));
             simd.u8_store(state, out);
@@ -1163,7 +1165,7 @@ impl<S: Simd, const K: usize, const RK: usize> Operation<S> for TweakedBatchOp<'
                 //      a = [a0 a1 a2 a3]     b = [b0 b1 b2 b3]
                 //    out = [a0 b0 a1 b1]         [a2 b2 a3 b3]
                 let out = &mut self.outs[idx * 32..(idx + 8) * 32];
-                for (i, group) in out.chunks_exact_mut(128).enumerate() {
+                for (i, group) in out.as_chunks_mut::<128>().0.iter_mut().enumerate() {
                     let a = simd.u8_as_u32(a[i]);
                     let b = simd.u8_as_u32(b[i]);
                     simd.u8_store(simd.u32_as_u8(simd.u32_permute2(a, b, first)), group);

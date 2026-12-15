@@ -52,7 +52,7 @@ pub(crate) fn expand(
         ($cipher:ty, $stride:literal) => {{
             let cipher = <$cipher>::new(key.try_into().unwrap());
             let words = cipher.round_keys().as_flattened();
-            for (i, dst) in schedule.chunks_exact_mut(4).enumerate() {
+            for (i, dst) in schedule.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 dst.copy_from_slice(&words[key.len() / 4 + i * $stride].to_le_bytes());
             }
             for (block, trace) in blocks
