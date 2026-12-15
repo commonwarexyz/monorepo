@@ -170,17 +170,21 @@ where
     N: Array,
     S: Roster,
 {
-    fn payload_check(
+    type PayloadConfig = CodingConfig;
+
+    fn payload_config(
         provider: &impl Provider<Scope = Epoch, Verifier = S>,
         epoch: Epoch,
-    ) -> Option<(Scoped<S>, impl FnOnce(Self::Commitment) -> bool)> {
+    ) -> Option<(Scoped<S>, Self::PayloadConfig)> {
         let roster = provider.verifier(epoch)?;
         let n_participants = u16::try_from(roster.participants().len())
             .expect("roster must have at most 2^16-1 participants");
         let config = coding_config_for_participants(n_participants);
-        Some((Scoped::full(roster), move |payload: Self::Commitment| {
-            payload.config() == config
-        }))
+        Some((Scoped::full(roster), config))
+    }
+
+    fn check_payload(config: Self::PayloadConfig, payload: Self::Commitment) -> bool {
+        payload.config() == config
     }
 }
 

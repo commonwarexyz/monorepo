@@ -1719,8 +1719,11 @@ where
                 });
             }
             Key::Notarized { round } => {
-                // Capture the scope once. The provider may retire it before the batch runs.
-                let Some((scoped, check_payload)) = V::payload_check(&self.provider, round.epoch())
+                // Standard can use a verify-only scope. Coding also needs the
+                // epoch's roster. If the required state is missing, the key is
+                // retired without crediting or blaming its source.
+                let Some((scoped, payload_config)) =
+                    V::payload_config(&self.provider, round.epoch())
                 else {
                     debug!(
                         ?round,
@@ -1730,23 +1733,32 @@ where
                     response.send_lossy(Outcome::Ignored);
                     return self;
                 };
-
-                // The resolver requested this exact round. Coding also checks the
-                // commitment against the epoch roster.
-                let cfg = scoped.certificate_codec_config();
-                if let Ok(notarization) = Notarization::read_cfg(&mut value, &cfg)
-                    && notarization.round() == round
-                    && check_payload(notarization.proposal.payload)
-                {
-                    delivers.push(PendingVerification::Notarized {
-                        scoped,
-                        notarization,
-                        block: value,
-                        response,
-                    });
-                } else {
+                let certificate_codec_config = scoped.certificate_codec_config();
+                let Ok(notarization) =
+                    Notarization::read_cfg(&mut value, &certificate_codec_config)
+                else {
                     response.send_lossy(Outcome::Invalid);
+                    return self;
+                };
+
+                // The resolver key binds this response to `round`; a certificate for any other
+                // round is a bad response even if it decodes correctly.
+                if notarization.round() != round {
+                    response.send_lossy(Outcome::Invalid);
+                    return self;
                 }
+
+                // The payload must be valid under the epoch's verifier.
+                if !V::check_payload(payload_config, notarization.proposal.payload) {
+                    response.send_lossy(Outcome::Invalid);
+                    return self;
+                }
+                delivers.push(PendingVerification::Notarized {
+                    scoped,
+                    notarization,
+                    block: value,
+                    response,
+                });
             }
         }
         self

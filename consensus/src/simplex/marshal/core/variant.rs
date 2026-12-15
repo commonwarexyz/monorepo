@@ -199,12 +199,18 @@ pub trait Variant: Clone + Send + Sync + 'static {
 /// }
 /// ```
 pub trait CheckPayload<S: Verifier>: Variant {
-    /// Captures the verifier and payload check for one notarization. Returns `None` if the
-    /// provider lacks the epoch state needed to judge the response.
-    fn payload_check(
+    /// Epoch data needed to check a notarized payload.
+    type PayloadConfig;
+
+    /// Returns the verifier and payload configuration from the same epoch lookup.
+    /// Returns `None` if the provider lacks the state needed to judge the response.
+    fn payload_config(
         provider: &impl Provider<Scope = Epoch, Verifier = S>,
         epoch: Epoch,
-    ) -> Option<(Scoped<S>, impl FnOnce(Self::Commitment) -> bool)>;
+    ) -> Option<(Scoped<S>, Self::PayloadConfig)>;
+
+    /// Checks the payload against the configuration for its epoch.
+    fn check_payload(config: Self::PayloadConfig, payload: Self::Commitment) -> bool;
 }
 
 /// A buffer for block storage and retrieval, abstracting over different

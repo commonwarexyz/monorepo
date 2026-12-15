@@ -115,11 +115,17 @@ impl<B, S: Verifier> CheckPayload<S> for Standard<B>
 where
     B: Block + Codec,
 {
-    fn payload_check(
+    type PayloadConfig = ();
+
+    fn payload_config(
         provider: &impl Provider<Scope = Epoch, Verifier = S>,
         epoch: Epoch,
-    ) -> Option<(Scoped<S>, impl FnOnce(Self::Commitment) -> bool)> {
-        Some((provider.scoped(epoch)?, |_| true))
+    ) -> Option<(Scoped<S>, Self::PayloadConfig)> {
+        Some((provider.scoped(epoch)?, ()))
+    }
+
+    fn check_payload(_config: Self::PayloadConfig, _payload: Self::Commitment) -> bool {
+        true
     }
 }
 
