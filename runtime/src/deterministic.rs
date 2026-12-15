@@ -566,7 +566,7 @@ impl HostState {
         !self.revoked.is_set()
     }
 
-    fn fault_config(&self) -> &Arc<RwLock<FaultConfig>> {
+    const fn fault_config(&self) -> &Arc<RwLock<FaultConfig>> {
         self.storage.inner().inner().config()
     }
 
