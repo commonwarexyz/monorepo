@@ -118,11 +118,11 @@ mod tests {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
     }
 
-    /// Makes four attempts from one IP and returns the IP and subnet rejection counts.
+    /// Makes four attempts from one IP and returns the encoded metrics.
     fn check_rate_limits(
         allowed_handshake_rate_per_ip: Quota,
         allowed_handshake_rate_per_subnet: Quota,
-    ) -> (u64, u64) {
+    ) -> String {
         deterministic::Runner::default().start(|context| async move {
             let mut limiter = Limiter::new(
                 &context,
@@ -135,30 +135,59 @@ mod tests {
             for _ in 0..3 {
                 assert!(limiter.try_acquire(ip).is_none());
             }
-            assert_eq!(limiter.concurrent_rate_limited.get(), 0);
-            (
-                limiter.ip_rate_limited.get(),
-                limiter.subnet_rate_limited.get(),
-            )
+            context.encode()
         })
     }
 
     #[test]
     fn rate_limits_ip() {
-        let counts = check_rate_limits(Quota::per_hour(NZU32!(1)), Quota::per_hour(NZU32!(100)));
-        assert_eq!(counts, (3, 0));
+        let metrics = check_rate_limits(Quota::per_hour(NZU32!(1)), Quota::per_hour(NZU32!(100)));
+        assert!(
+            metrics.contains("handshake_ip_rate_limited_total 3"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("handshake_subnet_rate_limited_total 0"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("handshake_concurrent_rate_limited_total 0"),
+            "{metrics}"
+        );
     }
 
     #[test]
     fn rate_limits_subnet() {
-        let counts = check_rate_limits(Quota::per_hour(NZU32!(100)), Quota::per_hour(NZU32!(1)));
-        assert_eq!(counts, (0, 3));
+        let metrics = check_rate_limits(Quota::per_hour(NZU32!(100)), Quota::per_hour(NZU32!(1)));
+        assert!(
+            metrics.contains("handshake_ip_rate_limited_total 0"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("handshake_subnet_rate_limited_total 3"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("handshake_concurrent_rate_limited_total 0"),
+            "{metrics}"
+        );
     }
 
     #[test]
     fn rate_limits_both() {
-        let counts = check_rate_limits(Quota::per_hour(NZU32!(1)), Quota::per_hour(NZU32!(1)));
-        assert_eq!(counts, (3, 0));
+        let metrics = check_rate_limits(Quota::per_hour(NZU32!(1)), Quota::per_hour(NZU32!(1)));
+        assert!(
+            metrics.contains("handshake_ip_rate_limited_total 3"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("handshake_subnet_rate_limited_total 0"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("handshake_concurrent_rate_limited_total 0"),
+            "{metrics}"
+        );
     }
 
     #[test]
