@@ -3,7 +3,7 @@
 use crate::{
     Blob as _, BlobVersion, Error, ReadOptions, WriteOptions,
     buffer::Write,
-    storage::{Header, Pending, directory::Queues},
+    storage::{Header, Pending, directory::Partitions},
 };
 use commonware_utils::{NZUsize, channel::oneshot};
 use futures::FutureExt as _;
@@ -12,7 +12,7 @@ use std::sync::{Arc, mpsc};
 /// Unpolled scans and dropped removals must still run in their reserved positions.
 pub(super) async fn check_unobserved_directory<S: crate::Storage>(
     storage: &S,
-    queues: &Arc<Queues>,
+    queues: &Arc<Partitions>,
 ) {
     drop(storage.open("partition", b"a").await.unwrap());
 

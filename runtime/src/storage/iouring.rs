@@ -82,9 +82,9 @@
 
 use super::{
     Generation, Layout, Pending, create_header,
-    directory::{Queues, Turn},
+    directory::{Partitions, Turn, Unlinked},
     hold::Hold,
-    open_partition_dir, resolve_header, sync_dir, sync_open_dir,
+    resolve_header, sync_dir,
 };
 use crate::{
     BlobVersion, Buf, Error, Handle, IoBufMut, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
@@ -149,7 +149,7 @@ pub struct Config {
 #[derive(Clone)]
 pub struct Storage {
     /// Shared by all contexts of this runtime.
-    queues: Arc<Queues>,
+    partitions: Arc<Partitions>,
     /// Lets a blocking or foreign caller submit a wait without retaining the runner.
     runtime: OnceLock<Weak<Runtime>>,
     /// Root directory containing blob partitions.
@@ -176,7 +176,7 @@ impl Storage {
             )
         });
         Self {
-            queues: Arc::new(Queues::default()),
+            partitions: Arc::new(Partitions::default()),
             runtime: OnceLock::new(),
             storage_directory: Arc::new(storage_directory),
             blob_layouts,
@@ -207,7 +207,7 @@ impl Storage {
     async fn dispatch<T: Send + 'static>(
         &self,
         partition: &str,
-        job: impl FnOnce(&Self, &mut Option<File>) -> Result<T, Error> + Send + 'static,
+        job: impl FnOnce(&Self, &mut Unlinked) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let storage = self.clone();
         let (send, receive) = oneshot::channel();
@@ -218,7 +218,7 @@ impl Storage {
             let work = move |admitted: Result<(), Error>| {
                 // Rejection runs this closure on the submitting thread.
                 // Return the admission error without touching the filesystem.
-                let mut unlinked = None;
+                let mut unlinked = Unlinked::default();
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     admitted?;
                     ready?;
@@ -232,11 +232,11 @@ impl Storage {
 
                 // Reclaiming the file's blocks can be slow. The durable
                 // removal and the next operation need not wait for it.
-                if let Some(file) = unlinked {
+                if !unlinked.is_empty() {
                     #[cfg(test)]
                     storage.pending.before_close();
 
-                    drop(file);
+                    drop(unlinked);
                     drop(storage.hold);
                 }
             };
@@ -251,7 +251,7 @@ impl Storage {
             }
         };
 
-        if let Some(wait) = self.queues.submit(&[partition], None, run)
+        if let Some(wait) = self.partitions.submit(&[partition], None, run)
             && let Some(runtime) = self.runtime()
         {
             runtime.wait_for_turn(wait);
@@ -263,56 +263,6 @@ impl Storage {
             Ok(result) => result,
             Err(panic) => resume_unwind(panic),
         }
-    }
-
-    /// Remove a blob or a partition and make the removal durable. The caller holds the
-    /// partition turn. A removed blob is left open in `unlinked` on success and on a failed
-    /// directory sync, so the caller decides where it is closed.
-    fn remove_locked(
-        &self,
-        partition: &str,
-        name: Option<&[u8]>,
-        unlinked: &mut Option<File>,
-    ) -> Result<(), Error> {
-        let path = self.storage_directory.join(partition);
-        if let Some(name) = name {
-            // Open the directory for the sync below before the blob can take a descriptor.
-            let dir = open_partition_dir(&path, partition, name)?;
-
-            #[cfg(test)]
-            self.pending.checkpoint("dir");
-
-            // Distinguish a missing blob from other filesystem failures.
-            *unlinked =
-                super::unlink(&path.join(hex(name))).map_err(|error| match error.kind() {
-                    ErrorKind::NotFound => Error::BlobMissing(partition.into(), hex(name)),
-                    _ => Error::Io(error.into()),
-                })?;
-
-            // Retire the removed name before the directory sync makes the removal durable.
-            self.pending.forget(partition, Some(name));
-
-            #[cfg(test)]
-            self.pending.checkpoint("unlink");
-
-            return sync_open_dir(&dir, &path);
-        }
-
-        // Distinguish missing partitions from other filesystem failures.
-        fs::remove_dir_all(&path).map_err(|error| match error.kind() {
-            ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
-            _ => Error::Io(error.into()),
-        })?;
-
-        // Retire the removed names before the directory sync makes the removal durable.
-        #[cfg(test)]
-        self.pending.checkpoint("before_forget");
-        self.pending.forget(partition, None);
-
-        #[cfg(test)]
-        self.pending.checkpoint("rmdir");
-
-        sync_dir(&self.storage_directory)
     }
 }
 
@@ -455,7 +405,24 @@ impl crate::Storage for Storage {
         let partition = partition.to_owned();
         let name = name.map(<[u8]>::to_vec);
         self.dispatch(queued, move |storage, unlinked| {
-            let result = storage.remove_locked(&partition, name.as_deref(), unlinked);
+            let result = name.map_or_else(
+                || {
+                    storage.partitions.remove_partition(
+                        &storage.pending,
+                        &storage.storage_directory,
+                        &partition,
+                    )
+                },
+                |name| {
+                    storage.partitions.remove_blob(
+                        &storage.pending,
+                        &storage.storage_directory,
+                        &partition,
+                        &name,
+                        unlinked,
+                    )
+                },
+            );
 
             #[cfg(test)]
             storage.pending.checkpoint("synced");
@@ -3319,10 +3286,12 @@ mod tests {
             for name in 0..32u8 {
                 blobs.push(storage.open("partition", &[name]).await.unwrap().0);
             }
-            let (entered, release) = storage.pending.pause_at("before_forget");
+            let (entered, entering) = oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            *storage.partitions.before_forget.lock() = Some((entered, gate));
             let mut remove = Box::pin(storage.remove("partition", None));
             commonware_macros::select! {
-                result = entered => result.unwrap(),
+                result = entering => assert_ne!(result.unwrap(), thread::current().id()),
                 _ = &mut remove => panic!("partition removal missed its checkpoint"),
             }
             assert!(!dir.join("partition").exists());
@@ -3439,7 +3408,7 @@ mod tests {
             assert!(scan.await.unwrap().is_empty());
             drop(storage.open("a", b"new").await.unwrap());
         });
-        assert!(storage.queues.is_empty());
+        assert!(storage.partitions.is_empty());
         drop(storage);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -3451,9 +3420,9 @@ mod tests {
             .with_worker_threads(NZUsize!(1))
             .with_max_blocking_threads(NZU32!(1));
         iouring::Runner::new(cfg).start(|_| async {
-            shared::check_unobserved_directory(&storage, &storage.queues).await;
+            shared::check_unobserved_directory(&storage, &storage.partitions).await;
         });
-        assert!(storage.queues.is_empty());
+        assert!(storage.partitions.is_empty());
         drop(storage);
         fs::remove_dir_all(dir).unwrap();
     }
