@@ -874,6 +874,69 @@ mod tests {
         }
     }
 
+    /// [`simd::strided_pair_layout_for`] encodes the exact CPU-capability dispatch policy for
+    /// 64- and 72-byte pair-kernel messages and leaves other lengths unchanged, independent of the
+    /// host CPU.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_strided_pair_layout_policy() {
+        let layout = |stride, min_width| {
+            Some(crate::StridedLayout::new(
+                stride,
+                core::num::NonZeroUsize::new(16).unwrap(),
+                core::num::NonZeroUsize::new(min_width).unwrap(),
+            ))
+        };
+
+        for len in [64, 72] {
+            // No AVX-512: disabled regardless of SHA-NI or split-512 flag.
+            assert_eq!(
+                simd::strided_pair_layout_for(len, false, false, false),
+                None
+            );
+            assert_eq!(simd::strided_pair_layout_for(len, false, true, false), None);
+            assert_eq!(simd::strided_pair_layout_for(len, false, true, true), None);
+
+            // AVX-512 without SHA-NI: min_width = 2 (no SHA-NI pair kernel to beat).
+            assert_eq!(
+                simd::strided_pair_layout_for(len, true, false, false),
+                layout(128, 2)
+            );
+            assert_eq!(
+                simd::strided_pair_layout_for(len, true, false, true),
+                layout(128, 2)
+            );
+
+            // AVX-512 with SHA-NI, full-width execution: min_width = 14.
+            assert_eq!(
+                simd::strided_pair_layout_for(len, true, true, false),
+                layout(128, 14)
+            );
+
+            // AVX-512 with SHA-NI, split 512-bit execution (AMD family 19h / Zen 4): disabled.
+            assert_eq!(simd::strided_pair_layout_for(len, true, true, true), None);
+        }
+
+        // Lengths without a SHA-NI pair kernel keep their single-message threshold even when
+        // 512-bit ops are split.
+        for len in [0usize, 40, 63, 65, 71, 73, 105, 200] {
+            let stride = (len + 9).div_ceil(BLOCK_LENGTH) * BLOCK_LENGTH;
+            assert_eq!(simd::strided_pair_layout_for(len, false, true, false), None);
+            assert_eq!(
+                simd::strided_pair_layout_for(len, true, false, false),
+                layout(stride, 2)
+            );
+            assert_eq!(
+                simd::strided_pair_layout_for(len, true, true, false),
+                layout(stride, 7)
+            );
+            assert_eq!(
+                simd::strided_pair_layout_for(len, true, true, true),
+                layout(stride, 7)
+            );
+        }
+    }
+
     #[test]
     #[should_panic(expected = "exceeds stride")]
     fn test_hash_strided_rejects_short_stride() {
