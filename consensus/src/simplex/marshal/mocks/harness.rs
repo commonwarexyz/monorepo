@@ -232,12 +232,14 @@ pub(crate) type HeldMarshal<V> = mailbox::Receiver<Message<S, V, K>>;
 
 /// Returns a marshal mailbox that no actor serves and the receiver that holds its messages.
 ///
-/// A request sent through the mailbox stays unanswered until the test answers it.
+/// The reader task is absent, so even height lookups reach the held actor mailbox.
 pub(crate) fn held_marshal<V: Variant>(
     context: deterministic::Context,
 ) -> (Mailbox<S, V>, HeldMarshal<V>) {
-    let (sender, receiver) = mailbox::new(context, NZUsize!(16));
-    (Mailbox::new(sender, NZUsize!(1)), receiver)
+    let (sender, receiver) = mailbox::new(context.child("actor"), NZUsize!(16));
+    let (reader, _) = mailbox::new(context.child("reader"), NZUsize!(1));
+    let mailbox = Mailbox::new(sender, reader, NZUsize!(1));
+    (mailbox, receiver)
 }
 
 /// Receives the next message, which must hand a proposal to marshal at its lock-in broadcast,
@@ -408,8 +410,7 @@ pub struct ValidatorSetup<H: TestHarness, Ver: Verifier = S> {
 }
 
 impl<H: TestHarness, Ver: Verifier> ValidatorSetup<H, Ver> {
-    /// Aborts the marshal actor and releases the validator's storage, as a crash would, so a
-    /// later setup can reopen the same partition.
+    /// Aborts and joins the marshal actor to simulate a validator crash.
     pub async fn crash(self) {
         self.actor_handle.abort();
         let _ = self.actor_handle.await;
@@ -3553,12 +3554,8 @@ pub fn genesis_emitted_once<H: TestHarness>() {
         );
         assert!(setup.application.blocks().contains_key(&Height::zero()));
 
-        // Let marshal persist the height-zero acknowledgement before restart.
-        context.sleep(Duration::from_millis(10)).await;
-        setup.actor_handle.abort();
-        drop(setup.mailbox);
-        drop(setup.extra);
-        context.sleep(Duration::from_millis(10)).await;
+        // Restart from the durable genesis acknowledgement.
+        setup.crash().await;
 
         let restart = H::setup_validator_with(
             context
@@ -3852,9 +3849,12 @@ pub fn prune_finalized_archives<H: TestHarness>() {
             );
         }
 
+        // Each processed query runs on the actor after the preceding prune.
+        let processed = Some(Processed::Block(Height::new(20)));
+
         // Requests above the processed height are ignored.
         mailbox.prune(Height::new(25));
-        context.sleep(Duration::from_millis(50)).await;
+        assert_eq!(mailbox.get_processed().await, processed);
         for i in 1..=20u64 {
             assert!(
                 mailbox.get_block(Height::new(i)).await.is_some(),
@@ -3864,7 +3864,7 @@ pub fn prune_finalized_archives<H: TestHarness>() {
 
         // Pruning keeps the requested height and removes older sections.
         mailbox.prune(Height::new(10));
-        context.sleep(Duration::from_millis(100)).await;
+        assert_eq!(mailbox.get_processed().await, processed);
         for i in 1..10u64 {
             assert!(
                 mailbox.get_block(Height::new(i)).await.is_none(),
@@ -3889,7 +3889,7 @@ pub fn prune_finalized_archives<H: TestHarness>() {
 
         // Pruning at the processed height keeps the processed block.
         mailbox.prune(Height::new(20));
-        context.sleep(Duration::from_millis(100)).await;
+        assert_eq!(mailbox.get_processed().await, processed);
         for i in 10..20u64 {
             assert!(
                 mailbox.get_block(Height::new(i)).await.is_none(),
@@ -4172,9 +4172,9 @@ pub fn reject_stale_block_delivery_after_floor_update<H: TestHarness>() {
             no_handles.as_mut_slice(),
         )
         .await;
-        // Barrier: mailbox messages are FIFO, so this confirms `set_floor`
-        // has been processed before we re-enable the delayed delivery path.
-        let _ = victim_mailbox.get_finalization(floor).await;
+
+        // Wait for the actor to handle `set_floor` before restoring delayed delivery.
+        let _ = victim_mailbox.get_processed().await;
 
         // Restore attacker -> victim traffic so delayed resolver responses can arrive.
         oracle
@@ -5581,7 +5581,12 @@ pub fn finalize_same_height_different_views<H: TestHarness>() {
         // Test that a validator receiving BOTH finalizations handles it correctly
         H::report_finalization(&mut handles[0].mailbox, finalization_v2.clone()).await;
         H::report_finalization(&mut handles[1].mailbox, finalization_v1.clone()).await;
-        context.sleep(Duration::from_millis(100)).await;
+
+        // A height lookup can hit the original certificate before the actor handles
+        // the second report. Each actor answers this request in mailbox order.
+        for handle in &handles {
+            let _ = handle.mailbox.get_processed().await;
+        }
 
         // Validator 0 should still have the original finalization (v1)
         let fin0_after = handles[0]
@@ -5748,9 +5753,9 @@ pub fn broadcast_caches_block<H: TestHarness>() {
             .expect("block should be cached after broadcast");
 
         // Restart marshal, removing any in-memory cache
-        drop(handle);
         setup.actor_handle.abort();
         let _ = setup.actor_handle.await;
+        drop(handle);
         let setup2 = H::setup_validator(
             context
                 .child("validator_restart")

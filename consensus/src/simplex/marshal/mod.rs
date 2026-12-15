@@ -201,6 +201,31 @@
 //! opens its [`store::Certificates`] archive with `Provider::certificate_codec_config_unbounded`
 //! of the provider it gives marshal, as marshal does for its own caches.
 //!
+//! ## Reads of Finalized Heights
+//!
+//! The actor is the only writer of [`store::Blocks`] and [`store::Certificates`]. A separate
+//! task holds their [`store::BlockReader`] and [`store::CertificateReader`]. Height lookups from
+//! [`core::Mailbox`] go straight to that task. Peer requests wait for the actor to forward them.
+//! Once forwarded, their reads can finish while the actor writes or waits for a sync.
+//!
+//! ```text
+//!  lookup by height --> reader task --hit--------------------------> caller
+//!                            |
+//!                            +--miss, failed read, pending floor--> actor --> caller
+//!
+//!  peer request     --> actor --> reader task --hit--> peer    (anything else is dropped)
+//! ```
+//!
+//! Each store publishes writes by the time their sync completes. A hit can precede durability.
+//! Unanswered lookups join the actor's queue behind earlier messages.
+//!
+//! A prune request leaves the published views available. Each store removes heights from
+//! its view as it prunes. A read that already loaded a view may still return a removed
+//! height. An overflowed lookup below a queued prune can miss immediately.
+//!
+//! After a floor request returns, the actor handles local height lookups until it applies
+//! or discards the floor, including while it waits for the anchor block.
+//!
 //! ## Durability
 //!
 //! Marshal stores finalized blocks in [`store::Blocks`] and their finalizations in

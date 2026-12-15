@@ -7,6 +7,7 @@ use super::{
     durability::{self, DispatchGate, Durable as _},
     floor::{Cutoff, Floor, Processed, State as FloorState, closed_epoch, retained_from},
     mailbox::{CommitmentFallback, Mailbox, Message},
+    reader::{self, Reader},
     staged::Staged,
     stream::Stream,
     subscriptions::{Key as SubscriptionKey, KeyFor as SubscriptionKeyFor, Subscriptions},
@@ -64,6 +65,10 @@ use tracing::{Instrument as _, Span, debug, info_span, warn};
 // Resolver request keys are expressed in the variant commitment type, which
 // may differ from the block digest for coded variants.
 type ResolverRequestFor<V> = Key<<V as Variant>::Commitment>;
+
+// The task that serves finalized heights.
+type ReaderTask<E, V, FC, FB, T> =
+    Reader<E, V, <FC as Certificates>::Reader, <FB as Blocks>::Reader, T>;
 
 // A resolver delivery plus the peer-validity response channel. Local
 // annotations on the delivery decide how accepted data is used.
@@ -176,8 +181,20 @@ where
 {
     context: ContextCell<E>,
 
+    // Fields drop in declaration order. Close both store views before the mailbox or block
+    // subscriptions wake a caller that might issue a new lookup.
+    //
+    // Finalizations stored by height
+    finalizations_by_height: FC,
+    // Finalized blocks stored by height
+    finalized_blocks: FB,
+
     // Mailbox
     mailbox: mailbox::Receiver<Message<P::Verifier, V, N>>,
+    // Requests to the reader task
+    reader: mailbox::Sender<reader::Message<P::Verifier, V>>,
+    // The reader task until the actor starts it.
+    reader_task: Option<ReaderTask<E, V, FC, FB, T>>,
 
     // Provider of the verifier of each epoch
     provider: P,
@@ -213,10 +230,6 @@ where
 
     // Prunable cache
     cache: cache::Manager<E, V, P::Verifier>,
-    // Finalizations stored by height
-    finalizations_by_height: FC,
-    // Finalized blocks stored by height
-    finalized_blocks: FB,
 
     // Height of the highest stored finalization
     finalized_height: Gauge,
@@ -397,6 +410,24 @@ where
         if let Some(last_processed_height) = last_processed_height {
             let _ = processed_height.try_set(last_processed_height.get());
         }
+
+        // Prepare both store readers before handing out the mailbox.
+        let reader_context = context.child("reader");
+        let (reader, reader_mailbox) =
+            mailbox::new(reader_context.child("mailbox"), config.mailbox_size);
+        let reader_task = Reader::new(
+            reader_context,
+            reader_mailbox,
+            finalizations_by_height.reader(),
+            finalized_blocks.reader(),
+            config.strategy.clone(),
+        );
+
+        // Queue the configured floor first so even the earliest height lookup goes to the actor
+        // until it applies or discards the floor.
+        if configured.is_some() {
+            let _ = reader.enqueue(reader::Message::FloorStarted);
+        }
         let floor_state = FloorState::new(
             configured,
             Floor::new(last_processed, stream.cutoff()),
@@ -410,6 +441,8 @@ where
             Self {
                 context: ContextCell::new(context),
                 mailbox,
+                reader: reader.clone(),
+                reader_task: Some(reader_task),
                 provider: config.provider,
                 epocher: config.epocher,
                 view_retention: config.view_retention,
@@ -430,7 +463,7 @@ where
                 finalized_height,
                 processed_height,
             },
-            Mailbox::new(sender, config.max_pending_acks),
+            Mailbox::new(sender, reader, config.max_pending_acks),
             floor,
         )
     }
@@ -503,6 +536,8 @@ where
     }
 
     /// Start the actor.
+    ///
+    /// Before reopening the archives, make sure all reads have finished or been cancelled.
     pub fn start<R, Buf>(
         self,
         application: impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
@@ -528,7 +563,7 @@ where
         })
     }
 
-    /// Start the actor without a broadcast buffer.
+    /// Like [`Self::start`], without a broadcast buffer.
     pub fn start_unbuffered<R>(
         self,
         application: impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
@@ -545,6 +580,9 @@ where
     /// If a sync the actor observes is interrupted, the actor drops the stores
     /// without releasing any deliveries that depended on that sync. Callers
     /// observe their own verification and certification receipts.
+    ///
+    /// Stored heights are readable during startup unless a configured floor still needs to be
+    /// applied or discarded.
     async fn run<R, Buf>(
         mut self: Box<Self>,
         mut application: impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
@@ -556,6 +594,12 @@ where
         R: TargetedResolver<Key = ResolverRequestFor<V>, Subscriber = Annotation, Name = N>,
         Buf: Buffer<V, Name = N>,
     {
+        // Start the reader before recovery can block on storage.
+        self.reader_task
+            .take()
+            .expect("reader task must start exactly once")
+            .start();
+
         // Create a local pool for waiter futures.
         let mut waiters = AbortablePool::<Result<V::Block, SubscriptionKeyFor<V>>>::default();
 
@@ -584,6 +628,7 @@ where
                 self = self
                     .install_floor(
                         finalization,
+                        1,
                         &mut resolver,
                         &mut buffer,
                         &mut waiters,
@@ -795,35 +840,41 @@ where
             return Some(self);
         }
 
+        // On cancellation, locals drop in reverse order. Bind the actor after the reply so the
+        // stores close their views before the caller wakes.
         match message {
             Message::GetInfo {
                 identifier,
                 response,
                 ..
             } => {
+                let actor = self;
                 let info = match identifier {
                     // TODO: Instead of pulling out the entire block, determine the
                     // height directly from the archive by mapping the digest to
                     // the index, which is the same as the height.
                     BlockID::Digest(digest) => {
-                        match self.finalized_blocks.get(ArchiveID::Key(&digest)).await {
+                        match actor.finalized_blocks.get(ArchiveID::Key(&digest)).await {
                             Ok(stored) => stored.map(|b| (b.height(), digest)),
                             Err(e) => panic!("failed to get block: {e}"),
                         }
                     }
-                    BlockID::Height(height) => self.get_info_by_height(height).await,
-                    BlockID::Latest => self.get_latest().await.map(|(h, d, _)| (h, d)),
+                    BlockID::Height(height) => actor.get_info_by_height(height).await,
+                    BlockID::Latest => actor.get_latest().await.map(|(h, d, _)| (h, d)),
                 };
                 response.send_lossy(info);
+                return Some(actor);
             }
             Message::GetVerified {
                 round, response, ..
             } => {
-                let block = match self.cache.get_verified(round).await {
-                    Some(stored) => Some(V::restore_across(stored, &self.strategy).await),
+                let actor = self;
+                let block = match actor.cache.get_verified(round).await {
+                    Some(stored) => Some(V::restore_across(stored, &actor.strategy).await),
                     None => None,
                 };
                 response.send_lossy(block);
+                return Some(actor);
             }
             Message::Forward {
                 round,
@@ -1041,48 +1092,48 @@ where
                 identifier,
                 response,
                 ..
-            } => match identifier {
-                BlockID::Digest(digest) => {
-                    let result = self.find_block_by_digest(buffer, digest).await;
-                    response.send_lossy(result);
-                }
-                BlockID::Height(height) => {
-                    let result = match self.get_finalized_block(height).await {
-                        Some(stored) => Some(V::restore_across(stored, &self.strategy).await),
+            } => {
+                let actor = self;
+                let block = match identifier {
+                    BlockID::Digest(digest) => actor.find_block_by_digest(buffer, digest).await,
+                    BlockID::Height(height) => match actor.get_finalized_block(height).await {
+                        Some(stored) => Some(V::restore_across(stored, &actor.strategy).await),
                         None => None,
-                    };
-                    response.send_lossy(result);
-                }
-                BlockID::Latest => {
-                    let block = match self.get_latest().await {
-                        Some((_, digest, _)) => self.find_block_by_digest(buffer, digest).await,
+                    },
+                    BlockID::Latest => match actor.get_latest().await {
+                        Some((_, digest, _)) => actor.find_block_by_digest(buffer, digest).await,
                         None => None,
-                    };
-                    response.send_lossy(block);
-                }
-            },
+                    },
+                };
+                response.send_lossy(block);
+                return Some(actor);
+            }
             Message::GetFinalization {
                 height, response, ..
             } => {
-                let finalization = self.find_finalization(height).await;
+                let actor = self;
+                let finalization = actor.find_finalization(height).await;
                 response.send_lossy(finalization);
+                return Some(actor);
             }
             Message::GetProcessed { response, .. } => {
                 response.send_lossy(self.floor.processed());
             }
             Message::GetAnchor { response, .. } => {
-                let anchor = match self.floor.processed() {
+                let actor = self;
+                let anchor = match actor.floor.processed() {
                     Some(processed) => {
-                        let stored = self
+                        let stored = actor
                             .get_finalized_block(processed.anchor())
                             .await
                             .expect("processed position must be backed by a stored block");
-                        let block = V::restore_across(stored, &self.strategy).await;
+                        let block = V::restore_across(stored, &actor.strategy).await;
                         Some((processed, block))
                     }
                     None => None,
                 };
                 response.send_lossy(anchor);
+                return Some(actor);
             }
             Message::HintFinalized {
                 height, targets, ..
@@ -1164,9 +1215,20 @@ where
                         .ignore();
                 }
             }
-            Message::SetFloor { finalization, .. } => {
+            Message::SetFloor {
+                finalization,
+                requests,
+                ..
+            } => {
                 self = self
-                    .install_floor(finalization, resolver, buffer, waiters, application)
+                    .install_floor(
+                        finalization,
+                        requests,
+                        resolver,
+                        buffer,
+                        waiters,
+                        application,
+                    )
                     .await?;
             }
             Message::Prune { height, .. } => {
@@ -1256,8 +1318,8 @@ where
             .verify_delivered(delivers, buffer, application, resolver)
             .await?;
 
-        // Attempt to fill gaps before handling produce requests so we can serve
-        // data received earlier in the same batch.
+        // Repair gaps before serving requests from the same batch. The built-in archives publish
+        // repaired heights when `start_sync` flushes them.
         (self, _) = self.try_repair_gaps(buffer, resolver, application).await?;
 
         // Start a pooled sync so any writes buffered by this batch become
@@ -1296,19 +1358,12 @@ where
                 response.send_lossy(block.encode());
             }
             Key::Finalized { height } => {
-                let Some(finalization) = self.get_finalization_by_height(height).await else {
-                    debug!(%height, "finalization missing on request");
-                    return;
-                };
-                let Some(stored) = self.get_finalized_block(height).await else {
-                    debug!(%height, "finalized block missing on request");
-                    return;
-                };
-
-                // The block at a height is stored under the digest its finalization commits to.
-                let digest = V::commitment_to_inner(finalization.proposal.payload);
-                let block = V::restore(stored, digest);
-                response.send_lossy((finalization, V::into_shared(block)).encode());
+                // Forward the request so the actor can keep writing while the reader serves it.
+                let _ = self.reader.enqueue(reader::Message::Serve {
+                    span: Span::current(),
+                    height,
+                    response,
+                });
             }
             Key::Notarized { round } => {
                 let Some(notarization) = self.cache.get_notarization(round).await else {
@@ -1427,10 +1482,19 @@ where
             .insert(span, key, response, waiters, buffer);
     }
 
-    /// Verifies and installs a floor, awaiting the anchor block from the buffer or peers if needed.
+    /// Tell the reader how many floor requests the actor applied or discarded.
+    fn finish_floors(&self, requests: u64) {
+        let _ = self
+            .reader
+            .enqueue(reader::Message::FloorsFinished { requests });
+    }
+
+    /// Verify the floor and install it if its anchor is available. Otherwise keep the request count
+    /// with the pending floor until the anchor arrives or a newer floor supersedes it.
     async fn install_floor<Buf, R>(
         mut self: Box<Self>,
         finalization: Finalization<P::Verifier, V::Commitment>,
+        requests: u64,
         resolver: &mut R,
         buffer: &mut Buf,
         waiters: &mut AbortablePool<'_, Result<V::Block, SubscriptionKeyFor<V>>>,
@@ -1447,6 +1511,7 @@ where
                 floor = %self.floor.cutoff(),
                 "floor not updated, covered by existing round floor"
             );
+            self.finish_floors(requests);
             return Some(self);
         }
 
@@ -1465,17 +1530,17 @@ where
             .put_finalization(round, digest, &finalization)
             .await;
 
-        // A pending floor at the same or a newer round already blocks
-        // progress. Keep waiting for it instead of replacing it.
+        // Discard this request. The pending floor still routes height lookups to the actor.
         if let Some(pending) = self.floor.pending()
             && pending.round() >= round
         {
+            self.finish_floors(requests);
             return Some(self);
         }
 
         // A local anchor replaces any older pending floor and installs through ingest.
         if let Some(block) = self.find_block_by_commitment(buffer, commitment).await {
-            self.floor.set_pending(finalization, None);
+            self.floor.set_pending(finalization, requests, None);
             let anchored;
             (self, anchored) = self.ingest(block, buffer, application, resolver).await?;
             assert!(anchored, "failed to ingest pending floor anchor");
@@ -1493,7 +1558,7 @@ where
         let aborter = buffer
             .subscribe_by_commitment(commitment)
             .map(|rx| waiters.push(rx.or_else(|_| future::pending())));
-        self.floor.set_pending(finalization, aborter);
+        self.floor.set_pending(finalization, requests, aborter);
 
         debug!(?round, ?commitment, "starting fetch for floor block");
         self.floor
@@ -1531,11 +1596,8 @@ where
     /// Notifies subscribers of a validated block and applies it to any
     /// pending floor transition.
     ///
-    /// Subscribers are notified before the block is persisted. This is not
-    /// observable while running because mailbox requests are only served
-    /// after the current `select_loop!` arm completes. After an unclean
-    /// shutdown, however, a subscriber may hold a block that marshal never
-    /// durably stored.
+    /// Subscribers can receive a block before it is durable. [`Self::try_dispatch_blocks`] delivers
+    /// blocks in height order after their finalized writes are durable.
     ///
     /// The flag indicates whether the block matched the pending floor. An interrupted sync returns
     /// `None`.
@@ -1548,13 +1610,15 @@ where
     ) -> Option<(Box<Self>, bool)> {
         self.block_subscriptions.notify(&block);
 
-        let Some(finalization) = self.floor.take_matching(V::commitment(&block)) else {
+        let Some((finalization, requests)) = self.floor.take_matching(V::commitment(&block)) else {
             return Some((self, false));
         };
 
+        // Keep height lookups on the actor through the floor transition, including any pruning.
         self = self
             .apply_floor(finalization, block, buffer, application, resolver)
             .await?;
+        self.finish_floors(requests);
         Some((self, true))
     }
 
@@ -2187,9 +2251,9 @@ where
     /// Wait for both archives before advancing the processed floor or releasing delivery. An
     /// interrupted sync returns `None`.
     ///
-    /// Blocking the actor stalls every mailbox caller behind the sync.
-    /// Prefer [`Self::start_finalized_sync`] unless work later in the same
-    /// arm requires the writes to already be durable.
+    /// Cover writes from [`Self::store_finalization`] and [`Self::try_repair_gaps`] in the same
+    /// loop iteration. Use [`Self::start_finalized_sync`] when the handler can continue before
+    /// durability. Reads already admitted by the reader task can finish during either sync.
     #[tracing::instrument(name = "marshal.actor.sync_finalized", level = "info", skip_all)]
     async fn sync_finalized(self: Box<Self>) -> Option<Box<Self>> {
         // A worker can close its completion channel while the actor is still
@@ -3018,10 +3082,10 @@ where
         // Finalized rounds and heights increase together along the finalized chain, so a pending
         // anchor at a round the cutoff covers sits at or below the processed height. The floor it
         // announced is already active, so drop it and resume repair and dispatch.
-        match self.floor.pending() {
-            Some(pending) if cutoff.covers(pending.round()) => self.floor.clear_pending(),
-            _ => return Some(self),
-        }
+        let Some(requests) = self.floor.take_covered(cutoff) else {
+            return Some(self);
+        };
+        self.finish_floors(requests);
         let repaired;
         (self, repaired) = self.try_repair_gaps(buffer, resolver, application).await?;
         if repaired {
