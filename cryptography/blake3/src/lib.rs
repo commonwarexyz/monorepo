@@ -867,13 +867,6 @@ commonware_macros::stability_scope!(ALPHA {
             parent_cv(left_child, right_child, &key, flags)
         }
 
-        /// Returns `(min_subtree_len, max_subtree_len, min_split_len)` in bytes tuned for
-        /// the active SIMD backend's batch width.
-        #[inline]
-        pub fn subtree_split_limits() -> (usize, usize, usize) {
-            simd::subtree_split_limits()
-        }
-
         /// Merges the two top-level subtree chaining values into the final root [struct@Hash].
         #[inline]
         pub fn merge_subtrees_root(

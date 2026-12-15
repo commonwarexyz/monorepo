@@ -3,119 +3,53 @@
 //! All multi-core parallelism goes through the caller-supplied [Strategy] via
 //! [Hasher::hash_across] and [Hasher::hash_many].
 
-use super::Digest;
+use super::{Digest, tree};
 use crate::Hasher;
 #[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 use commonware_cryptography_blake3::{
-    CHUNK_LEN, Hasher as NativeHasher, hash_many as simd_hash_many,
-    hash_pair_parts as simd_hash_pair_parts, hash_parts as simd_hash_parts,
+    Hasher as NativeHasher, hash_many as simd_hash_many, hash_pair_parts as simd_hash_pair_parts,
+    hash_parts as simd_hash_parts,
     hazmat::{
         ChainingValue, HasherExt as _, Mode, hash_subtree_non_root, merge_subtrees_non_root,
-        merge_subtrees_root, subtree_split_limits,
+        merge_subtrees_root,
     },
 };
 use commonware_parallel::Strategy;
 #[cfg(feature = "std")]
 use std::vec::Vec;
 
-/// Target number of power-of-two subtree leaves before clamping.
-const SUBTREES: usize = 8;
-
-#[derive(Clone, Copy)]
-struct Node<'a> {
-    parts: &'a [&'a [u8]],
-    skip: usize,
-    offset: usize,
-    len: usize,
-    task_len: usize,
-}
-
-impl Node<'_> {
-    fn split(self) -> (Self, Self) {
-        let left_len = 1usize << (self.len - 1).ilog2();
-        let mut skip = self.skip + left_len;
-        let mut index = 0usize;
-        while skip >= self.parts[index].len() {
-            skip -= self.parts[index].len();
-            index += 1;
-        }
-        (
-            Node {
-                parts: &self.parts[..=index],
-                len: left_len,
-                ..self
-            },
-            Node {
-                parts: &self.parts[index..],
-                skip,
-                offset: self.offset + left_len,
-                len: self.len - left_len,
-                task_len: self.task_len,
-            },
-        )
-    }
-
-    fn chaining_value(self, strategy: &impl Strategy) -> ChainingValue {
-        if self.len > self.task_len {
-            let (left, right) = self.split();
-            // Keep recursive join at a distinct #[track_caller] site from hash_subtrees's root
-            // join so Rayon's per-site placement policy does not conflate outer and inner forks.
-            let (l, r) = strategy.join(
-                || left.chaining_value(strategy),
-                || right.chaining_value(strategy),
-            );
-            return merge_subtrees_non_root(&l, &r, Mode::Hash);
-        }
-        let first = &self.parts[0][self.skip..];
-        if first.len() >= self.len {
-            return hash_subtree_non_root(&first[..self.len], self.offset as u64, Mode::Hash);
-        }
-        let mut hasher = NativeHasher::new();
-        hasher.set_input_offset(self.offset as u64);
-        let mut skip = self.skip;
-        let mut remaining = self.len;
-        for part in self.parts {
-            let bytes = &part[skip..];
-            let take = bytes.len().min(remaining);
-            hasher.update(&bytes[..take]);
-            remaining -= take;
-            if remaining == 0 {
-                break;
-            }
-            skip = 0;
-        }
-        hasher.finalize_non_root()
-    }
-}
-
-/// Hash the `len`-byte concatenation of `parts` across `strategy`.
-fn hash_subtrees(
-    parts: &[&[u8]],
-    len: usize,
-    min_subtree_len: usize,
-    max_subtree_len: usize,
-    strategy: &impl Strategy,
-) -> Digest {
-    let root = Node {
-        parts,
-        skip: 0,
-        offset: 0,
-        len,
-        task_len: (len / SUBTREES).clamp(min_subtree_len, max_subtree_len),
-    };
-    let (left, right) = root.split();
-    let (l, r) = strategy.join(
-        || left.chaining_value(strategy),
-        || right.chaining_value(strategy),
-    );
-    Digest(*merge_subtrees_root(&l, &r, Mode::Hash).as_bytes())
-}
-
 /// BLAKE3 hasher backed by `commonware-cryptography-blake3` (`commonware-simd`).
 #[derive(Debug, Default)]
 pub struct Blake3 {
     hasher: NativeHasher,
+}
+
+impl tree::Backend for Blake3 {
+    fn subtree<'a>(offset: u64, parts: impl Iterator<Item = &'a [u8]>) -> ChainingValue {
+        // A contiguous subtree needs only one SIMD dispatch.
+        let mut parts = parts.peekable();
+        let first = parts.next().expect("a subtree spans at least one chunk");
+        if parts.peek().is_none() {
+            return hash_subtree_non_root(first, offset, Mode::Hash);
+        }
+
+        // Stream fragments at their original offset without copying the input.
+        let mut hasher = NativeHasher::new();
+        hasher.set_input_offset(offset).update(first);
+        for part in parts {
+            hasher.update(part);
+        }
+        hasher.finalize_non_root()
+    }
+
+    fn merge(left: &ChainingValue, right: &ChainingValue, root: bool) -> ChainingValue {
+        if root {
+            *merge_subtrees_root(left, right, Mode::Hash).as_bytes()
+        } else {
+            merge_subtrees_non_root(left, right, Mode::Hash)
+        }
+    }
 }
 
 impl Hasher for Blake3 {
@@ -127,18 +61,7 @@ impl Hasher for Blake3 {
     }
 
     fn hash_across(parts: &[&[u8]], strategy: &impl Strategy) -> Self::Digest {
-        let (min_subtree_len, max_subtree_len, min_split_len) = subtree_split_limits();
-        match parts
-            .iter()
-            .try_fold(0usize, |len, part| len.checked_add(part.len()))
-        {
-            Some(len) if len >= min_split_len => strategy.run(
-                len,
-                || Self::hash(parts),
-                || hash_subtrees(parts, len, min_subtree_len, max_subtree_len, strategy),
-            ),
-            _ => Self::hash(parts),
-        }
+        tree::hash_across::<Self>(parts, strategy)
     }
 
     fn hash_pair(
@@ -168,25 +91,15 @@ impl Hasher for Blake3 {
         messages: &[M],
         strategy: &impl Strategy,
     ) -> Vec<Self::Digest> {
-        // Batch short single-chunk messages (min 16) for full-width SIMD. Multi-chunk
-        // messages saturate SIMD internally, so split them at granularity 1 across workers.
-        let min_batch = match messages.first().map(|m| m.as_ref().len()) {
-            Some(len) if len > 4 * CHUNK_LEN => 1,
-            Some(len) if len > CHUNK_LEN => 8,
-            Some(len) if len <= 64 => 128,
-            _ => 16,
-        };
-        crate::hash_batches(messages, min_batch, strategy, |batch| {
-            let mut out = Vec::with_capacity(batch.len());
-            let mut scratch = [[0u8; 32]; 64];
-            let mut offset = 0usize;
-            while offset < batch.len() {
-                let take = (batch.len() - offset).min(scratch.len());
-                simd_hash_many(&batch[offset..offset + take], &mut scratch[..take]);
-                out.extend(scratch[..take].iter().copied().map(Digest));
-                offset += take;
-            }
-            out
+        if let [message] = messages {
+            return Vec::from([Self::hash_across(&[message.as_ref()], strategy)]);
+        }
+
+        // Give the SIMD kernel the entire batch chosen by the strategy.
+        crate::hash_batches(messages, 1, strategy, |batch| {
+            let mut hashes = vec![[0; 32]; batch.len()];
+            simd_hash_many(batch, &mut hashes);
+            hashes.into_iter().map(Digest).collect()
         })
     }
 
@@ -208,8 +121,25 @@ impl Hasher for Blake3 {
 mod tests {
     use super::*;
     use crate::blake3::Blake3 as RefBlake3;
+    use commonware_cryptography_blake3::CHUNK_LEN;
     use commonware_parallel::{Rayon, Sequential, rayon::ThreadPoolBuilder};
     use commonware_utils::NZUsize;
+
+    #[test]
+    fn root_split_at_part_boundary() {
+        // Empty parts straddle the exact split. The right child can be a single byte.
+        let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2))).unwrap();
+        let data = (0..512 * CHUNK_LEN)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
+        let (left, right) = data.split_at(256 * CHUNK_LEN);
+        for len in [1, CHUNK_LEN, right.len()] {
+            let parts = &[&[][..], left, &[], &[], &right[..len], &[]];
+            let expected = RefBlake3::hash(&[&data[..left.len() + len]]);
+            assert_eq!(Blake3::hash_across(parts, &Sequential), expected);
+            assert_eq!(Blake3::hash_across(parts, &strategy), expected);
+        }
+    }
 
     #[test]
     fn native_hasher_matches_reference() {

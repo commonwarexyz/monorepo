@@ -5484,53 +5484,6 @@ fn hash_chunks_in_portable<S: Simd>(
 // Single-dispatch full-buffer Merkle tree hash (one-shot root & non-root subtree!)
 // ============================================================================
 
-struct SubtreeSplitLimitsOp;
-
-impl<S: Simd> Operation<S> for SubtreeSplitLimitsOp {
-    type Output = (usize, usize, usize);
-
-    #[inline(always)]
-    fn portable(self, _simd: S) -> (usize, usize, usize) {
-        if S::U32_LANES >= 8 {
-            // 8-lane (AVX2): 16 KiB leaves (two 8-chunk batches), split from 64 KiB, up to 256 KiB.
-            (16 * 1024, 256 * 1024, 64 * 1024)
-        } else {
-            (16 * 1024, 64 * 1024, 64 * 1024)
-        }
-    }
-
-    #[inline(always)]
-    fn x86_v4c(self, _simd: S) -> (usize, usize, usize)
-    where
-        S: X86V4C,
-    {
-        // 16-lane / 32-way AVX-512: 32 KiB leaves, split from 128 KiB, up to 256 KiB.
-        (32 * 1024, 256 * 1024, 128 * 1024)
-    }
-
-    #[inline(always)]
-    fn neon(self, _simd: S) -> (usize, usize, usize)
-    where
-        S: Neon,
-    {
-        (16 * 1024, 64 * 1024, 64 * 1024)
-    }
-
-    #[inline(always)]
-    fn arm_v9(self, _simd: S) -> (usize, usize, usize)
-    where
-        S: ArmV9,
-    {
-        (16 * 1024, 64 * 1024, 64 * 1024)
-    }
-}
-
-/// Returns `(min_subtree_len, max_subtree_len, min_split_len)` tuned for the active SIMD width.
-#[inline]
-pub(crate) fn subtree_split_limits() -> (usize, usize, usize) {
-    dispatch(SubtreeSplitLimitsOp)
-}
-
 /// Hashes any multi-chunk (or single-chunk) contiguous slice inside ONE single `dispatch`,
 /// compressing ALL full chunks in maximum power-of-two SIMD batches (including the final chunk
 /// when `input.len() % 1024 == 0`!) and fusing parent merges in the same target-feature scope.
