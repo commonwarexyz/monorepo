@@ -768,6 +768,8 @@ Randomized election therefore needs a new machine-visible seed, not a different 
    observed, the referenced earlier V-QC is authenticated, every skipped view has a nullification,
    chain anchors are valid relative to `Tips(V-QC)`, proposal paths are structurally well formed and
    within each chain's `d`, and the tip commitment is correct.
+   A leader block still awaiting verification counts as observed only when it arrived no later than
+   the verified one, so unverifiable blocks that arrive afterwards cannot delay the vote.
    A receiver must not reject that valid parent merely because it already holds a V-QC from a
    higher earlier view. Greatest-held selection is leader policy, not an additional validity rule.
 2. If the local stance is neither voted nor nullified, Core freezes positions and extensions from

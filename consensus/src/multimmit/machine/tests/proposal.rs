@@ -1570,74 +1570,17 @@ fn pending_proposal_equivocation_blocks_direct_vote() {
     let mut machine = Machine::new(Harness::validator(0).participants(2).profile());
     let start = machine.step(Input::Start).unwrap();
     machine.persist(&start.persist_job(), Until::CursorAdvance);
-    let first = leader(&machine, 1);
-    let protocol = machine.profile().protocol();
-    let mut proposals = first.proposals().to_vec();
-    proposals[0] = ChainProposal::new(
-        ChainId::new(0),
-        Anchor::Tip(protocol.genesis().tips()[0]),
-        vec![digest(b"pending equivocation")],
-        protocol.codec_config().pipeline_depth(),
-    )
-    .unwrap();
-    let second = LeaderBlock::new(
-        first.round(),
-        first.parent(),
-        first.history(),
-        proposals,
-        protocol.codec_config(),
-    )
-    .unwrap();
+    let proposed = leader(&machine, 1);
+    let equivocation = conflicting_leader(&machine, &proposed, b"pending equivocation");
+    let signed = |block| Artifact::LeaderBlock(SignedLeaderBlock::new(block, attestation(1)));
 
-    let first_observed = machine
-        .step(cohort::<Sha256, _>(vec![Artifact::LeaderBlock(
-            SignedLeaderBlock::new(first, attestation(1)),
-        )]))
-        .unwrap();
-    let [Capability::Verify(first_job)] = first_observed.capabilities() else {
-        panic!("the first proposal must start verification");
-    };
-    let second_observed = machine
-        .step(cohort::<Sha256, _>(vec![Artifact::LeaderBlock(
-            SignedLeaderBlock::new(second, attestation(1)),
-        )]))
-        .unwrap();
-    let second_job = second_observed.find(|effect| match effect {
-        Capability::Verify(job) => Some(job.clone()),
-        _ => None,
-    });
-
-    let first_verified = machine
-        .step(Input::Verified(first_job.all_valid()))
-        .unwrap();
-    let first_verified = machine.settle(first_verified, Until::CursorAdvance);
-    let second_job = second_job
-        .or_else(|| {
-            first_verified.find(|effect| match effect {
-                Capability::Verify(job) => Some(job.clone()),
-                _ => None,
-            })
-        })
-        .expect("the equivocation must eventually start verification");
-    assert!(!first_verified.has(|effect| {
-        matches!(effect, Capability::Journal(PersistDirective { job, .. }) if matches!(
-            job.events()[0].change(),
-            Change::OutboxQueued { effect, .. }
-                if matches!(effect.as_ref().sign_one(), Some(SignRequest::Vote(_)))
-        ))
-    }));
-
-    let second_verified = machine
-        .step(Input::Verified(second_job.all_valid()))
-        .unwrap();
-    let second_verified = machine.settle(second_verified, Until::CursorAdvance);
-    assert!(!second_verified.has(|effect| {
-        matches!(effect, Capability::Journal(PersistDirective { job, .. }) if matches!(
-            job.events()[0].change(),
-            Change::OutboxQueued { effect, .. }
-                if matches!(effect.as_ref().sign_one(), Some(SignRequest::Vote(_)))
-        ))
-    }));
+    // The equivocation is observed first and verified last.
+    let equivocation = observe(&mut machine, signed(equivocation));
+    let proposal = observe(&mut machine, signed(proposed));
+    let verified = machine.verify(&proposal, true, Until::Quiesce);
+    assert!(queued_sign_requests(&verified).is_empty());
+    let verified = machine.verify(&equivocation, true, Until::Quiesce);
+    assert!(queued_sign_requests(&verified).is_empty());
 }
 
 /// Returns every signing request `step` durably queues.
@@ -1683,42 +1626,28 @@ fn conflicting_leader(
     .unwrap()
 }
 
-// A peer keeps one forged leader block for the current view awaiting verification at all times.
-// Each is observed after the leader's proposal and each fails verification, yet the validator
-// never votes for the only valid proposal it holds and signs a novote and nullify at the timeout.
-// The correct behaviour is to vote as soon as the leader's proposal verifies: only a proposal
-// observed no later than it can still precede it.
+// A peer may keep forged leader blocks for the current view awaiting verification. One observed
+// after the leader's proposal cannot precede it, so it must not delay the vote.
 #[test]
-fn forged_proposals_observed_later_suppress_direct_vote() {
-    let (mut machine, started) = start_profile(Harness::validator(0).participants(2).profile());
-    let timer = started
-        .find(|effect| match effect {
-            Capability::Timer(TimerCommand::View(timer)) => Some(*timer),
-            _ => None,
-        })
-        .unwrap();
+fn later_pending_proposal_does_not_delay_direct_vote() {
+    let mut machine = Machine::new(Harness::validator(0).participants(2).profile());
+    let start = machine.step(Input::Start).unwrap();
+    machine.persist(&start.persist_job(), Until::CursorAdvance);
     let proposed = leader(&machine, 1);
+    let forged = conflicting_leader(&machine, &proposed, b"forged");
     let signed = |block| Artifact::LeaderBlock(SignedLeaderBlock::new(block, attestation(1)));
-    let forged = conflicting_leader(&machine, &proposed, &[0]);
+
     let proposal = observe(&mut machine, signed(proposed.clone()));
-    let mut pending = observe(&mut machine, signed(forged));
-
+    let forged = observe(&mut machine, signed(forged));
     let verified = machine.verify(&proposal, true, Until::Quiesce);
-    assert!(queued_sign_requests(&verified).is_empty());
-    for seed in 1..4 {
-        let forged = conflicting_leader(&machine, &proposed, &[seed]);
-        let next = observe(&mut machine, signed(forged));
-        let rejected = machine.verify(&pending, false, Until::Quiesce);
-        assert!(queued_sign_requests(&rejected).is_empty());
-        pending = next;
-    }
+    let requests = queued_sign_requests(&verified);
+    let [SignRequest::Vote(body)] = &requests[..] else {
+        panic!("the verified proposal must be voted for while a later one is pending");
+    };
+    assert_eq!(body.leader(), proposed.digest::<Sha256>());
 
-    let elapsed = machine.step(Input::TimerFired(timer)).unwrap();
-    let elapsed = machine.settle(elapsed, Until::Quiesce);
-    assert!(matches!(
-        queued_sign_requests(&elapsed)[..],
-        [SignRequest::NoVote { .. }, SignRequest::Nullify { .. }]
-    ));
+    let rejected = machine.verify(&forged, false, Until::Quiesce);
+    assert!(queued_sign_requests(&rejected).is_empty());
 }
 
 #[test]

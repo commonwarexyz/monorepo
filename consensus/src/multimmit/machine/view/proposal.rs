@@ -473,11 +473,13 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         };
         // This node votes directly only when it holds exactly one proposal for the view. Proposals
         // are ordered by observation, and verification may complete out of order, so a proposal
-        // still awaiting verification could turn out to be an equivocation: wait for it.
+        // observed no later than the held one and still awaiting verification could turn out to
+        // be an equivocation that precedes it: wait for it. A proposal observed later never
+        // precedes the held one, so unverified proposals cannot keep the vote waiting.
         if self
             .claims
             .first_cohort(Claim::new(view, ClaimKind::Proposal))
-            .is_some()
+            .is_some_and(|pending| pending <= record.observation.cohort())
         {
             return Ok(None);
         }
