@@ -218,11 +218,11 @@ pub(super) fn strided_layout(len: usize) -> Option<StridedLayout> {
     stride
         .checked_mul(X16_LANES)
         .filter(|&size| size <= isize::MAX as usize)?;
-    Some(StridedLayout {
+    Some(StridedLayout::new(
         stride,
-        width: NonZeroUsize::new(X16_LANES).expect("lane count is nonzero"),
-        min_width: NonZeroUsize::new(min_width).expect("minimum batch length is nonzero"),
-    })
+        NonZeroUsize::new(X16_LANES).expect("lane count is nonzero"),
+        NonZeroUsize::new(min_width).expect("minimum batch length is nonzero"),
+    ))
 }
 
 /// Hash the messages from the start of `buffer` with the AVX-512 kernel, 16

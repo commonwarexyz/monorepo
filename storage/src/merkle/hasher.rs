@@ -368,8 +368,8 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
         let stride = layout.stride;
         let group_bytes = width * stride;
 
-        // Stack-allocate common layouts (e.g. 16 * 128 = 2048 bytes for SHA-256, 8 * 256 = 2048
-        // bytes for SHA-512) and allocate on the heap only for larger layouts.
+        // Stack-allocate common layouts (e.g. 16 * 128 = 2048 bytes for SHA-256) and allocate on
+        // the heap only for larger layouts.
         const STACK_BYTES: usize = 2048;
         let mut stack_buf = [0u8; STACK_BYTES];
         let mut heap_buf = alloc::vec::Vec::new();
@@ -621,10 +621,12 @@ impl<const WIDTH: usize, const MIN_WIDTH: usize, const STRIDE: usize, const LIMI
     }
 
     fn strided_layout(len: usize) -> Option<StridedLayout> {
-        (len <= LIMIT).then(|| StridedLayout {
-            stride: STRIDE,
-            width: core::num::NonZeroUsize::new(WIDTH).expect("width is nonzero"),
-            min_width: core::num::NonZeroUsize::new(MIN_WIDTH).expect("min_width is nonzero"),
+        (len <= LIMIT).then(|| {
+            StridedLayout::new(
+                STRIDE,
+                core::num::NonZeroUsize::new(WIDTH).expect("width is nonzero"),
+                core::num::NonZeroUsize::new(MIN_WIDTH).expect("min_width is nonzero"),
+            )
         })
     }
 
@@ -841,11 +843,11 @@ mod tests {
         let hasher: Standard<Hinted<4, 3, 128, 128>> = Standard::new(ForwardFold);
         assert_eq!(
             Hasher::<F>::node_layout(&hasher),
-            Some(StridedLayout {
-                stride: 128,
-                width: core::num::NonZeroUsize::new(4).unwrap(),
-                min_width: core::num::NonZeroUsize::new(3).unwrap(),
-            })
+            Some(StridedLayout::new(
+                128,
+                core::num::NonZeroUsize::new(4).unwrap(),
+                core::num::NonZeroUsize::new(3).unwrap(),
+            ))
         );
         assert_eq!(
             Hasher::<F>::node_layout(&&hasher),

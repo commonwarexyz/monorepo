@@ -570,6 +570,7 @@ commonware_macros::stability_scope!(BETA {
 
     /// A grouping of equal-length messages that [`Hasher::hash_strided`] is efficient with, as
     /// [`Hasher::strided_layout`] reports it.
+    #[non_exhaustive]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct StridedLayout {
         /// The smallest slot size, in bytes, for the efficient case. It holds a message and the
@@ -580,6 +581,23 @@ commonware_macros::stability_scope!(BETA {
         /// The fewest messages for which [`Hasher::hash_strided`] uses its wide kernel rather than
         /// falling back to per-message hashing. Always at most `width`.
         pub min_width: NonZeroUsize,
+    }
+
+    impl StridedLayout {
+        /// Create a layout for `width`-message groups of `stride`-byte slots, using the wide
+        /// kernel once at least `min_width` messages are available.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `min_width > width`.
+        pub const fn new(stride: usize, width: NonZeroUsize, min_width: NonZeroUsize) -> Self {
+            assert!(min_width.get() <= width.get(), "min_width exceeds width");
+            Self {
+                stride,
+                width,
+                min_width,
+            }
+        }
     }
 
     /// Panic unless `count` slots of `stride` bytes, each starting with a `len`-byte message,
