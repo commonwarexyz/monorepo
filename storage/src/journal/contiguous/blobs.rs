@@ -585,6 +585,22 @@ impl Budget {
         })
     }
 
+    /// Whether all of `blob`'s `(offset, len)` range fits in the pages left, so that
+    /// [Self::admit] would keep it if offered next.
+    pub(super) fn fits<B: RBlob>(&mut self, blob: &Sealed<B>, (offset, len): (u64, u64)) -> bool {
+        let page_size = u64::from(blob.page_cache().page_size().get());
+        let end = offset
+            .saturating_add(len)
+            .min(blob.size() / page_size * page_size);
+        let pages = if offset < end {
+            (end - 1) / page_size + 1 - offset / page_size
+        } else {
+            0
+        };
+        !self.exhausted
+            && usize::try_from(pages).is_ok_and(|pages| pages <= self.state(blob).remaining)
+    }
+
     /// Keep the ranges (ascending by offset) of `blob` that fit, counting a page shared by
     /// consecutive ranges once. Once a range does not fit, every later range is skipped.
     pub(super) fn admit<B: RBlob>(
