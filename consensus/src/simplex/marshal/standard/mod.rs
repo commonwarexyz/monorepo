@@ -1285,9 +1285,11 @@ mod tests {
                 (one, first),
                 (two, second),
                 (three, _),
-                (four, _),
+                (four, fourth),
                 (five, fifth),
-            ] = harness::finalized_chain::<StandardHarness, 5>(&schemes);
+                (six, _),
+                (seven, seventh),
+            ] = harness::finalized_chain::<StandardHarness, 7>(&schemes);
             let buffer = RecordingBuffer::default();
             let (mut mailbox, _, resolver, _handle) = start_standard_actor(
                 context.child("validator"),
@@ -1299,33 +1301,43 @@ mod tests {
             )
             .await;
             let active = |request: handler::Request<D>| {
-                let request = request.into_inner();
-                resolver
-                    .active_fetches()
-                    .iter()
-                    .any(|fetch| fetch.key == request.key && fetch.subscriber == request.subscriber)
+                resolver.active_fetches().contains(&request.into_inner())
             };
-            let upper = handler::Request::finalized_by_height(three.digest(), three.height());
-            let lower = handler::Request::finalized_by_height(one.digest(), one.height());
+            let repair_one = handler::Request::finalized_by_height(one.digest(), one.height());
+            let repair_three =
+                handler::Request::finalized_by_height(three.digest(), three.height());
+            let repair_five = handler::Request::finalized_by_height(five.digest(), five.height());
+
+            // Save the request for five before the walk requests it by height.
+            let by_round = handler::Request::finalized_by_round(five.digest(), fifth.round());
+            StandardHarness::report_finalization(&mut mailbox, fifth).await;
+            assert!(mailbox.get_block(five.height()).await.is_none());
+            assert!(active(by_round));
 
             // A resolver delivery completes its own request without a retain.
-            assert!(mailbox.get_processed().await.is_some());
             let retains = resolver.retain_count();
-            buffer.insert(five.inner().clone());
-            resolver.respond_to_next_fetch(four.inner().encode());
-            StandardHarness::report_finalization(&mut mailbox, fifth).await;
-            assert!(mailbox.get_block(five.height()).await.is_some());
+            buffer.insert(seven.inner().clone());
+            resolver.respond_to_next_fetch(six.inner().encode());
+            StandardHarness::report_finalization(&mut mailbox, seventh).await;
+            assert!(mailbox.get_block(seven.height()).await.is_some());
             assert!(resolver.wait_for_delivery_response().await);
-            assert!(mailbox.get_block(four.height()).await.is_some());
+            assert!(mailbox.get_block(six.height()).await.is_some());
             assert_eq!(resolver.retain_count(), retains);
+            assert!(active(repair_five));
 
-            // The walk requests block three, then switches to the gap below block two.
-            assert!(active(upper));
+            // Each report moves the walk to a lower gap.
+            buffer.insert(four.inner().clone());
+            StandardHarness::report_finalization(&mut mailbox, fourth).await;
+            assert!(mailbox.get_block(four.height()).await.is_some());
+            assert!(active(repair_three));
             buffer.insert(two.inner().clone());
             StandardHarness::report_finalization(&mut mailbox, second).await;
             assert!(mailbox.get_block(two.height()).await.is_some());
-            assert!(active(upper));
-            assert!(active(lower));
+            assert!(active(repair_one));
+
+            // An invalid reply leaves three open while the walk waits for one.
+            let rejected = resolver.deliver(repair_three.into_inner(), Bytes::from_static(b"bad"));
+            assert_eq!(rejected.await.unwrap(), Outcome::Invalid);
 
             // The buffer does not notify these callers when a block arrives.
             let waiter = mailbox.subscribe_by_commitment(three.digest(), CommitmentFallback::Wait);
@@ -1339,6 +1351,8 @@ mod tests {
             assert!(mailbox.get_block(three.height()).await.is_none());
             let independent = handler::Request::untrusted(one.digest(), one.height(), None);
             assert!(active(independent));
+            assert!(active(repair_three));
+            assert!(active(repair_five));
 
             // The report fills the lower gap and the walk finds block three.
             // Retire both repairs before the application acknowledges anything.
@@ -1354,10 +1368,27 @@ mod tests {
             assert_eq!(waiter.await.unwrap(), three);
             assert_eq!(other.await.unwrap(), one);
             assert_eq!(resolver.retain_count(), retains + 1);
-            assert!(!active(lower));
-            assert!(!active(upper));
+            assert!(!active(repair_one));
+            assert!(!active(repair_three));
             assert!(active(independent));
             assert!(active(handler::Request::finalized(three.height())));
+
+            // The walk revisits five without issuing a second request.
+            assert!(active(repair_five));
+            let fetch = repair_five.into_inner();
+            assert_eq!(
+                resolver.fetches().iter().filter(|f| **f == fetch).count(),
+                1
+            );
+
+            // The earlier delivery excludes the height repair. Storing five must cancel it.
+            let delivered = resolver.deliver(by_round.into_inner(), five.inner().encode());
+            assert_eq!(
+                delivered.await.unwrap(),
+                Outcome::Resolved(Resolution::Complete)
+            );
+            assert!(mailbox.get_block(five.height()).await.is_some());
+            assert!(!active(repair_five));
         });
     }
 
@@ -7037,19 +7068,24 @@ mod tests {
             let Some(value) = self.auto_delivery.lock().take() else {
                 return;
             };
-            let Some(sender) = &self.sender else {
-                return;
-            };
+            let response = self.deliver(fetch, value);
+            self.delivery_responses.lock().push(response);
+        }
+
+        fn deliver(&self, fetch: FetchRecord, value: Bytes) -> oneshot::Receiver<Outcome> {
             let (response, response_rx) = oneshot::channel();
-            self.delivery_responses.lock().push(response_rx);
-            let _ = sender.enqueue(handler::Message::Deliver {
-                delivery: Delivery {
-                    key: fetch.key,
-                    subscribers: NonEmptyVec::new((fetch.subscriber, tracing::Span::none())),
-                },
-                value,
-                response,
-            });
+            assert!(
+                self.enqueue(handler::Message::Deliver {
+                    delivery: Delivery {
+                        key: fetch.key,
+                        subscribers: NonEmptyVec::new((fetch.subscriber, fetch.span)),
+                    },
+                    value,
+                    response,
+                })
+                .accepted()
+            );
+            response_rx
         }
 
         fn respond_to_next_fetch(&self, value: Bytes) {

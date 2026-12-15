@@ -1629,8 +1629,8 @@ where
                 };
                 response.send_lossy(Outcome::Resolved(Resolution::Complete));
 
-                // Complete retires the delivered subscribers. A later subscriber for
-                // the same commitment still needs cancellation when we store the block.
+                // Complete retires only the delivered subscribers. If a repair joined
+                // later, storing the block cancels that repair.
                 for annotation in &annotations {
                     if let Annotation::Finalized(handler::Finalized::ByHeight { height }) =
                         annotation
