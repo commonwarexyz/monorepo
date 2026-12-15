@@ -321,10 +321,10 @@ impl<S, P, K: Kem> Context<S, P, K> {
         peer_identity: P,
         version: Version,
     ) -> Self {
-        let transcript = match modes![version] {
-            Some(modes) => signed::start_transcript(namespace, version.namespace(), modes.encode()),
-            None => Transcript::new(namespace, version.transcript()).fork(version.namespace()),
-        };
+        let transcript = modes![version].map_or_else(
+            || Transcript::new(namespace, version.transcript()).fork(version.namespace()),
+            |modes| signed::start_transcript(namespace, version.namespace(), modes.encode()),
+        );
         Self {
             kem: PhantomData,
             version,
