@@ -566,11 +566,11 @@ impl Oracle {
         work: impl Future<Output = Result<T, Error>>,
     ) -> Result<T, Error> {
         // Sample the fault only after admission and settlement.
-        let apply = async {
+        let checked_work = || {
             if op.is_some_and(|op| self.should_fail(op)) {
-                return Err(injected_io_error().into());
+                return Err(injected_io_error());
             }
-            work.await
+            Ok(work)
         };
 
         // Keep completed work alive until both the operation and its lock are gone.
@@ -581,14 +581,14 @@ impl Oracle {
                 return Err(Error::Closed);
             }
             _retired = settle(&mut queue, self, None);
-            return apply
+            return checked_work()?
                 .now_or_never()
                 .expect("memory I/O completes in one poll");
         }
 
         // A generic backing store may suspend during I/O.
         _retired = settle(&mut accepted.lock(), self, None);
-        apply.await
+        checked_work()?.await
     }
 
     /// Check if a fault should be injected for the given operation.
