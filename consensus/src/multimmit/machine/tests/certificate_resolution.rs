@@ -27,17 +27,19 @@ use commonware_utils::NZUsize;
 
 const CHAIN: ChainId = ChainId::new(1);
 
-/// Starts a validator that does not produce chain 1, a certified-only chain with `d = 0` and `e = 0`,
-/// and exits view 1 on a V-QC whose leader block placed chain 1's first block through its
-/// certificate. The validator never saw that leader block. Returns the machine, the placed header,
-/// and the capabilities the exit issued.
-fn exit_on_a_certified_placement() -> (
+/// Starts a validator that does not produce chain 1, a certified-only chain with `d = 0` and
+/// `e = extension_bound`, and exits view 1 on a V-QC whose leader block placed chain 1's first
+/// block through its certificate. The validator never saw that leader block. Returns the machine,
+/// the placed header, and the capabilities the exit issued.
+fn exit_on_a_certified_placement(
+    extension_bound: u32,
+) -> (
     TestMachine,
     TransactionBlockHeader<Digest>,
     Capabilities<Bls<MinPk>, Digest>,
 ) {
     let mut chain_limits = vec![PathLimits::new(2, 1); 6];
-    chain_limits[CHAIN.get() as usize] = PathLimits::new(0, 0);
+    chain_limits[CHAIN.get() as usize] = PathLimits::new(0, extension_bound);
     let harness = |participant: u32| {
         Harness::validator(participant)
             .participants(6)
@@ -120,19 +122,28 @@ fn certificate_request(effects: &[Capability<Bls<MinPk>, Digest>]) -> Option<Cer
 
 #[test]
 fn a_certificate_a_view_certificate_carries_is_admitted_without_its_leader_block() {
-    let (mut machine, header, effects) = exit_on_a_certified_placement();
-    let job = certificate_verification(&effects).expect("the carried certificate is verified");
-    let verified = machine.verify(&job, true, Until::CursorAdvance);
-    let effects = machine.drain_persisting(verified);
-    assert_eq!(
-        machine.durable.state.certified_height(CHAIN),
-        Some(header.height())
-    );
-    assert!(certificate_request(&effects).is_none());
+    for extension_bound in [0, 1] {
+        let (mut machine, header, effects) = exit_on_a_certified_placement(extension_bound);
+        let job = certificate_verification(&effects).expect("the carried certificate is verified");
+        let verified = machine.verify(&job, true, Until::CursorAdvance);
+        let effects = machine.drain_persisting(verified);
+        assert_eq!(
+            machine.durable.state.certified_height(CHAIN),
+            Some(header.height())
+        );
+        assert!(certificate_request(&effects).is_none());
+    }
 }
 
-fn open_request() -> (TestMachine, TransactionBlockHeader<Digest>, CertificateJob) {
-    let (mut machine, header, effects) = exit_on_a_certified_placement();
+/// Rejects the carried certificate and advances a full view with no other copy.
+fn after_rejection(
+    extension_bound: u32,
+) -> (
+    TestMachine,
+    TransactionBlockHeader<Digest>,
+    Capabilities<Bls<MinPk>, Digest>,
+) {
+    let (mut machine, header, effects) = exit_on_a_certified_placement(extension_bound);
     assert!(certificate_request(&effects).is_none());
 
     // The carried certificate is invalid, so nothing this node holds covers the placement. The
@@ -142,13 +153,26 @@ fn open_request() -> (TestMachine, TransactionBlockHeader<Digest>, CertificateJo
     let effects = machine.drain_persisting(rejected);
     assert!(certificate_request(&effects).is_none());
 
-    // A view later the chain is still behind, so the node asks peers for a certificate above its
-    // durable certified height.
     let nullification = symbolic_nullification(&machine, View::new(2), 7);
     let verification = observe(&mut machine, Artifact::Nullification(nullification));
     let exited = machine.verify(&verification, true, Until::CursorAdvance);
     let effects = machine.drain_persisting(exited);
     assert_eq!(machine.durable.state.view, View::new(3));
+    (machine, header, effects)
+}
+
+#[test]
+fn a_placement_with_extensions_does_not_imply_a_certificate() {
+    let (machine, _, effects) = after_rejection(1);
+    assert_eq!(
+        machine.durable.state.certified_height(CHAIN),
+        Some(Height::zero())
+    );
+    assert!(certificate_request(&effects).is_none());
+}
+
+fn open_request() -> (TestMachine, TransactionBlockHeader<Digest>, CertificateJob) {
+    let (machine, header, effects) = after_rejection(0);
     let request = certificate_request(&effects).expect("the behind chain is requested");
     assert_eq!(request.chain(), CHAIN);
     assert_eq!(request.after(), Height::zero());
@@ -184,7 +208,7 @@ fn a_node_placed_above_every_certificate_it_holds_fetches_one_after_a_view() {
 
 #[test]
 fn a_fetched_certificate_must_answer_the_open_request() {
-    let (mut machine, header, _) = exit_on_a_certified_placement();
+    let (mut machine, header, _) = exit_on_a_certified_placement(0);
     // No request is open, so a completion is stale.
     let stale = CertificateJob::issue(99, machine.generation(), CHAIN, Height::zero());
     let step = machine
