@@ -164,23 +164,20 @@ const fn mul_sticky50(x: u64, y: u64) -> u64 {
 #[cfg(not(target_arch = "x86_64"))]
 #[inline(always)]
 const fn mul_sticky50(x: u64, y: u64) -> u64 {
-    // The product fits on 106 bits. We get it over three variables
-    // z0:z1:zu, in base 2^25 (zu is 64-bit and can use up to 56 bits).
-    let (x0, x1) = ((x as u32) & 0x01FFFFFF, (x >> 25) as u32);
-    let (y0, y1) = ((y as u32) & 0x01FFFFFF, (y >> 25) as u32);
-    let w = (x0 as u64) * (y0 as u64);
-    let (z0, z1) = ((w as u32) & 0x01FFFFFF, (w >> 25) as u32);
-    let w = (x1 as u64) * (y0 as u64);
-    let (z1, h) = (z1 + ((w as u32) & 0x01FFFFFF), (w >> 25) as u32);
-    let w = (x0 as u64) * (y1 as u64);
-    let (z1, h) = (z1 + ((w as u32) & 0x01FFFFFF), h + ((w >> 25) as u32));
-    let w = (x1 as u64) * (y1 as u64);
-    let zu = w + ((h + (z1 >> 25)) as u64);
-    let z1 = z1 & 0x01FFFFFF;
+    // Both cross products and the carry from the low limb fit in 54 bits.
+    //
+    //   B = 2^25
+    //   x*y = x1*y1*B^2 + (x0*y1 + x1*y0)*B + x0*y0
+    const MASK: u64 = (1 << 25) - 1;
+    let (x0, x1) = (x & MASK, (x >> 25) as u32 as u64);
+    let (y0, y1) = (y & MASK, (y >> 25) as u32 as u64);
+    let low = x0 * y0;
+    let middle = (x0 * y1).wrapping_add(x1 * y0).wrapping_add(low >> 25);
+    let high = (x1 * y1).wrapping_add(middle >> 25);
 
-    // Keep zu and drop z0 and z1, except that if z0 and z1 are not both
-    // zero, then the lowest bit of zu must be set to 1.
-    zu | ((((z0 | z1) + 0x01FFFFFF) >> 25) as u64)
+    // The discarded two limbs contribute a single sticky bit.
+    let tail = (low | middle) & MASK;
+    high | ((tail + MASK) >> 25)
 }
 
 // Convenient constant for a 63-bit mask.
@@ -272,16 +269,17 @@ impl FLR {
     // exact (the original integer can be recovered exactly).
     #[inline(always)]
     pub(crate) const fn from_i32(j: i32) -> Self {
-        Self::scaled(j as i64, 0)
+        // The leading one carries into the exponent. Mask the exponent for zero.
+        let sign = j >> 31;
+        let magnitude = (j ^ sign).wrapping_sub(sign) as u32;
+        let (m, e) = norm64(magnitude as u64, 1022 + 63);
+        let exponent = ((e as u64) << 52) & ((m as i64 >> 63) as u64);
+        Self(((sign as u64) << 63) | exponent.wrapping_add(m >> 11))
     }
 
     // For integer j in [-(2^63-1),+(2^63-1)] and integer sc, return
     // j*2^sc as a floating-point value. Input j = -2^63 is forbidden.
-    // In the rest of the implementation, this function is called
-    // _directly_ only for compile-time constant evaluation, and as such
-    // does not need to be efficient or constant-time, except if it is
-    // also used for conversion from integers (from_i32(), from_i64()),
-    // since these functions are used with runtime secret values.
+    // The sampler also uses this conversion for secret products.
     #[inline(always)]
     pub(crate) const fn scaled(j: i64, sc: i32) -> Self {
         // Extract sign bit and get absolute value.
@@ -734,20 +732,44 @@ impl FLR {
         (ccs.mul2p63().trunc() as u64) << 1
     }
 
-    // Compute 2^63*ccs*exp(-self), rounded to an integer. This function
-    // assumes that 0 <= self < log(2) and 0 <= ccs <= 1; it returns a value
-    // in [0,2^63] (low values are possible only if ccs is very small).
-    // The scaling factor ccs is given in the fixed-point form returned by
-    // expm_scale(), so that callers can compute it once per standard
-    // deviation.
-    pub(crate) fn expm_p63_scaled(self, ccs: u64) -> u64 {
+    // Compute the sampler's reduced argument directly in fixed point.
+    //
+    //   product = s * significand(log(2))
+    //   result  = trunc((x - round(s*log(2))) * 2^63) << 1
+    //
+    // With s > 0, x >= 1/2. Both operands are then multiples of 2^-53
+    // and their difference has magnitude below one, so subtraction is
+    // exact. With s = 0 only x contributes, including for tiny x.
+    #[inline(always)]
+    pub(crate) fn expm_remainder(self, product: u64) -> u64 {
+        // Extract the low bits of trunc(x * 2^63). Shift counts depend on
+        // the secret exponent, so use the same shifts as FLR conversion.
+        let m = (self.0 & M52) | (1 << 52);
+        let k = ((self.0 >> 52) as i32 & 0x7ff) - 1012;
+        let neg = k >> 31;
+        let right = -k & neg;
+        let right = ((right | ((63 - right) >> 16)) & 63) as u32;
+        let scaled = ursh(ulsh(m, (k & !neg) as u32), right);
+
+        // Drop d low bits to round the product to nearest, ties to even.
+        // The mask also suppresses the tie adjustment when d is zero.
+        let d = 11 - lzcnt_nz(product | 1) as i32;
+        let d = (d & !(d >> 31)) as u32;
+        let mask = ulsh(1, d) - 1;
+        let bias = (mask >> 1) + (ursh(product, d) & mask & 1);
+        let rounded = product.wrapping_add(bias) & !mask;
+        scaled.wrapping_sub(rounded << 10) << 1
+    }
+
+    // Computes 2^63*ccs*exp(-r) for 0 <= r < log(2) and 0 <= ccs <= 1.
+    // The inputs are the fixed-point words from expm_remainder and expm_scale.
+    pub(crate) fn expm_p63_scaled(z: u64, ccs: u64) -> u64 {
         // The polynomial approximation of exp(-x) is from FACCT:
         //   https://eprint.iacr.org/2018/1234
         // Specifically, the values are extracted from the implementation
         // referenced by FACCT, available at:
         //   https://github.com/raykzhao/gaussian
         let mut y = Self::EXPM_COEFFS[0];
-        let z = (self.mul2p63().trunc() as u64) << 1;
         for i in 1..Self::EXPM_COEFFS.len() {
             // Compute z*y over 128 bits, but keep only the top 64 bits.
             y = Self::EXPM_COEFFS[i].wrapping_sub(umulh(z, y));

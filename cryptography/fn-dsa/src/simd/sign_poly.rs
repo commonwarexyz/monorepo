@@ -4,9 +4,7 @@
 //! `simd::flr` for bit-identical results to `crate::fn_dsa::sign::poly`. [UseVectorFlr]
 //! selects vector arithmetic on profiles with a 64-bit leading-zero count per lane.
 
-use super::flr::{
-    UseVectorFlr, flc_mul, flr_add, flr_div, flr_half, flr_mul, flr_neg, flr_slice_div2e, flr_sub,
-};
+use super::flr::{UseVectorFlr, flc_mul, flr_add, flr_div, flr_half, flr_mul, flr_neg, flr_sub};
 use crate::fn_dsa::sign::{flr::FLR, poly::GM};
 use commonware_simd::Simd;
 use zeroize::Zeroize;
@@ -139,139 +137,6 @@ pub(crate) fn fft<S: Simd>(simd: S, logn: u32, f: &mut [u64]) {
             }
         }
         t = ht;
-    }
-}
-
-/// Inverse FFT in place on `f[..1 << logn]` (FFT -> normal representation).
-#[inline(always)]
-pub(crate) fn ifft<S: Simd>(simd: S, logn: u32, f: &mut [u64]) {
-    debug_assert!(logn >= 1);
-    let n = 1usize << logn;
-    let hn = n >> 1;
-    let lanes = S::U64_LANES;
-    let vector = simd.execute(UseVectorFlr);
-    let mut t = 1usize;
-    for lm in 1..logn {
-        let hm = 1usize << (logn - lm);
-        let nb = hm >> 1;
-        let dt = t << 1;
-        if vector && t >= lanes {
-            let mut j0 = 0;
-            for i in 0..nb {
-                let s_re = simd.u64_splat(GM[(hm + i) << 1].0);
-                let s_im = simd.u64_splat((-GM[((hm + i) << 1) + 1]).0);
-                let mut j = 0;
-                while j < t {
-                    let j1 = j0 + j;
-                    let j2 = j1 + t;
-                    let x_re = simd.u64_load(&f[j1..]);
-                    let x_im = simd.u64_load(&f[j1 + hn..]);
-                    let y_re = simd.u64_load(&f[j2..]);
-                    let y_im = simd.u64_load(&f[j2 + hn..]);
-                    simd.u64_store(flr_add(simd, x_re, y_re), &mut f[j1..]);
-                    simd.u64_store(flr_add(simd, x_im, y_im), &mut f[j1 + hn..]);
-                    let d_re = flr_sub(simd, x_re, y_re);
-                    let d_im = flr_sub(simd, x_im, y_im);
-                    let (z_re, z_im) = flc_mul(simd, d_re, d_im, s_re, s_im);
-                    simd.u64_store(z_re, &mut f[j2..]);
-                    simd.u64_store(z_im, &mut f[j2 + hn..]);
-                    j += lanes;
-                }
-                j0 += dt;
-            }
-        } else if vector && nb * t >= lanes {
-            let blocks_per_vec = lanes / t;
-            let mut x_re_b = [0u64; MAX_U64_LANES];
-            let mut x_im_b = [0u64; MAX_U64_LANES];
-            let mut y_re_b = [0u64; MAX_U64_LANES];
-            let mut y_im_b = [0u64; MAX_U64_LANES];
-            let mut s_re_b = [0u64; MAX_U64_LANES];
-            let mut s_im_b = [0u64; MAX_U64_LANES];
-            let mut o1_re = [0u64; MAX_U64_LANES];
-            let mut o1_im = [0u64; MAX_U64_LANES];
-            let mut o2_re = [0u64; MAX_U64_LANES];
-            let mut o2_im = [0u64; MAX_U64_LANES];
-
-            let mut i_base = 0;
-            while i_base < nb {
-                let mut lane = 0;
-                for b in 0..blocks_per_vec {
-                    let i = i_base + b;
-                    let j0 = i * dt;
-                    let sr = GM[(hm + i) << 1].0;
-                    let si = (-GM[((hm + i) << 1) + 1]).0;
-                    for j in 0..t {
-                        let j1 = j0 + j;
-                        let j2 = j1 + t;
-                        x_re_b[lane] = f[j1];
-                        x_im_b[lane] = f[j1 + hn];
-                        y_re_b[lane] = f[j2];
-                        y_im_b[lane] = f[j2 + hn];
-                        s_re_b[lane] = sr;
-                        s_im_b[lane] = si;
-                        lane += 1;
-                    }
-                }
-                let vx_re = simd.u64_load(&x_re_b);
-                let vx_im = simd.u64_load(&x_im_b);
-                let vy_re = simd.u64_load(&y_re_b);
-                let vy_im = simd.u64_load(&y_im_b);
-                let vs_re = simd.u64_load(&s_re_b);
-                let vs_im = simd.u64_load(&s_im_b);
-                simd.u64_store(flr_add(simd, vx_re, vy_re), &mut o1_re);
-                simd.u64_store(flr_add(simd, vx_im, vy_im), &mut o1_im);
-                let d_re = flr_sub(simd, vx_re, vy_re);
-                let d_im = flr_sub(simd, vx_im, vy_im);
-                let (vz_re, vz_im) = flc_mul(simd, d_re, d_im, vs_re, vs_im);
-                simd.u64_store(vz_re, &mut o2_re);
-                simd.u64_store(vz_im, &mut o2_im);
-
-                let mut lane = 0;
-                for b in 0..blocks_per_vec {
-                    let j0 = (i_base + b) * dt;
-                    for j in 0..t {
-                        let j1 = j0 + j;
-                        let j2 = j1 + t;
-                        f[j1] = o1_re[lane];
-                        f[j1 + hn] = o1_im[lane];
-                        f[j2] = o2_re[lane];
-                        f[j2 + hn] = o2_im[lane];
-                        lane += 1;
-                    }
-                }
-                i_base += blocks_per_vec;
-            }
-            x_re_b.zeroize();
-            x_im_b.zeroize();
-            y_re_b.zeroize();
-            y_im_b.zeroize();
-            o1_re.zeroize();
-            o1_im.zeroize();
-            o2_re.zeroize();
-            o2_im.zeroize();
-        } else {
-            let mut j0 = 0;
-            for i in 0..nb {
-                let s_re = GM[(hm + i) << 1];
-                let s_im = -GM[((hm + i) << 1) + 1];
-                for j1 in j0..(j0 + t) {
-                    let j2 = j1 + t;
-                    let (x_re, x_im) = (FLR(f[j1]), FLR(f[j1 + hn]));
-                    let (y_re, y_im) = (FLR(f[j2]), FLR(f[j2 + hn]));
-                    f[j1] = (x_re + y_re).0;
-                    f[j1 + hn] = (x_im + y_im).0;
-                    let (d_re, d_im) = (x_re - y_re, x_im - y_im);
-                    f[j2] = (d_re * s_re - d_im * s_im).0;
-                    f[j2 + hn] = (d_re * s_im + d_im * s_re).0;
-                }
-                j0 += dt;
-            }
-        }
-        t = dt;
-    }
-
-    if logn > 1 {
-        flr_slice_div2e(simd, &mut f[..n], logn - 1);
     }
 }
 
@@ -718,7 +583,6 @@ mod tests {
             fft(simd, self.logn, &mut fb);
             let mut prod = fa;
             poly_mul_fft(simd, self.logn, &mut prod, &fb);
-            ifft(simd, self.logn, &mut prod);
 
             let mut f0 = [0u64; 512];
             let mut f1 = [0u64; 512];
@@ -750,7 +614,6 @@ mod tests {
             ref_poly::FFT(logn, &mut rb);
             let mut rprod = ra;
             ref_poly::poly_mul_fft(logn, &mut rprod, &rb);
-            ref_poly::iFFT(logn, &mut rprod);
             let mut rf0 = [FLR::ZERO; 512];
             let mut rf1 = [FLR::ZERO; 512];
             let mut rmerged = [FLR::ZERO; 1024];

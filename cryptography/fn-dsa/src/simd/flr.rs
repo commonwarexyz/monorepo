@@ -80,30 +80,6 @@ pub(crate) fn flr_half<S: Simd>(simd: S, x: S::U64) -> S::U64 {
     simd.u64_add(y, fix)
 }
 
-/// Divides every element in `f` by `2^e` (`1 <= e <= 9`).
-#[inline(always)]
-pub(crate) fn flr_slice_div2e<S: Simd>(simd: S, f: &mut [u64], e: u32) {
-    let ee_val = u64::from(e) << 52;
-    let ee = simd.u64_splat(ee_val);
-    let lanes = S::U64_LANES;
-    let mut i = 0;
-    while i + lanes <= f.len() {
-        let x = simd.u64_load(&f[i..]);
-        let y = simd.u64_sub(x, ee);
-        // If exponent underflowed (x was zero), bit 63 flipped so sign_mask(x ^ y) is all-ones.
-        let ov = sign_mask(simd, simd.u64_xor(x, y));
-        simd.u64_store(simd.u64_add(y, simd.u64_and(ov, ee)), &mut f[i..]);
-        i += lanes;
-    }
-    while i < f.len() {
-        let x = f[i];
-        let y = x.wrapping_sub(ee_val);
-        let ov = (((x ^ y) as i64) >> 11) as u64;
-        f[i] = y.wrapping_add(ov & ee_val);
-        i += 1;
-    }
-}
-
 /// Branchless right-shift of `yu` by `n` (with `yu == 0` whenever `n >= 60`) with sticky bit in bit 0.
 #[inline(always)]
 fn sticky_shr_6bit<S: Simd>(simd: S, yu: S::U64, n: S::U64) -> S::U64 {

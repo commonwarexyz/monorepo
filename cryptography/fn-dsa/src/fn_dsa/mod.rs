@@ -48,6 +48,11 @@
 //!   replaced `FLR::expm_p63` with `FLR::expm_p63_scaled`, which takes `ccs` in the fixed-point
 //!   form of `FLR::expm_scale`. A signer that keeps the LDL tree of its key computes these
 //!   per-leaf values once.
+//! - The sampler multiplies the small integer factors of the Gaussian
+//!   correction and the log(2) reduction before rounding to 53 bits.
+//!   The exponential consumes the reduced argument in fixed-point form.
+//! - The roots for integer signature reconstruction use the same generator
+//!   as key generation, evaluated at compile time.
 //! - Added `SigningKey::sign_shared`, which signs without modifying the key.
 //! - `SHAKE::extract` copies aligned output words whole, and the `SHAKE256_PRNG` reads are
 //!   `#[inline]`.

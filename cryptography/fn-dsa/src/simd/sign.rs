@@ -1,22 +1,29 @@
 //! FN-DSA signing keys on `commonware-simd`, using integer-only `FLR` arithmetic.
 //!
-//! The Gram matrix `G = B*adj(B)` and its LDL tree depend only on the key, so decoding expands
-//! the tree once (Falcon's "tree" signing mode). Each signature then only splits and merges the
-//! target and samples the leaves, instead of recomputing `G` and every LDL decomposition. The
-//! tree holds the values the dynamic algorithm of fn-dsa computes, with the same operations in
-//! the same order, so signatures stay bit-for-bit identical to the scalar reference.
+//! The Gram matrix `G = B*adj(B)` and its LDL tree depend only on the key. Decoding expands
+//! the tree once. Each signature samples its leaves with the same rounding and random bytes
+//! as the scalar signer. Two fixed passes, one per byte of the sampled coefficients, recover
+//! the two signature components with integer polynomial products.
 //!
 //! Every tree node runs inside a `commonware-simd` operation. Its helpers compute in scalar `FLR`
 //! when the node is narrower than a vector, or when the backend lacks vector leading-zero
 //! counts for 64-bit lanes.
 
-use super::sign_poly::{
-    fft, ifft, poly_add, poly_add_mul_fft, poly_ldl_fft, poly_merge_fft, poly_mul_fft,
-    poly_muladj_fft, poly_mulconst, poly_mulownadj_fft, poly_neg, poly_set_small, poly_split_fft,
-    poly_split_selfadj_fft, poly_sub,
+use super::{
+    mp31::{mp_intt, mp_ntt},
+    sign_poly::{
+        fft, poly_add, poly_add_mul_fft, poly_ldl_fft, poly_merge_fft, poly_mul_fft,
+        poly_muladj_fft, poly_mulconst, poly_mulownadj_fft, poly_neg, poly_set_small,
+        poly_split_fft, poly_split_selfadj_fft, poly_sub,
+    },
 };
 use crate::fn_dsa::{
-    DomainContext, HashIdentifier, PRNG, codec, compute_mu, hash_to_point, mq,
+    DomainContext, HashIdentifier, PRNG, codec, compute_mu, hash_to_point,
+    kgen::{
+        mp31::{P0, REV10, mp_add, mp_mmul, mp_norm, mp_set},
+        poly::mp_mkgmigm,
+    },
+    mq,
     shake::{SHAKE256, SHAKE256_PRNG},
     sign::{
         SigningKey,
@@ -32,6 +39,14 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const INV_Q: FLR = FLR::scaled(6004310871091074, -66);
 
+// Bit reversal puts the roots for degree n in the first n entries.
+static ROOTS: ([u32; 1024], [u32; 1024]) = {
+    let mut gm = [0; 1024];
+    let mut igm = [0; 1024];
+    mp_mkgmigm(10, P0.g, P0.ig, P0.p, P0.p0i, &mut gm, &mut igm);
+    (gm, igm)
+};
+
 /// Number of `u64` words in the LDL tree of degree `2^logn`.
 ///
 /// ```text
@@ -46,7 +61,7 @@ pub(crate) const fn tree_size(logn: u32) -> usize {
     ((logn as usize) + 2) << logn
 }
 
-/// Scratch `u64` words of one signature: `t0`, `t1`, and `4n` for sampling and the lattice point.
+/// Sampling needs the two targets and four work polynomials.
 const fn scratch_size(logn: u32) -> usize {
     6 << logn
 }
@@ -63,6 +78,7 @@ struct ComputeBasisOp<'a> {
     big_f: &'a [i8],
     big_g: &'a [i8],
     basis: &'a mut [u64],
+    lattice: &'a mut [u32],
 }
 
 impl<S: Simd> Operation<S> for ComputeBasisOp<'_> {
@@ -70,22 +86,32 @@ impl<S: Simd> Operation<S> for ComputeBasisOp<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) {
+        // Store the columns together in Montgomery form for reconstruction.
+        //
+        //   FFT basis        Integer products
+        //   [ g, -f ]        [ g, G ] * [ z0 ]
+        //   [ G, -F ]        [ f, F ]   [ z1 ]
         let n = 1usize << self.logn;
-        let (b00, work) = self.basis.split_at_mut(n);
-        let (b01, work) = work.split_at_mut(n);
-        let (b10, work) = work.split_at_mut(n);
-        let (b11, _) = work.split_at_mut(n);
+        for (poly, dst) in [self.g, self.big_g, self.f, self.big_f]
+            .into_iter()
+            .zip(self.lattice.chunks_exact_mut(n))
+        {
+            for (x, &a) in dst.iter_mut().zip(poly) {
+                *x = mp_mmul(mp_set(i32::from(a), P0.p), P0.R2, P0.p, P0.p0i);
+            }
+            mp_ntt(simd, self.logn, dst, &ROOTS.0, P0.p, P0.p0i);
+        }
 
-        poly_set_small(self.logn, b01, self.f);
-        poly_set_small(self.logn, b00, self.g);
-        poly_set_small(self.logn, b11, self.big_f);
-        poly_set_small(self.logn, b10, self.big_g);
-        fft(simd, self.logn, b01);
-        fft(simd, self.logn, b00);
-        fft(simd, self.logn, b11);
-        fft(simd, self.logn, b10);
-        poly_neg(simd, self.logn, b01);
-        poly_neg(simd, self.logn, b11);
+        // Expand each row of the FFT basis for the sampling tree.
+        for (poly, dst) in [self.g, self.f, self.big_g, self.big_f]
+            .into_iter()
+            .zip(self.basis.chunks_exact_mut(n))
+        {
+            poly_set_small(self.logn, dst, poly);
+            fft(simd, self.logn, dst);
+        }
+        poly_neg(simd, self.logn, &mut self.basis[n..2 * n]);
+        poly_neg(simd, self.logn, &mut self.basis[3 * n..]);
     }
 }
 
@@ -309,9 +335,12 @@ impl<S: Simd> Operation<S> for MergeOp<'_> {
     }
 }
 
-/// Fast Fourier sampling of the target `(t0, t1)` over an expanded LDL tree, in place.
+/// Records the sampled integers in bit-reversed order within each polynomial.
+/// Each split visits even and odd coefficients in separate children. A right child
+/// must also return its FFT values to adjust the left target. A left child only
+/// needs them when its parent does.
 ///
-/// `tmp` holds `4 * 2^logn` words. With `n = 2^logn`:
+/// The scratch space holds four polynomials of degree below `n = 2^logn`.
 ///
 /// ```text
 ///   tmp:  | t0_split (n) | t1_split (n) | right child's tmp, then z1 (n) ... |
@@ -320,6 +349,7 @@ impl<S: Simd> Operation<S> for MergeOp<'_> {
 ///
 /// The right child samples the split `t1` before `z1` is merged, and the left child samples
 /// the split `t0` after `t1_split` is consumed, so a node needs `4n - 4` words.
+#[allow(clippy::too_many_arguments)]
 fn ffsamp_tree<S: Simd, P: PRNG>(
     simd: S,
     samp: &mut Sampler<P>,
@@ -328,25 +358,36 @@ fn ffsamp_tree<S: Simd, P: PRNG>(
     t1: &mut [u64],
     tree: &[u64],
     tmp: &mut [u64],
+    samples: &mut [u16],
+    merge: bool,
 ) {
     if logn == 1 {
+        // Draw the second pair before updating the first target.
         let (l10_re, l10_im) = (FLR(tree[0]), FLR(tree[1]));
         let (dss1, ccs1, dss0, ccs0) = (FLR(tree[2]), tree[3], FLR(tree[4]), tree[5]);
 
         let w0 = FLR(t1[0]);
         let w1 = FLR(t1[1]);
-        let y0 = FLR::from_i32(samp.next_with(w0, dss1, ccs1));
-        let y1 = FLR::from_i32(samp.next_with(w1, dss1, ccs1));
+        let iy0 = samp.next_with(w0, dss1, ccs1);
+        let iy1 = samp.next_with(w1, dss1, ccs1);
+        let y0 = FLR::from_i32(iy0);
+        let y1 = FLR::from_i32(iy1);
 
         let (a_re, a_im) = (w0 - y0, w1 - y1);
         let b_re = a_re * l10_re - a_im * l10_im;
         let b_im = a_re * l10_im + a_im * l10_re;
         let (x0, x1) = (FLR(t0[0]) + b_re, FLR(t0[1]) + b_im);
-        t1[0] = y0.0;
-        t1[1] = y1.0;
 
-        t0[0] = FLR::from_i32(samp.next_with(x0, dss0, ccs0)).0;
-        t0[1] = FLR::from_i32(samp.next_with(x1, dss0, ccs0)).0;
+        // The norm and encoding use the low 16 bits of each signed coefficient.
+        let ix0 = samp.next_with(x0, dss0, ccs0);
+        let ix1 = samp.next_with(x1, dss0, ccs0);
+        samples.copy_from_slice(&[ix0 as u16, ix1 as u16, iy0 as u16, iy1 as u16]);
+        if merge {
+            t1[0] = y0.0;
+            t1[1] = y1.0;
+            t0[0] = FLR::from_i32(ix0).0;
+            t0[1] = FLR::from_i32(ix1).0;
+        }
         return;
     }
 
@@ -365,7 +406,17 @@ fn ffsamp_tree<S: Simd, P: PRNG>(
     });
     {
         let (w0, w1) = t1_split.split_at_mut(hn);
-        ffsamp_tree(simd, samp, logn - 1, w0, w1, right, rest);
+        ffsamp_tree(
+            simd,
+            samp,
+            logn - 1,
+            w0,
+            w1,
+            right,
+            rest,
+            &mut samples[n..],
+            true,
+        );
     }
 
     // Move the first half's target by the second half's error.
@@ -383,17 +434,98 @@ fn ffsamp_tree<S: Simd, P: PRNG>(
     let (t0_split, rest) = tmp.split_at_mut(n);
     {
         let (w0, w1) = t0_split.split_at_mut(hn);
-        ffsamp_tree(simd, samp, logn - 1, w0, w1, left, rest);
+        ffsamp_tree(
+            simd,
+            samp,
+            logn - 1,
+            w0,
+            w1,
+            left,
+            rest,
+            &mut samples[..n],
+            merge,
+        );
     }
-    simd.execute(MergeOp {
-        logn,
-        f: t0,
-        src: t0_split,
-    });
+    if merge {
+        simd.execute(MergeOp {
+            logn,
+            f: t0,
+            src: t0_split,
+        });
+    }
 }
 
-/// One signing attempt: computes the target, samples it over the tree, and maps the sample to
-/// the lattice point `(t0, t1)` in coefficient form in `scratch[..2n]`.
+/// Maps the integer samples to the two signed components in Z[X]/(X^n + 1).
+///
+/// ```text
+/// B = [ g  -f ]    s1 = hm - (z0*g + z1*G)
+///     [ G  -F ]    s2 =       z0*f + z1*F
+/// ```
+///
+/// The signer checks signed 16-bit coefficients. Reducing modulo q first
+/// could hide an oversized coefficient and change which attempt succeeds.
+struct Reconstruct<'a> {
+    logn: u32,
+    lattice: &'a [u32],
+    samples: &'a [u16],
+    s1: &'a mut [u16],
+    s2: &'a mut [i16],
+}
+
+impl<S: Simd> Operation<S> for Reconstruct<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        // Each product pairs an ordinary residue with a Montgomery residue.
+        let Self {
+            logn,
+            lattice,
+            samples,
+            s1,
+            s2,
+        } = self;
+        let n = 1usize << logn;
+        let (g, rest) = lattice.split_at(n);
+        let (big_g, rest) = rest.split_at(n);
+        let (f, big_f) = rest.split_at(n);
+        let (p, p0i) = (P0.p, P0.p0i);
+        let mut work = Zeroizing::new([0u32; 2048]);
+        let (x, y) = work[..2 * n].split_at_mut(n);
+        s2.fill(0);
+
+        // Each byte contributes at most 2*n*255*127 before shifting.
+        // Centering recovers the exact sum even for rejected attempts.
+        const { assert!(2 * 1024 * 255 * 127 < P0.p / 2) };
+        for shift in [0, 8] {
+            // Undo the even/odd splits when gathering each byte.
+            for i in 0..n {
+                let k = usize::from(REV10[i << (10 - logn)]);
+                x[i] = u32::from((samples[k] >> shift) as u8);
+                y[i] = u32::from((samples[n + k] >> shift) as u8);
+            }
+            mp_ntt(simd, logn, x, &ROOTS.0, p, p0i);
+            mp_ntt(simd, logn, y, &ROOTS.0, p, p0i);
+
+            // Multiply by both columns using the same pair of transforms.
+            for i in 0..n {
+                let (a, b) = (x[i], y[i]);
+                x[i] = mp_add(mp_mmul(a, g[i], p, p0i), mp_mmul(b, big_g[i], p, p0i), p);
+                y[i] = mp_add(mp_mmul(a, f[i], p, p0i), mp_mmul(b, big_f[i], p, p0i), p);
+            }
+            mp_intt(simd, logn, x, &ROOTS.1, p, p0i);
+            mp_intt(simd, logn, y, &ROOTS.1, p, p0i);
+
+            // Recombine modulo 2^16, the width consumed by both norm checks.
+            for i in 0..n {
+                s1[i] = s1[i].wrapping_sub((mp_norm(x[i], p) as u16) << shift);
+                s2[i] = s2[i].wrapping_add((mp_norm(y[i], p) as i16) << shift);
+            }
+        }
+    }
+}
+
+/// Samples the FFT target and returns the integer coefficients in tree order.
 struct SampleOp<'a, P: PRNG> {
     logn: u32,
     samp: &'a mut Sampler<P>,
@@ -401,6 +533,7 @@ struct SampleOp<'a, P: PRNG> {
     tree: &'a [u64],
     hm: &'a [u16],
     scratch: &'a mut [u64],
+    samples: &'a mut [u16],
 }
 
 impl<S: Simd, P: PRNG> Operation<S> for SampleOp<'_, P> {
@@ -410,15 +543,15 @@ impl<S: Simd, P: PRNG> Operation<S> for SampleOp<'_, P> {
     fn portable(self, simd: S) {
         let logn = self.logn;
         let n = 1usize << logn;
-        let (b00, work) = self.basis.split_at(n);
-        let (b01, work) = work.split_at(n);
-        let (b10, work) = work.split_at(n);
-        let (b11, _) = work.split_at(n);
+        let (b01, b11) = self.basis.split_at(n);
 
         let (t0, work) = self.scratch.split_at_mut(n);
         let (t1, tmp) = work.split_at_mut(n);
 
-        // Target vector: t = (hm, 0) * B^-1 = (hm * b11 / q, -hm * b01 / q).
+        // Only the second column of B enters (hm, 0) * B^-1.
+        //
+        // t0 = hm * b11 / q
+        // t1 = -hm * b01 / q
         for (dst, &v) in t0.iter_mut().zip(self.hm.iter()) {
             *dst = FLR::from_i32(i32::from(v)).0;
         }
@@ -429,23 +562,18 @@ impl<S: Simd, P: PRNG> Operation<S> for SampleOp<'_, P> {
         poly_mul_fft(simd, logn, t0, b11);
         poly_mulconst(simd, logn, t0, INV_Q.0);
 
-        ffsamp_tree(simd, self.samp, logn, t0, t1, self.tree, tmp);
-
-        // Lattice point: (t0, t1) * B.
-        let (tx, work) = tmp.split_at_mut(n);
-        let (ty, _) = work.split_at_mut(n);
-        tx.copy_from_slice(t0);
-        ty.copy_from_slice(t1);
-        poly_mul_fft(simd, logn, tx, b00);
-        poly_mul_fft(simd, logn, ty, b10);
-        poly_add(simd, logn, tx, ty);
-        ty.copy_from_slice(t0);
-        poly_mul_fft(simd, logn, ty, b01);
-        t0.copy_from_slice(tx);
-        poly_mul_fft(simd, logn, t1, b11);
-        poly_add(simd, logn, t1, ty);
-        ifft(simd, logn, t0);
-        ifft(simd, logn, t1);
+        // No ancestor consumes the FFT representation of the root.
+        ffsamp_tree(
+            simd,
+            self.samp,
+            logn,
+            t0,
+            t1,
+            self.tree,
+            tmp,
+            self.samples,
+            false,
+        );
     }
 }
 
@@ -456,6 +584,7 @@ fn sign_inner<P: PRNG>(
     mu: &[u8; 64],
     sig: &mut [u8],
     basis: &[u64],
+    lattice: &[u32],
     tree: &[u64],
     hm: &mut [u16],
     s2: &mut [i16],
@@ -464,8 +593,10 @@ fn sign_inner<P: PRNG>(
     let n = 1usize << logn;
     assert_eq!(sig.len(), signature_size(logn));
 
+    // Each attempt starts a fresh sampler from the seed and its counter.
     let mut seed2 = Zeroizing::new([0u8; 41]);
     seed2[..40].copy_from_slice(seed);
+    let mut samples = Zeroizing::new([0u16; 2048]);
     for counter in 0..27u8 {
         seed2[40] = counter;
         let mut samp = Sampler::<P>::new(logn, &seed2[..]);
@@ -483,16 +614,23 @@ fn sign_inner<P: PRNG>(
             tree,
             hm,
             scratch,
+            samples: &mut samples[..2 * n],
         });
 
-        let t0 = &scratch[..n];
-        let t1 = &scratch[n..(2 * n)];
+        // Reconstruct both signed components before checking either norm.
+        dispatch(Reconstruct {
+            logn,
+            lattice,
+            samples: &samples[..2 * n],
+            s1: hm,
+            s2,
+        });
 
+        // Accumulate the squared norm and check the first component's magnitude.
         let mut sqn = 0u32;
         let mut ng = 0u32;
-        for i in 0..n {
-            let z = i32::from(hm[i]) - (FLR(t0[i]).rint() as i32);
-            let z = i32::from(z as i16);
+        for &coefficient in hm.iter() {
+            let z = i32::from(coefficient as i16);
             sqn = sqn.wrapping_add((z * z) as u32);
             ng |= sqn;
             ng |= (codec::B_INF - z) as u32;
@@ -500,19 +638,19 @@ fn sign_inner<P: PRNG>(
         }
 
         let s2 = &mut s2[..n];
-        for i in 0..n {
-            let sz = (-FLR(t1[i]).rint()) as i16;
-            let z = i32::from(sz);
+        for &coefficient in s2.iter() {
+            let z = i32::from(coefficient);
             sqn = sqn.wrapping_add((z * z) as u32);
             ng |= sqn;
-            s2[i] = sz;
         }
 
+        // The top bit records overflow even if a later addition wraps.
         sqn |= ((ng as i32) >> 31) as u32;
         if sqn > mq::SQBETA[logn as usize] {
             continue;
         }
 
+        // Accept only if the second component fits in the signature.
         if codec::comp_encode(s2, &mut sig[41..]) {
             sig[0] = 0x30 + (logn as u8);
             sig[1..41].copy_from_slice(&nonce);
@@ -524,23 +662,26 @@ fn sign_inner<P: PRNG>(
 
 macro_rules! sign_key_impl {
     ($typename:ident, $logn:literal) => {
-        /// Decoded signing key with its FFT basis and expanded LDL tree, zeroized on drop.
+        /// Decoded signing key with both bases and the expanded LDL tree, zeroized on drop.
         #[derive(Clone, Zeroize, ZeroizeOnDrop)]
         pub struct $typename {
             vrfy_key: [u8; vrfy_key_size($logn)],
             hashed_vrfy_key: [u8; 64],
             hashed_sign_key: [u8; 40],
-            basis: [u64; 4 << $logn],
+            basis: [u64; 2 << $logn],
+            lattice: [u32; 4 << $logn],
             tree: [u64; tree_size($logn)],
         }
 
         impl SigningKey for $typename {
             fn decode(src: &[u8]) -> Option<Self> {
+                // Decode the key into its four small polynomials.
                 let mut sk = Self {
                     vrfy_key: [0u8; vrfy_key_size($logn)],
                     hashed_vrfy_key: [0u8; 64],
                     hashed_sign_key: [0u8; 40],
-                    basis: [0u64; 4 << $logn],
+                    basis: [0u64; 2 << $logn],
+                    lattice: [0u32; 4 << $logn],
                     tree: [0u64; tree_size($logn)],
                 };
                 let mut f = Zeroizing::new([0i8; 1 << $logn]);
@@ -561,21 +702,28 @@ macro_rules! sign_key_impl {
                     &mut *tmp_u16,
                     src,
                 )?;
+
+                // Expand the full basis and build the tree before discarding its first column.
+                let n = 1usize << $logn;
+                let mut scratch = Zeroizing::new(vec![0u64; 4 * n + expand_scratch_size($logn)]);
+                let (basis, tmp) = scratch.split_at_mut(4 * n);
                 dispatch(ComputeBasisOp {
                     logn: $logn,
                     f: &*f,
                     g: &*g,
                     big_f: &*big_f,
                     big_g: &*big_g,
-                    basis: &mut sk.basis,
+                    basis,
+                    lattice: &mut sk.lattice,
                 });
-                let mut tmp = Zeroizing::new(vec![0u64; expand_scratch_size($logn)]);
                 dispatch(ExpandTreeOp {
                     logn: $logn,
-                    basis: &sk.basis,
+                    basis,
                     tree: &mut sk.tree,
-                    tmp: &mut tmp,
+                    tmp,
                 });
+                sk.basis[..n].copy_from_slice(&basis[n..2 * n]);
+                sk.basis[n..].copy_from_slice(&basis[3 * n..]);
                 Some(sk)
             }
 
@@ -615,7 +763,8 @@ macro_rules! sign_key_impl {
                 let mut seed = Zeroizing::new([0u8; 40]);
                 sh.extract(&mut *seed);
 
-                let mut hm = [0u16; 1 << $logn];
+                // The hash buffer also holds the first component of rejected signatures.
+                let mut hm = Zeroizing::new([0u16; 1 << $logn]);
                 let mut s2 = Zeroizing::new([0i16; 1 << $logn]);
                 let mut scratch = Zeroizing::new(vec![0u64; scratch_size($logn)]);
                 let ok = sign_inner::<SHAKE256_PRNG>(
@@ -624,8 +773,9 @@ macro_rules! sign_key_impl {
                     &mu,
                     sig,
                     &self.basis,
+                    &self.lattice,
                     &self.tree,
-                    &mut hm,
+                    &mut *hm,
                     &mut *s2,
                     &mut scratch,
                 );
@@ -668,14 +818,15 @@ mod tests {
     }
 
     impl<S: Simd> Operation<S> for PipelineOp<'_> {
-        /// The basis, the LDL tree, and the lattice point.
-        type Output = (Vec<u64>, Vec<u64>, Vec<u64>);
+        /// The FFT basis, the LDL tree and both signature components.
+        type Output = (Vec<u64>, Vec<u64>, Vec<u16>, Vec<i16>);
 
         #[inline(always)]
         fn portable(self, simd: S) -> Self::Output {
             let logn = self.logn;
             let n = 1usize << logn;
             let mut basis = vec![0u64; 4 * n];
+            let mut lattice = vec![0u32; 4 * n];
             simd.execute(ComputeBasisOp {
                 logn,
                 f: self.f,
@@ -683,6 +834,7 @@ mod tests {
                 big_f: self.big_f,
                 big_g: self.big_g,
                 basis: &mut basis,
+                lattice: &mut lattice,
             });
             let mut tree = vec![0u64; tree_size(logn)];
             let mut tmp = vec![0u64; expand_scratch_size(logn)];
@@ -692,18 +844,33 @@ mod tests {
                 tree: &mut tree,
                 tmp: &mut tmp,
             });
+
+            // Retain the second column and draw the two integer polynomials.
+            let target = [&basis[n..2 * n], &basis[3 * n..]].concat();
+            let mut samples = vec![0u16; 2 * n];
             let mut samp = Sampler::<SHAKE256_PRNG>::new(logn, self.seed);
             let mut scratch = vec![0u64; scratch_size(logn)];
             simd.execute(SampleOp {
                 logn,
                 samp: &mut samp,
-                basis: &basis,
+                basis: &target,
                 tree: &tree,
                 hm: self.hm,
+                samples: &mut samples,
                 scratch: &mut scratch,
             });
-            scratch.truncate(2 * n);
-            (basis, tree, scratch)
+
+            // All backends must agree even when this attempt would be rejected.
+            let mut s1 = self.hm.to_vec();
+            let mut s2 = vec![0i16; n];
+            simd.execute(Reconstruct {
+                logn,
+                lattice: &lattice,
+                samples: &samples,
+                s1: &mut s1,
+                s2: &mut s2,
+            });
+            (basis, tree, s1, s2)
         }
     }
 
@@ -759,10 +926,71 @@ mod tests {
     }
 
     #[test]
+    fn reconstruction_matches_integer_convolution() {
+        // At full degree, a product of unsplit samples can exceed the NTT modulus.
+        let logn = 10;
+        let n = 1usize << logn;
+        let f = vec![127i8; n];
+        let g = vec![-127i8; n];
+        let big_f: Vec<_> = (0..n).map(|i| ((i % 251) as i32 - 125) as i8).collect();
+        let big_g: Vec<_> = big_f.iter().rev().copied().collect();
+        let mut lattice = vec![0u32; 4 * n];
+        dispatch(ComputeBasisOp {
+            logn,
+            f: &f,
+            g: &g,
+            big_f: &big_f,
+            big_g: &big_g,
+            basis: &mut vec![0u64; 4 * n],
+            lattice: &mut lattice,
+        });
+
+        // Scatter by the tree's even/odd order independently of the NTT table.
+        let mut samples = vec![0u16; 2 * n];
+        let mut s1 = vec![0u16; n];
+        let mut s2 = vec![0i16; n];
+        let mut expected1 = vec![0i64; n];
+        let mut expected2 = vec![0i64; n];
+        for i in 0..n {
+            let k = i.reverse_bits() >> (usize::BITS - logn);
+            let a = [u16::MAX, 32768, 12289, 0][i % 4];
+            let b = (i * 197) as u16;
+            samples[k] = a;
+            samples[n + k] = b;
+            s1[i] = (i * 11) as u16;
+            expected1[i] += i64::from(s1[i]);
+
+            // Fold each power of X^n back with the opposite sign.
+            let (a, b) = (i64::from(a), i64::from(b));
+            for j in 0..n {
+                let idx = (i + j) % n;
+                let sign = if i + j < n { 1 } else { -1 };
+                expected1[idx] -= sign * (a * i64::from(g[j]) + b * i64::from(big_g[j]));
+                expected2[idx] += sign * (a * i64::from(f[j]) + b * i64::from(big_f[j]));
+            }
+        }
+
+        // Compare both components at the exact width used by the rejection checks.
+        assert!(expected2.iter().any(|x| x.abs() > i64::from(P0.p)));
+        dispatch(Reconstruct {
+            logn,
+            lattice: &lattice,
+            samples: &samples,
+            s1: &mut s1,
+            s2: &mut s2,
+        });
+        for i in 0..n {
+            assert_eq!(s1[i], expected1[i] as u16, "s1[{i}]");
+            assert_eq!(s2[i], expected2[i] as i16, "s2[{i}]");
+        }
+    }
+
+    #[test]
     fn expand_and_sample_consistent_across_backends() {
         for logn in [2, 3, 4, 7] {
             check_pipeline::<KeyPairGeneratorWeak>(logn);
         }
         check_pipeline::<KeyPairGeneratorStandard>(9);
+        check_pipeline::<KeyPairGeneratorStandard>(10);
     }
 }
