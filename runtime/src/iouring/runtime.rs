@@ -262,13 +262,10 @@ use crate::{
     },
     utils::{self, FactoryGuard, MetricHandle, Panicker, signal::Stopper, supervision::Tree},
 };
+use blocking::{ActiveWorker, Workers};
 use commonware_macros::select;
 use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
-use commonware_utils::{
-    NZDuration, NZU32, NZUsize, NonZeroDuration,
-    sync::{Condvar, Mutex},
-    sys_rng,
-};
+use commonware_utils::{NZDuration, NZU32, NZUsize, NonZeroDuration, sync::Mutex, sys_rng};
 use rand_core::{Rng, TryCryptoRng, TryRng};
 use std::{
     cell::RefCell,
@@ -675,75 +672,6 @@ impl TaskMetrics {
                 raw::Family::default(),
             ),
         }
-    }
-}
-
-/// Registration and cleanup barrier for dedicated workers.
-#[derive(Default)]
-struct Workers {
-    /// Registration gate and count protected by the same lock.
-    state: Mutex<WorkerCount>,
-    /// Notify shutdown when the last registered worker finishes cleanup.
-    idle: Condvar,
-}
-
-/// Dedicated workers that shutdown must still wait for.
-#[derive(Default)]
-struct WorkerCount {
-    /// Whether shutdown has stopped accepting new workers.
-    closed: bool,
-    /// Accepted workers whose factories, execution, or cleanup have not finished.
-    active: usize,
-}
-
-impl Workers {
-    /// Reserve a worker before its factory runs, unless registration has closed.
-    fn reserve(self: &Arc<Self>) -> Option<ActiveWorker> {
-        let mut state = self.state.lock();
-        if state.closed {
-            return None;
-        }
-
-        // Closing registration under this same lock cannot miss an accepted launch.
-        state.active += 1;
-        Some(ActiveWorker(self.clone()))
-    }
-
-    /// Stop accepting workers while retaining every existing registration.
-    fn close(&self) {
-        self.state.lock().closed = true;
-    }
-
-    /// Wait until every accepted worker has finished runtime cleanup.
-    /// Call after [`Self::close`] so no new reservation can extend the count.
-    fn wait(&self) {
-        let mut state = self.state.lock();
-        while state.active != 0 {
-            self.idle.wait(&mut state);
-        }
-    }
-}
-
-/// Count an accepted worker until its runtime cleanup finishes.
-///
-/// Retains only [`Workers`], allowing Shared and its storage hold to be released
-/// before the worker count reaches zero.
-struct ActiveWorker(
-    /// Registry whose active count includes this reservation.
-    Arc<Workers>,
-);
-
-impl Drop for ActiveWorker {
-    fn drop(&mut self) {
-        let mut state = self.0.state.lock();
-        state.active -= 1;
-        if state.active == 0 {
-            self.0.idle.notify_all();
-        }
-        drop(state);
-
-        #[cfg(test)]
-        tests::after_release(&self.0);
     }
 }
 
@@ -2331,6 +2259,8 @@ impl crate::Runner for Runner {
         }
     }
 }
+
+mod blocking;
 
 #[cfg(test)]
 pub mod tests;
