@@ -4,10 +4,9 @@ target
 benchmark-tracking-results
 *.vscode
 .idea
-*/fuzz/artifacts
-*/fuzz/corpus
-*/fuzz/coverage
-*/fuzz/target
+**/fuzz/artifacts
+**/fuzz/corpus
+**/fuzz/coverage
 **/quint/_apalache-out/
 **/quint/out*/
 CLAUDE.md

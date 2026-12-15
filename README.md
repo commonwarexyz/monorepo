@@ -48,6 +48,7 @@ _Examples may include insecure code (i.e. deriving keypairs from an integer argu
 
 _Sometimes, we opt to maintain software that is neither a primitive nor an example to make it easier to interact with the Commonware Library. Unless otherwise indicated, code in this section is intended to be used in production. Please refer to our [security policy](./SECURITY.md) before disclosing an exploit publicly._
 
+* [bench](./bench/README.md): Abstract benchmark workloads.
 * [docs](./docs): Access information about Commonware at https://commonware.xyz.
 * [docker](./docker): Dockerfiles used for cross-compilation and CI.
 * [formatting](./formatting/README.md): Format and parse encoded data.
@@ -123,25 +124,7 @@ All work is coordinated via the [tracker](https://github.com/orgs/commonwarexyz/
 
 ## MCP Support (for LLMs)
 
-Make your LLM more effective by connecting to the [Commonware Library MCP server](https://mcp.commonware.xyz). Learn more [here](https://commonware.xyz/mcp).
-
-### Claude Code
-
-```bash
-claude mcp add --transport http commonware-library https://mcp.commonware.xyz
-```
-
-### Cursor
-
-```json
-{
-  "mcpServers": {
-    "commonware-library": {
-      "url": "https://mcp.commonware.xyz"
-    }
-  }
-}
-```
+To connect an LLM client to the [Commonware Library MCP server](https://mcp.commonware.xyz), follow the [setup instructions](./mcp/README.md#connecting) or visit [commonware.xyz/mcp](https://commonware.xyz/mcp).
 
 ## Support
 

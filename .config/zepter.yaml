@@ -1,1 +1,39 @@
-../zepter.yaml
+version:
+  format: 1
+  # Zepter rejects older versions by default.
+  binary: 1.80.0
+
+# The examples in the following comments assume crate `A` to have a dependency on crate `B`.
+workflows:
+  check:
+    - [
+        "lint",
+        # Check that `A` activates the features of `B`.
+        "propagate-feature",
+        "--features=std,arbitrary,mocks",
+        # Skip a feature if crate `A` does not define it.
+        "--left-side-feature-missing=ignore",
+        # Ignore the case that `A` is outside of the workspace. Otherwise it will report errors in external dependencies
+        # that we have no influence on.
+        "--left-side-outside-workspace=ignore",
+        # Check normal and build dependencies. Skip dev-dependencies, because
+        # propagating features to dev-dependencies leads to compilation issues.
+        "--dep-kinds=normal:check,dev:ignore",
+        # The stability and test macros work without std. Forwarding std would
+        # add a tokio dependency to both crates.
+        "--ignore-missing-propagate=commonware-cryptography-crc/std:commonware-macros/std",
+        "--ignore-missing-propagate=commonware-simd/std:commonware-macros/std",
+        "--show-path",
+        "--quiet",
+      ]
+  default:
+    # Running `zepter` with no subcommand will check & fix.
+    - [$check.0, "--fix"]
+
+help:
+  text: |
+    Feature propagation failed. Check the errors above.
+
+    Install zepter (`cargo install zepter --locked`) if needed, then run `just fix-features` from the workspace root to fix feature propagation and formatting.
+  links:
+    - "https://github.com/ggwpez/zepter"
