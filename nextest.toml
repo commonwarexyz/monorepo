@@ -17,3 +17,7 @@ default-filter = 'test(/_miri_(::|$)/)'
 
 [profile.all]
 default-filter = 'test(/.*/)'
+
+[[profile.all.overrides]]
+filter = 'test(/_slow_(::|$)/)'
+priority = 100
