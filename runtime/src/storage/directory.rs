@@ -3,7 +3,10 @@
 use super::{Pending, open_partition_dir, sync_dir, sync_open_dir};
 use crate::{Error, Removal};
 use commonware_formatting::hex;
-use commonware_utils::sync::{AsyncMutex, Mutex, OwnedAsyncMutexGuard};
+use commonware_utils::{
+    channel::oneshot,
+    sync::{AsyncMutex, Mutex, OwnedAsyncMutexGuard},
+};
 #[cfg(not(target_os = "linux"))]
 use std::collections::HashSet;
 use std::{
@@ -16,10 +19,22 @@ use std::{
     task::{Context, Poll, Waker},
 };
 #[cfg(test)]
-use {
-    commonware_utils::channel::oneshot,
-    std::{sync::mpsc, thread},
-};
+use std::{sync::mpsc, thread};
+
+/// A batch has no single caller to unwind. A lost job or panic reports
+/// closure. A foreign Tokio caller can peek at either native backend with
+/// an exhausted task budget. A delivered result must still be observable,
+/// even if that caller never polls again.
+pub(super) fn completion(
+    batch: oneshot::Receiver<std::thread::Result<Result<(), Error>>>,
+) -> Removal {
+    Removal::submitted(tokio::task::unconstrained(async move {
+        match batch.await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) | Err(_) => Err(Error::Closed),
+        }
+    }))
+}
 
 /// One running or waiting operation keeps its partition's queue alive.
 pub(super) type Turn = OwnedAsyncMutexGuard<Queue>;
@@ -136,6 +151,33 @@ impl Partitions {
         SyncHook::open(&self.sync_hook)?;
 
         open_partition_dir(path, partition, name)
+    }
+
+    /// Take one place in a queue even when the batch visits it repeatedly.
+    pub(super) fn names(removals: &[(String, Vec<u8>)]) -> Vec<String> {
+        let mut names: Vec<_> = removals
+            .iter()
+            .map(|(partition, _)| partition.as_str())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names.into_iter().map(String::from).collect()
+    }
+
+    /// Only queue reservations use the distinct partition names. Apply the
+    /// caller's original order, making every unlink durable before starting
+    /// the next one, so a crash can only leave a removed prefix.
+    pub(super) fn remove_many(
+        &self,
+        pending: &Pending,
+        directory: &Path,
+        removals: &[(String, Vec<u8>)],
+        unlinked: &mut Unlinked,
+    ) -> Result<(), Error> {
+        for (partition, name) in removals {
+            self.remove_blob(pending, directory, partition, name, unlinked)?;
+        }
+        Ok(())
     }
 
     /// Unlink one blob and make its removal durable in its partition directory. The blob stays

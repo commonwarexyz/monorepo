@@ -35,9 +35,9 @@
 //! do not grow with blocking concurrency. The runner starts one blocking I/O
 //! worker with its pool, a thread with a ring of its own outside the blocking
 //! thread limit, which performs the ring-backed I/O of every blocking task
-//! until the runner shuts down. Uncontended directory operations, binds,
-//! and accepts that find a connection waiting run
-//! synchronously on the blocking thread itself. Like a pool worker's failure, a
+//! until the runner shuts down. Uncontended single directory operations,
+//! binds and accepts that find a connection waiting run synchronously on
+//! the blocking thread itself. Like a pool worker's failure, a
 //! failure of the blocking I/O worker fails the runner, and so does a panic in
 //! a waker or buffer destructor that it runs for a blocking task's I/O.
 //!
@@ -74,10 +74,21 @@
 //! the blocking pool. Blocking tasks can run uncontended calls inline.
 //! Directory operations take turns in submission order within each partition.
 //! A wait continues independently of its caller. Removal can return after
-//! the directory sync, before reclamation. When all blocking tasks are
-//! occupied, the pool can use one more ringless thread for storage (see
-//! [Config::with_max_blocking_threads]). Shutdown drains submitted work,
-//! including closes triggered by retiring the last I/O requests.
+//! the directory sync, before reclamation. When all blocking task slots are
+//! occupied, storage can use one more ringless thread (see
+//! [Config::with_max_blocking_threads]).
+//!
+//! A nonempty removal batch reserves all its partitions before returning.
+//! Batches always run on the originating runtime's pool. They make progress
+//! even when their handles are dropped. Shutdown abandons turn and dependency
+//! waits with [crate::Error::Closed] and drains admitted jobs, including
+//! closes triggered by retiring the last I/O requests.
+//!
+//! An escaped context retains the directory hold. An uncontended single
+//! operation can still run on the calling thread or its pool. Waiting for
+//! a turn or submitting a batch requires the originating runner to be live.
+//! A cold uncached read stays with the worker that began opening its direct
+//! descriptor, even if the next poll occurs elsewhere.
 //!
 //! Failures while synchronizing blob contents, including during
 //! [SYNC](crate::WriteOptions::SYNC) writes, are retained across opens of the

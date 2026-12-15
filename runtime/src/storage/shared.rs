@@ -5,9 +5,14 @@ use crate::{
     buffer::Write,
     storage::{Header, Pending, directory::Partitions},
 };
+use commonware_formatting::hex;
 use commonware_utils::{NZUsize, channel::oneshot};
 use futures::FutureExt as _;
-use std::sync::{Arc, mpsc};
+use std::{
+    fs, io,
+    path::Path,
+    sync::{Arc, mpsc},
+};
 
 /// Unpolled scans and dropped removals must still run in their reserved positions.
 pub(super) async fn check_unobserved_directory<S: crate::Storage>(
@@ -577,4 +582,186 @@ pub(crate) async fn check_kernel_errors<B: crate::Blob>(
         null.write_at(0, b"x", WriteOptions::SYNC).await,
         libc::EINVAL,
     );
+}
+
+/// Pause the next directory sync, returning the receiver that reports its arrival and the
+/// sender that releases it by sending or dropping. A removal's first sync follows its
+/// unlink, so this holds a batch between unlinking a blob and making the removal durable.
+pub(super) fn pause_sync(partitions: &Partitions) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, entering) = oneshot::channel();
+    let (release, gate) = mpsc::channel();
+    partitions.sync_hook.lock().pause = Some((entered, gate));
+    (entering, release)
+}
+
+pub(super) async fn check_batch_turns<S: crate::Storage>(
+    storage: &S,
+    partitions: &Arc<Partitions>,
+    storage_directory: &Path,
+) {
+    let removal = |partition: &str, name: &[u8]| (partition.to_string(), name.to_vec());
+    for partition in ["left", "right"] {
+        for name in [b"a", b"b"] {
+            drop(storage.open(partition, name).await.unwrap());
+        }
+    }
+
+    // Hold one partition so both batches wait there.
+    let turn = partitions.queue("left").lock_owned().await;
+    let forward = storage
+        .start_remove_many(vec![removal("left", b"a"), removal("right", b"a")], None)
+        .await;
+    let backward = storage
+        .start_remove_many(vec![removal("right", b"b"), removal("left", b"b")], None)
+        .await;
+
+    // A scan of the other partition queues behind both batches, which have removed
+    // nothing yet.
+    let mut scan = Box::pin(storage.scan("right"));
+    assert!((&mut scan).now_or_never().is_none());
+    crate::utils::reschedule().await;
+    assert!((&mut scan).now_or_never().is_none());
+    for name in [b"a", b"b"] {
+        assert!(storage_directory.join("right").join(hex(name)).exists());
+    }
+    drop(turn);
+
+    assert!(scan.await.unwrap().is_empty());
+    assert!(matches!(forward.peek(), Some(Ok(()))));
+    assert!(matches!(backward.peek(), Some(Ok(()))));
+    assert!(storage.scan("left").await.unwrap().is_empty());
+}
+
+pub(super) async fn check_batch_after<S: crate::Storage>(
+    storage: &S,
+    partitions: &Arc<Partitions>,
+) {
+    let removal = |partition: &str, name: &[u8]| (partition.to_string(), name.to_vec());
+    drop(storage.open("unrelated", b"a").await.unwrap());
+    for failed in [false, true] {
+        let (first, second) = (format!("first_{failed}"), format!("second_{failed}"));
+        for partition in [&first, &second] {
+            drop(storage.open(partition, b"a").await.unwrap());
+        }
+
+        // Hold the predecessor inside its only successful removal.
+        let mut removals = vec![removal(&first, b"a")];
+        if failed {
+            removals.push(removal(&first, b"missing"));
+        }
+        let (entering, release) = pause_sync(partitions);
+        let predecessor = storage.start_remove_many(removals, None).await;
+        entering.await.unwrap();
+        let removed = storage
+            .start_remove_many(vec![removal(&second, b"a")], Some(predecessor.clone()))
+            .await;
+
+        // A later scan of the waiting batch's partition queues behind it, and a scan of
+        // an unrelated partition does not.
+        let mut scan = Box::pin(storage.scan(&second));
+        assert!((&mut scan).now_or_never().is_none());
+        crate::utils::reschedule().await;
+        assert!((&mut scan).now_or_never().is_none());
+        assert_eq!(
+            storage.scan("unrelated").await.unwrap(),
+            vec![b"a".to_vec()]
+        );
+        assert!(removed.peek().is_none());
+        release.send(()).unwrap();
+
+        assert_eq!(scan.await.unwrap().is_empty(), !failed);
+        assert_eq!(predecessor.await.is_err(), failed);
+        assert_eq!(
+            matches!(removed.await, Err(Error::BlobMissing(_, _))),
+            failed
+        );
+    }
+}
+
+pub(super) async fn check_batch_pressure<S: crate::Storage>(
+    storage: &S,
+    partitions: &Arc<Partitions>,
+) {
+    let removal = |name: &[u8]| ("partition".to_string(), name.to_vec());
+    for name in [b"a", b"b"] {
+        drop(storage.open("partition", name).await.unwrap());
+    }
+
+    // Hold the batch once it has unlinked its first blob, then fail its next directory
+    // open as a descriptor limit would.
+    let (entering, release) = pause_sync(partitions);
+    let removed = storage
+        .start_remove_many(vec![removal(b"a"), removal(b"b")], None)
+        .await;
+    entering.await.unwrap();
+    partitions.sync_hook.lock().fail_open = Some(Error::BlobOpenFailed(
+        "partition".to_string(),
+        "directory".to_string(),
+        Arc::new(io::Error::from_raw_os_error(libc::EMFILE)),
+    ));
+    release.send(()).unwrap();
+
+    // The batch met the failure and still removed both blobs.
+    removed.await.unwrap();
+    assert!(partitions.sync_hook.lock().fail_open.is_none());
+    assert!(storage.scan("partition").await.unwrap().is_empty());
+}
+
+pub(super) async fn check_batch_failures<S: crate::Storage>(
+    storage: &S,
+    partitions: &Arc<Partitions>,
+    storage_directory: &Path,
+    pending: &Pending,
+) {
+    let removal = |name: &[u8]| ("partition".to_string(), name.to_vec());
+    for name in [b"a", b"b", b"c"] {
+        drop(storage.open("partition", name).await.unwrap());
+    }
+
+    // A missing blob and a directory in a blob's place fail without unlinking, so
+    // neither reaches the armed pause.
+    let (entering, release) = pending.pause_close();
+    let directory = storage_directory.join("partition").join(hex(b"directory"));
+    fs::create_dir(&directory).unwrap();
+    assert!(matches!(
+        storage.remove("partition", Some(b"missing")).await,
+        Err(Error::BlobMissing(partition, blob))
+            if partition == "partition" && blob == hex(b"missing")
+    ));
+    assert!(matches!(
+        storage.remove("partition", Some(b"directory")).await,
+        Err(Error::Io(_))
+    ));
+    assert!(pending.test.before_close.lock().is_some());
+    fs::remove_dir(&directory).unwrap();
+
+    // A failed directory sync is reported after the unlink. The blob is still closed
+    // outside the turn, so the partition is free while the close is held.
+    partitions.sync_hook.lock().fail = Some(Error::WriteFailed);
+    assert!(matches!(
+        storage.remove("partition", Some(b"a")).await,
+        Err(Error::WriteFailed)
+    ));
+    entering.await.unwrap();
+    let mut names = storage.scan("partition").await.unwrap();
+    names.sort();
+    assert_eq!(names, vec![b"b".to_vec(), b"c".to_vec()]);
+    release.send(()).unwrap();
+
+    // A batch that fails partway reports the failure while the blob it had already
+    // unlinked is still open, and leaves the blobs after the failure in place.
+    let (entering, release) = pending.pause_close();
+    let removed = storage
+        .start_remove_many(
+            vec![removal(b"b"), removal(b"missing"), removal(b"c")],
+            None,
+        )
+        .await;
+    assert!(matches!(removed.await, Err(Error::BlobMissing(_, _))));
+    entering.await.unwrap();
+    assert_eq!(
+        storage.scan("partition").await.unwrap(),
+        vec![b"c".to_vec()]
+    );
+    release.send(()).unwrap();
 }
