@@ -32,9 +32,8 @@ pub type Config<T, C, S> = any::Config<T, JournalConfig<C>, S>;
 /// - [partitioned::p256::Db] for 256 partitions (P=1)
 /// - [partitioned::p64k::Db] for 65,536 partitions (P=2)
 ///
-/// `p256` suits smaller datasets, but its partitions spill to a `BTreeMap` once the index holds more
-/// than 130,816 entries (see [`crate::index::partitioned::ordered`]); prefer `p64k` to keep ordered
-/// access mostly inline at larger scale.
+/// `p256` uses fewer partition headers. At larger scales, `p64k` can keep more
+/// partitions in a single [leaf](crate::index::partitioned::ordered).
 pub mod partitioned {
     pub use super::{Config, Operation, Update};
     use crate::{

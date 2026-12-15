@@ -260,7 +260,7 @@ mod tests {
         index::partitioned::{
             ordered::Index as PartitionedOrdered, unordered::Index as PartitionedUnordered,
         },
-        translator::{EightCap, OneCap, TwoCap},
+        translator::{EightCap, OneCap, OrderedTranslator, TwoCap},
     };
     use commonware_macros::test_traced;
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
@@ -268,6 +268,7 @@ mod tests {
     use rand::RngExt as _;
     use std::{
         collections::{HashMap, HashSet},
+        hash::{BuildHasher, DefaultHasher},
         sync::Arc,
         thread,
     };
@@ -348,29 +349,48 @@ mod tests {
         PartitionedOrdered::new(context, OneCap)
     }
 
-    /// A partitioned ordered index with a tiny spill threshold, so partitions convert to the
-    /// spilled `BTreeMap` representation almost immediately. Routing the generic battery through
-    /// this fixture re-validates every behavior against the spilled cursor / nav / value paths.
-    fn new_partitioned_ordered_spilling(
-        context: deterministic::Context,
-    ) -> PartitionedOrdered<OneCap, u64, 1> {
-        PartitionedOrdered::with_threshold(context, OneCap, 2)
+    /// Preserve [OneCap]'s order and collisions with wide keys so that even a
+    /// small input exercises the tree's normal split and merge paths.
+    #[derive(Clone)]
+    pub(super) struct WideOneCap<const N: usize>;
+
+    impl<const N: usize> BuildHasher for WideOneCap<N> {
+        type Hasher = DefaultHasher;
+
+        fn build_hasher(&self) -> Self::Hasher {
+            DefaultHasher::new()
+        }
     }
 
-    /// Run the generic index battery against the spilling fixture, so the spilled-partition
-    /// representation is exercised by the same assertions as the inline (SoA) representation.
+    impl<const N: usize> Translator for WideOneCap<N> {
+        type Key = [u8; N];
+
+        fn transform(&self, key: &[u8]) -> Self::Key {
+            [OneCap.transform(key); N]
+        }
+    }
+
+    impl<const N: usize> OrderedTranslator for WideOneCap<N> {}
+
+    /// Run the generic checks with two slots per leaf to exercise splits on small inputs.
+    pub(super) fn new_partitioned_ordered_split(
+        context: deterministic::Context,
+    ) -> PartitionedOrdered<WideOneCap<512>, u64, 1> {
+        PartitionedOrdered::new(context, WideOneCap)
+    }
+
     #[test_traced]
-    fn test_partitioned_ordered_spilling() {
+    fn test_partitioned_ordered_split() {
         let runner = deterministic::Runner::default();
         runner.start(|mut context| async move {
-            macro_rules! spilled {
+            macro_rules! split {
                 ($($h:ident),+ $(,)?) => {$(
-                    $h(&mut new_partitioned_ordered_spilling(
-                        context.child(concat!("spill_", stringify!($h))),
+                    $h(&mut new_partitioned_ordered_split(
+                        context.child(concat!("split_", stringify!($h))),
                     ));
                 )+};
             }
-            spilled!(
+            split!(
                 run_index_basic,
                 run_index_get_many,
                 run_index_cursor_find,
@@ -404,14 +424,10 @@ mod tests {
                 run_index_large_collision_chain,
             );
 
-            let mut index = new_partitioned_ordered_spilling(context.child("spill_many_keys"));
+            let mut index = new_partitioned_ordered_split(context.child("split_many_keys"));
             run_index_many_keys(&mut index, |bytes| context.fill(bytes));
 
-            // Make sure that the final test in this suite actually exercises spilling.
-            assert!(
-                index.spilled_count() > 0,
-                "routing battery should exercise the spilled representation"
-            );
+            assert!(index.split_partitions() > 0);
         });
     }
 

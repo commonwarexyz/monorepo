@@ -2,7 +2,7 @@
 //! selected by a fixed-size `P`-byte prefix of the key.
 //!
 //! Two variants share this partitioning:
-//! - [`ordered`] keeps each partition as sorted struct-of-arrays. Eliding the shared prefix from
+//! - [`ordered`] stores sorted leaves of parallel key and value arrays. Eliding the shared prefix from
 //!   the stored keys makes it dense per key, so partitioning lowers the average bytes/key (by the
 //!   prefix length) once the fixed per-partition overhead is amortized over enough keys.
 //! - [`unordered`] keeps each partition as a hash sub-index. Due to struct element alignment this
@@ -18,10 +18,9 @@
 //! 1-byte prefix (256 partitions) can suit smaller datasets. Prefixes larger than 3 bytes are
 //! impractical and fail to compile.
 //!
-//! For the [`ordered`] variant a smaller prefix also lowers the point at which partitions spill to a
-//! `BTreeMap` (see its docs): a `P=1` index is guaranteed to spill once it holds more than 130,816
-//! entries, so prefer `P=2` or higher when keeping ordered access mostly inline matters at that
-//! scale.
+//! In the [`ordered`] index, larger partitions split into sorted leaves. A longer
+//! prefix reduces the number of leaves to search per partition at the cost of more
+//! partition headers. The translator only needs to distinguish the remaining bytes.
 
 pub mod ordered;
 pub mod unordered;
