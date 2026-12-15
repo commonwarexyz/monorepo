@@ -735,8 +735,8 @@ record, and a lost send is repeated at a later view entry.
    from the tip, tolerating at most `n - 4f - 1` missing voters in an `n - f` pool (`f` when
    `n = 5f + 1`), faulty voters included. A lagging, restarted, pruned (DA choices are retained
    in memory for one pipeline window below the certified floor), or certificate-before-block
-   voter reports a short position; the placement sweep halts at the first ordinary chain short of its proposed tip,
-   and the slots after it wait for a later view (extending an exposure a withholding producer
+   voter reports a short position. The placement sweep halts at the first ordinary chain short
+   of its proposed tip. Later slots wait for a later view (extending an exposure a withholding producer
    already had above the certificate to blocks below it). This exposes a gap from the
    implementation's DA-vote rule, which holds under every policy: a validator DA-votes only a
    contiguous path above its newest durable certificate, whereas the specification's rule (iii)

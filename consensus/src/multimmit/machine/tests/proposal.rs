@@ -1551,20 +1551,30 @@ fn proposal_equivocation_suppresses_direct_vote() {
 
 #[test]
 fn pending_proposal_equivocation_blocks_direct_vote() {
-    let mut machine = Machine::new(Harness::validator(0).participants(6).profile());
-    let start = machine.step(Input::Start).unwrap();
-    machine.persist(&start.persist_job(), Until::CursorAdvance);
-    let proposed = leader(&machine, 1);
-    let equivocation = conflicting_leader(&machine, &proposed, b"pending equivocation");
-    let signed = |block| Artifact::LeaderBlock(SignedLeaderBlock::new(block, attestation(1)));
+    for first_valid in [true, false] {
+        let (mut machine, started) = Harness::validator(0).participants(6).start();
+        machine.drain_persisting(started);
+        let proposed = leader(&machine, 1);
+        let first = conflicting_leader(&machine, &proposed, b"pending equivocation");
+        let signed = |block| Artifact::LeaderBlock(SignedLeaderBlock::new(block, attestation(1)));
 
-    // The equivocation is observed first and verified last.
-    let equivocation = observe(&mut machine, signed(equivocation));
-    let proposal = observe(&mut machine, signed(proposed));
-    let verified = machine.verify(&proposal, true, Until::Quiesce);
-    assert!(queued_sign_requests(&verified).is_empty());
-    let verified = machine.verify(&equivocation, true, Until::Quiesce);
-    assert!(queued_sign_requests(&verified).is_empty());
+        // The later proposal verifies first. It cannot displace an earlier pending claim.
+        let first = observe(&mut machine, signed(first));
+        let proposal = observe(&mut machine, signed(proposed.clone()));
+        let verified = machine.verify(&proposal, true, Until::Quiesce);
+        assert!(queued_sign_requests(&verified).is_empty());
+
+        let settled = machine.verify(&first, first_valid, Until::Quiesce);
+        let requests = queued_sign_requests(&settled);
+        if first_valid {
+            assert!(requests.is_empty(), "both proposals are authentic");
+        } else {
+            let [SignRequest::Vote(body)] = &requests[..] else {
+                panic!("rejecting the earlier forgery must release the direct vote");
+            };
+            assert_eq!(body.leader(), proposed.digest::<Sha256>());
+        }
+    }
 }
 
 /// Returns every signing request `step` durably queues.
@@ -1615,9 +1625,8 @@ fn conflicting_leader(
 // after the leader's proposal cannot precede it, so it must not delay the vote.
 #[test]
 fn later_pending_proposal_does_not_delay_direct_vote() {
-    let mut machine = Machine::new(Harness::validator(0).participants(6).profile());
-    let start = machine.step(Input::Start).unwrap();
-    machine.persist(&start.persist_job(), Until::CursorAdvance);
+    let (mut machine, started) = Harness::validator(0).participants(6).start();
+    machine.drain_persisting(started);
     let proposed = leader(&machine, 1);
     let forged = conflicting_leader(&machine, &proposed, b"forged");
     let signed = |block| Artifact::LeaderBlock(SignedLeaderBlock::new(block, attestation(1)));
