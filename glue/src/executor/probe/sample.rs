@@ -68,7 +68,7 @@ where
         self.replies.values().filter_map(Option::as_ref)
     }
 
-    /// Discards the selected floor, verified replies, and pending reservations.
+    /// Reopens selection and clears all replies and pending reservations.
     pub(super) fn reset(&mut self) {
         self.replies.clear();
         self.resolved = false;
@@ -77,7 +77,7 @@ where
     /// Selects the highest-ranked judgeable reply once `f + 1` replies are judgeable, where `f`
     /// is the fault model's maximum fault count for `committee_size`.
     ///
-    /// Returns the floor exactly once, when it is first selected, and `None` otherwise.
+    /// Returns the selected reply once per sample and `None` otherwise.
     pub(super) fn select<F: Faults, Rank: Ord>(
         &mut self,
         committee_size: usize,

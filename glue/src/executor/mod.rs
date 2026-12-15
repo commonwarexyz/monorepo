@@ -38,10 +38,11 @@
 //! storage an input will touch into a cache. The executor prepares an input, on a task of its
 //! own, at most once per run:
 //!
-//! - as soon as marshal reports it final, before it is ordered (see [`Reported::Final`]); or
+//! - on engines that report finality before ordering, when [`Reported::Final`] arrives; or
 //! - otherwise, when marshal delivers it in order behind inputs that have not executed.
 //!
-//! It does not prepare an input that starts executing as soon as it arrives, one marshal reports
+//! Multimmit reports inputs in order, so preparation starts on delivery.
+//! The executor does not prepare an input that starts executing as soon as it arrives, one marshal reports
 //! after it started executing, one that marshal may redeliver at or below the applied cursor,
 //! which is acknowledged without executing, or any input while the chain has no base. A
 //! preparation still running once its input finishes executing, or is acknowledged without
