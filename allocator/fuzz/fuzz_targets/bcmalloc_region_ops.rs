@@ -574,13 +574,24 @@ impl<'r> World<'r> {
 
     /// Claims a heap. A region grants none past its limit, and always one while a slot that was
     /// claimed before is free. The system may refuse the memory of a slot that was never used,
-    /// so a claim that needs one may fail.
+    /// so a claim that needs one may fail. At the limit, a held heap is released first, and the
+    /// slot that it leaves must be claimed again before a claim past the limit is refused.
     fn claim(&mut self) {
         let held = self.heaps.len();
-        let heap = self.region.heap();
         if held == self.setup.heaps {
-            assert!(heap.is_none(), "a heap past the limit");
-        } else if held < self.backed {
+            // A released heap hands over what it holds.
+            self.returns();
+            drop(self.heaps.pop());
+            let heap = self
+                .region
+                .heap()
+                .expect("a region refused a heap slot that was used before");
+            self.heaps.push(heap);
+            assert!(self.region.heap().is_none(), "a heap past the limit");
+            return;
+        }
+        let heap = self.region.heap();
+        if held < self.backed {
             assert!(
                 heap.is_some(),
                 "a region refused a heap slot that was used before"
@@ -780,6 +791,9 @@ impl<'r> World<'r> {
                 align,
                 zeroed,
             } => {
+                if self.live.len() == MAX_LIVE {
+                    return;
+                }
                 if align <= MAX_ALIGN {
                     self.alloc(heap, size, align, zeroed);
                     return;

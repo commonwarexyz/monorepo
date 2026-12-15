@@ -18,9 +18,11 @@
 //! heap for its thread, a new slab, a run of chunks, memory that the system has still to commit,
 //! or a block that the heap takes first for a message to another heap. So a refusal fails the
 //! input only where the heap of the thread has a free block for the request. A heap that takes
-//! chunks for a new slab still has the other blocks of that slab, and must serve them to the
-//! requests of the same thread for the same layout that follow at once, while no block of the
-//! allocator has gone back since its region last had nothing in use. Until a block goes back,
+//! chunks for a new slab still has the other blocks of that slab, and must serve them to the next
+//! requests of the same thread for the same layout, while no block of the allocator has gone back
+//! since its region last had nothing in use. A call in between on the same allocator, or from the
+//! same thread on another allocator that has a region, can change the heap or the spare heap that
+//! the thread reaches, and the blocks are then not asked for. Until a block goes back,
 //! no heap holds a block of another heap, so it has nothing to send. A thread that binds a heap
 //! in a call leaves the heap that it borrowed before, so the blocks of a slab that the borrowed
 //! heap made are not asked of it.
@@ -187,6 +189,7 @@ static ALLOCATORS: [Bcmalloc; 7] = [
         Config::new()
             .capacity(Capacity::Fixed(8 << 20))
             .commit(Commit::Populate)
+            .purge(Purge::Manual)
             .numa(false),
     ),
     Bcmalloc::with_config(TWIN.capacity(Capacity::Fixed(CHUNK - 1))),
@@ -695,6 +698,29 @@ impl Scenario {
         usable
     }
 
+    /// Takes the slab of the last allocation out of the model, unless a call of `thread` on
+    /// `allocator` cannot change the heap that the thread of the slab reaches in the allocator of
+    /// the slab: the call is on another allocator, and on another thread or on one that has no
+    /// region. A thread asks first for the spare heap that it borrowed last from any allocator,
+    /// so its call on another allocator can move it to another spare.
+    fn take_fresh(&mut self, thread: usize, allocator: usize) -> Option<Fresh> {
+        let apart = |fresh: &Fresh| {
+            fresh.allocator != allocator
+                && (fresh.thread != thread || ALLOCATORS[allocator].stats().is_none())
+        };
+        if self.fresh.as_ref().is_some_and(apart) {
+            return None;
+        }
+        self.fresh.take()
+    }
+
+    /// Notes that blocks of `allocator` may go back to a heap or to its region in a call of
+    /// `thread`, after which no heap of the allocator is known to hold all the blocks of a slab.
+    fn returns(&mut self, thread: usize, allocator: usize) {
+        self.take_fresh(thread, allocator);
+        self.pristine[allocator] = false;
+    }
+
     /// Checks a block of `len` bytes that the allocator of `step` returned to its thread, which
     /// reads as zeros if `zeroed` and can be freed with `layout`, and records it. An allocator
     /// may return none unless the heap of the thread holds free blocks of a slab for the layout.
@@ -716,8 +742,7 @@ impl Scenario {
         // A heap that the thread binds in this call is not the one that made the slab.
         let owner = (index, step.thread, layout);
         let unused = self
-            .fresh
-            .take()
+            .take_fresh(step.thread, index)
             .filter(|fresh| !bound && (fresh.allocator, fresh.thread, fresh.layout) == owner)
             .map_or(0, |fresh| fresh.unused);
         let Some(start) = block else {
@@ -892,6 +917,7 @@ impl Scenario {
         let slot = slot % self.live.len();
         let old = self.live[slot];
         old.verify(old.start, old.len);
+        self.returns(thread, old.allocator);
         // A resize without a layout returns a block aligned as the C-style calls align it.
         let align = if sized { old.layout.align() } else { C_ALIGN };
         let layout = Layout::from_size_align(size, align).expect("a valid layout");
@@ -986,26 +1012,15 @@ impl Scenario {
 
     fn run_step(&mut self, step: Step) {
         let allocator = &ALLOCATORS[step.allocator];
-        if !matches!(
-            step.operation,
-            Operation::Alloc { .. }
-                | Operation::Malloc { .. }
-                | Operation::Calloc { .. }
-                | Operation::AllocMany { .. }
-                | Operation::Query { .. }
-                | Operation::Check
-        ) {
-            // Blocks may go back to a heap or to a region now, after which no heap is known to
-            // hold all the blocks of a slab.
-            self.fresh = None;
-            self.pristine = [false; ALLOCATORS.len()];
-        }
         match step.operation {
             Operation::Alloc {
                 size,
                 align,
                 zeroed,
             } => {
+                if self.live.len() == MAX_LIVE {
+                    return;
+                }
                 if align <= MAX_ALIGN {
                     self.alloc(step, size, align, zeroed);
                     return;
@@ -1106,12 +1121,16 @@ impl Scenario {
             }
             Operation::Free { slot, release } => {
                 if let Some(block) = self.take(slot) {
+                    self.returns(step.thread, block.allocator);
                     self.free(step.thread, block, release);
                 }
             }
             Operation::FreeMany { count } => {
                 let rest = self.live.len() - count.min(self.live.len());
                 let blocks: Vec<Live> = self.live.drain(rest..).rev().collect();
+                for block in &blocks {
+                    self.returns(step.thread, block.allocator);
+                }
                 self.free_many(step.thread, blocks);
             }
             Operation::FreeByStranger { slot } => {
@@ -1119,6 +1138,7 @@ impl Scenario {
                     return;
                 }
                 let block = self.live[slot % self.live.len()];
+                self.returns(step.thread, block.allocator);
                 if block.allocator == step.allocator {
                     let block = self.take(slot).expect("a live block");
                     self.free(step.thread, block, Release::Unsized);
@@ -1144,16 +1164,21 @@ impl Scenario {
             }
             Operation::Query { slot } => self.query(step, slot),
             Operation::FlushThread => {
+                self.returns(step.thread, step.allocator);
                 self.run(step.thread, move || allocator.flush_thread());
             }
             Operation::Exit => {
                 if let Some(worker) = self.workers[step.thread].take() {
                     worker.exit();
                 }
-                // The thread gave its heaps back, and the next one in its place starts with none.
+                // The thread gave its heaps of every allocator back, and the next one in its place
+                // starts with none.
+                self.fresh = None;
+                self.pristine = [false; ALLOCATORS.len()];
                 self.reach[step.thread] = [false; ALLOCATORS.len()];
             }
             Operation::Trim => {
+                self.returns(step.thread, step.allocator);
                 allocator.trim();
                 self.check(step.allocator);
             }
@@ -1176,7 +1201,9 @@ impl Scenario {
             self.check(index);
         }
         let blocks = core::mem::take(&mut self.live);
-        self.free_many(0, blocks);
+        if !blocks.is_empty() {
+            self.free_many(0, blocks);
+        }
         for worker in self.workers.iter_mut().filter_map(Option::take) {
             worker.exit();
         }
