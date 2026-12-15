@@ -68,9 +68,9 @@ fn prior<N: Fixture>(c: &Committee<N>, returning: &ed25519::PublicKey) -> PriorP
     )
 }
 
-async fn cluster<N: Fixture>(context: &Context, c: &Committee<N>) -> Cluster<N> {
+async fn cluster<N: Fixture>(context: Context, c: &Committee<N>) -> Cluster<N> {
     Cluster::from_committee(
-        context,
+        &context,
         ClusterOptions {
             min_view_duration: Some(Duration::from_millis(160)),
             ..ClusterOptions::new(c.config.epoch().get(), PARTICIPANTS)
@@ -108,7 +108,7 @@ async fn advance<N: Fixture>(
     .await;
     segment.start(0).await;
     let mut mailbox = segment.mailbox(0);
-    let mut active = cluster(&context.child("active"), &old).await;
+    let mut active = cluster(context.child("active"), &old).await;
     let reporter = RecordingReporter::default();
     active
         .launch(LaunchSpec::new(0).reporter(reporter.clone()))
@@ -166,7 +166,7 @@ async fn advance<N: Fixture>(
         )
         .unwrap();
     configure(&mut next, opening.clone());
-    let mut incoming = cluster(&context.child("opening"), &next).await;
+    let mut incoming = cluster(context.child("opening"), &next).await;
     let voters = incoming
         .all_nodes()
         .into_iter()
@@ -531,7 +531,7 @@ fn offline_validator_pulls_three_disjoint_rotations_and_rejoins_after_a_suite_ch
             .iter()
             .position(|id| id == &returning)
             .unwrap();
-        let mut joined = cluster(&context.child("joined"), &recovered).await;
+        let mut joined = cluster(context.child("joined"), &recovered).await;
         for i in joined.all_nodes() {
             if i == slot {
                 joined
