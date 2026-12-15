@@ -12,7 +12,7 @@ pub(crate) mod fuzz;
 pub(crate) mod seal;
 pub(crate) mod transition;
 #[cfg(not(target_arch = "wasm32"))]
-pub use seal::{SealConfig, SealLimits, Sealed, seal};
+pub use seal::{SealConfig, SealLimits, Sealed, seal, seal_for};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod tests;
 

@@ -337,6 +337,9 @@ pub struct MarshalProgress<D: Digest> {
     pub delivered: OutputIndex,
     /// The highest output index durably acknowledged.
     pub acknowledged: OutputIndex,
+    /// Last durably acknowledged history commitment, or `None` while its
+    /// boundary is still owed even though the last block was acknowledged.
+    pub closed_history: Option<D>,
 }
 
 #[cfg(all(test, feature = "arbitrary"))]

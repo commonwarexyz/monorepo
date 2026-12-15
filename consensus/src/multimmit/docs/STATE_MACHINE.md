@@ -167,6 +167,55 @@ vote signs the ordered reports themselves. The tally retains them in signer orde
    even after the original parent retires. Different sets of closing proofs
    therefore produce the same application boundaries.
 
+### Catching up after missed epochs
+
+The application starts with the last durably adopted epoch `e`. Under the
+paper's two-epoch committee delay, executing the log through `e - 1` gives
+it the roster for `e + 1`. It supplies both authenticated descriptors,
+including keys and signature suites. A node can ask for the ending of `e`
+before knowing the digest the next committee chose. If the application already
+knows all the descriptors, it can repeat the same step for any number of
+epochs. Each step still depends on its predecessor's authenticated log.
+
+1. Build a `marshal::boundary::Request` from the active protocol and the two
+   committees. The stable producer identities determine the slot mapping and
+   the earliest possible origin of a carried block in the witness.
+2. Call `Client::acquire` at startup or when the epoch stalls. Future-epoch
+   traffic can trigger the same call sooner. The client checks the local
+   handoff link, then requests the pair by old epoch number on a dedicated
+   resolver channel. It keeps one request live through peer timeouts and
+   reasserts demand if the local queue fills. Dropping the call cancels it.
+3. Before requesting any ancestry, verify the closing L-QC under the old
+   descriptor and the witness under the next one. The witness can come from
+   any successor view and must name that exact closing certificate.
+4. `Boundary::recover` supplies the close to the old Marshal segment. Its
+   regular resolver fetches history and blocks. The payment walk also fetches
+   bodies for headers embedded in the proof. The application must acknowledge
+   the final record even when it contributes zero blocks.
+5. After satisfying application custody, open the successor with the recovered
+   candidate, verify selection and resume the handoff. Apply and acknowledge
+   each payment and the end marker. Persist the adopted checkpoint with the
+   resulting application state before advancing to the next request. Derive
+   the committee for `e + 2` from the completed log of `e`.
+
+An archival peer publishes each durable handoff in a bounded `Archive` and
+keeps its native Marshal segment reachable, including the unplaced payment
+blocks and any ancestors required to check the cut. Reopen retained handoffs
+or republish their proof pairs directly with `Archive::restore` after restart.
+Retire an entry only when the application releases these obligations.
+A retired consensus engine need not run to serve
+this data. The first live successor must still acquire a candidate before it
+can vote and create a selection witness.
+
+Replay requires a reachable honest source for each piece of retained data.
+A timeout or a peer reporting pruning cannot establish global data loss.
+Outside the replay window the application supplies an authenticated
+checkpoint and matching state. The validator must still preserve its private
+signing history. Use `seal_for` with the historical public verifier and local
+participant slot for a missed membership epoch. An unfinished native producer
+signature requires that epoch's signer. Keep the private key until sealing
+has completed.
+
 ### Restarting at an epoch boundary
 
 The application authenticates the public epoch checkpoint alongside the

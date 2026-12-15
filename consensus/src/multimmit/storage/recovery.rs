@@ -88,6 +88,9 @@ pub enum OpenError {
     /// The old partition was sealed for transfer and can no longer sign.
     #[error("signing partition has been sealed")]
     Sealed,
+    /// Sealing must finish an unsigned producer reservation with the original signer.
+    #[error("the epoch signer is required to complete a producer reservation")]
+    SignerRequired,
     /// The supplied transfer budget cannot fit all outstanding choices.
     #[error("ordinary signing suffix exceeds transfer limit")]
     TransferLimit,
