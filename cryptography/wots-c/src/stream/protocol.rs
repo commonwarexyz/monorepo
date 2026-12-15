@@ -8,7 +8,7 @@ use commonware_codec::{
     varint::{MAX_U32_VARINT_SIZE, UInt},
 };
 use commonware_cryptography::{
-    Blake3, Hasher as _, PublicKey as IdentityPublicKey, Signer as IdentitySigner, Verifier as _,
+    PublicKey as IdentityPublicKey, Signer as IdentitySigner, handshake, transcript::Transcript,
 };
 use commonware_runtime::{
     Buf as _, BufMut, Clock, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Sink, Stream,
@@ -17,14 +17,18 @@ use commonware_stream::{
     Admission, Receiver as StreamReceiver, Sender as StreamSender, Upgrader,
     utils::codec::{Error as FrameError, recv_frame},
 };
-use commonware_utils::time::{DurationExt as _, SystemTimeExt as _};
+use commonware_utils::{
+    time::{DurationExt as _, SystemTimeExt as _},
+    union,
+};
 use rand_core::CryptoRng;
-use std::{marker::PhantomData, time::Duration};
+use std::{io::Cursor, marker::PhantomData, time::Duration};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-const HANDSHAKE_SYN_NS: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_SYN";
-const HANDSHAKE_SYNACK_NS: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_SYNACK";
+const PROTOCOL: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM";
+const SYN_LABEL: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_SYN";
+const SYN_ACK_LABEL: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_SYNACK";
 const HANDSHAKE_ACK_NS: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_ACK";
 const SESSION_ID_DOMAIN: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_SESSION";
 const DIR_D2L_PREFIX: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_D2L";
@@ -150,23 +154,97 @@ impl From<WotsError> for Error {
     }
 }
 
-/// Dialer-to-listener `Syn` handshake frame.
-struct Syn<P: IdentityPublicKey, V: Variant> {
-    pk: P,
+/// A peer advertises its receive limit and anchors a fresh signing chain.
+struct Offer<V: Variant> {
     timestamp_ms: u64,
     max_message_size: u32,
     label: Label,
     initial_pk: PublicKey<V>,
+}
+
+impl<V: Variant> Offer<V> {
+    fn fresh(
+        context: &mut (impl Clock + CryptoRng),
+        max_message_size: u32,
+    ) -> (Self, ChainSigner<V>) {
+        // Draw a new label and seed for every connection attempt.
+        let mut label = [0u8; LABEL_LEN];
+        let mut seed = Zeroizing::new([0u8; SEED_LEN]);
+        context.fill_bytes(&mut label);
+        context.fill_bytes(&mut *seed);
+        let chain = ChainSigner::new(*seed, label);
+
+        // Timestamp the offer after preparing the chain.
+        let offer = Self {
+            timestamp_ms: context.current().epoch_millis(),
+            max_message_size,
+            label,
+            initial_pk: chain.public_key(),
+        };
+        (offer, chain)
+    }
+
+    /// The handshake commits the timestamp separately. The remaining bytes form one packet.
+    fn payload(&self) -> impl bytes::Buf + '_ {
+        Cursor::new(self.max_message_size.to_be_bytes())
+            .chain(self.label.as_slice())
+            .chain(self.initial_pk.as_ref())
+    }
+
+    fn syn_transcript<P: IdentityPublicKey>(
+        &self,
+        namespace: &[u8],
+        dialer: &P,
+        listener: &P,
+    ) -> Transcript {
+        let suite = const { suite_id::<V>() };
+        let mut transcript = handshake::start_transcript(namespace, PROTOCOL, suite.as_slice());
+        handshake::commit_syn(
+            &mut transcript,
+            self.timestamp_ms,
+            dialer,
+            listener,
+            self.payload(),
+        );
+        transcript
+    }
+}
+
+impl<V: Variant> Write for Offer<V> {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.timestamp_ms.write(buf);
+        buf.put(self.payload());
+    }
+}
+
+impl<V: Variant> Read for Offer<V> {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl CodecBuf, _: &()) -> Result<Self, CodecError> {
+        Ok(Self {
+            timestamp_ms: u64::read(buf)?,
+            max_message_size: u32::read(buf)?,
+            label: Label::read(buf)?,
+            initial_pk: PublicKey::read(buf)?,
+        })
+    }
+}
+
+impl<V: Variant> FixedSize for Offer<V> {
+    const SIZE: usize = u64::SIZE + u32::SIZE + LABEL_LEN + PublicKey::<V>::SIZE;
+}
+
+/// The dialer supplies its identity for admission before the listener verifies the offer.
+struct Syn<P: IdentityPublicKey, V: Variant> {
+    pk: P,
+    offer: Offer<V>,
     signature: P::Signature,
 }
 
 impl<P: IdentityPublicKey, V: Variant> Write for Syn<P, V> {
     fn write(&self, buf: &mut impl BufMut) {
         self.pk.write(buf);
-        self.timestamp_ms.write(buf);
-        self.max_message_size.write(buf);
-        buf.put_slice(&self.label);
-        self.initial_pk.write(buf);
+        self.offer.write(buf);
         self.signature.write(buf);
     }
 }
@@ -175,44 +253,27 @@ impl<P: IdentityPublicKey, V: Variant> Read for Syn<P, V> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl CodecBuf, _: &()) -> Result<Self, CodecError> {
-        let pk = P::read(buf)?;
-        let timestamp_ms = u64::read(buf)?;
-        let max_message_size = u32::read(buf)?;
-        let label = Label::read(buf)?;
-        let initial_pk = PublicKey::read(buf)?;
-        let signature = P::Signature::read(buf)?;
         Ok(Self {
-            pk,
-            timestamp_ms,
-            max_message_size,
-            label,
-            initial_pk,
-            signature,
+            pk: P::read(buf)?,
+            offer: Offer::read(buf)?,
+            signature: P::Signature::read(buf)?,
         })
     }
 }
 
 impl<P: IdentityPublicKey, V: Variant> FixedSize for Syn<P, V> {
-    const SIZE: usize =
-        P::SIZE + u64::SIZE + u32::SIZE + LABEL_LEN + PublicKey::<V>::SIZE + P::Signature::SIZE;
+    const SIZE: usize = P::SIZE + Offer::<V>::SIZE + P::Signature::SIZE;
 }
 
-/// Listener-to-dialer `SynAck` handshake frame. Omits the listener's identity key because the
-/// dialer already holds it and verifies `signature` against it.
+/// The dialer already knows the listener's identity.
 struct SynAck<P: IdentityPublicKey, V: Variant> {
-    timestamp_ms: u64,
-    max_message_size: u32,
-    label: Label,
-    initial_pk: PublicKey<V>,
+    offer: Offer<V>,
     signature: P::Signature,
 }
 
 impl<P: IdentityPublicKey, V: Variant> Write for SynAck<P, V> {
     fn write(&self, buf: &mut impl BufMut) {
-        self.timestamp_ms.write(buf);
-        self.max_message_size.write(buf);
-        buf.put_slice(&self.label);
-        self.initial_pk.write(buf);
+        self.offer.write(buf);
         self.signature.write(buf);
     }
 }
@@ -221,86 +282,27 @@ impl<P: IdentityPublicKey, V: Variant> Read for SynAck<P, V> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl CodecBuf, _: &()) -> Result<Self, CodecError> {
-        let timestamp_ms = u64::read(buf)?;
-        let max_message_size = u32::read(buf)?;
-        let label = Label::read(buf)?;
-        let initial_pk = PublicKey::read(buf)?;
-        let signature = P::Signature::read(buf)?;
         Ok(Self {
-            timestamp_ms,
-            max_message_size,
-            label,
-            initial_pk,
-            signature,
+            offer: Offer::read(buf)?,
+            signature: P::Signature::read(buf)?,
         })
     }
 }
 
 impl<P: IdentityPublicKey, V: Variant> FixedSize for SynAck<P, V> {
-    const SIZE: usize =
-        u64::SIZE + u32::SIZE + LABEL_LEN + PublicKey::<V>::SIZE + P::Signature::SIZE;
+    const SIZE: usize = Offer::<V>::SIZE + P::Signature::SIZE;
 }
 
 fn timestamp_within_bound(now_ms: u64, peer_ms: u64, bound: Duration) -> bool {
     now_ms.abs_diff(peer_ms) <= bound.as_millis_u64()
 }
 
-fn syn_transcript<P: IdentityPublicKey, V: Variant>(
-    namespace: &[u8],
-    dialer_pk: &P,
-    listener_pk: &P,
-    timestamp_ms: u64,
-    max_message_size: u32,
-    label: &Label,
-    initial_pk: &PublicKey<V>,
-) -> Vec<u8> {
-    let suite = const { suite_id::<V>() };
-    let mut out = Vec::with_capacity(
-        suite.len() + 8 + namespace.len() + 2 * P::SIZE + 8 + 4 + LABEL_LEN + PublicKey::<V>::SIZE,
-    );
-    out.extend_from_slice(&suite);
-    out.extend_from_slice(&(namespace.len() as u64).to_le_bytes());
-    out.extend_from_slice(namespace);
-    dialer_pk.write(&mut out);
-    listener_pk.write(&mut out);
-    out.extend_from_slice(&timestamp_ms.to_le_bytes());
-    out.extend_from_slice(&max_message_size.to_le_bytes());
-    out.extend_from_slice(label);
-    out.extend_from_slice(initial_pk.as_ref());
-    out
-}
-
-fn synack_transcript<V: Variant>(
-    syn_bytes: &[u8],
-    timestamp_ms: u64,
-    max_message_size: u32,
-    label: &Label,
-    initial_pk: &PublicKey<V>,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(syn_bytes.len() + 8 + 4 + LABEL_LEN + PublicKey::<V>::SIZE);
-    out.extend_from_slice(syn_bytes);
-    out.extend_from_slice(&timestamp_ms.to_le_bytes());
-    out.extend_from_slice(&max_message_size.to_le_bytes());
-    out.extend_from_slice(label);
-    out.extend_from_slice(initial_pk.as_ref());
-    out
-}
-
-fn derive_direction_namespaces(synack_bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let mut h = Blake3::default();
-    h.update(SESSION_ID_DOMAIN);
-    h.update(synack_bytes);
-    let (_, session_id) = h.finalize();
-
-    let mut d2l = Vec::with_capacity(DIR_D2L_PREFIX.len() + 32);
-    d2l.extend_from_slice(DIR_D2L_PREFIX);
-    d2l.extend_from_slice(session_id.as_ref());
-
-    let mut l2d = Vec::with_capacity(DIR_L2D_PREFIX.len() + 32);
-    l2d.extend_from_slice(DIR_L2D_PREFIX);
-    l2d.extend_from_slice(session_id.as_ref());
-
-    (d2l, l2d)
+fn derive_direction_namespaces(transcript: &Transcript) -> (Vec<u8>, Vec<u8>) {
+    let session = transcript.fork(SESSION_ID_DOMAIN).summarize();
+    (
+        union(DIR_D2L_PREFIX, session.as_ref()),
+        union(DIR_L2D_PREFIX, session.as_ref()),
+    )
 }
 
 /// [`Upgrader`] that authenticates peers with stateless identity signer `S` and upgrades the
@@ -314,6 +316,9 @@ pub struct WotsCStream<S, V = WotsCBlake3W256Balanced> {
 
 impl<S, V> WotsCStream<S, V> {
     /// Creates an upgrader with the given identity signer and configuration.
+    ///
+    /// See [Sharing an identity key](crate::stream#sharing-an-identity-key) before using
+    /// the same signer for application messages.
     pub const fn new(signer: S, config: Config) -> Self {
         Self {
             signer,
@@ -365,41 +370,20 @@ where
             "max_message_size must not exceed WotsCStream::MAX_SIZE"
         );
 
+        // Bind both identities and the dialer's fresh chain before signing Syn.
         let dialer_pk = self.signer.public_key();
-        let mut label_d = [0u8; LABEL_LEN];
-        let mut seed_d = Zeroizing::new([0u8; SEED_LEN]);
-        context.fill_bytes(&mut label_d);
-        context.fill_bytes(&mut *seed_d);
-
-        let mut d_chain = ChainSigner::<V>::new(*seed_d, label_d);
-        drop(seed_d);
-        let k0_d = d_chain.public_key();
-        let t_d = context.current().epoch_millis();
-
-        // 1. Send Syn
-        let syn_t = syn_transcript(
-            namespace,
-            &dialer_pk,
-            &peer,
-            t_d,
-            max_message_size,
-            &label_d,
-            &k0_d,
-        );
-        let sig_d = self.signer.sign(HANDSHAKE_SYN_NS, &syn_t);
+        let (offer, mut d_chain) = Offer::<V>::fresh(&mut context, max_message_size);
+        let mut transcript = offer.syn_transcript(namespace, &dialer_pk, &peer);
         let syn = Syn::<S::PublicKey, V> {
             pk: dialer_pk,
-            timestamp_ms: t_d,
-            max_message_size,
-            label: label_d,
-            initial_pk: k0_d,
-            signature: sig_d,
+            offer,
+            signature: transcript.fork(SYN_LABEL).sign(&self.signer),
         };
         sink.send(IoBufs::from(syn.encode()))
             .await
             .map_err(Error::SendFailed)?;
 
-        // 2. Receive and verify SynAck
+        // Verify the response under the listener key we dialed.
         let raw_synack = stream
             .recv(SynAck::<S::PublicKey, V>::SIZE)
             .await
@@ -407,38 +391,44 @@ where
         let synack = SynAck::<S::PublicKey, V>::decode(raw_synack)
             .map_err(|_| Error::InvalidHandshakeFrame)?;
         let now_ms = context.current().epoch_millis();
-        if !timestamp_within_bound(now_ms, synack.timestamp_ms, self.config.synchrony_bound) {
+        if !timestamp_within_bound(
+            now_ms,
+            synack.offer.timestamp_ms,
+            self.config.synchrony_bound,
+        ) {
             return Err(Error::InvalidTimestamp);
         }
-        let synack_t = synack_transcript(
-            &syn_t,
-            synack.timestamp_ms,
-            synack.max_message_size,
-            &synack.label,
-            &synack.initial_pk,
+        handshake::commit_syn_ack(
+            &mut transcript,
+            synack.offer.timestamp_ms,
+            synack.offer.payload(),
         );
-        if !peer.verify(HANDSHAKE_SYNACK_NS, &synack_t, &synack.signature) {
+        if !transcript
+            .fork(SYN_ACK_LABEL)
+            .verify(&peer, &synack.signature)
+        {
             return Err(Error::InvalidHandshakeSignature);
         }
 
-        // 3. Send WOTS+C Ack (consumes counter 0 of dialer's chain, advancing dialer to counter 1)
-        let ack = d_chain.sign_deferred(HANDSHAKE_ACK_NS, &synack_t)?;
+        // Ack consumes counter zero. The first dialer record uses counter one.
+        let ack = d_chain.sign_deferred(HANDSHAKE_ACK_NS, transcript.summarize().as_ref())?;
         sink.send(IoBufs::from(ack.encode()))
             .await
             .map_err(Error::SendFailed)?;
         d_chain.prepare_next();
 
-        let (d2l_ns, l2d_ns) = derive_direction_namespaces(&synack_t);
+        // Bind both record directions to this exchange.
+        let (d2l_ns, l2d_ns) = derive_direction_namespaces(&transcript);
         let sender = Sender::new(
             sink,
             d_chain,
             d2l_ns,
             max_message_size,
-            synack.max_message_size,
+            synack.offer.max_message_size,
         );
         let receiver = Receiver::new(
             stream,
-            ChainVerifier::new(synack.label, synack.initial_pk),
+            ChainVerifier::new(synack.offer.label, synack.offer.initial_pk),
             l2d_ns,
             max_message_size,
         );
@@ -475,82 +465,64 @@ where
             "max_message_size must not exceed WotsCStream::MAX_SIZE"
         );
 
-        let listener_pk = self.signer.public_key();
-
-        // 1. Receive Syn and consult bouncer before verifying signature or signing SynAck
+        // Record arrival before the bouncer runs so its latency cannot expire a fresh Syn.
         let raw_syn = stream
             .recv(Syn::<S::PublicKey, V>::SIZE)
             .await
             .map_err(Error::RecvFailed)?;
         let syn =
             Syn::<S::PublicKey, V>::decode(raw_syn).map_err(|_| Error::InvalidHandshakeFrame)?;
-        // Capture arrival time before awaiting bouncer so bouncer latency does not expire Syn.
         let syn_received_ms = context.current().epoch_millis();
         if bouncer(syn.pk.clone()).await.pairs.is_empty() {
             return Err(Error::PeerRejected);
         }
         if !timestamp_within_bound(
             syn_received_ms,
-            syn.timestamp_ms,
+            syn.offer.timestamp_ms,
             self.config.synchrony_bound,
         ) {
             return Err(Error::InvalidTimestamp);
         }
-        let syn_t = syn_transcript(
-            namespace,
-            &syn.pk,
-            &listener_pk,
-            syn.timestamp_ms,
-            syn.max_message_size,
-            &syn.label,
-            &syn.initial_pk,
-        );
-        if !syn.pk.verify(HANDSHAKE_SYN_NS, &syn_t, &syn.signature) {
+
+        // Verify the admitted dialer before generating a chain or sending a response.
+        let mut transcript =
+            syn.offer
+                .syn_transcript(namespace, &syn.pk, &self.signer.public_key());
+        if !transcript.fork(SYN_LABEL).verify(&syn.pk, &syn.signature) {
             return Err(Error::InvalidHandshakeSignature);
         }
 
-        // 2. Generate listener WOTS+C chain and send SynAck
-        let mut label_l = [0u8; LABEL_LEN];
-        let mut seed_l = Zeroizing::new([0u8; SEED_LEN]);
-        context.fill_bytes(&mut label_l);
-        context.fill_bytes(&mut *seed_l);
-
-        let l_chain = ChainSigner::<V>::new(*seed_l, label_l);
-        drop(seed_l);
-        let k0_l = l_chain.public_key();
-        let t_l = context.current().epoch_millis();
-        let synack_t = synack_transcript(&syn_t, t_l, max_message_size, &label_l, &k0_l);
-        let sig_l = self.signer.sign(HANDSHAKE_SYNACK_NS, &synack_t);
+        // Bind the listener's offer to the authenticated dialer and its chain.
+        let (offer, l_chain) = Offer::<V>::fresh(&mut context, max_message_size);
+        handshake::commit_syn_ack(&mut transcript, offer.timestamp_ms, offer.payload());
         let synack = SynAck::<S::PublicKey, V> {
-            timestamp_ms: t_l,
-            max_message_size,
-            label: label_l,
-            initial_pk: k0_l,
-            signature: sig_l,
+            offer,
+            signature: transcript.fork(SYN_ACK_LABEL).sign(&self.signer),
         };
         sink.send(IoBufs::from(synack.encode()))
             .await
             .map_err(Error::SendFailed)?;
 
-        // 3. Receive and verify dialer's WOTS+C Ack (proves dialer liveness and advances to K_1_D)
+        // Require a fresh proof under the dialer's first chain key before accepting records.
         let raw_ack = stream
             .recv(ChainedSignature::<V>::SIZE)
             .await
             .map_err(Error::RecvFailed)?;
         let ack =
             ChainedSignature::<V>::decode(raw_ack).map_err(|_| Error::InvalidHandshakeFrame)?;
-        let mut d_verifier = ChainVerifier::<V>::new(syn.label, syn.initial_pk);
-        if !d_verifier.verify(HANDSHAKE_ACK_NS, &synack_t, &ack) {
+        let mut d_verifier = ChainVerifier::<V>::new(syn.offer.label, syn.offer.initial_pk);
+        if !d_verifier.verify(HANDSHAKE_ACK_NS, transcript.summarize().as_ref(), &ack) {
             return Err(Error::InvalidHandshakeSignature);
         }
 
-        let (d2l_ns, l2d_ns) = derive_direction_namespaces(&synack_t);
+        // Bind both record directions to this exchange.
+        let (d2l_ns, l2d_ns) = derive_direction_namespaces(&transcript);
         let sender = Sender::new(
             sink,
             l_chain,
             l2d_ns,
             max_message_size,
-            syn.max_message_size,
+            syn.offer.max_message_size,
         );
         let receiver = Receiver::new(stream, d_verifier, d2l_ns, max_message_size);
         Ok((syn.pk, (), (), sender, receiver))
@@ -833,11 +805,16 @@ mod tests {
     use crate::{WotsCBlake3W16, WotsCBlake3W256, WotsCSha256W16};
     use commonware_cryptography::ed25519;
     use commonware_cryptography_slh_dsa::{PrivateKey as SlhKey, SlhDsaBlake3_128s};
-    use commonware_math::algebra::Random as _;
+    use commonware_math::algebra::Random;
     use commonware_runtime::{
         IoBuf, Runner as _, Spawner as _, Supervisor as _, deterministic, mocks,
     };
-    use commonware_stream::utils::codec::send_frame;
+    use commonware_stream::{
+        Entry as _, Handshake as _,
+        sake::{Identity, Legacy, Sake, X25519},
+        utils::codec::send_frame,
+    };
+    use commonware_utils::NonEmptyBytes;
     use futures::join;
     use rand_core::Rng as _;
 
@@ -849,6 +826,93 @@ mod tests {
         } else {
             Admission::new(vec![])
         }
+    }
+
+    /// An application can request signatures through the identity API without holding the key.
+    #[derive(Clone)]
+    struct ApplicationSigner(Sake<ed25519::PublicKey>);
+
+    impl Random for ApplicationSigner {
+        fn random(rng: impl CryptoRng) -> Self {
+            let key = ed25519::PrivateKey::random(rng);
+            let bound = Duration::from_secs(30);
+            let identity = Identity::new(key.public_key()).with(key, X25519);
+            Self(Sake::new(identity, bound, bound))
+        }
+    }
+
+    impl IdentitySigner for ApplicationSigner {
+        type PublicKey = ed25519::PublicKey;
+        type Signature = ed25519::Signature;
+
+        fn public_key(&self) -> Self::PublicKey {
+            self.0.name()
+        }
+
+        fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature {
+            // Keep the handshake message and change the namespace only if the API requires it.
+            let namespace = NonEmptyBytes::new(namespace).unwrap_or(NonEmptyBytes!(NS));
+            let suite = self
+                .0
+                .keyed::<ed25519::PublicKey, _>(X25519, Legacy::V1)
+                .suite(&());
+            let signature = self.0.identity().sign(&suite, namespace, msg).unwrap();
+            ed25519::Signature::decode(signature).unwrap()
+        }
+    }
+
+    fn handshake_errors(
+        dialer: impl IdentitySigner<PublicKey = ed25519::PublicKey>,
+        listener: impl IdentitySigner<PublicKey = ed25519::PublicKey>,
+    ) -> (Option<Error>, Option<Error>) {
+        deterministic::Runner::seeded(61).start(|ctx| async move {
+            // Both peers use the empty connection namespace.
+            let expected = dialer.public_key();
+            let dialer = WotsCStream::<_, WotsCBlake3W16>::new(dialer, Config::default());
+            let listener = WotsCStream::<_, WotsCBlake3W16>::new(listener, Config::default());
+            let (d_sink, l_stream) = mocks::Channel::init();
+            let (l_sink, d_stream) = mocks::Channel::init();
+
+            // Observe the error at the peer checking each identity signature.
+            let (dialed, listened) = join!(
+                dialer.dial(
+                    ctx.child("dialer"),
+                    b"",
+                    4096,
+                    listener.name(),
+                    (),
+                    None,
+                    d_stream,
+                    d_sink
+                ),
+                listener.listen(
+                    ctx.child("listener"),
+                    b"",
+                    4096,
+                    move |peer| async move { admit(peer == expected) },
+                    l_stream,
+                    l_sink
+                ),
+            );
+            (dialed.err(), listened.err())
+        })
+    }
+
+    #[test]
+    fn application_signatures_cannot_authenticate_either_role() {
+        // The same identity keys complete the handshake with direct signing access.
+        let dialer = ed25519::PrivateKey::from_seed(1);
+        let listener = ed25519::PrivateKey::from_seed(2);
+        assert!(matches!(
+            handshake_errors(dialer.clone(), listener.clone()),
+            (None, None)
+        ));
+
+        // Restrict each role to the application API in turn.
+        let (_, listened) = handshake_errors(ApplicationSigner::from_seed(1), listener);
+        let (dialed, _) = handshake_errors(dialer, ApplicationSigner::from_seed(2));
+        assert!(matches!(listened, Some(Error::InvalidHandshakeSignature)));
+        assert!(matches!(dialed, Some(Error::InvalidHandshakeSignature)));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use super::{Error, X25519};
 use crate::{
     Kem, PublicKey, Signature, Signer, Verifier,
+    handshake::signed,
     transcript::{self, Summary, Transcript},
 };
 use commonware_codec::{
@@ -99,6 +100,29 @@ impl Version {
                 .commit(dialer)
                 .commit(listener);
         }
+    }
+
+    /// Returns the statement signed by the dialer and leaves both identities in the transcript.
+    fn syn_summary(
+        self,
+        transcript: &mut Transcript,
+        time_ms: u64,
+        dialer: &impl PublicKey,
+        listener: &impl PublicKey,
+        ek: impl bytes::Buf,
+    ) -> Summary {
+        if self.binds_identity_before_syn() {
+            return signed::commit_syn(transcript, time_ms, dialer, listener, ek).summarize();
+        }
+
+        // V0 covers the dialer key only from SynAck onward.
+        let summary = transcript
+            .commit(time_ms.encode())
+            .commit(listener.encode())
+            .commit(ek)
+            .summarize();
+        transcript.commit(dialer.encode());
+        summary
     }
 }
 
@@ -297,11 +321,10 @@ impl<S, P, K: Kem> Context<S, P, K> {
         peer_identity: P,
         version: Version,
     ) -> Self {
-        let mut transcript =
-            Transcript::new(namespace, version.transcript()).fork(version.namespace());
-        if let Some(modes) = modes![version] {
-            transcript.commit(modes.encode());
-        }
+        let transcript = match modes![version] {
+            Some(modes) => signed::start_transcript(namespace, version.namespace(), modes.encode()),
+            None => Transcript::new(namespace, version.transcript()).fork(version.namespace()),
+        };
         Self {
             kem: PhantomData,
             version,
@@ -336,21 +359,16 @@ pub fn dial_start<S: Signer, P: PublicKey, K: Kem>(
 
     // Generate a fresh encapsulation key and commit the first handshake fields.
     let (dk, ek) = K::generate(rng);
-    let dialer_identity = my_identity.public_key().encode();
     version.commit_names(&mut transcript, names.local, names.peer);
-    transcript
-        .commit(current_time.encode())
-        .commit(peer_identity.encode());
-
-    // V1 and V2 commit the dialer identity before signing so the [Syn] signature covers it. V0
-    // commits it after.
-    if version.binds_identity_before_syn() {
-        transcript.commit(&dialer_identity[..]);
-    }
-    let sig = transcript.commit(ek.encode()).sign(&my_identity);
-    if !version.binds_identity_before_syn() {
-        transcript.commit(dialer_identity);
-    }
+    let sig = version
+        .syn_summary(
+            &mut transcript,
+            current_time,
+            &my_identity.public_key(),
+            &peer_identity,
+            ek.encode(),
+        )
+        .sign(&my_identity);
     (
         DialState {
             dk,
@@ -384,9 +402,7 @@ pub fn dial_end<P: PublicKey, K: Kem>(
     if !ok_timestamps.contains(&msg.time_ms) {
         return Err(Error::InvalidTimestamp(msg.time_ms, ok_timestamps));
     }
-    if !transcript
-        .commit(msg.time_ms.encode())
-        .commit(msg.ct.encode())
+    if !signed::commit_syn_ack(&mut transcript, msg.time_ms, msg.ct.encode())
         .verify(&peer_identity, &msg.sig)
     {
         return Err(Error::InvalidSignature);
@@ -438,35 +454,25 @@ pub fn listen_start<S: Signer, P: PublicKey, K: Kem>(
     if !ok_timestamps.contains(&msg.time_ms) {
         return Err(Error::InvalidTimestamp(msg.time_ms, ok_timestamps));
     }
-    let dialer_identity = peer_identity.encode();
     version.commit_names(&mut transcript, names.peer, names.local);
-    transcript
-        .commit(msg.time_ms.encode())
-        .commit(my_identity.public_key().encode());
-
-    // Commit the dialer identity where the dialer did: before verifying the [Syn] signature under
-    // V1 and V2 and after under V0.
-    if version.binds_identity_before_syn() {
-        transcript.commit(&dialer_identity[..]);
-    }
-    if !transcript
-        .commit(msg.ek.encode())
+    if !version
+        .syn_summary(
+            &mut transcript,
+            msg.time_ms,
+            &peer_identity,
+            &my_identity.public_key(),
+            msg.ek.encode(),
+        )
         .verify(&peer_identity, &msg.sig)
     {
         return Err(Error::InvalidSignature);
-    }
-    if !version.binds_identity_before_syn() {
-        transcript.commit(dialer_identity);
     }
 
     // Encapsulate a fresh secret and sign the listener's timestamp and ciphertext.
     let Some((ct, shared)) = K::encapsulate(rng, &msg.ek) else {
         return Err(Error::InvalidEphemeralKey);
     };
-    let sig = transcript
-        .commit(current_time.encode())
-        .commit(ct.encode())
-        .sign(&my_identity);
+    let sig = signed::commit_syn_ack(&mut transcript, current_time, ct.encode()).sign(&my_identity);
 
     // Commit the shared secret and derive the confirmation the dialer must match.
     shared.expose(|secret| transcript.commit(secret.as_ref()));
