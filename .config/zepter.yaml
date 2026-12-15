@@ -1,6 +1,6 @@
 version:
   format: 1
-  # Minimum zepter version that is expected to work. Zepter rejects older versions by default.
+  # Zepter rejects older versions by default.
   binary: 1.80.0
 
 # The examples in the following comments assume crate `A` to have a dependency on crate `B`.
@@ -11,7 +11,7 @@ workflows:
         # Check that `A` activates the features of `B`.
         "propagate-feature",
         "--features=std,arbitrary,mocks",
-        # Skip a feature if crate `A` does not define it; add edge-case features manually.
+        # Skip a feature if crate `A` does not define it.
         "--left-side-feature-missing=ignore",
         # Ignore the case that `A` is outside of the workspace. Otherwise it will report errors in external dependencies
         # that we have no influence on.
