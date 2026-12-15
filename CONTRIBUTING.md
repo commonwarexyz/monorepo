@@ -19,7 +19,7 @@ The Commonware Library provides robust, high-performance primitives and contribu
 > [Just's installation guide](https://github.com/casey/just?tab=readme-ov-file#installation), or run
 > `cargo install just` on any platform.
 
-This repository checks formatting (`rustfmt.toml`), Clippy lints (`clippy.toml`, treating warnings as errors), docs, feature propagation, custom Dylint lints, publish order, and stability annotations. To run all lints, run:
+This repository checks Rust formatting (`rustfmt.toml`), `Cargo.toml` formatting, Clippy lints (`clippy.toml`, treating warnings as errors), docs, feature propagation, custom Dylint lints, publish order, and stability annotations. Run all lints with:
 
 ```bash
 $ just lint
@@ -31,7 +31,7 @@ To fix formatting automatically, run:
 $ just fix-fmt
 ```
 
-Before making a PR, to run all lints, doctests, and the default test suite, run:
+Before making a PR, run all lints, doctests, and the default test suite with:
 
 ```bash
 $ just pre-pr

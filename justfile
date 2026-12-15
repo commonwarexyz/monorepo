@@ -38,15 +38,15 @@ install-lint-toolchains:
 
 # Fixes the formatting of the workspace
 fix-fmt *args='':
-    find . \( -path ./target -o -path ./docs/code \) -prune -o -name '*.rs' -type f -print0 | xargs -0 {{ rustfmt }} {{ rustfmt_toolchain }} --edition 2024 {{ args }}
+    find . \( -name .git -o -name target -o -name node_modules -o -path ./docs/code \) -prune -o -name '*.rs' -type f -print0 | xargs -0 {{ rustfmt }} {{ rustfmt_toolchain }} --edition 2024 {{ args }}
 
 # Fixes the formatting of the `Cargo.toml` files in the workspace
 fix-toml-fmt:
-    find . \( -path ./target -o -path ./docs/code \) -prune -o -name Cargo.toml -type f -print0 | xargs -0 -n1 ./.github/scripts/lint_cargo_toml.py
+    find . \( -name .git -o -name target -o -name node_modules -o -path ./docs/code \) -prune -o -name Cargo.toml -type f -print0 | xargs -0 -n1 ./.github/scripts/lint_cargo_toml.py
 
 # Check Cargo.toml formatting without keeping modifications
 check-toml-fmt:
-    find . \( -path ./target -o -path ./docs/code \) -prune -o -name Cargo.toml -type f -print0 | xargs -0 -n1 ./.github/scripts/lint_cargo_toml.py --check
+    find . \( -name .git -o -name target -o -name node_modules -o -path ./docs/code \) -prune -o -name Cargo.toml -type f -print0 | xargs -0 -n1 ./.github/scripts/lint_cargo_toml.py --check
 
 # Check the formatting of the workspace
 check-fmt:

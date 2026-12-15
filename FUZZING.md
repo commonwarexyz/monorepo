@@ -31,14 +31,15 @@ $ cargo +nightly fuzz run roundtrip --help
 
 ### Coverage
 
-To explore coverage information, install the `llvm-tools-preview` rustup component:
+To explore coverage information, install the `llvm-tools-preview` rustup component for `nightly` and add its binaries to `PATH`:
 
 ```bash
-$ rustup component add llvm-tools-preview # Required to generate coverage report data
+$ rustup component add --toolchain nightly llvm-tools-preview # Required to generate coverage report data
+$ export PATH="$(rustc +nightly --print target-libdir)/../bin:$PATH"
 ```
 
 > [!NOTE]
-> `llvm-tools-preview` installs LLVM utilities under the toolchain sysroot with matching versions.
+> `llvm-tools-preview` installs LLVM utilities under the nightly toolchain's `lib/rustlib/<ARCH>/bin` directory with versions matching that toolchain.
 > If you use `llvm-*` binaries from outside rustup, check `--version` on each tool so coverage data formats match.
 
 The coverage report can then be generated with:
