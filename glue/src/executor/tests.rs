@@ -484,8 +484,8 @@ impl Reportable for Report {
     }
 }
 
-type TestExecutor =
-    Executor<deterministic::Context, Adder, Marshal, Consumer, TwoCap, Exact, Sequential>;
+type TestExecutor<L = Marshal> =
+    Executor<deterministic::Context, Adder, L, Consumer, TwoCap, Exact, Sequential>;
 type TestInbox = Inbox<Report>;
 type TestMailbox = Mailbox<Total>;
 
@@ -504,15 +504,15 @@ impl Parts {
         &self,
         context: &deterministic::Context,
     ) -> (Handle<Result<(), Halt>>, TestInbox, TestMailbox) {
-        let (executor, inbox, chain) = self.init_in(context, Epoch::zero()).await;
+        let (executor, inbox, chain) = self.init_in::<Marshal>(context, Epoch::zero()).await;
         (executor.start(self.marshal.clone()), inbox, chain)
     }
 
-    async fn init_in(
+    async fn init_in<L: Ledger<Block = Input>>(
         &self,
         context: &deterministic::Context,
         epoch: Epoch,
-    ) -> (TestExecutor, TestInbox, TestMailbox) {
+    ) -> (TestExecutor<L>, TestInbox, TestMailbox) {
         let config = Config {
             execute: self.adder.clone(),
             consumer: self.consumer.clone(),
@@ -535,7 +535,7 @@ impl Parts {
             mailbox_size: NZUsize!(16),
             strategy: Sequential,
         };
-        TestExecutor::init::<Report>(context.child("executor"), config).await
+        TestExecutor::<L>::init::<Report>(context.child("executor"), config).await
     }
 }
 

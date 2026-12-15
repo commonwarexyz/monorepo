@@ -1,3 +1,6 @@
+mod live;
+mod transfer;
+
 use super::*;
 use crate::{
     checkpoint::{Authority, Pin, tests::committee},
@@ -5,10 +8,15 @@ use crate::{
 };
 use commonware_codec::Decode as _;
 use commonware_consensus::multimmit::{
+    config::Protocol,
     epoch::{Candidate, Checkpoint, CheckpointConfig as EpochConfig, Error, PriorParticipation},
-    marshal::handoff::{Delivery as Boundary, Handoff},
+    marshal::{
+        epochs::Epochs,
+        handoff::{Delivery as Boundary, Handoff},
+    },
     mocks::{Committee, Ed25519, Fixture as _},
-    types::{BlockRef, TransactionBlockHeader},
+    scheme::Generic,
+    types::TransactionBlockHeader,
 };
 use commonware_cryptography::certificate::Verifier as _;
 use commonware_storage::metadata::{self, Metadata};
@@ -17,6 +25,7 @@ use commonware_utils::{Faults, N3f1, ordered::Set, sequence::U64, test_rng};
 const OLD: Epoch = Epoch::new(7);
 const NEXT: Epoch = Epoch::new(8);
 const FROZEN: OutputIndex = OutputIndex::new(3);
+const THROUGH: OutputIndex = OutputIndex::new(4);
 const BASE: Height = Height::new(1);
 const NAMESPACE: &[u8] = b"_COMMONWARE_GLUE_EXECUTOR_ROTATION_TEST";
 const INTERVAL: std::num::NonZeroU64 = NZU64!(2);
@@ -82,18 +91,19 @@ fn checkpoint_signer(committee: &Committee<Ed25519>, index: usize) -> TestScheme
 
 fn retained(
     replay: &Replay,
-    mut tip: BlockRef<Digest>,
+    old: &Protocol<Digest>,
     base: &Total,
     candidate: &Candidate<Digest>,
 ) -> Option<OutputIndex> {
+    let mut tip = old.genesis().tips()[0];
     let first = Input {
         height: BASE,
         amount: 1,
     };
     if base.height != BASE
         || base.input != Some(first.digest())
-        || candidate.through() != FROZEN.get()
-        || candidate.tail_len() != 0
+        || candidate.through() != THROUGH.get()
+        || candidate.tail_len() != 1
     {
         return None;
     }
@@ -112,7 +122,13 @@ fn retained(
             .ok()?
             .block_ref::<Sha256>();
     }
-    (candidate.frozen()[0] == tip).then_some(OutputIndex::new(BASE.get()))
+    let payment = replay.get(&U64::new(THROUGH.get()))?;
+    if payment.height.get() != THROUGH.get() || candidate.frozen()[0] != tip {
+        return None;
+    }
+    let digest = Sha256::hash(&[&payment.amount.to_be_bytes()]);
+    committee::payment(candidate, old.genesis().lqc(), digest)?;
+    Some(OutputIndex::new(BASE.get()))
 }
 
 async fn certify_tip(
@@ -214,221 +230,329 @@ async fn certify_tip(
     proof
 }
 
+// Only public predecessor configuration survives the transfer.
+#[derive(Clone)]
+struct Trusted {
+    old: Protocol<Digest>,
+    verifier: Generic<Ed25519>,
+    next: Committee<Ed25519>,
+}
+
+struct Run<A> {
+    epochs: Epochs<Sha256>,
+    handoff: Handoff<deterministic::Context, Digest>,
+    pinned: Pinned,
+    replay: Replay,
+    parts: Parts,
+    inbox: TestInbox,
+    chain: TestMailbox,
+    _executor: Handle<Result<(), Halt>>,
+    attach: A,
+}
+
+impl Trusted {
+    async fn reopen(
+        &self,
+        context: &deterministic::Context,
+    ) -> Run<impl FnOnce(live::LiveLedger) + use<>> {
+        let pinned = pin(context).await;
+        let replay = replay(context).await;
+        let (closing, witness) =
+            Handoff::<_, Digest>::proofs(context.child("proofs"), PREFIX, OLD, PROOF_LIMIT)
+                .await
+                .unwrap()
+                .unwrap();
+        let mut epochs = Epochs::<Sha256>::default();
+        epochs
+            .register(self.old.clone(), self.verifier.clone())
+            .unwrap();
+        let candidate = epochs
+            .close(closing, &mut test_rng(), &Sequential)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let held = |base: &Total, c: &Candidate<Digest>| retained(&replay, &self.old, base, c);
+        let opening = self
+            .next
+            .config
+            .clone()
+            .open_successor(
+                &vec![None; self.next.codec().chains()],
+                PriorParticipation::fresh(self.next.identities.len()),
+                std::slice::from_ref(&candidate),
+                |c| pinned.holds(c, held),
+            )
+            .unwrap();
+        let (_, verifier) = Ed25519::committee(
+            &mut test_rng(),
+            opening.parameters(),
+            &self.next.network_keys,
+        );
+        epochs.register(opening, verifier).unwrap();
+        let selected = epochs
+            .select(witness, &mut test_rng(), &Sequential)
+            .unwrap();
+        assert_eq!(selected.candidate().id(), candidate.id());
+        let handoff = Handoff::open::<Sha256, _, _>(
+            context.child("boundary"),
+            PREFIX,
+            selected,
+            FROZEN,
+            |_| async { panic!("the predecessor is offline") },
+        )
+        .await
+        .unwrap();
+        let payment = replay.get(&U64::new(THROUGH.get())).unwrap();
+        let digest = Sha256::hash(&[&payment.amount.to_be_bytes()]);
+        let block = committee::payment(&candidate, self.old.genesis().lqc(), digest).unwrap();
+        assert_eq!(
+            handoff.pending(),
+            Some(Boundary::Payment {
+                index: THROUGH,
+                block
+            })
+        );
+
+        let parts = Parts {
+            checkpoint: true,
+            ..Parts::default()
+        };
+        let (executor, inbox, chain) = parts.init_in::<live::LiveLedger>(context, NEXT).await;
+        let (handle, attach) = executor.start_replay();
+        assert!(!pinned.seed(&chain, &handoff, |_, _| Some(FROZEN)).await);
+        assert!(parts.adder.synced.lock().is_empty());
+        assert!(pinned.seed(&chain, &handoff, held).await);
+        Run {
+            epochs,
+            handoff,
+            pinned,
+            replay,
+            parts,
+            inbox,
+            chain,
+            _executor: handle,
+            attach,
+        }
+    }
+}
+
+impl<A> Run<A> {
+    async fn replay(&mut self, context: &deterministic::Context, applied: u64, through: u64) {
+        let adder = &self.parts.adder;
+        until(context, || *adder.resumed.lock() == vec![applied]).await;
+        assert_eq!(
+            *adder.synced.lock(),
+            if applied == 1 { vec![1] } else { vec![] }
+        );
+        let consumer = &self.parts.consumer;
+        // Resend the full retained prefix. Only unapplied inputs reach the consumer.
+        for index in 2..=through {
+            let input = self.replay.get(&U64::new(index)).unwrap();
+            let mut waiters = report(&mut self.inbox, &[(index, input.amount)]);
+            if index > applied {
+                until(context, || consumer.heights().last() == Some(&index)).await;
+                assert_eq!(consumer.block(index).inner().total, index * (index + 1) / 2);
+                consumer.apply(index);
+            }
+            until_acknowledged(context, &mut waiters[0]).await;
+        }
+        assert_eq!(
+            consumer.heights(),
+            (applied + 1..=through).collect::<Vec<_>>()
+        );
+    }
+}
+
 #[test]
 fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
     let runner = deterministic::Runner::new(
         deterministic::Config::default().with_timeout(Some(Duration::from_secs(5))),
     );
-    let ((mut epochs, next, initial), recovery) =
-        runner.start_and_recover(|mut context| async move {
-            let fixture = committee::Fixture::with_prefix(FROZEN.get());
-            let initial = fixture.old.config.genesis().tips()[0];
-            let genesis = Digested::compute(Adder::default().genesis().await, &Sequential).await;
-            let base = child(&genesis, 1);
-            let item = Item {
-                epoch: OLD,
-                height: Height::zero(),
-                digest: base.digest(),
-            };
-            let quorum = N3f1::quorum(fixture.old.identities.len() as u32) as usize;
-            let votes = (0..quorum)
-                .map(|i| Ack::sign(&checkpoint_signer(&fixture.old, i), item.clone()).unwrap())
-                .collect::<Vec<_>>();
-            let verifier = checkpoint_verifier(&fixture.old);
-            let proof =
-                Certificate::from_acks(&verifier, non_empty![@&votes], &Sequential).unwrap();
-            let authority = Authority {
-                epoch: OLD,
-                heights: BASE..=BASE,
-                interval: INTERVAL,
-                verifier,
-            };
-            let offer = (base.inner().clone(), proof.encode());
-            let candidate = &fixture.candidate;
-            let replay = replay(&context).await;
-            let replay = replay
-                .put_sync(
-                    U64::new(2),
-                    Input {
-                        height: Height::new(2),
-                        amount: 2,
-                    },
-                )
+    let (trusted, recovery) = runner.start_and_recover(|mut context| async move {
+        let mut fixture = committee::Fixture::with_payment();
+        let genesis = Digested::compute(Adder::default().genesis().await, &Sequential).await;
+        let base = child(&genesis, 1);
+        let item = Item {
+            epoch: OLD,
+            height: Height::zero(),
+            digest: base.digest(),
+        };
+        let quorum = N3f1::quorum(fixture.old.identities.len() as u32) as usize;
+        let votes = (0..quorum)
+            .map(|i| Ack::sign(&checkpoint_signer(&fixture.old, i), item.clone()).unwrap())
+            .collect::<Vec<_>>();
+        let verifier = checkpoint_verifier(&fixture.old);
+        let proof = Certificate::from_acks(&verifier, non_empty![@&votes], &Sequential).unwrap();
+        let authority = Authority {
+            epoch: OLD,
+            heights: BASE..=BASE,
+            interval: INTERVAL,
+            verifier,
+        };
+        let offer = (base.inner().clone(), proof.encode());
+        let inputs = (2..=THROUGH.get())
+            .map(|amount| Input {
+                height: Height::new(amount),
+                amount,
+            })
+            .collect();
+        let (offer, closing, mut inputs) = transfer::acquire(
+            &mut context,
+            &fixture.old,
+            &fixture.next,
+            offer,
+            fixture.candidate.proof().clone(),
+            inputs,
+        )
+        .await;
+        // Use only the received proof and the predecessor's public configuration.
+        fixture.candidate = fixture
+            .registry()
+            .close(closing, &mut context, &Sequential)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let candidate = &fixture.candidate;
+        let old = &fixture.old.config;
+        let payment = inputs.pop().unwrap();
+        let mut replay = replay(&context).await;
+        for input in inputs {
+            replay = replay
+                .put_sync(U64::new(input.height.get()), input)
                 .await
                 .unwrap();
-            let pinned = pin(&context).await;
-            let pinned = pinned
-                .certified(
-                    candidate,
-                    offer.clone(),
-                    |base, c| retained(&replay, initial, base, c),
-                    &authority,
-                    &mut context,
-                    &Sequential,
-                )
-                .await
-                .unwrap();
-            assert!(pinned.get().is_none());
-            assert!(matches!(
-                fixture
-                    .open(|c| pinned.holds(c, |base, c| { retained(&replay, initial, base, c) })),
-                Err(Error::Missing)
-            ));
-
-            let replay = replay
-                .put_sync(
-                    U64::new(3),
-                    Input {
-                        height: Height::new(3),
-                        amount: 3,
-                    },
-                )
-                .await
-                .unwrap();
-            let pinned = pinned
-                .certified(
-                    candidate,
-                    offer,
-                    |base, c| retained(&replay, initial, base, c),
-                    &authority,
-                    &mut context,
-                    &Sequential,
-                )
-                .await
-                .unwrap();
-            let (_, selected) = fixture
-                .open(|c| pinned.holds(c, |base, c| retained(&replay, initial, base, c)))
-                .unwrap();
-            let handoff = Handoff::open::<Sha256, _, _>(
-                context.child("boundary"),
-                PREFIX,
-                selected,
-                FROZEN,
-                |_| async { unreachable!() },
+        }
+        let pinned = pin(&context).await;
+        let pinned = pinned
+            .certified(
+                candidate,
+                offer.clone(),
+                |base, c| retained(&replay, old, base, c),
+                &authority,
+                &mut context,
+                &Sequential,
             )
             .await
             .unwrap();
-            assert!(matches!(
-                handoff.pending(),
-                Some(Boundary::End {
-                    through: FROZEN,
-                    ..
-                })
-            ));
-            (fixture.registry(), fixture.next, initial)
-        });
+        assert!(pinned.get().is_none());
+        assert!(matches!(
+            fixture.open(|c| pinned.holds(c, |base, c| { retained(&replay, old, base, c) })),
+            Err(Error::Missing)
+        ));
+
+        let replay = replay
+            .put_sync(U64::new(THROUGH.get()), payment)
+            .await
+            .unwrap();
+        let pinned = pinned
+            .certified(
+                candidate,
+                offer,
+                |base, c| retained(&replay, old, base, c),
+                &authority,
+                &mut context,
+                &Sequential,
+            )
+            .await
+            .unwrap();
+        let (_, selected) = fixture
+            .open(|c| pinned.holds(c, |base, c| retained(&replay, old, base, c)))
+            .unwrap();
+        let handoff = Handoff::open::<Sha256, _, _>(
+            context.child("boundary"),
+            PREFIX,
+            selected,
+            FROZEN,
+            |_| async { unreachable!() },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            handoff.pending(),
+            Some(Boundary::Payment { index: THROUGH, .. })
+        ));
+        Trusted {
+            old: fixture.old.config,
+            verifier: fixture.old.verifier,
+            next: fixture.next,
+        }
+    });
+
+    // Crash once inside the frozen prefix and once after applying the payment
+    // but before recording its handoff acknowledgement.
+    let mut recovery = recovery;
+    for (applied, stop) in [(1, 2), (2, 4)] {
+        let restart = trusted.clone();
+        let (_, recovered) =
+            deterministic::Runner::from(recovery).start_and_recover(|context| async move {
+                let mut run = restart.reopen(&context).await;
+                run.replay(&context, applied, stop).await;
+                assert!(matches!(
+                    run.handoff.pending(),
+                    Some(Boundary::Payment { index: THROUGH, .. })
+                ));
+                assert!(matches!(
+                    run.epochs.activate(NEXT, &run.handoff),
+                    Err(Error::Missing)
+                ));
+            });
+        recovery = recovered;
+    }
 
     let ((verifier, expected, bounds), recovery) = deterministic::Runner::from(recovery)
         .start_and_recover(|mut context| async move {
-            let pinned = pin(&context).await;
-            let replay = replay(&context).await;
-            let (closing, witness) =
-                Handoff::<_, Digest>::proofs(context.child("proofs"), PREFIX, OLD, PROOF_LIMIT)
-                    .await
-                    .unwrap()
-                    .unwrap();
-            let candidate = epochs
-                .close(closing, &mut test_rng(), &Sequential)
-                .unwrap()
-                .finish()
-                .unwrap();
-            let opening = next
-                .config
-                .clone()
-                .open_successor(
-                    &vec![None; next.codec().chains()],
-                    PriorParticipation::fresh(next.identities.len()),
-                    std::slice::from_ref(&candidate),
-                    |c| pinned.holds(c, |base, c| retained(&replay, initial, base, c)),
-                )
-                .unwrap();
-            let (_, verifier) =
-                Ed25519::committee(&mut test_rng(), opening.parameters(), &next.network_keys);
-            epochs.register(opening, verifier).unwrap();
-            let selected = epochs
-                .select(witness, &mut test_rng(), &Sequential)
-                .unwrap();
-            assert_eq!(selected.candidate().id(), candidate.id());
-
-            let parts = Parts {
-                checkpoint: true,
-                ..Parts::default()
-            };
-            let (executor, mut inbox, chain) = parts.init_in(&context, NEXT).await;
-            let (_executor, attach) = executor.start_replay();
-            let opening = selected.checkpoint().clone();
-            let off_cadence =
-                TestCheckpoints::successor(chain.clone(), NZU64!(3), &opening).unwrap();
-            assert_eq!(off_cadence.first(), Height::new(1));
-            assert_eq!(off_cadence.height(Height::new(1)), Some(Height::new(5)));
+            let mut run = trusted.reopen(&context).await;
+            run.replay(&context, 4, 4).await;
+            let Run {
+                mut epochs,
+                handoff,
+                pinned,
+                parts,
+                inbox,
+                chain,
+                attach,
+                ..
+            } = run;
+            let opening = handoff.selected().checkpoint().clone();
+            let aligned = TestCheckpoints::successor(chain.clone(), NZU64!(5), &opening).unwrap();
+            assert_eq!(aligned.first(), Height::new(1));
+            assert_eq!(aligned.height(Height::new(1)), Some(Height::new(9)));
             let checkpoints =
                 TestCheckpoints::successor(chain.clone(), INTERVAL, &opening).unwrap();
             assert_eq!(checkpoints.first(), Height::new(2));
-            let handoff = Handoff::open::<Sha256, _, _>(
-                context.child("boundary"),
-                PREFIX,
-                selected,
-                FROZEN,
-                |_| async { unreachable!() },
-            )
-            .await
-            .unwrap();
-            assert!(!pinned.seed(&chain, &handoff, |_, _| Some(FROZEN)).await);
-            assert!(parts.adder.synced.lock().is_empty());
-            assert!(
-                pinned
-                    .seed(&chain, &handoff, |base, c| retained(
-                        &replay, initial, base, c
-                    ))
-                    .await
-            );
-            until(&context, || *parts.adder.resumed.lock() == vec![1]).await;
-            assert_eq!(*parts.adder.synced.lock(), vec![1]);
             assert!(checkpoints.latest().is_none());
-
-            let inputs = [2, 3].map(|index| {
-                let input = replay.get(&U64::new(index)).unwrap();
-                (input.height.get(), input.amount)
-            });
-            let mut waiters = report(&mut inbox, &inputs);
-            until(&context, || parts.consumer.heights() == vec![2, 3]).await;
-            assert_eq!(parts.consumer.totals(), vec![3, 6]);
-            for (height, waiter) in (2..=3).zip(&mut waiters) {
-                parts.consumer.apply(height);
-                until_acknowledged(&context, waiter).await;
-            }
+            let payment = handoff.pending().unwrap();
+            let handoff = handoff.acknowledge(payment).await.unwrap();
             let end = handoff.pending().unwrap();
             assert_eq!(
                 end,
                 Boundary::End {
                     epoch: OLD,
-                    through: FROZEN,
-                    proof: candidate.id()
+                    through: THROUGH,
+                    proof: handoff.selected().candidate().id()
                 }
             );
             let handoff = handoff.acknowledge(end).await.unwrap();
             let active = epochs.activate(NEXT, &handoff).unwrap();
-            assert_eq!(active.start_index(), FROZEN.get());
-            attach(parts.marshal.clone());
-
-            let mut waiters = report(&mut inbox, &[(4, 4), (5, 5)]);
-            until(&context, || parts.consumer.heights() == vec![2, 3, 4, 5]).await;
-            assert_eq!(parts.consumer.totals(), vec![3, 6, 10, 15]);
-            for (height, waiter) in (4..=5).zip(&mut waiters) {
-                parts.consumer.apply(height);
-                until_acknowledged(&context, waiter).await;
-            }
+            assert_eq!(active.start_index(), THROUGH.get());
+            let next = &trusted.next;
+            let ledger =
+                live::start(&context, next, &active, handoff.selected().witness(), inbox).await;
+            attach(ledger.clone());
+            until(&context, || parts.consumer.heights() == vec![5]).await;
+            assert_eq!(parts.consumer.totals(), vec![15]);
+            parts.consumer.apply(5);
+            ledger.wait_acknowledged(OutputIndex::new(5)).await;
             let proof = certify_tip(
                 &mut context,
                 &checkpoints,
-                &next,
+                next,
                 parts.consumer.block(5).digest(),
             )
             .await;
             let tip = OutputIndex::new(5);
             chain.prune(tip).await.unwrap();
-            until(&context, || !parts.marshal.pruned.lock().is_empty()).await;
-            assert_eq!(*parts.marshal.pruned.lock(), vec![tip]);
+            ledger.wait_pruned(tip).await;
             let bounds = EpochConfig::for_parameters::<PublicKey>(active.parameters());
             let _history = history(&context, bounds)
                 .await
@@ -436,7 +560,7 @@ fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
                 .await
                 .unwrap();
             pinned.destroy().await.unwrap();
-            (checkpoint_verifier(&next), proof, bounds)
+            (checkpoint_verifier(next), proof, bounds)
         });
 
     deterministic::Runner::from(recovery).start(|mut context| async move {
@@ -444,7 +568,7 @@ fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
             checkpoint: true,
             ..Parts::default()
         };
-        let (executor, _inbox, chain) = parts.init_in(&context, NEXT).await;
+        let (executor, _inbox, chain) = parts.init_in::<Marshal>(&context, NEXT).await;
         let _executor = executor.start(parts.marshal.clone());
         let history = history(&context, bounds).await;
         let opening = history.get(&U64::new(NEXT.get())).unwrap();
@@ -487,7 +611,7 @@ fn a_genesis_pin_requires_the_same_local_genesis() {
         .await
         .unwrap();
         let parts = Parts::default();
-        let (executor, _inbox, chain) = parts.init_in(&context, NEXT).await;
+        let (executor, _inbox, chain) = parts.init_in::<Marshal>(&context, NEXT).await;
         let (_executor, _attach) = executor.start_replay();
         assert!(pinned.seed(&chain, &handoff, held).await);
         let other = Pin::open(context.child("other"), "other".into(), OLD, (), PROOF_LIMIT)

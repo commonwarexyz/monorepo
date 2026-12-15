@@ -7,17 +7,21 @@ use commonware_consensus::{
         marshal::epochs::Epochs,
         mocks::{Committee, Ed25519, Fixture as _},
         types::{
-            Anchor, BlockRef, CertificateId, ChainProposal, ClosingReport, DigestedLeader,
-            Extension, LeaderBlock, Lqc, PathLimits, Position, TipRecord, TransactionBlockHeader,
-            ViewMessage, Vote, VoteBody, genesis_history,
+            Anchor, BlockRef, CertificateId, ChainId, ChainProposal, ClosingReport, Context,
+            DigestedLeader, Extension, LeaderBlock, Lqc, PathLimits, PaymentReport, Position,
+            ReportBase, TipRecord, TransactionBlockHeader, ViewMessage, Vote, VoteBody,
+            genesis_history,
         },
     },
-    types::{Height, Round, View},
+    types::{Epoch, Height, Round, View},
 };
 use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as D};
 use commonware_parallel::Sequential;
 use commonware_utils::test_rng;
 use std::{num::NonZeroU64, sync::Arc};
+
+const PAYMENT_CHAIN: ChainId = ChainId::new(1);
+const PAYMENT_INPUT: u32 = 4;
 
 pub(crate) struct Fixture {
     pub(crate) old: Committee<Ed25519>,
@@ -27,13 +31,16 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) fn new() -> Self {
-        Self::with_prefix(0)
+        Self::with_candidate(0, false)
     }
 
-    pub(crate) fn with_prefix(count: u64) -> Self {
-        let count = u32::try_from(count).unwrap();
-        let old = committee(7, count.max(2), if count == 0 { 1 } else { 2 });
-        let next = committee(8, 2, if count == 0 { 1 } else { 3 });
+    pub(crate) fn with_payment() -> Self {
+        Self::with_candidate(PAYMENT_INPUT - 1, true)
+    }
+
+    fn with_candidate(count: u32, payment: bool) -> Self {
+        let old = committee(7, count.max(2), if count == 0 { 1 } else { 2 }, payment);
+        let next = committee(8, 2, if count == 0 { 1 } else { 3 }, false);
         assert!(
             old.identities
                 .iter()
@@ -44,8 +51,8 @@ impl Fixture {
         } else {
             close_prefix(&old, count)
         };
-        assert_eq!(candidate.through(), u64::from(count));
-        assert_eq!(candidate.tail_len(), 0);
+        assert_eq!(candidate.through(), u64::from(count) + u64::from(payment));
+        assert_eq!(candidate.tail_len(), u64::from(payment));
         Self {
             old,
             next,
@@ -91,6 +98,32 @@ impl Fixture {
         };
         Ok((next, selected))
     }
+}
+
+/// Returns the selected payment block if its header commits to the expected body.
+pub(crate) fn payment(
+    candidate: &Candidate<D>,
+    reference: CertificateId<D>,
+    expected: D,
+) -> Option<BlockRef<D>> {
+    if candidate.through() != u64::from(PAYMENT_INPUT) || candidate.tail_len() != 1 {
+        return None;
+    }
+    let range = candidate.tail_ranges().next()?;
+    let header = payment_header(candidate.epoch(), range.floor(), reference, expected);
+    (range.tip() == header.block_ref::<Sha256>()).then_some(range.tip())
+}
+
+fn payment_header(
+    epoch: Epoch,
+    base: BlockRef<D>,
+    reference: CertificateId<D>,
+    payload: D,
+) -> TransactionBlockHeader<D> {
+    Context::new(epoch, PAYMENT_CHAIN, Height::new(1), base.digest())
+        .unwrap()
+        .payment(reference)
+        .header(payload)
 }
 
 fn open_live(
@@ -149,7 +182,7 @@ fn first_view(
         let mut payloads = Vec::new();
         if anchor.chain().index() == 0 {
             for height in 1..=u64::from(count) {
-                let payload = Sha256::hash(&[&height.to_be_bytes()]);
+                let payload = input_digest(height);
                 *tip = TransactionBlockHeader::new(
                     genesis.epoch(),
                     anchor.chain(),
@@ -200,6 +233,10 @@ fn first_view(
     (leader, votes, TipRecord::at_tips(history, tips).unwrap())
 }
 
+fn input_digest(amount: u64) -> D {
+    Sha256::hash(&[&amount.to_be_bytes()])
+}
+
 fn close_prefix(committee: &Committee<Ed25519>, count: u32) -> Arc<Candidate<D>> {
     let (leader, votes, frozen) = first_view(committee, None, count);
     let messages = votes.into_iter().map(ViewMessage::Vote).collect::<Vec<_>>();
@@ -207,14 +244,40 @@ fn close_prefix(committee: &Committee<Ed25519>, count: u32) -> Arc<Candidate<D>>
         .verifier
         .assemble_vqc::<_, Sha256, _>(&mut test_rng(), leader, &messages, &Sequential)
         .unwrap();
-    let proof = closing_at(committee, View::new(2), parent.id::<Sha256>(), None, frozen);
+    let reports = if committee.config.payment_chain(PAYMENT_CHAIN) {
+        let genesis = committee.config.genesis();
+        let base = frozen.tips()[PAYMENT_CHAIN.index()];
+        let header = payment_header(
+            genesis.epoch(),
+            base,
+            genesis.lqc(),
+            input_digest(u64::from(PAYMENT_INPUT)),
+        );
+        vec![PaymentReport::new(ReportBase::Inherited(base), vec![header], 1).unwrap()]
+    } else {
+        Vec::new()
+    };
+    let proof = closing_at(
+        committee,
+        View::new(2),
+        parent.id::<Sha256>(),
+        None,
+        frozen,
+        ClosingReport::new(reports),
+    );
     verify_candidate(committee, &proof)
 }
 
-fn committee(epoch: u64, depth: u32, closing_view: u64) -> Committee<Ed25519> {
-    let mut committee = Committee::builder(epoch, 6)
-        .limits(PathLimits::new(depth, 1))
-        .build();
+fn committee(epoch: u64, depth: u32, closing_view: u64, payment: bool) -> Committee<Ed25519> {
+    const PARTICIPANTS: u32 = 6;
+    let limits = PathLimits::new(depth, 1);
+    let mut builder = Committee::builder(epoch, PARTICIPANTS).limits(limits);
+    if payment {
+        let mut chain_limits = vec![limits; PARTICIPANTS as usize];
+        chain_limits[PAYMENT_CHAIN.index()] = PathLimits::new(0, 0);
+        builder = builder.payments(true).chain_limits(chain_limits);
+    }
+    let mut committee = builder.build();
     let parameters = committee
         .config
         .parameters()
@@ -249,6 +312,7 @@ fn closing(
         genesis.vqc(),
         predecessor,
         TipRecord::at_tips(genesis_history::<Sha256>(genesis), tips).unwrap(),
+        ClosingReport::new(Vec::new()),
     )
 }
 
@@ -258,6 +322,7 @@ fn closing_at(
     parent: CertificateId<D>,
     predecessor: Option<CertificateId<D>>,
     frozen: TipRecord<D>,
+    report: ClosingReport<Ed25519, D>,
 ) -> Lqc<Ed25519, D> {
     let codec = committee.codec();
     let leader = LeaderBlock::closing::<Sha256>(
@@ -268,13 +333,13 @@ fn closing_at(
         codec,
     )
     .unwrap();
-    // The public vote constructor omits closing reports. Decode a vote with an empty report.
+    // The public vote constructor omits closing reports.
     let encoded = (
         leader.round(),
         leader.digest::<Sha256>(),
         vec![Position::new(0); codec.chains()],
         vec![Extension::<D>::empty(); codec.chains()],
-        ClosingReport::<Ed25519, D>::new(vec![]).encode(),
+        report.encode(),
     )
         .encode();
     let body = VoteBody::<D>::decode_cfg(encoded, &codec).unwrap();
