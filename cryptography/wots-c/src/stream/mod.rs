@@ -1,13 +1,12 @@
 //! Authenticate an ordered stream with WOTS+C signatures.
 //!
-//! [WotsCStream] authenticates each peer with a stateless identity signature during the
-//! handshake. Each direction then uses a fresh chain of [WOTS+C signatures](crate::ChainedSignature)
-//! to authenticate records in order and reject replays. Payloads travel in cleartext.
-//! The peers exchange no shared secret.
+//! [WotsCStream] uses identity signatures to authenticate both peers in the handshake. Each
+//! direction then uses a fresh chain of [WOTS+C signatures](crate::ChainedSignature) to
+//! authenticate records in order and reject replays. The peers exchange no shared secret. Payloads
+//! travel in cleartext.
 //!
-//! [BroadcastSender] signs once and shares the same buffer with any number of [BroadcastReceiver]
-//! peers. Callers must authenticate the initial anchor, use a fresh `(seed, label)` for every
-//! chain, including after a restart, and deliver records in order without gaps.
+//! [BroadcastSender] signs one frame for all [BroadcastReceiver] peers. Each receiver needs an
+//! authenticated starting point and every frame in order. Start a fresh chain after a restart.
 //!
 //! The defaults are `WotsCBlake3W256Balanced` for streams and `WotsCBlake3W256` for broadcast.
 //! Both add 276 signature bytes per record. `WotsCBlake3W16` uses smaller key tables.
@@ -41,8 +40,9 @@
 //! Ack     no further packets                         K_0_D on the full summary
 //! ```
 //!
-//! Each parenthesized offer is one fixed-width packet in wire order. Signatures stay outside
-//! the transcript. A separate session fork supplies the identifier for both record directions.
+//! Each parenthesized offer is one fixed-width packet in wire order. Signatures stay outside the
+//! transcript. A separate session fork supplies the identifier for both record directions. `Ack`
+//! spends dialer counter 0, so data starts at counter 1 from the dialer and 0 from the listener.
 //!
 //! A valid `Syn` can be replayed within [Config::synchrony_bound] (60 seconds by default).
 //! For each admitted copy the listener verifies the signature, generates two WOTS+C keys
@@ -76,18 +76,21 @@
 //! +--------------------+------------+-----------+--------------------+--------------+
 //! ```
 //!
-//! `ChainedSignature<V>` signs the entire record body. [`commonware_stream::Sender::send`] emits a
-//! single-message record without copying single-chunk payloads. [`commonware_stream::Sender::send_many`]
-//! greedily packs consecutive queued messages into one signed record while the encoded body
-//! fits within the peer's single-record bound (`min(local_max, peer_max)`), never splitting a
-//! message across frames and never waiting for additional messages.
+//! `ChainedSignature<V>` authenticates the entire record body. [`commonware_stream::Sender::send`]
+//! sends a single message and can forward a single-chunk payload without copying it.
 //!
-//! Inbound frame lengths are checked against the receiver's single-record bound
-//! (`ChainedSignature::<V>::SIZE + varint(max_message_size) + max_message_size`) before reading
-//! the body. Preflight [`Error::SendTooLarge`] rejections leave the sender usable. Any terminal
-//! authentication, framing, counter exhaustion, transport error, or dropped pending record
-//! operation poisons the half so later receives and non-empty sends fail with
-//! [`Error::StreamClosed`] (an empty `send_many` remains a no-op).
+//! [`commonware_stream::Sender::send_many`] packs consecutive messages without splitting them or
+//! waiting for more. A packed body may occupy as many bytes as one length-prefixed message at the
+//! smaller of the two limits. Each message is checked against the local limit before signing. A
+//! message that exceeds only the peer's limit travels alone and the peer rejects it.
+//!
+//! The receiver checks the frame length before reading the body. Its limit is the signature size
+//! plus the encoded size of one maximum-length message, including the length prefix. It
+//! authenticates and validates the whole body before returning the first message.
+//!
+//! A local [`Error::SendTooLarge`] leaves the sender usable. A framing, authentication, counter or
+//! transport error closes the affected half, as does dropping a pending send or receive. Later
+//! operations on that half return [`Error::StreamClosed`]. An empty `send_many` remains a no-op.
 
 mod broadcast;
 #[cfg(test)]

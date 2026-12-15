@@ -29,26 +29,20 @@ impl From<WotsError> for BroadcastError {
     }
 }
 
-/// Zero-copy 1-to-many WOTS+C broadcast sender.
+/// Signs a frame once for all receivers. Clones of the signed [`IoBuf`] share its storage.
 ///
-/// Because WOTS+C authentication uses no per-peer shared secret, a single signed frame can be
-/// produced once as an [`IoBuf`] and cloned zero-copy to an arbitrary number of peers.
-///
-/// Each chain must use a fresh secret `(seed, label)` pair that is never reused across
-/// processes or restarts: signing two different frames at the same counter reveals WOTS+C
-/// chain nodes and enables forgery. Callers must distribute the initial anchor
-/// `(label, counter, public_key)` over an authenticated channel and deliver frames in gap-free
-/// order to receivers.
+/// Distribute the public `(label, counter, public_key)` over an authenticated channel. Each
+/// receiver needs the frames in order without gaps.
 pub struct BroadcastSender<V: Variant = WotsCBlake3W256> {
     namespace: Vec<u8>,
     chain: ChainSigner<V>,
 }
 
 impl<V: Variant> BroadcastSender<V> {
-    /// Creates a new broadcast chain at counter `0` with `K_0` and `K_1` precomputed.
+    /// Starts at counter zero with `K_0` and `K_1` prepared.
     ///
-    /// `seed` must be fresh cryptographic randomness unique to this chain instance (never
-    /// reused after a crash or restart).
+    /// Generate a fresh secret `seed` and label for every chain, including after a restart. Reusing
+    /// the pair can expose different nodes of the same one-time key and enable forgery.
     pub fn new(namespace: &[u8], seed: [u8; SEED_LEN], label: Label) -> Self {
         let seed = Zeroizing::new(seed);
         Self {
@@ -57,11 +51,8 @@ impl<V: Variant> BroadcastSender<V> {
         }
     }
 
-    /// Returns the current public key `K_c`.
-    ///
-    /// Distribute `(label, public_key)` to [`BroadcastReceiver::new`] at counter `0`, or
-    /// `(label, counter, public_key)` to [`BroadcastReceiver::from_counter`] for mid-chain
-    /// onboarding.
+    /// Returns the public key for the current counter. Use [`BroadcastReceiver::new`] at counter
+    /// zero or [`BroadcastReceiver::from_counter`] to join a chain in progress.
     pub fn public_key(&self) -> PublicKey<V> {
         self.chain.public_key()
     }
@@ -76,8 +67,8 @@ impl<V: Variant> BroadcastSender<V> {
         self.chain.counter()
     }
 
-    /// Signs `payload` once and returns a shared [`IoBuf`] containing
-    /// `ChainedSignature<V> || payload`, ready for zero-copy fan-out via `IoBuf::clone()`.
+    /// Copies `payload` into a shared [`IoBuf`] after its chained signature. Each receiver can use
+    /// a clone of that buffer.
     pub fn sign(&mut self, payload: &[u8]) -> Result<IoBuf, BroadcastError> {
         let sig = self.chain.sign(&self.namespace, payload)?;
         let mut buf = IoBufMut::with_capacity(ChainedSignature::<V>::SIZE + payload.len());
@@ -87,12 +78,10 @@ impl<V: Variant> BroadcastSender<V> {
     }
 }
 
-/// Receiver for a [`BroadcastSender`] chain.
+/// Authenticates frames from a [`BroadcastSender`] in counter order.
 ///
-/// Authenticates frames strictly in counter order from its anchored `(label, counter, key)`.
-/// Dropped or reordered frames fail with [`BroadcastError::InvalidSignature`] until the missing
-/// counter arrives or the receiver re-anchors via [`Self::from_counter`] from an authenticated
-/// checkpoint.
+/// A later frame fails with [`BroadcastError::InvalidSignature`] until the missing frames arrive.
+/// To skip a gap, start from an authenticated checkpoint with [`Self::from_counter`].
 #[derive(Clone, Debug)]
 pub struct BroadcastReceiver<V: Variant = WotsCBlake3W256> {
     namespace: Vec<u8>,
@@ -105,8 +94,7 @@ impl<V: Variant> BroadcastReceiver<V> {
         Self::from_counter(namespace, label, 0, initial_pk)
     }
 
-    /// Creates a receiver anchored at the sender's `(label, counter, expected_pk)` for mid-chain
-    /// onboarding.
+    /// Joins a chain at an authenticated `(label, counter, expected_pk)` checkpoint.
     pub fn from_counter(
         namespace: &[u8],
         label: Label,
@@ -124,15 +112,19 @@ impl<V: Variant> BroadcastReceiver<V> {
         self.verifier.counter()
     }
 
-    /// Authenticates `frame` (`ChainedSignature<V> || payload`), advancing the chain state only
-    /// on success and returning the authenticated payload slice as a zero-copy [`IoBuf`].
+    /// Returns the authenticated payload as a slice of the input [`IoBuf`]. Only a valid frame
+    /// advances the chain.
     pub fn open(&mut self, frame: IoBuf) -> Result<IoBuf, BroadcastError> {
         let sig_len = ChainedSignature::<V>::SIZE;
+
+        // A complete signature must precede the payload, even when the payload is empty.
         if frame.len() < sig_len {
             return Err(BroadcastError::Truncated);
         }
         let sig = ChainedSignature::<V>::decode(Copying(&frame.as_ref()[..sig_len]))
             .map_err(|_| BroadcastError::Truncated)?;
+
+        // Advance the expected key only after authenticating the payload.
         let payload = &frame.as_ref()[sig_len..];
         if !self.verifier.verify(&self.namespace, payload, &sig) {
             return Err(BroadcastError::InvalidSignature);
@@ -152,12 +144,14 @@ mod tests {
         let label = [0x55u8; 16];
         let ns = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_BROADCAST_TEST";
 
+        // Give every receiver the same trusted starting key.
         let mut sender: BroadcastSender = BroadcastSender::new(ns, seed, label);
         let anchor = sender.public_key();
         let mut receivers: Vec<BroadcastReceiver> = (0..16)
             .map(|_| BroadcastReceiver::new(ns, label, anchor.clone()))
             .collect();
 
+        // All receivers can authenticate clones of one signed frame.
         for i in 0..5u64 {
             let payload = format!("block-payload-{i}").into_bytes();
             let frame = sender.sign(&payload).unwrap();
@@ -168,7 +162,7 @@ mod tests {
             }
         }
 
-        // Tampered payload fails and does not advance receiver state.
+        // Tampering must leave the receiver at the same counter.
         let frame = sender.sign(b"authentic").unwrap();
         let mut bad = frame.as_ref().to_vec();
         let last = bad.len() - 1;
@@ -179,7 +173,7 @@ mod tests {
         );
         assert_eq!(receivers[0].counter(), 5);
 
-        // Authentic frame still verifies at counter 5.
+        // The genuine frame still verifies at counter 5.
         let opened = receivers[0].open(frame).unwrap();
         assert_eq!(opened.as_ref(), b"authentic");
     }
@@ -202,6 +196,7 @@ mod tests {
         let ns = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_BROADCAST_LATE";
         let mut sender = BroadcastSender::<WotsCBlake3W16>::new(ns, [0x77; SEED_LEN], [0x88; 16]);
 
+        // Advance past two frames before the new receiver joins.
         let early_frame = sender.sign(b"before-join-0").unwrap();
         let _ = sender.sign(b"before-join-1").unwrap();
         assert_eq!(sender.counter(), 2);
@@ -221,6 +216,7 @@ mod tests {
         );
         assert_eq!(late.counter(), 2);
 
+        // The receiver can follow the chain from its authenticated checkpoint.
         let f2 = sender.sign(b"after-join-2").unwrap();
         let f3 = sender.sign(b"after-join-3").unwrap();
         assert_eq!(late.open(f2).unwrap().as_ref(), b"after-join-2");

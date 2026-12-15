@@ -26,12 +26,25 @@ use std::{io::Cursor, marker::PhantomData, time::Duration};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+/// Separates this handshake from other protocols using the same identity.
 const PROTOCOL: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM";
+
+/// Transcript fork signed by the dialer.
 const SYN_LABEL: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_SYN";
+
+/// Transcript fork signed by the listener.
 const SYN_ACK_LABEL: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_SYNACK";
+
+/// Signing namespace for the dialer's proof under its first one-time key.
 const HANDSHAKE_ACK_NS: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_ACK";
+
+/// Transcript fork that derives the session identifier.
 const SESSION_ID_DOMAIN: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_SESSION";
+
+/// Prefix for records from the dialer to the listener.
 const DIR_D2L_PREFIX: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_D2L";
+
+/// Prefix for records from the listener to the dialer.
 const DIR_L2D_PREFIX: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_L2D";
 
 fn validate_frame_len(len: usize, max_message_size: u32) -> Result<u32, Error> {
@@ -52,10 +65,7 @@ fn entry_size(msg_len: u32) -> usize {
     UInt(msg_len).encode_size() + msg_len as usize
 }
 
-/// Maximum record body size accepted for a configured `max_message_size`.
-///
-/// A single message of `max_message_size` always fits in one record, and any packed batch of
-/// smaller messages whose encoded entries total at most this bound shares the same frame limit.
+/// Bounds the encoded body of any record by one maximum-size message with its length prefix.
 fn max_body_size(max_message_size: u32) -> usize {
     entry_size(max_message_size)
 }
@@ -69,6 +79,8 @@ fn encode_u32_varint(v: u32) -> ([u8; MAX_U32_VARINT_SIZE], usize) {
     (buf, len)
 }
 
+/// Identifies the hash family and chain parameters in the transcript. Multi-byte fields use
+/// little-endian encoding.
 const fn suite_id<V: Variant>() -> [u8; 9] {
     assert!(V::N <= u8::MAX as usize);
     assert!(V::W <= u16::MAX as usize);
@@ -91,7 +103,7 @@ const fn suite_id<V: Variant>() -> [u8; 9] {
 /// Configuration for a [`WotsCStream`] upgrader.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Maximum allowed clock skew between dialer and listener handshake timestamps.
+    /// Largest absolute difference between an offer's timestamp and the local receive time.
     pub synchrony_bound: Duration,
 }
 
@@ -154,7 +166,7 @@ impl From<WotsError> for Error {
     }
 }
 
-/// A peer advertises its receive limit and anchors a fresh signing chain.
+/// A peer's receive limit and the starting key for its outgoing records.
 struct Offer<V: Variant> {
     timestamp_ms: u64,
     max_message_size: u32,
@@ -174,7 +186,7 @@ impl<V: Variant> Offer<V> {
         context.fill_bytes(&mut *seed);
         let chain = ChainSigner::new(*seed, label);
 
-        // Timestamp the offer after preparing the chain.
+        // Exclude key preparation time from the age of the offer.
         let offer = Self {
             timestamp_ms: context.current().epoch_millis(),
             max_message_size,
@@ -197,6 +209,7 @@ impl<V: Variant> Offer<V> {
         dialer: &P,
         listener: &P,
     ) -> Transcript {
+        // Bind the locally selected suite even when two profiles have the same wire size.
         let suite = const { suite_id::<V>() };
         let mut transcript = handshake::start_transcript(namespace, PROTOCOL, suite.as_slice());
         handshake::commit_syn(
@@ -305,8 +318,8 @@ fn derive_direction_namespaces(transcript: &Transcript) -> (Vec<u8>, Vec<u8>) {
     )
 }
 
-/// [`Upgrader`] that authenticates peers with stateless identity signer `S` and upgrades the
-/// connection to a hash-only WOTS+C ordered message stream (no shared secret, no encryption).
+/// An [`Upgrader`] that authenticates peers with identity signatures and protects ordered records
+/// with WOTS+C. Messages travel in cleartext.
 #[derive(Clone)]
 pub struct WotsCStream<S, V = WotsCBlake3W256Balanced> {
     signer: S,
@@ -315,10 +328,9 @@ pub struct WotsCStream<S, V = WotsCBlake3W256Balanced> {
 }
 
 impl<S, V> WotsCStream<S, V> {
-    /// Creates an upgrader with the given identity signer and configuration.
-    ///
-    /// See [Sharing an identity key](crate::stream#sharing-an-identity-key) before using
-    /// the same signer for application messages.
+    /// Creates an upgrader with the given identity and configuration. Read [Sharing an identity
+    /// key](crate::stream#sharing-an-identity-key) before signing application messages with this
+    /// identity.
     pub const fn new(signer: S, config: Config) -> Self {
         Self {
             signer,
@@ -398,6 +410,8 @@ where
         ) {
             return Err(Error::InvalidTimestamp);
         }
+
+        // Verify the listener's fork while keeping the full transcript for Ack.
         handshake::commit_syn_ack(
             &mut transcript,
             synack.offer.timestamp_ms,
@@ -465,13 +479,15 @@ where
             "max_message_size must not exceed WotsCStream::MAX_SIZE"
         );
 
-        // Record arrival before the bouncer runs so its latency cannot expire a fresh Syn.
+        // Read the fixed-size offer before consulting the bouncer.
         let raw_syn = stream
             .recv(Syn::<S::PublicKey, V>::SIZE)
             .await
             .map_err(Error::RecvFailed)?;
         let syn =
             Syn::<S::PublicKey, V>::decode(raw_syn).map_err(|_| Error::InvalidHandshakeFrame)?;
+
+        // Measure freshness at receipt even if admission takes time.
         let syn_received_ms = context.current().epoch_millis();
         if bouncer(syn.pk.clone()).await.pairs.is_empty() {
             return Err(Error::PeerRejected);
@@ -529,13 +545,14 @@ where
     }
 }
 
-/// Encodes and signs a single-message record without copying `payload`.
+/// Signs the length prefix and payload together while keeping their buffers separate.
 fn encode_single_frame<V: Variant>(
     chain: &mut ChainSigner<V>,
     namespace: &[u8],
     payload: IoBuf,
     out: &mut IoBufs,
 ) -> Result<(), Error> {
+    // The message length belongs to the signed body. The outer frame length does not.
     let sig_len = ChainedSignature::<V>::SIZE;
     let (len_buf, len_size) = encode_u32_varint(payload.len() as u32);
     let sig = chain.sign_deferred_parts(namespace, &[&len_buf[..len_size], payload.as_ref()])?;
@@ -557,6 +574,7 @@ fn encode_batch_frame<V: Variant>(
     body_len: usize,
     out: &mut IoBufs,
 ) -> Result<(), Error> {
+    // Reserve the header so each message is copied directly into its final position.
     let sig_len = ChainedSignature::<V>::SIZE;
     let frame_len = (sig_len + body_len) as u32;
     let body_start = UInt(frame_len).encode_size() + sig_len;
@@ -568,6 +586,7 @@ fn encode_batch_frame<V: Variant>(
     }
     debug_assert_eq!(frame.len(), body_start + body_len);
 
+    // Sign the complete body before filling the reserved header.
     let sig = chain.sign_deferred(namespace, &frame.as_ref()[body_start..])?;
     let mut hdr: &mut [u8] = &mut frame.as_mut()[..body_start];
     UInt(frame_len).write(&mut hdr);
@@ -578,12 +597,15 @@ fn encode_batch_frame<V: Variant>(
     Ok(())
 }
 
-/// Validates that a verified record body holds one or more complete `varint(len) || msg` entries
-/// with every message within `max_message_size`.
+/// Checks that the body contains at least one complete entry and every message fits the local
+/// limit.
 fn validate_record_body(bytes: &[u8], max_message_size: u32) -> Result<(), Error> {
+    // An empty message has a length byte. An empty body has no entries.
     if bytes.is_empty() {
         return Err(Error::MalformedRecord);
     }
+
+    // Check every length, including the tail, before releasing any message.
     let mut cursor = Copying(bytes);
     while cursor.has_remaining() {
         let len: u32 = UInt::read(&mut cursor)
@@ -630,6 +652,7 @@ impl<O: Sink, V: Variant> Sender<O, V> {
         max_message_size: u32,
         peer_max_message_size: u32,
     ) -> Self {
+        // Keep a packed record within both receive limits, including the entry length prefixes.
         let pack_limit = if max_message_size < peer_max_message_size {
             max_message_size
         } else {
@@ -649,11 +672,15 @@ impl<O: Sink, V: Variant> StreamSender for Sender<O, V> {
     type Error = Error;
 
     async fn send(&mut self, message: impl Into<IoBufs> + Send) -> Result<(), Self::Error> {
+        // Reject oversized input while the chain is still available for another send.
         if self.chain.is_none() {
             return Err(Error::StreamClosed);
         }
         let bufs = message.into();
         validate_frame_len(bufs.len(), self.max_message_size)?;
+
+        // Keep the chain out of the sender until the write succeeds. Cancellation or failure must
+        // never let a later send reuse a key.
         let Some(mut chain) = self.chain.take() else {
             return Err(Error::StreamClosed);
         };
@@ -665,14 +692,15 @@ impl<O: Sink, V: Variant> StreamSender for Sender<O, V> {
         Ok(())
     }
 
-    /// Sends messages in order, greedily packing consecutive messages into one signed record
-    /// while they fit within the peer's single-record bound without splitting across frames.
+    /// Sends whole messages in order. Each record holds as many consecutive entries as the packing
+    /// limit allows, with at least one message per record.
     async fn send_many<I>(&mut self, messages: I) -> Result<(), Self::Error>
     where
         I: IntoIterator + Send,
         I::Item: Into<IoBufs> + Send,
         I::IntoIter: Send,
     {
+        // An empty batch is a no-op even after the sender has closed.
         let mut iter = messages.into_iter();
         let Some(first) = iter.next() else {
             return Ok(());
@@ -680,6 +708,9 @@ impl<O: Sink, V: Variant> StreamSender for Sender<O, V> {
         if self.chain.is_none() {
             return Err(Error::StreamClosed);
         }
+
+        // Check all local limits before spending any keys. An iterator can advertise an arbitrarily
+        // large lower bound.
         let mut payloads = Vec::with_capacity(iter.size_hint().0.min(64) + 1);
         for msg in std::iter::once(first).chain(iter) {
             let bufs = msg.into();
@@ -687,12 +718,15 @@ impl<O: Sink, V: Variant> StreamSender for Sender<O, V> {
             payloads.push(bufs);
         }
 
+        // Take the chain for the whole batch. Only a successful write restores it.
         let Some(mut chain) = self.chain.take() else {
             return Err(Error::StreamClosed);
         };
         let mut out = IoBufs::default();
         let mut idx = 0;
         while idx < payloads.len() {
+            // Send the first message even if it exceeds the peer's limit. Apply the smaller limit
+            // when adding more messages.
             let mut batch_body = entry_size(payloads[idx].len() as u32);
             let mut end = idx + 1;
             while end < payloads.len() {
@@ -703,6 +737,8 @@ impl<O: Sink, V: Variant> StreamSender for Sender<O, V> {
                 batch_body += next_len;
                 end += 1;
             }
+
+            // Only packed records need a contiguous copy of multiple messages.
             if end - idx == 1 {
                 let payload = std::mem::take(&mut payloads[idx]).coalesce();
                 encode_single_frame(&mut chain, &self.namespace, payload, &mut out)?;
@@ -717,6 +753,8 @@ impl<O: Sink, V: Variant> StreamSender for Sender<O, V> {
             }
             idx = end;
         }
+
+        // Refill the key cache only after the whole batch has been written.
         self.sink.send(out).await.map_err(Error::SendFailed)?;
         chain.prepare_next();
         self.chain = Some(chain);
@@ -758,6 +796,7 @@ impl<I: Stream, V: Variant> StreamReceiver for Receiver<I, V> {
     type Error = Error;
 
     async fn recv(&mut self) -> Result<IoBufs, Self::Error> {
+        // Taking the verifier closes this half if a pending read is cancelled or fails.
         let mut verifier = self.verifier.take().ok_or(Error::StreamClosed)?;
         if !self.pending.is_empty() {
             let msg = pop_pending_message(&mut self.pending);
@@ -768,6 +807,7 @@ impl<I: Stream, V: Variant> StreamReceiver for Receiver<I, V> {
             return Ok(IoBufs::from(msg));
         }
 
+        // Reject oversized records before buffering their bodies.
         let sig_len = ChainedSignature::<V>::SIZE;
         let max_frame_size = self.max_frame_size();
         let frame = recv_frame(&mut self.stream, max_frame_size)
@@ -782,6 +822,7 @@ impl<I: Stream, V: Variant> StreamReceiver for Receiver<I, V> {
             return Err(Error::MalformedRecord);
         }
 
+        // A malformed tail invalidates the whole record, even with a valid signature.
         let sig = ChainedSignature::<V>::decode(Copying(&frame.as_ref()[..sig_len]))
             .map_err(|_| Error::MalformedRecord)?;
         let mut body = frame.slice(sig_len..);
@@ -790,6 +831,7 @@ impl<I: Stream, V: Variant> StreamReceiver for Receiver<I, V> {
         }
         validate_record_body(body.as_ref(), self.max_message_size)?;
 
+        // Return one message and keep only the unread entries.
         let msg = pop_pending_message(&mut body);
         if !body.is_empty() {
             self.pending = body;
@@ -818,6 +860,7 @@ mod tests {
     use futures::join;
     use rand_core::Rng as _;
 
+    /// Connection namespace shared by the test peers.
     const NS: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_TEST";
 
     fn admit(ok: bool) -> Admission<()> {
@@ -917,7 +960,7 @@ mod tests {
 
     #[test]
     fn all_blake3_pq_stream_end_to_end() {
-        // Full hash-only PQ stack: SLH-DSA-B-128s identity + default WOTS+C<Blake3, W256Balanced> stream.
+        // Use BLAKE3 for both the SLH-DSA-128s identity and the WOTS+C record chain.
         let runner = deterministic::Runner::seeded(7);
         runner.start(|mut ctx| async move {
             ctx.sleep(Duration::from_secs(1_000_000)).await;
@@ -997,7 +1040,7 @@ mod tests {
             let l_key = ed25519::PrivateKey::random(&mut ctx);
             let wrong_key = ed25519::PrivateKey::random(&mut ctx);
 
-            // 1. Bouncer rejection
+            // A rejected dialer cannot complete the handshake.
             {
                 let (d_sink, l_stream) = mocks::Channel::init();
                 let (l_sink, d_stream) = mocks::Channel::init();
@@ -1029,7 +1072,7 @@ mod tests {
                 assert!(d_res.is_err());
             }
 
-            // 2. Wrong expected listener key
+            // The dialer expects a different listener key.
             {
                 let (d_sink, l_stream) = mocks::Channel::init();
                 let (l_sink, d_stream) = mocks::Channel::init();
@@ -1061,7 +1104,7 @@ mod tests {
                 assert!(d_res.is_err());
             }
 
-            // 3. Mismatched namespace
+            // Different connection namespaces produce different transcripts.
             {
                 let (d_sink, l_stream) = mocks::Channel::init();
                 let (l_sink, d_stream) = mocks::Channel::init();
@@ -1093,7 +1136,7 @@ mod tests {
                 assert!(d_res.is_err());
             }
 
-            // 4. Clock skew exceeds synchrony_bound
+            // A delayed offer falls outside the listener's timestamp window.
             {
                 let (d_sink, l_stream) = mocks::Channel::init();
                 let (l_sink, d_stream) = mocks::Channel::init();
@@ -1166,6 +1209,7 @@ mod tests {
             let ((), mut d_tx, _d_rx) = d_res.unwrap();
             let (_pk, (), (), _l_tx, mut l_rx) = l_res.unwrap();
 
+            // A local size error must leave the chain usable at the exact limit.
             let oversized = vec![0xAAu8; 65];
             assert!(matches!(
                 d_tx.send(oversized).await,
@@ -1179,6 +1223,7 @@ mod tests {
                 exact.as_slice()
             );
 
+            // A batch can span records when the individual messages fit.
             let big_batch = vec![vec![1u8; 40], vec![2u8; 40], vec![3u8; 40]];
             d_tx.send_many(big_batch.clone()).await.unwrap();
             for expected in big_batch {
@@ -1188,14 +1233,15 @@ mod tests {
                 );
             }
 
-            // Lazy iterator reporting usize::MAX items rejects oversized first item without panic.
+            // An oversized first item must fail before the iterator's size hint can cause a large
+            // allocation.
             assert!(matches!(
                 d_tx.send_many(std::iter::repeat_n([0xAAu8; 65].as_slice(), usize::MAX))
                     .await,
                 Err(Error::SendTooLarge(65))
             ));
 
-            // Multi-chunk oversized batch item fails preflight without poisoning or writing.
+            // Reject the oversized multi-chunk item before sending anything in the batch.
             let multi_chunk_oversized = IoBufs::from(vec![
                 IoBuf::from(vec![0xCCu8; 40]),
                 IoBuf::from(vec![0xDDu8; 40]),
@@ -1211,8 +1257,8 @@ mod tests {
                 b"still-usable"
             );
 
-            // Poisoning a sender makes subsequent non-empty sends fail with StreamClosed even if
-            // oversized, while an empty batch remains a no-op.
+            // After a failed write, the sender rejects even oversized messages as closed. An empty
+            // batch remains a no-op.
             drop(l_rx);
             assert!(matches!(
                 d_tx.send(b"after-close".as_slice()).await,
@@ -1228,7 +1274,8 @@ mod tests {
             ));
             assert!(d_tx.send_many(std::iter::empty::<&[u8]>()).await.is_ok());
 
-            // Receiver reports payload length excluding signature on RecvTooLarge and poisons.
+            // The receiver reports the encoded body length, including the message prefix, and
+            // closes.
             let (d_sink2, l_stream2) = mocks::Channel::init();
             let (l_sink2, d_stream2) = mocks::Channel::init();
             let dialer2 = WotsCStream::<_, WotsCBlake3W16>::new(
@@ -1264,7 +1311,7 @@ mod tests {
             assert!(matches!(l_rx2.recv().await, Err(Error::RecvTooLarge(66))));
             assert!(matches!(l_rx2.recv().await, Err(Error::StreamClosed)));
 
-            // Short frame (< ChainedSignature::SIZE) returns MalformedRecord and poisons.
+            // A frame shorter than its signature must close the receiver.
             let (mut raw_tx3, l_stream3) = mocks::Channel::init();
             let (l_sink3, d_stream3) = mocks::Channel::init();
             let (d_sink3, mut intercept_rx3) = mocks::Channel::init();
@@ -1333,6 +1380,7 @@ mod tests {
             let dialer = WotsCStream::<_, WotsCBlake3W16>::new(d_key, Config::default());
             let listener = WotsCStream::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
 
+            // Forward the handshake unchanged so the peers agree on the initial keys.
             let mitm = ctx.child("mitm").spawn(move |_| async move {
                 let syn = intercept_rx
                     .recv(Syn::<ed25519::PublicKey, WotsCBlake3W16>::SIZE)
@@ -1345,6 +1393,7 @@ mod tests {
                     .unwrap();
                 raw_tx.send(ack).await.unwrap();
 
+                // Corrupt the last payload byte after signing.
                 let frame = recv_frame(&mut intercept_rx, 1024).await.unwrap();
                 let mut tampered = frame.coalesce().as_ref().to_vec();
                 let last = tampered.len() - 1;
@@ -1375,6 +1424,7 @@ mod tests {
             let ((), mut d_tx, _d_rx) = d_res.unwrap();
             let (_pk, (), (), _l_tx, mut l_rx) = l_res.unwrap();
 
+            // The first receive detects tampering. The next one must observe a closed stream.
             d_tx.send(b"tamper-me".as_slice()).await.unwrap();
             mitm.await.unwrap();
 
@@ -1390,6 +1440,7 @@ mod tests {
     fn random_seed_exercises_timestamp_window() {
         let runner = deterministic::Runner::seeded(99);
         runner.start(|mut ctx| async move {
+            // Check both directions of clock skew, including the lower boundary.
             let now = ctx.next_u64() % 1_000_000 + 100_000;
             assert!(timestamp_within_bound(
                 now,
@@ -1416,6 +1467,7 @@ mod tests {
 
     #[test]
     fn asymmetric_max_message_size_send_many_delivers_all() {
+        // Exercise each direction with the smaller receive limit.
         for (dial_limit, listen_limit) in [(128u32, 64u32), (64u32, 128u32)] {
             let runner = deterministic::Runner::seeded(103);
             runner.start(move |mut ctx| async move {
@@ -1452,6 +1504,7 @@ mod tests {
                 let ((), mut d_tx, mut d_rx) = d_res.unwrap();
                 let (_pk, (), (), mut l_tx, mut l_rx) = l_res.unwrap();
 
+                // Each message fits both limits, but packing the pair would exceed the smaller one.
                 let m1 = vec![0xAAu8; 40];
                 let m2 = vec![0xBBu8; 40];
                 d_tx.send_many([IoBuf::from(m1.clone()), IoBuf::from(m2.clone())])
@@ -1501,6 +1554,7 @@ mod tests {
                 writes: listener_writes.clone(),
             };
 
+            // Both profiles encode the same size offer but commit different target sums.
             let dialer = WotsCStream::<_, WotsCBlake3W256Balanced>::new(d_key, Config::default());
             let listener = WotsCStream::<_, WotsCBlake3W256>::new(l_key.clone(), Config::default());
 
@@ -1524,6 +1578,8 @@ mod tests {
                     counted_l_sink,
                 ),
             );
+
+            // The listener must reject the signature before writing SynAck.
             assert!(matches!(l_res, Err(Error::InvalidHandshakeSignature)));
             assert_eq!(listener_writes.load(Ordering::SeqCst), 0);
             assert!(d_res.is_err());
@@ -1582,7 +1638,8 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         };
 
-        // Count outer wire frames written after the 2-write dialer handshake (Syn, Ack).
+        // Count bytes so the test can distinguish one packed record from several frames in one
+        // write.
         struct FrameTap {
             inner: mocks::Sink,
             bytes_written: Arc<AtomicUsize>,
@@ -1634,7 +1691,8 @@ mod tests {
             let ((), mut d_tx, _d_rx) = d_res.unwrap();
             let (_pk, (), (), _l_tx, mut l_rx) = l_res.unwrap();
 
-            // max_body_size(64) = 65: four 15 B messages = 4 * (1 + 15) = 64 B -> 1 signed frame.
+            // With a 64-byte message limit, the body can hold 65 bytes. Four 15-byte messages and
+            // their prefixes occupy 64 bytes.
             let before = d_bytes.load(Ordering::SeqCst);
             let packed = vec![vec![1u8; 15], vec![2u8; 15], vec![3u8; 15], vec![4u8; 15]];
             d_tx.send_many(packed.clone()).await.unwrap();
@@ -1649,8 +1707,7 @@ mod tests {
                 );
             }
 
-            // Five 15 B messages = 80 B > 65 B -> splits into 2 frames (4 packed + 1 single) without
-            // splitting any message across frames.
+            // A fifth entry crosses the body limit. It must travel intact in a second frame.
             let before_split = d_bytes.load(Ordering::SeqCst);
             let split_batch = vec![
                 vec![10u8; 15],
@@ -1682,6 +1739,8 @@ mod tests {
             &[0x02, b'o', b'k', 0x05, 1, 2], // valid first message, truncated second
             &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF], // overflowing varint
         ];
+
+        // Even a correctly signed record must fail if any entry is malformed.
         for (idx, bad_body) in cases.iter().enumerate() {
             let runner = deterministic::Runner::seeded(170 + idx as u64);
             runner.start(move |ctx| async move {
@@ -1717,6 +1776,7 @@ mod tests {
             let (d_sink, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
 
+            // Delay admission for twice the clock tolerance.
             let cfg = Config {
                 synchrony_bound: Duration::from_secs(5),
             };
@@ -1748,6 +1808,8 @@ mod tests {
             );
             let ((), mut d_tx, _d_rx) = d_res.unwrap();
             let (_pk, (), (), _l_tx, mut l_rx) = l_res.unwrap();
+
+            // The original arrival time keeps the handshake valid.
             d_tx.send(b"after-slow-bouncer".as_slice()).await.unwrap();
             assert_eq!(
                 l_rx.recv().await.unwrap().coalesce().as_ref(),
@@ -1801,8 +1863,8 @@ mod tests {
             assert!(second.is_empty());
             drop(second);
 
-            // Receiver's drained pending buffer must be reset to an unbacked default IoBuf
-            // rather than keeping a zero-length slice pinned to the received record's backing.
+            // The first payload still holds the record. The drained buffer must release its
+            // reference even when the last entry is empty.
             assert!(l_rx.pending.is_empty());
             assert!(std::mem::take(&mut l_rx.pending).try_into_mut().is_ok());
         });

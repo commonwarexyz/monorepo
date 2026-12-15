@@ -13,7 +13,10 @@ use commonware_utils::sync::Mutex;
 use rand::RngExt as _;
 use std::{sync::Arc, time::Duration};
 
+/// Connection namespace committed by both handshake peers.
 const NAMESPACE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_CONFORMANCE_TESTS";
+
+/// Receive limit advertised in both signed offers.
 const MAX_MESSAGE_SIZE: u32 = 4096;
 
 struct Tap {
@@ -32,11 +35,13 @@ impl Sink for Tap {
 fn exchange(seed: u64) -> Vec<u8> {
     let runner = deterministic::Runner::new(deterministic::Config::default().with_seed(seed));
     runner.start(|mut context| async move {
+        // Derive the clock and both identities from the conformance seed.
         let start = context.random_range(1 << 40..1 << 41);
         context.sleep(Duration::from_millis(start)).await;
         let dialer = PrivateKey::random(&mut context);
         let listener = PrivateKey::random(&mut context);
 
+        // Capture each direction separately so task scheduling cannot reorder the wire bytes.
         let d2l = Arc::new(Mutex::new(Vec::new()));
         let l2d = Arc::new(Mutex::new(Vec::new()));
         let (d_sink, l_stream) = mocks::Channel::init();
@@ -55,6 +60,7 @@ fn exchange(seed: u64) -> Vec<u8> {
         let d_up: WotsCStream<_> = WotsCStream::new(dialer, Config::default());
         let l_up: WotsCStream<_> = WotsCStream::new(listener, Config::default());
 
+        // Admit the expected dialer and echo one single record and one packed record.
         let expected_dialer = dialer_pk.clone();
         let l_handle = context.child("listener").spawn(move |l_ctx| async move {
             let (peer, (), (), mut tx, mut rx) = l_up
@@ -82,6 +88,7 @@ fn exchange(seed: u64) -> Vec<u8> {
             tx.send_many([m1, m2]).await.unwrap();
         });
 
+        // Check the echoed messages in delivery order.
         let ((), mut d_tx, mut d_rx) = d_up
             .dial(
                 context.child("dialer"),
@@ -107,6 +114,7 @@ fn exchange(seed: u64) -> Vec<u8> {
         assert_eq!(d_rx.recv().await.unwrap().coalesce().as_ref(), b"batch-b");
         l_handle.await.unwrap();
 
+        // Commit the dialer bytes first, including the handshake.
         let mut wire = d2l.lock().clone();
         wire.extend_from_slice(&l2d.lock());
         wire
