@@ -38,7 +38,8 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertifyChoice, EPOCH, FUZZ_LOG_ENV, FuzzInput, MAX_RAW_BYTES, N4F0C4,
-    N4F1C3, PublicKeyOf, block_relay, clog, continuation, default_link, setup_network, simplex,
+    N4F1C3, NAMESPACE, PublicKeyOf, block_relay, clog, continuation, default_link,
+    setup_network_with_keys, simplex,
     simplex_audit::{ActivityRecorder, summaries},
     spawn_filtered_validator_with_reporter_in,
     utils::{Action, Partition, link_peers, register_plain},
@@ -50,12 +51,16 @@ use commonware_p2p::{
 };
 use commonware_runtime::{Clock, IoBuf, IoBufs, Runner, Spawner, Supervisor as _, deterministic};
 use commonware_utils::{FuzzRng, NZUsize, sync::Mutex};
-use rand::Rng as _;
+use rand::{Rng as _, TryCryptoRng, TryRng};
 use std::{
     collections::{BTreeSet, HashSet},
+    convert::Infallible,
     fmt::Debug,
     panic,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -405,6 +410,46 @@ pub(crate) type Recorder<P> = ActivityRecorder<
     Sha256Digest,
 >;
 
+/// The runtime RNG of a run: the [`FuzzRng`] of the tape, with a count of the
+/// bytes it has served.
+struct CountedRng {
+    inner: FuzzRng,
+    served: Arc<AtomicU64>,
+}
+
+impl TryRng for CountedRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        self.served.fetch_add(4, Ordering::Relaxed);
+        Ok(self.inner.next_u32())
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        self.served.fetch_add(8, Ordering::Relaxed);
+        Ok(self.inner.next_u64())
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        self.served.fetch_add(dest.len() as u64, Ordering::Relaxed);
+        self.inner.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+// SAFETY: not cryptographically secure, as [`FuzzRng`]; the deterministic
+// runtime takes only a `CryptoRng`.
+impl TryCryptoRng for CountedRng {}
+
+/// The `u32` the runtime RNG of `tape` serves next, after `served` bytes. A
+/// simulated network created now takes it as the IP of its sockets.
+fn next_ip(tape: &[u8], served: &AtomicU64) -> u32 {
+    let mut rng = FuzzRng::new(tape.to_vec());
+    let mut skipped = vec![0u8; served.load(Ordering::Relaxed) as usize];
+    rng.fill_bytes(&mut skipped);
+    rng.next_u32()
+}
+
 /// Runs one input and returns its evidence and the auditor state taken before
 /// the metrics read.
 fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) {
@@ -413,7 +458,12 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
     let tape = input.tape.clone();
     let input = effective(&input);
     let gst = gst_of(&input, false);
-    let cfg = runtime_config(&tape, &input, gst);
+    let served = Arc::new(AtomicU64::new(0));
+    let rng: deterministic::BoxDynRng = Box::new(CountedRng {
+        inner: FuzzRng::new(tape.clone()),
+        served: served.clone(),
+    });
+    let cfg = runtime_config(&tape, &input, gst).with_rng(rng);
     deterministic::Runner::new(cfg).start(move |mut context| async move {
         let started = context.current();
         let config = input.configuration;
@@ -422,13 +472,20 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
         let elector = || P::elector(term_length, input.optimistic_views);
 
         // Cluster 1: the cluster under test.
+        let (participants, schemes) = P::setup(&mut context, NAMESPACE, config.n);
+        let ip1 = next_ip(&tape, &served);
         let (oracle, participants, schemes, mut registrations) =
-            setup_network::<P>(&mut context, &input).await;
+            setup_network_with_keys::<P>(&mut context, &input, participants, schemes).await;
         let gst = gst.map(|after| context.current() + after);
         let relay = Arc::new(block_relay::Relay::new());
         relay.set_certify_requires_block(false);
 
-        // Cluster 2: the same keys on a reliable network of their own.
+        // Cluster 2: the same keys on a reliable network of their own. Both
+        // networks bind their sockets in one runtime, each at the IP of one RNG
+        // draw: skip a draw that gives network 2 the IP of network 1.
+        while next_ip(&tape, &served) == ip1 {
+            context.next_u32();
+        }
         let (network2, mut oracle2) = Network::new_with_peers(
             context.child("ghost_network"),
             NetworkConfig {
@@ -1151,6 +1208,16 @@ mod tests {
             let second = run_inner::<P>(input);
             assert_eq!(first, second);
         }
+    }
+
+    /// An input whose runtime RNG serves the same `u32` for the IPs of both
+    /// simulated networks. Without the guard in [`run_inner`], network 2 fails
+    /// to bind its first socket during setup.
+    #[test]
+    fn colliding_network_ips_complete() {
+        fuzz::<P>(decode(&[
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x84, 0x08, 0x00,
+        ]));
     }
 
     #[test]
