@@ -1213,32 +1213,33 @@ mod tests {
                 ..
             } = setup_actor(context.child("actor"), cfg);
 
+            // Start a handshake from the peer's registered address.
             oracle.track(
                 0,
                 Map::<_, crate::Address>::try_from([(pk.clone(), addr_a.into())]).unwrap(),
             );
             let registered_ips = listener_receiver.next().await.unwrap();
             assert!(registered_ips.contains(&addr_a.ip()));
-            assert!(
-                !mailbox
-                    .acceptable(pk.clone(), addr_a.ip())
-                    .await
-                    .peer()
-                    .is_empty()
-            );
+            let decision = mailbox.acceptable(pk.clone(), addr_a.ip()).await;
+            assert!(!decision.pairs.is_empty());
 
+            // Change the address while the handshake is in flight.
             oracle.overwrite([(pk.clone(), addr_b.into())].try_into().unwrap());
             let registered_ips = listener_receiver.next().await.unwrap();
             assert!(!registered_ips.contains(&addr_a.ip()));
             assert!(registered_ips.contains(&addr_b.ip()));
 
-            let reservation = mailbox.accept(pk.clone(), addr_a.ip(), (), ()).await;
+            // The listener hands back the original decision when reserving the peer.
+            let reservation = mailbox
+                .listen(pk.clone(), addr_a.ip(), (), (), decision)
+                .await;
             assert!(
                 reservation.is_none(),
-                "inbound handshake from the old source IP must be rejected"
+                "the old source IP must fail the reservation check"
             );
 
-            let reservation = mailbox.accept(pk.clone(), addr_b.ip(), (), ()).await;
+            // A fresh handshake from the new address can reserve the same peer.
+            let reservation = mailbox.accept(pk, addr_b.ip(), (), ()).await;
             assert!(reservation.is_some());
         });
     }
