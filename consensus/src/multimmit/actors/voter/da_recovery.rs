@@ -286,14 +286,19 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
         self.sent.certified = certified;
     }
 
-    /// Record each locally recovered payment header even if a higher recovery
-    /// already advanced the anchor. At most one window on either side of the
-    /// anchor can still contribute to receipts.
+    /// Records a locally recovered payment header, so its late shares keep reaching the task once
+    /// the anchor passes it, even if a higher recovery already advanced the anchor.
+    ///
+    /// A header at or below the anchor less the receipt window can no longer form a receipt. No
+    /// bound applies above the anchor: a restarted producer whose certificates were lost before
+    /// becoming durable bases its pipeline window on the finalized height, which can exceed the
+    /// anchor by more than a window. The map keeps one header per height, the task recovers only
+    /// headers whose shares the machine admitted within its height window, and each anchor
+    /// advance drops the heights it settles.
     pub(crate) fn recovered(&mut self, header: &TransactionBlockHeader<D>) {
         let window = self.sent.receipt_window;
-        let anchor = self.sent.certified.get();
-        let height = header.height().get();
-        if height <= anchor.saturating_sub(window) || height > anchor.saturating_add(window) {
+        let settled = self.sent.certified.get().saturating_sub(window);
+        if window == 0 || header.height().get() <= settled {
             return;
         }
         self.receipts
@@ -1211,13 +1216,10 @@ mod tests {
 
     /// A restarted producer whose certificates were lost before becoming durable bases its
     /// pipeline window on the finalized height, so it can certify a header more than the receipt
-    /// window above the anchor its task started from.
-    ///
-    /// The mailbox drops the receipt pool of such a header, so the late `n - f`th share forms no
-    /// receipt. The correct behaviour is to assemble the receipt for every header the task
-    /// certified.
+    /// window above the anchor its task started from. The late `n - f`th share still forms its
+    /// receipt.
     #[test]
-    fn a_header_certified_across_a_gap_forms_no_receipt() {
+    fn a_header_certified_across_a_gap_forms_a_receipt() {
         Runner::default().start(|context| async move {
             let (signers, verifier) = payment_fixture();
             let da_quorum = verifier.codec_config().da_quorum();
@@ -1268,12 +1270,16 @@ mod tests {
             let vote = signers[da_quorum].sign_da_vote(header.clone()).unwrap();
             assert!(da.command(ChainCommand::Observe(Arc::new(vote))).accepted());
             select! {
-                _ = update_rx.recv() => {
-                    panic!("the late share forms no receipt");
+                update = update_rx.recv() => {
+                    let Some(ChainUpdate::Receipt(update)) = update else {
+                        panic!("the next update is the receipt");
+                    };
+                    assert_eq!(update.receipt.header(), &header);
                 },
-                _ = context.sleep(Duration::from_secs(1)) => {},
+                _ = context.sleep(Duration::from_secs(1)) => {
+                    panic!("the late share forms a receipt");
+                },
             }
-            assert!(da.receipts.is_empty());
         });
     }
 
