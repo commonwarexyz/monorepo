@@ -275,22 +275,19 @@ struct LeafBucket<F: Family> {
     buffer: Vec<u8>,
     /// Leaf position of each buffered slot, in slot order.
     positions: Vec<Position<F>>,
-    /// Monotonic counter of the last leaf appended to this bucket (for LRU eviction).
-    last_used: usize,
 }
 
 /// Reusable strided slot buckets for small leaves in [`build_range`].
 ///
 /// Leaves of the same encoded length up to [`MAX_BATCH_LEAF_LEN`] accumulate in a shared bucket so
 /// alternating or multimodal small-leaf streams still fill wide SIMD batches. Uniform batches
-/// allocate a single bucket; streams with more than [`MAX_LEAF_BUCKETS`] distinct lengths evict
-/// and reuse the least-recently-used bucket's buffers.
+/// allocate a single bucket. Once [`MAX_LEAF_BUCKETS`] distinct lengths are active, leaves of any
+/// additional length hash directly via [`Hasher::leaf_digest`] without evicting active buckets.
 #[cfg(feature = "std")]
 struct LeafBuffer<F: Family, D: Digest> {
     buckets: Vec<LeafBucket<F>>,
     /// Scratch output slice reused across flushes and later by Phase 2 internal-node hashing.
     digests: Vec<D>,
-    tick: usize,
 }
 
 #[cfg(feature = "std")]
@@ -299,7 +296,6 @@ impl<F: Family, D: Digest> LeafBuffer<F, D> {
         Self {
             buckets: Vec::new(),
             digests: Vec::new(),
-            tick: 0,
         }
     }
 
@@ -345,52 +341,26 @@ impl<F: Family, D: Digest> LeafBuffer<F, D> {
             nodes[(*pos - *first_pos) as usize] = hasher.leaf_digest(pos, element);
             return;
         }
-        self.tick += 1;
-        let bucket_idx = if let Some(idx) = self.buckets.iter().position(|b| b.len == len) {
-            idx
-        } else {
+        let bucket = if let Some(bucket) = self.buckets.iter_mut().find(|b| b.len == len) {
+            bucket
+        } else if self.buckets.len() < MAX_LEAF_BUCKETS {
             let Some(layout) = hasher.leaf_layout(len) else {
                 nodes[(*pos - *first_pos) as usize] = hasher.leaf_digest(pos, element);
                 return;
             };
             let group_bytes = layout.width.get() * layout.stride;
-            if self.buckets.len() < MAX_LEAF_BUCKETS {
-                self.buckets.push(LeafBucket {
-                    len,
-                    layout,
-                    buffer: vec![0; group_bytes],
-                    positions: Vec::with_capacity(layout.width.get()),
-                    last_used: self.tick,
-                });
-                self.buckets.len() - 1
-            } else {
-                let idx = self
-                    .buckets
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, b)| b.last_used)
-                    .expect("MAX_LEAF_BUCKETS > 0")
-                    .0;
-                Self::flush_bucket(
-                    &mut self.buckets[idx],
-                    &mut self.digests,
-                    hasher,
-                    nodes,
-                    first_pos,
-                );
-                let bucket = &mut self.buckets[idx];
-                bucket.len = len;
-                bucket.layout = layout;
-                if bucket.buffer.len() < group_bytes {
-                    bucket.buffer.resize(group_bytes, 0);
-                }
-                bucket.positions.reserve(layout.width.get());
-                idx
-            }
+            self.buckets.push(LeafBucket {
+                len,
+                layout,
+                buffer: vec![0; group_bytes],
+                positions: Vec::with_capacity(layout.width.get()),
+            });
+            self.buckets.last_mut().expect("bucket just pushed")
+        } else {
+            nodes[(*pos - *first_pos) as usize] = hasher.leaf_digest(pos, element);
+            return;
         };
 
-        let bucket = &mut self.buckets[bucket_idx];
-        bucket.last_used = self.tick;
         let start = bucket.positions.len() * bucket.layout.stride + POSITION_LEN;
         bucket.buffer[start..start + len].copy_from_slice(element);
         bucket.positions.push(pos);
@@ -431,7 +401,7 @@ fn build_range<F: Family, D: Digest, Item: Write>(
 
     let mut unhashed = Vec::new();
     let node_layout = hasher.node_layout();
-    // Assumes a hasher that batches leaves reports a layout for empty elements; a hasher
+    // Assumes a hasher that batches leaves reports a layout for empty elements. A hasher
     // accelerating only specific non-zero leaf lengths without a node layout would stream instead.
     let batch_leaves = hasher
         .leaf_layout(0)
@@ -441,9 +411,9 @@ fn build_range<F: Family, D: Digest, Item: Write>(
         // Append the leaves one at a time, visiting the nodes each one creates in position order.
         // A left child waits for its sibling so the two hash as a pair. A parent is created after
         // its right child, so both children are hashed by then.
+        let mut buf = Vec::new();
         // Left children waiting for their sibling, by height.
         let mut waiting: [Option<Position<F>>; 64] = [None; 64];
-        let mut buf = Vec::new();
         let mut pos = first_pos;
         for (loc, item) in (*first..).zip(items) {
             buf.clear();
@@ -2815,11 +2785,12 @@ mod tests {
             ("unsupported_preserves_batch", &[48, 100, 48], 2),
             // Alternating small lengths accumulate in separate buckets instead of flushing early.
             ("alternating_lengths", &[32, 48, 32, 48], 4),
-            // More than MAX_LEAF_BUCKETS distinct lengths trigger LRU eviction and buffer reuse.
+            // Once MAX_LEAF_BUCKETS distinct lengths are active, additional lengths hash directly
+            // without evicting active buckets.
             (
-                "lru_eviction",
-                &[16, 20, 24, 28, 16, 20, 24, 28, 32, 32],
-                10,
+                "bucket_cap_overflow_hashes_directly",
+                &[16, 20, 24, 28, 32, 32, 16, 20, 24, 28],
+                8,
             ),
         ];
         for (case, lens, expected_slots) in leaf_cases {
