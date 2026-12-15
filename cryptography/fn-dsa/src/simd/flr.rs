@@ -178,16 +178,24 @@ fn norm64_vec<S: Simd>(simd: S, zu: S::U64) -> (S::U64, S::U64) {
 /// IEEE-754 `binary64` addition across all `U64` lanes using integer operations only.
 #[inline(always)]
 pub(crate) fn flr_add<S: Simd>(simd: S, x: S::U64, y: S::U64) -> S::U64 {
+    add_or_sub::<S, false>(simd, x, y)
+}
+
+/// An FFT butterfly can share operand ordering and alignment across both results.
+#[inline(always)]
+fn add_or_sub<S: Simd, const SUB: bool>(simd: S, x: S::U64, y: S::U64) -> S::U64 {
     let zero = simd.u64_splat(0);
     let one = simd.u64_splat(1);
     let m63 = simd.u64_splat(M63);
     let m52 = simd.u64_splat(M52);
     let mask11 = simd.u64_splat(0x7FF);
 
-    // Order operands so |x| >= |y|, breaking ties with positive x first.
+    // Order by magnitude. On a tie, swap if the first operand is negative
+    // so that exact cancellation produces positive zero.
     let za = simd.u64_sub(simd.u64_and(x, m63), simd.u64_and(y, m63));
     let za = simd.u64_or(za, simd.u64_and(simd.u64_sub(za, one), x));
-    let m = simd.u64_and(simd.u64_xor(x, y), sign_mask(simd, za));
+    let swap = sign_mask(simd, za);
+    let m = simd.u64_and(simd.u64_xor(x, y), swap);
     let x = simd.u64_xor(x, m);
     let y = simd.u64_xor(y, m);
 
@@ -208,17 +216,24 @@ pub(crate) fn flr_add<S: Simd>(simd: S, x: S::U64, y: S::U64) -> S::U64 {
         simd.u64_shl::<55>(simd.u64_shr::<11>(simd.u64_add(ey, mask11))),
     );
 
-    // Align y to x: clamp to zero if n = ex - ey >= 60, else sticky right-shift by n.
+    // Shift the smaller mantissa with a sticky bit. A gap of 60 or more drops it entirely.
     let n = simd.u64_sub(ex, ey);
     let keep = sign_mask(simd, simd.u64_sub(n, simd.u64_splat(60)));
     let yu = sticky_shr_6bit(simd, simd.u64_and(yu, keep), n);
 
-    // Add or subtract mantissas according to sx ^ sy.
+    // Negating the second input changes the result sign exactly when
+    // that input moved to the first position. The magnitude order and
+    // the tie break depend only on the first sign and both magnitudes.
     let dm = simd.u64_sub(zero, simd.u64_xor(sx, sy));
-    let zu = simd.u64_add(
-        xu,
-        simd.u64_sub(yu, simd.u64_and(simd.u64_shl::<1>(yu), dm)),
-    );
+    let delta = simd.u64_sub(yu, simd.u64_and(simd.u64_shl::<1>(yu), dm));
+    let (zu, sx) = if SUB {
+        (
+            simd.u64_sub(xu, delta),
+            simd.u64_xor(sx, simd.u64_and(swap, one)),
+        )
+    } else {
+        (simd.u64_add(xu, delta), sx)
+    };
 
     // Normalize to [2^63, 2^64-1], shrink by 9 with sticky bit, and round.
     let (zu, c) = norm64_vec(simd, zu);
@@ -232,7 +247,7 @@ pub(crate) fn flr_add<S: Simd>(simd: S, x: S::U64, y: S::U64) -> S::U64 {
 /// IEEE-754 `binary64` subtraction across all `U64` lanes.
 #[inline(always)]
 pub(crate) fn flr_sub<S: Simd>(simd: S, x: S::U64, y: S::U64) -> S::U64 {
-    flr_add(simd, x, flr_neg(simd, y))
+    add_or_sub::<S, true>(simd, x, y)
 }
 
 /// IEEE-754 `binary64` multiplication across all `U64` lanes using integer operations only.
@@ -247,33 +262,24 @@ pub(crate) fn flr_mul<S: Simd>(simd: S, x: S::U64, y: S::U64) -> S::U64 {
     let xu = simd.u64_or(simd.u64_and(x, m52), bit52);
     let yu = simd.u64_or(simd.u64_and(y, m52), bit52);
 
-    // Split 53-bit mantissas into 25-bit low and 28-bit high limbs in even u32 lanes.
+    // Split each 53-bit mantissa into 25 low bits and 28 high bits in even u32 lanes.
     let x0 = simd.u64_as_u32(simd.u64_and(xu, m25));
     let x1 = simd.u64_as_u32(simd.u64_shr::<25>(xu));
     let y0 = simd.u64_as_u32(simd.u64_and(yu, m25));
     let y1 = simd.u64_as_u32(simd.u64_shr::<25>(yu));
 
-    let w00 = simd.u32_mul_even(x0, y0);
-    let z0 = simd.u64_and(w00, m25);
-    let z1 = simd.u64_shr::<25>(w00);
+    // Let B = 2^25. Each cross product is at most (2^28 - 1)(B - 1),
+    // so both products and the carry from the low limb fit in 54 bits.
+    //
+    //   x * y = x1*y1*B^2 + (x1*y0 + x0*y1)*B + x0*y0
+    let low = simd.u32_mul_even(x0, y0);
+    let cross = simd.u64_add(simd.u32_mul_even(x1, y0), simd.u32_mul_even(x0, y1));
+    let middle = simd.u64_add(cross, simd.u64_shr::<25>(low));
+    let high = simd.u64_add(simd.u32_mul_even(x1, y1), simd.u64_shr::<25>(middle));
 
-    let w10 = simd.u32_mul_even(x1, y0);
-    let z1 = simd.u64_add(z1, simd.u64_and(w10, m25));
-    let h = simd.u64_shr::<25>(w10);
-
-    let w01 = simd.u32_mul_even(x0, y1);
-    let z1 = simd.u64_add(z1, simd.u64_and(w01, m25));
-    let h = simd.u64_add(h, simd.u64_shr::<25>(w01));
-
-    let w11 = simd.u32_mul_even(x1, y1);
-    let zu = simd.u64_add(w11, simd.u64_add(h, simd.u64_shr::<25>(z1)));
-    let z1 = simd.u64_and(z1, m25);
-
-    // Sticky bit from discarded lower 50 bits.
-    let zu = simd.u64_or(
-        zu,
-        simd.u64_shr::<25>(simd.u64_add(simd.u64_or(z0, z1), m25)),
-    );
+    // The low 25 bits of each of the first two limbs supply the sticky bit.
+    let tail = simd.u64_and(simd.u64_or(low, middle), m25);
+    let zu = simd.u64_or(high, simd.u64_shr::<25>(simd.u64_add(tail, m25)));
 
     // Normalize [2^54, 2^56-1] to [2^54, 2^55-1] while preserving sticky bit.
     let es = simd.u64_and(simd.u64_shr::<55>(zu), one);
@@ -431,6 +437,18 @@ mod tests {
             assert_eq!(mul[i], (x * y).0, "mul special {i}");
             assert_eq!(div[i], (x / y).0, "div special {i}");
             assert_eq!(half[i], x.half().0, "half special {i}");
+        }
+
+        // Opposite signs exercise exact cancellation in addition as well as subtraction.
+        let opposite = ys.map(|y| y ^ SIGN_BIT);
+        let (add, sub, ..) = dispatch(FlrBatchOp {
+            xs: specials,
+            ys: opposite,
+        });
+        for i in 0..16 {
+            let (x, y) = (FLR(specials[i]), FLR(opposite[i]));
+            assert_eq!(add[i], (x + y).0);
+            assert_eq!(sub[i], (x - y).0);
         }
 
         // Pseudo-random sweep across 256 batches (4,096 pairs) covering all FN-DSA exponents.
