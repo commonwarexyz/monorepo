@@ -663,7 +663,8 @@ mod tests {
         });
     }
 
-    /// Checks that a ping over quota is counted without delaying the data behind it.
+    /// Checks that a ping over quota is dropped without delaying the data behind it, and that the
+    /// receive loop yields after each drop.
     #[test]
     fn test_ping_over_quota_does_not_delay_data() {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
@@ -729,13 +730,9 @@ mod tests {
             let mut channels = create_channels(context.child("channels"));
             let (_sender, mut receiver) =
                 channels.register(0, Quota::per_second(NZU32!(1)), context.child("channel"));
-            let peer = local_pk.clone();
-            let _handle = context
-                .child("peer")
-                .spawn(move |_| peer_actor.run(peer, (remote_sender, remote_receiver), channels));
 
-            // The first ping takes the only cell of the period, so the second is over quota.
-            for _ in 0..2 {
+            // The first ping takes the only cell of the period. The next three are over quota.
+            for _ in 0..4 {
                 local_sender
                     .send(types::Message::Ping.encode())
                     .await
@@ -747,18 +744,38 @@ mod tests {
             });
             local_sender.send(msg.encode()).await.expect("send failed");
 
+            // Start the actor when the stream holds every frame, so that it can read them all
+            // without a wait.
+            let peer = local_pk.clone();
+            let _handle = context
+                .child("peer")
+                .spawn(move |_| peer_actor.run(peer, (remote_sender, remote_receiver), channels));
+
+            let ping = metrics::Message::new_ping(&local_pk);
+            let dropped = || rate_limited.get(&ping).map_or(0, |count| count.get());
+            let observe = async {
+                // The mock can read the whole burst without waiting. The runner polls each ready
+                // entry once per pass, so two drops can occur between checks if the receiver
+                // runs last in one pass and first in the next. Without a yield after each drop,
+                // all three occur in one poll.
+                while dropped() == 0 {
+                    reschedule().await;
+                }
+                assert!(dropped() < 3);
+                receiver.recv().await
+            };
+
             // The data does not wait 15 seconds for the next cell.
             select! {
-                result = receiver.recv() => {
+                result = observe => {
                     result.unwrap();
                 },
                 _ = context.sleep(Duration::from_secs(1)) => {
                     panic!("the data was not delivered at once");
                 },
             }
-            let ping = metrics::Message::new_ping(&local_pk);
-            assert_eq!(received.get(&ping).map(|c| c.get()), Some(2));
-            assert_eq!(rate_limited.get(&ping).map(|c| c.get()), Some(1));
+            assert_eq!(received.get(&ping).map(|c| c.get()), Some(4));
+            assert_eq!(dropped(), 3);
         });
     }
 }
