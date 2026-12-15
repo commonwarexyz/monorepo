@@ -87,7 +87,7 @@ impl Fixture {
                 &Sequential,
             )?
         } else {
-            open_live(&next, &self.next.config, self.candidate.id())?
+            open_live(&next, self.candidate.id())?
         };
         Ok((next, selected))
     }
@@ -95,115 +95,21 @@ impl Fixture {
 
 fn open_live(
     committee: &Committee<Ed25519>,
-    template: &Protocol<D>,
     predecessor: CertificateId<D>,
 ) -> Result<Selected<D>, Error> {
-    let genesis = committee.config.genesis();
-    assert_eq!(genesis.vqc(), predecessor);
-    let tips = genesis.tips().to_vec();
-    let initial = TipRecord::at_tips(genesis_history::<Sha256>(genesis), tips.clone()).unwrap();
-    let (leader, votes) = ordinary(
-        committee,
-        View::new(1),
-        genesis.vqc(),
-        predecessor,
-        &initial,
-        &[],
-    );
+    // The opening view selects the predecessor before the successor orders new inputs.
+    let (leader, votes, _) = first_view(committee, Some(predecessor), 0);
     let proof = committee
         .verifier
-        .assemble_lqc::<_, Sha256, _>(&mut test_rng(), leader.clone(), &votes, &Sequential)
+        .assemble_lqc::<_, Sha256, _>(&mut test_rng(), leader, &votes, &Sequential)
         .unwrap();
-    let selected = Selected::verify::<Sha256, _>(
+    Selected::verify::<Sha256, _>(
         &committee.config,
         &committee.verifier,
         &proof,
         &mut test_rng(),
         &Sequential,
-    )?;
-
-    // Opening validators inherit the tips. Only the adopted successors vote for new payloads.
-    let mut active = committee.clone();
-    active.config = Protocol::resume(template.parameters().clone(), selected.checkpoint().clone())?;
-    assert_eq!(active.config.genesis(), genesis);
-    assert_eq!(active.config.predecessor(), Some(predecessor));
-    configure(&mut active);
-    let messages = votes.into_iter().map(ViewMessage::Vote).collect::<Vec<_>>();
-    let parent = committee
-        .verifier
-        .assemble_vqc::<_, Sha256, _>(&mut test_rng(), leader, &messages, &Sequential)
-        .unwrap();
-    let history = TipRecord::at_tips(parent.leader().history(), tips).unwrap();
-    let first = active.config.start_index() + 1;
-    let payloads = [first, first + 1].map(|amount| Sha256::hash(&[&amount.to_be_bytes()]));
-    let (leader, votes) = ordinary(
-        &active,
-        View::new(2),
-        parent.id::<Sha256>(),
-        predecessor,
-        &history,
-        &payloads,
-    );
-    let proof = active
-        .verifier
-        .assemble_lqc::<_, Sha256, _>(&mut test_rng(), leader, &votes, &Sequential)
-        .unwrap();
-    assert!(
-        active
-            .verifier
-            .verify_lqc::<_, Sha256, _>(&mut test_rng(), &proof, &Sequential)
-            .is_some()
-    );
-    Ok(selected)
-}
-
-fn ordinary(
-    committee: &Committee<Ed25519>,
-    view: View,
-    parent: CertificateId<D>,
-    predecessor: CertificateId<D>,
-    history: &TipRecord<D>,
-    payloads: &[D],
-) -> (LeaderBlock<Ed25519, D>, Vec<Vote<Ed25519, D>>) {
-    let codec = committee.codec();
-    let proposals = history
-        .tips()
-        .iter()
-        .enumerate()
-        .map(|(index, &tip)| {
-            let path = if index == 0 {
-                payloads.to_vec()
-            } else {
-                Vec::new()
-            };
-            ChainProposal::new(tip.chain(), Anchor::Tip(tip), path, codec.pipeline_depth()).unwrap()
-        })
-        .collect();
-    let leader = LeaderBlock::with_predecessor(
-        Round::new(committee.config.epoch(), view),
-        parent,
-        Some(predecessor),
-        history.commitment::<Sha256>(),
-        proposals,
-        codec,
     )
-    .unwrap();
-    let mut positions = vec![Position::new(0); codec.chains()];
-    positions[0] = Position::new(payloads.len().try_into().unwrap());
-    let body = VoteBody::for_leader(
-        DigestedLeader::new::<Sha256>(&leader),
-        positions,
-        vec![Extension::empty(); codec.chains()],
-        codec,
-    )
-    .unwrap();
-    let votes = committee
-        .signers
-        .iter()
-        .take(codec.view_quorum())
-        .map(|signer| signer.sign_vote(body.clone()).unwrap())
-        .collect();
-    (leader, votes)
 }
 
 pub(crate) fn candidate(
@@ -226,7 +132,13 @@ fn verify_candidate(committee: &Committee<Ed25519>, proof: &Lqc<Ed25519, D>) -> 
     .unwrap()
 }
 
-fn close_prefix(committee: &Committee<Ed25519>, count: u32) -> Arc<Candidate<D>> {
+type FirstView = (LeaderBlock<Ed25519, D>, Vec<Vote<Ed25519, D>>, TipRecord<D>);
+
+fn first_view(
+    committee: &Committee<Ed25519>,
+    predecessor: Option<CertificateId<D>>,
+    count: u32,
+) -> FirstView {
     let genesis = committee.config.genesis();
     let codec = committee.codec();
     let mut tips = genesis.tips().to_vec();
@@ -261,9 +173,10 @@ fn close_prefix(committee: &Committee<Ed25519>, count: u32) -> Arc<Candidate<D>>
         );
     }
     let history = initial.commitment::<Sha256>();
-    let leader = LeaderBlock::new(
+    let leader = LeaderBlock::with_predecessor(
         Round::new(genesis.epoch(), View::new(1)),
         genesis.vqc(),
+        predecessor,
         history,
         proposals,
         codec,
@@ -278,17 +191,22 @@ fn close_prefix(committee: &Committee<Ed25519>, count: u32) -> Arc<Candidate<D>>
         codec,
     )
     .unwrap();
-    let messages = committee
+    let votes = committee
         .signers
         .iter()
         .take(codec.view_quorum())
-        .map(|signer| ViewMessage::Vote(signer.sign_vote(body.clone()).unwrap()))
-        .collect::<Vec<_>>();
+        .map(|signer| signer.sign_vote(body.clone()).unwrap())
+        .collect();
+    (leader, votes, TipRecord::at_tips(history, tips).unwrap())
+}
+
+fn close_prefix(committee: &Committee<Ed25519>, count: u32) -> Arc<Candidate<D>> {
+    let (leader, votes, frozen) = first_view(committee, None, count);
+    let messages = votes.into_iter().map(ViewMessage::Vote).collect::<Vec<_>>();
     let parent = committee
         .verifier
         .assemble_vqc::<_, Sha256, _>(&mut test_rng(), leader, &messages, &Sequential)
         .unwrap();
-    let frozen = TipRecord::at_tips(history, tips).unwrap();
     let proof = closing_at(committee, View::new(2), parent.id::<Sha256>(), None, frozen);
     verify_candidate(committee, &proof)
 }

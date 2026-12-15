@@ -255,7 +255,8 @@ impl<S: Scheme, B: Block> Checkpoints<S, B> {
 
 impl<E: Context, B: Block + Codec> Pin<E, B> {
     /// Offers the pinned block to the successor executor after marshal persists
-    /// the selected boundary. Call this before delivering the retained inputs.
+    /// the selected boundary. Seed before delivering any input. The executor
+    /// ignores a target if the first held input leaves a gap above it.
     ///
     /// Recheck the same custody promises as [Pin::holds]. Serve the historical
     /// certificate from the pin until replacement custody is durable. Only a
