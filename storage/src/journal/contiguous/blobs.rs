@@ -13,7 +13,9 @@ use commonware_codec::{Buf, Codec, EncodeSize, Error as CodecError, OwnedBytes, 
 use commonware_formatting::hex;
 use commonware_runtime::{
     Blob as RBlob, Buf as _, Error as RError, Handle, IoBuf, IoBufMut, IoBufs, ReadOptions,
-    buffer::paged::{CacheRef, Recovery as PagedRecovery, Replay as PagedReplay, Sealed, Writer},
+    buffer::paged::{
+        CacheRef, Recovery as PagedRecovery, Replay as PagedReplay, Sealed, WarmError, Writer,
+    },
     telemetry::metrics::{Counter, Gauge, GaugeExt as _, MetricsExt as _},
 };
 use commonware_utils::futures::try_join_all;
@@ -503,6 +505,8 @@ impl<E: Context> Writable<E> {
 pub(super) struct Warm<B: RBlob> {
     /// Each blob with its byte ranges.
     groups: Vec<(Sealed<B>, ByteRanges)>,
+    /// What the warm expects of its pages.
+    expectation: Expectation,
     /// Where each read is recorded.
     metrics: PrefetchMetrics,
 }
@@ -511,9 +515,10 @@ pub(super) struct Warm<B: RBlob> {
 type ByteRanges = Vec<(u64, u64)>;
 
 impl<B: RBlob> Warm<B> {
-    pub(super) const fn new(metrics: PrefetchMetrics) -> Self {
+    pub(super) const fn new(metrics: PrefetchMetrics, expectation: Expectation) -> Self {
         Self {
             groups: Vec::new(),
+            expectation,
             metrics,
         }
     }
@@ -533,35 +538,76 @@ impl<B: RBlob> Warm<B> {
     }
 
     /// Read every page the ranges cover that is not already cached or being read, one batched
-    /// read per blob (see [Sealed::warm]), recording each read.
+    /// read per blob (see [Expectation::warm]), recording each read.
     pub(super) async fn run(self) {
+        let expectation = self.expectation;
         let reads = self
             .groups
             .into_iter()
-            .map(|(blob, ranges)| async move { blob.warm(&ranges).await });
+            .map(|(blob, ranges)| async move { expectation.warm(&blob, &ranges).await });
         for result in future::join_all(reads).await {
             self.metrics.record(result);
         }
     }
 }
 
-/// How many of the page cache's Main pages one logical prefetch may warm, as a divisor of Main's
-/// capacity. Warmed pages survive until read only while they fit in Main, so half lets two
+/// What a prefetch expects of the pages it warms until their first read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Expectation {
+    /// A read soon, so its pages wait in the page cache's Main section (see [Sealed::warm]).
+    #[default]
+    Soon,
+    /// A single read soon, so its pages are admitted like demand misses (see
+    /// [Sealed::warm_once]).
+    Once,
+}
+
+impl Expectation {
+    /// The capacity of the section of `blob`'s page cache that bounds how many pages warmed with
+    /// this expectation stay cached together until read.
+    fn capacity<B: RBlob>(self, blob: &Sealed<B>) -> usize {
+        match self {
+            Self::Soon => blob.page_cache().main_capacity(),
+            Self::Once => blob.page_cache().small_capacity(),
+        }
+    }
+
+    /// Read the pages covering `ranges` of `blob` into the page cache (see [Sealed::warm] and
+    /// [Sealed::warm_once]).
+    pub(super) async fn warm<B: RBlob>(
+        self,
+        blob: &Sealed<B>,
+        ranges: &[(u64, u64)],
+    ) -> Result<usize, WarmError> {
+        match self {
+            Self::Soon => blob.warm(ranges).await,
+            Self::Once => blob.warm_once(ranges).await,
+        }
+    }
+}
+
+/// How many of the pages in the page cache section a prefetch warms into (see
+/// [Expectation::capacity]) one logical prefetch may warm, as a divisor of that section's
+/// capacity. Warmed pages survive until read only while they fit in it, so half lets two
 /// prefetches in flight fit together.
-const MAIN_SHARE: usize = 2;
+const SECTION_SHARE: usize = 2;
 
 /// The pages one logical prefetch may still warm, shared by every blob it reads.
 ///
 /// Ranges are admitted in order until one covers more pages than remain, after which the rest are
-/// skipped, so one oversized prefetch does not evict its own pages before they are read. Every
-/// page a range covers counts, whether the warm reads it, joins another read of it, or finds it
-/// resident. A sealed blob's partial last page is held in memory and never warmed, so it is free.
-/// Pages are deduplicated within one call, so a page covered by ranges offered in separate calls
-/// can be charged once per call, which only makes the budget stricter.
+/// skipped, so one oversized prefetch does not evict its own pages before they are read. A prefetch
+/// that expects a single read promises less: a page it finds already in Small keeps its place
+/// there, so the pages it admits afterward can evict that page. Every page a range covers counts,
+/// whether the warm reads it, joins another read of it, or finds it resident. A sealed blob's
+/// partial last page is held in memory and never warmed, so it is free. Pages are deduplicated
+/// within one call, so a page covered by ranges offered in separate calls can be charged once per
+/// call, which only makes the budget stricter.
 #[derive(Default)]
 pub(super) struct Budget {
-    /// The page cache's Main capacity, the budget, and the pages it has left, once the first
-    /// range is offered.
+    /// What the prefetch expects of its pages, which selects the page cache section it shares.
+    expectation: Expectation,
+    /// The capacity of that section, the budget, and the pages it has left, once the first range
+    /// is offered.
     state: Option<BudgetState>,
     /// Whether [Self::admit] skipped a range, after which it skips every later one.
     exhausted: bool,
@@ -571,7 +617,7 @@ pub(super) struct Budget {
 
 /// See [Budget::state].
 struct BudgetState {
-    main: usize,
+    capacity: usize,
     limit: usize,
     remaining: usize,
 }
@@ -585,13 +631,22 @@ pub(super) struct Share {
 }
 
 impl Budget {
+    /// A budget for one logical prefetch with `expectation`.
+    pub(super) fn new(expectation: Expectation) -> Self {
+        Self {
+            expectation,
+            ..Self::default()
+        }
+    }
+
     /// The budget's state, read from `blob`'s page cache when first needed.
     fn state<B: RBlob>(&mut self, blob: &Sealed<B>) -> &mut BudgetState {
+        let expectation = self.expectation;
         self.state.get_or_insert_with(|| {
-            let main = blob.page_cache().main_capacity();
-            let limit = (main / MAIN_SHARE).max(1);
+            let capacity = expectation.capacity(blob);
+            let limit = (capacity / SECTION_SHARE).max(1);
             BudgetState {
-                main,
+                capacity,
                 limit,
                 remaining: limit,
             }
@@ -675,7 +730,8 @@ impl Budget {
             && self.skipped > 0
         {
             warn!(
-                main_capacity = state.main,
+                expectation = ?self.expectation,
+                capacity = state.capacity,
                 budget = state.limit,
                 skipped_pages = self.skipped,
                 "prefetch truncated by its page budget"

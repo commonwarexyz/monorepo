@@ -2031,6 +2031,13 @@ mod test {
             self.inner.prefetch(positions)
         }
 
+        fn prefetch_once(
+            &self,
+            positions: &[u64],
+        ) -> impl Future<Output = ()> + Send + 'static + use<C> {
+            self.inner.prefetch_once(positions)
+        }
+
         async fn replay(
             &self,
             range: Range<u64>,

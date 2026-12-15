@@ -220,6 +220,17 @@ impl<B: Blob> Sealed<B> {
         self.view().warm(ranges).await
     }
 
+    /// Like [Self::warm], for pages expected to be read once.
+    ///
+    /// Each call considers at most half of the page cache's Small capacity (at least one page).
+    /// A missing page is admitted where a demand miss would admit it, normally Small, and a page
+    /// already in Small keeps its place, so the warm displaces no Main page that Small's own
+    /// admissions would not. Warmed pages stay cached until their first read only while the page
+    /// cache's Small section has room for them alongside the pages it admits in the meantime.
+    pub async fn warm_once(&self, ranges: &[(u64, u64)]) -> Result<usize, WarmError> {
+        self.view().warm_once(ranges).await
+    }
+
     /// Like [`Self::read_many_into`], but synchronous and cache-only. Returns the indices of
     /// items that require a blob read. Their slots in `buf` hold unspecified bytes.
     pub fn try_read_many_sync_into(

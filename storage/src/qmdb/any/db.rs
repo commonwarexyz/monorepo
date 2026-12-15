@@ -415,9 +415,10 @@ where
     /// With the built-in [fixed](crate::journal::contiguous::fixed) and
     /// [variable](crate::journal::contiguous::variable) journals, each call to `prefetch`,
     /// `prefetch_floor`, or `prefetch_neighbors` gets its own page budget, even for the same
-    /// block. Warmed pages are not pinned. Together the calls can warm more pages than Main
-    /// holds, evicting each other's pages before they are read and potentially costing more
-    /// reads than skipping prefetch.
+    /// block. Warmed pages are not pinned. Together the calls can warm more pages than the page
+    /// cache section they share holds (Main for `prefetch` and `prefetch_neighbors`, Small for
+    /// `prefetch_floor`), evicting each other's pages before they are read and potentially
+    /// costing more reads than skipping prefetch.
     /// Warmed pages can also displace Main residents not read since the eviction sweep last
     /// passed them, so prefetching many cold keys evicts the existing working set faster than
     /// reading them on demand would.
@@ -446,7 +447,11 @@ where
     /// an ancestor this database has not applied supersedes, which this database still counts as
     /// active, so its walk spans at most its entries plus those operations. The next batch
     /// continues where that one stopped, so warming that span for a batch and for the batch after
-    /// it covers both. Otherwise behaves like [Self::prefetch].
+    /// it covers both.
+    ///
+    /// Raising the floor reads each of these operations once and moves it to the tip, so their
+    /// pages are warmed for a single read (see [Contiguous::prefetch_dense]) and do not displace
+    /// pages the cache keeps for repeated reads. Otherwise behaves like [Self::prefetch].
     pub fn prefetch_floor(
         &self,
         floor: Location<F>,
