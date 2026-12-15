@@ -408,8 +408,9 @@ mod tests {
         });
     }
 
-    #[test_traced("DEBUG")]
-    fn allows_unregistered_ips() {
+    /// Dials the listener twice with an IP quota of one. Both dials must pass the IP checks of
+    /// the listener, so none is blocked and the second is IP rate limited.
+    fn check_allowed(bypass_ip_check: bool, registered_ips: HashSet<IpAddr>) {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
@@ -419,7 +420,7 @@ mod tests {
                 Duration::from_secs(1),
             );
 
-            let (_updates_tx, updates_rx) = Mailbox::new();
+            let (updates_tx, updates_rx) = Mailbox::new();
             let actor = Actor::new(
                 context.child("listener"),
                 Config {
@@ -430,13 +431,14 @@ mod tests {
                         1024,
                     )),
                     allow_private_ips: true,
-                    bypass_ip_check: true,
+                    bypass_ip_check,
                     max_concurrent_handshakes: NZU32!(8),
-                    allowed_handshake_rate_per_ip: Quota::per_hour(NZU32!(100)),
+                    allowed_handshake_rate_per_ip: Quota::per_hour(NZU32!(1)),
                     allowed_handshake_rate_per_subnet: Quota::per_hour(NZU32!(100)),
                 },
                 updates_rx,
             );
+            assert_eq!(updates_tx.set(registered_ips), Feedback::Ok);
 
             let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
@@ -488,10 +490,20 @@ mod tests {
             let _ = stream.recv(1).await;
             drop((sink, stream));
 
+            // Connect again
+            let (sink, mut stream) = context.dial(address).await.expect("dial");
+            let _ = stream.recv(1).await;
+            drop((sink, stream));
+
             // Check metrics
             let metrics = context.encode();
             assert!(
                 metrics.contains("handshakes_blocked_total 0"),
+                "{}",
+                metrics
+            );
+            assert!(
+                metrics.contains("listener_handshake_ip_rate_limited_total 1"),
                 "{}",
                 metrics
             );
@@ -500,6 +512,16 @@ mod tests {
             tracker_task.abort();
             supervisor_task.abort();
         });
+    }
+
+    #[test_traced("DEBUG")]
+    fn allows_registered_ips() {
+        check_allowed(false, HashSet::from([IpAddr::V4(Ipv4Addr::LOCALHOST)]));
+    }
+
+    #[test_traced("DEBUG")]
+    fn allows_unregistered_ips() {
+        check_allowed(true, HashSet::new());
     }
 
     #[test_traced("DEBUG")]
