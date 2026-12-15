@@ -435,24 +435,26 @@ where
         self.log.prefetch(&positions)
     }
 
-    /// Return a future that reads the first `candidates` active operations at or above the
-    /// inactivity floor into the page cache, so a later batch can raise the floor without
-    /// storage I/O.
+    /// Return a future that reads the first `candidates` operations at or above `floor` that this
+    /// database counts as active into the page cache, so a later batch can raise the floor without
+    /// storage I/O. A `floor` below the inactivity floor reads from the inactivity floor.
     ///
     /// A batch raises the floor by reading active operations in location order from the floor of
-    /// the state it builds on, up to the `entries` of its policy's
-    /// [Limits](crate::qmdb::floor::Limits). It passes the operations its own writes supersede
-    /// without counting them, so its walk spans at most its entries plus the keys it updates or
-    /// deletes. The next batch continues where that one stopped, so warming that span for a batch
-    /// and for the batch after it covers both. Otherwise behaves like [Self::prefetch].
+    /// the state it builds on, which `floor` should be, up to the `entries` of its policy's
+    /// [Limits](crate::qmdb::floor::Limits). It passes without counting the operations that it or
+    /// an ancestor this database has not applied supersedes, which this database still counts as
+    /// active, so its walk spans at most its entries plus those operations. The next batch
+    /// continues where that one stopped, so warming that span for a batch and for the batch after
+    /// it covers both. Otherwise behaves like [Self::prefetch].
     pub fn prefetch_floor(
         &self,
+        floor: Location<F>,
         candidates: usize,
     ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S> {
         let candidates = candidates.min(self.active_keys);
         let mut locations = Vec::with_capacity(candidates);
         (&self.bitmap).fill(
-            self.inactivity_floor_loc,
+            floor.max(self.inactivity_floor_loc),
             *self.log.size(),
             candidates,
             &mut locations,

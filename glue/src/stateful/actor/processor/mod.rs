@@ -53,6 +53,7 @@ use std::{
     future::{Future, poll_fn},
     hash::Hash,
     sync::Arc,
+    task::{Poll, Waker},
 };
 use tracing::{Instrument as _, debug, info_span, warn};
 
@@ -204,6 +205,16 @@ where
     databases: A::Databases,
     state: Arc<Mutex<ExecutionState<A, E>>>,
     metrics: StatefulMetrics,
+    warmer: Arc<Mutex<Warmer>>,
+}
+
+/// The floor prefetch the processing loop drives (see [`Processor::warm`]).
+#[derive(Default)]
+struct Warmer {
+    /// The prefetch in progress, if any.
+    prefetch: Option<BoxFuture<'static, ()>>,
+    /// Wakes the processing loop once a prefetch starts.
+    waker: Option<Waker>,
 }
 
 impl<E, A> Clone for Execution<E, A>
@@ -215,6 +226,7 @@ where
             databases: self.databases.clone(),
             state: self.state.clone(),
             metrics: self.metrics.clone(),
+            warmer: self.warmer.clone(),
         }
     }
 }
@@ -414,10 +426,18 @@ where
                     branch: anchor,
                 })),
                 metrics,
+                warmer: Arc::default(),
             },
             pruning,
             strategy,
         }
+    }
+
+    /// Returns a future that drives the floor prefetch of the block this processor most recently
+    /// processed, built, or rebuilt, and never completes. The prefetch reads only while the future
+    /// is polled, and is dropped once both the future and the processor are.
+    pub(super) fn warm(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.execution.warm()
     }
 
     /// Returns a verifier that shares this processor's speculative state.
@@ -586,6 +606,7 @@ where
             "proposed state must match block commitments",
         );
         let block = Digested::compute(block, &self.strategy).await;
+        self.execution.prefetch_floors(&merkleized);
         assert!(
             self.cache_pending(
                 block.digest(),
@@ -719,6 +740,9 @@ where
                 A::Databases::matches_sync_targets(&batch, &sync_targets),
                 "finalize reconstruction must match block commitments",
             );
+
+            // A block not processed as a candidate has not prefetched its children's floors.
+            self.execution.prefetch_floors(&batch);
             batch
         };
 
@@ -838,6 +862,46 @@ where
         )
     }
 
+    /// Chooses the storage that children of `merkleized` are likely to read when they raise their
+    /// inactivity floors, for [`Self::warm`] to read into the cache. Does nothing while an earlier
+    /// prefetch is in progress.
+    fn prefetch_floors(&self, merkleized: &PendingBatches<A, E>) {
+        if self.warmer.lock().prefetch.is_some() {
+            return;
+        }
+        let prefetch = self.databases.prefetch_floors(merkleized).boxed();
+        let mut warmer = self.warmer.lock();
+        if warmer.prefetch.is_none() {
+            warmer.prefetch = Some(prefetch);
+            if let Some(waker) = warmer.waker.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    /// Returns a future that drives the prefetch [`Self::prefetch_floors`] started and never
+    /// completes. Dropping the future leaves the prefetch to the next call.
+    fn warm(&self) -> impl Future<Output = ()> + Send + 'static {
+        let warmer = self.warmer.clone();
+        poll_fn(move |cx| {
+            let mut warmer = warmer.lock();
+            if let Some(prefetch) = warmer.prefetch.as_mut()
+                && prefetch.as_mut().poll(cx).is_ready()
+            {
+                warmer.prefetch = None;
+            }
+            if warmer.prefetch.is_none()
+                && !warmer
+                    .waker
+                    .as_ref()
+                    .is_some_and(|waker| waker.will_wake(cx.waker()))
+            {
+                warmer.waker = Some(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+    }
+
     /// Caches `entry` as the speculative state of `digest` and returns whether `digest` is cached.
     ///
     /// An existing entry keeps its state. A new entry is cached only if it is at a later round
@@ -941,7 +1005,7 @@ where
     }
 
     /// Processes the first block of `ancestry` on its parent's state as a candidate and caches the
-    /// result.
+    /// result, starting the prefetch of its children's floors.
     ///
     /// Returns [`PrepareBatchesError::Invalid`] if the parent's state cannot be forked, if the
     /// application rejects the block, if the result does not match the block's commitments, or
@@ -979,6 +1043,7 @@ where
             return Err(PrepareBatchesError::Invalid);
         }
 
+        self.prefetch_floors(&merkleized);
         self.cache_pending(
             digest,
             PendingEntry {
@@ -1169,7 +1234,8 @@ mod tests {
     use commonware_macros::{boxed, select};
     use commonware_parallel::Sequential;
     use commonware_runtime::{
-        ContextCell, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+        ContextCell, Runner as _, Spawner as _, Supervisor as _, buffer::paged::CacheRef,
+        deterministic,
     };
     use commonware_storage::{
         journal::{
@@ -2104,6 +2170,89 @@ mod tests {
                 prune, None,
                 "pruning should wait for the full retention window",
             );
+        });
+    }
+
+    #[test]
+    fn floor_prefetches_run_one_at_a_time() {
+        deterministic::Runner::default().start(|context| async move {
+            let harness = Harness::new(context.child("harness")).await;
+            let (_, merkleized) = harness.build_child(&Block::genesis(), View::new(1)).await;
+            let execution = &harness.processor.execution;
+            let pending = || execution.warmer.lock().prefetch.is_some();
+
+            // A prefetch requested while another is in progress is skipped.
+            let (release, released) = oneshot::channel::<()>();
+            execution.warmer.lock().prefetch = Some(Box::pin(async move {
+                let _ = released.await;
+            }));
+            execution.prefetch_floors(&merkleized);
+            let mut warm = std::pin::pin!(execution.warm());
+            assert!(futures::poll!(&mut warm).is_pending());
+            assert!(pending());
+
+            // Once driving completes the earlier prefetch, the next one is admitted.
+            release
+                .send(())
+                .expect("the earlier prefetch must still be in progress");
+            assert!(futures::poll!(&mut warm).is_pending());
+            assert!(!pending());
+            execution.prefetch_floors(&merkleized);
+            assert!(pending());
+        });
+    }
+
+    #[test]
+    fn aborted_actor_releases_floor_prefetch() {
+        deterministic::Runner::default().start(|context| async move {
+            // Sealed blobs span whole pages, which a planned prefetch holds until it runs or drops.
+            let mut config = qmdb_config(&next_partition_prefix());
+            config.log.page_cache = CacheRef::new(NZU16!(64), NZUsize!(64));
+            let mut harness = Harness::with_app(
+                context.child("harness"),
+                MapProvider::default(),
+                config.clone(),
+                ExecutionApp::new(),
+            )
+            .await;
+            let mut parent = Block::genesis();
+            for view in 1..=12 {
+                let block = harness.stage_pending_child(&parent, View::new(view)).await;
+                assert!(harness.finalize(block.clone()).await);
+                parent = block;
+            }
+            let (_, merkleized) = harness.build_child(&parent, View::new(13)).await;
+            harness.processor.execution.prefetch_floors(&merkleized);
+            assert!(harness.processor.execution.warmer.lock().prefetch.is_some());
+            drop(merkleized);
+
+            // Once an aborted actor's handle resolves, the prefetch pending in its processor is
+            // dropped, so the databases reopen at once.
+            let actor = context
+                .child("actor")
+                .spawn(move |_| async move { harness.processor.warm().await });
+            actor.abort();
+            assert!(actor.await.is_err());
+            let _ = <DbSet<deterministic::Context> as DatabaseSet<deterministic::Context>>::init(
+                context.child("reopen"),
+                config,
+                None,
+            )
+            .await;
+        });
+    }
+
+    #[test]
+    fn finalize_reconstruction_prefetches_floors() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context.child("harness")).await;
+
+            // Finalizing a block never processed as a candidate rebuilds its state and prefetches
+            // its children's floors.
+            let (block, _) = harness.build_child(&Block::genesis(), View::new(1)).await;
+            assert!(harness.processor.execution.warmer.lock().prefetch.is_none());
+            assert!(harness.finalize(block).await);
+            assert!(harness.processor.execution.warmer.lock().prefetch.is_some());
         });
     }
 
