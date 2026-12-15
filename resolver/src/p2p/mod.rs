@@ -26,9 +26,23 @@
 //! Each request is sent with a unique ID, and each response includes the ID of the request it
 //! responds to.
 //!
+//! The resolver ignores decoded responses unless both the sender and the ID match an
+//! outstanding request.
+//!
+//! # Upgrading Request Keys
+//!
 //! If the resolver cannot decode a message, it asks [`Config::blocker`] to block the sender.
-//! Peers must therefore use compatible key encodings. The resolver ignores decoded responses
-//! unless both the sender and the ID match an outstanding request.
+//! To change the key encoding on the same channel, first deploy code that can decode and
+//! serve requests in both formats.
+//!
+//! For example, if all peers must upgrade by epoch 10, wait until that epoch begins to send
+//! the new format. Older requests may still be in flight.
+//!
+//! ```text
+//! Upgraded peer      Before epoch 10    From epoch 10
+//! Accepts            old and new        old and new
+//! Sends              old                new
+//! ```
 //!
 //! # Targeting
 //!
