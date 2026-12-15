@@ -363,8 +363,7 @@ mod tests {
                 for task in tasks {
                     assert_eq!(task.await.unwrap(), Some(2));
                 }
-                let order = order.lock().clone();
-                order
+                order.lock().clone()
             })
         }
         assert_eq!(run(), run());
