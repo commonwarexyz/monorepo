@@ -551,8 +551,9 @@ fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
             )
             .await;
             let tip = OutputIndex::new(5);
+            let floor = ledger.wait_floor(&context, tip).await;
             chain.prune(tip).await.unwrap();
-            ledger.wait_pruned(tip).await;
+            ledger.wait_pruned(floor).await;
             let bounds = EpochConfig::for_parameters::<PublicKey>(active.parameters());
             let _history = history(&context, bounds)
                 .await

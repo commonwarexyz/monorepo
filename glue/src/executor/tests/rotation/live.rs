@@ -11,8 +11,9 @@ use commonware_consensus::{
         marshal::{self, Bridge, Key, MarshalProgress, SchemeVerifier, Update},
         mocks::{Committee, Ed25519, Fixture as _, MockBody, cluster::start_network},
         types::{
-            Anchor, ChainProposal, DigestedLeader, Extension, LeaderBlock, Position, TipRecord,
-            TransactionBlock, TransactionBlockHeader, ViewMessage, VoteBody, genesis_history,
+            Anchor, CertificateId, ChainProposal, DigestedLeader, Extension, LeaderBlock, Position,
+            TipRecord, TransactionBlock, TransactionBlockHeader, ViewMessage, VoteBody,
+            genesis_history,
         },
     },
     types::{Height, OutputIndex, Round, View},
@@ -21,9 +22,9 @@ use commonware_cryptography::{Digested, Digestible as _, Sha256, sha256::Digest}
 use commonware_p2p::utils::mocks::inert_channel;
 use commonware_parallel::Sequential;
 use commonware_resolver::{Consumer as _, Delivery, Fetch, Resolver};
-use commonware_runtime::{Supervisor as _, buffer::paged::CacheRef, deterministic};
+use commonware_runtime::{Clock as _, Supervisor as _, buffer::paged::CacheRef, deterministic};
 use commonware_utils::{Acknowledgement as _, NZU16, NZUsize, test_rng, vec::NonEmptyVec};
-use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc, time::Duration};
 
 #[derive(Clone)]
 pub(super) struct LiveLedger(marshal::Mailbox<Sha256, Ed25519, MockBody>);
@@ -41,10 +42,23 @@ impl LiveLedger {
         assert_eq!(progress.acknowledged, index);
     }
 
-    pub(super) async fn wait_pruned(&self, tip: OutputIndex) {
-        let (index, floor) = self.0.floor_at(tip).await.unwrap().unwrap();
-        assert_eq!(index, tip);
-        let id = floor.anchor().id::<Sha256>();
+    // Marshal persists a floor separately from the application acknowledgement.
+    pub(super) async fn wait_floor(
+        &self,
+        context: &deterministic::Context,
+        tip: OutputIndex,
+    ) -> CertificateId<Digest> {
+        loop {
+            if let Some((index, floor)) = self.0.floor_at(tip).await.unwrap()
+                && index == tip
+            {
+                return floor.anchor().id::<Sha256>();
+            }
+            context.sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    pub(super) async fn wait_pruned(&self, id: CertificateId<Digest>) {
         let mut progress = self.progress().await;
         while progress.floor != Some(id) {
             progress = self.0.subscribe_progress(progress).await.unwrap();
