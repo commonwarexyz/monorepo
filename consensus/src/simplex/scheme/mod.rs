@@ -72,10 +72,10 @@ use commonware_utils::{N3f1, union};
 pub mod bls12381_multisig;
 pub mod bls12381_threshold;
 pub mod ed25519;
+pub mod ml_dsa;
 commonware_macros::stability_mod!(ALPHA, pub mod secp256r1);
 commonware_macros::stability_mod!(ALPHA, pub mod faest);
 commonware_macros::stability_mod!(ALPHA, pub mod fn_dsa);
-commonware_macros::stability_mod!(ALPHA, pub mod ml_dsa);
 commonware_macros::stability_mod!(ALPHA, pub mod slh_dsa);
 commonware_macros::stability_mod!(ALPHA, pub mod wots_c);
 
