@@ -131,7 +131,7 @@ where
             named_peers: sent_messages
                 .get_or_create_owned(&metrics::Message::new_named_peers(&peer)),
         };
-        let inbox = Inbox::new(
+        let mut inbox = Inbox::new(
             &self.context,
             peer.clone(),
             channels,
@@ -153,14 +153,12 @@ where
         // jitter at message boundaries.
         let half = (self.gossip_bit_vec_frequency / 2).max(SYSTEM_TIME_PRECISION);
         let rate = Quota::with_period(half).unwrap();
-        let limiter =
-            RateLimiter::direct_with_clock(rate, self.context.child("bit_vec_rate_limiter"));
+        let limiter = RateLimiter::new(rate, self.context.child("bit_vec_rate_limiter"));
         let label = metrics::Message::new_bit_vec(&peer);
-        let bit_vec_throttle = Throttle::new(limiter, received, rate_limited, &label);
-        let limiter =
-            RateLimiter::direct_with_clock(rate, self.context.child("peers_rate_limiter"));
+        let mut bit_vec_throttle = Throttle::new(limiter, received, rate_limited, &label);
+        let limiter = RateLimiter::new(rate, self.context.child("peers_rate_limiter"));
         let label = metrics::Message::new_peers(&peer);
-        let peers_throttle = Throttle::new(limiter, received, rate_limited, &label);
+        let mut peers_throttle = Throttle::new(limiter, received, rate_limited, &label);
         let named_peers_label = metrics::Message::new_named_peers(&peer);
         let received_named_peers = received.get_or_create_owned(&named_peers_label);
         let limited_named_peers = rate_limited.get_or_create_owned(&named_peers_label);
