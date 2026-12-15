@@ -291,7 +291,7 @@ fn crash_restart_after_import_hydrates_without_predecessor_access() {
             seal_for(
                 context.child("wrong_slot"),
                 seal_config("old1", &old.config, &old.verifier),
-                &ending,
+                Some(&ending),
                 Participant::new(0),
             )
             .await,
@@ -300,7 +300,7 @@ fn crash_restart_after_import_hydrates_without_predecessor_access() {
         let seal1 = seal_for(
             context.child("s1"),
             seal_config("old1", &old.config, &old.verifier),
-            &ending,
+            Some(&ending),
             Participant::new(1),
         )
         .await
@@ -585,7 +585,7 @@ fn two_phase_fencing_precedes_lost_signature_and_recovers_from_fenced_crash() {
             seal_for(
                 context.child("missing_signer"),
                 seal_config("lost_a", &old.config, &old.verifier),
-                &ending,
+                Some(&ending),
                 Participant::new(0),
             )
             .await,
@@ -1138,6 +1138,39 @@ fn authority_conflicts_losing_set_independence_and_zero_redundant_writes() {
             .await,
             Err(OpenError::InvalidArtifact)
         ));
+    });
+}
+
+#[test]
+fn sealing_without_a_closing_proof_trims_imported_choices_at_the_inherited_floor() {
+    deterministic::Runner::default().start(|context| async move {
+        let old = ordinary_committee::<Old>(8, 6, vec![Participant::new(0)]);
+        let mut next = ordinary_committee::<Next>(9, 6, vec![Participant::new(0)]);
+        next.network_keys.clone_from(&old.network_keys);
+        next.identities.clone_from(&old.identities);
+        let chain = ChainId::new(0);
+        let first = old
+            .transaction_header(chain, digest(b"first", 1))
+            .block_ref::<Sha256>();
+        let ending = close_ordinary_at_tips(&old, vec![first]);
+        let (_, active) = adopt_successor(&mut next, &[Some(chain)], ending);
+        let outstanding = ((chain, Height::new(2)), digest(b"second", 2));
+        let export = Sealed {
+            producers: vec![Bytes::copy_from_slice(old.identities[0].as_ref())],
+            transfer: seal::Transfer {
+                epoch: old.config.epoch(),
+                signer: Bytes::copy_from_slice(old.identities[1].as_ref()),
+                choices: BTreeMap::from([((chain, first.height()), first.digest()), outstanding]),
+                produced: BTreeMap::new(),
+            },
+        };
+        let imported = active.import(&export).unwrap();
+        let mut config = seal_config("offline", &imported, &next.verifier);
+        config.max_choices = NZUsize!(1);
+        let sealed = seal_for(context, config, None, Participant::new(1))
+            .await
+            .unwrap();
+        assert_eq!(sealed.transfer.choices, BTreeMap::from([outstanding]));
     });
 }
 

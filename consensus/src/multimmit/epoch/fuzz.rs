@@ -1,6 +1,11 @@
 //! Signed closing transcripts. The oracle counts signers at each explicit
 //! height before compression and before any certificate verification.
 
+#[cfg(all(any(test, feature = "fuzz"), not(target_arch = "wasm32")))]
+pub(crate) mod live;
+#[cfg(all(any(test, feature = "fuzz"), not(target_arch = "wasm32")))]
+pub(crate) mod payments;
+
 use super::Candidate;
 use crate::{
     Epochable,

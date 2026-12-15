@@ -15,6 +15,7 @@ use crate::{
             types::{LqcVerifier, MarshalProgress, OutputIndex, Update},
             wire::Key,
         },
+        order::SweepFact,
         scheme::Scheme,
         types::{BlockRef, Body, CertificateId, Lqc, TransactionBlock},
     },
@@ -108,6 +109,25 @@ where
                     return Ok(());
                 }
                 if !self.subscribers.park(block, reply) {
+                    self.metrics.waiters_busy.inc();
+                }
+            }
+            Message::Closing { reply } => {
+                if self.codec.closing_view().is_none() {
+                    let _ = reply.send(Err(Error::Rejected("epoch has no closing view")));
+                } else if !self.closing_waiters.park((), reply) {
+                    self.metrics.waiters_busy.inc();
+                }
+            }
+            Message::RetainClosing { proof, fact, reply } => {
+                let id = proof.id();
+                let Ok(fact) = SweepFact::try_from(&fact) else {
+                    let _ = reply.send(Err(Error::Rejected("invalid closing fact")));
+                    return Ok(());
+                };
+                if self.closing_sync.park(id, reply) {
+                    self.accept_proof(proof, Arc::new(fact));
+                } else {
                     self.metrics.waiters_busy.inc();
                 }
             }
@@ -414,6 +434,23 @@ where
         self.subscribers.sweep();
         self.waiting.sweep();
         self.certificate_waiters.sweep();
+        self.closing_sync.sweep();
+        let synced = self
+            .closing_sync
+            .keys()
+            .copied()
+            .filter(|id| {
+                self.proofs
+                    .index()
+                    .lqc(id)
+                    .is_some_and(|entry| self.proofs.durable(entry.stored))
+            })
+            .collect::<Vec<_>>();
+        for id in synced {
+            for reply in self.closing_sync.remove(&id) {
+                let _ = reply.send(Ok(()));
+            }
+        }
         let (subscribers, blocks) = (&self.subscribers, &self.blocks);
         self.subscribing
             .retain(|block, _| subscribers.contains_key(block) && !blocks.known(*block));

@@ -342,6 +342,11 @@ impl CodecConfig {
         N5f1::quorum(self.participants) as usize
     }
 
+    /// Space for the stable opening preferences and certified alternatives.
+    pub(crate) const fn candidate_limit(self) -> usize {
+        self.participants().saturating_mul(2)
+    }
+
     /// Returns the maximum number of messages accounted by a V-QC, `n`.
     pub const fn vqc_max_messages(self) -> usize {
         self.participants()

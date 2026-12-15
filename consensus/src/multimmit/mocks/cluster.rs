@@ -64,6 +64,11 @@ const PROGRESS_POLL: Duration = Duration::from_millis(100);
 /// How often [`Cluster::wait_view`] polls view progress.
 const VIEW_POLL: Duration = Duration::from_millis(10);
 
+/// Use the same logical page size when opening and sealing a cluster journal.
+pub(crate) fn page_cache() -> CacheRef {
+    CacheRef::new(paged::page_size(4_096), NZUsize!(8))
+}
+
 /// Simulated-network channel of the transaction-block data plane.
 pub const DATA_CHANNEL: u64 = 0;
 
@@ -529,7 +534,22 @@ impl<S: Fixture> Cluster<S> {
         }
         let oracle = start_network(context, identities.clone(), 4 * 1024 * 1024).await;
 
-        let mut cluster = Self {
+        let mut cluster = Self::on_network(context, options, committee, oracle, identities);
+        cluster.heal().await;
+        cluster
+    }
+
+    /// Attach a committee to an existing network. Slots after the committee
+    /// can follow as verifier-only observers.
+    pub(crate) fn on_network(
+        context: &deterministic::Context,
+        options: ClusterOptions,
+        committee: Committee<S>,
+        oracle: Oracle<ed25519::PublicKey, deterministic::Context>,
+        identities: Vec<ed25519::PublicKey>,
+    ) -> Self {
+        assert!(identities.starts_with(&committee.identities));
+        Self {
             options,
             committee,
             context: context.child("cluster"),
@@ -542,9 +562,7 @@ impl<S: Fixture> Cluster<S> {
             proposal_policy: Tuning::default().proposal_policy,
             production_policy: ProductionPolicy::Paused,
             storage_sync_interval: None,
-        };
-        cluster.heal().await;
-        cluster
+        }
     }
 
     fn committee(options: &ClusterOptions, producers: &[Participant]) -> Committee<S> {
@@ -665,7 +683,7 @@ impl<S: Fixture> Cluster<S> {
 
     /// Configure subsequent launches while already running validators keep
     /// their own held sets and private signing journals.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzz"))]
     pub(crate) fn use_committee(&mut self, committee: Committee<S>) {
         assert_eq!(committee.identities, self.committee.identities);
         self.committee = committee;
@@ -857,7 +875,11 @@ impl<S: Fixture> Cluster<S> {
             self.nodes[slot].hooks.task_prefix = Some(engine_context.name().label);
         }
         let config = EngineConfig {
-            scheme: committee.signers[signer].clone(),
+            scheme: committee
+                .signers
+                .get(signer)
+                .unwrap_or(&committee.verifier)
+                .clone(),
             protocol: transfer.map_or_else(
                 || committee.config.clone(),
                 |seal| committee.config.clone().import(&seal).unwrap(),
@@ -874,7 +896,7 @@ impl<S: Fixture> Cluster<S> {
                 callback: self.block_callback.clone(),
             },
             partition_prefix: self.partition_prefix(slot),
-            page_cache: CacheRef::new(paged::page_size(4_096), NZUsize!(8)),
+            page_cache: page_cache(),
             mailbox_size: NonZeroUsize::new(128).unwrap(),
         };
         let mut storage_sync_task: Option<Handle<()>> = None;
@@ -1016,9 +1038,10 @@ impl<S: Fixture> Cluster<S> {
         }
         engine.join().await;
 
+        // Let cancelled children release their storage handles before a restart or seal.
+        self.context.sleep(Duration::from_millis(1)).await;
         #[cfg(test)]
         {
-            self.context.sleep(Duration::from_millis(1)).await;
             let remaining = count_running_tasks(&self.context, &task_prefix);
             assert_eq!(
                 remaining, 0,
