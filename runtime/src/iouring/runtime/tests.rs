@@ -6546,3 +6546,58 @@ fn test_due_sleep_fires_beside_a_full_run_queue() {
         }
     });
 }
+
+/// A fatal pool worker failure destroys the interrupted root outside any
+/// unwind and contains a panic from its destructor, so the runner completes
+/// shutdown and propagates the worker failure instead of aborting.
+#[test]
+fn test_pool_worker_failure_destroys_the_root_outside_any_unwind() {
+    /// Record the thread's unwind state when the root drops, then panic.
+    struct FailingRootGuard(Arc<Mutex<Option<bool>>>);
+
+    impl Drop for FailingRootGuard {
+        fn drop(&mut self) {
+            *self.0.lock() = Some(thread::panicking());
+            panic!("root destructor failed");
+        }
+    }
+
+    let unwinding = Arc::new(Mutex::new(None));
+    let kept = KeptPool::default();
+    let keeper = kept.clone();
+    let cfg = config()
+        .with_worker_threads(NZUsize!(2))
+        .with_catch_panics(true);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let guard = FailingRootGuard(unwinding.clone());
+        Runner::new(cfg).start(|context| async move {
+            let _guard = guard;
+            keeper.keep(&context);
+            let _ = spawn_elsewhere(&context, async move {
+                let _fault = fail_after_completion(Local::current().unwrap().borrow().driver());
+                let (socket, mut peer) = UnixStream::pair().unwrap();
+                socket.set_nonblocking(true).unwrap();
+                peer.write_all(b"x").unwrap();
+                Operation::register(Request::Recv(RecvRequest {
+                    fd: Arc::new(socket.into()),
+                    buf: IoBufMut::with_capacity(1),
+                    offset: 0,
+                    len: 1,
+                    exact: true,
+                    deadline: None,
+                }))
+                .await
+                .unwrap();
+                pending::<()>().await;
+            });
+
+            pending::<()>().await;
+        });
+    }));
+
+    let panic = result.expect_err("losing a pool worker must fail the runner");
+    assert!(extract_panic_message(&*panic).contains("injected service failure after completion"));
+    assert_eq!(*unwinding.lock(), Some(false));
+    assert!(Local::current().is_none());
+    kept.check();
+}
