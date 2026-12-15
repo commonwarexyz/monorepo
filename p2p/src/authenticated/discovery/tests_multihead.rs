@@ -6,13 +6,14 @@ use super::{
     types as discovery_types,
 };
 use crate::{
-    Manager, Provider, Receiver, Recipients, Sender,
+    Blocker as _, Manager, Provider, Receiver, Recipients, Sender,
     authenticated::{
         MAX_PAYLOAD_OVERHEAD,
         data::Data,
         utils::{
-            assert_attacks, assert_closed_without_peer_payload, assert_mesh, dial_as, listen_as,
-            probe_closed, slow_handshakes, stall_handshakes, stall_writer, wait_closed,
+            Attacks, assert_attacks, assert_closed_without_peer_payload, assert_mesh,
+            confirm_live_peer, dial_as, listen_as, probe_closed, slow_handshakes, stall_handshakes,
+            stall_writer, wait_closed, wait_for_release,
         },
     },
     block_peer,
@@ -293,7 +294,8 @@ fn test_multihead_chaos_shaky_network_and_bootstrapper_crash() {
 fn test_multihead_byzantine_gossip_flood_and_slow_peers() {
     const HONEST: usize = 4;
     const CH: u64 = 0;
-    const PROBE_TAG: u8 = 0xBB;
+    const DURING: u8 = 0xDA;
+    const AFTER: u8 = 0xBB;
 
     let cfg = deterministic::Config::default()
         .with_seed(91)
@@ -337,9 +339,8 @@ fn test_multihead_byzantine_gossip_flood_and_slow_peers() {
         let peer_set = Set::try_from(all_names).unwrap();
 
         let mut senders = Vec::new();
-        let seen_probes: Vec<Arc<Mutex<HashSet<usize>>>> = (0..HONEST)
-            .map(|_| Arc::new(Mutex::new(HashSet::new())))
-            .collect();
+        let during: [Arc<Mutex<HashSet<usize>>>; HONEST] = Default::default();
+        let after: [Arc<Mutex<HashSet<usize>>>; HONEST] = Default::default();
 
         for i in 0..HONEST {
             let bootstrappers = if i == 0 {
@@ -369,7 +370,8 @@ fn test_multihead_byzantine_gossip_flood_and_slow_peers() {
             let honest_names_c = honest_names.clone();
             let byz_pk_c = byz_pk.clone();
             let slow_pk_c = slow_pk.clone();
-            let probes = seen_probes[i].clone();
+            let during = during[i].clone();
+            let after = after[i].clone();
             host_ctx.child("reader").spawn(move |_| async move {
                 while let Ok((from, payload)) = receiver.recv().await {
                     if from == byz_pk_c || from == slow_pk_c {
@@ -381,8 +383,14 @@ fn test_multihead_byzantine_gossip_flood_and_slow_peers() {
                         .expect("untracked attacker delivered an application message");
                     let bytes = payload.as_ref();
                     assert!(bytes.len() >= 2 && bytes[1] as usize == idx);
-                    if bytes[0] == PROBE_TAG {
-                        probes.lock().insert(idx);
+                    match bytes[0] {
+                        DURING => {
+                            during.lock().insert(idx);
+                        }
+                        AFTER => {
+                            after.lock().insert(idx);
+                        }
+                        _ => {}
                     }
                 }
             });
@@ -391,15 +399,17 @@ fn test_multihead_byzantine_gossip_flood_and_slow_peers() {
         let ip_ns = Arc::new(union(&union(b"test_namespace", b"_TRACKER"), b"_IP"));
 
         // Keep incomplete handshakes open while other clients send malformed frames.
-        let sl_handle = slow_handshakes(&slowloris_host, honest_addrs.clone());
+        let attacks = Attacks::default();
+        let sl_handle = slow_handshakes(&slowloris_host, honest_addrs.clone(), &attacks);
 
         // Mix malformed length prefixes with arbitrary wire data.
         let gb_targets = honest_addrs.clone();
+        let gb_rounds = attacks.rounds(10);
         let gb_handle = garbage_host
             .context()
             .child("garbage")
             .spawn(move |ctx| async move {
-                for round in 0..10u32 {
+                for round in gb_rounds {
                     for &target in &gb_targets {
                         if let Ok((mut sink, _stream)) = ctx.dial(target).await {
                             let bytes = if round % 2 == 0 {
@@ -419,11 +429,12 @@ fn test_multihead_byzantine_gossip_flood_and_slow_peers() {
         let byz_names = honest_names.clone();
         let byz_ip_ns = ip_ns.clone();
         let attacker = byz_pk.clone();
+        let byz_rounds = attacks.rounds(10);
         let byz_handle = byz_host
             .context()
             .child("byzantine")
             .spawn(move |ctx| async move {
-                for round in 0..10usize {
+                for round in byz_rounds {
                     // Keep each receive half alive until replies to this round can arrive.
                     let mut readers = Vec::new();
                     for (i, &target) in byz_targets.iter().enumerate() {
@@ -570,8 +581,25 @@ fn test_multihead_byzantine_gossip_flood_and_slow_peers() {
                 bulk.resize(8_192, round ^ (i as u8));
                 let _ = sender.send(Recipients::All, bulk, false);
             }
+
+            if round == 4 {
+                // Require fresh delivery in every honest direction while all attackers run.
+                assert_mesh(
+                    &world,
+                    &mut senders,
+                    &during,
+                    DURING,
+                    Duration::from_millis(200),
+                    Duration::from_secs(10),
+                    "discovery under attack",
+                )
+                .await;
+            }
             world.sleep(Duration::from_millis(250)).await;
         }
+
+        // A delayed probe from the attack cannot satisfy the recovery round.
+        attacks.finish_probes();
         sl_handle.await.unwrap();
         gb_handle.await.unwrap();
         byz_handle.await.unwrap();
@@ -581,18 +609,18 @@ fn test_multihead_byzantine_gossip_flood_and_slow_peers() {
         assert_mesh(
             &world,
             &mut senders,
-            &seen_probes,
-            PROBE_TAG,
+            &after,
+            AFTER,
             Duration::from_millis(200),
             Duration::from_secs(30),
-            "discovery under attack",
+            "discovery after attacks",
         )
         .await;
     });
 }
 
 /// Blocking a slow reader interrupts a pending write and releases its reservation.
-/// No application frame from the old connection may follow the block.
+/// The old connection must stop delivering application frames by the time it is released.
 #[test_traced]
 fn test_multihead_block_kills_stalled_slow_reader() {
     let cfg = deterministic::Config::default()
@@ -617,8 +645,8 @@ fn test_multihead_block_kills_stalled_slow_reader() {
         let ctx_b = host_b.context();
         let mut listener_b = ctx_b.bind(addr_b).await.unwrap();
 
-        let (armed_tx, armed_rx) = oneshot::channel::<()>();
-        let (blocked_tx, blocked_rx) = oneshot::channel::<()>();
+        let (armed_tx, armed_rx) = oneshot::channel();
+        let (blocked_tx, blocked_rx) = oneshot::channel();
         let (closed_tx, closed_rx) = oneshot::channel::<()>();
 
         let pk_a_c = pk_a.clone();
@@ -662,10 +690,10 @@ fn test_multihead_block_kills_stalled_slow_reader() {
                     break;
                 }
             }
-            let _ = armed_tx.send(());
+            let _ = armed_tx.send(tx_b);
 
-            // Only probe the old connection after the tracker has processed the block.
-            blocked_rx.await.unwrap();
+            // Wait for the controller to observe the old connection's release.
+            let tx_b = blocked_rx.await.unwrap();
             let after = discovery_types::Payload::<ed25519::PublicKey>::Data(Data {
                 channel: 0,
                 message: IoBuf::from(b"after-block".as_slice()),
@@ -700,7 +728,8 @@ fn test_multihead_block_kills_stalled_slow_reader() {
             vec![(pk_b.clone(), addr_b.into())],
             MAX_MESSAGE_SIZE,
         );
-        cfg_a.block_duration = Duration::from_millis(500);
+        let block_duration = Duration::from_millis(500);
+        cfg_a.block_duration = block_duration;
         cfg_a.peer_connection_cooldown = Duration::from_millis(50);
         cfg_a.dial_frequency = NZDuration!(Duration::from_millis(50));
         let (mut net_a, mut oracle_a) = Network::new(host_a.context().child("network"), cfg_a);
@@ -714,7 +743,7 @@ fn test_multihead_block_kills_stalled_slow_reader() {
         assert_eq!(payload.as_ref(), b"before-block");
         let sent = sender_a.send(Recipients::One(pk_b.clone()), b"arm".as_slice(), true);
         assert_eq!(sent, vec![pk_b.clone()]);
-        armed_rx.await.unwrap();
+        let mut tx_b = armed_rx.await.unwrap();
 
         // Hold one authenticated frame across the unread socket window.
         stall_writer(
@@ -727,14 +756,18 @@ fn test_multihead_block_kills_stalled_slow_reader() {
         )
         .await;
 
-        // Wait for the tracker to apply the block before probing the old connection.
-        //
-        // tracker    block B -> peer set reply
-        // probe                           -> send until closed
+        // The connection must still carry a fresh B-to-A frame after the window fills.
+        confirm_live_peer(&mut tx_b, &mut receiver_a, &pk_b).await;
+
+        // Subscribe after the block so the first snapshot confirms the tracker applied it.
         let block_time = world.current();
         block_peer(&mut oracle_a, pk_b.clone());
-        let _ = oracle_a.peer_set(0).await;
-        let _ = blocked_tx.send(());
+        let mut blocked = oracle_a.blocked();
+        assert!(blocked.recv().await.unwrap().position(&pk_b).is_some());
+
+        // Check the old socket within the same 50 ms budget as the release.
+        wait_for_release(&host_a, &pk_b, block_time).await;
+        let _ = blocked_tx.send(tx_b);
         assert_closed_without_peer_payload(
             &world,
             &mut receiver_a,
@@ -749,11 +782,11 @@ fn test_multihead_block_kills_stalled_slow_reader() {
         let (from, payload) = receiver_a.recv().await.unwrap();
         assert_eq!(from, pk_b);
         assert_eq!(payload.as_ref(), b"after-unblock");
+        assert!(world.current() >= block_time + block_duration);
     });
 }
 
-/// Peers 1 and 2 exchange messages both ways after peer 2 moves to a new IP,
-/// even while dials to its old address are blackholed.
+/// Peer 1 must learn and dial peer 2's new address while the old one stays blackholed.
 #[test_traced]
 fn test_multihead_discovery_ip_migration_under_blackhole() {
     let cfg = deterministic::Config::default()
@@ -800,11 +833,12 @@ fn test_multihead_discovery_ip_migration_under_blackhole() {
         let mut senders = Vec::new();
         let mut receivers = Vec::new();
         for i in 0..3 {
-            let host_ctx = hosts[i].context();
-            let (mut network, mut oracle) = Network::new(
-                host_ctx.child("network"),
-                make_cfg(signers[i].clone(), addrs[i], i == 0),
-            );
+            // An unused advertised port prevents peer 2 from dialing back into peer 1.
+            let mut cfg = make_cfg(signers[i].clone(), addrs[i], i == 0);
+            if i == 1 {
+                cfg.dialable = SocketAddr::new(ips[i], 9001).into();
+            }
+            let (mut network, mut oracle) = Network::new(hosts[i].context().child("network"), cfg);
             let (s, r) = network.register(0, Quota::per_second(NZU32!(100)));
             oracle.track(0, keyed_peers(peer_set.clone()));
             network.start();
@@ -1368,6 +1402,9 @@ fn test_multihead_byzantine_protocol_edge_cases() {
             &net, &host_a, &mut sender_a, &pk_byz, vec![0x77; LIMIT as usize], 100,
         ).await;
 
+        confirm_live_peer(&mut tx, &mut receiver_a, &pk_byz).await;
+
+        // Evict the slow peer only after validating the reverse path.
         let evict_time = world.current();
         for oracle in [&mut oracle_a, &mut oracle_b, &mut oracle_c2] {
             oracle.track(1, keyed_peers(honest_set.clone()));
@@ -1375,7 +1412,8 @@ fn test_multihead_byzantine_protocol_edge_cases() {
         }
         assert!(oracle_a.peer_set(2).await.is_some());
 
-        // Probe the old connection only after the tracker has processed both sets.
+        // Check the old socket within the same 50 ms budget as the release.
+        wait_for_release(&host_a, &pk_byz, evict_time).await;
         let (closed_tx, closed_rx) = oneshot::channel::<()>();
         let _evict_probe = ctx_byz.child("evict_probe").spawn(move |_| async move {
             let after = discovery_types::Payload::<ed25519::PublicKey>::Data(Data {

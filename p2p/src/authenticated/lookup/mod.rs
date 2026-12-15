@@ -533,6 +533,7 @@ mod tests {
             relay::Relay,
             router::{Actor as RouterActor, Config as RouterConfig, Messenger as RouterMessenger},
             stream::test_upgrader,
+            utils::assert_mesh_metrics,
         },
     };
     use commonware_actor::{Feedback, Unreliable};
@@ -541,7 +542,7 @@ mod tests {
     use commonware_runtime::{
         Clock, IoBuf, IoBufs, Metrics, Network as RNetwork, Quota, Resolver, Runner, Sink, Spawner,
         Stream, Supervisor as _, deterministic,
-        telemetry::metrics::{count_running_tasks, metric_samples, metric_sum},
+        telemetry::metrics::{count_running_tasks, metric_samples},
         tokio,
     };
     use commonware_stream::{
@@ -3434,13 +3435,8 @@ mod tests {
                 }
             }
 
-            // Each active host exports its own socket counters, whichever side dialed.
-            for host in &hosts[..2] {
-                let metrics = host.context().encode();
-                let connections = metric_sum(&metrics, "inbound_connections_total", &[])
-                    + metric_sum(&metrics, "outbound_connections_total", &[]);
-                assert!(connections > 0.0);
-            }
+            // Check socket activity and per-host visibility on the connected mesh.
+            assert_mesh_metrics(&hosts[..2], &pks[..2]);
         });
     }
 }
