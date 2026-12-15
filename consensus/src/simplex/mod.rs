@@ -639,8 +639,8 @@
 //! Raw votes from peers are neither journaled nor rebroadcast, though they may be reported as
 //! unverified [`types::Activity`].
 //!
-//! The voter uses `{partition}-journal` or the populated legacy `{partition}`. It writes each
-//! view to section `view / views_per_section` and syncs each iteration's appends together
+//! The voter writes each view to section `view / views_per_section` in the configured
+//! [partition](config::Config::partition). It syncs each iteration's appends together
 //! before broadcasting any vote or certificate.
 //!
 //! Each section holds one open file. Larger [sections](config::Config::views_per_section)
@@ -4168,8 +4168,8 @@ mod tests {
             }
 
             // Local votes reach the reporter after sync. Check both layouts before the crash.
-            let legacy = format!("{}-journal", participants[1]);
-            let batched = format!("{}-journal", participants[2]);
+            let legacy = participants[1].to_string();
+            let batched = participants[2].to_string();
             assert_eq!(context.scan(&legacy).await.unwrap(), [1u64.to_be_bytes()]);
             assert_eq!(context.scan(&batched).await.unwrap(), [0u64.to_be_bytes()]);
 

@@ -847,11 +847,6 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
             .and_then(|round| round.broadcast_finalization())
     }
 
-    /// Returns whether the signing scheme maintains monotonic state across restarts.
-    pub fn is_stateful_signer(&self) -> bool {
-        self.scheme.is_stateful()
-    }
-
     /// Recovers a stateful signer's slot from its own vote.
     ///
     /// Our vote is durable before anyone can include it in a certificate.
@@ -869,7 +864,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
             self.is_me(attestation.signer),
             "journal belongs to another signer"
         );
-        if !self.is_stateful_signer() {
+        if !self.scheme.is_stateful() {
             return None;
         }
         let signature = attestation

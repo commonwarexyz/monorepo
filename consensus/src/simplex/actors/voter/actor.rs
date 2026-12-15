@@ -52,40 +52,6 @@ use std::{
 };
 use tracing::{Instrument as _, Span, debug, info, info_span, trace, warn};
 
-/// Maximum partition name length accepted by [Storage].
-const MAX_PARTITION_NAME_LEN: usize = 255;
-
-/// Lists blobs in `partition`, returning an empty list when the partition does not exist.
-async fn scan_partition<E: Storage>(context: &E, partition: &str) -> Vec<Vec<u8>> {
-    match context.scan(partition).await {
-        Ok(blobs) => blobs,
-        Err(commonware_runtime::Error::PartitionMissing(_)) => Vec::new(),
-        Err(err) => panic!("unable to scan partition {partition}: {err}"),
-    }
-}
-
-/// Selects the journal partition for `prefix`, preferring legacy `prefix` if it already
-/// holds data and `{prefix}-journal` otherwise. Panics if both contain data.
-///
-/// Legacy `prefix` is checked first so a populated 248..=255-byte legacy partition never
-/// scans an overlong `{prefix}-journal` name that storage could not have created.
-async fn select_journal_partition<E: Storage>(context: &E, prefix: &str) -> String {
-    let legacy_blobs = scan_partition(context, prefix).await;
-    let journal_partition = format!("{prefix}-journal");
-    if !legacy_blobs.is_empty() {
-        if journal_partition.len() <= MAX_PARTITION_NAME_LEN {
-            let journal_blobs = scan_partition(context, &journal_partition).await;
-            assert!(
-                journal_blobs.is_empty(),
-                "both legacy and journal partitions contain data: legacy={prefix} journal={journal_partition}"
-            );
-        }
-        prefix.to_string()
-    } else {
-        journal_partition
-    }
-}
-
 /// Messages built and recorded during an event loop iteration, staged for
 /// broadcast after the journal sync barrier (see [Actor::construct] and
 /// [Actor::notify]).
@@ -202,7 +168,6 @@ pub struct Actor<
     page_cache: CacheRef,
     journal: Option<Journal<E, Artifact<S, D>>>,
     dirty_view: Option<View>,
-    // Highest local signing slot and the view of the vote that spent it.
     last_signed: Option<(u64, View)>,
 
     mailbox_receiver: mailbox::Receiver<Message<S, D>>,
@@ -1202,24 +1167,12 @@ impl<
         let mut vote_sender = WrappedSender::new(vote_sender);
         let mut certificate_sender = WrappedSender::new(certificate_sender);
 
-        // A tree with a separate slot watermark may have no surviving vote for that slot.
-        let journal_ctx = self.context.child("journal");
-        if self.state.is_stateful_signer() {
-            let metadata = format!("{}-metadata", self.partition);
-            assert!(
-                metadata.len() > MAX_PARTITION_NAME_LEN
-                    || scan_partition(&journal_ctx, &metadata).await.is_empty(),
-                "signer metadata found in {metadata}, use a fresh signing tree and partition"
-            );
-        }
-
-        // Open the journal (at `{partition}-journal`, or legacy `{partition}` if populated).
-        // Replayed artifacts become in-memory state, so journal pages don't need OS page caching.
-        let journal_partition = select_journal_partition(&journal_ctx, &self.partition).await;
+        // Open the journal. Replayed artifacts become in-memory state, so journal pages don't
+        // need to stay in the OS page cache.
         let mut replay = Journal::<_, Artifact<S, D>>::init(
-            journal_ctx,
+            self.context.child("journal"),
             JConfig {
-                partition: journal_partition,
+                partition: self.partition.clone(),
                 compression: None, // most of the data is not compressible
                 codec_config: self.certificate_config.clone(),
                 page_cache: self.page_cache.clone(),

@@ -206,20 +206,11 @@ where
     /// Strategy for parallel operations.
     pub strategy: T,
 
-    /// Partition prefix for the consensus engine.
+    /// Journal partition for the consensus engine.
     ///
-    /// Use a separate partition for each epoch and signer. A listener needs its own
-    /// partition so it cannot prune another node's signing history.
-    ///
-    /// New journals use `{partition}-journal`. The prefix must fit the 255-byte
-    /// storage limit with the suffix (247 bytes maximum). Existing unsuffixed
-    /// journals continue in place. Older binaries that read only `{partition}`
-    /// cannot see a suffixed journal. Startup panics if both contain data.
-    ///
-    /// Each stateful signing tree needs exclusive use of one journal for its entire
-    /// lifetime. Keep it intact and reopen it only with that signer. If
-    /// `{partition}-metadata` contains blobs, the journal alone may lack the highest
-    /// spent slot. Startup refuses that tree. Use a fresh tree and partition.
+    /// Use a separate partition for each node and epoch, including listeners.
+    /// Keep a stateful signer's journal intact and exclusive to its signing tree
+    /// for the tree's lifetime. Losing the journal can cause one-time key reuse.
     pub partition: String,
 
     /// Maximum number of messages held in the ready queue of each mailbox inside the

@@ -705,7 +705,7 @@ mod tests {
         let mut replay = Journal::<_, Artifact<S, Sha256Digest>>::init(
             context.child("journal"),
             JConfig {
-                partition: format!("{partition}-journal"),
+                partition,
                 compression: None,
                 codec_config: scheme.certificate_codec_config(),
                 page_cache,
@@ -895,7 +895,7 @@ mod tests {
 
     async fn journal_sections(context: &deterministic::Context, partition: &str) -> Vec<u64> {
         let mut sections: Vec<_> = context
-            .scan(&format!("{partition}-journal"))
+            .scan(partition)
             .await
             .unwrap()
             .into_iter()
@@ -14761,7 +14761,7 @@ mod tests {
         handle
     }
 
-    /// Counts the journaled finalizations at `view` in `{partition}-journal`.
+    /// Counts the journaled finalizations at `view` in `partition`.
     async fn journaled_finalizations<S>(
         context: deterministic::Context,
         partition: String,
@@ -14775,7 +14775,7 @@ mod tests {
         let mut replay = Journal::<_, Artifact<S, Sha256Digest>>::init(
             context.child("journal"),
             JConfig {
-                partition: format!("{partition}-journal"),
+                partition,
                 compression: None,
                 codec_config: scheme.certificate_codec_config(),
                 page_cache,
@@ -15049,10 +15049,6 @@ mod tests {
             handle.abort();
             let _ = handle.await;
             assert_eq!(journal_sections(&context, PARTITION).await, pinned);
-            assert!(matches!(
-                context.scan(&format!("{PARTITION}-metadata")).await,
-                Err(Error::PartitionMissing(_))
-            ));
 
             // A configured floor suppresses old activity but must still recover the signing slot.
             let (schemes, (mut mailbox, mut batcher, mut resolver, _, reporter, handle)) =
@@ -15080,36 +15076,6 @@ mod tests {
             let _ = handle.await;
             assert_eq!(schemes[0].next_slot(), Some(3));
             assert_eq!(journal_sections(&context, PARTITION).await, released);
-        });
-    }
-
-    #[test_traced("WARN")]
-    #[should_panic(expected = "signer metadata found")]
-    fn test_wots_c_rejects_legacy_signer_metadata() {
-        deterministic::Runner::timed(Duration::from_secs(20)).start(|context| async move {
-            // A separate counter can outlive every local vote in the journal.
-            let Fixture {
-                participants,
-                schemes,
-                ..
-            } = wots_fixture();
-            let partition = format!("voter_test_{}-metadata", participants[0]);
-            drop(context.open(&partition, b"legacy").await.unwrap());
-
-            // An empty journal cannot establish the next unused slot for this tree.
-            let oracle =
-                start_test_network_with_peers(context.child("network"), participants.clone(), true)
-                    .await;
-            let (_mailbox, mut batcher, _resolver, _, _) = setup_voter(
-                &context,
-                &oracle,
-                &participants,
-                &schemes,
-                RoundRobin::<Sha256>::default(),
-                VoterOptions::default(),
-            )
-            .await;
-            let _ = batcher.recv().await;
         });
     }
 
@@ -15265,128 +15231,5 @@ mod tests {
             assert_eq!(vote.view(), View::new(21));
             assert_eq!(vote.attestation.signature.get().unwrap().slot, 1);
         });
-    }
-
-    /// Voters restarting over a legacy unsuffixed journal partition (including a 250-byte name
-    /// where `{partition}-journal` exceeds the 255-byte storage limit) keep reading from it
-    /// without populating `{partition}-journal`.
-    #[test_traced("WARN")]
-    fn test_voter_journal_uses_legacy_partition_when_populated() {
-        for partition in [
-            "voter_legacy_partition".to_string(),
-            format!("legacy_{}", "a".repeat(243)),
-        ] {
-            let runner = deterministic::Runner::timed(Duration::from_secs(20));
-            runner.start(move |mut context| async move {
-                let n = 4;
-                let epoch = Epoch::new(333);
-                let namespace = b"voter_legacy_partition".to_vec();
-                let Fixture {
-                    participants,
-                    schemes,
-                    ..
-                } = ed25519::fixture(&mut context, &namespace, n);
-                let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
-
-                // Seed a finalization at view 10 directly in the legacy unsuffixed partition.
-                let fin_view = View::new(10);
-                let fin_proposal = Proposal::new(
-                    Round::new(epoch, fin_view),
-                    View::new(9),
-                    Sha256::hash(&[b"legacy-finalized"]),
-                );
-                let finalizes: Vec<_> = schemes[..3]
-                    .iter()
-                    .map(|s| Finalize::sign(s, fin_proposal.clone()).unwrap())
-                    .collect();
-                let finalization =
-                    Finalization::from_finalizes(&schemes[0], non_empty![@&finalizes], &Sequential)
-                        .expect("quorum forms finalization");
-
-                let mut replay =
-                    Journal::<_, Artifact<ed25519::Scheme<PublicKey>, Sha256Digest>>::init(
-                        context.child("seed_legacy_journal"),
-                        JConfig {
-                            partition: partition.clone(),
-                            compression: None,
-                            codec_config: schemes[0].certificate_codec_config(),
-                            page_cache: page_cache.clone(),
-                            write_buffer: NZUsize!(1024 * 1024),
-                            replay_buffer: NZUsize!(1024 * 1024),
-                        },
-                        ReadOptions::DONT_CACHE,
-                    )
-                    .await
-                    .expect("unable to open legacy journal");
-                while let Some(item) = replay.next().await {
-                    item.expect("unable to replay");
-                }
-                let journal = replay.finish().expect("unable to finish replay");
-                let (journal, _, _) = journal
-                    .append(fin_view.get(), &Artifact::Finalization(finalization))
-                    .await
-                    .expect("unable to append legacy finalization");
-                journal
-                    .sync(fin_view.get())
-                    .await
-                    .expect("unable to sync legacy journal");
-
-                // Start the voter over `partition` from genesis and confirm it replays view 10
-                // from the legacy partition without populating `{partition}-journal`.
-                let mut restarted = context.child("restarted");
-                let oracle = start_test_network_with_peers(
-                    restarted.child("network"),
-                    participants.clone(),
-                    true,
-                )
-                .await;
-                let (
-                    _mailbox,
-                    mut batcher_receiver,
-                    mut resolver_receiver,
-                    _relay,
-                    _reporter,
-                    handle,
-                ) = start_voter_with_floor(
-                    &mut restarted,
-                    &oracle,
-                    &participants,
-                    &schemes,
-                    RoundRobin::<Sha256>::default(),
-                    VoterFloorStart {
-                        partition: partition.clone(),
-                        epoch,
-                        floor: Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
-                        views_per_section: VIEWS_PER_SECTION,
-                        skip_budget: u64::MAX,
-                        page_cache,
-                        certifier: mocks::application::Certifier::Always,
-                    },
-                )
-                .await;
-                expect_restarted_voter_at_floor(
-                    &mut context,
-                    &mut batcher_receiver,
-                    &mut resolver_receiver,
-                    fin_view,
-                )
-                .await;
-                handle.abort();
-                let _ = handle.await;
-
-                let journal_partition = format!("{partition}-journal");
-                if journal_partition.len() <= 255 {
-                    let new_partition_empty = match context.scan(&journal_partition).await {
-                        Err(commonware_runtime::Error::PartitionMissing(_)) => true,
-                        Ok(blobs) => blobs.is_empty(),
-                        Err(err) => panic!("unexpected scan error: {err}"),
-                    };
-                    assert!(
-                        new_partition_empty,
-                        "legacy partition replay must not populate {{partition}}-journal"
-                    );
-                }
-            });
-        }
     }
 }
