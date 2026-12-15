@@ -64,6 +64,16 @@ pub(crate) enum Message<H: Hasher, S: Scheme, B: Body<H>> {
         fetch: bool,
         reply: CertificateReply<S, H::Digest>,
     },
+    /// Find a durable closing proof, asking peers if necessary.
+    Closing {
+        reply: Reply<CertificateId<H::Digest>>,
+    },
+    /// Persist the exact verified candidate before an opening vote can depend on it.
+    RetainClosing {
+        proof: LqcProof<S, H::Digest>,
+        fact: FinalityFact<H::Digest>,
+        reply: Reply<()>,
+    },
     /// Return the newest retained floor at or below an output index.
     FloorAt {
         at: OutputIndex,

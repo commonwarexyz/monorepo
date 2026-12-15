@@ -2,7 +2,9 @@ use super::*;
 use crate::{
     multimmit::{
         actors::verifier::verify as verify_job,
+        config::LeaderSchedule,
         machine::{Capability, Input, Machine},
+        marshal::boundary::Request,
         types::{Artifact, Tally, ViewMessage, Vote, Vqc},
     },
     types::Attributable as _,
@@ -990,5 +992,112 @@ fn a_losing_opener_acquires_the_winner_and_reopens_its_checkpoint() {
                     if proof.lqc().leader().predecessor() == Some(winner.id())
             )
         }));
+    });
+}
+
+/// A legal rotation can alternate an honest and a faulty leader forever.
+/// Seeing fresh proposals from the faulty leader must not displace the honest choice.
+#[test]
+fn opening_claims_survive_equivocation_and_restart_without_blocking_quorums() {
+    deterministic::Runner::default().start(|context| async move {
+        let old = committee::<Old>(8);
+        let mut next = committee::<Old>(9);
+        next.network_keys.clone_from(&old.network_keys);
+        next.identities.clone_from(&old.identities);
+        let schedule =
+            LeaderSchedule::from_order([0, 1, 0, 1, 0, 1].map(Participant::new).to_vec(), 6)
+                .unwrap();
+        let template = next.config.clone().with_leaders(schedule).unwrap();
+        configure(&mut next, template);
+        let request =
+            Request::<Sha256, _, _>::new(&old.config, &old.verifier, &next.verifier).unwrap();
+        let open = || request.bootstrap(context.child("claims"), "validator");
+        let mut book = open().await.unwrap();
+        let candidate = |view| {
+            let proof = quorum(&old, leader(&old, view), &vec![empty_report(&old); 5]);
+            Candidate::verify::<Sha256, _>(
+                &old.config,
+                &old.verifier,
+                &proof,
+                &mut test_rng(),
+                &Sequential,
+            )
+            .unwrap()
+            .finish()
+            .unwrap()
+        };
+        let own = candidate(5);
+        book.remember(&own).await.unwrap();
+        let hint = |c: &Candidate<D>, view, certified| Activity::<Old, D>::CandidateRequired {
+            id: c.id(),
+            view: View::new(view),
+            certified,
+        };
+        let withheld = candidate(6);
+        assert_eq!(
+            book.needed(&hint(&withheld, 1, false)).await.unwrap(),
+            Some(withheld.id())
+        );
+        // Crash before even receiving the requested data. The slot is already bound.
+        drop(book);
+        let mut book = open().await.unwrap();
+        let honest = candidate(7);
+        assert_eq!(
+            book.needed(&hint(&honest, 2, false)).await.unwrap(),
+            Some(honest.id())
+        );
+        book.remember(&honest).await.unwrap();
+        for turn in 1..=12 {
+            let other = candidate(7 + turn);
+            assert_eq!(
+                book.needed(&hint(&other, 2 * turn + 1, false))
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+        let winner = candidate(20);
+        assert_eq!(
+            book.needed(&hint(&winner, 25, true)).await.unwrap(),
+            Some(winner.id())
+        );
+        book.remember(&winner).await.unwrap();
+        drop(book);
+        let book = open().await.unwrap();
+        assert_eq!(book.held().unwrap(), &[own.id(), honest.id(), winner.id()]);
+        let held = [own, honest, winner.clone()];
+        let successor = next
+            .config
+            .clone()
+            .open_successor(
+                request.sources(),
+                PriorParticipation::ImmediatePredecessor,
+                &held,
+                |_| true,
+            )
+            .unwrap();
+        let mut remote = next.clone();
+        let elected = next
+            .config
+            .clone()
+            .open_successor(
+                request.sources(),
+                PriorParticipation::ImmediatePredecessor,
+                std::slice::from_ref(&winner),
+                |_| true,
+            )
+            .unwrap();
+        configure(&mut remote, elected);
+        let proof = quorum(&remote, leader(&remote, 1), &[]);
+        configure(&mut next, successor);
+        let selected = Selected::verify::<Sha256, _>(
+            &next.config,
+            &next.verifier,
+            &proof,
+            &mut test_rng(),
+            &Sequential,
+        )
+        .unwrap();
+        assert_eq!(selected.candidate().id(), winner.id());
     });
 }

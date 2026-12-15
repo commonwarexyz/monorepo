@@ -120,7 +120,13 @@ where
             .floor
             .and_then(|floor| self.proofs.index().lqc(&floor))
             .map(|entry| entry.view);
-        if let Some(floor) = floor_view {
+        // Different closing quorums can end at the same floor but carry
+        // different payment reports. Keep them available by exact ID.
+        let closing_at_base = proof.lqc().leader().frozen().is_some()
+            && proof.lqc().leader().history() == durable.base;
+        if let Some(floor) = floor_view
+            && !closing_at_base
+        {
             let view = proof.lqc().view();
             if view < floor || durable.floor == Some(proof.id()) {
                 return;
@@ -427,7 +433,10 @@ where
             } => {
                 self.verifying_proof = false;
                 // A floor install or a new history can retire the query during verification.
-                if self.proof_after != Some(after) || self.order.cut().history() != after {
+                let key = Key::Proofs { after };
+                if !self.asked.in_flight(&key)
+                    || after.is_some_and(|history| self.order.cut().history() != history)
+                {
                     let _ = verdict.send(Outcome::Ignored);
                     return;
                 }
@@ -437,8 +446,10 @@ where
                     let _ = verdict.send(Outcome::Invalid);
                     return;
                 };
-                self.proof_after = None;
-                self.asked.settle(&Key::Proofs { after: Some(after) });
+                if after.is_some() {
+                    self.proof_after = None;
+                }
+                self.asked.settle(&key);
                 let commitment = proof.lqc().leader().history();
                 let _ = verdict.send(Outcome::Resolved(Resolution::Complete));
                 if self.proofs.insert_record(commitment, Arc::clone(&record)) {
@@ -545,10 +556,41 @@ where
         self.issue(Key::Records { before }, 0);
     }
 
+    /// Unlike an incremental history query, a close may share the current
+    /// history and output index. Always ask for the newest proof in that case.
+    fn drive_closing(&mut self) {
+        let key = Key::Proofs { after: None };
+        self.closing_waiters.sweep();
+        if self.closing_waiters.contains_key(&()) {
+            let Some(id) = self.proofs.closing() else {
+                if !self.verifying_proof && !self.asked.in_flight(&key) {
+                    self.issue(key, 0);
+                }
+                return;
+            };
+            // The proof authenticates its own frozen record. Recovering the
+            // rest of the prefix is a separate walk and may take much longer.
+            if self
+                .proofs
+                .index()
+                .lqc(&id)
+                .is_some_and(|entry| self.proofs.durable(entry.stored))
+            {
+                for reply in self.closing_waiters.remove(&()) {
+                    let _ = reply.send(Ok(id));
+                }
+            }
+        }
+        if self.asked.in_flight(&key) {
+            self.cancel_request(key);
+        }
+    }
+
     /// Connects missing history and asks peers for a proof when consensus has been quiet.
     pub(super) fn drive_walk(&mut self) {
         let now = self.context.current();
         self.drive_records(now);
+        self.drive_closing();
         let history = self.order.cut().history();
         if let Some(after) = self.proof_after
             && after != history
