@@ -1593,17 +1593,19 @@ impl Host {
         // poll, before cancellation can take the future lock.
         state.shutdown.interrupt();
         let retired = state.settle_storage();
-        let cleanup = catch_unwind(AssertUnwindSafe(|| {
-            executor.fabric.revoke_host(self.ip);
-            for task in tasks {
-                task.cancel();
-            }
-            drop(retired);
-        }));
+
+        // An active poll or wake can still hold a task after it leaves the table.
+        // Cancel each one before publishing the image, even if an earlier drop panics.
+        let mut cleanup = catch_unwind(AssertUnwindSafe(|| executor.fabric.revoke_host(self.ip)));
+        for task in tasks {
+            let canceled = catch_unwind(AssertUnwindSafe(move || task.cancel()));
+            cleanup = cleanup.and(canceled);
+        }
+        let released = catch_unwind(AssertUnwindSafe(|| drop(retired)));
 
         // A caught destructor panic must still leave a recoverable image.
         state.finish_crash(&executor);
-        if let Err(payload) = cleanup {
+        if let Err(payload) = cleanup.and(released) {
             resume_unwind(payload);
         }
     }
@@ -5530,11 +5532,26 @@ mod tests {
                     });
                 }
 
-                // A task on another host can observe the panic through its handle.
+                // A wake can retain the last task after the crash removes it from the table.
+                // Its future must still be canceled before the panic reaches the caller.
                 if caught {
+                    let last = host.context().spawn(|_| pending::<()>());
+                    let waking = world
+                        .executor()
+                        .tasks
+                        .running
+                        .lock()
+                        .values()
+                        .next_back()
+                        .unwrap()
+                        .clone();
+
+                    // A task on another host can observe the panic through its handle.
                     let other = world.host(IpAddr::from([10, 0, 0, 2]));
                     let crash = other.context().spawn(move |_| async move { host.crash() });
                     assert!(matches!(crash.await, Err(Error::Exited)));
+                    assert!(matches!(last.now_or_never(), Some(Err(Error::Closed))));
+                    drop(waking);
                 } else {
                     host.crash();
                 }

@@ -125,10 +125,7 @@ enum Waiter {
 
 impl Waiter {
     fn new(waker: &Waker) -> Self {
-        match SocketTask::current(waker) {
-            Some(task) => Self::Task(task),
-            None => Self::Callback(waker.clone()),
-        }
+        SocketTask::current(waker).map_or_else(|| Self::Callback(waker.clone()), Self::Task)
     }
 
     fn notify(self) -> Option<Waker> {
