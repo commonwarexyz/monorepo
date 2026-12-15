@@ -164,10 +164,10 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
                 match msg {
                     types::Message::Data(data) => inbox.deliver(data).await?,
                     types::Message::Ping => {
-                        ping_throttle.receive(true).await;
-
                         // We ignore ping messages, they are only used to keep
-                        // the connection alive
+                        // the connection alive. The throttle counts a ping over quota as rate
+                        // limited.
+                        ping_throttle.try_receive(true);
                     }
                 }
             }
@@ -183,12 +183,16 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticated::{data::Data, router, stream::test_upgrader};
+    use crate::{
+        Receiver as _,
+        authenticated::{data::Data, router, stream::test_upgrader},
+    };
     use commonware_codec::Encode;
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer,
         ed25519::{PrivateKey, PublicKey},
     };
+    use commonware_macros::select;
     use commonware_runtime::{
         Error as RuntimeError, IoBuf, IoBufs, Runner, Spawner, Supervisor as _, deterministic,
         mocks, telemetry::metrics::MetricsExt as _,
@@ -654,6 +658,109 @@ mod tests {
                 matches!(result, Err(Error::DecodeFailed(_))),
                 "Expected DecodeFailed error, got: {result:?}"
             );
+        });
+    }
+
+    /// Checks that a ping over quota is counted without delaying the data behind it.
+    #[test]
+    fn test_ping_over_quota_does_not_delay_data() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            let signer = PrivateKey::from_seed(1);
+            let remote_signer = PrivateKey::from_seed(2);
+            let local_pk = signer.public_key();
+            let remote_pk = remote_signer.public_key();
+
+            let (local_sink, remote_stream) = mocks::Channel::init();
+            let (remote_sink, local_stream) = mocks::Channel::init();
+            let local_handshake = handshake(signer.clone());
+            let remote_handshake = handshake(remote_signer.clone());
+            let listener_handle = context.child("listener").spawn({
+                move |ctx| async move {
+                    remote_handshake
+                        .listen(
+                            ctx,
+                            STREAM_NAMESPACE,
+                            MAX_MESSAGE_SIZE,
+                            |_| async move {
+                                vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                    sake::X25519,
+                                    sake::Legacy::V1,
+                                    cups::Version::V1,
+                                )]
+                                .into()
+                            },
+                            remote_stream,
+                            remote_sink,
+                        )
+                        .await
+                        .map(|(peer, suite, _, sender, receiver)| (peer, suite, sender, receiver))
+                        .map(|(_, _, sender, receiver)| (sender, receiver))
+                }
+            });
+            let (mut local_sender, _local_receiver) = local_handshake
+                .dial(
+                    context.child("dialer"),
+                    STREAM_NAMESPACE,
+                    MAX_MESSAGE_SIZE,
+                    remote_pk.clone(),
+                    SakeCupsSuite::keyed::<PublicKey, _>(
+                        sake::X25519,
+                        sake::Legacy::V1,
+                        cups::Version::V1,
+                    ),
+                    None,
+                    local_stream,
+                    local_sink,
+                )
+                .await
+                .map(|(_, sender, receiver)| (sender, receiver))
+                .expect("dial failed");
+            let (remote_sender, remote_receiver) = listener_handle
+                .await
+                .expect("listen failed")
+                .expect("listen result failed");
+
+            let cfg = default_peer_config(context.child("config"));
+            let received = cfg.received_messages.clone();
+            let rate_limited = cfg.rate_limited.clone();
+            let (peer_actor, _mailbox, _relay) =
+                Actor::<deterministic::Context, PublicKey>::new(context.child("actor"), cfg);
+            let mut channels = create_channels(context.child("channels"));
+            let (_sender, mut receiver) = channels.register(
+                0,
+                Quota::per_second(NonZeroU32::new(1).unwrap()),
+                context.child("channel"),
+            );
+            let peer = local_pk.clone();
+            let _handle = context
+                .child("peer")
+                .spawn(move |_| peer_actor.run(peer, (remote_sender, remote_receiver), channels));
+
+            // The first ping takes the only cell of the period, so the second is over quota.
+            for _ in 0..2 {
+                local_sender
+                    .send(types::Message::Ping.encode())
+                    .await
+                    .expect("send failed");
+            }
+            let msg = types::Message::Data(Data {
+                channel: 0,
+                message: IoBuf::from(b"data"),
+            });
+            local_sender.send(msg.encode()).await.expect("send failed");
+
+            // The data does not wait 15 seconds for the next cell.
+            select! {
+                result = receiver.recv() => {
+                    result.unwrap();
+                },
+                _ = context.sleep(Duration::from_secs(1)) => {
+                    panic!("the data was not delivered at once");
+                },
+            }
+            let ping = metrics::Message::new_ping(&local_pk);
+            assert_eq!(received.get(&ping).map(|c| c.get()), Some(2));
+            assert_eq!(rate_limited.get(&ping).map(|c| c.get()), Some(1));
         });
     }
 }
