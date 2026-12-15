@@ -191,12 +191,16 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         file.set_len(0)
             .map_err(|e| Error::BlobResizeFailed(partition.clone(), hex(name), e.into()))?;
         file.seek(SeekFrom::Start(0))?;
+        #[cfg(all(test, target_os = "linux"))]
+        generation.pending.checkpoint("truncate");
         #[cfg(test)]
         if let Some(len) = generation.pending.test.fail_creation_after.lock().take() {
             file.write_all(&region[..len.min(region.len())])?;
             return Err(Error::Closed);
         }
         file.write_all(&region)?;
+        #[cfg(all(test, target_os = "linux"))]
+        generation.pending.checkpoint("write");
         file.sync_all()
             .map_err(|e| Error::BlobSyncFailed(partition.clone(), hex(name), e.into()))?;
         Ok((0, blob_version, data_offset))

@@ -44,6 +44,8 @@ pub(crate) struct Pending {
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct Hooks {
+    #[cfg(target_os = "linux")]
+    pub(super) checkpoint: Mutex<Option<Checkpoint>>,
     /// Number of flushes an open performed to establish a settled predecessor's debt.
     pub(super) completions: AtomicU64,
     /// Report that the next completion is about to flush the file, then pause it.
@@ -68,6 +70,14 @@ pub(super) struct Hooks {
     /// Pause the next removal that kept a blob open across its unlink once it has released the
     /// namespace, before it closes the blob.
     pub(super) before_close: Mutex<Option<(OneshotSender<()>, MpscReceiver<()>)>>,
+}
+
+/// Pause a namespace sequence at a specific syscall boundary.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) struct Checkpoint {
+    step: &'static str,
+    entered: OneshotSender<()>,
+    resume: MpscReceiver<()>,
 }
 
 /// Tracks one name's latest open, outstanding settlement, and retained durability state.
@@ -313,6 +323,31 @@ impl Pending {
 
 #[cfg(test)]
 impl Pending {
+    #[cfg(target_os = "linux")]
+    pub(super) fn pause_at(&self, step: &'static str) -> (oneshot::Receiver<()>, MpscSender<()>) {
+        let (entered, entering) = oneshot::channel();
+        let (release, resume) = mpsc::channel();
+        *self.test.checkpoint.lock() = Some(Checkpoint {
+            step,
+            entered,
+            resume,
+        });
+        (entering, release)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn checkpoint(&self, step: &'static str) {
+        let hook = self
+            .test
+            .checkpoint
+            .lock()
+            .take_if(|hook| hook.step == step);
+        if let Some(hook) = hook {
+            let _ = hook.entered.send(());
+            let _ = hook.resume.recv_timeout(std::time::Duration::from_secs(10));
+        }
+    }
+
     /// Report the next observed generation's strong count, then wait for release.
     fn observe_identity(&self, identity: &Weak<Generation>) {
         let hook = self.test.after_identity_observation.lock().take();
