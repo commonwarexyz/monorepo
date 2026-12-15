@@ -75,6 +75,7 @@ pub mod __private {
     pub use commonware_codec::{Buf, EncodeSize, Error, Read, Write};
     pub use commonware_parallel::Strategy;
     pub use commonware_utils::{Array, ordered::Set};
+    pub use paste::paste;
     pub use rand_core::CryptoRng;
     pub use std::{sync::Arc, vec, vec::Vec};
 
@@ -157,7 +158,9 @@ where
 /// for the chosen scope type. If every verifier also implements [`Roster`](crate::certificate::Roster)
 /// with the same `Name`, the generated verifier implements it too.
 ///
-/// Generates `Kind`, `Verifier`, `Certificate`, `Config`, and `Provider`.
+/// Generates `Kind`, `Verifier`, `Certificate`, `Config`, and `Provider`. The configuration
+/// that selects an era by scope is named `Config::Select`, with trailing underscores
+/// added only if needed to distinguish it from an era.
 ///
 /// # Building a `Verifier`
 ///
@@ -263,7 +266,8 @@ macro_rules! impl_certificate_indexed {
         @impl $scope:ty;
         $name:expr;
         $first_scheme:ty;
-        $($variant:ident => $scheme:ty),+
+        $selector:ident;
+        $($variant:ident $param:ident => $scheme:ty),+
     ) => {
         /// Variant selector for this indexed verifier.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -288,7 +292,7 @@ macro_rules! impl_certificate_indexed {
         #[derive(Clone, Debug)]
         enum Era<E: super::__Era> {
             $(
-                $variant($crate::certificate::indexed::__private::Scoped<E::$variant>),
+                $variant($crate::certificate::indexed::__private::Scoped<E::$param>),
             )+
         }
 
@@ -306,7 +310,7 @@ macro_rules! impl_certificate_indexed {
         impl $crate::certificate::indexed::__private::Write for Certificate {
             fn write(&self, writer: &mut impl $crate::certificate::indexed::__private::BufMut) {
                 match self {
-                    $(Self::$variant(cert) => cert.write(writer),)+
+                    $(Self::$variant(cert) => $crate::certificate::indexed::__private::Write::write(cert, writer),)+
                 }
             }
         }
@@ -314,7 +318,7 @@ macro_rules! impl_certificate_indexed {
         impl $crate::certificate::indexed::__private::EncodeSize for Certificate {
             fn encode_size(&self) -> usize {
                 match self {
-                    $(Self::$variant(cert) => cert.encode_size(),)+
+                    $(Self::$variant(cert) => $crate::certificate::indexed::__private::EncodeSize::encode_size(cert),)+
                 }
             }
         }
@@ -328,7 +332,7 @@ macro_rules! impl_certificate_indexed {
             )+
             /// Resolve the scheme kind from the scope via
             /// [`Index`](commonware_cryptography::certificate::indexed::Index).
-            Select(
+            $selector(
                 $crate::certificate::indexed::Index<$scope, Kind>,
                 $($crate::certificate::indexed::__private::CfgOf<$scheme>,)+
             ),
@@ -340,7 +344,7 @@ macro_rules! impl_certificate_indexed {
                     $(Self::$variant(_) => {
                         f.write_str(::core::stringify!($variant))
                     })+
-                    Self::Select(..) => f.write_str("Select"),
+                    Self::$selector(..) => f.write_str(::core::stringify!($selector)),
                 }
             }
         }
@@ -352,11 +356,11 @@ macro_rules! impl_certificate_indexed {
                     $(Self::$variant(cfg) => ::core::result::Result::Ok(Self::$variant(
                         <$crate::certificate::indexed::__private::CfgOf<$scheme> as $crate::certificate::indexed::__private::ScopeCfg<$scope>>::for_scope(cfg, scope)?,
                     )),)+
-                    Self::Select(index, $($variant),+) => match index.get(scope) {
+                    Self::$selector(index, $($param),+) => match index.get(scope) {
                         $(::core::option::Option::Some(Kind::$variant) => {
                             ::core::result::Result::Ok(Self::$variant(
                                 <$crate::certificate::indexed::__private::CfgOf<$scheme> as $crate::certificate::indexed::__private::ScopeCfg<$scope>>::for_scope(
-                                    $variant, scope,
+                                    $param, scope,
                                 )?,
                             ))
                         })+
@@ -385,7 +389,7 @@ macro_rules! impl_certificate_indexed {
                         )
                         .map(Self::$variant)
                     })+
-                    Config::Select(..) => ::core::result::Result::Err($crate::certificate::indexed::__private::Error::Invalid(
+                    Config::$selector(..) => ::core::result::Result::Err($crate::certificate::indexed::__private::Error::Invalid(
                         $name,
                         "scheme of the certificate is not resolved",
                     )),
@@ -423,7 +427,7 @@ macro_rules! impl_certificate_indexed {
             {
                 match (&self.era, certificate) {
                     $((Era::$variant(scheme), Certificate::$variant(cert)) => {
-                        scheme.verify_certificate(rng, subject, cert, strategy)
+                        scheme.verify_certificate::<_, D>(rng, subject, cert, strategy)
                     })+
                     #[allow(unreachable_patterns)]
                     _ => false,
@@ -456,7 +460,7 @@ macro_rules! impl_certificate_indexed {
                         if native.is_empty() {
                             return $crate::certificate::indexed::__private::vec![false; certificates.len()];
                         }
-                        let verified = scheme.verify_certificates(rng, &native, strategy);
+                        let verified = scheme.verify_certificates::<_, D>(rng, &native, strategy);
                         assert_eq!(verified.len(), native.len(), "scheme must return one result per certificate");
                         if native.len() == certificates.len() {
                             return verified;
@@ -495,7 +499,7 @@ macro_rules! impl_certificate_indexed {
             $crate::certificate::indexed::__private::Roster for Indexed<E>
         where
             Self: $crate::certificate::indexed::__private::Verifier,
-            $(E::$variant: $crate::certificate::indexed::__private::Roster<Name = N>,)+
+            $(E::$param: $crate::certificate::indexed::__private::Roster<Name = N>,)+
         {
             type Name = N;
 
@@ -503,7 +507,7 @@ macro_rules! impl_certificate_indexed {
                 match &self.era {
                     $(Era::$variant(scoped) => {
                         let verifier = scoped.as_full().expect("a bare verifier holds a full scope");
-                        <E::$variant as $crate::certificate::indexed::__private::Roster>::me(verifier)
+                        <E::$param as $crate::certificate::indexed::__private::Roster>::me(verifier)
                     })+
                 }
             }
@@ -512,80 +516,75 @@ macro_rules! impl_certificate_indexed {
                 match &self.era {
                     $(Era::$variant(scoped) => {
                         let verifier = scoped.as_full().expect("a bare verifier holds a full scope");
-                        <E::$variant as $crate::certificate::indexed::__private::Roster>::participants(verifier)
+                        <E::$param as $crate::certificate::indexed::__private::Roster>::participants(verifier)
                     })+
                 }
             }
         }
 
         /// Supplies the verifier selected by the index for each scope.
-        pub type Provider<$($variant),+> = self::Providers<($($variant,)+)>;
-
-        // Derive on a single tuple parameter so an era named Provider cannot shadow
-        // the type in the generated implementations.
         #[derive(Clone, Debug)]
-        pub struct Providers<P> {
-            index: $crate::certificate::indexed::Index<$scope, Kind>,
-            providers: P,
-        }
+        pub struct Provider<$($param),+>(
+            $crate::certificate::indexed::Index<$scope, Kind>,
+            $($param,)+
+        );
 
-        impl<$($variant),+> self::Provider<$($variant),+> {
+        impl<$($param),+> Provider<$($param),+> {
             /// Creates a provider backed by `index` and one provider per era.
-            #[allow(non_snake_case)]
+            #[allow(non_snake_case, clippy::too_many_arguments)]
             pub fn new(
-                index: $crate::certificate::indexed::Index<$scope, self::Kind>,
-                $($variant: $variant,)+
+                index: $crate::certificate::indexed::Index<$scope, Kind>,
+                $($param: $param,)+
             ) -> Self {
-                Self { index, providers: ($($variant,)+) }
+                Self(index, $($param,)+)
             }
         }
 
-        impl<$($variant),+> $crate::certificate::indexed::__private::certificate::Provider for self::Provider<$($variant),+>
+        impl<$($param),+> $crate::certificate::indexed::__private::certificate::Provider for Provider<$($param),+>
         where
-            $($variant: $crate::certificate::indexed::__private::certificate::Provider<
+            $($param: $crate::certificate::indexed::__private::certificate::Provider<
                 Scope = $scope,
                 Verifier = $scheme,
             >,)+
         {
             type Scope = $scope;
-            type Verifier = self::Verifier;
+            type Verifier = Verifier;
 
             fn scoped(&self, scope: $scope) -> ::core::option::Option<$crate::certificate::indexed::__private::Scoped<Self::Verifier>> {
                 #[allow(non_snake_case)]
-                let ($($variant,)+) = &self.providers;
-                ::core::option::Option::Some(match self.index.get(scope)? {
-                    $(self::Kind::$variant => $crate::certificate::indexed::__private::wrap(
-                        $variant.scoped(scope)?,
-                        |scoped| self::Verifier { era: self::Era::$variant(scoped) },
+                let Self(index, $($param),+) = self;
+                ::core::option::Option::Some(match index.get(scope)? {
+                    $(Kind::$variant => $crate::certificate::indexed::__private::wrap(
+                        $param.scoped(scope)?,
+                        |scoped| Verifier { era: Era::$variant(scoped) },
                     ),)+
                 })
             }
 
             fn verifier(&self, scope: $scope) -> ::core::option::Option<$crate::certificate::indexed::__private::Arc<Self::Verifier>> {
                 #[allow(non_snake_case)]
-                let ($($variant,)+) = &self.providers;
-                let era = match self.index.get(scope)? {
-                    $(self::Kind::$variant => self::Era::$variant(
-                        $crate::certificate::indexed::__private::Scoped::full($variant.verifier(scope)?),
+                let Self(index, $($param),+) = self;
+                let era = match index.get(scope)? {
+                    $(Kind::$variant => Era::$variant(
+                        $crate::certificate::indexed::__private::Scoped::full($param.verifier(scope)?),
                     ),)+
                 };
-                ::core::option::Option::Some($crate::certificate::indexed::__private::Arc::new(self::Verifier { era }))
+                ::core::option::Option::Some($crate::certificate::indexed::__private::Arc::new(Verifier { era }))
             }
 
-            fn certificate_codec_config_unbounded(&self) -> self::Config {
+            fn certificate_codec_config_unbounded(&self) -> Config {
                 #[allow(non_snake_case)]
-                let ($($variant,)+) = &self.providers;
-                self::Config::Select(
-                    self.index.clone(),
-                    $($variant.certificate_codec_config_unbounded(),)+
+                let Self(index, $($param),+) = self;
+                Config::$selector(
+                    index.clone(),
+                    $($param.certificate_codec_config_unbounded(),)+
                 )
             }
         }
     };
     (
-        $scope:ty;
-        $first_variant:ident => $first_scheme:ty
-        $(, $variant:ident => $scheme:ty)* $(,)?
+        @eras $scope:ty; $first:ident;
+        $($variant:ident $param:ident => $scheme:ty),+
     ) => {
         /// Carries the arguments of the macro into the module of the generated types.
         #[doc(hidden)]
@@ -598,37 +597,57 @@ macro_rules! impl_certificate_indexed {
             /// Name of the generated certificate in decoding errors.
             const CERTIFICATE: &'static str;
             /// Scope of the provider.
-            type __Scope;
-            /// Scheme of the era.
-            type $first_variant: $crate::certificate::Verifier;
+            type Scope;
             $(
                 /// Scheme of the era.
-                type $variant: $crate::certificate::Verifier;
+                type $param: $crate::certificate::Verifier;
             )*
         }
 
         impl __Era for __Eras {
             const CERTIFICATE: &'static str =
                 ::core::concat!(::core::module_path!(), "::Certificate");
-            type __Scope = $scope;
-            type $first_variant = $first_scheme;
-            $(type $variant = $scheme;)*
+            type Scope = $scope;
+            $(type $param = $scheme;)*
         }
 
         // The module keeps the representation of `Verifier` private to the generated code. Its
         // paths start one module deeper, so it names the arguments through `__Era`.
         mod __indexed {
-            $crate::impl_certificate_indexed!(
-                @impl <super::__Eras as super::__Era>::__Scope;
-                <super::__Eras as super::__Era>::CERTIFICATE;
-                <super::__Eras as super::__Era>::$first_variant;
-                $first_variant => <super::__Eras as super::__Era>::$first_variant
-                $(, $variant => <super::__Eras as super::__Era>::$variant)*
-            );
+            // Compare unescaped names so Select and r#Select reserve the same variant.
+            $crate::certificate::indexed::__private::paste! {
+                macro_rules! __declare {
+                    $(([<$variant>]) => { __declare!([<$variant _>]); };)+
+                    ($selector:ident) => {
+                        $crate::impl_certificate_indexed!(
+                            @impl <super::__Eras as super::__Era>::Scope;
+                            <super::__Eras as super::__Era>::CERTIFICATE;
+                            <super::__Eras as super::__Era>::$first;
+                            $selector;
+                            $($variant $param => <super::__Eras as super::__Era>::$param),+
+                        );
+                    };
+                }
+                __declare!(Select);
+            }
         }
         // A module that invokes the macro need not use every generated type.
         #[allow(unused_imports)]
         pub use __indexed::{Certificate, Config, Kind, Provider, Verifier};
+    };
+    (
+        $scope:ty;
+        $first_variant:ident => $first_scheme:ty
+        $(, $variant:ident => $scheme:ty)* $(,)?
+    ) => {
+        // Keep caller-chosen labels out of type parameters and local bindings.
+        $crate::certificate::indexed::__private::paste! {
+            $crate::impl_certificate_indexed!(
+                @eras $scope; [<__ $first_variant>];
+                $first_variant [<__ $first_variant>] => $first_scheme
+                $(, $variant [<__ $variant>] => $scheme)*
+            );
+        }
     };
 }
 
@@ -705,7 +724,7 @@ mod tests {
         );
     }
 
-    /// Era names may match generated types. Paths resolve in the caller's module.
+    /// Era names may match generated types, bindings or prelude variants.
     #[allow(dead_code, non_camel_case_types, clippy::enum_variant_names)]
     mod relative {
         crate::impl_certificate_indexed!(
@@ -716,6 +735,13 @@ mod tests {
             Era => super::Bls,
             Provider => super::ed::Scheme<super::PublicKey>,
             index => super::ed::Scheme<super::PublicKey>,
+            Select => super::ed::Scheme<super::PublicKey>,
+            __Scope => super::ed::Scheme<super::PublicKey>,
+            Some => super::ed::Scheme<super::PublicKey>,
+            None => super::ed::Scheme<super::PublicKey>,
+            Ok => super::ed::Scheme<super::PublicKey>,
+            r#Select_ => super::ed::Scheme<super::PublicKey>,
+            Nested => super::counted::Verifier,
         );
     }
 
@@ -724,6 +750,112 @@ mod tests {
         assert_eq!(
             relative::Verifier::max_certificate_size(10),
             two_kind::Verifier::max_certificate_size(10)
+        );
+    }
+
+    #[test]
+    fn colliding_era_names_preserve_native_bytes_and_scope_selection() {
+        // Only the thirteenth provider contains a Counted verifier.
+        let committee = Committee::new();
+        let ed = || ConstantProvider::<_, u64>::new(committee.ed[0].clone());
+        let bls = || ConstantProvider::<_, u64>::new(committee.bls[0].clone());
+        let index = Index::new();
+        index.set(0, relative::Kind::Nested);
+        index.set(1, relative::Kind::Select);
+        let provider = relative::Provider::new(
+            index,
+            ed(),
+            bls(),
+            ed(),
+            bls(),
+            ed(),
+            ed(),
+            ed(),
+            ed(),
+            ed(),
+            ed(),
+            ed(),
+            ed(),
+            committee.provider(),
+        );
+        assert!(format!("{provider:?}").contains("Counted"));
+
+        // The nested certificate has its own framed writer as well as a native codec.
+        let digest = Sha256::hash(&[b"hello"]);
+        let native = committee.ed_certificate(&digest);
+        let bytes = native.encode();
+        assert_eq!(native.encode_size(), bytes.len() + 1);
+        let wrapped = relative::Certificate::Nested(native);
+        assert_eq!(wrapped.encode(), bytes);
+        let cfg = provider.certificate_codec_config_unbounded();
+        assert_eq!(format!("{cfg:?}"), "Select__");
+        let decoded =
+            relative::Certificate::decode_cfg(bytes.clone(), &cfg.for_scope(0).unwrap()).unwrap();
+        assert_eq!(decoded, wrapped);
+
+        // The same bytes in the era named Select must decode to a different variant.
+        let decoded = relative::Certificate::decode_cfg(bytes, &cfg.for_scope(1).unwrap()).unwrap();
+        assert!(matches!(decoded, relative::Certificate::Select(_)));
+        let verifier = provider.scoped(1).unwrap();
+        assert!(verifier.verify_certificate(
+            &mut rng(),
+            TestSubject(&digest),
+            &decoded,
+            &Sequential
+        ));
+        assert!(!verifier.verify_certificate(
+            &mut rng(),
+            TestSubject(&digest),
+            &wrapped,
+            &Sequential
+        ));
+    }
+
+    #[allow(dead_code)]
+    mod fixed {
+        use super::{PublicKey, Sha256Digest, TestSubject};
+
+        crate::impl_certificate_ed25519!(
+            TestSubject<'a, Sha256Digest>,
+            Vec<u8>,
+            commonware_utils::N3f1
+        );
+        crate::impl_certificate_indexed!(u64; Ed25519 => Scheme<PublicKey>);
+    }
+
+    #[test]
+    fn verifies_a_subject_independent_of_the_digest_parameter() {
+        // Read a native Ed25519 proof through an era with a fixed subject type.
+        let committee = Committee::new();
+        let digest = Sha256::hash(&[b"hello"]);
+        let proof = committee.ed_certificate(&digest).encode();
+        let native = fixed::Scheme::verifier(
+            b"counted-ed",
+            BiMap::from(committee.ed[0].participants().clone()),
+        );
+        let index = Index::new();
+        index.set(0, fixed::Kind::Ed25519);
+        let provider = fixed::Provider::new(index, ConstantProvider::<_, u64>::new(native));
+        let verifier = provider.scoped(0).unwrap();
+        let cert =
+            fixed::Certificate::decode_cfg(proof, &verifier.certificate_codec_config()).unwrap();
+
+        // Both entry points must forward D even when the subject cannot determine it.
+        let subject = TestSubject(&digest);
+        let other = Sha256::hash(&[b"other"]);
+        assert!(verifier.verify_certificate::<_, Sha256Digest>(
+            &mut rng(),
+            subject,
+            &cert,
+            &Sequential
+        ));
+        assert_eq!(
+            verifier.verify_certificates::<_, Sha256Digest>(
+                &mut rng(),
+                &[(subject, &cert), (TestSubject(&other), &cert)],
+                &Sequential,
+            ),
+            [true, false]
         );
     }
 
@@ -996,12 +1128,26 @@ mod tests {
     #[allow(dead_code)]
     mod counted {
         use super::{Bls, Counted, PublicKey, ed};
+        use bytes::BufMut;
+        use commonware_codec::{EncodeSize, Write};
 
         crate::impl_certificate_indexed!(
             u64;
             Ed25519 => Counted<ed::Scheme<PublicKey>>,
             Multisig => Counted<Bls>,
         );
+
+        // A caller may also write a framed certificate outside the codec.
+        impl Certificate {
+            pub fn write(&self, writer: &mut impl BufMut) {
+                writer.put_u8(1);
+                Write::write(self, writer);
+            }
+
+            pub fn encode_size(&self) -> usize {
+                1 + EncodeSize::encode_size(self)
+            }
+        }
     }
 
     /// Provider of [counted] over one fixed scope for each era.
