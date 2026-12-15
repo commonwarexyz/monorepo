@@ -670,16 +670,11 @@ mod tests {
     use commonware_utils::{
         Faults as _, N3f1, non_empty,
         ordered::{BiMap, Set},
+        test_rng,
     };
-    use rand_chacha::ChaCha20Rng;
-    use rand_core::{CryptoRng, SeedableRng as _};
+    use rand_core::CryptoRng;
     use rstest::rstest;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    // The shared test RNG is ALPHA. Keep this consumer within the BETA API.
-    fn rng() -> ChaCha20Rng {
-        ChaCha20Rng::seed_from_u64(0)
-    }
 
     #[derive(Clone, Copy, Debug)]
     pub struct TestSubject<'a, D: Digest>(&'a D);
@@ -798,13 +793,13 @@ mod tests {
         assert!(matches!(decoded, relative::Certificate::Select(_)));
         let verifier = provider.scoped(1).unwrap();
         assert!(verifier.verify_certificate(
-            &mut rng(),
+            &mut test_rng(),
             TestSubject(&digest),
             &decoded,
             &Sequential
         ));
         assert!(!verifier.verify_certificate(
-            &mut rng(),
+            &mut test_rng(),
             TestSubject(&digest),
             &wrapped,
             &Sequential
@@ -844,14 +839,14 @@ mod tests {
         let subject = TestSubject(&digest);
         let other = Sha256::hash(&[b"other"]);
         assert!(verifier.verify_certificate::<_, Sha256Digest>(
-            &mut rng(),
+            &mut test_rng(),
             subject,
             &cert,
             &Sequential
         ));
         assert_eq!(
             verifier.verify_certificates::<_, Sha256Digest>(
-                &mut rng(),
+                &mut test_rng(),
                 &[(subject, &cert), (TestSubject(&other), &cert)],
                 &Sequential,
             ),
@@ -861,7 +856,7 @@ mod tests {
 
     #[test]
     fn decodes_and_verifies_generic_subject_across_scopes() {
-        let mut rng = rng();
+        let mut rng = test_rng();
         let committee = Committee::new();
         let provider = committee.provider();
         let cfg = provider.certificate_codec_config_unbounded();
@@ -980,7 +975,7 @@ mod tests {
             .unwrap();
         let scoped = provider.scoped(0).unwrap();
         assert!(scoped.verify_certificate(
-            &mut rng(),
+            &mut test_rng(),
             subject,
             &two_kind::Certificate::Ed25519(certificate),
             &Sequential,
@@ -1169,7 +1164,7 @@ mod tests {
                 .iter()
                 .map(ed25519::PrivateKey::public_key)
                 .collect();
-            let mut rng = rng();
+            let mut rng = test_rng();
             let (bls_keys, public): (Vec<_>, Vec<_>) =
                 (0..4).map(|_| ops::keypair::<_, MinPk>(&mut rng)).unzip();
             let bls_participants =
@@ -1267,7 +1262,7 @@ mod tests {
             .map(|digest| committee.ed_certificate(digest))
             .collect();
         let batch = pairs(&digests, &certificates);
-        let mut rng = rng();
+        let mut rng = test_rng();
 
         // Four certificates of the ed25519 era reach the scheme of the era together.
         let verifier = committee.ed_verifier();
@@ -1298,7 +1293,7 @@ mod tests {
 
         // The scheme of the era gets the whole batch once and finds the invalid certificate.
         let scoped = Scoped::verifier(committee.ed_verifier());
-        let verified = scoped.verify_certificates(&mut rng(), &batch, &Sequential);
+        let verified = scoped.verify_certificates(&mut test_rng(), &batch, &Sequential);
         assert_eq!(verified, [true, true, false, true]);
         assert_eq!(committee.ed_calls.get(), (0, 1));
     }
@@ -1320,7 +1315,7 @@ mod tests {
             certificates.push(committee.bls_certificate(&digests[1]));
         }
         committee.ed_verifier().verify_certificates(
-            &mut rng(),
+            &mut test_rng(),
             &pairs(&digests, &certificates),
             &Sequential,
         );
@@ -1340,13 +1335,13 @@ mod tests {
         // The BLS12-381 certificate is not valid in an ed25519 scope. The other two still
         // verify, in one batch.
         let scoped = Scoped::verifier(committee.ed_verifier());
-        let verified = scoped.verify_certificates(&mut rng(), &batch, &Sequential);
+        let verified = scoped.verify_certificates(&mut test_rng(), &batch, &Sequential);
         assert_eq!(verified, [true, false, true]);
         assert_eq!(committee.ed_calls.get(), (0, 1));
         assert_eq!(committee.bls_calls.get(), (0, 0));
 
         // A batch from a different era never reaches the native verifier.
-        let verified = scoped.verify_certificates(&mut rng(), &batch[1..2], &Sequential);
+        let verified = scoped.verify_certificates(&mut test_rng(), &batch[1..2], &Sequential);
         assert_eq!(verified, [false]);
         assert_eq!(committee.ed_calls.get(), (0, 1));
     }
@@ -1364,7 +1359,7 @@ mod tests {
 
         // The BLS verifier gets a single batch and checks each certificate in turn.
         let scoped = Scoped::verifier(committee.bls_verifier());
-        let verified = scoped.verify_certificates(&mut rng(), &batch, &Sequential);
+        let verified = scoped.verify_certificates(&mut test_rng(), &batch, &Sequential);
         assert_eq!(verified, [true, false, true, true]);
         assert_eq!(committee.bls_calls.get(), (0, 1));
         assert_eq!(committee.ed_calls.get(), (0, 0));
@@ -1376,7 +1371,7 @@ mod tests {
         for verifier in [committee.ed_verifier(), committee.bls_verifier()] {
             let scoped = Scoped::verifier(verifier);
             let verified =
-                scoped.verify_certificates::<_, Sha256Digest>(&mut rng(), &[], &Sequential);
+                scoped.verify_certificates::<_, Sha256Digest>(&mut test_rng(), &[], &Sequential);
             assert!(verified.is_empty());
         }
         assert_eq!(committee.ed_calls.get(), (0, 0));
