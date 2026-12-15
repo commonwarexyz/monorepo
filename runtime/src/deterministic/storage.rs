@@ -22,7 +22,13 @@ impl Oracle {
     }
 
     /// Replace all settings together for subsequent storage operations.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the host is live and [`FaultConfig::reorder_rate`] is one.
+    #[track_caller]
     pub fn set_config(&self, config: FaultConfig) {
+        self.check_reorder_rate(config.reorder_rate);
         self.change(|current| *current = config);
     }
 
@@ -61,14 +67,29 @@ impl Oracle {
         self.change(|c| c.scan_rate = rate);
     }
 
-    /// Set the probability of deferring a pending mutation. The rate must be below one.
+    /// Set the probability of deferring a pending mutation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the host is live and the rate is one.
+    #[track_caller]
     pub fn set_reorder_rate(&self, rate: Probability) {
+        self.check_reorder_rate(rate);
         self.change(|c| c.reorder_rate = rate);
     }
 
     /// Set the probability of flushing unsynced mutations when a blob reopens.
     pub fn set_reopen_flush_rate(&self, rate: Probability) {
         self.change(|c| c.reopen_flush_rate = rate);
+    }
+
+    // A panic hook may inspect the policy. Validate outside the lock and let
+    // change recheck revocation under the lock before publishing the edit.
+    #[track_caller]
+    fn check_reorder_rate(&self, rate: Probability) {
+        if !self.revoked.is_set() {
+            FaultConfig::check_reorder_rate(rate);
+        }
     }
 
     // Only these setters run under the lock. A crash holds the same lock while

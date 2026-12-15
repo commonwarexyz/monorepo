@@ -380,7 +380,13 @@ impl Config {
     /// When set, the runtime will inject deterministic storage errors based on
     /// the provided configuration. Faults are drawn from the shared RNG, ensuring
     /// reproducible failure patterns for a given seed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`FaultConfig::reorder_rate`] is one.
+    #[track_caller]
     pub const fn with_storage_fault_config(mut self, faults: FaultConfig) -> Self {
+        FaultConfig::check_reorder_rate(faults.reorder_rate);
         self.storage_fault_cfg = faults;
         self
     }
@@ -4046,6 +4052,45 @@ mod tests {
             blob.sync()
                 .await
                 .expect("sync should succeed with faults disabled");
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "storage reorder rate must be less than one")]
+    fn test_invalid_reorder_rate_at_startup() {
+        Config::default().with_storage_fault_config(FaultConfig {
+            reorder_rate: probability!(1.0),
+            ..Default::default()
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::rate(false)]
+    #[case::config(true)]
+    fn test_invalid_reorder_rate_on_live_and_retired_oracles(#[case] whole: bool) {
+        Runner::default().orchestrate(|world| async move {
+            // A rejected edit must leave the live policy intact.
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            let oracle = host.context().storage();
+            oracle.set_reorder_rate(probability!(0.25));
+            let install = || {
+                if whole {
+                    oracle.set_config(FaultConfig {
+                        reorder_rate: probability!(1.0),
+                        ..Default::default()
+                    });
+                } else {
+                    oracle.set_reorder_rate(probability!(1.0));
+                }
+            };
+            assert!(catch_unwind(AssertUnwindSafe(install)).is_err());
+            assert_eq!(oracle.config().reorder_rate, probability!(0.25));
+
+            // A retired oracle ignores all edits, including invalid ones.
+            let next = host.restart();
+            install();
+            assert_eq!(oracle.config().reorder_rate, probability!(0.25));
+            assert_eq!(next.storage().config().reorder_rate, probability!(0.25));
         });
     }
 

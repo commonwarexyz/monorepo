@@ -178,6 +178,11 @@ impl<P: Clone + Ord + Debug, M: Buf> Scheduler<P, M> {
 
     /// Set outbound and inbound limits in bytes per second. Use `None` to
     /// remove a limit. Returns transfers that finish immediately as a result.
+    ///
+    /// # Panics
+    ///
+    /// Debug builds panic if a transmission is due at or before `now`. Call
+    /// [`Self::advance`] first when moving to a new time.
     pub fn limit(
         &mut self,
         now: SystemTime,
@@ -213,6 +218,11 @@ impl<P: Clone + Ord + Debug, M: Buf> Scheduler<P, M> {
 
     /// Disconnect one direction. Keep arrivals already due, discard all later traffic
     /// and return the bandwidth to other links.
+    ///
+    /// # Panics
+    ///
+    /// May panic if a transmission is due at or before `now`. Call
+    /// [`Self::advance`] first when moving to a new time.
     pub fn disconnect(&mut self, now: SystemTime, origin: &P, recipient: &P) {
         self.cut_links(now, [(origin.clone(), recipient.clone())]);
     }
@@ -370,6 +380,11 @@ impl<P: Clone + Ord + Debug, M: Buf> Scheduler<P, M> {
 
     /// Submit an item and report it only if transmission finishes immediately.
     /// A full waiting queue discards the item without a report.
+    ///
+    /// # Panics
+    ///
+    /// May panic if a transmission is due at or before `now`. Call
+    /// [`Self::advance`] first when moving to a new time.
     pub fn enqueue(
         &mut self,
         now: SystemTime,
