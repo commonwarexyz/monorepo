@@ -1,3 +1,5 @@
+//! Network implementations and simulation.
+
 use commonware_macros::stability_scope;
 
 stability_scope!(ALPHA {
@@ -5,6 +7,7 @@ stability_scope!(ALPHA {
     pub(crate) mod bandwidth;
     pub(crate) mod deterministic;
     pub(crate) mod scheduler;
+    pub mod simulated;
 });
 stability_scope!(BETA {
     pub(crate) mod metered;

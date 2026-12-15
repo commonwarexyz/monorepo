@@ -4,10 +4,8 @@
 //! drains the resulting events. Wake at [Network::next_event] when there are no commands.
 //! The same scheduler serves deterministic sockets, whose delivery unit is a byte chunk.
 
-use crate::{
-    IoBuf,
-    network::scheduler::{Completion, Delivery, Item, Priority, Scheduler},
-};
+use super::scheduler::{Completion, Delivery, Item, Priority, Scheduler};
+use crate::IoBuf;
 use commonware_utils::Probability;
 use rand::Rng;
 use rand_distr::{Distribution, StandardNormal};
@@ -222,6 +220,130 @@ mod tests {
     use commonware_utils::{NZUsize, TestRng, probability};
     use rstest::rstest;
     use std::time::UNIX_EPOCH;
+
+    fn reliable(latency: Duration) -> Link {
+        Link {
+            latency,
+            jitter: Duration::ZERO,
+            success_rate: probability!(1.0),
+        }
+    }
+
+    #[test]
+    fn updates_only_affect_subsequent_sends() {
+        let mut rng = TestRng::new(42);
+        let mut net = Network::new(UNIX_EPOCH);
+        let delay = Duration::from_secs(1);
+        let loss = Link {
+            success_rate: probability!(0.0),
+            ..reliable(Duration::ZERO)
+        };
+
+        // A missing link drops traffic without a transmission report.
+        assert!(!net.update_link(1, 2, loss.clone()));
+        assert!(!net.remove_link(1, 2));
+        net.send(&mut rng, 1, 2, 0, IoBuf::from(b"x"), false);
+        assert_eq!(net.next_event(), None);
+
+        // The first message keeps its sampled outcome while waiting for bandwidth.
+        assert!(net.add_link(1, 2, reliable(delay)));
+        assert!(!net.add_link(1, 2, loss.clone()));
+        net.limit_bandwidth(&1, Some(0), None);
+        net.send(&mut rng, 1, 2, 1, IoBuf::from(b"x"), false);
+        assert!(net.update_link(1, 2, loss));
+        net.send(&mut rng, 1, 2, 2, IoBuf::from(b"y"), false);
+        assert_eq!(net.next_event(), None);
+
+        // Releasing both reports at once must preserve the unread report and arrival.
+        net.limit_bandwidth(&1, None, None);
+        assert!(matches!(
+            net.advance(UNIX_EPOCH).next(),
+            Some(Event::Sent { tag: 1, .. })
+        ));
+        assert_eq!(net.next_event(), Some(UNIX_EPOCH));
+        assert!(matches!(
+            net.advance(UNIX_EPOCH).next(),
+            Some(Event::Sent { tag: 2, .. })
+        ));
+        assert_eq!(net.next_event(), Some(UNIX_EPOCH + delay));
+        assert!(matches!(
+            net.advance(UNIX_EPOCH + delay).next(),
+            Some(Event::Received { tag: 1, .. })
+        ));
+        assert_eq!(net.next_event(), None);
+    }
+
+    #[test]
+    fn disconnect_keeps_due_messages_and_releases_bandwidth() {
+        let mut rng = TestRng::new(42);
+        let mut net = Network::new(UNIX_EPOCH);
+        let second = Duration::from_secs(1);
+        for peer in [2, 3] {
+            assert!(net.add_link(1, peer, reliable(second)));
+        }
+
+        // At the cut, 1 is due but unread, 2 is propagating, 3 is transmitting and 4 waits.
+        net.send(&mut rng, 1, 2, 1, IoBuf::from(b"x"), false);
+        let now = UNIX_EPOCH + second;
+        let _ = net.advance(now);
+        net.send(&mut rng, 1, 2, 2, IoBuf::from(b"x"), false);
+        net.limit_bandwidth(&1, Some(1), None);
+        for tag in [3, 4] {
+            net.send(&mut rng, 1, 2, tag, IoBuf::from(b"x"), false);
+        }
+        net.send(&mut rng, 1, 3, 5, IoBuf::from(b"y"), false);
+        net.disconnect_where(|&from, &to| from == 1 && to == 2);
+        assert!(matches!(
+            &net.advance(now).collect::<Vec<_>>()[..],
+            [
+                Event::Sent { tag: 1, .. },
+                Event::Sent { tag: 2, .. },
+                Event::Received { tag: 1, .. }
+            ]
+        ));
+
+        // The surviving link gets the full 1 B/s and the disconnected link keeps its settings.
+        assert_eq!(net.next_event(), Some(now + second));
+        net.send(&mut rng, 1, 2, 6, IoBuf::from(b"z"), false);
+        assert!(matches!(
+            &net.advance(now + 3 * second).collect::<Vec<_>>()[..],
+            [
+                Event::Sent { tag: 5, .. },
+                Event::Sent { tag: 6, .. },
+                Event::Received { tag: 5, .. },
+                Event::Received { tag: 6, .. }
+            ]
+        ));
+        assert_eq!(net.next_event(), None);
+    }
+
+    #[test]
+    fn priority_queues_have_independent_limits() {
+        // Block the active item and fill both waiting slots. Only tag 3 overflows.
+        let mut rng = TestRng::new(42);
+        let mut net = Network::new(UNIX_EPOCH);
+        assert!(net.add_link(1, 2, reliable(Duration::ZERO)));
+        net.limit_bandwidth(&1, Some(0), None);
+        net.limit_backlog(&1, Some(NZUsize!(1)));
+        for tag in 1..=4 {
+            net.send(&mut rng, 1, 2, tag, IoBuf::from(b"x"), tag == 4);
+        }
+
+        // Clearing the backlog cap admits another low priority message behind tag 2.
+        net.limit_backlog(&1, None);
+        net.send(&mut rng, 1, 2, 5, IoBuf::from(b"x"), false);
+        net.limit_bandwidth(&2, None, Some(1));
+        net.limit_bandwidth(&1, Some(1), None);
+        let received: Vec<_> = net
+            .advance(UNIX_EPOCH + Duration::from_secs(4))
+            .filter_map(|event| match event {
+                Event::Received { tag, .. } => Some(tag),
+                Event::Sent { .. } => None,
+            })
+            .collect();
+        assert_eq!(received, [1, 4, 2, 5]);
+        assert_eq!(net.next_event(), None);
+    }
 
     #[test]
     fn fixed_latency_preserves_the_millisecond_range() {

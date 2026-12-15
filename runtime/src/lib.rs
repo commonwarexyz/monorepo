@@ -32,7 +32,6 @@ use commonware_macros::stability_scope;
 #[macro_use]
 mod macros;
 
-mod network;
 mod process;
 mod storage;
 
@@ -41,7 +40,6 @@ stability_scope!(ALPHA {
     pub mod conformance;
     pub mod deterministic;
     pub mod mocks;
-    pub mod simulated;
 });
 stability_scope!(ALPHA, cfg(not(target_arch = "wasm32")) {
     pub mod benchmarks;
@@ -71,6 +69,8 @@ stability_scope!(BETA {
 
     mod limiter;
     pub use limiter::{KeyedRateLimiter, Quota, RateLimiter};
+
+    pub mod network;
 
     pub mod iobuf;
     pub use iobuf::{Builder as IoBufsBuilder, IoBuf, IoBufMut, IoBufs, IoBufsMut};

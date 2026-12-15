@@ -828,6 +828,7 @@ mod tests {
                 .enqueue(t(0), 1, 2, item(1, 1, Duration::ZERO))
                 .is_none()
         );
+
         // Mid-flight limit change at 100ms (0.3B sent, 0.7B remaining) to 7 B/s -> +100ms = 200ms.
         assert!(sched.limit(t(100), &1, Some(7), None).is_empty());
         assert_eq!(sched.next_bandwidth_event, Some(t(200)));
