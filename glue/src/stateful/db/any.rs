@@ -31,7 +31,7 @@ use commonware_storage::{
 };
 use core::borrow::Borrow;
 use futures::FutureExt as _;
-use std::{ops::Range, sync::Arc};
+use std::{num::NonZeroUsize, ops::Range, sync::Arc};
 
 /// A staged batch returned by [`Unmerkleized::stage`].
 ///
@@ -307,12 +307,13 @@ where
     fn prefetch_floor(
         &self,
         batch: &Arc<Self::MerkleizedBatch>,
+        descendants: NonZeroUsize,
     ) -> impl Future<Output = Option<usize>> + Send + 'static {
         let bounds = batch.bounds();
         Db::prefetch_floor(
             self,
             bounds.inactivity_floor,
-            floor_candidates(bounds, Db::bounds(self).end),
+            floor_candidates(bounds, Db::bounds(self).end, descendants),
         )
         .map(Some)
     }
@@ -357,12 +358,13 @@ where
     fn prefetch_floor(
         &self,
         batch: &Arc<Self::MerkleizedBatch>,
+        descendants: NonZeroUsize,
     ) -> impl Future<Output = Option<usize>> + Send + 'static {
         let bounds = batch.bounds();
         Db::prefetch_floor(
             self,
             bounds.inactivity_floor,
-            floor_candidates(bounds, Db::bounds(self).end),
+            floor_candidates(bounds, Db::bounds(self).end, descendants),
         )
         .map(Some)
     }
@@ -545,8 +547,11 @@ mod tests {
             cache.clear();
             let prefetch = db.read().await.prefetch(&child_keys);
             prefetch.await;
-            let prefetch =
-                <UnorderedFixedDb as ManagedDb<_>>::prefetch_floor(&*db.read().await, &parent);
+            let prefetch = <UnorderedFixedDb as ManagedDb<_>>::prefetch_floor(
+                &*db.read().await,
+                &parent,
+                NZUsize!(1),
+            );
             prefetch.await;
             let before = misses();
             drop(
@@ -559,8 +564,12 @@ mod tests {
             // Prefetching the floor of a database an interrupted mutation lost reads nothing.
             drop(db.write().await);
             assert_eq!(
-                crate::stateful::db::prefetch_floor_shared::<_, UnorderedFixedDb>(&db, &parent)
-                    .await,
+                crate::stateful::db::prefetch_floor_shared::<_, UnorderedFixedDb>(
+                    &db,
+                    &parent,
+                    NZUsize!(1),
+                )
+                .await,
                 None
             );
         });

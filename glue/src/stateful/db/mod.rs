@@ -416,10 +416,10 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
         async { Ok(self) }
     }
 
-    /// Returns a future that reads into the cache the storage a child of `batch` is likely to
-    /// read when it raises the inactivity floor, so processing the child waits on fewer reads,
-    /// and resolves to the number of pages it read from storage, or `None` if the database does
-    /// not prefetch.
+    /// Returns a future that reads into the cache the storage a chain of `descendants` batches
+    /// built on `batch` is likely to read when the batches raise the inactivity floor, so
+    /// processing them waits on fewer reads, and resolves to the number of pages it read from
+    /// storage, or `None` if the database does not prefetch.
     ///
     /// The future does not borrow the database, so callers can release their read access before
     /// awaiting it. Prefetching is best effort and the future can be dropped at any point.
@@ -428,6 +428,7 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
     fn prefetch_floor(
         &self,
         _batch: &Self::Merkleized,
+        _descendants: NonZeroUsize,
     ) -> impl Future<Output = Option<usize>> + Send + 'static {
         async { None }
     }
@@ -610,10 +611,10 @@ pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
     /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
     fn prune(&self, targets: &Self::SyncTargets) -> impl Future<Output = ()> + Send;
 
-    /// Chooses the storage that children of `batches` are likely to read when they raise their
-    /// inactivity floors (see [`ManagedDb::prefetch_floor`]) and returns a future that reads it
-    /// into the cache and resolves to the number of pages it read from storage, or `None` if no
-    /// database that prefetches could be read.
+    /// Chooses the storage that chains of `descendants` batches built on `batches` are likely to
+    /// read when they raise their inactivity floors (see [`ManagedDb::prefetch_floor`]) and
+    /// returns a future that reads it into the cache and resolves to the number of pages it read
+    /// from storage, or `None` if no database that prefetches could be read.
     ///
     /// Choosing waits for no lock, so a database that cannot be read at once, or that was lost,
     /// is not read. The future borrows no database. The default implementation reads no
@@ -621,6 +622,7 @@ pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
     fn prefetch_floors(
         &self,
         _batches: &Self::Merkleized,
+        _descendants: NonZeroUsize,
     ) -> impl Future<Output = Option<usize>> + Send + 'static {
         async { None }
     }
@@ -865,8 +867,9 @@ impl<E: Send + Sync, T: ManagedDb<E> + 'static> DatabaseSet<E> for Shared<T> {
     fn prefetch_floors(
         &self,
         batches: &Self::Merkleized,
+        descendants: NonZeroUsize,
     ) -> impl Future<Output = Option<usize>> + Send + 'static {
-        prefetch_floor_shared::<E, T>(self, batches)
+        prefetch_floor_shared::<E, T>(self, batches, descendants)
     }
 
     async fn committed_targets(&self) -> Self::SyncTargets {
@@ -1125,8 +1128,13 @@ macro_rules! impl_database_set {
             fn prefetch_floors(
                 &self,
                 batches: &Self::Merkleized,
+                descendants: NonZeroUsize,
             ) -> impl Future<Output = Option<usize>> + Send + 'static {
-                let prefetches = ($(prefetch_floor_shared::<E, $T>(&self.$idx, &batches.$idx),)+);
+                let prefetches = ($(prefetch_floor_shared::<E, $T>(
+                    &self.$idx,
+                    &batches.$idx,
+                    descendants,
+                ),)+);
                 async move {
                     let pages = join!($(prefetches.$idx,)+);
                     [$(pages.$idx,)+].into_iter().flatten().reduce(usize::saturating_add)
@@ -1842,17 +1850,19 @@ async fn prune_shared<E, T: ManagedDb<E>>(
     slot.put(prune(database, target, index).await);
 }
 
-/// Chooses the storage a child of `batch` is likely to read when it raises the inactivity floor
-/// and returns a future that reads it into the cache and resolves to the number of pages it read
-/// from storage, or `None` if the database does not prefetch. A database whose read lock is not
-/// free at once, or that was lost, is not read, and its future also resolves to `None`.
+/// Chooses the storage a chain of `descendants` batches built on `batch` is likely to read when
+/// the batches raise the inactivity floor and returns a future that reads it into the cache and
+/// resolves to the number of pages it read from storage, or `None` if the database does not
+/// prefetch. A database whose read lock is not free at once, or that was lost, is not read, and
+/// its future also resolves to `None`.
 fn prefetch_floor_shared<E, T: ManagedDb<E>>(
     shared: &Shared<T>,
     batch: &T::Merkleized,
+    descendants: NonZeroUsize,
 ) -> BoxFuture<'static, Option<usize>> {
     let database = shared.0.try_read();
     match database.as_deref() {
-        Some(Some(database)) => T::prefetch_floor(database, batch).boxed(),
+        Some(Some(database)) => T::prefetch_floor(database, batch, descendants).boxed(),
         _ => async { None }.boxed(),
     }
 }
@@ -3759,7 +3769,7 @@ mod tests {
             let prefetch_floors = || {
                 <(Shared<ObservedDb>, Shared<TestDb>) as DatabaseSet<
                     deterministic::Context,
-                >>::prefetch_floors(&databases, &batches)
+                >>::prefetch_floors(&databases, &batches, NZUsize!(1))
             };
 
             // The database that prefetches reports the pages it read.

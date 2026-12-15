@@ -32,7 +32,7 @@ use commonware_storage::{
     },
 };
 use commonware_utils::channel::{mpsc, ring};
-use std::{future::Future, ops::Deref, sync::Arc};
+use std::{future::Future, num::NonZeroUsize, ops::Deref, sync::Arc};
 
 /// A QMDB database that glue can manage and state-sync.
 pub trait Qmdb: sync::Database<Config: Send> + Sync {
@@ -67,32 +67,46 @@ pub trait Qmdb: sync::Database<Config: Send> + Sync {
         self,
     ) -> impl Future<Output = Result<(Self, Handle<()>), Error<Self::Family>>> + Send;
 
-    /// Warm what a child of `batch` reads to raise the inactivity floor (see
-    /// [`ManagedDb::prefetch_floor`]). The default implementation does not prefetch.
+    /// Warm what a chain of `descendants` batches built on `batch` reads to raise the inactivity
+    /// floor (see [`ManagedDb::prefetch_floor`]). The default implementation does not prefetch.
     fn prefetch_floor(
         &self,
         _batch: &Arc<Self::MerkleizedBatch>,
+        _descendants: NonZeroUsize,
     ) -> impl Future<Output = Option<usize>> + Send + 'static {
         async { None }
     }
 }
 
+/// Most operations [`floor_candidates`] counts for each batch of a chain after the first.
+///
+/// A batch that appends few operations raises the floor through little of a page, so only a count
+/// covering several such batches reaches the next page their raises read. Counting every operation
+/// of larger batches, whose raises each reach further, would mostly add work.
+const LATER_BATCH_OPERATIONS: u64 = 16;
+
 /// Returns how many operations that a database holding `size` operations counts as active the
-/// floor raise of a child of the batch with `bounds` may pass, starting from the batch's floor.
+/// floor raises of a chain of `descendants` batches built on the batch with `bounds` may pass,
+/// starting from the batch's floor.
 ///
 /// A floor raise appends an operation at the tip for every operation it decides, and every other
 /// operation it passes that the database counts as active was superseded by a write of the raising
 /// batch or of an ancestor the database has not applied. The count is therefore the operations
-/// appended between the database and `bounds`'s tip, plus those of a child that appends no more
-/// operations than the batch.
+/// appended between the database and `bounds`'s tip, plus those of the chain, counting each of its
+/// batches as appending no more operations than the batch, and each after the first as appending at
+/// most [`LATER_BATCH_OPERATIONS`].
 pub(super) fn floor_candidates<F: Family, D: Digest>(
     bounds: &Bounds<F, D>,
     size: Location<F>,
+    descendants: NonZeroUsize,
 ) -> usize {
     let tip = *bounds.tip.size;
     let pending = tip.saturating_sub(*size);
     let appended = tip - *bounds.base.size;
-    let candidates = pending.saturating_add(appended);
+    let later = u64::try_from(descendants.get() - 1).unwrap_or(u64::MAX);
+    let candidates = pending
+        .saturating_add(appended)
+        .saturating_add(later.saturating_mul(appended.min(LATER_BATCH_OPERATIONS)));
     usize::try_from(candidates).unwrap_or(usize::MAX)
 }
 
@@ -223,8 +237,9 @@ impl<D: Qmdb> ManagedDb<D::Context> for D {
     fn prefetch_floor(
         &self,
         batch: &Merkleized<D>,
+        descendants: NonZeroUsize,
     ) -> impl Future<Output = Option<usize>> + Send + 'static {
-        Qmdb::prefetch_floor(self, &batch.inner)
+        Qmdb::prefetch_floor(self, &batch.inner, descendants)
     }
 
     fn sync_target(&self) -> Self::SyncTarget {
