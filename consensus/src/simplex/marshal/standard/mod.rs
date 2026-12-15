@@ -10870,20 +10870,8 @@ mod tests {
                 reschedule().await;
             }
 
-            // The anchor is now provably at or below the processed height. If
-            // marshal still wants it, serve it. Either way the superseded
-            // floor must release application dispatch.
-            if let Some(fetch) = resolver
-                .active_fetches()
-                .into_iter()
-                .find(is_anchor_fetch)
-            {
-                let response = resolver.deliver(fetch, anchor.encode());
-                assert_eq!(
-                    response.await.expect("delivery response missing"),
-                    Outcome::Resolved(Resolution::Complete)
-                );
-            }
+            // The round floor cancels the anchor fetch. Dispatch must resume without a reply.
+            assert!(!resolver.active_fetches().iter().any(is_anchor_fetch));
             select! {
                 height = application.acknowledged() => {
                     assert_eq!(height, Height::new(4));
