@@ -39,7 +39,7 @@ use commonware_runtime::{
 use commonware_stream::{
     Entry as _, SakeCups, SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Identity, Sake},
 };
 use commonware_utils::{
     NZDuration, NZU32, NZUsize,
@@ -157,14 +157,14 @@ struct Net {
 /// Returns the handshake of a node named `name` that holds each key of `keys`, added in order.
 /// The key added last is the default key of its configuration.
 fn handshake(name: Name, keys: &[(Kem, u64)]) -> Handshake {
-    let mut handshake = Sake::new(name, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
+    let mut identity = Identity::new(name);
     for &(kem, seed) in keys {
-        handshake = match kem {
-            Kem::X25519 => handshake.with(key(seed), sake::X25519),
-            Kem::MlKem768 => handshake.with(key(seed), MlKem768),
+        identity = match kem {
+            Kem::X25519 => identity.with(key(seed), sake::X25519),
+            Kem::MlKem768 => identity.with(key(seed), MlKem768),
         };
     }
-    Cups::new(handshake)
+    Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))
 }
 
 /// Returns a node named by the label of `seed` that holds the Ed25519 keys of `seeds` with

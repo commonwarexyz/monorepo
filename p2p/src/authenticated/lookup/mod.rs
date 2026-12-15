@@ -410,7 +410,7 @@
 //! use commonware_p2p::{authenticated::lookup::{self, Network}, Address, AddressableManager, Sender, Recipients};
 //! use commonware_cryptography::{ed25519, ChaCha20Poly1305, Signer, PrivateKey as _, PublicKey as _, };
 //! use commonware_runtime::{deterministic, IoBuf, Metrics, Quota, Runner, Spawner, Supervisor};
-//! use commonware_stream::{Entry as _, cups::{self, Cups}, sake::{self, Sake}};
+//! use commonware_stream::{Entry as _, cups::{self, Cups}, sake::{self, Identity, Sake}};
 //! use commonware_utils::{NZU32, NZUsize, ordered::Map};
 //! use std::{net::{IpAddr, Ipv4Addr, SocketAddr}, time::Duration};
 //!
@@ -447,11 +447,10 @@
 //! let max_peers_per_set = NZUsize!(4); // Local identity and three peers
 //! let handshake = Cups::<_, ChaCha20Poly1305>::new(
 //!     Sake::new(
-//!         signer.public_key(),
+//!         Identity::new(signer.public_key()).with(signer.clone(), sake::X25519),
 //!         Duration::from_secs(5),
 //!         Duration::from_secs(10),
-//!     )
-//!     .with(signer.clone(), sake::X25519),
+//!     ),
 //! );
 //!
 //! // Create the registry entries the handshake runs
@@ -536,6 +535,7 @@ mod tests {
             MAX_PAYLOAD_OVERHEAD, channels,
             relay::Relay,
             router::{Actor as RouterActor, Config as RouterConfig, Messenger as RouterMessenger},
+            stream::test_upgrader,
         },
     };
     use commonware_actor::{Feedback, Unreliable};
@@ -549,9 +549,7 @@ mod tests {
     };
     use commonware_stream::{
         Admission, Entry as _, Peers, Receiver as StreamReceiver, SakeCups, SakeCupsSuite,
-        Sender as StreamSender, Upgrader,
-        cups::{self, Cups},
-        sake::{self, Sake},
+        Sender as StreamSender, Upgrader, cups, sake,
     };
     use commonware_utils::{
         Hostname, NZDuration, NZU32, NZUsize, NonZeroDuration, TryCollect,
@@ -2733,13 +2731,10 @@ mod tests {
                 .map(|(transport, _)| transport.clone())
                 .ok_or(TestHandshakeError::UnknownApplicationIdentity)?;
             self.authenticate().await?;
-            let (_, sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
-                Sake::new(
-                    self.transport_signer.public_key(),
-                    Duration::from_secs(5),
-                    Duration::from_secs(10),
-                )
-                .with(self.transport_signer, sake::X25519),
+            let (_, sender, receiver) = test_upgrader(
+                self.transport_signer,
+                Duration::from_secs(5),
+                Duration::from_secs(10),
             )
             .dial(
                 context,
@@ -2795,13 +2790,10 @@ mod tests {
             );
             self.observations.listens.fetch_add(1, Ordering::Relaxed);
             let handshake = self.clone();
-            let (transport_peer, _, _, sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
-                Sake::new(
-                    self.transport_signer.public_key(),
-                    Duration::from_secs(5),
-                    Duration::from_secs(10),
-                )
-                .with(self.transport_signer.clone(), sake::X25519),
+            let (transport_peer, _, _, sender, receiver) = test_upgrader(
+                self.transport_signer.clone(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
             )
             .listen(
                 context,

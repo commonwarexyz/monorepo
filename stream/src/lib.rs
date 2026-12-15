@@ -9,34 +9,6 @@
     html_favicon_url = "https://commonware.xyz/favicon.ico"
 )]
 
-/// Creates a [SAKE signing namespace](struct@crate::sake::Namespace) from a constant byte slice.
-/// An empty slice fails to compile. For runtime input, use [`sake::Namespace::new`].
-///
-/// ```
-/// use commonware_stream::sake::Namespace;
-///
-/// const GOSSIP: Namespace<'_> = Namespace!(b"gossip");
-/// assert_eq!(GOSSIP.get(), b"gossip");
-/// ```
-///
-/// ```compile_fail,E0080
-/// use commonware_stream::sake::Namespace;
-///
-/// let _ = Namespace!(b"");
-/// ```
-#[cfg(not(any(
-    commonware_stability_GAMMA,
-    commonware_stability_DELTA,
-    commonware_stability_EPSILON,
-    commonware_stability_RESERVED
-)))] // BETA
-#[macro_export]
-macro_rules! Namespace {
-    ($bytes:expr) => {
-        const { $crate::sake::Namespace::new($bytes).expect("namespace must not be empty") }
-    };
-}
-
 commonware_macros::stability_scope!(BETA {
     use commonware_cryptography::{Cipher, Kem, PublicKey, transcript::Transcript};
     use commonware_utils::Array;
@@ -146,8 +118,11 @@ commonware_macros::stability_scope!(BETA {
     /// let signer = ed25519::PrivateKey::from_seed(0);
     /// let key = signer.public_key();
     /// let handshake: SakeCups<ed25519::PublicKey, ChaCha20Poly1305> = SakeCups::new(
-    ///     sake::Sake::new(key.clone(), Duration::from_secs(5), Duration::from_secs(10))
-    ///         .with(signer, sake::X25519),
+    ///     sake::Sake::new(
+    ///         sake::Identity::new(key.clone()).with(signer, sake::X25519),
+    ///         Duration::from_secs(5),
+    ///         Duration::from_secs(10),
+    ///     ),
     /// );
     ///
     /// // A label for a key, at SAKE V2 with scheme byte 1. Each key has its own suite.

@@ -933,7 +933,7 @@ mod tests {
     use commonware_stream::{
         SakeCups, SakeCupsSuite,
         cups::{self, Cups},
-        sake::{Sake, X25519},
+        sake::{Identity, Sake, X25519},
     };
     use commonware_utils::{
         NZUsize, SystemTimeExt, TryCollect,
@@ -3006,12 +3006,12 @@ mod tests {
             let keys = |seed: u64, ml_dsa: MlDsa| -> Keys {
                 let ed25519 = ed25519::PrivateKey::from_seed(seed);
                 let handshake = Sake::new(
-                    ed25519.public_key(),
+                    Identity::new(ed25519.public_key())
+                        .with(ed25519, X25519)
+                        .with(ml_dsa, X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
-                )
-                .with(ed25519, X25519)
-                .with(ml_dsa, X25519);
+                );
                 Cups::new(handshake)
             };
             let suite =
@@ -3028,7 +3028,7 @@ mod tests {
                 ingress: test_socket().into(),
                 timestamp: 0,
                 namespace: NAMESPACE.to_vec(),
-                keys: Arc::new(keys(1, held)),
+                keys: Arc::new(keys(1, held).handshake.identity().clone()),
             };
             let config = Config {
                 allow_private_ips: true,

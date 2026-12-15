@@ -885,7 +885,7 @@ pub struct InfoVerifier<U: Upgrader> {
     me: U::Name,
 
     /// Reads and verifies signatures under the key a suite gives a peer.
-    handshake: Arc<U>,
+    identity: Arc<U::Identity>,
 
     /// The suites of every tracked peer set, updated by the tracker directory.
     known: KnownSuites<U::Name, U::Suite>,
@@ -905,7 +905,7 @@ pub struct InfoVerifier<U: Upgrader> {
 }
 
 impl<U: Upgrader> InfoVerifier<U> {
-    /// Create a new [InfoVerifier] that verifies records with `handshake`.
+    /// Verifies records with the identity of `handshake`.
     #[cfg(test)]
     pub fn new(
         handshake: U,
@@ -914,24 +914,26 @@ impl<U: Upgrader> InfoVerifier<U> {
         ip_namespace: Vec<u8>,
     ) -> Self {
         Self::from_arc(
-            Arc::new(handshake),
+            handshake.name(),
+            Arc::new(handshake.identity().clone()),
             peer_gossip_max_count,
             synchrony_bound,
             ip_namespace,
         )
     }
 
-    /// Create a new [InfoVerifier] sharing an existing `Arc<U>`.
+    /// Shares the local identity with the record signer.
     pub fn from_arc(
-        handshake: Arc<U>,
+        me: U::Name,
+        identity: Arc<U::Identity>,
         peer_gossip_max_count: usize,
         synchrony_bound: Duration,
         ip_namespace: Vec<u8>,
     ) -> Self {
         let named_namespace = named_namespace(&ip_namespace);
         Self {
-            me: handshake.name(),
-            handshake,
+            me,
+            identity,
             known: KnownSuites::default(),
             peer_gossip_max_count,
             synchrony_bound,
@@ -945,15 +947,15 @@ impl<U: Upgrader> InfoVerifier<U> {
         self.known.clone()
     }
 
-    /// Returns an upper bound on the encoded width of any signature of the upgrader.
+    /// Returns an upper bound on the encoded width of any signature of the identity.
     pub fn max_signature_size(&self) -> usize {
-        self.handshake.max_signature_size()
+        self.identity.max_signature_size()
     }
 
     /// Returns the encoded width of a legacy `Greeting` or `Peers` signature, or `None` when
     /// peer names are not signing keys.
     pub fn keyed_signature_size(&self) -> Option<usize> {
-        self.handshake.keyed_signature_size()
+        self.identity.keyed_signature_size()
     }
 
     /// Validate the peer information of a `Peers` message: each entry must verify under the key
@@ -1017,7 +1019,7 @@ impl<U: Upgrader> InfoVerifier<U> {
         if set
             .values()
             .next()
-            .is_some_and(|suite| self.handshake.scheme(suite).is_none())
+            .is_some_and(|suite| self.identity.scheme(suite).is_none())
         {
             return Err(Error::Uncovered);
         }
@@ -1031,12 +1033,12 @@ impl<U: Upgrader> InfoVerifier<U> {
             let Some(suite) = set.get(&info.name) else {
                 return Err(Error::Uncovered);
             };
-            if self.handshake.scheme(suite) != Some(info.scheme) {
+            if self.identity.scheme(suite) != Some(info.scheme) {
                 return Err(Error::InvalidSignature);
             }
             let message =
                 NamedInfo::payload(&info.name, &info.ingress, info.timestamp, info.scheme);
-            if !self.handshake.verify(
+            if !self.identity.verify(
                 &info.name,
                 suite,
                 &self.named_namespace,
@@ -1061,7 +1063,7 @@ impl<U: Upgrader> InfoVerifier<U> {
         suite: &U::Suite,
     ) -> Result<(), Error> {
         self.check(clock, &info.name, info.timestamp)?;
-        if self.handshake.scheme(suite).is_some() {
+        if self.identity.scheme(suite).is_some() {
             return Err(Error::InvalidSignature);
         }
         self.verify_keyed_info(info)
@@ -1070,7 +1072,7 @@ impl<U: Upgrader> InfoVerifier<U> {
     /// Verify a legacy [Info] signature under the key its name is.
     fn verify_keyed_info(&self, info: &Info<U::Name>) -> Result<(), Error> {
         let message = (info.ingress.clone(), info.timestamp).encode();
-        if !self.handshake.verify_keyed(
+        if !self.identity.verify_keyed(
             &info.name,
             &self.ip_namespace,
             &message,
@@ -1092,11 +1094,11 @@ impl<U: Upgrader> InfoVerifier<U> {
         suite: &U::Suite,
     ) -> Result<(), Error> {
         self.check(clock, &info.name, info.timestamp)?;
-        if self.handshake.scheme(suite) != Some(info.scheme) {
+        if self.identity.scheme(suite) != Some(info.scheme) {
             return Err(Error::InvalidSignature);
         }
         let message = NamedInfo::payload(&info.name, &info.ingress, info.timestamp, info.scheme);
-        if !self.handshake.verify(
+        if !self.identity.verify(
             &info.name,
             suite,
             &self.named_namespace,
@@ -1131,6 +1133,8 @@ mod tests {
     use crate::authenticated::{
         MAX_PAYLOAD_OVERHEAD,
         data::allocations::{allocation_calls_during, frame},
+        discovery::HasIdentity as _,
+        stream::test_upgrader,
     };
     use commonware_codec::Decode;
     use commonware_cryptography::{
@@ -1143,7 +1147,7 @@ mod tests {
     use commonware_stream::{
         SakeCups, SakeCupsSuite, Upgrader as _,
         cups::{self, Cups},
-        sake::{self, Sake, X25519},
+        sake::{self, Identity, Sake, X25519},
     };
     use commonware_utils::{hostname, sequence::FixedBytes, test_rng};
     use std::{net::SocketAddr, time::Duration};
@@ -1155,14 +1159,7 @@ mod tests {
 
     /// Returns the handshake of the holder of `signer`, named by its key.
     fn upgrader(signer: PrivateKey) -> TestUpgrader {
-        Cups::new(
-            Sake::new(
-                signer.public_key(),
-                Duration::from_secs(5),
-                Duration::from_secs(10),
-            )
-            .with(signer, sake::X25519),
-        )
+        test_upgrader(signer, Duration::from_secs(5), Duration::from_secs(10))
     }
 
     /// Returns the keyed secp256r1 suite for [TestUpgrader].
@@ -1183,7 +1180,7 @@ mod tests {
     fn verify_keyed(upgrader: &TestUpgrader, info: &Info<PublicKey>) -> bool {
         let message = (info.ingress.clone(), info.timestamp).encode();
         Records::verify_keyed(
-            upgrader,
+            upgrader.identity(),
             &info.name,
             NAMESPACE,
             &message,
@@ -2021,12 +2018,12 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let upgrader = |ed25519: ed25519::PrivateKey, ml_dsa: MlDsa| -> MultiUpgrader {
                 let handshake = Sake::new(
-                    ed25519.public_key(),
+                    Identity::new(ed25519.public_key())
+                        .with(ed25519, X25519)
+                        .with(ml_dsa, X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
-                )
-                .with(ed25519, X25519)
-                .with(ml_dsa, X25519);
+                );
                 Cups::new(handshake)
             };
             let keyed_suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
@@ -2048,7 +2045,7 @@ mod tests {
                     ingress: SocketAddr::from(([8, 8, 8, 8], 8080)).into(),
                     timestamp,
                     namespace: NAMESPACE.to_vec(),
-                    keys: Arc::new(keys),
+                    keys: Arc::new(keys.identity().clone()),
                 }
                 .sign(suite)
                 .unwrap()
@@ -2189,12 +2186,12 @@ mod tests {
             let upgrader = |seed: u64, ml_dsa: MlDsa| -> MultiUpgrader {
                 let ed25519 = ed25519::PrivateKey::from_seed(seed);
                 let handshake = Sake::new(
-                    ed25519.public_key(),
+                    Identity::new(ed25519.public_key())
+                        .with(ed25519, X25519)
+                        .with(ml_dsa, X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
-                )
-                .with(ed25519, X25519)
-                .with(ml_dsa, X25519);
+                );
                 Cups::new(handshake)
             };
             let named_suite =
@@ -2206,7 +2203,7 @@ mod tests {
                     ingress: SocketAddr::from(([8, 8, 8, 8], 8080)).into(),
                     timestamp,
                     namespace: NAMESPACE.to_vec(),
-                    keys: Arc::new(keys),
+                    keys: Arc::new(keys.identity().clone()),
                 }
                 .sign(suite)
                 .unwrap();
@@ -2308,9 +2305,13 @@ mod tests {
             // The verifier holds an ML-DSA key and allows at most 4 records per message.
             let (ed25519, ml_dsa) = (ed25519::PrivateKey::from_seed(9), MlDsa::from_seed(9));
             let me = ed25519.public_key();
-            let handshake = Sake::new(me.clone(), Duration::from_secs(5), Duration::from_secs(10))
-                .with(ed25519, X25519)
-                .with(ml_dsa.clone(), X25519);
+            let handshake = Sake::new(
+                Identity::new(me.clone())
+                    .with(ed25519, X25519)
+                    .with(ml_dsa.clone(), X25519),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            );
             let handshake: MultiUpgrader = Cups::new(handshake);
             let verifier =
                 InfoVerifier::new(handshake, 4, Duration::from_secs(30), NAMESPACE.to_vec());
@@ -2428,17 +2429,18 @@ mod tests {
             let key = ed25519::PrivateKey::from_seed(1);
             let suite = SakeCupsSuite::named(key.public_key(), X25519, SCHEME, cups::Version::V1);
             let handshake = |name: Name| -> Labeled {
-                Cups::new(
-                    Sake::new(name, Duration::from_secs(5), Duration::from_secs(10))
-                        .with(key.clone(), X25519),
-                )
+                Cups::new(Sake::new(
+                    Identity::new(name).with(key.clone(), X25519),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                ))
             };
             let record = Myself {
                 name: name.clone(),
                 ingress: ingress.clone(),
                 timestamp,
                 namespace: ADDRESS_NAMESPACE.to_vec(),
-                keys: Arc::new(handshake(name.clone())),
+                keys: Arc::new(handshake(name.clone()).identity().clone()),
             }
             .sign(&suite);
             let Some(Signed::Named(record)) = record else {
@@ -2495,21 +2497,18 @@ mod tests {
                 cups::Version::V1,
             );
             let handshake = |key: ed25519::PrivateKey| -> Legacy {
-                Cups::new(
-                    Sake::new(
-                        key.public_key(),
-                        Duration::from_secs(5),
-                        Duration::from_secs(10),
-                    )
-                    .with(key, X25519),
-                )
+                Cups::new(Sake::new(
+                    Identity::new(key.public_key()).with(key, X25519),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                ))
             };
             let record = Myself {
                 name: key.public_key(),
                 ingress: ingress.clone(),
                 timestamp,
                 namespace: ADDRESS_NAMESPACE.to_vec(),
-                keys: Arc::new(handshake(key.clone())),
+                keys: Arc::new(handshake(key.clone()).identity().clone()),
             }
             .sign(&suite);
             let Some(Signed::Keyed(record)) = record else {

@@ -361,7 +361,7 @@ mod tests {
     use super::*;
     use crate::{
         Receiver as _,
-        authenticated::{data::Data, discovery::actors::tracker, router},
+        authenticated::{data::Data, discovery::actors::tracker, router, stream::test_upgrader},
     };
     use commonware_codec::{Decode, Encode, FixedSize};
     use commonware_cryptography::{
@@ -376,7 +376,7 @@ mod tests {
     use commonware_stream::{
         SakeCups, SakeCupsSuite, Upgrader as StreamUpgrader,
         cups::{self, Cups},
-        sake::{self, Sake},
+        sake::{self, Identity, Sake},
         utils::Timeout,
     };
     use commonware_utils::{NZDuration, NZU32, NZUsize, SystemTimeExt, bitmap::BitMap};
@@ -430,14 +430,7 @@ mod tests {
     }
 
     fn upgrader<S: Signer>(signer: S) -> SakeCups<S::PublicKey, ChaCha20Poly1305> {
-        Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                signer.public_key(),
-                Duration::from_secs(10),
-                Duration::from_secs(10),
-            )
-            .with(signer, sake::X25519),
-        )
+        test_upgrader(signer, Duration::from_secs(10), Duration::from_secs(10))
     }
 
     fn handshake<S: Signer>(signer: S) -> Timeout<SakeCups<S::PublicKey, ChaCha20Poly1305>> {
@@ -1268,8 +1261,11 @@ mod tests {
                 .map(|(peer, suite, _, sender, receiver)| (peer, suite, sender, receiver))
                 .map(|(_, _, sender, receiver)| (sender, receiver))
         });
-        let remote = Sake::new(name, Duration::from_secs(10), Duration::from_secs(10))
-            .with(signer, sake::X25519);
+        let remote = Sake::new(
+            Identity::new(name).with(signer, sake::X25519),
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        );
         let remote = Timeout::new(
             Cups::<_, ChaCha20Poly1305>::new(remote),
             NZDuration!(Duration::from_secs(10)),

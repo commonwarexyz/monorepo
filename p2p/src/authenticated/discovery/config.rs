@@ -1,14 +1,13 @@
-use crate::{Ingress, authenticated::discovery::types};
+use super::{Records as _, types};
+use crate::Ingress;
+#[cfg(test)]
+use crate::authenticated::stream::test_upgrader;
 #[cfg(test)]
 use commonware_cryptography::{ChaCha20Poly1305, PublicKey, Signer};
 use commonware_runtime::Quota;
 use commonware_stream::Upgrader;
 #[cfg(test)]
-use commonware_stream::{
-    SakeCups, SakeCupsSuite,
-    cups::{self, Cups},
-    sake::{self, Sake},
-};
+use commonware_stream::{SakeCups, SakeCupsSuite, cups, sake};
 use commonware_utils::{Array, NZDuration, NZU32, NZUsize, NonZeroDuration, Widen};
 use std::{
     net::SocketAddr,
@@ -33,7 +32,7 @@ pub struct Config<U: Upgrader>
 where
     U::Name: Array,
 {
-    /// Authenticates peers, establishes their message streams, and signs discovery gossip.
+    /// Authenticates peers and supplies the identity used for discovery records.
     pub handshake: U,
 
     /// Prefix for all signed messages to avoid replay attacks.
@@ -63,7 +62,7 @@ where
     /// messages share each connection with application payloads, so the network sizes its frames
     /// for the larger of this value and the peer discovery message bound. That bound depends on
     /// [`Config::max_peers_per_set`], [`Config::peer_gossip_max_count`] and the maximum signature
-    /// size of the upgrader ([`super::Records::max_signature_size`]). This value alone bounds
+    /// size of the identity ([`super::Records::max_signature_size`]). This value alone bounds
     /// application payloads.
     ///
     /// [`crate::max_message_size`] computes this value from the largest payload of each component
@@ -182,13 +181,13 @@ where
 impl<U: super::Upgrader> Config<U> {
     /// Returns an upper bound on the encoded size of a peer discovery message under this
     /// configuration's [`Config::max_peers_per_set`], [`Config::peer_gossip_max_count`] and the
-    /// maximum signature size of the upgrader.
+    /// maximum signature size of the identity.
     pub(crate) fn max_gossip_size(&self) -> usize {
         let max_peers_per_set: u64 = Widen::widen(self.max_peers_per_set.get());
         types::max_gossip_size::<U::Name>(
             max_peers_per_set,
             self.peer_gossip_max_count.get(),
-            self.handshake.max_signature_size(),
+            self.handshake.identity().max_signature_size(),
         )
     }
 }
@@ -304,14 +303,7 @@ impl<P: PublicKey> Config<SakeCups<P, ChaCha20Poly1305>> {
             })
             .collect();
         let mut config = Self::local(
-            Cups::<_, ChaCha20Poly1305>::new(
-                Sake::new(
-                    signer.public_key(),
-                    Duration::from_secs(5),
-                    Duration::from_secs(10),
-                )
-                .with(signer, sake::X25519),
-            ),
+            test_upgrader(signer, Duration::from_secs(5), Duration::from_secs(10)),
             b"test_namespace",
             listen,
             listen,

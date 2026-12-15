@@ -107,16 +107,17 @@ where
             persistent_peers,
         );
         let ip_namespace = union(&union(&cfg.namespace, TRACKER_SUFFIX), IP_SUFFIX);
-        let handshake = Arc::new(cfg.handshake.clone());
+        let identity = Arc::new(cfg.handshake.identity().clone());
         let myself = Myself {
-            name: local,
+            name: local.clone(),
             ingress: cfg.dialable.clone(),
             timestamp: context.current().epoch_millis(),
             namespace: ip_namespace.clone(),
-            keys: handshake.clone(),
+            keys: identity.clone(),
         };
-        let info_verifier = InfoVerifier::from_arc(
-            handshake,
+        let info_verifier = InfoVerifier::<U>::from_arc(
+            local,
+            identity,
             cfg.peer_gossip_max_count.get(),
             cfg.synchrony_bound,
             ip_namespace,
@@ -327,7 +328,10 @@ mod tests {
     use super::*;
     use crate::{
         Ingress, Manager,
-        authenticated::discovery::{actors::peer, types::Info},
+        authenticated::discovery::{
+            actors::peer,
+            types::{Error as InfoError, Info, RawSignature, Signed},
+        },
     };
     use commonware_codec::Encode;
     use commonware_cryptography::{
@@ -335,27 +339,31 @@ mod tests {
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
-    use commonware_stream::{Entry as _, SakeCupsSuite, cups, cups::Cups, sake, sake::Sake};
+    use commonware_stream::{
+        Entry as _, SakeCupsSuite, cups,
+        cups::Cups,
+        sake::{self, Identity, Sake},
+    };
     use commonware_utils::{NZUsize, ordered::Set};
     use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 
     #[test]
     fn greeting_and_verifier_use_the_authenticated_identity_and_gossip_namespace() {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
-            // Configure distinct local and remote identities.
+            // Register the legacy key first so the default key differs from the local name.
             let signer = PrivateKey::from_seed(0);
             let peer_signer = PrivateKey::from_seed(1);
             let local = signer.public_key();
             let peer = peer_signer.public_key();
             let address = SocketAddr::from(([127, 0, 0, 1], 7000));
-            let upgrader = Cups::<_, ChaCha20Poly1305>::new(
-                Sake::new(
-                    signer.public_key(),
-                    Duration::from_secs(5),
-                    Duration::from_secs(10),
-                )
-                .with(signer.clone(), sake::X25519),
-            );
+            let identity = Identity::new(local.clone())
+                .with(signer.clone(), sake::X25519)
+                .with(PrivateKey::from_seed(2), sake::X25519);
+            let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+                identity,
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            ));
             let legacy =
                 upgrader.keyed::<PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
             let cfg = Config::local(
@@ -371,25 +379,28 @@ mod tests {
             let timestamp = context.current().epoch_millis();
             let (network, oracle) = Network::new(context.child("network"), cfg);
 
-            // Accept a peer record signed in the gossip namespace.
+            // The same record and key verify only in the discovery namespace.
             let ingress = Ingress::from(address);
             let message = (ingress, timestamp).encode();
             let namespace = b"discovery-test_TRACKER_IP";
-            let peer_sig = crate::authenticated::discovery::types::RawSignature(
-                peer_signer.sign(namespace, &message).encode().into(),
-            );
-            let peer_info = Info {
+            let peer_info = |namespace: &[u8]| Info {
                 ingress: address.into(),
                 timestamp,
                 name: peer.clone(),
-                signature: peer_sig,
+                signature: RawSignature(peer_signer.sign(namespace, &message).encode().into()),
             };
             assert!(
                 network
                     .info_verifier
-                    .validate_peers(&context, &[peer_info])
+                    .validate_peers(&context, &[peer_info(namespace)])
                     .is_ok()
             );
+            assert!(matches!(
+                network
+                    .info_verifier
+                    .validate_peers(&context, &[peer_info(b"discovery-test_STREAM")]),
+                Err(InfoError::InvalidSignature)
+            ));
 
             // Check that the greeting uses the upgrader's identity and the gossip namespace.
             network.tracker.start();
@@ -410,7 +421,7 @@ mod tests {
                 .connect(peer, keyed, mailbox, false)
                 .await
                 .unwrap();
-            let crate::authenticated::discovery::types::Signed::Keyed(greeting) = greeting else {
+            let Signed::Keyed(greeting) = greeting else {
                 panic!("expected keyed greeting");
             };
             assert_eq!(greeting.name, local);
