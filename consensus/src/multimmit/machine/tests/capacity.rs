@@ -8,19 +8,22 @@ use super::fixtures::{
 use crate::{
     Epochable as _,
     multimmit::{
-        config::{HEIGHT_WINDOW_PIPELINES, ResourceLimits, VERIFIED_BLOCKS_PER_HEIGHT},
+        config::{
+            HEIGHT_WINDOW_PIPELINES, Profile, ResourceLimits, Role, Tuning,
+            VERIFIED_BLOCKS_PER_HEIGHT,
+        },
         machine::{
             capability::{Capabilities, Capability, ObservedBlock, ValidatorCommand},
             durability::{DurableEffect, SignEffect, SignRequest, SigningCompletion},
             input::{Input, ObservationStatus, Rejection, Step, StepStatus},
             testing::{
                 CapabilitiesExt as _, CapabilityExt as _, Drive as _, MachineExt as _,
-                SymbolicVerifier, Until, cohort,
+                SymbolicVerifier, Until, cohort, fixtures::TestConfig,
             },
         },
         mocks::Bls,
         types::{
-            Artifact, ChainId, DaVote, SignedLeaderBlock, SignedTransactionBlock,
+            Artifact, ChainId, DaVote, PathLimits, SignedLeaderBlock, SignedTransactionBlock,
             TransactionBlockHeader,
         },
     },
@@ -512,6 +515,48 @@ fn a_byzantine_producer_holds_at_most_its_height_window() {
 
     let pinned = machine.inspect().cached_artifacts();
     assert_eq!(pinned, VERIFIED_BLOCKS_PER_HEIGHT * window as usize);
+    assert_honest_progress(&mut machine, pinned);
+}
+
+#[test]
+fn a_deep_pipeline_producer_holds_at_most_its_height_window() {
+    // Chain 1 runs a pipeline far deeper than the view retention, so its height window is wider
+    // than the block slots the per-participant cache budget sets aside for one chain.
+    let chain = ChainId::new(1);
+    let mut limits = vec![PathLimits::new(2, 1); 6];
+    limits[chain.index()] = PathLimits::new(2048, 1);
+    let profile = Profile::new::<Bls<MinPk>>(
+        TestConfig::new(6).chain_limits(limits).build(),
+        Role::Validator(Participant::new(5)),
+        Tuning::default(),
+    )
+    .unwrap();
+    let window = profile.height_window(chain);
+    let (mut machine, start) = start_profile(profile);
+    machine.drain_persisting(start);
+    let protocol = machine.profile().protocol().clone();
+    let producer = protocol.producer(chain).unwrap();
+
+    // Withhold the bodies of a single linked run. This pins the headers without
+    // producing equivocation evidence that would cause the voter to block the peer.
+    let mut parent = protocol.genesis().tips()[chain.index()].digest();
+    for height in 1..=window {
+        let header = TransactionBlockHeader::new(
+            protocol.epoch(),
+            chain,
+            Height::new(height),
+            parent,
+            digest(format!("body {height}").as_bytes()),
+        )
+        .unwrap();
+        parent = header.digest::<Sha256>();
+        let block = SignedTransactionBlock::new(header, attestation(producer.get()));
+        let (status, effects) = admit(&mut machine, Artifact::TransactionBlock(block));
+        assert_eq!(status, ObservationStatus::Scheduled, "height {height}");
+        assert!(!effects.has(|effect| effect.is_quarantine()));
+    }
+    let pinned = machine.inspect().cached_artifacts();
+    assert_eq!(pinned, window as usize);
     assert_honest_progress(&mut machine, pinned);
 }
 

@@ -6,7 +6,7 @@ use crate::{
         epoch::seal::Transfer,
         machine::max_lane_artifacts,
         scheme::Scheme,
-        types::{ChainId, CodecConfig, PathLimits},
+        types::{ChainId, CodecConfig},
     },
     types::{Participant, View, ViewDelta},
 };
@@ -76,12 +76,12 @@ pub(crate) const HEIGHT_WINDOW_PIPELINES: u64 = 2;
 /// block, which proves the producer equivocated.
 ///
 /// Every chain's full window of them, `chains * 2 * 2d` slots for pipeline window `d`, fits the
-/// derived remote cache partition while `d` is at most the view retention plus 13: that partition
-/// holds [`LIVE_SLOTS_PER_PARTICIPANT`] slots per participant and [`VIEW_SLOTS_PER_PARTICIPANT`]
-/// per participant in each retained view, and there are no more chains than participants. A chain
-/// whose pipeline window is widened past both that bound and its depth gets the slots beyond them
-/// added to the partition (see [`widened_block_slots`]). A deeper pipeline depth needs a longer
-/// retention for the same guarantee.
+/// derived remote cache partition. While `d` is at most the view retention plus 13 its base
+/// budget covers them: that partition holds [`LIVE_SLOTS_PER_PARTICIPANT`] slots per participant
+/// and [`VIEW_SLOTS_PER_PARTICIPANT`] per participant in each retained view, and there are no
+/// more chains than participants. A chain whose pipeline window is past that bound, by its depth
+/// or by widening, gets the slots beyond it added to the partition (see
+/// [`uncovered_block_slots`]), so one chain's window never takes another's slots.
 pub(crate) const VERIFIED_BLOCKS_PER_HEIGHT: usize = 2;
 
 /// View timeouts in the default recent-activity window for early leader timeouts.
@@ -117,16 +117,16 @@ fn chain_height_window<D: Digest>(protocol: &Protocol<D>, chain: ChainId) -> u64
     u64::from(limits.pipeline_window()).saturating_mul(HEIGHT_WINDOW_PIPELINES)
 }
 
-/// Returns the verified-block slots the remote cache partition needs for widened pipeline windows
-/// beyond what its per-participant budget covers.
+/// Returns the verified-block slots the remote cache partition needs for pipeline windows beyond
+/// what its per-participant budget covers.
 ///
 /// Each participant's live and retained-view slots hold [`VERIFIED_BLOCKS_PER_HEIGHT`] blocks at
 /// every height of a [`HEIGHT_WINDOW_PIPELINES`]-pipeline window up to a covered width, the view
 /// retention plus 13, and no chain lacks a participant's share. A chain whose pipeline window is
-/// widened past both that width and its default window, `max(d, 1)`, needs the slots of the
-/// heights beyond them. A chain at its default window needs none, however deep, so this is zero
-/// unless a window is widened.
-fn widened_block_slots<D: Digest>(protocol: &Protocol<D>, retained: u64) -> u64 {
+/// past that width needs the slots of the heights beyond it, whether the window is its default,
+/// `max(d, 1)`, or widened: a producer that never certifies holds its whole window, and those
+/// blocks retire only with its own chain.
+fn uncovered_block_slots<D: Digest>(protocol: &Protocol<D>, retained: u64) -> u64 {
     let per_height = VERIFIED_BLOCKS_PER_HEIGHT as u64 * HEIGHT_WINDOW_PIPELINES;
     let covered = LIVE_SLOTS_PER_PARTICIPANT
         .saturating_add(VIEW_SLOTS_PER_PARTICIPANT.saturating_mul(retained))
@@ -135,10 +135,8 @@ fn widened_block_slots<D: Digest>(protocol: &Protocol<D>, retained: u64) -> u64 
         .chain_limits()
         .iter()
         .map(|limits| {
-            let default = PathLimits::new(limits.pipeline_depth(), limits.extension_bound())
-                .pipeline_window();
             u64::from(limits.pipeline_window())
-                .saturating_sub(u64::from(default).max(covered))
+                .saturating_sub(covered)
                 .saturating_mul(per_height)
         })
         .fold(0, u64::saturating_add)
@@ -733,7 +731,7 @@ impl<D: Digest> Profile<D> {
             tuning.max_artifact_bytes,
             nonzero_usize(
                 live.saturating_add(per_view.saturating_mul(retained))
-                    .saturating_add(widened_block_slots(protocol, retained)),
+                    .saturating_add(uncovered_block_slots(protocol, retained)),
             ),
             nonzero_usize(committee.saturating_mul(VERIFICATION_BATCH_PER_PARTICIPANT)),
             nonzero_usize(committee.saturating_mul(INFLIGHT_VERIFICATIONS_PER_PARTICIPANT)),
@@ -988,11 +986,12 @@ mod tests {
     }
 
     #[test]
-    fn derived_caches_hold_every_chain_window_in_the_assumed_depth_range() {
+    fn derived_caches_hold_every_chain_window() {
         for participants in [1u32, 6, 16, 50, 64] {
             for view_retention in [1u64, 64, 1_000] {
-                let deepest = view_retention + 13;
-                for pipeline_depth in [1, 2, 32, 48, deepest].map(|depth| depth.min(deepest)) {
+                // The per-participant budget covers a window of the view retention plus 13.
+                let covered = view_retention + 13;
+                for pipeline_depth in [1, 2, 32, 48, covered, covered + 1, 2048] {
                     let limits = PathLimits::new(u32::try_from(pipeline_depth).unwrap(), 0);
                     // Deep pipelines carry large leader blocks.
                     let profile = Profile::new::<Bls<MinPk>>(
@@ -1051,12 +1050,18 @@ mod tests {
                             .all(|chain| profile.height_window(chain) == window)
                     );
 
-                    // The cache is the live and retained-view budget, with nothing added for any
-                    // chain's block window, payment chains or not.
+                    // The cache is the live and retained-view budget, plus the block slots of
+                    // every chain's window past the width that budget covers, payment chains or
+                    // not.
                     let committee = u64::from(participants);
+                    let uncovered = (codec.pipeline_window() as u64)
+                        .saturating_sub(view_retention + 13)
+                        * HEIGHT_WINDOW_PIPELINES
+                        * VERIFIED_BLOCKS_PER_HEIGHT as u64;
                     let cached = live_work(participants as usize)
                         + (committee * VIEW_SLOTS_PER_PARTICIPANT + VIEW_SLOTS_PER_VIEW)
-                            * (view_retention + 1);
+                            * (view_retention + 1)
+                        + codec.chains() as u64 * uncovered;
                     assert_eq!(
                         profile.resources().max_cached_artifacts() as u64,
                         cached,
