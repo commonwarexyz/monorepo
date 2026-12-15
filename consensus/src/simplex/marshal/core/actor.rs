@@ -642,11 +642,12 @@ where
                         self.dispatch_gate.release(seq);
                         self = self.try_dispatch_blocks(&mut application).await;
                     }
-                    PooledSync::Interrupted(other) => {
+                    PooledSync::Interrupted(_) => {
                         drop(self);
-                        if let Some(other) = other {
-                            other.await;
-                        }
+
+                        // Check this report with the others. Its companion can
+                        // stall while another report already has a fatal error.
+                        syncs.push(future::ready(sync).boxed());
                         return None;
                     }
                 }

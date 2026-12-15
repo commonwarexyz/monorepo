@@ -12049,6 +12049,52 @@ mod tests {
         });
     }
 
+    /// A stalled certificate must not delay a ready failure on a later report.
+    #[test]
+    fn test_notarization_failure_while_first_companion_is_held() {
+        let runner = deterministic::Runner::new(
+            deterministic::Config::new()
+                .with_catch_panics(true)
+                .with_timeout(Some(Duration::from_secs(15))),
+        );
+        runner.start(|mut context| async move {
+            // Only the first report has a local block.
+            let buffer = RecordingBuffer::default();
+            let (schemes, pending, mut mailbox, actor) =
+                delayed_cache(&mut context, buffer.clone(), PendingSyncs::default()).await;
+            let [(block, first), (_, second)] =
+                harness::finalized_chain::<StandardHarness, 2>(&schemes);
+            buffer.insert(block.inner().clone());
+            for certificate in [first, second] {
+                let report =
+                    StandardHarness::make_notarization(certificate.proposal, &schemes, QUORUM);
+                StandardHarness::report_notarization(&mut mailbox, report).await;
+                assert!(mailbox.get_processed().await.is_some());
+            }
+
+            // Wake the interrupted pair first. Leave its certificate pending.
+            //
+            //                   certificate 1    block 1    certificate 2
+            // index and value       0  1          2  3          4  5
+            assert_eq!(pending.lock().len(), 6);
+            let failed = pending.lock().remove(4);
+            let stopped = pending.lock().remove(2);
+            drop(stopped.release);
+            failed
+                .release
+                .send(Err(commonware_runtime::Error::WriteFailed))
+                .unwrap();
+
+            // Both results are ready before the actor polls either report.
+            select! {
+                result = actor => assert!(matches!(result, Err(commonware_runtime::Error::Exited))),
+                _ = context.sleep(Duration::from_secs(1)) => {
+                    panic!("the stalled certificate hid the second report's failure")
+                },
+            }
+        });
+    }
+
     /// A notarization can supply a pending floor's block. The floor's worker
     /// can stop after the notarization write failed but before the handler returns.
     #[rstest]
