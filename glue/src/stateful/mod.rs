@@ -108,15 +108,19 @@
 //! Pruning removes history below a durable target that no descendant of the finalized
 //! tip needs.
 //!
-//! Once its parent's state is ready, a proposal forks batches from it and builds. Finalization
-//! waits until the build finishes or is cancelled.
+//! After recovering its parent, a proposal builds on an application clone in its own
+//! task. A build and a mutation can wait for each other at a storage call. A build can
+//! finish if its parent becomes the finalized tip. If it loses its branch, the database
+//! can reject a stale batch and the cache rejects an incompatible parent even when the
+//! two branches produced identical database state.
 //!
 //! [`Application::process`] may receive uncertified ancestors and must reject any that are
 //! permanently invalid.
 //!
 //! # Failures
 //!
-//! [`Stateful`] panics on invalid proposal state, on a finalized block that cannot be processed
+//! [`Stateful`] panics on a proposed block whose state, parent, or round does not match (see
+//! [`Application::propose`]), on a finalized block that cannot be processed
 //! or reproduced, on skipped heights, on a successor whose parent is not the applied tip, or on
 //! a conflicting block at the tip's height. It also panics on state sync, storage, or metadata
 //! failures, or if marshal cannot return a block needed for local recovery.
@@ -257,6 +261,20 @@ pub struct Input<Upstream, Provider> {
 /// [`capture`](Self::capture). [`Stateful`] retains the batches it receives. If a call
 /// seals additional intermediate QMDB batches, keep those alive while descendants can
 /// still need them for [merkleization](commonware_storage::qmdb#batch-validity).
+///
+/// The method and finality determine which application instance handles a call.
+///
+/// * [`prepare`](Self::prepare), [`propose`](Self::propose), and [`process`](Self::process) for
+///   a [`Finality::Candidate`] run on a clone of their own, which is dropped when the call ends.
+/// * [`capture`](Self::capture), [`finalized`](Self::finalized), and
+///   [`process`](Self::process) for a [`Finality::Finalized`] block run on the instance
+///   [`Stateful`] keeps.
+///
+/// The clones are taken from a template that [`Stateful`] captures from the kept instance when
+/// it starts processing, after any state sync handoff. Later writes to instance-local
+/// fields stay with that instance. State that must cross calls, such as a mempool cursor,
+/// belongs behind a handle the clones share (for example an [`Arc`](std::sync::Arc)),
+/// in the [`Provider`](Self::Provider), or in the databases.
 pub trait Application<E>: Clone + Send + 'static {
     /// The verifier of consensus certificates, shared with the marshal supplied through
     /// [`Config::marshal`](crate::stateful::Config::marshal).
@@ -299,11 +317,16 @@ pub trait Application<E>: Clone + Send + 'static {
     /// Builds a block on top of the provided parent ancestry before the parent certifies, or
     /// declines with [`Handoff::Wait`].
     ///
-    /// Like [`propose`](Self::propose), including its requirements on the merkleized state and
-    /// on cancellation. With [`Handoff::Vote`] or [`Handoff::Stage`], the block's state is cached
-    /// and the block reaches consensus under that decision. See
-    /// [`commonware_consensus::Application::prepare`] for the contract, including the trust an
-    /// early vote places in the outgoing leader. The default declines.
+    /// Like [`propose`](Self::propose), including its requirements on the returned block and its
+    /// merkleized state, on overlap with finalization, and on cancellation. A
+    /// [`Handoff::Vote`] or [`Handoff::Stage`] reaches consensus once the actor accepts
+    /// the built state into its cache. If the parent lost its branch, the actor declines.
+    /// See [`commonware_consensus::Application::prepare`] for the trust an early vote
+    /// places in the outgoing leader. The default declines.
+    ///
+    /// # Panics
+    ///
+    /// [`Stateful`] panics on a returned block as it does for [`propose`](Self::propose).
     fn prepare(
         &mut self,
         _context: (E, Self::Context),
@@ -320,14 +343,33 @@ pub trait Application<E>: Clone + Send + 'static {
     /// [`ExecutionError::Stale`] or [`ExecutionError::Invalid`] also declines (see
     /// [`ExecutionError`] for the other errors).
     ///
-    /// The merkleized state must match [`sync_targets`](Self::sync_targets) for the returned block:
-    /// [`Stateful`] panics otherwise. Applications using
-    /// [`qmdb::current`] must also ensure the block commits to
-    /// the merkleized batch's canonical root, because the sync targets cover only the ops root and
-    /// operation range.
+    /// The returned block must name the first block of `ancestry` as its parent and carry the
+    /// round of `context`, and the merkleized state must match
+    /// [`sync_targets`](Self::sync_targets) for the block. Applications using [`qmdb::current`]
+    /// must also ensure the block commits to the merkleized batch's canonical root, because the
+    /// sync targets cover only the ops root and operation range.
     ///
-    /// The caller may cancel this future before it completes, so implementations must be
-    /// cancellation-safe. A dropped call must leave the application's own state consistent.
+    /// The call runs in its own task alongside finalization. Reads and merkleization wait while
+    /// [`Stateful`] mutates a database, as when a finalized block applies or a prune runs, and
+    /// such a mutation waits for the one storage call the build has in flight. Read through the
+    /// provided batches without holding database locks (see [`db::Reader::read`]).
+    ///
+    /// Finalizing the parent leaves the batches valid. Finalizing a competing block makes later
+    /// reads and merkleization fail on batches whose chain the databases are no longer on, and
+    /// the error must reach [`Stateful`] as [`ExecutionError::Stale`], which the [`From`]
+    /// conversion from QMDB errors does. Storage cannot tell apart sibling blocks that leave the
+    /// databases in the same state, so a build on a losing branch can also complete, and
+    /// [`Stateful`] then discards its result and declines.
+    ///
+    /// The caller may cancel this future before it completes, and [`Stateful`] drops it when the
+    /// actor stops, so implementations must be cancellation-safe. A dropped call must leave the
+    /// application's own state consistent.
+    ///
+    /// # Panics
+    ///
+    /// [`Stateful`] panics if this call panics, or if the returned block does not name the
+    /// parent it was built on, does not carry the requested round, or has merkleized state that
+    /// does not match its [`sync_targets`](Self::sync_targets).
     fn propose(
         &mut self,
         context: (E, Self::Context),
@@ -402,7 +444,7 @@ pub trait Application<E>: Clone + Send + 'static {
     /// the returned value after the batches are applied.
     ///
     /// [`Stateful`] handles no other message while this future or [`finalized`](Self::finalized) is
-    /// pending (requests already running keep running). Keep this capture cheap, and
+    /// pending (requests and builds already running keep running). Keep this capture cheap, and
     /// spawn expensive follow-on work from [`finalized`](Self::finalized) instead of awaiting it.
     ///
     /// # Panics

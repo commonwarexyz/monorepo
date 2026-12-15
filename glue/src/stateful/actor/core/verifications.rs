@@ -2,13 +2,14 @@
 //!
 //! Each request keeps its path to known state as finalization advances. It processes one block at a
 //! time and checks for conflicts before using a shared result.
+//!
+//! Once its parent is ready, a proposal builds in a supervised child. Losing its parent
+//! declines the build. A finalization waits for its own block's processing and any storage
+//! call it needs, while independent builds and verifications keep running.
 
-use super::{
-    mailbox::{AncestrySlot, ProposalRequest, Verification},
-    processing::Action,
-};
+use super::mailbox::{AncestrySlot, Proposal, ProposalRequest, Verification};
 use crate::stateful::{
-    Application,
+    Application, Input,
     actor::processor::{Next, PrepareBatchesError, Prepared, Verifier},
 };
 use commonware_consensus::simplex::marshal::{
@@ -16,13 +17,13 @@ use commonware_consensus::simplex::marshal::{
     core::{Mailbox as MarshalMailbox, Variant},
 };
 use commonware_macros::select;
+use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Spawner};
 use commonware_utils::{Array, futures::Pool};
 use futures::FutureExt as _;
 use std::{
-    collections::VecDeque,
     future::{Future, poll_fn},
-    sync::Weak,
+    sync::{Arc, OnceLock, Weak},
     task::{Context, Poll},
 };
 use tracing::{Instrument as _, Span, info_span};
@@ -83,14 +84,14 @@ where
 }
 
 /// A completed step returns the request and the work remaining on its acquired path.
-/// A cancelled request leaves no further work.
+/// Cancellation and terminal builds leave no further work.
 type Completion<E, A> = Option<(
     Request<E, A>,
     Result<Prepared<<A as Application<E>>::Block>, PrepareBatchesError>,
 )>;
 
-/// Runs speculative requests concurrently. Finished recoveries queue their builds for the actor.
-pub(super) struct Handler<E, A, V, N>
+/// Runs speculative requests concurrently, each through its phases.
+pub(super) struct Handler<E, A, V, T, N>
 where
     A: Application<E>,
     V: Variant,
@@ -98,33 +99,45 @@ where
 {
     /// Source of blocks for acquisition and for ancestry reads during execution.
     marshal: MarshalMailbox<A::Verifier, V, N>,
-    /// Template for the application instance each execution step runs on.
+    /// Template for the application instance each execution step and each build runs on.
     verifier: Verifier<E, A>,
-    /// Runtime context for acquisition and shared processing. Shared processing may outlive
-    /// any individual request, so it uses the actor's context.
+    /// Provider cloned into each build.
+    provider: A::Provider,
+    /// Computes the digest of each built block.
+    strategy: T,
+    /// Runtime context for acquisition, shared processing, and application tasks. Shared
+    /// processing may outlive any individual request, so it uses the actor's context.
     context: E,
     /// Every live request, in any phase.
     jobs: Pool<'static, Completion<E, A>>,
+    /// A build can fail before its child finishes dropping the application.
+    build_failure: Arc<OnceLock<String>>,
 }
 
-impl<E, A, V, N> Handler<E, A, V, N>
+impl<E, A, V, T, N> Handler<E, A, V, T, N>
 where
     E: Spawner + Clock,
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
     N: Array,
     MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
+    T: Strategy,
 {
     pub(super) fn new(
         marshal: MarshalMailbox<A::Verifier, V, N>,
         verifier: Verifier<E, A>,
+        provider: A::Provider,
+        strategy: T,
         context: E,
     ) -> Self {
         Self {
             marshal,
             verifier,
+            provider,
+            strategy,
             context,
             jobs: Pool::default(),
+            build_failure: Arc::default(),
         }
     }
 
@@ -173,40 +186,45 @@ where
     }
 
     /// Handle every step that can finish without waiting.
-    pub(super) fn complete_ready(&mut self, actions: &mut VecDeque<Action<E, A>>) {
+    pub(super) fn complete_ready(&mut self) {
         while let Some(completion) = self.jobs.next_completed().now_or_never() {
-            self.complete(completion, actions);
+            self.complete(completion);
         }
     }
 
     /// Wait for one step, staying pending while there are no requests.
-    pub(super) async fn complete_next(&mut self, actions: &mut VecDeque<Action<E, A>>) {
+    pub(super) async fn complete_next(&mut self) {
         let completion = self.jobs.next_completed().await;
-        self.complete(completion, actions);
+        self.complete(completion);
+    }
+
+    /// Surface the first failure without waiting on unfinished calls or cleanup.
+    pub(super) fn check_builds(&self) {
+        if let Some(message) = self.build_failure.get()
+            && self.context.stopped().now_or_never().is_none()
+        {
+            panic!("{message}");
+        }
     }
 
     /// Awaits `operation` while continuing to handle requests.
-    pub(super) async fn drive<T>(
-        &mut self,
-        operation: impl Future<Output = T>,
-        actions: &mut VecDeque<Action<E, A>>,
-    ) -> T {
+    pub(super) async fn drive<O>(&mut self, operation: impl Future<Output = O>) -> O {
         futures::pin_mut!(operation);
         loop {
             select! {
                 output = &mut operation => break output,
-                _ = self.complete_next(actions) => {},
+                _ = self.complete_next() => {},
             }
         }
     }
 
     /// Advance a live request or report why it cannot proceed.
-    fn complete(&mut self, completion: Completion<E, A>, actions: &mut VecDeque<Action<E, A>>) {
+    fn complete(&mut self, completion: Completion<E, A>) {
         let Some((request, result)) = completion else {
             return;
         };
         match result {
-            Ok(prepared) => self.advance(request, prepared, actions),
+            Ok(prepared) => self.advance(request, prepared),
             Err(
                 PrepareBatchesError::Invalid
                 | PrepareBatchesError::Incomplete
@@ -216,13 +234,9 @@ where
         }
     }
 
-    /// Starts the request's next execution step, or answers the request once no step remains.
-    fn advance(
-        &mut self,
-        request: Request<E, A>,
-        mut prepared: Prepared<A::Block>,
-        actions: &mut VecDeque<Action<E, A>>,
-    ) {
+    /// Starts the request's next execution step. Once no step remains, answers a verification
+    /// and starts a proposal's build.
+    fn advance(&mut self, request: Request<E, A>, mut prepared: Prepared<A::Block>) {
         if request.is_cancelled() {
             return;
         }
@@ -244,12 +258,46 @@ where
             Next::Complete => {}
         }
 
-        // A verification accepts, and a recovered proposal queues its build with the ancestry it
-        // acquired.
+        // A verification accepts, and a recovered proposal builds on the ancestry it acquired.
         let ancestry = prepared.finish(&self.context);
         match request {
             Request::Verify(request) => request.respond(true),
-            Request::Recover(request) => actions.push_back(Action::Build(request, ancestry)),
+            Request::Recover(request) => self.build(request, ancestry),
         }
+    }
+
+    /// A build consumes its inputs and answers directly. It cannot restart.
+    fn build(&mut self, request: ProposalRequest<E, A>, ancestry: BoxedAncestry<A::Block>) {
+        let ProposalRequest {
+            span,
+            context,
+            upstream,
+            mut proposal,
+        } = request;
+        let span = match &proposal {
+            Proposal::Prepare(_) => info_span!(parent: &span, "stateful.actor.prepare"),
+            Proposal::Propose(_) => info_span!(parent: &span, "stateful.actor.propose"),
+        };
+        let input = Input {
+            upstream,
+            provider: self.provider.clone(),
+        };
+        let verifier = self.verifier.clone();
+        let actor = (self.context.child("build"), self.build_failure.clone());
+        let strategy = self.strategy.clone();
+        self.jobs.push(
+            async move {
+                match verifier
+                    .build(actor, strategy, context, ancestry, input, &mut proposal)
+                    .await
+                {
+                    Ok(built) => proposal.respond(built),
+                    Err(PrepareBatchesError::Closed) => {}
+                    Err(_) => proposal.decline(),
+                }
+                None
+            }
+            .instrument(span),
+        );
     }
 }

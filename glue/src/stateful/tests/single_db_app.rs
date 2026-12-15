@@ -216,7 +216,17 @@ impl App {
     /// Execute a block: increment "counter" and write `height -> height_val`.
     pub(super) async fn execute<E: Spawner + StorageContext>(
         height: Height,
+        batches: <SingleDatabaseSet<E> as DatabaseSet<E>>::Unmerkleized,
+    ) -> Result<<SingleDatabaseSet<E> as DatabaseSet<E>>::Merkleized, ExecutionError> {
+        Self::execute_with(height, batches, std::future::ready(())).await
+    }
+
+    /// Like [`Self::execute`], awaiting `before_merkleize` after the last batch read and write and
+    /// before the merkleization.
+    pub(super) async fn execute_with<E: Spawner + StorageContext>(
+        height: Height,
         mut batches: <SingleDatabaseSet<E> as DatabaseSet<E>>::Unmerkleized,
+        before_merkleize: impl Future<Output = ()> + Send,
     ) -> Result<<SingleDatabaseSet<E> as DatabaseSet<E>>::Merkleized, ExecutionError> {
         let counter = Sha256::hash(&[b"counter"]);
         let current: u64 = batches
@@ -228,6 +238,7 @@ impl App {
             Sha256::hash(&[&height.get().to_be_bytes()]),
             Some(u64_to_digest(height.get())),
         );
+        before_merkleize.await;
         Ok(batches.merkleize().await?)
     }
 }

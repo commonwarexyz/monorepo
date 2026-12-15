@@ -330,7 +330,6 @@ where
             metrics,
             self.pruning,
             self.snapshot_publisher,
-            self.strategy,
         );
 
         // The recovered state alone must publish before the loop starts, so
@@ -345,6 +344,7 @@ where
             context: self.context,
             mailbox: self.mailbox,
             provider: self.provider,
+            strategy: self.strategy,
             marshal,
             processor,
             deferred_verifications: Vec::new(),

@@ -1,27 +1,37 @@
-//! Acquisition and execution steps for speculative requests.
+//! Acquisition, execution, and build steps for speculative requests.
 //!
-//! A [`Verifier`] turns a verification or a proposal's parent recovery into work the actor can
-//! interleave with maintenance: [`Verifier::prepare`] acquires the blocks a request needs without
-//! touching the application, [`Verifier::next`] selects one block to process at a time, and
-//! [`Verifier::process`] processes that block once for all concurrent requests that need it.
+//! The actor can interleave maintenance with each step of a request.
+//!
+//! ```text
+//! prepare --> next --> process one block --> next --> ... --> verify or build
+//!                      shared by digest
+//! ```
 
-use super::{Application, Execution, PrepareBatchesError, ReplayPath};
+use super::{Application, Execution, PrepareBatchesError, ReplayPath, fail_unless_stopped};
+use crate::stateful::{ExecutionError, Input, actor::core::Proposal};
 use commonware_consensus::{
-    Block, CertifiableBlock, Heightable, Roundable,
+    Block, CertifiableBlock, Handoff, Heightable, Roundable,
     simplex::marshal::{
         Identifier,
         ancestry::{self as marshal_ancestry, Ancestry, BlockProvider, BoxedAncestry},
         core::{Mailbox as MarshalMailbox, Variant as MarshalVariant},
     },
 };
-use commonware_cryptography::{Digestible, certificate::Verifier as CertificateVerifier};
+use commonware_cryptography::{Digested, Digestible, certificate::Verifier as CertificateVerifier};
+use commonware_macros::select;
+use commonware_parallel::Strategy;
 use commonware_runtime::{
-    Clock, Spawner,
+    Clock, Error, Spawner,
     telemetry::{metrics::histogram::Timer, traces::TracedExt as _},
 };
 use commonware_utils::Array;
-use futures::StreamExt;
-use std::future::{Future, pending};
+use futures::{FutureExt as _, StreamExt};
+use std::{
+    future::{Future, pending, poll_fn},
+    panic::{AssertUnwindSafe, resume_unwind},
+    pin::pin,
+    sync::{Arc, OnceLock},
+};
 use tracing::{Instrument as _, debug, info_span, warn};
 
 /// Work left after acquiring ancestry or processing a block.
@@ -59,13 +69,24 @@ impl<B: Block> Prepared<B> {
     }
 }
 
-/// Processes candidates for verification and parent recovery against shared speculative state.
+/// Processes candidates for verification and parent recovery, and builds proposals, against
+/// shared speculative state.
 pub(in crate::stateful::actor) struct Verifier<E, A>
 where
     A: Application<E>,
 {
+    /// Template for the application clone each processing call and each build runs on.
     pub(super) app: A,
     pub(super) execution: Execution<E, A>,
+}
+
+impl<E, A: Application<E>> Clone for Verifier<E, A> {
+    fn clone(&self) -> Self {
+        Self {
+            app: self.app.clone(),
+            execution: self.execution.clone(),
+        }
+    }
 }
 
 impl<E, A> Verifier<E, A>
@@ -262,5 +283,146 @@ where
             }
             Ok(())
         }
+    }
+
+    /// Build on the first block of `ancestry`. An ordinary proposal yields [`Handoff::Vote`]
+    /// or [`Handoff::Wait`]. A prepare request keeps the application's handoff decision.
+    ///
+    /// The caller must recover the parent and place it at the front of `ancestry`. A built
+    /// block's state is cached before the future resolves.
+    ///
+    /// ```text
+    ///   this future (the actor's task)             application task (child of `context`)
+    ///   ------------------------------             ---------------------------------------
+    ///   fork batches from the parent
+    ///   spawn ---------------------------------->  prepare or propose on its own clone,
+    ///   await the task                             with the batches, ancestry and input
+    ///   assert commitments, parent and round  <--  Proposed, or an error
+    ///   compute the block digest
+    ///   check and insert in the cache (no await in between)
+    /// ```
+    ///
+    /// The application runs on a supervised child, so synchronous work in either task
+    /// leaves the other free to run. Caller cancellation aborts the child and checks
+    /// its result. At mailbox closure or an interrupted flush, the actor
+    /// checks completed results and leaves unfinished calls to the supervisor.
+    ///
+    /// Returns [`PrepareBatchesError::Stale`] if a finalization invalidated the parent,
+    /// the application's batches, or the built state. Returns [`PrepareBatchesError::Invalid`] if the
+    /// application reports an invalid execution, and [`PrepareBatchesError::Closed`] if the
+    /// databases close or the application task is interrupted. `context` supervises the
+    /// task and reports runtime shutdown.
+    ///
+    /// Panics if the application panics, if it proposes a block that does not build on the
+    /// parent, does not carry the requested round, or whose state does not match its commitments,
+    /// or if it fails fatally while the runtime is still running.
+    pub(in crate::stateful::actor) async fn build<T: Strategy>(
+        self,
+        (context, failure): (E, Arc<OnceLock<String>>),
+        strategy: T,
+        (runtime_context, consensus_context): (E, A::Context),
+        ancestry: BoxedAncestry<A::Block>,
+        input: Input<A::Input, A::Provider>,
+        proposal: &mut Proposal<Digested<A::Block>>,
+    ) -> Result<Handoff<Digested<A::Block>>, PrepareBatchesError> {
+        let Self { app, execution } = self;
+        let handoff = matches!(proposal, Proposal::Prepare(_));
+        let mut cancelled = pin!(poll_fn(|cx| proposal.poll_cancelled(cx)));
+        let timer = execution.metrics.propose_duration.timer(&context);
+
+        let parent = ancestry
+            .peek()
+            .expect("recovered ancestry must begin with the proposal's parent")
+            .digest();
+        let round = consensus_context.round();
+        let batches = select! {
+            _ = &mut cancelled => return Ok(Handoff::Wait),
+            result = execution.fork_batches(&parent) => result?,
+        };
+
+        // Record a fatal result before dropping either the call or its application
+        // clone. The task handle only delivers the result after both drops.
+        const PANIC: &str = "application panicked while building a proposal";
+        let mut call = context.child("application").spawn(move |_| async move {
+            let record = |result| {
+                if let Err(err @ ExecutionError::Fatal(_)) = &result {
+                    let _ = failure.set(format!("build failed: {err}"));
+                }
+                result
+            };
+            let invoke = async {
+                let mut app = app;
+                let context = (runtime_context, consensus_context);
+                if handoff {
+                    let call = pin!(app.prepare(context, ancestry, batches, input));
+                    record(call.await)
+                } else {
+                    let call = pin!(app.propose(context, ancestry, batches, input));
+                    record(
+                        call.await
+                            .map(|proposed| proposed.map_or(Handoff::Wait, Handoff::Vote)),
+                    )
+                }
+            };
+
+            // Preserve the runtime's panic policy as well as the actor's exit check.
+            match AssertUnwindSafe(invoke).catch_unwind().await {
+                Ok(result) => result,
+                Err(panic) => {
+                    let _ = failure.set(PANIC.into());
+                    resume_unwind(panic)
+                }
+            }
+        });
+
+        // A failure can settle between the two branch polls. Aborting a spawned
+        // task preserves its completed result. Only this job waits for the join.
+        let joined = select! {
+            joined = &mut call => joined,
+            _ = &mut cancelled => {
+                call.abort();
+                call.await
+            },
+        };
+        let built = match joined {
+            Ok(built) => built,
+            Err(Error::Exited) => panic!("{PANIC}"),
+            // Cancellation or runtime shutdown can interrupt the call.
+            Err(error) => {
+                debug!(
+                    ?parent,
+                    ?error,
+                    "proposal abandoned: application task ended"
+                );
+                return Err(PrepareBatchesError::Closed);
+            }
+        };
+        let built = match built {
+            Ok(built) => built,
+            Err(ExecutionError::Stale) => {
+                debug!(?parent, "proposal declined: stale execution");
+                return Err(PrepareBatchesError::Stale);
+            }
+            Err(ExecutionError::Invalid(reason)) => {
+                debug!(?parent, reason, "proposal declined: invalid execution");
+                return Err(PrepareBatchesError::Invalid);
+            }
+            Err(ExecutionError::Closed) => {
+                debug!(?parent, "proposal abandoned: databases are closed");
+                return Err(PrepareBatchesError::Closed);
+            }
+            Err(err @ ExecutionError::Fatal(_)) => {
+                fail_unless_stopped(context.stopped(), format!("build failed: {err}")).await
+            }
+        };
+
+        // Cache only a live build whose parent still belongs to the selected branch.
+        let decision = execution
+            .cache_built(&strategy, round, parent, built, proposal)
+            .await?;
+        if !decision.is_wait() {
+            timer.observe(&context);
+        }
+        Ok(decision)
     }
 }

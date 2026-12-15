@@ -7,9 +7,12 @@
 //! the application's `finalized` hook returns, so descendants can fork from it while the
 //! databases change.
 //!
-//! - Prepare and propose: the [`Application`] builds on batches forked from the parent's cached
-//!   state, or from the applied databases when the parent is the branch anchor. The built state
-//!   must match the block's commitments, and it is cached.
+//! - In an ordinary task, the [`Application`] builds proposals on batches forked
+//!   from the parent's cached state, or from the applied databases when the parent is the branch
+//!   anchor. The built block must name that parent and carry the requested round, its state must
+//!   match its commitments, and the state is cached. A build runs beside finalization. If a
+//!   competing block is finalized first, storage refuses the build's batches or the cache
+//!   refuses its state, and the proposal declines.
 //! - Verify: [`Application::process`] processes the block on its parent's state as a
 //!   [`Finality::Candidate`]. The block is valid if the application accepts it and the result
 //!   matches its commitments. A cached state answers later verifications of its block.
@@ -24,7 +27,7 @@
 //!   The caller coordinates durability, so one database barrier can cover several finalizations.
 
 use crate::stateful::{
-    Application, ExecutionError, Finality, Input, Proposed, PruneConfig,
+    Application, ExecutionError, Finality, Proposed, PruneConfig,
     actor::{BlockDigest, SyncTargets, core::Proposal, metrics::Metrics as StatefulMetrics},
     db::{Anchor, Barrier, Closed, DatabaseSet, Publisher, SnapshotsOf},
 };
@@ -337,8 +340,8 @@ pub(super) enum PrepareBatchesError {
     /// The anchor advanced beyond the requested state. A verification can still
     /// compare its block with canonical history. A build needs forkable state.
     Stale,
-    /// A read found the databases closed, which happens only once the actor has stopped. The
-    /// request ends without an answer.
+    /// A read found the database closed, or the application task ended on
+    /// cancellation or shutdown. The request ends without an answer.
     Closed,
 }
 
@@ -480,7 +483,7 @@ impl<T: Clone> Pruning<T> {
 }
 
 /// Speculative execution and finalized-state application for a running stateful actor.
-pub(super) struct Processor<E, A, T>
+pub(super) struct Processor<E, A>
 where
     A: Application<E>,
 {
@@ -490,14 +493,12 @@ where
     execution: Execution<E, A>,
     pruning: Option<Pruning<SyncTargets<A, E>>>,
     publisher: Publisher<SnapshotsOf<A::Databases, E>>,
-    strategy: T,
 }
 
-impl<E, A, T> Processor<E, A, T>
+impl<E, A> Processor<E, A>
 where
     E: Spawner + Clock,
     A: Application<E>,
-    T: Strategy,
 {
     /// Creates a processor whose `databases` hold the applied state of `anchor`.
     pub(super) fn new(
@@ -507,7 +508,6 @@ where
         metrics: StatefulMetrics,
         pruning: Option<Pruning<SyncTargets<A, E>>>,
         publisher: Publisher<SnapshotsOf<A::Databases, E>>,
-        strategy: T,
     ) -> Self {
         Self {
             app,
@@ -527,7 +527,6 @@ where
             databases: Some(databases),
             pruning,
             publisher,
-            strategy,
         }
     }
 
@@ -608,111 +607,6 @@ where
     fn clear_pending(&self) {
         self.execution.state.lock().pending.clear();
         let _ = self.execution.metrics.pending_blocks.try_set(0);
-    }
-
-    /// Builds a proposal on the first block of `ancestry` and answers `proposal`.
-    ///
-    /// The caller must recover the parent, place it at the front of `ancestry`, and run no
-    /// finalization until this call returns. A built block's state is cached before the response
-    /// is sent. Declines if the application builds nothing, if the build is stale or invalid, if
-    /// the parent is neither cached nor the branch anchor, or if the cache refuses the built
-    /// state. Returns without answering if `proposal` is cancelled first or the databases are
-    /// closed.
-    ///
-    /// Panics if the application returns the wrong parent, round or state commitments.
-    #[boxed]
-    pub(super) async fn propose(
-        &mut self,
-        context: &E,
-        (runtime_context, consensus_context): (E, A::Context),
-        ancestry: impl Ancestry<A::Block>,
-        input: Input<A::Input, A::Provider>,
-        mut proposal: Proposal<Digested<A::Block>>,
-    ) {
-        let timer = self.execution.metrics.propose_duration.timer(context);
-
-        let parent_digest = ancestry
-            .peek()
-            .expect("recovered ancestry must begin with the proposal's parent")
-            .digest();
-
-        let round = consensus_context.round();
-        let batches = match await_or_cancel(
-            poll_fn(|cx| proposal.poll_cancelled(cx)),
-            self.execution.fork_batches(&parent_digest),
-        )
-        .await
-        {
-            Some(Ok(batches)) => batches,
-            Some(Err(PrepareBatchesError::Closed)) => {
-                debug!(?parent_digest, "proposal abandoned: databases are closed");
-                return;
-            }
-            Some(Err(_)) => {
-                debug!(
-                    ?parent_digest,
-                    "proposal declined: parent state is no longer compatible"
-                );
-                proposal.decline();
-                return;
-            }
-            None => {
-                debug!(
-                    ?parent_digest,
-                    "proposal request cancelled while forking batches"
-                );
-                return;
-            }
-        };
-
-        // Both request kinds use the same error policy and cache admission.
-        let handoff = matches!(proposal, Proposal::Prepare(_));
-        let application_context = (runtime_context, consensus_context);
-        let built = await_or_cancel(poll_fn(|cx| proposal.poll_cancelled(cx)), async {
-            if handoff {
-                self.app
-                    .prepare(application_context, ancestry, batches, input)
-                    .await
-            } else {
-                self.app
-                    .propose(application_context, ancestry, batches, input)
-                    .await
-                    .map(|proposed| proposed.map_or(Handoff::Wait, Handoff::Vote))
-            }
-        })
-        .await;
-        let Some(built) = built else { return };
-        let decision = match built {
-            Ok(built) => self
-                .execution
-                .cache_built(&self.strategy, round, parent_digest, built, &mut proposal)
-                .await
-                .unwrap_or(Handoff::Wait),
-            Err(ExecutionError::Stale) => {
-                debug!(?parent_digest, "proposal declined: stale execution");
-                Handoff::Wait
-            }
-            Err(ExecutionError::Invalid(reason)) => {
-                debug!(
-                    ?parent_digest,
-                    reason, "proposal declined: invalid execution"
-                );
-                Handoff::Wait
-            }
-            Err(ExecutionError::Closed) => {
-                debug!(?parent_digest, "proposal abandoned: databases are closed");
-                return;
-            }
-            Err(err @ ExecutionError::Fatal(_)) => {
-                fail_unless_stopped(context.stopped(), format!("build failed: {err}")).await
-            }
-        };
-
-        // Only a build that yields a block is timed.
-        if !decision.is_wait() {
-            timer.observe(context);
-        }
-        proposal.respond(decision);
     }
 
     #[cfg(test)]
@@ -1607,17 +1501,6 @@ where
     }
 }
 
-/// Returns the output of `future`, or `None` if `cancelled` resolves first.
-async fn await_or_cancel<T>(
-    cancelled: impl Future<Output = ()>,
-    future: impl Future<Output = T>,
-) -> Option<T> {
-    select! {
-        _ = cancelled => None,
-        output = future => Some(output),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1931,6 +1814,19 @@ mod tests {
         process_ancestry: Option<ProcessAncestry>,
         /// The error `prepare`, `propose` and `process` return, if any.
         failure: Option<fn() -> ExecutionError>,
+        /// How `propose` breaks its contract, if at all.
+        misbuild: Option<Misbuild>,
+    }
+
+    /// A way for a build to break its contract.
+    #[derive(Clone, Copy)]
+    enum Misbuild {
+        /// The block names another parent.
+        Parent,
+        /// The block carries another round.
+        Round,
+        /// The application panics.
+        Panic,
     }
 
     impl ExecutionApp {
@@ -1943,6 +1839,7 @@ mod tests {
                 finalized_probe: None,
                 process_ancestry: None,
                 failure: None,
+                misbuild: None,
             }
         }
 
@@ -2012,13 +1909,22 @@ mod tests {
             let Some(parent) = ancestry.next().await else {
                 return Ok(None);
             };
-            let context = context.1.clone();
+            let mut context = context.1.clone();
             let view = context.round.view();
             let height = parent.height().next();
             let merkleized = Self::execute(height, view, batches).await;
+            let parent = match self.misbuild {
+                Some(Misbuild::Parent) => Digest::EMPTY,
+                Some(Misbuild::Round) => {
+                    context.round = Round::new(Epoch::zero(), view.next());
+                    parent.digest()
+                }
+                Some(Misbuild::Panic) => panic!("injected build panic"),
+                None => parent.digest(),
+            };
             let block = Block {
                 context,
-                parent: parent.digest(),
+                parent,
                 height,
                 state_root: merkleized.root(),
                 range: merkleized.target().range,
@@ -2269,7 +2175,7 @@ mod tests {
 
     struct Harness {
         context_cell: ContextCell<deterministic::Context>,
-        processor: Processor<deterministic::Context, ExecutionApp, Sequential>,
+        processor: Processor<deterministic::Context, ExecutionApp>,
         provider: MapProvider,
         db_config: QmdbConfig,
     }
@@ -2318,7 +2224,6 @@ mod tests {
                     metrics,
                     None,
                     publisher,
-                    Sequential,
                 ),
                 provider,
                 db_config: config,
@@ -2380,24 +2285,38 @@ mod tests {
             true
         }
 
-        /// Builds on `parent` at `view` and answers `proposal`.
-        async fn build(&mut self, parent: &Block, view: View, proposal: Proposal<Digested<Block>>) {
+        /// Builds on `parent` at `view`, through `prepare` if `handoff` is set.
+        async fn build(
+            &mut self,
+            parent: &Block,
+            view: View,
+            handoff: bool,
+        ) -> Result<Handoff<Digested<Block>>, PrepareBatchesError> {
             let context = self.context_cell.as_present();
+            let (prepare, _prepare) = oneshot::channel();
+            let (propose, _propose) = oneshot::channel();
+            let mut proposal = if handoff {
+                Proposal::Prepare(prepare)
+            } else {
+                Proposal::Propose(propose)
+            };
             self.processor
-                .propose(
-                    context,
+                .verifier()
+                .build(
+                    (context.child("actor"), Default::default()),
+                    Sequential,
                     (
                         context.child("build"),
                         consensus_context(parent.digest(), view),
                     ),
-                    marshal_ancestry::from_iter([digested(parent.clone())]),
+                    BoxedAncestry::new(marshal_ancestry::from_iter([digested(parent.clone())])),
                     Input {
                         upstream: (),
                         provider: (),
                     },
-                    proposal,
+                    &mut proposal,
                 )
-                .await;
+                .await
         }
 
         #[boxed]
@@ -4614,53 +4533,35 @@ mod tests {
         });
     }
 
-    /// A `prepare` that returns [`ExecutionError::Stale`] declines.
-    #[test]
-    fn stale_prepare_declines() {
+    /// A `prepare` or `propose` that returns [`ExecutionError::Stale`] ends its build as stale,
+    /// which the request handler answers by declining.
+    #[rstest::rstest]
+    #[case::prepare(true)]
+    #[case::propose(false)]
+    fn stale_build_is_stale(#[case] handoff: bool) {
         deterministic::Runner::default().start(|context| async move {
             let mut harness = Harness::new(context).await;
             harness.processor.app.failure = Some(|| ExecutionError::Stale);
-            let (response, receiver) = oneshot::channel();
-            harness
-                .build(&Block::genesis(), View::new(1), Proposal::Prepare(response))
+            let built = harness
+                .build(&Block::genesis(), View::new(1), handoff)
                 .await;
-            assert!(matches!(receiver.await, Ok(Handoff::Wait)));
+            assert!(matches!(built, Err(PrepareBatchesError::Stale)));
         });
     }
 
-    /// A `propose` that returns [`ExecutionError::Stale`] declines.
-    #[test]
-    fn stale_propose_declines() {
-        deterministic::Runner::default().start(|context| async move {
-            let mut harness = Harness::new(context).await;
-            harness.processor.app.failure = Some(|| ExecutionError::Stale);
-            let (response, receiver) = oneshot::channel();
-            harness
-                .build(&Block::genesis(), View::new(1), Proposal::Propose(response))
-                .await;
-            assert!(matches!(receiver.await, Ok(None)));
-        });
-    }
-
-    /// A build that finds the databases closed ends without an answer.
-    #[test]
-    fn closed_build_ends_without_an_answer() {
+    /// A build that finds the databases closed ends as closed, which leaves its request
+    /// without an answer.
+    #[rstest::rstest]
+    #[case::prepare(true)]
+    #[case::propose(false)]
+    fn closed_build_is_closed(#[case] handoff: bool) {
         deterministic::Runner::default().start(|context| async move {
             let mut harness = Harness::new(context).await;
             harness.processor.app.failure = Some(|| ExecutionError::Closed);
-            let genesis = Block::genesis();
-
-            let (response, receiver) = oneshot::channel();
-            harness
-                .build(&genesis, View::new(1), Proposal::Prepare(response))
+            let built = harness
+                .build(&Block::genesis(), View::new(1), handoff)
                 .await;
-            assert!(receiver.await.is_err());
-
-            let (response, receiver) = oneshot::channel();
-            harness
-                .build(&genesis, View::new(1), Proposal::Propose(response))
-                .await;
-            assert!(receiver.await.is_err());
+            assert!(matches!(built, Err(PrepareBatchesError::Closed)));
         });
     }
 
@@ -4690,9 +4591,9 @@ mod tests {
     }
 
     /// A built block that the cache refuses, here because its round is not after the branch
-    /// anchor's, declines.
+    /// anchor's, ends its build as stale.
     #[test]
-    fn build_refused_by_the_cache_declines() {
+    fn build_refused_by_the_cache_is_stale() {
         deterministic::Runner::default().start(|context| async move {
             // The anchor is at view 5.
             let mut harness = Harness::new(context).await;
@@ -4702,11 +4603,59 @@ mod tests {
             assert!(harness.finalize(anchor.clone()).await);
 
             // A build on the anchor at view 3 forks and executes, but its state is not cached.
-            let (response, receiver) = oneshot::channel();
-            harness
-                .build(&anchor, View::new(3), Proposal::Propose(response))
-                .await;
-            assert!(matches!(receiver.await, Ok(None)));
+            let built = harness.build(&anchor, View::new(3), false).await;
+            assert!(matches!(built, Err(PrepareBatchesError::Stale)));
+            assert_eq!(
+                harness.processor.execution.state.lock().speculative_len(),
+                0
+            );
+        });
+    }
+
+    /// A built block is answered with its digest, and its state is cached.
+    #[test]
+    fn build_caches_its_block() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context).await;
+            let built = harness.build(&Block::genesis(), View::new(1), false).await;
+            let Ok(Handoff::Vote(block)) = built else {
+                panic!("the build must yield a block");
+            };
+            assert_eq!(block.parent(), Block::genesis().digest());
+            assert!(harness.processor.pending_contains(&block.digest()));
+        });
+    }
+
+    /// A built block that does not name the parent it was built on panics.
+    #[test]
+    #[should_panic(expected = "proposed block must build on the parent it was given")]
+    fn build_on_another_parent_panics() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context).await;
+            harness.processor.app.misbuild = Some(Misbuild::Parent);
+            let _ = harness.build(&Block::genesis(), View::new(1), false).await;
+        });
+    }
+
+    /// A built block that does not carry the round it was requested for panics.
+    #[test]
+    #[should_panic(expected = "proposed block must carry the round it was requested for")]
+    fn build_for_another_round_panics() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context).await;
+            harness.processor.app.misbuild = Some(Misbuild::Round);
+            let _ = harness.build(&Block::genesis(), View::new(1), false).await;
+        });
+    }
+
+    /// A panic in the application's build reaches the runtime.
+    #[test]
+    #[should_panic(expected = "injected build panic")]
+    fn build_panic_propagates() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context).await;
+            harness.processor.app.misbuild = Some(Misbuild::Panic);
+            let _ = harness.build(&Block::genesis(), View::new(1), false).await;
         });
     }
 

@@ -43,7 +43,8 @@ use commonware_consensus::{
     types::{Epoch, FixedEpocher, Height, Round, View, ViewDelta},
 };
 use commonware_cryptography::{
-    Digested, Digestible as _, Signer as _, certificate::ConstantProvider, ed25519, sha256,
+    Digested, Digestible as _, Hasher as _, Sha256, Signer as _, certificate::ConstantProvider,
+    ed25519, sha256,
 };
 use commonware_macros::{select, test_group, test_traced};
 use commonware_p2p::simulated::Link;
@@ -53,6 +54,7 @@ use commonware_runtime::{
     buffer::paged::CacheRef,
     deterministic,
     mocks::{DelayedSyncContext, PendingSyncs, drive_pending_syncs, release_pending_syncs},
+    reschedule,
 };
 use commonware_storage::{
     archive::prunable,
@@ -71,6 +73,7 @@ use commonware_utils::{
     sync::Mutex,
     vec::NonEmptyVec,
 };
+use futures::StreamExt as _;
 use properties::{
     BlockAgreementAtHeight, CrashDuringStateSyncRecovery, LateJoinerStateSyncHandoff,
     MarshalPrunedBelow, QmdbPruned,
@@ -83,7 +86,10 @@ use std::{
     marker::PhantomData,
     ops::Range,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     task::{self, Poll},
     time::Duration,
 };
@@ -1097,9 +1103,9 @@ async fn committed_multi_targets(
 #[derive(Clone)]
 struct GatedMultiApp {
     inner: MultiApp,
-    propose_gate: Arc<Mutex<Option<ApplicationGate>>>,
     process_gates: Arc<Mutex<VecDeque<ApplicationGate>>>,
     finalize_gate: Arc<Mutex<Option<ApplicationGate>>>,
+    build: BuildGates<MultiReaders>,
 }
 
 impl Application<deterministic::Context> for GatedMultiApp {
@@ -1120,24 +1126,54 @@ impl Application<deterministic::Context> for GatedMultiApp {
         context: (deterministic::Context, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<deterministic::Context>>::Unmerkleized,
-        input: Input<Self::Input, Self::Provider>,
+        _input: Input<Self::Input, Self::Provider>,
     ) -> Result<Option<Proposed<Self, deterministic::Context>>, ExecutionError> {
-        let gate = self.propose_gate.lock().take();
-        if let Some(mut gate) = gate {
-            let _ = gate.started.send(());
-            let _ = (&mut gate.release).await;
+        let mut ancestry = Box::pin(ancestry);
+        let Some(parent) = ancestry.next().await else {
+            return Ok(None);
+        };
+        if self.build.between_reads.lock().is_some() || self.build.guarded.lock().is_some() {
+            // The first batch read. The execution reads the same key again once released.
+            batches.0.get(&Sha256::hash(&[b"counter"])).await?;
+
+            // The build holds a database read guard, as a storage call does while it runs.
+            if self.build.guarded.lock().is_some() {
+                let readers = self
+                    .build
+                    .readers
+                    .lock()
+                    .clone()
+                    .expect("a guarded build needs the database readers");
+                let guard = readers.0.read().await?;
+                BuildGates::<MultiReaders>::park(&self.build.guarded).await;
+                drop(guard);
+            }
+            BuildGates::<MultiReaders>::park(&self.build.between_reads).await;
         }
-        let proposed = <MultiApp as Application<deterministic::Context>>::propose(
-            &mut self.inner,
-            context,
-            ancestry,
+        let height = parent.inner().height.next();
+        let merkleized = MultiApp::execute_with(
+            height,
             batches,
-            input,
+            BuildGates::<MultiReaders>::park(&self.build.before_merkleize),
+            BuildGates::<MultiReaders>::park(&self.build.before_compact_merkleize),
         )
-        .await?;
-        Ok(proposed.map(|proposed| Proposed {
-            block: proposed.block,
-            merkleized: proposed.merkleized,
+        .await;
+        self.build.observe(&merkleized);
+        BuildGates::<MultiReaders>::park(&self.build.merkleized).await;
+        let (merkleized_a, merkleized_b) = merkleized?;
+        let bounds_b = merkleized_b.bounds();
+        let block = MultiBlock {
+            context: context.1,
+            parent: parent.digest(),
+            height,
+            root_a: merkleized_a.root(),
+            range_a: merkleized_a.target().range,
+            root_b: merkleized_b.root(),
+            range_b: non_empty_range!(bounds_b.inactivity_floor, bounds_b.tip.size),
+        };
+        Ok(Some(Proposed {
+            block,
+            merkleized: (merkleized_a, merkleized_b),
         }))
     }
 
@@ -1151,6 +1187,9 @@ impl Application<deterministic::Context> for GatedMultiApp {
         Option<<Self::Databases as DatabaseSet<deterministic::Context>>::Merkleized>,
         ExecutionError,
     > {
+        if finality == Finality::Finalized {
+            self.build.reconstructions.fetch_add(1, Ordering::SeqCst);
+        }
         let gate = self.process_gates.lock().pop_front();
         if let Some(mut gate) = gate {
             let _ = gate.started.send(());
@@ -1903,9 +1942,9 @@ fn overlapping_finalizations_complete_on_multi_qmdb() {
         let finalize_gate = Arc::new(Mutex::new(None));
         let application = GatedMultiApp {
             inner: MultiApp::new(genesis.clone()),
-            propose_gate: Arc::default(),
             process_gates: process_gates.clone(),
             finalize_gate: finalize_gate.clone(),
+            build: BuildGates::default(),
         };
         let plan = SyncPlan::init(
             context.child("plan"),
@@ -2087,28 +2126,253 @@ fn overlapping_finalizations_complete_on_multi_qmdb() {
     });
 }
 
-/// On full and compact QMDBs, descendant verifications queued behind finalizations that a
-/// proposal build defers start during the build. Once the build ends, the first finalization
-/// keeps those verifications active, every finalization becomes durable, every certification
-/// resolves, and both committed targets converge.
-#[test]
-fn deferred_finalizations_keep_verifications_on_multi_qmdb() {
-    // The runner budget is only a hang guard. The proposal stays active until every
-    // verification starts, so a verification waiting for it never starts.
-    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
-        let (genesis, blocks) = build_multi_chain(&context, 6).await;
+/// The next storage operation when a parked build resumes.
+#[derive(Debug)]
+enum BuildStep {
+    Read,
+    MerkleizeKeyed,
+    MerkleizeCompact,
+}
+
+/// Gates and observations for a build on real QMDB databases. `R` is the readers type of the
+/// database set.
+#[derive(Clone)]
+struct BuildGates<R> {
+    /// Parks the build between two batch reads, while it holds nothing.
+    between_reads: Arc<Mutex<Option<ApplicationGate>>>,
+    /// Parks the build while it holds a database read guard, as a storage call does while it
+    /// runs.
+    guarded: Arc<Mutex<Option<ApplicationGate>>>,
+    /// Readers the guarded gate takes its guard from, set once the actor hands them out.
+    readers: Arc<Mutex<Option<R>>>,
+    /// Parks the build after its last batch read and write, before it merkleizes anything.
+    before_merkleize: Arc<Mutex<Option<ApplicationGate>>>,
+    /// Parks the build after the keyed database merkleized, before the compact database does.
+    before_compact_merkleize: Arc<Mutex<Option<ApplicationGate>>>,
+    /// Parks the build once the application has merkleized its state, before the build returns.
+    merkleized: Arc<Mutex<Option<ApplicationGate>>>,
+    /// Whether a build ended with [`ExecutionError::Stale`] from a batch read or a merkleize.
+    stale: Arc<AtomicBool>,
+    /// Calls to [`Application::process`] that reconstruct a finalized block.
+    reconstructions: Arc<AtomicUsize>,
+}
+
+impl<R> Default for BuildGates<R> {
+    fn default() -> Self {
+        Self {
+            between_reads: Arc::default(),
+            guarded: Arc::default(),
+            readers: Arc::default(),
+            before_merkleize: Arc::default(),
+            before_compact_merkleize: Arc::default(),
+            merkleized: Arc::default(),
+            stale: Arc::default(),
+            reconstructions: Arc::default(),
+        }
+    }
+}
+
+impl<R> BuildGates<R> {
+    /// Hold the next build just before `step`.
+    fn pause_before(&self, step: BuildStep) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let slot = match step {
+            BuildStep::Read => &self.between_reads,
+            BuildStep::MerkleizeKeyed => &self.before_merkleize,
+            BuildStep::MerkleizeCompact => &self.before_compact_merkleize,
+        };
+        let (gate, parked, release) = application_gate();
+        slot.lock().replace(gate);
+        (parked, release)
+    }
+
+    /// Parks on the gate in `slot`, if one is installed, consuming it.
+    async fn park(slot: &Mutex<Option<ApplicationGate>>) {
+        let gate = slot.lock().take();
+        if let Some(mut gate) = gate {
+            let _ = gate.started.send(());
+            let _ = (&mut gate.release).await;
+        }
+    }
+
+    /// Records a build that `result` shows was refused by storage.
+    fn observe<T>(&self, result: &Result<T, ExecutionError>) {
+        if matches!(result, Err(ExecutionError::Stale)) {
+            self.stale.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+type SingleReaders =
+    <SingleDatabaseSet<deterministic::Context> as DatabaseSet<deterministic::Context>>::Readers;
+
+/// The single-database application with [`BuildGates`] on its builds.
+#[derive(Clone)]
+struct GatedSingleApp {
+    inner: App,
+    build: BuildGates<SingleReaders>,
+}
+
+impl Application<deterministic::Context> for GatedSingleApp {
+    type Verifier = <App as Application<deterministic::Context>>::Verifier;
+    type Context = <App as Application<deterministic::Context>>::Context;
+    type Block = Block;
+    type Databases = SingleDatabaseSet<deterministic::Context>;
+    type Captured = <App as Application<deterministic::Context>>::Captured;
+    type Provider = ();
+    type Input = ();
+
+    async fn genesis(&mut self) -> Self::Block {
+        <App as Application<deterministic::Context>>::genesis(&mut self.inner).await
+    }
+
+    async fn propose(
+        &mut self,
+        context: (deterministic::Context, Self::Context),
+        ancestry: impl Ancestry<Self::Block>,
+        batches: <Self::Databases as DatabaseSet<deterministic::Context>>::Unmerkleized,
+        _input: Input<Self::Input, Self::Provider>,
+    ) -> Result<Option<Proposed<Self, deterministic::Context>>, ExecutionError> {
+        let mut ancestry = Box::pin(ancestry);
+        let Some(parent) = ancestry.next().await else {
+            return Ok(None);
+        };
+        if self.build.between_reads.lock().is_some() {
+            // The first batch read. The execution reads the same key again once released.
+            batches.get(&Sha256::hash(&[b"counter"])).await?;
+            BuildGates::<SingleReaders>::park(&self.build.between_reads).await;
+        }
+        let height = parent.inner().height.next();
+        let merkleized = App::execute_with(
+            height,
+            batches,
+            BuildGates::<SingleReaders>::park(&self.build.before_merkleize),
+        )
+        .await;
+        self.build.observe(&merkleized);
+        let merkleized = merkleized?;
+        let block = Block {
+            context: context.1,
+            parent: parent.digest(),
+            height,
+            state_root: merkleized.root(),
+            range: merkleized.target().range,
+        };
+        Ok(Some(Proposed { block, merkleized }))
+    }
+
+    async fn process(
+        &mut self,
+        context: (deterministic::Context, Self::Context),
+        ancestry: impl Ancestry<Self::Block>,
+        batches: <Self::Databases as DatabaseSet<deterministic::Context>>::Unmerkleized,
+        finality: Finality,
+    ) -> Result<
+        Option<<Self::Databases as DatabaseSet<deterministic::Context>>::Merkleized>,
+        ExecutionError,
+    > {
+        if finality == Finality::Finalized {
+            self.build.reconstructions.fetch_add(1, Ordering::SeqCst);
+        }
+        <App as Application<deterministic::Context>>::process(
+            &mut self.inner,
+            context,
+            ancestry,
+            batches,
+            finality,
+        )
+        .await
+    }
+
+    async fn capture(
+        &mut self,
+        context: (deterministic::Context, Self::Context),
+        block: &Self::Block,
+        batches: &<Self::Databases as DatabaseSet<deterministic::Context>>::Merkleized,
+        readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
+    ) -> Self::Captured {
+        <App as Application<deterministic::Context>>::capture(
+            &mut self.inner,
+            context,
+            block,
+            batches,
+            readers,
+        )
+        .await
+    }
+
+    async fn finalized(
+        &mut self,
+        context: (deterministic::Context, Self::Context),
+        block: &Self::Block,
+        captured: Self::Captured,
+        readers: <Self::Databases as DatabaseSet<deterministic::Context>>::Readers,
+    ) {
+        <App as Application<deterministic::Context>>::finalized(
+            &mut self.inner,
+            context,
+            block,
+            captured,
+            readers,
+        )
+        .await;
+    }
+
+    fn sync_targets(
+        block: &Self::Block,
+    ) -> <Self::Databases as DatabaseSet<deterministic::Context>>::SyncTargets {
+        <App as Application<deterministic::Context>>::sync_targets(block)
+    }
+}
+
+/// Returns the consensus context of a build on `parent` at `view`.
+fn build_context(
+    parent: (View, sha256::Digest),
+    view: u64,
+) -> Context<sha256::Digest, ed25519::PublicKey> {
+    Context {
+        round: Round::new(Epoch::zero(), View::new(view)),
+        leader: ed25519::PrivateKey::from_seed(0).public_key(),
+        parent,
+    }
+}
+
+/// Reports `block` to the actor as finalized and waits until it is durable and acknowledged.
+async fn finalize_durably<B>(reporter: &mut impl Reporter<Activity = marshal::Update<B>>, block: &B)
+where
+    B: commonware_consensus::Block,
+{
+    let (acknowledgement, waiter) = Exact::handle();
+    let _ = reporter.report(marshal::Update::Block(
+        digested(block.clone()),
+        acknowledgement,
+    ));
+    waiter.await.expect("finalized block must become durable");
+}
+
+/// Starts a marshal and a stateful actor over real QMDB databases. Evaluates to the marshal
+/// actor's handle, the marshal mailbox, the stateful actor's handle, the stateful mailbox, and
+/// guards that must outlive the test body.
+macro_rules! start_qmdb_node {
+    (
+        $context:expr,
+        $prefix:literal,
+        $namespace:expr,
+        $block:ty,
+        $genesis:expr,
+        $reporter:expr,
+        $application:expr,
+        $db_config:path,
+        $resolvers:expr,
+        $prune_config:expr $(,)?
+    ) => {{
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
-        let mut signing_context = context.child("signing");
-        let fixture = scheme_mocks::fixture(
-            &mut signing_context,
-            b"_COMMONWARE_GLUE_MULTI_QMDB_DEFERRED_FINALIZATION",
-            1,
-        );
+        let mut signing_context = $context.child("signing");
+        let fixture = scheme_mocks::fixture(&mut signing_context, $namespace, 1);
         let provider = ConstantProvider::new(fixture.schemes[0].clone());
         let finalizations_by_height = prunable::Archive::init(
-            context.child("finalizations_by_height"),
+            $context.child("finalizations_by_height"),
             archive_config(
-                "deferred-multi-qmdb-marshal",
+                concat!($prefix, "-marshal"),
                 "finalizations",
                 page_cache.clone(),
                 (),
@@ -2117,9 +2381,9 @@ fn deferred_finalizations_keep_verifications_on_multi_qmdb() {
         .await
         .expect("failed to initialize finalizations archive");
         let finalized_blocks = prunable::Archive::init(
-            context.child("finalized_blocks"),
+            $context.child("finalized_blocks"),
             archive_config(
-                "deferred-multi-qmdb-marshal",
+                concat!($prefix, "-marshal"),
                 "blocks",
                 page_cache.clone(),
                 (),
@@ -2128,15 +2392,15 @@ fn deferred_finalizations_keep_verifications_on_multi_qmdb() {
         .await
         .expect("failed to initialize blocks archive");
         let (marshal_actor, marshal, floor) =
-            MarshalActor::<_, Standard<MultiBlock>, _, _, _, _, _>::init(
-                context.child("marshal"),
+            MarshalActor::<_, Standard<$block>, _, _, _, _, _>::init(
+                $context.child("marshal"),
                 finalizations_by_height,
                 finalized_blocks,
                 marshal::Config {
                     provider,
                     epocher: FixedEpocher::new(EPOCH_LENGTH),
-                    start: marshal::Start::Genesis(digested(genesis.clone())),
-                    partition_prefix: "deferred-multi-qmdb-marshal".to_string(),
+                    start: marshal::Start::Genesis(digested($genesis)),
+                    partition_prefix: concat!($prefix, "-marshal").to_string(),
                     mailbox_size: NZUsize!(8),
                     view_retention: ViewDelta::new(10),
                     prunable_items_per_section: NZU64!(10),
@@ -2151,53 +2415,75 @@ fn deferred_finalizations_keep_verifications_on_multi_qmdb() {
                 },
             )
             .await;
-        let (resolver_receiver, _resolver_handler) =
-            handler::init(context.child("marshal_resolver"), NZUsize!(8));
-        let marshal_actor = marshal_actor.start_unbuffered(
-            NoopMultiMarshalApplication,
-            (resolver_receiver, fixtures::IgnoreResolver),
-        );
-
-        let (propose_gate, propose_started, _propose_release) = application_gate();
-        let process_gates = Arc::new(Mutex::new(VecDeque::new()));
-        let finalize_gate = Arc::new(Mutex::new(None));
-        let application = GatedMultiApp {
-            inner: MultiApp::new(genesis),
-            propose_gate: Arc::new(Mutex::new(Some(propose_gate))),
-            process_gates: process_gates.clone(),
-            finalize_gate: finalize_gate.clone(),
-        };
+        let (resolver_receiver, resolver_handler) =
+            handler::init($context.child("marshal_resolver"), NZUsize!(8));
+        let marshal_actor = marshal_actor
+            .start_unbuffered($reporter, (resolver_receiver, fixtures::IgnoreResolver));
         let plan = SyncPlan::init(
-            context.child("plan"),
-            "deferred-multi-qmdb-stateful".to_string(),
+            $context.child("plan"),
+            concat!($prefix, "-stateful").to_string(),
             (),
         )
         .await;
-        let publication_context = context.child("publication");
-        let (snapshot_publisher, _snapshot_subscriber) = Publisher::new(&publication_context);
+        let publication_context = $context.child("publication");
+        let (snapshot_publisher, snapshot_subscriber) = Publisher::new(&publication_context);
         let (stateful, stateful_mailbox) = StatefulActor::new(
-            context.child("stateful"),
+            $context.child("stateful"),
             StatefulConfig {
-                application,
-                db_config: multi_qmdb_config("deferred-multi-qmdb-stateful", page_cache),
+                application: $application,
+                db_config: $db_config(concat!($prefix, "-stateful"), page_cache),
                 provider: (),
                 marshal: (marshal.clone(), floor),
                 mailbox_size: NZUsize!(1),
                 plan,
-                resolvers: (NoopQmdbResolver, NoopCompactQmdbResolver),
+                resolvers: $resolvers,
                 sync_config: SyncEngineConfig {
                     fetch_batch_size: NZU64!(1),
                     apply_batch_size: NZU64!(1),
                     max_outstanding_requests: NZUsize!(1),
                 },
+                prune_config: $prune_config,
                 snapshot_publisher,
-                prune_config: None,
                 strategy: Sequential,
             },
         );
         let stateful_actor = stateful.start();
-        let databases = stateful_mailbox.subscribe_databases().await;
+        (
+            marshal_actor,
+            marshal,
+            stateful_actor,
+            stateful_mailbox,
+            (resolver_handler, snapshot_subscriber),
+        )
+    }};
+}
 
+/// A build on the applied QMDB state loses its branch while parked. Storage
+/// reports stale execution when the build resumes and the proposal declines.
+#[rstest]
+#[case::read(BuildStep::Read)]
+#[case::merkleize(BuildStep::MerkleizeKeyed)]
+fn build_on_losing_branch_goes_stale_on_qmdb(#[case] step: BuildStep) {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let (genesis, blocks) = build_chain(&context, 1).await;
+        let build = BuildGates::default();
+        let application = GatedSingleApp {
+            inner: App::new(genesis.clone()),
+            build: build.clone(),
+        };
+        let (marshal_actor, marshal, stateful_actor, stateful_mailbox, _guards) = start_qmdb_node!(
+            context,
+            "stale-build-qmdb",
+            b"_COMMONWARE_GLUE_QMDB_STALE_BUILD",
+            Block,
+            genesis.clone(),
+            NoopMarshalApplication,
+            application,
+            qmdb_config,
+            NoopQmdbResolver,
+            None,
+        );
+        let databases = stateful_mailbox.subscribe_databases().await;
         for block in &blocks {
             assert!(
                 marshal
@@ -2206,6 +2492,80 @@ fn deferred_finalizations_keep_verifications_on_multi_qmdb() {
             );
         }
 
+        // Park a build on genesis, a sibling of the first block.
+        let (parked, release) = build.pause_before(step);
+        let mut proposer = stateful_mailbox.clone();
+        let mut proposal = Box::pin(proposer.propose(
+            (
+                context.child("propose"),
+                build_context((genesis.context.round.view(), genesis.digest()), 9),
+            ),
+            ancestry::from_iter([digested(genesis)]),
+            (),
+        ));
+        assert!(futures::poll!(&mut proposal).is_pending());
+        parked.await.expect("the build must reach its gate");
+        assert!(!build.stale.load(Ordering::SeqCst));
+
+        // The first block is finalized and durable while the build is parked.
+        let mut reporter = stateful_mailbox;
+        finalize_durably(&mut reporter, &blocks[0]).await;
+
+        // The refusal comes from storage before cache admission.
+        release.send(()).expect("the build must still be parked");
+        assert!(
+            proposal.await.is_none(),
+            "a build on a losing branch must decline",
+        );
+        assert!(
+            build.stale.load(Ordering::SeqCst),
+            "the build must fail on its batches",
+        );
+
+        let committed = ManagedDb::sync_target(&*databases.read().await.unwrap());
+        let expected = <App as Application<deterministic::Context>>::sync_targets(&blocks[0]);
+        assert_eq!(committed, expected, "QMDB target diverged");
+
+        stateful_actor.abort();
+        marshal_actor.abort();
+        let _ = stateful_actor.await;
+        let _ = marshal_actor.await;
+    });
+}
+
+/// On a keyed QMDB, a build parked between two batch reads completes after its own parent is
+/// applied. Its remaining read and its merkleize succeed on the same batches, its state equals
+/// a fresh execution on the applied state, and its block later applies as finalized from the
+/// cached state.
+#[test]
+fn build_completes_across_parent_finalization_on_qmdb() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let (genesis, blocks) = build_chain(&context, 3).await;
+        let build = BuildGates::default();
+        let application = GatedSingleApp {
+            inner: App::new(genesis.clone()),
+            build: build.clone(),
+        };
+        let (marshal_actor, marshal, stateful_actor, stateful_mailbox, _guards) = start_qmdb_node!(
+            context,
+            "parent-build-qmdb",
+            b"_COMMONWARE_GLUE_QMDB_PARENT_BUILD",
+            Block,
+            genesis,
+            NoopMarshalApplication,
+            application,
+            qmdb_config,
+            NoopQmdbResolver,
+            None,
+        );
+        let databases = stateful_mailbox.subscribe_databases().await;
+        for block in &blocks {
+            assert!(
+                marshal
+                    .verified(block.context.round, digested(block.clone()))
+                    .await
+            );
+        }
         let mut deferred = Deferred::new(
             context.child("deferred"),
             stateful_mailbox.clone(),
@@ -2213,9 +2573,8 @@ fn deferred_finalizations_keep_verifications_on_multi_qmdb() {
             FixedEpocher::new(EPOCH_LENGTH),
         );
 
-        // Cache the batches that will be finalized so the held descendant
-        // verifications do not own their replay.
-        for block in &blocks[..3] {
+        // Cache the states of the first two blocks. The build forks from the second.
+        for block in &blocks[..2] {
             let certification = deferred.certify(block.context.round, block.digest()).await;
             assert!(
                 certification
@@ -2224,16 +2583,321 @@ fn deferred_finalizations_keep_verifications_on_multi_qmdb() {
             );
         }
 
-        let (gate, process_started, process_release) = application_gate();
-        process_gates.lock().push_back(gate);
-        let (gate, finalize_started, finalize_release) = application_gate();
-        assert!(
-            finalize_gate.lock().replace(gate).is_none(),
-            "finalization gate already installed",
+        // A build of the third block parks between two batch reads.
+        let (gate, parked, release) = application_gate();
+        build.between_reads.lock().replace(gate);
+        let mut proposer = stateful_mailbox.clone();
+        let mut proposal = Box::pin(proposer.propose(
+            (context.child("propose"), blocks[2].context.clone()),
+            ancestry::from_iter([digested(blocks[1].clone())]),
+            (),
+        ));
+        assert!(futures::poll!(&mut proposal).is_pending());
+        parked
+            .await
+            .expect("the build must park after its first read");
+
+        // The build's ancestors, its parent last, are finalized and durable while it is parked.
+        let mut reporter = stateful_mailbox;
+        for block in &blocks[..2] {
+            finalize_durably(&mut reporter, block).await;
+        }
+
+        // The same block executed afresh on the applied state.
+        let fresh =
+            App::execute(
+                blocks[2].height,
+                <SingleDatabaseSet<deterministic::Context> as DatabaseSet<
+                    deterministic::Context,
+                >>::new_batches(&databases)
+                .await
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // The released build finishes on the batches it forked before the finalizations.
+        release.send(()).expect("the build must still be parked");
+        let built = proposal
+            .await
+            .expect("the build must complete on its finalized parent");
+        assert!(!build.stale.load(Ordering::SeqCst));
+        assert_eq!(built.digest(), blocks[2].digest());
+        assert_eq!(built.inner().state_root, fresh.root());
+        drop(fresh);
+
+        // The built block applies as finalized from the cached state, without a reconstruction.
+        finalize_durably(&mut reporter, &blocks[2]).await;
+        assert_eq!(
+            build.reconstructions.load(Ordering::SeqCst),
+            0,
+            "no finalized block may be reconstructed",
+        );
+        let committed = ManagedDb::sync_target(&*databases.read().await.unwrap());
+        let expected = <App as Application<deterministic::Context>>::sync_targets(&blocks[2]);
+        assert_eq!(committed, expected, "QMDB target diverged");
+
+        stateful_actor.abort();
+        marshal_actor.abort();
+        let _ = stateful_actor.await;
+        let _ = marshal_actor.await;
+    });
+}
+
+/// Returns the multi-database application with no gate installed.
+fn gated_multi_app(genesis: MultiBlock) -> GatedMultiApp {
+    GatedMultiApp {
+        inner: MultiApp::new(genesis),
+        process_gates: Arc::default(),
+        finalize_gate: Arc::default(),
+        build: BuildGates::default(),
+    }
+}
+
+/// A build forks from a pending parent, then loses its branch after the parent
+/// is applied. Each database must detect staleness on its remaining work.
+#[rstest]
+#[case::read(BuildStep::Read)]
+#[case::keyed(BuildStep::MerkleizeKeyed)]
+#[case::compact(BuildStep::MerkleizeCompact)]
+fn build_on_losing_branch_goes_stale_on_multi_qmdb(#[case] step: BuildStep) {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let (genesis, blocks) = build_multi_chain(&context, 2).await;
+        let application = gated_multi_app(genesis.clone());
+        let build = application.build.clone();
+        let (marshal_actor, marshal, stateful_actor, stateful_mailbox, _guards) = start_qmdb_node!(
+            context,
+            "stale-build-multi-qmdb",
+            b"_COMMONWARE_GLUE_MULTI_QMDB_STALE_BUILD",
+            MultiBlock,
+            genesis,
+            NoopMultiMarshalApplication,
+            application,
+            multi_qmdb_config,
+            (NoopQmdbResolver, NoopCompactQmdbResolver),
+            None,
+        );
+        let databases = stateful_mailbox.subscribe_databases().await;
+        for block in &blocks {
+            assert!(
+                marshal
+                    .verified(block.context.round, digested(block.clone()))
+                    .await
+            );
+        }
+        let mut deferred = Deferred::new(
+            context.child("deferred"),
+            stateful_mailbox.clone(),
+            marshal,
+            FixedEpocher::new(EPOCH_LENGTH),
         );
 
-        // Hold an application build on the cached state of `blocks[2]`, and queue the first three
-        // finalizations behind it.
+        // Cache both blocks' states. The build forks from the first.
+        for block in &blocks {
+            let certification = deferred.certify(block.context.round, block.digest()).await;
+            assert!(
+                certification
+                    .await
+                    .expect("priming certification result missing"),
+            );
+        }
+
+        // Park a build on the first block, a sibling of the second.
+        let (parked, release) = build.pause_before(step);
+        let mut proposer = stateful_mailbox.clone();
+        let mut proposal = Box::pin(proposer.propose(
+            (
+                context.child("propose"),
+                build_context((blocks[0].context.round.view(), blocks[0].digest()), 9),
+            ),
+            ancestry::from_iter([digested(blocks[0].clone())]),
+            (),
+        ));
+        assert!(futures::poll!(&mut proposal).is_pending());
+        parked.await.expect("the build must reach its gate");
+        assert!(!build.stale.load(Ordering::SeqCst));
+
+        // Both blocks are finalized and durable while the build is parked.
+        let mut reporter = stateful_mailbox;
+        for block in &blocks {
+            finalize_durably(&mut reporter, block).await;
+        }
+
+        // The refusal comes from storage before cache admission.
+        release.send(()).expect("the build must still be parked");
+        assert!(
+            proposal.await.is_none(),
+            "a build on a losing branch must decline",
+        );
+        assert!(
+            build.stale.load(Ordering::SeqCst),
+            "the build must fail on its batches",
+        );
+
+        let committed = committed_multi_targets(&databases).await;
+        let expected =
+            <GatedMultiApp as Application<deterministic::Context>>::sync_targets(&blocks[1]);
+        assert_eq!(committed.0, expected.0, "full QMDB target diverged");
+        assert_eq!(committed.1, expected.1, "compact QMDB target diverged");
+
+        stateful_actor.abort();
+        marshal_actor.abort();
+        let _ = stateful_actor.await;
+        let _ = marshal_actor.await;
+    });
+}
+
+/// On full and compact QMDBs, a build that merkleized its state before its branch lost returns
+/// that state after its parent and then a competing block are finalized. QMDB refused nothing,
+/// so the cache refuses the state, and the proposal declines.
+#[test]
+fn build_merkleized_before_losing_is_refused_by_the_cache_on_multi_qmdb() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let (genesis, blocks) = build_multi_chain(&context, 3).await;
+        let application = gated_multi_app(genesis.clone());
+        let build = application.build.clone();
+        let (marshal_actor, marshal, stateful_actor, stateful_mailbox, _guards) = start_qmdb_node!(
+            context,
+            "refused-build-multi-qmdb",
+            b"_COMMONWARE_GLUE_MULTI_QMDB_REFUSED_BUILD",
+            MultiBlock,
+            genesis,
+            NoopMultiMarshalApplication,
+            application,
+            multi_qmdb_config,
+            (NoopQmdbResolver, NoopCompactQmdbResolver),
+            None,
+        );
+        let databases = stateful_mailbox.subscribe_databases().await;
+        for block in &blocks {
+            assert!(
+                marshal
+                    .verified(block.context.round, digested(block.clone()))
+                    .await
+            );
+        }
+        let mut deferred = Deferred::new(
+            context.child("deferred"),
+            stateful_mailbox.clone(),
+            marshal,
+            FixedEpocher::new(EPOCH_LENGTH),
+        );
+
+        // Cache every block's state. The build forks from the first.
+        for block in &blocks {
+            let certification = deferred.certify(block.context.round, block.digest()).await;
+            assert!(
+                certification
+                    .await
+                    .expect("priming certification result missing"),
+            );
+        }
+
+        // A build on the first block, a sibling of the second, merkleizes its state and parks.
+        let (gate, parked, release) = application_gate();
+        build.merkleized.lock().replace(gate);
+        let mut proposer = stateful_mailbox.clone();
+        let mut proposal = Box::pin(proposer.propose(
+            (
+                context.child("propose"),
+                build_context((blocks[0].context.round.view(), blocks[0].digest()), 9),
+            ),
+            ancestry::from_iter([digested(blocks[0].clone())]),
+            (),
+        ));
+        assert!(futures::poll!(&mut proposal).is_pending());
+        parked
+            .await
+            .expect("the build must park after its merkleization");
+        assert!(!build.stale.load(Ordering::SeqCst));
+
+        // The first two blocks are finalized and durable while the build is parked.
+        let mut reporter = stateful_mailbox;
+        for block in &blocks[..2] {
+            finalize_durably(&mut reporter, block).await;
+        }
+
+        // The released build returns its block and state, which the cache refuses.
+        release.send(()).expect("the build must still be parked");
+        assert!(
+            proposal.await.is_none(),
+            "a build on a losing branch must decline",
+        );
+        assert!(
+            !build.stale.load(Ordering::SeqCst),
+            "the build must not have failed on its batches",
+        );
+
+        // The winning branch can still finalize its next block from cached state.
+        finalize_durably(&mut reporter, &blocks[2]).await;
+        assert_eq!(
+            build.reconstructions.load(Ordering::SeqCst),
+            0,
+            "the cached state of the winning branch must survive",
+        );
+        let committed = committed_multi_targets(&databases).await;
+        let expected =
+            <GatedMultiApp as Application<deterministic::Context>>::sync_targets(&blocks[2]);
+        assert_eq!(committed.0, expected.0, "full QMDB target diverged");
+        assert_eq!(committed.1, expected.1, "compact QMDB target diverged");
+
+        stateful_actor.abort();
+        marshal_actor.abort();
+        let _ = stateful_actor.await;
+        let _ = marshal_actor.await;
+    });
+}
+
+/// On full and compact QMDBs, a build parked between two batch reads completes after its own
+/// parent is applied. Its remaining read and its merkleize succeed on the same batches, its
+/// state equals a fresh execution on the applied state, and its block later applies as
+/// finalized from the cached state.
+#[test]
+fn build_completes_across_parent_finalization_on_multi_qmdb() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let (genesis, blocks) = build_multi_chain(&context, 4).await;
+        let application = gated_multi_app(genesis.clone());
+        let build = application.build.clone();
+        let (marshal_actor, marshal, stateful_actor, stateful_mailbox, _guards) = start_qmdb_node!(
+            context,
+            "parent-build-multi-qmdb",
+            b"_COMMONWARE_GLUE_MULTI_QMDB_PARENT_BUILD",
+            MultiBlock,
+            genesis,
+            NoopMultiMarshalApplication,
+            application,
+            multi_qmdb_config,
+            (NoopQmdbResolver, NoopCompactQmdbResolver),
+            None,
+        );
+        let databases = stateful_mailbox.subscribe_databases().await;
+        for block in &blocks {
+            assert!(
+                marshal
+                    .verified(block.context.round, digested(block.clone()))
+                    .await
+            );
+        }
+        let mut deferred = Deferred::new(
+            context.child("deferred"),
+            stateful_mailbox.clone(),
+            marshal,
+            FixedEpocher::new(EPOCH_LENGTH),
+        );
+
+        // Cache the states of the first three blocks. The build forks from the third.
+        for block in &blocks[..3] {
+            let certification = deferred.certify(block.context.round, block.digest()).await;
+            assert!(
+                certification
+                    .await
+                    .expect("priming certification result missing"),
+            );
+        }
+
+        // A build of the fourth block parks between two batch reads.
+        let (gate, parked, release) = application_gate();
+        build.between_reads.lock().replace(gate);
         let mut proposer = stateful_mailbox.clone();
         let mut proposal = Box::pin(proposer.propose(
             (context.child("propose"), blocks[3].context.clone()),
@@ -2241,84 +2905,294 @@ fn deferred_finalizations_keep_verifications_on_multi_qmdb() {
             (),
         ));
         assert!(futures::poll!(&mut proposal).is_pending());
-        propose_started
+        parked
             .await
-            .expect("application build must start on the cached parent");
+            .expect("the build must park after its first read");
+
+        // The build's ancestors, its parent last, are finalized and durable while it is parked.
         let mut reporter = stateful_mailbox;
-        let mut finalizations = Vec::with_capacity(3);
         for block in &blocks[..3] {
-            let (acknowledgement, waiter) = Exact::handle();
-            let _ = reporter.report(marshal::Update::Block(
-                digested(block.clone()),
-                acknowledgement,
-            ));
-            finalizations.push(waiter);
+            finalize_durably(&mut reporter, block).await;
         }
 
-        // Descendant verifications queued after them start during the proposal. `blocks[4]` and
-        // `blocks[5]` need the state of `blocks[3]`, so only `blocks[3]` is processed while the
-        // gate holds it.
-        let mut certifications = Vec::with_capacity(3);
-        for index in [5, 3, 4] {
-            let block = &blocks[index];
-            certifications.push((
-                index,
-                deferred.certify(block.context.round, block.digest()).await,
-            ));
-        }
-        process_started
+        // The same block executed afresh on the applied state.
+        let fresh = MultiApp::execute(
+            blocks[3].height,
+            <MultiDatabaseSet<deterministic::Context> as DatabaseSet<
+                deterministic::Context,
+            >>::new_batches(&databases)
             .await
-            .expect("descendant verification must start during the proposal");
-        for waiter in &mut finalizations {
-            assert!(
-                futures::poll!(waiter).is_pending(),
-                "finalization ran during the proposal",
-            );
-        }
+            .unwrap(),
+        )
+        .await
+        .unwrap();
 
-        // Ending the proposal runs the first finalization, which keeps the compatible
-        // descendant verifications active.
-        drop(proposal);
-        finalize_started
+        // The released build finishes on the batches it forked before the finalizations.
+        release.send(()).expect("the build must still be parked");
+        let built = proposal
             .await
-            .expect("first finalization should reach the application gate");
-        assert!(
-            !process_release.is_closed(),
-            "the first finalization must retain descendant processing",
+            .expect("the build must complete on its finalized parent");
+        assert!(!build.stale.load(Ordering::SeqCst));
+        assert_eq!(built.digest(), blocks[3].digest());
+        assert_eq!(built.inner().root_a, fresh.0.root());
+        assert_eq!(built.inner().root_b, fresh.1.root());
+        drop(fresh);
+
+        // The built block applies as finalized from the cached state, without a reconstruction.
+        finalize_durably(&mut reporter, &blocks[3]).await;
+        assert_eq!(
+            build.reconstructions.load(Ordering::SeqCst),
+            0,
+            "no finalized block may be reconstructed",
         );
-        finalize_release
-            .send(())
-            .expect("first finalization should remain active");
-        for acknowledgement in futures::future::join_all(finalizations).await {
-            acknowledgement.expect("finalized block should be durable");
-        }
-        process_release
-            .send(())
-            .expect("descendant processing must remain active across finalization");
-        for (index, certification) in certifications {
+        let committed = committed_multi_targets(&databases).await;
+        let expected =
+            <GatedMultiApp as Application<deterministic::Context>>::sync_targets(&blocks[3]);
+        assert_eq!(committed.0, expected.0, "full QMDB target diverged");
+        assert_eq!(committed.1, expected.1, "compact QMDB target diverged");
+
+        stateful_actor.abort();
+        marshal_actor.abort();
+        let _ = stateful_actor.await;
+        let _ = marshal_actor.await;
+    });
+}
+
+/// On full and compact QMDBs, a finalized block that arrives while a build holds a database read
+/// guard waits for that guard and no longer. A storage call of a batch holds such a guard while
+/// it runs, and the test application holds one directly, since a real call cannot be parked from
+/// outside. The block applies once the guard drops, while the build is parked again holding
+/// nothing, and the build then ends as its branch decides.
+#[rstest]
+#[case::competing_block(false)]
+#[case::own_parent(true)]
+fn apply_waits_for_a_read_guard_held_by_a_build_on_multi_qmdb(#[case] parent_finalized: bool) {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let (genesis, blocks) = build_multi_chain(&context, 2).await;
+        let application = gated_multi_app(genesis.clone());
+        let build = application.build.clone();
+        let finalize_gate = application.finalize_gate.clone();
+        let (marshal_actor, marshal, stateful_actor, stateful_mailbox, _guards) = start_qmdb_node!(
+            context,
+            "storage-call-multi-qmdb",
+            b"_COMMONWARE_GLUE_MULTI_QMDB_STORAGE_CALL",
+            MultiBlock,
+            genesis.clone(),
+            NoopMultiMarshalApplication,
+            application,
+            multi_qmdb_config,
+            (NoopQmdbResolver, NoopCompactQmdbResolver),
+            None,
+        );
+        let databases = stateful_mailbox.subscribe_databases().await;
+        build.readers.lock().replace(databases.clone());
+        for block in &blocks {
             assert!(
-                certification.await.expect("certification result missing"),
-                "certification {index} failed",
+                marshal
+                    .verified(block.context.round, digested(block.clone()))
+                    .await
             );
         }
+        let mut deferred = Deferred::new(
+            context.child("deferred"),
+            stateful_mailbox.clone(),
+            marshal,
+            FixedEpocher::new(EPOCH_LENGTH),
+        );
 
-        // The verified descendants finalize as well.
-        let mut descendant_finalizations = Vec::with_capacity(3);
-        for block in &blocks[3..] {
-            let (acknowledgement, waiter) = Exact::handle();
-            let _ = reporter.report(marshal::Update::Block(
-                digested(block.clone()),
-                acknowledgement,
-            ));
-            descendant_finalizations.push(waiter);
+        // Cache the first block's state.
+        let certification = deferred
+            .certify(blocks[0].context.round, blocks[0].digest())
+            .await;
+        assert!(
+            certification
+                .await
+                .expect("priming certification result missing"),
+        );
+
+        // The build is the second block when its own parent is finalized, and a sibling of the
+        // first block otherwise. It takes its read guard.
+        let (gate, guarded, unguard) = application_gate();
+        build.guarded.lock().replace(gate);
+        let (gate, parked, release) = application_gate();
+        build.between_reads.lock().replace(gate);
+        let (gate, applied, resume) = application_gate();
+        finalize_gate.lock().replace(gate);
+        let (parent, build_context) = if parent_finalized {
+            (blocks[0].clone(), blocks[1].context.clone())
+        } else {
+            (
+                genesis.clone(),
+                build_context((genesis.context.round.view(), genesis.digest()), 9),
+            )
+        };
+        let mut proposer = stateful_mailbox.clone();
+        let mut proposal = Box::pin(proposer.propose(
+            (context.child("propose"), build_context),
+            ancestry::from_iter([digested(parent)]),
+            (),
+        ));
+        assert!(futures::poll!(&mut proposal).is_pending());
+        guarded.await.expect("the build must take its read guard");
+
+        // The first block is finalized. Its apply needs the database the build holds a guard on.
+        let mut reporter = stateful_mailbox;
+        let (acknowledgement, finalized) = Exact::handle();
+        let _ = reporter.report(marshal::Update::Block(
+            digested(blocks[0].clone()),
+            acknowledgement,
+        ));
+
+        // A read guard is granted at once unless a mutation waits, so the first read that
+        // queues shows that the apply is waiting for the build's guard.
+        loop {
+            let mut probe = Box::pin(databases.0.read());
+            if futures::poll!(&mut probe).is_pending() {
+                break;
+            }
+            drop(probe);
+            reschedule().await;
         }
-        for acknowledgement in futures::future::join_all(descendant_finalizations).await {
-            acknowledgement.expect("descendant block should be durable");
+
+        // The guard drops. The block applies while the build is parked again, holding nothing.
+        unguard
+            .send(())
+            .expect("the build must still hold its guard");
+        parked
+            .await
+            .expect("the build must continue to its next read");
+        applied
+            .await
+            .expect("the block must apply once the guard drops");
+        resume
+            .send(())
+            .expect("the finalization must remain active");
+        finalized
+            .await
+            .expect("the block must become durable during the build");
+
+        // The released build ends as its branch decides.
+        release.send(()).expect("the build must still be parked");
+        let built = proposal.await;
+        if parent_finalized {
+            let built = built.expect("the build must complete on its finalized parent");
+            assert_eq!(built.digest(), blocks[1].digest());
+            assert!(!build.stale.load(Ordering::SeqCst));
+        } else {
+            assert!(built.is_none(), "a build on a losing branch must decline");
+            assert!(
+                build.stale.load(Ordering::SeqCst),
+                "the build must fail on its batches",
+            );
         }
 
         let committed = committed_multi_targets(&databases).await;
         let expected =
-            <GatedMultiApp as Application<deterministic::Context>>::sync_targets(&blocks[5]);
+            <GatedMultiApp as Application<deterministic::Context>>::sync_targets(&blocks[0]);
+        assert_eq!(committed.0, expected.0, "full QMDB target diverged");
+        assert_eq!(committed.1, expected.1, "compact QMDB target diverged");
+
+        stateful_actor.abort();
+        marshal_actor.abort();
+        let _ = stateful_actor.await;
+        let _ = marshal_actor.await;
+    });
+}
+
+/// On full and compact QMDBs, a prune that runs while a build is parked does not break the
+/// build, which descends from the finalized tip. The build completes on the batches it forked
+/// before the prune, and its block later applies as finalized from the cached state.
+#[test]
+fn build_completes_across_prune_on_multi_qmdb() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let (genesis, blocks) = build_multi_chain(&context, 5).await;
+        let application = gated_multi_app(genesis.clone());
+        let build = application.build.clone();
+        let (marshal_actor, marshal, stateful_actor, stateful_mailbox, _guards) = start_qmdb_node!(
+            context,
+            "prune-build-multi-qmdb",
+            b"_COMMONWARE_GLUE_MULTI_QMDB_PRUNE_BUILD",
+            MultiBlock,
+            genesis,
+            NoopMultiMarshalApplication,
+            application,
+            multi_qmdb_config,
+            (NoopQmdbResolver, NoopCompactQmdbResolver),
+            // The first prune runs at block 4 and targets block 3's floor, which crosses the
+            // full QMDB's first journal blob.
+            Some(PruneConfig {
+                maintenance_interval: NZUsize!(1),
+                retained_marshal_blocks: 2,
+                retained_qmdb_blocks: 0,
+            }),
+        );
+        let databases = stateful_mailbox.subscribe_databases().await;
+        for block in &blocks {
+            assert!(
+                marshal
+                    .verified(block.context.round, digested(block.clone()))
+                    .await
+            );
+        }
+        let mut deferred = Deferred::new(
+            context.child("deferred"),
+            stateful_mailbox.clone(),
+            marshal,
+            FixedEpocher::new(EPOCH_LENGTH),
+        );
+
+        // Cache the states of the first four blocks. The build forks from the fourth.
+        for block in &blocks[..4] {
+            let certification = deferred.certify(block.context.round, block.digest()).await;
+            assert!(
+                certification
+                    .await
+                    .expect("priming certification result missing"),
+            );
+        }
+
+        // A build of the fifth block parks between two batch reads.
+        let (gate, parked, release) = application_gate();
+        build.between_reads.lock().replace(gate);
+        let mut proposer = stateful_mailbox.clone();
+        let mut proposal = Box::pin(proposer.propose(
+            (context.child("propose"), blocks[4].context.clone()),
+            ancestry::from_iter([digested(blocks[3].clone())]),
+            (),
+        ));
+        assert!(futures::poll!(&mut proposal).is_pending());
+        parked
+            .await
+            .expect("the build must park after its first read");
+
+        // Four blocks are finalized and durable, and the prune that follows the fourth discards
+        // history, all while the build is parked.
+        let mut reporter = stateful_mailbox;
+        for block in &blocks[..4] {
+            finalize_durably(&mut reporter, block).await;
+        }
+        while databases.0.read().await.unwrap().bounds().start == mmr::Location::new(0) {
+            reschedule().await;
+        }
+
+        // The released build finishes on the batches it forked before the prune.
+        release.send(()).expect("the build must still be parked");
+        let built = proposal
+            .await
+            .expect("the build must complete across the prune");
+        assert!(!build.stale.load(Ordering::SeqCst));
+        assert_eq!(built.digest(), blocks[4].digest());
+
+        // The built block applies as finalized from the cached state, without a reconstruction.
+        finalize_durably(&mut reporter, &blocks[4]).await;
+        assert_eq!(
+            build.reconstructions.load(Ordering::SeqCst),
+            0,
+            "no finalized block may be reconstructed",
+        );
+        let committed = committed_multi_targets(&databases).await;
+        let expected =
+            <GatedMultiApp as Application<deterministic::Context>>::sync_targets(&blocks[4]);
         assert_eq!(committed.0, expected.0, "full QMDB target diverged");
         assert_eq!(committed.1, expected.1, "compact QMDB target diverged");
 
@@ -2400,9 +3274,9 @@ fn pruning_waits_for_held_reader_on_real_qmdbs() {
         let finalize_gate = Arc::new(Mutex::new(None));
         let application = GatedMultiApp {
             inner: MultiApp::new(genesis),
-            propose_gate: Arc::default(),
             process_gates: process_gates.clone(),
             finalize_gate: finalize_gate.clone(),
+            build: BuildGates::default(),
         };
         let plan = SyncPlan::init(
             context.child("plan"),
