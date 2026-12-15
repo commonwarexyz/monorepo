@@ -52,8 +52,8 @@ const RESOLVER_RETRY: Duration = Duration::from_millis(100);
 
 /// Builds marshal's configuration for this committee and body size.
 ///
-/// Every size bound follows from the largest encoded block, so the configuration scales with
-/// `--body-size` without separate knobs.
+/// Byte limits follow the largest encoded block. Reserve a subscription per pipeline
+/// position so producers withholding their bodies cannot occupy other chains' slots.
 fn config(
     committee: &Committee,
     tuning: &NodeTuning,
@@ -61,7 +61,13 @@ fn config(
     <Sha256 as commonware_cryptography::Hasher>::Digest,
     <Body as commonware_codec::Read>::Cfg,
 > {
+    let codec = committee.codec();
+    let subscriptions = codec
+        .chains()
+        .checked_mul(codec.pipeline_window())
+        .expect("the committee's pipeline windows fit in memory");
     let limits = Limits {
+        mailbox_size: NonZeroUsize::new(subscriptions.max(MAILBOX_SIZE.get())).unwrap(),
         max_pending_acks: DELIVERY_ACK_WINDOW,
         ..Limits::for_block_bytes(
             NonZeroUsize::new(Body::max_block_size(tuning.body_size))
