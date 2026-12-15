@@ -30,7 +30,7 @@ use commonware_actor::mailbox;
 use commonware_codec::{Decode, Encode, Read};
 use commonware_cryptography::{
     Digested, Digestible,
-    certificate::{Provider, Roster, Scoped, Verifier},
+    certificate::{Provider, Roster, ScopeCfg, Scoped, Verifier},
 };
 use commonware_macros::{boxed, select_loop};
 use commonware_p2p::Recipients;
@@ -99,7 +99,10 @@ pub struct Actor<E, V, P, FC, FB, ES, T, A = Exact, N = <<P as Provider>::Verifi
 where
     E: CryptoRng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    P: Provider<Scope = Epoch, Verifier: CertificateVerifier<V::Commitment>>,
+    P: Provider<
+            Scope = Epoch,
+            Verifier: CertificateVerifier<V::Commitment, Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+        >,
     FC: Certificates<
             BlockDigest = <V::Block as Digestible>::Digest,
             Commitment = V::Commitment,
@@ -165,7 +168,10 @@ impl<E, V, P, FC, FB, ES, T, A, N> Actor<E, V, P, FC, FB, ES, T, A, N>
 where
     E: CryptoRng + Spawner + Metrics + Clock + Storage,
     V: CheckPayload<P::Verifier>,
-    P: Provider<Scope = Epoch, Verifier: CertificateVerifier<V::Commitment>>,
+    P: Provider<
+            Scope = Epoch,
+            Verifier: CertificateVerifier<V::Commitment, Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+        >,
     FC: Certificates<
             BlockDigest = <V::Block as Digestible>::Digest,
             Commitment = V::Commitment,

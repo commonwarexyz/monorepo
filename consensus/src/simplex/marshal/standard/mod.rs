@@ -127,7 +127,7 @@ mod tests {
     use commonware_cryptography::{
         Digested, Digestible, Hasher as _,
         certificate::{
-            ConstantProvider, Provider, Scoped, UnboundedCodec, Verifier, mocks::Fixture,
+            ConstantProvider, Provider, ScopeCfg, Scoped, UnboundedCodec, Verifier, mocks::Fixture,
         },
         ed25519::PublicKey,
         sha256::Sha256,
@@ -7183,7 +7183,13 @@ mod tests {
     )
     where
         R: Reporter<Activity = Update<B>>,
-        P: Provider<Scope = Epoch, Verifier: simplex::scheme::CertificateVerifier<D>>,
+        P: Provider<
+                Scope = Epoch,
+                Verifier: simplex::scheme::CertificateVerifier<
+                    D,
+                    Certificate: Read<Cfg: ScopeCfg<Epoch>>,
+                >,
+            >,
         Buf: crate::simplex::marshal::core::Buffer<Standard<B>, Name = PublicKey>,
     {
         let config = Config {
