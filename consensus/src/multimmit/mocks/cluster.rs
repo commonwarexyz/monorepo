@@ -529,7 +529,22 @@ impl<S: Fixture> Cluster<S> {
         }
         let oracle = start_network(context, identities.clone(), 4 * 1024 * 1024).await;
 
-        let mut cluster = Self {
+        let mut cluster = Self::on_network(context, options, committee, oracle, identities);
+        cluster.heal().await;
+        cluster
+    }
+
+    /// Attach a committee to an existing network. Slots after the committee
+    /// can follow as verifier-only observers.
+    pub(crate) fn on_network(
+        context: &deterministic::Context,
+        options: ClusterOptions,
+        committee: Committee<S>,
+        oracle: Oracle<ed25519::PublicKey, deterministic::Context>,
+        identities: Vec<ed25519::PublicKey>,
+    ) -> Self {
+        assert!(identities.starts_with(&committee.identities));
+        Self {
             options,
             committee,
             context: context.child("cluster"),
@@ -542,9 +557,7 @@ impl<S: Fixture> Cluster<S> {
             proposal_policy: Tuning::default().proposal_policy,
             production_policy: ProductionPolicy::Paused,
             storage_sync_interval: None,
-        };
-        cluster.heal().await;
-        cluster
+        }
     }
 
     fn committee(options: &ClusterOptions, producers: &[Participant]) -> Committee<S> {
@@ -857,7 +870,11 @@ impl<S: Fixture> Cluster<S> {
             self.nodes[slot].hooks.task_prefix = Some(engine_context.name().label);
         }
         let config = EngineConfig {
-            scheme: committee.signers[signer].clone(),
+            scheme: committee
+                .signers
+                .get(signer)
+                .unwrap_or(&committee.verifier)
+                .clone(),
             protocol: transfer.map_or_else(
                 || committee.config.clone(),
                 |seal| committee.config.clone().import(&seal).unwrap(),

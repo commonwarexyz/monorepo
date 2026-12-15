@@ -20,7 +20,7 @@ use crate::{
         storage::{OpenError, load_final_snapshot, valid_partition_prefix},
         types::{ChainId, TransactionBlockHeader},
     },
-    types::{Height, Participant},
+    types::{Epoch, Height, Participant},
 };
 use bytes::Bytes;
 use commonware_codec::{Encode, EncodeSize, FixedSize};
@@ -38,6 +38,9 @@ use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
 
 /// Domain tag for binding the closing candidate's frozen prefix.
 const AUTHORITY_FROZEN_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_AUTHORITY_FROZEN";
+
+/// Domain tag for sealing at the validator's local ordered floor.
+const AUTHORITY_LOCAL_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_AUTHORITY_LOCAL";
 
 /// Domain tag for committing to an imported remapped transfer inside a completed seal record.
 const AUTHORITY_IMPORT_DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_AUTHORITY_IMPORT";
@@ -274,20 +277,20 @@ pub(crate) async fn bind<E: Context, H: Hasher, S: Scheme>(
 /// A carried reservation must already have its original envelope. Only a native
 /// reservation can need a signature after a crash.
 fn collect_carry<S: Scheme, D: Digest>(
-    ending: &Candidate<D>,
+    epoch: Epoch,
+    floor: &[Height],
     imported: Option<&Transfer<D>>,
     snapshot: Option<&Snapshot<S, D>>,
     signer: Bytes,
     producers: Vec<Bytes>,
 ) -> Result<(Sealed<D>, Vec<TransactionBlockHeader<D>>), OpenError> {
     let mut transfer = Transfer {
-        epoch: ending.epoch(),
+        epoch,
         signer,
         choices: BTreeMap::new(),
         produced: BTreeMap::new(),
     };
-    let outstanding =
-        |chain: ChainId, height: Height| height > ending.frozen()[chain.index()].height();
+    let outstanding = |chain: ChainId, height: Height| height > floor[chain.index()];
     if let Some(prior) = imported {
         for (&(chain, height), &digest) in &prior.choices {
             if outstanding(chain, height) {
@@ -399,10 +402,15 @@ pub async fn seal<E: Context + CryptoRng, H: Hasher, S: Scheme>(
     ending: &Candidate<H::Digest>,
 ) -> Result<Sealed<H::Digest>, OpenError> {
     let me = config.scheme.me().ok_or(OpenError::InvalidArtifact)?;
-    seal_for(context, config, ending, me).await
+    seal_for(context, config, Some(ending), me).await
 }
 
 /// Seal the stopped partition of `me` using the epoch's public verifier.
+///
+/// Pass the closing candidate when available. After state sync beyond retention, pass
+/// `None` to retire the signer using only its durable ordered heights. This can retain
+/// extra choices and original envelopes for already ordered blocks. It never establishes
+/// epoch finality. Retries must use the same mode.
 ///
 /// Use this when walking through a missed epoch. The authority record binds the
 /// same participant as a normal signer open. If replay finds an unsigned native
@@ -411,7 +419,7 @@ pub async fn seal<E: Context + CryptoRng, H: Hasher, S: Scheme>(
 pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
     context: E,
     config: SealConfig<'_, H, S>,
-    ending: &Candidate<H::Digest>,
+    ending: Option<&Candidate<H::Digest>>,
     me: Participant,
 ) -> Result<Sealed<H::Digest>, OpenError> {
     let SealConfig {
@@ -425,9 +433,6 @@ pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
     } = config;
     if !valid_partition_prefix(prefix)
         || protocol.opening()
-        || ending.frozen().len() != protocol.codec_config().chains()
-        || ending.epoch() != protocol.epoch()
-        || ending.predecessor != protocol.predecessor()
         || protocol.codec_config().closing_view().is_none()
     {
         return Err(OpenError::InvalidArtifact);
@@ -436,14 +441,29 @@ pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
     let binding = protocol
         .binding_for::<H, S>(scheme, Some(me))
         .map_err(|_| OpenError::InvalidArtifact)?;
-    if binding.checkpoint != Some(ending.checkpoint) {
-        return Err(OpenError::InvalidArtifact);
-    }
+    let checkpoint = binding.checkpoint.ok_or(OpenError::InvalidArtifact)?;
+    let frozen = if let Some(ending) = ending {
+        if ending.checkpoint != checkpoint
+            || ending.epoch() != protocol.epoch()
+            || ending.predecessor != protocol.predecessor()
+            || ending.frozen().len() != protocol.codec_config().chains()
+        {
+            return Err(OpenError::InvalidArtifact);
+        }
+        frozen_digest::<H>(ending)
+    } else {
+        // The checkpoint and fenced cursor fix the local floor. Keep the mode
+        // distinguishable even after a completed seal's journal is retired.
+        let mut hasher = H::default();
+        hasher
+            .update(AUTHORITY_LOCAL_DOMAIN)
+            .update(checkpoint.as_ref());
+        hasher.finalize().1
+    };
     let producers = producer_identities(protocol, scheme)?;
     let signer = participant_identity(scheme, me)?;
     let max_producers = NonZeroUsize::new(producers.len()).ok_or(OpenError::InvalidArtifact)?;
     let limits = SealLimits::new(max_producers, max_choices, max_bytes);
-    let frozen = frozen_digest::<H>(ending);
     let staged = protocol.imported();
 
     let base_profile = Profile::new::<S>(protocol.clone(), Role::Validator(me), tuning)?;
@@ -495,9 +515,14 @@ pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
         resolve_imported(prior, staged.as_deref(), protocol, scheme, Some(me))?;
     let profile = base_profile.with_transfer(effective_imported.clone().map(Arc::new));
     let mut replay_context = context.child("replay");
-    let snapshot =
-        load_final_snapshot::<_, H, S>(&mut replay_context, profile, prefix, scheme, page_cache)
-            .await?;
+    let snapshot = load_final_snapshot::<_, H, S>(
+        &mut replay_context,
+        profile.clone(),
+        prefix,
+        scheme,
+        page_cache,
+    )
+    .await?;
     let cursor = snapshot.as_ref().map_or(Cursor::zero(), Snapshot::cursor);
     if (existing.is_none() && cursor != Cursor::zero())
         || fenced_cursor.is_some_and(|expected| expected != cursor)
@@ -505,8 +530,22 @@ pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
         return Err(OpenError::InvalidArtifact);
     }
 
+    // Trim imported choices as well as native ones: both share one carry horizon.
+    let floor = match (ending, &snapshot) {
+        (Some(ending), _) => ending.frozen().iter().map(|tip| tip.height()).collect(),
+        (None, Some(snapshot)) => snapshot
+            .safe_ordered_heights::<H>(&profile)
+            .ok_or(OpenError::InvalidArtifact)?,
+        (None, None) => protocol
+            .genesis()
+            .tips()
+            .iter()
+            .map(|tip| tip.height())
+            .collect(),
+    };
     let (mut sealed, missing) = collect_carry(
-        ending,
+        protocol.epoch(),
+        &floor,
         effective_imported.as_ref(),
         snapshot.as_ref(),
         signer,

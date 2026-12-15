@@ -5,7 +5,10 @@ use crate::{
     Heightable as _, Reporter,
     multimmit::{
         fuzz::ByteSchedule,
-        mocks::cluster::{Cluster, ClusterOptions, LaunchSpec},
+        mocks::{
+            Fixture,
+            cluster::{Cluster, ClusterOptions, LaunchSpec},
+        },
         twins::launch_delivery_twins,
         types::{Activity, Context, PathLimits},
     },
@@ -23,7 +26,11 @@ pub(super) fn body(context: Context<D>) -> TestBody {
     TestBody((context.height().get() << 1) | u64::from(context.chain().get()))
 }
 
-pub(super) fn built(cluster: &Cluster<S>, index: usize, position: usize) -> Arc<TestBlock> {
+pub(super) fn built(
+    cluster: &Cluster<impl Fixture>,
+    index: usize,
+    position: usize,
+) -> Arc<TestBlock> {
     let (context, commitment) = cluster.app(index).log().lock().builds[position];
     let block = TestBlock::from_context(context, body(context));
     assert_eq!(block.header().body_digest(), commitment);

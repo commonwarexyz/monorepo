@@ -1,4 +1,12 @@
-//! Pull the selected ending of an epoch without knowing its certificate digest.
+//! Acquire an epoch ending before or after successor selection.
+//!
+//! An incoming validator follows the old committee as a secondary. Use
+//! [Request::closing] on its live closing proof or [Mailbox::fetch_closing]
+//! if it missed the close. [Closing::recover] and application custody precede
+//! [Bootstrap::remember] and opening votes. Use [Bootstrap::needed] and
+//! [Mailbox::fetch_certificate] for alternatives. Keep the old segment reachable.
+//!
+//! # Recovering an already selected ending
 //!
 //! Attach [Archive] and [Responses] to a dedicated `commonware_resolver::p2p`
 //! channel keyed by the old epoch number. Size the channel for [Request::max_size]
@@ -14,25 +22,27 @@
 //! advancing the durable application cursor and repeating with the next roster.
 //! A newer hint never changes which epoch is needed first.
 
+mod bootstrap;
 use super::{
     Mailbox, OutputIndex,
     handoff::{Handoff, HandoffError, read_link},
     service::ordering_commitment,
 };
 use crate::{
-    Epochable, Reporter as _,
+    Epochable,
     multimmit::{
         algebra::FinalTips,
         config::Protocol,
         epoch::{Candidate, CandidateVerifier, Error as TransitionError},
         scheme::{Generic, Scheme},
         types::{
-            Activity, Artifact, Body, ChainId, DigestedLeader, FinalityId, Lqc, LqcProof,
+            Artifact, Body, ChainId, DigestedLeader, FinalityFact, FinalityId, Lqc, LqcProof,
             genesis_history,
         },
     },
     types::Epoch,
 };
+pub use bootstrap::Bootstrap;
 use bytes::Bytes;
 use commonware_codec::{Decode, Encode, MaxEncodeSize, RangeCfg, varint::UInt};
 use commonware_cryptography::{Digest, Hasher};
@@ -375,9 +385,8 @@ impl<'a, H: Hasher, S: Scheme, N: Scheme> Request<'a, H, S, N> {
             .map_err(|_| TransitionError::Proof)?;
         let proof = Lqc::decode_cfg(witness.clone(), &self.next.codec_config())
             .map_err(|_| TransitionError::Proof)?;
-        let verifier =
-            Candidate::verify::<H, S>(self.protocol, self.current, &closing, rng, strategy)?;
-        if proof.leader().predecessor() != Some(verifier.id())
+        let closing = self.closing(closing, rng, strategy)?;
+        if proof.leader().predecessor() != Some(closing.verifier.id())
             || self
                 .next
                 .verify_standalone_lqc::<H>(rng, &proof, strategy)
@@ -385,6 +394,20 @@ impl<'a, H: Hasher, S: Scheme, N: Scheme> Request<'a, H, S, N> {
         {
             return Err(TransitionError::Proof);
         }
+        Ok(Boundary { closing, witness })
+    }
+
+    /// Authenticate a candidate before the successor has selected an ending.
+    /// Use a live observer's proof, [Mailbox::fetch_closing] after a missed close,
+    /// or [Mailbox::fetch_certificate] for a specific opening proposal.
+    pub fn closing(
+        &self,
+        closing: Lqc<S, H::Digest>,
+        rng: &mut impl CryptoRng,
+        strategy: &impl Strategy,
+    ) -> Result<Closing<H, S>, TransitionError> {
+        let verifier =
+            Candidate::verify::<H, S>(self.protocol, self.current, &closing, rng, strategy)?;
         let codec = self.current.codec_config();
         let id = verifier.id();
         let fact = FinalTips::from_lqc::<H, S>(&closing, codec)
@@ -399,48 +422,55 @@ impl<'a, H: Hasher, S: Scheme, N: Scheme> Request<'a, H, S, N> {
             .map_err(|_| TransitionError::Proof)?;
         let proof =
             LqcProof::new(id, Arc::new(Artifact::Lqc(closing))).ok_or(TransitionError::Proof)?;
-        Ok(Boundary {
+        Ok(Closing {
             verifier,
-            witness,
             ordering: ordering_commitment::<H>(
                 self.protocol,
                 genesis_history::<H>(self.protocol.genesis()),
             ),
-            activity: Activity::Proven {
-                proof,
-                fact,
-                records: Arc::default(),
-            },
+            proof,
+            fact,
         })
     }
 }
 
 /// A selected closing certificate whose segment and payment data still need recovery.
 pub struct Boundary<H: Hasher, S: Scheme> {
-    verifier: CandidateVerifier<H>,
+    closing: Closing<H, S>,
     witness: Bytes,
-    ordering: H::Digest,
-    activity: Activity<S, H::Digest>,
 }
 
 impl<H: Hasher, S: Scheme> Boundary<H, S> {
-    /// Feed the authenticated close to the native segment. Resolve certified
-    /// ancestry and retain every selected payment body, including headers
-    /// already embedded in the proof. Wait for the exact frozen record's
-    /// durable acknowledgement, even for a zero-length opening.
-    ///
-    /// Returns the acquired candidate and its original selection witness.
-    /// Application-specific custody and execution checks still apply.
+    /// Recover the exact candidate selected by the returned successor witness.
     pub async fn recover<B: Body<H>>(
         self,
         segment: &mut Mailbox<H, S, B>,
     ) -> Result<(Arc<Candidate<H::Digest>>, Bytes), Error> {
+        Ok((self.closing.recover(segment).await?, self.witness))
+    }
+}
+
+/// A verified old-epoch close. Several candidates can share one frozen prefix.
+pub struct Closing<H: Hasher, S: Scheme> {
+    verifier: CandidateVerifier<H>,
+    ordering: H::Digest,
+    proof: LqcProof<S, H::Digest>,
+    fact: FinalityFact<H::Digest>,
+}
+
+impl<H: Hasher, S: Scheme> Closing<H, S> {
+    /// Resolve certified ancestry, retain payment bodies, and wait for durable
+    /// acknowledgement of the frozen record. The application must also keep
+    /// the candidate proof and verify its execution dependencies before voting.
+    /// Only a selected [Handoff] delivers payments beyond the frozen prefix.
+    pub async fn recover<B: Body<H>>(
+        self,
+        segment: &mut Mailbox<H, S, B>,
+    ) -> Result<Arc<Candidate<H::Digest>>, Error> {
         if segment.ordering != self.ordering {
             return Err(TransitionError::Configuration.into());
         }
-        if !segment.report(self.activity).accepted() {
-            return Err(Error::Closed);
-        }
+        segment.retain_closing(self.proof, self.fact).await?;
         let mut verifier = self.verifier;
         while let Some(wanted) = verifier.wants() {
             let block = segment.fetch_block(wanted).await?;
@@ -469,6 +499,6 @@ impl<H: Hasher, S: Scheme> Boundary<H, S> {
             }
             progress = segment.subscribe_progress(progress).await?;
         }
-        Ok((candidate, self.witness))
+        Ok(candidate)
     }
 }

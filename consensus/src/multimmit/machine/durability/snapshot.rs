@@ -67,6 +67,14 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
         &self.state.carry
     }
 
+    /// The same durable lower bound that trims the carry ledger during replay.
+    pub(crate) fn safe_ordered_heights<H: Hasher<Digest = D>>(
+        &self,
+        profile: &Profile<D>,
+    ) -> Option<Vec<Height>> {
+        self.state.safe_ordered_heights::<H>(profile)
+    }
+
     /// Rebases an opening-only snapshot onto `profile`'s genesis tips without discarding its
     /// consensus state or requiring a full journal replay from zero.
     ///
