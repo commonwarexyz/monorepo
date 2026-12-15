@@ -282,12 +282,12 @@ impl<P: Simplex> Resolver for RecordingResolver<P> {
 }
 
 impl<P: Simplex> TargetedResolver for RecordingResolver<P> {
-    type PublicKey = PublicKeyOf<P>;
+    type Name = PublicKeyOf<P>;
 
     fn fetch_targeted(
         &mut self,
         fetch: impl Into<Fetch<Self::Key, Self::Subscriber>> + Send,
-        targets: NonEmptyVec<Self::PublicKey>,
+        targets: NonEmptyVec<Self::Name>,
     ) -> Feedback {
         let fetch = fetch.into();
         let record = (fetch.key, targets.iter().cloned().collect());
@@ -303,7 +303,7 @@ impl<P: Simplex> TargetedResolver for RecordingResolver<P> {
 
     fn fetch_all_targeted<F>(
         &mut self,
-        fetches: impl IntoIterator<Item = (F, NonEmptyVec<Self::PublicKey>)>,
+        fetches: impl IntoIterator<Item = (F, NonEmptyVec<Self::Name>)>,
     ) -> Feedback
     where
         F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,

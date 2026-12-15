@@ -195,13 +195,13 @@ impl FuzzHandler {
 }
 
 impl Handler for FuzzHandler {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
     type Request = FuzzRequest;
     type Response = FuzzResponse;
 
     fn process(
         &mut self,
-        _origin: Self::PublicKey,
+        _origin: Self::Name,
         request: Self::Request,
     ) -> oneshot::Receiver<Self::Response> {
         let (response, receiver) = oneshot::channel();
@@ -253,10 +253,10 @@ impl FuzzMonitor {
 }
 
 impl Monitor for FuzzMonitor {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
     type Response = FuzzResponse;
 
-    fn collected(&mut self, handler: Self::PublicKey, response: Self::Response, count: usize) {
+    fn collected(&mut self, handler: Self::Name, response: Self::Response, count: usize) {
         self.model.lock().events.push(CollectedEvent {
             handler,
             response,
@@ -310,13 +310,13 @@ fn validate_monitor_events(models: &[SharedModel]) {
 struct FuzzBlocker;
 
 impl Blocker for FuzzBlocker {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
 
-    fn block(&mut self, _peer: Self::PublicKey) -> Feedback {
+    fn block(&mut self, _peer: Self::Name) -> Feedback {
         Feedback::Ok
     }
 
-    fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::PublicKey> {
+    fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::Name> {
         let (_, receiver) = commonware_utils::channel::ring::channel(commonware_utils::NZUsize!(1));
         receiver
     }
@@ -373,7 +373,7 @@ impl MockSender {
 }
 
 impl LimitedSender for MockSender {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
     type Checked<'a>
         = MockCheckedSender
     where
@@ -381,7 +381,7 @@ impl LimitedSender for MockSender {
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         Ok(MockCheckedSender {
             origin: self.origin.clone(),
@@ -402,9 +402,9 @@ struct MockCheckedSender {
 }
 
 impl CheckedSender for MockCheckedSender {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         match &self.recipients {
             Recipients::All => self.peers.iter().cloned().collect(),
             Recipients::One(peer) => vec![peer.clone()],
@@ -450,10 +450,10 @@ struct MockReceiver {
 struct MockRecvError;
 
 impl Receiver for MockReceiver {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
     type Error = MockRecvError;
 
-    async fn recv(&mut self) -> Result<(Self::PublicKey, IoBuf), Self::Error> {
+    async fn recv(&mut self) -> Result<(Self::Name, IoBuf), Self::Error> {
         match self.rx.recv().await.ok_or(MockRecvError)? {
             MockInbound::Message(peer, message) => Ok((*peer, message)),
             MockInbound::Error => Err(MockRecvError),

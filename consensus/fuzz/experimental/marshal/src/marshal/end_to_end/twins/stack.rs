@@ -46,8 +46,8 @@ use commonware_consensus_fuzz_core::{
     yielding_sync::{self, YieldingSyncContext},
 };
 use commonware_cryptography::{
-    Digest, Digested, Hasher as _, PublicKey, Sha256,
-    certificate::{ConstantProvider, Verifier as _},
+    Digest, Digested, Hasher as _, Sha256,
+    certificate::{ConstantProvider, UnboundedCodec as _},
     sha256::Digest as Sha256Digest,
 };
 use commonware_macros::select;
@@ -62,7 +62,9 @@ use commonware_runtime::{
     deterministic,
 };
 use commonware_storage::archive::immutable;
-use commonware_utils::{NZDuration, NZU64, NZUsize, channel::oneshot};
+use commonware_utils::{
+    Array, NZDuration, NZU8, NZU32, NZU64, NZUsize, NonZeroDuration, channel::oneshot,
+};
 use std::{
     fmt::{self, Write as _},
     num::NonZeroUsize,
@@ -101,7 +103,7 @@ pub(crate) const ATTACK_VICTIM_VERIFY_DELAY: Duration = Duration::from_millis(
 pub trait TwinsBlockBuilder<P: Simplex>:
     commonware_consensus::Application<
         deterministic::Context,
-        SigningScheme = SchemeOf<P>,
+        Verifier = SchemeOf<P>,
         Context = Ctx<P>,
         Block = B<P>,
         Input = (),
@@ -180,7 +182,7 @@ impl<P: Simplex> TwinsBlockBuilder<P> for SelectedBlockBuilderApp<Ctx<P>, Scheme
 /// reporter.
 pub trait TwinsMarshal<P: Simplex, A: TwinsBlockBuilder<P>> {
     type Wrapper: CertifiableAutomaton<Context = Ctx<P>, Digest = Sha256Digest>
-        + Relay<Digest = Sha256Digest, PublicKey = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>
+        + Relay<Digest = Sha256Digest, Name = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>
         + Reporter<Activity = Activity<SchemeOf<P>, Sha256Digest>>;
 
     fn create(
@@ -306,7 +308,7 @@ impl<P: Simplex, A: TwinsBlockBuilder<P>> CertifiableAutomaton for SelectedMarsh
 
 impl<P: Simplex, A: TwinsBlockBuilder<P>> Relay for SelectedMarshalWrapper<P, A> {
     type Digest = Sha256Digest;
-    type PublicKey = PublicKeyOf<P>;
+    type Name = PublicKeyOf<P>;
     type Plan = Plan<PublicKeyOf<P>>;
 
     fn broadcast(&mut self, digest: Self::Digest, plan: Self::Plan) -> Feedback {
@@ -427,9 +429,9 @@ impl<P: Simplex> Validator<P> {
         R: TargetedResolver<
                 Key = handler::Key<Sha256Digest>,
                 Subscriber = handler::Annotation,
-                PublicKey = PublicKeyOf<P>,
+                Name = PublicKeyOf<P>,
             >,
-        Buf: Buffer<Standard<B<P>>, PublicKey = PublicKeyOf<P>>,
+        Buf: Buffer<Standard<B<P>>, Name = PublicKeyOf<P>>,
     {
         let actor = self
             .actor
@@ -616,7 +618,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
             resolver::init(
                 context.child("resolver"),
                 resolver::Config {
-                    public_key: validator.clone(),
+                    name: validator.clone(),
                     peer_provider: oracle.manager(),
                     blocker: tap_blocker(tap, oracle.control(validator.clone())),
                     mailbox_size: config.mailbox_size,
@@ -633,7 +635,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
     let (broadcast_engine, buffer) = buffered::Engine::new(
         context.child("broadcast"),
         buffered::Config {
-            public_key: validator.clone(),
+            name: validator.clone(),
             mailbox_size: config.mailbox_size,
             deque_size: DEQUE_SIZE,
             priority: false,
@@ -668,8 +670,8 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
                 config.partition_prefix
             ),
             freezer_table_initial_size: 64,
-            freezer_table_resize_frequency: 10,
-            freezer_table_resize_chunk_size: 10,
+            freezer_table_resize_frequency: NZU8!(10),
+            freezer_table_resize_chunk_size: NZU32!(10),
             freezer_key_partition: format!(
                 "{}-finalizations-by-height-freezer-key",
                 config.partition_prefix
@@ -704,8 +706,8 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
                 config.partition_prefix
             ),
             freezer_table_initial_size: 64,
-            freezer_table_resize_frequency: 10,
-            freezer_table_resize_chunk_size: 10,
+            freezer_table_resize_frequency: NZU8!(10),
+            freezer_table_resize_chunk_size: NZU32!(10),
             freezer_key_partition: format!(
                 "{}-finalized-blocks-freezer-key",
                 config.partition_prefix
@@ -780,21 +782,21 @@ pub(crate) fn start_engine<P: Simplex, EC, A, R>(
     partition: String,
     forwarding: commonware_consensus::simplex::ForwardPolicy,
     vote: (
-        impl Sender<PublicKey = PublicKeyOf<P>>,
-        impl Receiver<PublicKey = PublicKeyOf<P>>,
+        impl Sender<Name = PublicKeyOf<P>>,
+        impl Receiver<Name = PublicKeyOf<P>>,
     ),
     certificate: (
-        impl Sender<PublicKey = PublicKeyOf<P>>,
-        impl Receiver<PublicKey = PublicKeyOf<P>>,
+        impl Sender<Name = PublicKeyOf<P>>,
+        impl Receiver<Name = PublicKeyOf<P>>,
     ),
     resolver: (
-        impl Sender<PublicKey = PublicKeyOf<P>>,
-        impl Receiver<PublicKey = PublicKeyOf<P>>,
+        impl Sender<Name = PublicKeyOf<P>>,
+        impl Receiver<Name = PublicKeyOf<P>>,
     ),
 ) where
     EC: ElectorConfig<SchemeOf<P>>,
     A: CertifiableAutomaton<Context = Ctx<P>, Digest = Sha256Digest>,
-    R: Relay<Digest = Sha256Digest, PublicKey = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>,
+    R: Relay<Digest = Sha256Digest, Name = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>,
 {
     start_engine_with_floor::<P, EC, A, R>(
         context,
@@ -833,21 +835,21 @@ pub(crate) fn start_engine_with_floor<P: Simplex, EC, A, R>(
     partition: String,
     forwarding: commonware_consensus::simplex::ForwardPolicy,
     vote: (
-        impl Sender<PublicKey = PublicKeyOf<P>>,
-        impl Receiver<PublicKey = PublicKeyOf<P>>,
+        impl Sender<Name = PublicKeyOf<P>>,
+        impl Receiver<Name = PublicKeyOf<P>>,
     ),
     certificate: (
-        impl Sender<PublicKey = PublicKeyOf<P>>,
-        impl Receiver<PublicKey = PublicKeyOf<P>>,
+        impl Sender<Name = PublicKeyOf<P>>,
+        impl Receiver<Name = PublicKeyOf<P>>,
     ),
     resolver: (
-        impl Sender<PublicKey = PublicKeyOf<P>>,
-        impl Receiver<PublicKey = PublicKeyOf<P>>,
+        impl Sender<Name = PublicKeyOf<P>>,
+        impl Receiver<Name = PublicKeyOf<P>>,
     ),
 ) where
     EC: ElectorConfig<SchemeOf<P>>,
     A: CertifiableAutomaton<Context = Ctx<P>, Digest = Sha256Digest>,
-    R: Relay<Digest = Sha256Digest, PublicKey = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>,
+    R: Relay<Digest = Sha256Digest, Name = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>,
 {
     drop(start_engine_with::<P, EC, A, R, _>(
         context,
@@ -881,23 +883,23 @@ pub(crate) fn start_engine_with<P: Simplex, EC, A, R, X>(
     partition: String,
     forwarding: commonware_consensus::simplex::ForwardPolicy,
     vote: (
-        impl Sender<PublicKey = PublicKeyOf<P>>,
-        impl Receiver<PublicKey = PublicKeyOf<P>>,
+        impl Sender<Name = PublicKeyOf<P>>,
+        impl Receiver<Name = PublicKeyOf<P>>,
     ),
     certificate: (
-        impl Sender<PublicKey = PublicKeyOf<P>>,
-        impl Receiver<PublicKey = PublicKeyOf<P>>,
+        impl Sender<Name = PublicKeyOf<P>>,
+        impl Receiver<Name = PublicKeyOf<P>>,
     ),
     resolver: (
-        impl Sender<PublicKey = PublicKeyOf<P>>,
-        impl Receiver<PublicKey = PublicKeyOf<P>>,
+        impl Sender<Name = PublicKeyOf<P>>,
+        impl Receiver<Name = PublicKeyOf<P>>,
     ),
 ) -> Handle<()>
 where
     EC: ElectorConfig<SchemeOf<P>>,
     A: CertifiableAutomaton<Context = Ctx<P>, Digest = Sha256Digest>,
-    R: Relay<Digest = Sha256Digest, PublicKey = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>,
-    X: Blocker<PublicKey = PublicKeyOf<P>>,
+    R: Relay<Digest = Sha256Digest, Name = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>,
+    X: Blocker<Name = PublicKeyOf<P>>,
 {
     let engine = Engine::new(
         YieldingSyncContext::new(context.child("engine"), yielding_sync::turns()),
@@ -912,9 +914,9 @@ where
             mailbox_size: NZUsize!(1024),
             epoch: Epoch::zero(),
             floor,
-            leader_timeout: LEADER_TIMEOUT,
+            leader_timeout: NonZeroDuration::new_panic(LEADER_TIMEOUT),
             certification_timeout: CERTIFICATION_TIMEOUT,
-            timeout_retry: Duration::from_secs(10),
+            timeout_retry: NZDuration!(Duration::from_secs(10)),
             fetch_timeout: NZDuration!(FETCH_TIMEOUT),
             fetch_retry_delay: FETCH_RETRY_DELAY,
             view_retention: Delta::new(10),
@@ -937,7 +939,7 @@ fn trailing_blocks<B, D, K>(application: &Application<B>, prefix_end: View) -> u
 where
     B: CertifiableBlock<Context = SimplexContext<D, K>>,
     D: Digest,
-    K: PublicKey,
+    K: Array,
 {
     application
         .blocks()
@@ -963,7 +965,7 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
 ) where
     B: CertifiableBlock<Context = SimplexContext<D, K>>,
     D: Digest,
-    K: PublicKey,
+    K: Array,
 {
     let past = |node: usize| {
         honest

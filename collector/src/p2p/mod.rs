@@ -84,6 +84,9 @@
 //! peers must therefore use the same request and response types, with codec configurations that
 //! accept each other's messages.
 //!
+//! When changing either format, first deploy support for decoding both versions. Start
+//! sending the new version at an agreed point, such as an epoch boundary.
+//!
 //! # Serving Requests
 //!
 //! The engine calls [Handler::process](crate::Handler::process) from its event loop and keeps a
@@ -332,11 +335,11 @@ mod tests {
     /// Starts an engine for `signer` on `connection` and returns its mailbox.
     fn setup_and_spawn_engine(
         context: &deterministic::Context,
-        blocker: impl Blocker<PublicKey = PublicKey>,
+        blocker: impl Blocker<Name = PublicKey>,
         signer: impl Signer<PublicKey = PublicKey>,
         connection: Channel,
-        monitor: impl Monitor<PublicKey = PublicKey, Response = Response>,
-        handler: impl Handler<PublicKey = PublicKey, Request = Request, Response = Response>,
+        monitor: impl Monitor<Name = PublicKey, Response = Response>,
+        handler: impl Handler<Name = PublicKey, Request = Request, Response = Response>,
     ) -> Mailbox<PublicKey, Request> {
         let public_key = signer.public_key();
         let (engine, mailbox) = Engine::new(

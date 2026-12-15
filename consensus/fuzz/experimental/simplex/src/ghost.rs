@@ -283,7 +283,7 @@ pub fn check_blocks<K: PartialEq + Debug>(network1: &[(K, K)], network2: &[(K, K
 type CopyLog = Arc<Mutex<Vec<IoBuf>>>;
 
 /// A copy that waits until cluster 1 reaches its view.
-struct Held<K: commonware_cryptography::PublicKey> {
+struct Held<K: commonware_utils::Array> {
     view: u64,
     to: Recipients<K>,
     buf: IoBuf,
@@ -297,7 +297,7 @@ type Queue<K> = Arc<Mutex<Vec<Held<K>>>>;
 #[derive(Clone)]
 enum CopyTo<T: Sender> {
     Free(T),
-    Held(Queue<T::PublicKey>, fn(&IoBuf) -> u64),
+    Held(Queue<T::Name>, fn(&IoBuf) -> u64),
 }
 
 /// The ghost's vote sender in cluster 2. Each send is copied, unchanged and to
@@ -313,9 +313,9 @@ struct Tee<S, T: Sender> {
 impl<S, T> LimitedSender for Tee<S, T>
 where
     S: LimitedSender,
-    T: Sender<PublicKey = S::PublicKey>,
+    T: Sender<Name = S::Name>,
 {
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
     type Checked<'a>
         = TeeChecked<'a, S::Checked<'a>, T>
     where
@@ -323,7 +323,7 @@ where
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         let Self { inner, copy, log } = self;
         inner.check(recipients).map(|inner| TeeChecked {
@@ -339,17 +339,17 @@ struct TeeChecked<'a, C, T: Sender> {
     inner: C,
     copy: &'a mut CopyTo<T>,
     log: &'a CopyLog,
-    to: Vec<T::PublicKey>,
+    to: Vec<T::Name>,
 }
 
 impl<C, T> CheckedSender for TeeChecked<'_, C, T>
 where
     C: CheckedSender,
-    T: Sender<PublicKey = C::PublicKey>,
+    T: Sender<Name = C::Name>,
 {
-    type PublicKey = C::PublicKey;
+    type Name = C::Name;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         self.inner.recipients()
     }
 
@@ -1387,12 +1387,12 @@ mod tests {
     }
 
     impl LimitedSender for Limited {
-        type PublicKey = PublicKeyOf<P>;
+        type Name = PublicKeyOf<P>;
         type Checked<'a> = LimitedChecked;
 
         fn check(
             &mut self,
-            recipients: Recipients<Self::PublicKey>,
+            recipients: Recipients<Self::Name>,
         ) -> Result<Self::Checked<'_>, SystemTime> {
             let requested = match recipients {
                 Recipients::All => self.participants.clone(),
@@ -1414,9 +1414,9 @@ mod tests {
     }
 
     impl CheckedSender for LimitedChecked {
-        type PublicKey = PublicKeyOf<P>;
+        type Name = PublicKeyOf<P>;
 
-        fn recipients(&self) -> Vec<Self::PublicKey> {
+        fn recipients(&self) -> Vec<Self::Name> {
             self.to.clone()
         }
 

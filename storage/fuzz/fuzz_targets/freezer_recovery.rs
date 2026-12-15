@@ -25,7 +25,7 @@ use commonware_runtime::{
 };
 use commonware_storage::freezer::{Checkpoint, Config, Error, Freezer, Identifier};
 use commonware_storage_fuzz::faulted_recovery;
-use commonware_utils::{Entropy, NZU16, NZUsize, Probability, sequence::FixedBytes};
+use commonware_utils::{Entropy, NZU8, NZU16, NZU32, NZUsize, Probability, sequence::FixedBytes};
 use libfuzzer_sys::fuzz_target;
 use rand::RngExt as _;
 
@@ -79,8 +79,8 @@ fn config() -> Config<()> {
         value_target_size: 64,
         table_partition: "freezer-recovery-table".into(),
         table_initial_size: TABLE_SIZE,
-        table_resize_frequency: 1,
-        table_resize_chunk_size: 1,
+        table_resize_frequency: NZU8!(1),
+        table_resize_chunk_size: NZU32!(1),
         table_replay_buffer: NZUsize!(512),
         codec_config: (),
     }

@@ -17,10 +17,10 @@ use crate::byzzfuzz::{
 };
 use commonware_consensus::types::View;
 use commonware_consensus_fuzz_core::utils::SetPartition;
-use commonware_cryptography::PublicKey;
+use commonware_utils::Array;
 use rand::{Rng, RngExt as _, seq::SliceRandom};
 
-pub(crate) fn receiver_candidates<P: PublicKey>(participants: &[P]) -> Vec<P> {
+pub(crate) fn receiver_candidates<P: Array>(participants: &[P]) -> Vec<P> {
     participants
         .iter()
         .enumerate()
@@ -29,7 +29,7 @@ pub(crate) fn receiver_candidates<P: PublicKey>(participants: &[P]) -> Vec<P> {
         .collect()
 }
 
-pub(crate) fn sample_receivers<P: PublicKey>(candidates: &[P], rng: &mut impl Rng) -> Vec<P> {
+pub(crate) fn sample_receivers<P: Array>(candidates: &[P], rng: &mut impl Rng) -> Vec<P> {
     let nonempty_subsets = (1u32 << candidates.len()) - 1;
     let mask = rng.random_range(1..=nonempty_subsets);
     (0..candidates.len())
@@ -101,7 +101,7 @@ impl ByzzFuzz {
     /// mutation entropy directly from the
     /// runtime RNG (fed by the libfuzzer input) so byte-level guidance
     /// applies to the mutation choices themselves.
-    pub fn process_faults<P: PublicKey>(
+    pub fn process_faults<P: Array>(
         &self,
         participants: &[P],
         rng: &mut impl Rng,
@@ -132,7 +132,7 @@ impl ByzzFuzz {
     /// its own messages. The caller supplies concrete future `views`
     /// derived from the byzantine sender's current `rnd(m)` at GST so the
     /// post-GST schedule is not accidentally exhausted by Phase 1 progress.
-    pub fn post_gst_process_faults<P: PublicKey>(
+    pub fn post_gst_process_faults<P: Array>(
         views: impl IntoIterator<Item = u64>,
         participants: &[P],
         rng: &mut impl Rng,

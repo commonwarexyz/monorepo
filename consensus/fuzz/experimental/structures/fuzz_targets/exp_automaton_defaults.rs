@@ -70,7 +70,7 @@ impl CertifiableAutomaton for RequiredAutomaton {}
 struct RequiredApplication;
 
 impl Application<deterministic::Context> for RequiredApplication {
-    type SigningScheme = Scheme;
+    type Verifier = Scheme<PublicKey>;
     type Context = Ctx;
     type Block = TestBlock;
     type Input = ();

@@ -331,7 +331,7 @@ pub(crate) fn start_with<P: Simplex>(
     let (engine, mailbox) = commonware_broadcast::buffered::Engine::new(
         context.child("broadcast"),
         commonware_broadcast::buffered::Config {
-            public_key: byzantine.clone(),
+            name: byzantine.clone(),
             mailbox_size: NZUsize!(100),
             deque_size: 10,
             priority: false,

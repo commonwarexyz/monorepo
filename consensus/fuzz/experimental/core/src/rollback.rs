@@ -31,11 +31,10 @@ use commonware_consensus::{
     simplex::elector::{Config as ElectorConfig, Elector, Mode as _},
     types::{Epoch, Round, TermLength, View, ViewDelta},
 };
-use commonware_cryptography::PublicKey;
 use commonware_p2p::simulated::{Link, Oracle};
 use commonware_runtime::deterministic;
 use commonware_utils::{
-    FuzzRng, TryCollect as _,
+    Array, FuzzRng, TryCollect as _,
     ordered::{Quorum as _, Set},
 };
 use rand::RngExt as _;
@@ -457,14 +456,14 @@ pub fn record_sighting(sighting: Sighting) {
 /// the pair hold ([`clog::attach_pairs`]) that the receivers the builder
 /// registers next join. Call it once per network, before registration. With no
 /// armed plan, or one that cuts links ([`RollbackPlan::cut`]), it does nothing.
-pub fn attach<P: PublicKey>() {
+pub fn attach<P: Array>() {
     if armed().is_some_and(|plan| !plan.cut) {
         HOLD.set(Some(Box::new(clog::attach_pairs::<P>())));
     }
 }
 
 /// Applies the armed plan's network steps to a run (see the module docs).
-pub struct Controller<P: PublicKey> {
+pub struct Controller<P: Array> {
     roles: Roles,
     oracle: Oracle<P, deterministic::Context>,
     participants: Vec<P>,
@@ -475,7 +474,7 @@ pub struct Controller<P: PublicKey> {
     closed: BTreeSet<(usize, usize)>,
 }
 
-impl<P: PublicKey> Controller<P> {
+impl<P: Array> Controller<P> {
     /// The controller of the armed plan for the target `view` and its `roles`,
     /// on the network of `oracle`, whose participants are `participants` in
     /// index order and whose links are `link`. Records the target in

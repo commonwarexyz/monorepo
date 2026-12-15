@@ -138,9 +138,9 @@ pub struct Config<S, L, B, D, A, R, F, T>
 where
     S: Scheme,
     L: elector::Config<S>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
-    A: CertifiableAutomaton<Context = Context<D, S::PublicKey>>,
+    A: CertifiableAutomaton<Context = Context<D, S::Name>>,
     R: Relay,
     F: Reporter<Activity = Activity<S, D>>,
     T: Strategy,
@@ -148,7 +148,7 @@ where
     /// Signing scheme for the consensus engine.
     ///
     /// Consensus messages can be signed with a cryptosystem that differs from the static
-    /// participant identity keys exposed in `participants`. For example, we can authenticate peers
+    /// participant names exposed in `participants`. For example, we can authenticate peers
     /// on the network with [commonware_cryptography::ed25519] keys while signing votes with shares distributed
     /// via [commonware_cryptography::bls12381::dkg] (which change each epoch). The scheme implementation is
     /// responsible for reusing the exact participant ordering carried by `participants` so that signer indices
@@ -233,7 +233,7 @@ where
 
     /// Amount of time to wait for a leader to propose a payload
     /// in a view.
-    pub leader_timeout: Duration,
+    pub leader_timeout: NonZeroDuration,
 
     /// Amount of time to wait for certification progress in a view
     /// before attempting to skip the view.
@@ -243,7 +243,7 @@ where
 
     /// Amount of time to wait before retrying a nullify broadcast if
     /// stuck in a view.
-    pub timeout_retry: Duration,
+    pub timeout_retry: NonZeroDuration,
 
     /// Number of views behind the finalized tip to track (in memory and in the
     /// journal) for recent activity.
@@ -266,9 +266,9 @@ where
 impl<
     S: Scheme,
     L: elector::Config<S>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
-    A: CertifiableAutomaton<Context = Context<D, S::PublicKey>>,
+    A: CertifiableAutomaton<Context = Context<D, S::Name>>,
     R: Relay,
     F: Reporter<Activity = Activity<S, D>>,
     T: Strategy,
@@ -288,14 +288,10 @@ impl<
         );
 
         // Vote-to-nullify timeouts.
-        // certification_timeout > leader_timeout > 0.
+        // certification_timeout > leader_timeout.
         // skip timeout > certification_timeout and timeout_retry, when enabled.
         assert!(
-            self.leader_timeout > Duration::default(),
-            "leader timeout must be greater than zero"
-        );
-        assert!(
-            self.certification_timeout > self.leader_timeout,
+            self.certification_timeout > self.leader_timeout.get(),
             "certification timeout must be greater than leader timeout"
         );
 
@@ -305,14 +301,10 @@ impl<
                 "skip timeout must be greater than certification timeout"
             );
             assert!(
-                timeout > self.timeout_retry,
+                timeout > self.timeout_retry.get(),
                 "skip timeout must be greater than timeout retry"
             );
         }
-        assert!(
-            self.timeout_retry > Duration::default(),
-            "timeout retry broadcast must be greater than zero"
-        );
         assert!(
             !self.view_retention.is_zero(),
             "view retention timeout must be greater than zero"

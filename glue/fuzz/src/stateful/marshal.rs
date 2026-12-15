@@ -44,7 +44,7 @@ use commonware_consensus::{
         marshal::{
             Update,
             ancestry::{Ancestry, BoxedAncestry},
-            core::{Buffer, Mailbox as MarshalMailbox, Variant},
+            core::{Buffer, CheckPayload, Mailbox as MarshalMailbox, Variant},
         },
         types::Activity,
     },
@@ -68,15 +68,16 @@ pub(super) trait Marshal: Clone + Send + Sync + 'static {
     type Payload: DigestTrait;
 
     /// The marshal variant this payload belongs to.
-    type Variant: Variant<ApplicationBlock = Block<Self>, Commitment = Self::Payload>;
+    type Variant: Variant<ApplicationBlock = Block<Self>, Commitment = Self::Payload>
+        + CheckPayload<Scheme>;
 
     /// The dissemination mailbox the marshal actor reads blocks from.
-    type Buffer: Buffer<Self::Variant, PublicKey = PublicKey>;
+    type Buffer: Buffer<Self::Variant, Name = PublicKey>;
 
     /// The wrapper Simplex drives as its automaton, relay, and reporter, built over the
     /// erased stateful mailbox.
     type Automaton: CertifiableAutomaton<Context = Ctx<Self>, Digest = Self::Payload>
-        + Relay<Digest = Self::Payload, PublicKey = PublicKey, Plan = Plan<PublicKey>>
+        + Relay<Digest = Self::Payload, Name = PublicKey, Plan = Plan<PublicKey>>
         + Reporter<Activity = Activity<Scheme, Self::Payload>>;
 
     /// What one message on the dissemination channel decodes to.
@@ -100,7 +101,7 @@ pub(super) trait Marshal: Clone + Send + Sync + 'static {
         oracle: &Oracle<PublicKey, deterministic::Context>,
         identity: PublicKey,
         provider: Provider,
-        channel: (impl SenderTrait<PublicKey = PublicKey>, ChannelReceiver),
+        channel: (impl SenderTrait<Name = PublicKey>, ChannelReceiver),
     ) -> Self::Buffer;
 
     /// Wrap the erased stateful mailbox into the Simplex automaton, relay, and reporter.
@@ -128,7 +129,7 @@ impl<M: Marshal> ErasedApplication<M> {
     pub(super) fn new(
         application: impl ConsensusApplication<
             Runtime,
-            SigningScheme = Scheme,
+            Verifier = Scheme,
             Context = Ctx<M>,
             Block = Block<M>,
             Input = (),
@@ -145,7 +146,7 @@ impl<M: Marshal> Clone for ErasedApplication<M> {
 }
 
 impl<M: Marshal> ConsensusApplication<Runtime> for ErasedApplication<M> {
-    type SigningScheme = Scheme;
+    type Verifier = Scheme;
     type Context = Ctx<M>;
     type Block = Block<M>;
     type Input = ();
@@ -205,7 +206,7 @@ where
     M: Marshal,
     A: ConsensusApplication<
             Runtime,
-            SigningScheme = Scheme,
+            Verifier = Scheme,
             Context = Ctx<M>,
             Block = Block<M>,
             Input = (),
@@ -365,12 +366,12 @@ mod standard {
             oracle: &Oracle<PublicKey, deterministic::Context>,
             identity: PublicKey,
             _provider: Provider,
-            channel: (impl SenderTrait<PublicKey = PublicKey>, ChannelReceiver),
+            channel: (impl SenderTrait<Name = PublicKey>, ChannelReceiver),
         ) -> Self::Buffer {
             let (engine, buffer) = buffered::Engine::new(
                 context,
                 buffered::Config {
-                    public_key: identity.clone(),
+                    name: identity.clone(),
                     mailbox_size: MAILBOX_SIZE,
                     deque_size: 10,
                     priority: false,
@@ -500,12 +501,12 @@ mod coding {
             oracle: &Oracle<PublicKey, deterministic::Context>,
             identity: PublicKey,
             provider: Provider,
-            channel: (impl SenderTrait<PublicKey = PublicKey>, ChannelReceiver),
+            channel: (impl SenderTrait<Name = PublicKey>, ChannelReceiver),
         ) -> Self::Buffer {
             let (engine, shards) = shards::Engine::new(
                 context,
                 shards::Config {
-                    scheme_provider: provider,
+                    verifier_provider: provider,
                     blocker: oracle.control(identity),
                     block_codec_config: (),
                     strategy: Sequential,
@@ -532,7 +533,7 @@ mod coding {
                     application,
                     marshal,
                     shards: buffer,
-                    scheme_provider: provider,
+                    verifier_provider: provider,
                     strategy: Sequential,
                     epocher: epocher(),
                 },

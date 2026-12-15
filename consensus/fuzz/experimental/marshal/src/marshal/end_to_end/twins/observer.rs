@@ -23,7 +23,7 @@ use std::{collections::HashSet, sync::Arc};
 
 type Ctx<P, D> = SimplexContext<
     D,
-    <<P as Simplex>::Scheme as commonware_cryptography::certificate::Verifier>::PublicKey,
+    <<P as Simplex>::Scheme as commonware_cryptography::certificate::Roster>::Name,
 >;
 
 /// Hears each completed verify of an honest node: the node, the round and the

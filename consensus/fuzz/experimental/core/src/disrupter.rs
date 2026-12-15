@@ -36,9 +36,7 @@ const LATEST_PROPOSALS_MIN_LEN: u64 = 10;
 const LATEST_PROPOSALS_MAX_LEN: usize = 100;
 
 /// Poll one receive operation without waiting when the channel is empty.
-async fn try_receive<R: Receiver>(
-    receiver: &mut R,
-) -> Option<commonware_p2p::Message<R::PublicKey>> {
+async fn try_receive<R: Receiver>(receiver: &mut R) -> Option<commonware_p2p::Message<R::Name>> {
     let mut receive = std::pin::pin!(receiver.recv());
     poll_fn(|context| {
         Poll::Ready(match receive.as_mut().poll(context) {
@@ -69,7 +67,7 @@ pub struct Disrupter<
     last_nullified_view: u64,
     last_notarized_view: u64,
     latest_proposals: VecDeque<Proposal<Sha256Digest>>,
-    block_relay: Option<Arc<BlockRelay<S::PublicKey>>>,
+    block_relay: Option<Arc<BlockRelay<S::Name>>>,
     block_relay_tag: Option<u64>,
 }
 
@@ -108,7 +106,7 @@ where
         strategy: St,
         required_containers: u64,
         epoch: Epoch,
-        block_relay: Option<Arc<BlockRelay<S::PublicKey>>>,
+        block_relay: Option<Arc<BlockRelay<S::Name>>>,
     ) -> Self {
         Self::new_with_epoch_relay_and_tag(
             context,
@@ -129,7 +127,7 @@ where
         strategy: St,
         required_containers: u64,
         epoch: Epoch,
-        block_relay: Option<Arc<BlockRelay<S::PublicKey>>>,
+        block_relay: Option<Arc<BlockRelay<S::Name>>>,
         block_relay_tag: Option<u64>,
     ) -> Self {
         let faulty_views = strategy.disrupter_faults(required_containers, &mut context);
@@ -176,7 +174,7 @@ where
     fn attach_mock_block(
         &mut self,
         proposal: Proposal<Sha256Digest>,
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
     ) -> Proposal<Sha256Digest> {
         let proposal = self.normalize_epoch(proposal);
         let Some(block_relay) = &self.block_relay else {
@@ -308,18 +306,9 @@ where
 
     pub fn start(
         mut self,
-        vote_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
-        ),
-        certificate_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
-        ),
-        resolver_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
-        ),
+        vote_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
+        certificate_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
+        resolver_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
     ) -> Handle<()> {
         let (vote_sender, vote_receiver) = vote_network;
         let (certificate_sender, certificate_receiver) = certificate_network;
@@ -339,18 +328,9 @@ where
 
     async fn run(
         mut self,
-        vote_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
-        ),
-        certificate_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
-        ),
-        resolver_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
-        ),
+        vote_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
+        certificate_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
+        resolver_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
     ) {
         let (mut vote_sender, mut vote_receiver) = vote_network;
         let (mut cert_sender, mut cert_receiver) = certificate_network;
@@ -529,7 +509,7 @@ where
         }
     }
 
-    async fn flood_victim(&mut self, sender: &mut impl Sender<PublicKey = S::PublicKey>) {
+    async fn flood_victim(&mut self, sender: &mut impl Sender<Name = S::Name>) {
         if !self.is_faulty_view(self.current_view()) {
             return;
         }
@@ -592,14 +572,14 @@ where
         }
     }
 
-    async fn send_random_vote(&mut self, sender: &mut impl Sender<PublicKey = S::PublicKey>) {
+    async fn send_random_vote(&mut self, sender: &mut impl Sender<Name = S::Name>) {
         self.send_random_vote_to(sender, Recipients::All).await;
     }
 
     async fn send_random_vote_to(
         &mut self,
-        sender: &mut impl Sender<PublicKey = S::PublicKey>,
-        recipients: Recipients<S::PublicKey>,
+        sender: &mut impl Sender<Name = S::Name>,
+        recipients: Recipients<S::Name>,
     ) {
         if !self.is_faulty_view(self.current_view()) {
             return;

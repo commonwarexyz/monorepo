@@ -216,7 +216,7 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, suffix: &str) {
                                 "single merkleized read diverged from the batched read"
                             );
                         }
-                        let child = merkleized.new_batch::<Sha256>();
+                        let child = merkleized.new_batch();
                         assert_eq!(
                             child.get_many(&keys_set, &db).await.unwrap(),
                             speculative,

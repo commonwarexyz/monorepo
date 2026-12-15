@@ -41,11 +41,11 @@ use commonware_consensus::{
         mocks::twins::{self, Scenario},
         types::{Certificate, Vote},
     },
-    types::{Participant, Round, TermLength, View},
+    types::{Epoch, Participant, Round, TermLength, View},
 };
 use commonware_cryptography::{
     Digest as DigestTrait,
-    certificate::{Scheme as CertificateScheme, Verifier},
+    certificate::{Scheme as CertificateScheme, ScopeCfg, Verifier},
 };
 use commonware_p2p::{
     Recipients,
@@ -121,7 +121,10 @@ pub(crate) fn vote_routing<S: CertificateScheme, D: DigestTrait>(message: &IoBuf
 }
 
 /// Classify a message on the certificate channel.
-pub(crate) fn certificate_routing<S: CertificateScheme, D: DigestTrait>(
+pub(crate) fn certificate_routing<
+    S: CertificateScheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+    D: DigestTrait,
+>(
     message: &IoBuf,
     codec: &<S::Certificate as Read>::Cfg,
 ) -> Routing {
@@ -135,7 +138,10 @@ pub(crate) fn certificate_routing<S: CertificateScheme, D: DigestTrait>(
 ///
 /// A request names its view directly. A response carries a certificate, whose
 /// view is the one it answers for. An error names nothing.
-pub(crate) fn simplex_resolver_routing<S: CertificateScheme, D: DigestTrait>(
+pub(crate) fn simplex_resolver_routing<
+    S: CertificateScheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+    D: DigestTrait,
+>(
     message: &IoBuf,
     codec: &<S::Certificate as Read>::Cfg,
 ) -> Routing {
@@ -355,7 +361,7 @@ where
 {
     type Elector = ScriptedElector<C::Elector>;
 
-    fn build(self, participants: &Set<S::PublicKey>) -> Self::Elector {
+    fn build(self, participants: &Set<S::Name>) -> Self::Elector {
         let leaders = self
             .script
             .leaders()
@@ -406,11 +412,8 @@ pub(crate) enum Addressing {
     /// broadcast reaches the partition, a send to some identities reaches
     /// those of them it admits, and a send to one identity it does not admit
     /// reaches no one.
-    // Only the DKG and rollback harnesses narrow.
-    #[cfg_attr(
-        not(any(feature = "dkg", feature = "stateful-cert-mock-rollback-db")),
-        allow(dead_code)
-    )]
+    // Only the rollback harness narrows.
+    #[cfg_attr(not(feature = "stateful-cert-mock-rollback-db"), allow(dead_code))]
     Narrowed,
 }
 
@@ -627,7 +630,7 @@ pub(crate) fn shared_router() -> impl Fn(&(PublicKey, IoBuf)) -> SplitTarget + S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_consensus::{simplex::elector::RoundRobin, types::Epoch};
+    use commonware_consensus::simplex::elector::RoundRobin;
     use commonware_cryptography::{Sha256, Signer as _, ed25519::PrivateKey};
     use commonware_utils::NZU32;
 

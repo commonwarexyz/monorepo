@@ -515,13 +515,13 @@ impl<R: fmt::Debug> fmt::Debug for MarkedReceiver<R> {
 
 impl<R: commonware_p2p::Receiver> commonware_p2p::Receiver for MarkedReceiver<R> {
     type Error = R::Error;
-    type PublicKey = R::PublicKey;
+    type Name = R::Name;
 
     fn capacity(&self) -> NonZeroUsize {
         self.inner.capacity()
     }
 
-    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::Name>, Self::Error> {
         if let Some(marker) = &self.marker {
             marker.set();
         }
@@ -1268,16 +1268,16 @@ impl<P: Simplex, R, L: fmt::Debug> fmt::Debug for GateReceiver<P, R, L> {
 impl<P, R> commonware_p2p::Receiver for GateReceiver<P, R>
 where
     P: Simplex,
-    R: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    R: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
     type Error = R::Error;
-    type PublicKey = PublicKeyOf<P>;
+    type Name = PublicKeyOf<P>;
 
     fn capacity(&self) -> NonZeroUsize {
         self.inner.capacity()
     }
 
-    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::Name>, Self::Error> {
         gated_recv(self).await
     }
 }
@@ -1285,16 +1285,16 @@ where
 impl<P, R> commonware_p2p::Receiver for GateReceiver<P, R, MarshalChannel>
 where
     P: Simplex,
-    R: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    R: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
     type Error = R::Error;
-    type PublicKey = PublicKeyOf<P>;
+    type Name = PublicKeyOf<P>;
 
     fn capacity(&self) -> NonZeroUsize {
         self.inner.capacity()
     }
 
-    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::Name>, Self::Error> {
         gated_recv(self).await
     }
 }
@@ -1316,7 +1316,7 @@ async fn gated_recv<P, R, L>(
 ) -> Result<commonware_p2p::Message<PublicKeyOf<P>>, R::Error>
 where
     P: Simplex,
-    R: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    R: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
     L: Lane,
 {
     let GateReceiver {
@@ -1572,15 +1572,15 @@ impl<P: Simplex, B: Clone> Clone for TapBlocker<P, B> {
 impl<P, B> Blocker for TapBlocker<P, B>
 where
     P: Simplex,
-    B: Blocker<PublicKey = PublicKeyOf<P>>,
+    B: Blocker<Name = PublicKeyOf<P>>,
 {
-    type PublicKey = PublicKeyOf<P>;
+    type Name = PublicKeyOf<P>;
 
     #[allow(
         clippy::disallowed_methods,
         reason = "a recording blocker forwards the engine's block, which logged it"
     )]
-    fn block(&mut self, peer: Self::PublicKey) -> Feedback {
+    fn block(&mut self, peer: Self::Name) -> Feedback {
         if let Some(tap) = &self.tap
             && let Some(index) = tap.position(&peer)
         {
@@ -1589,7 +1589,7 @@ where
         self.inner.block(peer)
     }
 
-    fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::PublicKey> {
+    fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::Name> {
         self.inner.blocked()
     }
 }
@@ -1796,12 +1796,12 @@ where
     P: Simplex,
     EC: ElectorConfig<P::Scheme>,
     R: HarnessReporter<P, EC, block_relay::Mailbox<PublicKeyOf<P>>>,
-    PendingSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    PendingReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    RecoveredSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    RecoveredReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    ResolverSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    ResolverReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    PendingSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
     let Some(tap) = tap else {
         return crate::spawn_filtered_validator_with_reporter::<P, EC, R, _, _, _, _, _, _>(
@@ -1901,12 +1901,12 @@ where
         (resolver_sender, resolver_receiver): (XS, XR),
     ) -> (Handle<()>, Handle<()>)
     where
-        VS: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        VR: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-        CS: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        CR: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-        XS: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        XR: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+        VS: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        VR: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+        CS: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        CR: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+        XS: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        XR: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
     {
         let index = self
             .participants
@@ -3383,13 +3383,13 @@ mod tests {
 
     impl commonware_p2p::Receiver for Receiving {
         type Error = Closed;
-        type PublicKey = commonware_cryptography::ed25519::PublicKey;
+        type Name = commonware_cryptography::ed25519::PublicKey;
 
         fn capacity(&self) -> NonZeroUsize {
             NonZeroUsize::MIN
         }
 
-        async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::PublicKey>, Closed> {
+        async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::Name>, Closed> {
             self.0.recv().await;
             Err(Closed)
         }
@@ -3768,7 +3768,7 @@ mod tests {
 
     impl commonware_p2p::Receiver for Feed {
         type Error = commonware_p2p::simulated::Error;
-        type PublicKey = Key;
+        type Name = Key;
 
         async fn recv(&mut self) -> Result<commonware_p2p::Message<Key>, Self::Error> {
             self.rx
@@ -4088,7 +4088,7 @@ mod tests {
     /// Runs `receiver` as an honest replica's engine or marshal would, into `got`.
     fn drain<R>(context: &deterministic::Context, replica: usize, mut receiver: R, got: &Got)
     where
-        R: commonware_p2p::Receiver<PublicKey = Key>,
+        R: commonware_p2p::Receiver<Name = Key>,
     {
         let got = got.clone();
         context.child("drain").spawn(move |_| async move {
@@ -4778,7 +4778,7 @@ mod tests {
 
     impl commonware_p2p::Receiver for Queue {
         type Error = Closed;
-        type PublicKey = Key;
+        type Name = Key;
 
         fn capacity(&self) -> NonZeroUsize {
             NonZeroUsize::new(self.0.len()).unwrap_or(NonZeroUsize::MIN)

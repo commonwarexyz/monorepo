@@ -17,12 +17,12 @@ use commonware_consensus::{
     },
     types::{Participant, Round, View},
 };
-use commonware_cryptography::{Digest, PublicKey, certificate};
+use commonware_cryptography::{Digest, certificate};
 use commonware_macros::select;
 use commonware_parallel::Sequential;
 use commonware_runtime::Spawner;
 use commonware_utils::{
-    TestRng,
+    Array, TestRng,
     channel::{fallible::OneshotExt, oneshot},
     sync::Mutex,
 };
@@ -45,7 +45,7 @@ pub enum Completion<T> {
 
 /// An automaton interaction observed at the fuzz harness boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AutomatonEvent<D: Digest, P: PublicKey> {
+pub enum AutomatonEvent<D: Digest, P: Array> {
     PrepareRequested {
         context: Context<D, P>,
     },
@@ -89,7 +89,7 @@ pub enum Event<S: certificate::Scheme, D: Digest> {
         activity: Activity<S, D>,
     },
     /// A request to or result from the application automaton.
-    Automaton(AutomatonEvent<D, S::PublicKey>),
+    Automaton(AutomatonEvent<D, S::Name>),
 }
 
 /// One item in a node's append-only audit history.
@@ -102,7 +102,7 @@ pub struct RecordedEvent<S: certificate::Scheme, D: Digest> {
 
 /// Shared append-only history for one validator identity.
 pub struct AuditLog<S: certificate::Scheme, D: Digest> {
-    observer: S::PublicKey,
+    observer: S::Name,
     state: Arc<Mutex<AuditState<S, D>>>,
 }
 
@@ -121,7 +121,7 @@ impl<S: certificate::Scheme, D: Digest> Clone for AuditLog<S, D> {
 }
 
 impl<S: certificate::Scheme, D: Digest> AuditLog<S, D> {
-    fn new(observer: S::PublicKey, generation: u32) -> Self {
+    fn new(observer: S::Name, generation: u32) -> Self {
         Self {
             observer,
             state: Arc::new(Mutex::new(AuditState {
@@ -132,7 +132,7 @@ impl<S: certificate::Scheme, D: Digest> AuditLog<S, D> {
     }
 
     /// Validator whose local engine owns this log.
-    pub const fn observer(&self) -> &S::PublicKey {
+    pub const fn observer(&self) -> &S::Name {
         &self.observer
     }
 
@@ -227,7 +227,7 @@ where
     /// Creates a recording layer over the existing mock Reporter.
     pub fn new(
         context: E,
-        observer: S::PublicKey,
+        observer: S::Name,
         generation: u32,
         config: reporter::Config<S, L>,
     ) -> Self {
@@ -249,21 +249,21 @@ type Finalizations<S, D> = HashMap<View, (Finalization<S, D>, usize)>;
 
 /// The faults the mock reporter records, by signer, then view.
 type Faults<S, D> =
-    HashMap<<S as certificate::Verifier>::PublicKey, HashMap<View, HashSet<Activity<S, D>>>>;
+    HashMap<<S as certificate::Roster>::Name, HashMap<View, HashSet<Activity<S, D>>>>;
 
 /// The records of a [RecordingReporter] without its runtime context: the mock reporter's
 /// summary maps and the audit history. They hold plain data only, so they can cross a
 /// runtime crash, and [RecordingReporter::resume] builds a reporter around them in the next
 /// runtime. They are shared with the reporter they came from, not copied.
 pub struct ReporterRecords<S: certificate::Scheme, D: Digest> {
-    leaders: Arc<Mutex<HashMap<View, S::PublicKey>>>,
+    leaders: Arc<Mutex<HashMap<View, S::Name>>>,
     certified: Arc<Mutex<HashSet<View>>>,
-    notarizes: Arc<Mutex<Participation<S::PublicKey, D>>>,
+    notarizes: Arc<Mutex<Participation<S::Name, D>>>,
     notarizations: Arc<Mutex<HashMap<View, Notarization<S, D>>>>,
     certifications: Arc<Mutex<HashMap<View, Notarization<S, D>>>>,
-    nullifies: Arc<Mutex<HashMap<View, HashSet<S::PublicKey>>>>,
+    nullifies: Arc<Mutex<HashMap<View, HashSet<S::Name>>>>,
     nullifications: Arc<Mutex<HashMap<View, Nullification<S>>>>,
-    finalizes: Arc<Mutex<Participation<S::PublicKey, D>>>,
+    finalizes: Arc<Mutex<Participation<S::Name, D>>>,
     finalizations: Arc<Mutex<Finalizations<S, D>>>,
     faults: Arc<Mutex<Faults<S, D>>>,
     invalid_votes: Arc<Mutex<usize>>,
@@ -449,7 +449,7 @@ where
     D: Digest,
 {
     /// Creates a recording layer over the existing mock Reporter.
-    pub fn new(context: E, observer: S::PublicKey, config: reporter::Config<S, L>) -> Self {
+    pub fn new(context: E, observer: S::Name, config: reporter::Config<S, L>) -> Self {
         Self(RecordingReporter::new(context, observer, 0, config))
     }
 
@@ -516,7 +516,7 @@ where
 impl<E, A, S, D> RecordingAutomaton<E, A, S, D>
 where
     E: Spawner,
-    A: CertifiableAutomaton<Context = Context<D, S::PublicKey>, Digest = D>,
+    A: CertifiableAutomaton<Context = Context<D, S::Name>, Digest = D>,
     S: certificate::Scheme,
     D: Digest,
 {
@@ -531,7 +531,7 @@ where
     fn proxy<T, F>(&self, receiver: oneshot::Receiver<T>, completed: F) -> oneshot::Receiver<T>
     where
         T: Clone + Send + 'static,
-        F: FnOnce(Completion<T>) -> AutomatonEvent<D, S::PublicKey> + Send + 'static,
+        F: FnOnce(Completion<T>) -> AutomatonEvent<D, S::Name> + Send + 'static,
     {
         let (mut sender, output) = oneshot::channel();
         let audit = self.audit.clone();
@@ -572,11 +572,11 @@ where
 impl<E, A, S, D> Automaton for RecordingAutomaton<E, A, S, D>
 where
     E: Spawner,
-    A: CertifiableAutomaton<Context = Context<D, S::PublicKey>, Digest = D>,
+    A: CertifiableAutomaton<Context = Context<D, S::Name>, Digest = D>,
     S: certificate::Scheme,
     D: Digest,
 {
-    type Context = Context<D, S::PublicKey>;
+    type Context = Context<D, S::Name>;
     type Digest = D;
 
     async fn propose(&mut self, context: Self::Context) -> oneshot::Receiver<Self::Digest> {
@@ -615,7 +615,7 @@ where
 impl<E, A, S, D> CertifiableAutomaton for RecordingAutomaton<E, A, S, D>
 where
     E: Spawner,
-    A: CertifiableAutomaton<Context = Context<D, S::PublicKey>, Digest = D>,
+    A: CertifiableAutomaton<Context = Context<D, S::Name>, Digest = D>,
     S: certificate::Scheme,
     D: Digest,
 {

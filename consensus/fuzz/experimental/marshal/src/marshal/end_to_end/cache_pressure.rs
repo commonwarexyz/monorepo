@@ -99,7 +99,7 @@ impl<P: Simplex> Pressure<P> {
     /// delivers its messages.
     pub(crate) fn new<R>(inner: R) -> (Self, PressureReceiver<R>)
     where
-        R: Receiver<PublicKey = PublicKeyOf<P>>,
+        R: Receiver<Name = PublicKeyOf<P>>,
     {
         let (inject, injected) = mpsc::unbounded_channel();
         (
@@ -145,22 +145,22 @@ impl<P: Simplex> Pressure<P> {
 #[derive(Debug)]
 pub(crate) struct PressureReceiver<R: Receiver> {
     inner: R,
-    injected: mpsc::UnboundedReceiver<(R::PublicKey, IoBuf)>,
+    injected: mpsc::UnboundedReceiver<(R::Name, IoBuf)>,
     // Keeps the delivery channel open for the receiver's life: a channel that
     // closed when the last handle dropped would wake the engine's task, and a
     // wake is an extra task poll of the deterministic runtime.
-    _open: mpsc::UnboundedSender<(R::PublicKey, IoBuf)>,
+    _open: mpsc::UnboundedSender<(R::Name, IoBuf)>,
 }
 
 impl<R: Receiver> Receiver for PressureReceiver<R> {
     type Error = R::Error;
-    type PublicKey = R::PublicKey;
+    type Name = R::Name;
 
     fn capacity(&self) -> NonZeroUsize {
         self.inner.capacity()
     }
 
-    async fn recv(&mut self) -> Result<(Self::PublicKey, IoBuf), Self::Error> {
+    async fn recv(&mut self) -> Result<(Self::Name, IoBuf), Self::Error> {
         select! {
             message = self.injected.recv() => {
                 Ok(message.expect("the receiver keeps its delivery channel open"))
@@ -277,7 +277,7 @@ impl<P: Simplex> PressureBuffer<P> {
 }
 
 impl<P: Simplex> Buffer<Standard<B<P>>> for PressureBuffer<P> {
-    type PublicKey = PublicKeyOf<P>;
+    type Name = PublicKeyOf<P>;
 
     async fn find_by_digest(&self, digest: Sha256Digest) -> Option<Digested<B<P>>> {
         self.lookup(digest).await
@@ -321,7 +321,7 @@ mod tests {
 
     impl Receiver for Scripted {
         type Error = std::io::Error;
-        type PublicKey = Key;
+        type Name = Key;
 
         fn capacity(&self) -> NonZeroUsize {
             NonZeroUsize::new(7).unwrap()

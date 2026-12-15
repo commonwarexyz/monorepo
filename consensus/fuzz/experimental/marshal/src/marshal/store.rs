@@ -41,10 +41,7 @@ use commonware_consensus_fuzz_core::{
     torn_crash::{self, Phase, TornCrash},
     yielding_sync::{self, YieldingSyncContext},
 };
-use commonware_cryptography::{
-    Digested, Digestible,
-    certificate::{ConstantProvider, Verifier as _},
-};
+use commonware_cryptography::{Digested, Digestible, certificate::ConstantProvider};
 use commonware_macros::select;
 use commonware_p2p::{Recipients, simulated::Oracle};
 use commonware_parallel::Sequential;
@@ -181,7 +178,7 @@ async fn setup_prunable_validator_cert_mock(
     let (broadcast_engine, buffer) = buffered::Engine::new(
         context.child("broadcast"),
         buffered::Config {
-            public_key: validator.clone(),
+            name: validator.clone(),
             mailbox_size: config.mailbox_size,
             deque_size: 10,
             priority: false,

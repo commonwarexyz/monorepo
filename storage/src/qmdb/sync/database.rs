@@ -68,7 +68,7 @@ impl<C: Clone + Send + Sync + 'static, S: Strategy> Config for crate::qmdb::comp
     private_bounds,
     reason = "the Hooks supertrait is private so only the sync engine can call its methods"
 )]
-pub trait Database: Hooks<Self> + Sized {
+pub trait Database: Hooks<Self> {
     /// The Merkle family of the operations log.
     type Family: Family;
 
@@ -198,8 +198,7 @@ pub trait MerkleizedBatch {
     fn target(&self) -> Target<Self::Family, Self::Digest>;
 }
 
-/// Whether a completed sync journal's `bounds` cover `range`: retained data reaches back to
-/// `range.start()` and ends exactly at `range.end()`.
+/// A completed sync journal must be readable from `range.start()` and end at `range.end()`.
 fn journal_covers_range<F: Family>(
     bounds: std::ops::Range<u64>,
     range: &NonEmptyRange<Location<F>>,
@@ -211,8 +210,8 @@ fn journal_covers_range<F: Family>(
 /// journal. Genesis needs no pins, and an incomplete journal cannot supply them. Otherwise,
 /// returns the pinned nodes at `target.range.start()`, rebuilt by replaying `journal`
 /// from the boundary of the frontier read from `config` through its end. Returns `None`
-/// if that boundary lies after the target start, `journal` does not hold the operations from the
-/// boundary through the target start, or the rebuilt root differs from the target root.
+/// if that boundary lies after the target start, `journal` cannot replay from that boundary,
+/// or the rebuilt root differs from the target root.
 pub(crate) async fn local_pinned_nodes<F, E, H, S>(
     context: E,
     config: &authenticated::Config<S>,
@@ -268,7 +267,7 @@ mod tests {
     use commonware_cryptography::{Sha256, sha256::Digest};
     use commonware_parallel::Sequential;
     use commonware_runtime::{
-        Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+        Metrics as _, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
     };
     use commonware_utils::{
         NZU16, NZU64, NZUsize, channel::ring, non_empty_range, range::NonEmptyRange, sequence::U64,
@@ -388,6 +387,15 @@ mod tests {
             let db = sync_to("local", 51).await.unwrap();
             assert_eq!(db.bounds(), Location::new(30)..Location::new(51));
             assert_eq!(db.root(), root);
+
+            // The log keeps the blob holding location 30, which starts at 28.
+            let metrics = context.encode();
+            assert!(
+                metrics.contains("\nlocal_pruning_boundary 30\n"),
+                "{metrics}"
+            );
+            assert!(metrics.contains("\nlocal_retained 23\n"), "{metrics}");
+
             drop(db);
             let db = KeylessDb::init(context.child("reopen"), config, None)
                 .await
@@ -821,7 +829,7 @@ mod tests {
     }
 
     /// Local pins come from replaying the sync journal from the frontier's boundary, and are
-    /// unavailable once the sync journal no longer holds the operations from that boundary.
+    /// unavailable once the sync journal can no longer read from that boundary.
     #[test]
     fn local_pinned_nodes_replay_from_the_frontier() {
         deterministic::Runner::default().start(|context| async move {
@@ -847,14 +855,15 @@ mod tests {
                 .await
                 .unwrap();
             let (log, boundary) = log.prune(Location::new(30)).await.unwrap();
-            assert_eq!(boundary, Location::new(28));
+            assert_eq!(boundary, Location::new(30));
+            assert_eq!(log.frontier.boundary().0, Location::new(28));
             let root = log.root(0).unwrap();
             let expected = log.pinned_nodes_at(Location::new(30)).await.unwrap();
             drop(log.sync().await.unwrap());
 
-            // A sync journal pruned to 30 still holds operations from boundary 28, so replay
-            // rebuilds the target root and its pins. A sync journal pruned to 35 lacks them.
-            for (start, pins) in [(30, Some(expected)), (35, None)] {
+            // A sync journal that reads from boundary 28 replays its operations to rebuild the
+            // target root and its pins. A sync journal pruned to 30 or to 35 no longer reads them.
+            for (start, prune, pins) in [(30, 28, Some(expected)), (30, 30, None), (35, 35, None)] {
                 let target = Target {
                     root,
                     range: non_empty_range!(Location::new(start), Location::new(50)),
@@ -866,7 +875,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                let (journal, _) = journal.prune(start).await.unwrap();
+                let (journal, _) = journal.prune(prune).await.unwrap();
                 let local = local_pinned_nodes::<MmrFamily, _, Sha256, _>(
                     context.child("local_pins"),
                     &merkle_config(),
@@ -875,7 +884,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                assert_eq!(local, pins, "target start {start}");
+                assert_eq!(local, pins, "target start {start} pruned to {prune}");
                 drop(journal);
             }
         });

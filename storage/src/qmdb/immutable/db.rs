@@ -219,7 +219,7 @@ where
         self.inactivity_floor_loc
     }
 
-    /// Return the retained operation range `[start, end)`.
+    /// Return the readable operation range `[start, end)`.
     pub fn bounds(&self) -> Range<Location<F>> {
         let bounds = self.journal.bounds();
         Location::new(bounds.start)..Location::new(bounds.end)
@@ -231,6 +231,7 @@ where
         self.metrics.update(
             bounds.end,
             bounds.start,
+            *self.journal.retained_start(),
             *self.inactivity_floor_loc,
             bounds.end - 1,
         );
@@ -354,8 +355,8 @@ where
     }
 
     /// Get the value of the operation with location `loc` in the db if it matches `key`. Returns
-    /// [`crate::qmdb::Error::OperationPruned`] if loc precedes the oldest retained location. The
-    /// location is otherwise assumed valid.
+    /// [`crate::qmdb::Error::OperationPruned`] if `loc` precedes the pruning boundary. The location
+    /// is otherwise assumed valid.
     async fn get_from_loc(
         reader: &impl Contiguous<Item = Operation<F, K, V>>,
         key: &K,
@@ -402,7 +403,7 @@ where
     /// with [`crate::merkle::Error::ElementPruned`] if a required operation or Merkle node has
     /// been pruned.
     /// Returns [`Error::NotCommitBoundary`] if `historical_size` is zero or its last operation
-    /// is retained and is not a commit.
+    /// is readable and is not a commit.
     #[allow(clippy::type_complexity)]
     #[tracing::instrument(
         name = "qmdb.immutable.db.historical_proof",
@@ -460,10 +461,12 @@ where
     /// [`Self::get`] and [`Self::get_many`] results unchanged. Proofs by location still require
     /// the requested operations and Merkle nodes to be retained.
     ///
-    /// The retained start in [`Self::bounds`] can remain below `prune_loc`.
+    /// Afterwards [`Self::bounds`] starts at `prune_loc`, unless it already started higher. The
+    /// log may retain operations below `prune_loc` for blob alignment, and a reopened database
+    /// may start at the oldest of them.
     ///
-    /// Pruning is irreversible and requires no prior commit. After a crash, the database remains
-    /// recoverable; uncommitted operations are not guaranteed to survive.
+    /// Pruning requires no prior commit. After a crash, the database remains recoverable, but
+    /// uncommitted operations are not guaranteed to survive.
     ///
     /// # Errors
     ///
@@ -560,7 +563,7 @@ where
     /// fails; callers that want to reject a bad batch and keep the handle can check first.
     pub fn validate_batch(
         &self,
-        batch: &batch::MerkleizedBatch<F, H::Digest, K, V, S>,
+        batch: &batch::MerkleizedBatch<F, H, K, V, S>,
     ) -> Result<(), Error<F>> {
         batch.bounds.validate_apply_to(self.commitment())
     }
@@ -578,7 +581,7 @@ where
     #[tracing::instrument(name = "qmdb.immutable.db.apply_batch", level = "info", skip_all)]
     pub async fn apply_batch(
         mut self,
-        batch: Arc<batch::MerkleizedBatch<F, H::Digest, K, V, S>>,
+        batch: Arc<batch::MerkleizedBatch<F, H, K, V, S>>,
     ) -> Result<Self, Error<F>> {
         let _timer = self.metrics.apply_batch_timer();
         self.metrics.apply_batch_calls.inc();

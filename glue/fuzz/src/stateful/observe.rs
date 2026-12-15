@@ -8,7 +8,7 @@
 //! a [`Witness`] from inside the actor's own task, so the witness learns of
 //! them in the order the actor made them.
 
-use super::{PublicKey, runner::unattributed};
+use super::PublicKey;
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Block, Reporter,
@@ -65,7 +65,7 @@ impl<W> fmt::Debug for Observed<W> {
 
 impl<W: Witness> commonware_p2p::Receiver for Observed<W> {
     type Error = Error;
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
 
     fn capacity(&self) -> NonZeroUsize {
         self.inner.capacity()
@@ -74,8 +74,7 @@ impl<W: Witness> commonware_p2p::Receiver for Observed<W> {
     async fn recv(&mut self) -> Result<Message<PublicKey>, Self::Error> {
         let (peer, bytes) = self.inner.recv().await?;
         if let Some(witness) = &self.witness {
-            // The witness is the driver's code, not the actor's.
-            unattributed(|| witness.delivered(&peer, bytes.as_ref()));
+            witness.delivered(&peer, bytes.as_ref());
         }
         Ok((peer, bytes))
     }
@@ -97,13 +96,12 @@ impl<W> ObservedBlocker<W> {
 }
 
 impl<W: Witness> Blocker for ObservedBlocker<W> {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
 
     // The actor has already logged the block it places; this only forwards it.
     #[allow(clippy::disallowed_methods)]
     fn block(&mut self, peer: PublicKey) -> Feedback {
-        // The witness is the driver's code, not the actor's.
-        unattributed(|| self.witness.blocked(&peer));
+        self.witness.blocked(&peer);
         self.inner.block(peer)
     }
 
@@ -132,12 +130,9 @@ impl<B: Block> Reporter for Acking<B> {
     type Activity = Update<B>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
-        // The application is the driver's code, not marshal's.
-        unattributed(|| {
-            if let Update::Block(_, ack) = activity {
-                ack.acknowledge();
-            }
-        });
+        if let Update::Block(_, ack) = activity {
+            ack.acknowledge();
+        }
         Feedback::Ok
     }
 }

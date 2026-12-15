@@ -81,16 +81,16 @@ pub(crate) fn start_simplex_disrupter<P: Simplex>(
     last_view: u64,
     required_containers: u64,
     vote: (
-        impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+        impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
     ),
     certificate: (
-        impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+        impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
     ),
     resolver: (
-        impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+        impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
     ),
 ) {
     Disrupter::new_with_epoch(
@@ -188,7 +188,7 @@ async fn disseminate<P: Simplex>(
     let (engine, mailbox) = commonware_broadcast::buffered::Engine::new(
         context.child("broadcast"),
         commonware_broadcast::buffered::Config {
-            public_key: node.clone(),
+            name: node.clone(),
             mailbox_size: NZUsize!(100),
             deque_size: 10,
             priority: false,

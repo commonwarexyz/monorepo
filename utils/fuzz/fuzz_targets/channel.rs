@@ -113,7 +113,7 @@ fn fuzz(op: Operation) {
     match op {
         Operation::SendReceive { batch, data } => {
             block_on(async {
-                let (sender, mut receiver) = tracked::bounded::<Vec<u8>, u32>(10);
+                let (sender, mut receiver) = tracked::bounded::<Vec<u8>, u32>(NZUsize!(10));
 
                 if let Ok(_seq) = sender.send(batch, data.clone()).await {
                     if let Some(b) = batch {
@@ -134,7 +134,8 @@ fn fuzz(op: Operation) {
 
         Operation::MultipleSends { batches, data } => {
             block_on(async {
-                let (sender, mut receiver) = tracked::bounded::<Vec<u8>, u32>(BUFFER_SIZE);
+                let (sender, mut receiver) =
+                    tracked::bounded::<Vec<u8>, u32>(NZUsize!(BUFFER_SIZE));
                 let mut in_flight = 0usize;
 
                 for (batch, d) in batches.iter().zip(data.iter()) {
@@ -169,7 +170,7 @@ fn fuzz(op: Operation) {
             num_clones,
         } => {
             block_on(async {
-                let (sender, mut receiver) = tracked::bounded::<u64, u32>(10);
+                let (sender, mut receiver) = tracked::bounded::<u64, u32>(NZUsize!(10));
 
                 if let Ok(_seq) = sender.send(batch, data).await {
                     if let Some(msg) = receiver.recv().await {
@@ -192,7 +193,7 @@ fn fuzz(op: Operation) {
 
         Operation::TrySend { batch, data } => {
             block_on(async {
-                let (sender, mut receiver) = tracked::bounded::<String, u32>(5);
+                let (sender, mut receiver) = tracked::bounded::<String, u32>(NZUsize!(5));
 
                 // A fresh capacity-5 channel accepts the first try_send.
                 assert!(sender.try_send(batch, data.clone()).is_ok());

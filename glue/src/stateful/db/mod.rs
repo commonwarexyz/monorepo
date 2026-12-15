@@ -405,9 +405,9 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
 
     /// Prunes the database to a previously finalized sync target.
     ///
-    /// Callers must await every handle returned by [`Self::finalize`] before pruning. Pruning
-    /// effects must be durable before this returns. The default implementation does nothing, for
-    /// databases without prunable history.
+    /// Callers must await every handle returned by [`Self::finalize`] before pruning. History below
+    /// the target may be readable again after a restart, until a later prune covers it. The
+    /// default implementation does nothing, for databases without prunable history.
     fn prune(
         self,
         _target: &Self::SyncTarget,
@@ -587,7 +587,8 @@ pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
     /// Prunes each database to its target in `targets`.
     ///
     /// The state represented by `targets` must already be durable, and no barrier may be pending.
-    /// Pruning effects must be durable before this returns.
+    /// History below the targets may be readable again after a restart, until a later prune covers
+    /// it.
     ///
     /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
     fn prune(&self, targets: &Self::SyncTargets) -> impl Future<Output = ()> + Send;
@@ -988,7 +989,7 @@ where
 
 macro_rules! impl_database_set {
     ($($T:ident : $idx:tt),+) => {
-        impl<E: Send + Sync + Metrics, $($T: ManagedDb<E> + 'static),+> DatabaseSet<E>
+        impl<E: Metrics, $($T: ManagedDb<E> + 'static),+> DatabaseSet<E>
             for ($(Shared<$T>,)+)
         {
             type Unmerkleized = ($($T::Unmerkleized,)+);
@@ -1158,7 +1159,7 @@ macro_rules! impl_state_sync_set {
     ($($T:ident : $R:ident : $idx:tt),+) => {
         impl<E, $($T, $R),+> StateSyncSet<E, ($($R,)+)> for ($(Shared<$T>,)+)
         where
-            E: Send + Sync + Spawner + Metrics + 'static,
+            E: Spawner + Metrics,
             $(
                 $T: StateSyncDb<E, $R> + 'static,
                 $R: Send + 'static,
@@ -2255,7 +2256,6 @@ mod tests {
                     Merkleized = T::Merkleized,
                     Error = commonware_storage::qmdb::Error<mmr::Family>,
                 >,
-            T::SyncTarget: Debug,
         {
             deterministic::Runner::default().start(|context| async move {
                 let config = config("db");
@@ -2337,7 +2337,6 @@ mod tests {
             T: ManagedDb<Context> + 'static,
             T::Unmerkleized: Unmerkleized<Merkleized = T::Merkleized>,
             <T::Unmerkleized as Unmerkleized>::Error: Debug,
-            T::SyncTarget: Debug,
         {
             deterministic::Runner::default().start(|context| async move {
                 let config = config("db");

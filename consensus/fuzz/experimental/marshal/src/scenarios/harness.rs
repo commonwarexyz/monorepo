@@ -110,7 +110,7 @@ impl<P: Simplex> RecordingBuffer<P> {
 }
 
 impl<P: Simplex> Buffer<Standard<B<P>>> for RecordingBuffer<P> {
-    type PublicKey = PublicKeyOf<P>;
+    type Name = PublicKeyOf<P>;
 
     async fn find_by_digest(&self, digest: Sha256Digest) -> Option<Digested<B<P>>> {
         self.inner.get(digest).await

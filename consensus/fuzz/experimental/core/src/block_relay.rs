@@ -11,11 +11,12 @@ use commonware_consensus::{
     },
     types::{Round, View},
 };
-use commonware_cryptography::{Hasher, PublicKey, Sha256, sha256::Digest as Sha256Digest};
+use commonware_cryptography::{Hasher, Sha256, sha256::Digest as Sha256Digest};
 use commonware_macros::select_loop;
 use commonware_p2p::Recipients;
 use commonware_runtime::{Clock, ContextCell, Handle, Spawner, spawn_cell};
 use commonware_utils::{
+    Array,
     channel::{
         fallible::{FallibleExt, OneshotExt},
         mpsc, oneshot,
@@ -58,7 +59,7 @@ struct Listener {
 }
 
 /// Fuzz-local block relay with per-recipient filtering.
-pub struct Relay<P: PublicKey> {
+pub struct Relay<P: Array> {
     recipients: Mutex<BTreeMap<P, Vec<Listener>>>,
     filter: Mutex<Option<Filter<P>>>,
     certify_requires_block: AtomicBool,
@@ -70,7 +71,7 @@ pub struct Relay<P: PublicKey> {
     overridden: AtomicBool,
 }
 
-impl<P: PublicKey> Relay<P> {
+impl<P: Array> Relay<P> {
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Self {
         Self {
@@ -319,7 +320,7 @@ type Latency = (f64, f64);
 type Waiters<P> = HashMap<Sha256Digest, Vec<(Context<Sha256Digest, P>, oneshot::Sender<bool>)>>;
 type CertWaiters = HashMap<Sha256Digest, Vec<(Round, oneshot::Sender<bool>)>>;
 
-pub struct Config<P: PublicKey> {
+pub struct Config<P: Array> {
     pub relay: Arc<Relay<P>>,
     pub me: P,
     pub propose_latency: Latency,
@@ -328,7 +329,7 @@ pub struct Config<P: PublicKey> {
     pub should_certify: Certifier<Sha256Digest>,
 }
 
-pub(crate) enum Message<P: PublicKey> {
+pub(crate) enum Message<P: Array> {
     Prepare {
         context: Context<Sha256Digest, P>,
         response: oneshot::Sender<Handoff<Sha256Digest>>,
@@ -354,17 +355,17 @@ pub(crate) enum Message<P: PublicKey> {
 }
 
 #[derive(Clone)]
-pub struct Mailbox<P: PublicKey> {
+pub struct Mailbox<P: Array> {
     sender: mpsc::UnboundedSender<Message<P>>,
 }
 
-impl<P: PublicKey> Mailbox<P> {
+impl<P: Array> Mailbox<P> {
     const fn new(sender: mpsc::UnboundedSender<Message<P>>) -> Self {
         Self { sender }
     }
 }
 
-impl<P: PublicKey> Au for Mailbox<P> {
+impl<P: Array> Au for Mailbox<P> {
     type Digest = Sha256Digest;
     type Context = Context<Sha256Digest, P>;
 
@@ -390,7 +391,7 @@ impl<P: PublicKey> Au for Mailbox<P> {
     }
 }
 
-impl<P: PublicKey> CAu for Mailbox<P> {
+impl<P: Array> CAu for Mailbox<P> {
     async fn prepare(
         &mut self,
         context: Self::Context,
@@ -412,9 +413,9 @@ impl<P: PublicKey> CAu for Mailbox<P> {
     }
 }
 
-impl<P: PublicKey> Re for Mailbox<P> {
+impl<P: Array> Re for Mailbox<P> {
     type Digest = Sha256Digest;
-    type PublicKey = P;
+    type Name = P;
     type Plan = Plan<P>;
 
     fn broadcast(&mut self, payload: Self::Digest, plan: Plan<P>) -> Feedback {
@@ -430,7 +431,7 @@ impl<P: PublicKey> Re for Mailbox<P> {
 ///
 /// Unlike the consensus mock application, certification waits for missing block
 /// contents so payload-denial schedules can exercise pending certify behavior.
-pub struct Application<E: Clock + Rng + Spawner, P: PublicKey> {
+pub struct Application<E: Clock + Rng + Spawner, P: Array> {
     context: ContextCell<E>,
     me: P,
     relay: Arc<Relay<P>>,
@@ -453,7 +454,7 @@ pub struct Application<E: Clock + Rng + Spawner, P: PublicKey> {
     certification_waiters: CertWaiters,
 }
 
-impl<E: Clock + Rng + Spawner, P: PublicKey> Application<E, P> {
+impl<E: Clock + Rng + Spawner, P: Array> Application<E, P> {
     pub(crate) fn new(context: E, cfg: Config<P>) -> (Self, Mailbox<P>) {
         Self::new_with_relay_tag(context, cfg, 0)
     }

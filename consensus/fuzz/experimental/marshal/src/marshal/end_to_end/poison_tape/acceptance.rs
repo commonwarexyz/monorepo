@@ -28,12 +28,12 @@ use commonware_consensus_fuzz_core::{
     network::{ActivityKind, CertificatePoison, LedgerRecord},
     simplex::Simplex,
 };
-use commonware_cryptography::{PublicKey, sha256::Digest as Sha256Digest};
+use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::{CheckedSender, LimitedSender, Recipients};
 use commonware_parallel::Sequential;
 use commonware_resolver::p2p::mocks::{Message as ResolverMessage, Payload as ResolverPayload};
 use commonware_runtime::{IoBufs, Runner as _, Supervisor as _, deterministic};
-use commonware_utils::{iter::NonEmpty, sequence::U64, sync::Mutex};
+use commonware_utils::{Array, iter::NonEmpty, sequence::U64, sync::Mutex};
 use std::{
     any::Any,
     panic::AssertUnwindSafe,
@@ -269,20 +269,20 @@ fn deferred_poison_tape_standard_fetch_timing_is_fixed() {
 type Sent<K> = Arc<Mutex<Vec<(Vec<K>, Vec<u8>, bool)>>>;
 
 #[derive(Clone)]
-struct RecordingSender<K: PublicKey> {
+struct RecordingSender<K: Array> {
     recipients: Vec<K>,
     sent: Sent<K>,
     result: Unreliable<Feedback>,
 }
 
-struct RecordingChecked<K: PublicKey> {
+struct RecordingChecked<K: Array> {
     recipients: Vec<K>,
     sent: Sent<K>,
     result: Unreliable<Feedback>,
 }
 
-impl<K: PublicKey> LimitedSender for RecordingSender<K> {
-    type PublicKey = K;
+impl<K: Array> LimitedSender for RecordingSender<K> {
+    type Name = K;
     type Checked<'a>
         = RecordingChecked<K>
     where
@@ -302,8 +302,8 @@ impl<K: PublicKey> LimitedSender for RecordingSender<K> {
     }
 }
 
-impl<K: PublicKey> CheckedSender for RecordingChecked<K> {
-    type PublicKey = K;
+impl<K: Array> CheckedSender for RecordingChecked<K> {
+    type Name = K;
 
     fn recipients(&self) -> Vec<K> {
         self.recipients.clone()

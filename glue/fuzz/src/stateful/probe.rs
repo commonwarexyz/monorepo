@@ -62,7 +62,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{
     Digestible, Signer as _,
-    certificate::{ConstantProvider, Provider, Scoped},
+    certificate::{ConstantProvider, Provider, Scoped, Verifier},
     ed25519,
 };
 use commonware_glue::stateful::probe::{
@@ -293,11 +293,16 @@ impl EpochProvider {
 
 impl Provider for EpochProvider {
     type Scope = Epoch;
-    type Scheme = Scheme;
+    type Verifier = Scheme;
 
     fn scoped(&self, scope: Epoch) -> Option<Scoped<Scheme>> {
-        self.knows(scope)
-            .then(|| Scoped::scheme(self.scheme.clone()))
+        self.knows(scope).then(|| Scoped::full(self.scheme.clone()))
+    }
+
+    fn certificate_codec_config_unbounded(
+        &self,
+    ) -> <<Scheme as Verifier>::Certificate as commonware_codec::Read>::Cfg {
+        Scheme::certificate_codec_config_unbounded()
     }
 }
 
@@ -676,7 +681,7 @@ impl Harness {
             let resolver = marshal_resolver::init(
                 node.child("marshal_resolver"),
                 marshal_resolver::Config {
-                    public_key: identity.clone(),
+                    name: identity.clone(),
                     peer_provider: oracle.manager(),
                     blocker: oracle.control(identity.clone()),
                     mailbox_size: MAILBOX_SIZE,
@@ -1431,9 +1436,9 @@ impl Chain {
 
 /// Assert the receiver and sender traits are in scope.
 const _: fn() = || {
-    fn assert_receiver<R: commonware_p2p::Receiver<PublicKey = PublicKey>>() {}
+    fn assert_receiver<R: commonware_p2p::Receiver<Name = PublicKey>>() {}
     assert_receiver::<Observed<Ledger>>();
-    fn assert_sender<S: commonware_p2p::Sender<PublicKey = PublicKey>>() {}
+    fn assert_sender<S: commonware_p2p::Sender<Name = PublicKey>>() {}
     assert_sender::<RawSender>();
 };
 

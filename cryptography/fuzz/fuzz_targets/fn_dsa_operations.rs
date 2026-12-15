@@ -26,7 +26,8 @@ use commonware_codec::{
 use commonware_cryptography::{
     Signer as _, Verifier as _,
     certificate::{
-        AssemblyError, Attestation, Membership, Scheme as _, Signers, Subject, Verifier as _,
+        AssemblyError, Attestation, Membership, Roster as _, Scheme as _, Signers, Subject,
+        Verifier as _,
     },
     sha256::Digest as Sha256Digest,
 };
@@ -869,16 +870,13 @@ fn changed_certificate<V: Params>(
     n: usize,
 ) -> Changed<V> {
     let n32 = u32::try_from(n).expect("few participants");
-    let mut signers: Vec<Participant> = certificate.signers.iter().collect();
-    let mut signatures = certificate.signatures.clone();
+    let mut signers: Vec<Participant> = certificate.signers().iter().collect();
+    let mut signatures = certificate.signatures().to_vec();
     let with = |signers: Vec<Participant>, size: u32| {
         Signers::new(size, signers).expect("signers are distinct and in range")
     };
     let changed = |signers: Signers, signatures, valid, decodes| Changed {
-        certificate: Certificate::<V> {
-            signers,
-            signatures,
-        },
+        certificate: Certificate::<V>::new(signers, signatures),
         valid,
         decodes,
     };
@@ -893,7 +891,7 @@ fn changed_certificate<V: Params>(
         }
         CertificateChange::DropSignature => {
             signatures.pop();
-            changed(certificate.signers.clone(), signatures, false, false)
+            changed(certificate.signers().clone(), signatures, false, false)
         }
         CertificateChange::AddSigner(index) => {
             let absent: Vec<Participant> = (0..n)
@@ -915,7 +913,7 @@ fn changed_certificate<V: Params>(
             let signature =
                 Signature::<V>::decode(Copying(&bytes)).expect("any signature bytes decode");
             signatures[at] = Lazy::from(signature);
-            changed(certificate.signers.clone(), signatures, false, true)
+            changed(certificate.signers().clone(), signatures, false, true)
         }
         CertificateChange::SwapSignatures(a, b) => {
             let len = signatures.len();
@@ -926,7 +924,7 @@ fn changed_certificate<V: Params>(
             }
             signatures.swap(a, b);
             // Distinct keys sign differently, so a swap of two signatures is invalid
-            changed(certificate.signers.clone(), signatures, len < 2, true)
+            changed(certificate.signers().clone(), signatures, len < 2, true)
         }
         CertificateChange::GrowCommittee => {
             changed(with(signers, n32 + 1), signatures, false, false)
@@ -1200,7 +1198,7 @@ fn certify<V: Params>(state: &mut State<V>, plan: Certify) {
     );
     match (optimistic, expected_optimistic) {
         (Ok(certificate), Some(sorted)) => {
-            assert_eq!(certificate.signers.iter().collect::<Vec<_>>(), sorted);
+            assert_eq!(certificate.signers().iter().collect::<Vec<_>>(), sorted);
             assert!(verifier.verify_certificate::<_, Sha256Digest>(
                 &mut rng,
                 subject,
@@ -1222,7 +1220,7 @@ fn certify<V: Params>(state: &mut State<V>, plan: Certify) {
         }
         (result, expected) => panic!(
             "optimistic assembly gave {:?}, expected {expected:?}",
-            result.map(|c| c.signers).map_err(|v| v.invalid)
+            result.map(|c| c.signers().clone()).map_err(|v| v.invalid)
         ),
     }
 
@@ -1234,10 +1232,10 @@ fn certify<V: Params>(state: &mut State<V>, plan: Certify) {
         let expected = expected_assembly(&signers_of(&attestations), n);
         match (verifier.assemble(stream, &strategy), expected) {
             (Ok(certificate), Ok(sorted)) => {
-                assert_eq!(certificate.signers.len(), n);
-                assert_eq!(certificate.signers.iter().collect::<Vec<_>>(), sorted);
-                assert_eq!(certificate.signatures.len(), sorted.len());
-                for (signer, signature) in sorted.iter().zip(&certificate.signatures) {
+                assert_eq!(certificate.signers().len(), n);
+                assert_eq!(certificate.signers().iter().collect::<Vec<_>>(), sorted);
+                assert_eq!(certificate.signatures().len(), sorted.len());
+                for (signer, signature) in sorted.iter().zip(certificate.signatures()) {
                     let attestation = attestations
                         .iter()
                         .find(|a| a.signer == *signer)
@@ -1275,7 +1273,7 @@ fn certify<V: Params>(state: &mut State<V>, plan: Certify) {
             &strategy,
         )
         .expect("an honest quorum assembles");
-    assert_eq!(certificate.signers.iter().collect::<Vec<_>>(), expected);
+    assert_eq!(certificate.signers().iter().collect::<Vec<_>>(), expected);
     assert!(
         verify(&certificate, subject, &mut rng),
         "an honest certificate does not verify"
@@ -1315,15 +1313,7 @@ fn certify<V: Params>(state: &mut State<V>, plan: Certify) {
     );
     let batch = [(subject, &certificate), (subject, &changed)];
     assert_eq!(
-        verifier.verify_certificates::<_, Sha256Digest, _>(
-            &mut rng,
-            NonEmpty::try_new(batch.into_iter()).expect("two certificates"),
-            &strategy
-        ),
-        still_valid
-    );
-    assert_eq!(
-        verifier.verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &batch, &strategy),
+        verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &batch, &strategy),
         vec![true, still_valid]
     );
 }
@@ -1465,10 +1455,10 @@ fn decode<V: Params>(codec: Codec, length: Length, fill: &[u8]) {
             );
             if let Ok(certificate) = decoded {
                 assert_eq!(certificate.encode().as_ref(), bytes.as_slice());
-                assert_eq!(certificate.signers.len(), bits);
-                assert_eq!(certificate.signers.count(), usize::from(header.count));
-                assert_eq!(certificate.signatures.len(), usize::from(header.count));
-                for signature in &certificate.signatures {
+                assert_eq!(certificate.signers().len(), bits);
+                assert_eq!(certificate.signers().count(), usize::from(header.count));
+                assert_eq!(certificate.signatures().len(), usize::from(header.count));
+                for signature in certificate.signatures() {
                     assert!(signature.get().is_some(), "any signature bytes decode");
                 }
             }

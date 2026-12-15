@@ -151,6 +151,7 @@ use bytes::Bytes;
 use std::{
     alloc::{Layout, alloc, alloc_zeroed, dealloc, handle_alloc_error},
     mem::ManuallyDrop,
+    num::NonZeroUsize,
     ptr::{self, NonNull},
     sync::atomic::Ordering,
 };
@@ -717,12 +718,15 @@ impl Owner {
     ///
     /// # Panics
     ///
-    /// Panics if `capacity == 0`, if `alignment` is not a power of two, or if
-    /// the layout exceeds `Layout`'s `isize::MAX` bound.
+    /// Panics if `alignment` is not a power of two, or if the layout exceeds
+    /// `Layout`'s `isize::MAX` bound.
     #[inline]
-    pub(crate) fn allocate(capacity: usize, alignment: usize, zeroed: bool) -> (NonNull<u8>, Self) {
-        assert!(capacity > 0, "capacity must be greater than zero");
-        let layout = Layout::from_size_align(capacity, alignment)
+    pub(crate) fn allocate(
+        capacity: NonZeroUsize,
+        alignment: usize,
+        zeroed: bool,
+    ) -> (NonNull<u8>, Self) {
+        let layout = Layout::from_size_align(capacity.get(), alignment)
             .expect("alignment must be a power of two and the size must fit a layout");
         let ptr = if zeroed {
             // SAFETY: layout is valid and non-zero sized.
@@ -1161,6 +1165,7 @@ impl Owner {
 #[commonware_macros::test_group("miri")]
 mod tests {
     use super::*;
+    use commonware_utils::NZUsize;
     use std::{
         panic::{self, AssertUnwindSafe},
         sync::Arc,
@@ -1235,7 +1240,7 @@ mod tests {
 
     /// Allocates `capacity` bytes owned by a native record with one reference.
     fn native_record(capacity: usize, alignment: usize) -> (NonNull<u8>, Owner) {
-        let (data, word) = Owner::allocate(capacity, alignment, false);
+        let (data, word) = Owner::allocate(NZUsize!(capacity), alignment, false);
         // SAFETY: `data` and `capacity` are the view of the mutable handle
         // that would hold this descriptor.
         let owner = unsafe { descriptor(word).into_record(data, capacity, 1) };
@@ -1249,7 +1254,7 @@ mod tests {
         offset: usize,
         len: usize,
     ) -> (NonNull<u8>, NonNull<u8>, Owner) {
-        let (base, word) = Owner::allocate(capacity, 8, false);
+        let (base, word) = Owner::allocate(NZUsize!(capacity), 8, false);
         // SAFETY: a mutable handle advanced by `offset` has this view.
         let ptr = unsafe { base.add(offset) };
         // SAFETY: these are the fields of that mutable handle.
@@ -1350,7 +1355,7 @@ mod tests {
     #[test]
     fn test_heap_allocation_is_exact_and_aligned() {
         let page = PAGE_ALIGNMENT;
-        let (data, word) = Owner::allocate(4096, page, false);
+        let (data, word) = Owner::allocate(NZUsize!(4096), page, false);
         assert!((data.as_ptr() as usize).is_multiple_of(page));
 
         // An unshared allocation has no record. Its descriptor holds the
@@ -1366,7 +1371,7 @@ mod tests {
 
     #[test]
     fn test_heap_zeroed_only_exposes_usable_region() {
-        let (data, word) = Owner::allocate(64, PAGE_ALIGNMENT, true);
+        let (data, word) = Owner::allocate(NZUsize!(64), PAGE_ALIGNMENT, true);
         // SAFETY: data points at a zeroed usable region of length 64.
         let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr(), 64) };
         assert_eq!(bytes, &[0u8; 64]);
@@ -1376,7 +1381,7 @@ mod tests {
 
     #[test]
     fn test_heap_capacity_is_not_rounded() {
-        let (data, word) = Owner::allocate(10, 1, false);
+        let (data, word) = Owner::allocate(NZUsize!(10), 1, false);
         assert_eq!(descriptor(word).layout().size(), 10);
         // SAFETY: the word is unique and must be released by this test.
         unsafe { word.release_unique(data, 10) };
@@ -1385,13 +1390,13 @@ mod tests {
     #[test]
     #[should_panic(expected = "alignment must be a power of two and the size must fit a layout")]
     fn test_allocation_rejects_isize_max_overflow() {
-        let _ = Owner::allocate(isize::MAX as usize, 64, false);
+        let _ = Owner::allocate(NZUsize!(isize::MAX as usize), 64, false);
     }
 
     #[test]
     #[should_panic(expected = "alignment must be a power of two and the size must fit a layout")]
     fn test_allocation_rejects_non_power_of_two_alignment() {
-        let _ = Owner::allocate(64, 3, false);
+        let _ = Owner::allocate(NZUsize!(64), 3, false);
     }
 
     #[test]

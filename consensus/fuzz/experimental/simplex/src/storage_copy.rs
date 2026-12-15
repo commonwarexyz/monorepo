@@ -326,11 +326,9 @@ impl<R: Receiver> fmt::Debug for Leased<R> {
 
 impl<R: Receiver> Receiver for Leased<R> {
     type Error = R::Error;
-    type PublicKey = R::PublicKey;
+    type Name = R::Name;
 
-    fn recv(
-        &mut self,
-    ) -> impl Future<Output = Result<Message<Self::PublicKey>, Self::Error>> + Send {
+    fn recv(&mut self) -> impl Future<Output = Result<Message<Self::Name>, Self::Error>> + Send {
         self.inner.as_mut().expect("leased receiver").recv()
     }
 
@@ -1023,9 +1021,9 @@ mod tests {
 
     impl Receiver for Numbers {
         type Error = std::io::Error;
-        type PublicKey = commonware_cryptography::ed25519::PublicKey;
+        type Name = commonware_cryptography::ed25519::PublicKey;
 
-        async fn recv(&mut self) -> Result<Message<Self::PublicKey>, Self::Error> {
+        async fn recv(&mut self) -> Result<Message<Self::Name>, Self::Error> {
             let next = self
                 .0
                 .pop_front()

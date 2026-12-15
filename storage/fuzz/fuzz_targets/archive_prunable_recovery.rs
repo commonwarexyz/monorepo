@@ -476,8 +476,8 @@ fn fuzz(input: FuzzInput) {
     let first_phase_input = input.clone();
     let cfg = deterministic::Config::default().with_rng(input.entropy);
     let runner = deterministic::Runner::new(cfg);
-    let ((durable, exempt_below, pruned), checkpoint) =
-        runner.start_and_recover(move |context| async move {
+    let ((durable, exempt_below, pruned, recovery_intended), checkpoint) = runner
+        .start_and_recover(move |context| async move {
             let fault_config = context.storage_fault_config();
             let remove_rate =
                 Probability::new(u64::from(first_phase_input.remove_failure) % 101, 100).unwrap();
@@ -493,7 +493,8 @@ fn fuzz(input: FuzzInput) {
                     .expect("initial archive init failed");
             let mut held: Vec<(usize, Handle<()>)> = Vec::new();
             let mut durable = 0usize;
-            let total = first_phase_entries.len();
+            let mut accepted = Vec::new();
+            let mut boundary = 0;
             let mut exempt_below = 0u64;
             let mut pruned = false;
             for (offset, entry) in first_phase_entries.into_iter().enumerate() {
@@ -508,7 +509,12 @@ fn fuzz(input: FuzzInput) {
                         .expect("baseline start_sync failed");
                     release_pending_syncs(&pending);
                     handle.await.expect("baseline sync failed");
-                    durable = durable.max(offset);
+                    durable = durable.max(accepted.len());
+                }
+
+                // Puts below the live boundary leave no record for recovery.
+                if entry.index >= boundary {
+                    accepted.push(entry.clone());
                 }
                 archive = if first_phase_input.multi {
                     archive
@@ -537,7 +543,7 @@ fn fuzz(input: FuzzInput) {
                             .start_sync()
                             .await
                             .expect("pipelined start_sync failed");
-                        held.push((offset + 1, handle));
+                        held.push((accepted.len(), handle));
                     }
                     2 => {
                         let mut parked = pending.lock();
@@ -563,8 +569,7 @@ fn fuzz(input: FuzzInput) {
                             durable = durable.max(covered);
                         }
 
-                        // The archive rounds prune requests down to a section boundary, so only
-                        // indices below that boundary can actually disappear. Input-driven
+                        // Only whole sections can disappear from the crash image. Input-driven
                         // remove faults can fail the prune partway, leaving an index section
                         // deleted while its value section survives, an orphan image the
                         // recovery assertions must observe being cleaned.
@@ -585,9 +590,10 @@ fn fuzz(input: FuzzInput) {
                                 // the prune flag disables the full-retention assertion, since
                                 // the run crashes here with nothing flushed by a final op.
                                 exempt_below = exempt_below.max(floor);
-                                return (durable, exempt_below, true);
+                                return (durable, exempt_below, true, accepted);
                             }
                         }
+                        boundary = boundary.max(min);
                         pruned |= floor > 0;
                         exempt_below = exempt_below.max(floor);
                     }
@@ -610,7 +616,7 @@ fn fuzz(input: FuzzInput) {
                             .await
                             .expect("probe put_sync failed")
                         };
-                        durable = durable.max(offset + 1);
+                        durable = durable.max(accepted.len());
                     }
                     PROBE_HANDLE => {
                         let (index, multi) =
@@ -628,7 +634,7 @@ fn fuzz(input: FuzzInput) {
                                 .await
                                 .expect("probe put_start_sync failed")
                         };
-                        held.push((offset + 1, handle));
+                        held.push((accepted.len(), handle));
                     }
                     _ => {}
                 }
@@ -672,7 +678,7 @@ fn fuzz(input: FuzzInput) {
                     let polls = usize::from(first_phase_input.final_op >> 2) % 8 + 1;
                     if let Some(result) = poll_interrupted(&pending, archive.sync(), polls).await {
                         drop(result.expect("interrupted sync failed"));
-                        durable = durable.max(total);
+                        durable = durable.max(accepted.len());
                     }
                 }
                 2 => {
@@ -699,7 +705,7 @@ fn fuzz(input: FuzzInput) {
                     drop(archive);
                 }
             }
-            (durable, exempt_below, pruned)
+            (durable, exempt_below, pruned, accepted)
         });
 
     // A failed recovery instance is abandoned. Its crash checkpoint must remain recoverable by
@@ -710,7 +716,6 @@ fn fuzz(input: FuzzInput) {
 
     // Clean recovery: derive the expected view from the raw crash image, then verify the
     // recovered archive against it with faults disabled.
-    let recovery_intended = intended.clone();
     let ((expected, expected_index_sizes, expected_value_sizes), checkpoint) =
         deterministic::Runner::from(checkpoint).start_and_recover(move |context| async move {
             *context.storage_fault_config().write() = deterministic::FaultConfig::default();

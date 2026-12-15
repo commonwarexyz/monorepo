@@ -35,7 +35,6 @@ use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX,
     utils::{SetPartition, apply_partition},
 };
-use commonware_cryptography::PublicKey;
 use commonware_macros::select;
 use commonware_p2p::{
     Message,
@@ -43,6 +42,7 @@ use commonware_p2p::{
 };
 use commonware_runtime::{Clock, IoBuf, reschedule};
 use commonware_utils::{
+    Array,
     channel::{mpsc, oneshot},
     sync::Mutex,
 };
@@ -71,13 +71,13 @@ const _: () = assert!(
 /// Mallory's network-fault controller: a clone of the setup [`Oracle`], the
 /// ordered participant set, and the [`Link`] re-established on every permitted
 /// edge.
-pub(crate) struct Topology<P: PublicKey, E: Clock> {
+pub(crate) struct Topology<P: Array, E: Clock> {
     oracle: Oracle<P, E>,
     participants: Vec<P>,
     link: Link,
 }
 
-impl<P: PublicKey, E: Clock> Topology<P, E> {
+impl<P: Array, E: Clock> Topology<P, E> {
     /// Build the controller. `oracle` must be a clone of the setup oracle (its
     /// interior state is shared), `participants` the same ordered validator set
     /// the engines were spawned with, and `link` the edge to re-establish.
@@ -334,7 +334,7 @@ impl PacketFaultCell {
 /// XOR the byte at `offset % len` of `message`'s payload with `mask`, returning
 /// the mutated message. The wire bytes change WITHOUT re-signing, so the message
 /// no longer decodes or verifies. An empty payload is returned unchanged.
-fn corrupt_message<P: PublicKey>(message: Message<P>, offset: u16, mask: u8) -> Message<P> {
+fn corrupt_message<P: Array>(message: Message<P>, offset: u16, mask: u8) -> Message<P> {
     let (from, payload) = message;
     let bytes = payload.as_ref();
     if bytes.is_empty() {
@@ -356,7 +356,7 @@ fn corrupt_message<P: PublicKey>(message: Message<P>, offset: u16, mask: u8) -> 
 ///   arrival order.
 ///
 /// Held packets are drained in order by the [`pump`]'s flush path.
-fn reorder_step<P: PublicKey>(
+fn reorder_step<P: Array>(
     buffer: &mut VecDeque<Message<P>>,
     toggle: &mut u64,
     message: Message<P>,
@@ -420,8 +420,8 @@ pub(crate) async fn pump<P, R, E>(
     node: usize,
     channel: SniffChannel,
 ) where
-    P: PublicKey,
-    R: commonware_p2p::Receiver<PublicKey = P>,
+    P: Array,
+    R: commonware_p2p::Receiver<Name = P>,
     E: Clock,
 {
     // Per-pump reorder state. Only a `Reorder` fault targeting this
@@ -574,7 +574,7 @@ pub(crate) async fn heal(
 /// packet per yield, as a backlog leaves, then acks the flush. The ack is sent
 /// even if the internal receiver has gone away, so the runner's await never
 /// hangs. Returns whether the internal receiver is still alive.
-async fn flush<P: PublicKey>(
+async fn flush<P: Array>(
     buffer: &mut VecDeque<Message<P>>,
     internal_tx: &mpsc::UnboundedSender<Message<P>>,
     ack: FlushAck,
@@ -603,32 +603,32 @@ async fn flush<P: PublicKey>(
 /// [`commonware_p2p::Receiver`], mirroring the simulated receiver it replaces
 /// (down to reporting [`Error::NetworkClosed`] when the pump stops and drops its
 /// sender).
-pub(crate) struct PacketFaultReceiver<P: PublicKey> {
+pub(crate) struct PacketFaultReceiver<P: Array> {
     inner: mpsc::UnboundedReceiver<Message<P>>,
     capacity: NonZeroUsize,
 }
 
-impl<P: PublicKey> PacketFaultReceiver<P> {
+impl<P: Array> PacketFaultReceiver<P> {
     pub(crate) fn new(inner: mpsc::UnboundedReceiver<Message<P>>, capacity: NonZeroUsize) -> Self {
         Self { inner, capacity }
     }
 }
 
-impl<P: PublicKey> fmt::Debug for PacketFaultReceiver<P> {
+impl<P: Array> fmt::Debug for PacketFaultReceiver<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PacketFaultReceiver").finish()
     }
 }
 
-impl<P: PublicKey> commonware_p2p::Receiver for PacketFaultReceiver<P> {
+impl<P: Array> commonware_p2p::Receiver for PacketFaultReceiver<P> {
     type Error = Error;
-    type PublicKey = P;
+    type Name = P;
 
     fn capacity(&self) -> NonZeroUsize {
         self.capacity
     }
 
-    async fn recv(&mut self) -> Result<Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<Message<Self::Name>, Self::Error> {
         self.inner.recv().await.ok_or(Error::NetworkClosed)
     }
 }

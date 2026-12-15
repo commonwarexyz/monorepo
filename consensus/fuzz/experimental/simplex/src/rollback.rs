@@ -442,8 +442,8 @@ mod tests {
         rollback::{DOWN_STEP, Event, MAX_DOWN_STEPS, STAGE_DELAYS_MS},
         simplex_audit::{self, AutomatonEvent},
     };
-    use commonware_cryptography::PublicKey;
     use commonware_p2p::simulated::Oracle;
+    use commonware_utils::Array;
     use std::{
         cell::{Cell, RefCell},
         collections::{BTreeMap, BTreeSet},
@@ -524,7 +524,7 @@ mod tests {
 
     /// With [`SKIP_TRIGGER`] set, cuts every link of the leader of `trigger`'s
     /// term, which must not start at `trigger`, and returns that node.
-    pub(super) async fn skip_trigger<K: PublicKey>(
+    pub(super) async fn skip_trigger<K: Array>(
         oracle: &Oracle<K, deterministic::Context>,
         participants: &[K],
         trigger: View,

@@ -2,14 +2,18 @@
 
 //! Prepared appends of the contiguous variable journal against a plain model.
 //!
-//! The model holds every appended item by position, and the first retained position. Items
+//! The model holds every appended item by position, the first readable position, and the first
+//! position the journal still stores. Items
 //! reach the journal through `append`, `append_many`, and `prepare_append` followed by
 //! `append_prepared`, and each append is checked against the model: the returned position, the
 //! size, and the items read back. An empty prepared append must be refused and must leave the
 //! stored journal unchanged. A read the model cannot serve must return the documented error for
-//! that position, and a prune must leave the start the model derives from whole sections.
+//! that position. A prune must leave the readable start exactly at the requested position,
+//! clamped to the bounds, and the retained start the model derives from whole sections.
 //!
-//! The journal is synced before it is reopened, so the model needs no crash semantics.
+//! The journal is synced before it is reopened, so the model needs no crash semantics. A reopened
+//! journal starts at the retained start, so it exposes again the retained items below the last
+//! prune position, and those items must be the ones appended there.
 
 use arbitrary::{Arbitrary, Result, Unstructured};
 use commonware_codec::RangeCfg;
@@ -156,8 +160,10 @@ fn read_error(error: Error) -> ReadError {
 struct Model {
     /// Every appended item, by position.
     items: Vec<Vec<u8>>,
-    /// The first retained position.
+    /// The first readable position.
     start: u64,
+    /// The first position the journal still stores, at most `start`.
+    retained: u64,
 }
 
 impl Model {
@@ -176,11 +182,11 @@ impl Model {
         Ok(&self.items[usize::try_from(position).expect("position below the size")])
     }
 
-    /// The start that `prune(min)` leaves. Pruning removes whole sections and never the section
-    /// that holds the next position.
+    /// The retained start that `prune(min)` leaves. Pruning removes whole sections and never the
+    /// section that holds the next position.
     fn prune_target(&self, min: u64) -> u64 {
         let section = (min / ITEMS_PER_SECTION).min(self.size() / ITEMS_PER_SECTION);
-        (section * ITEMS_PER_SECTION.get()).max(self.start)
+        (section * ITEMS_PER_SECTION.get()).max(self.retained)
     }
 }
 
@@ -208,6 +214,17 @@ async fn open(
     )
     .await
     .expect("init failed")
+}
+
+/// A synced journal reopens at its retained start, so it exposes again the retained items below
+/// the last prune position.
+fn reopened(journal: &Journal, model: &mut Model) {
+    assert_eq!(
+        journal.bounds().start,
+        model.retained,
+        "a reopened journal did not start at the retained start"
+    );
+    model.start = model.retained;
 }
 
 /// Compare the bounds and every retained item of the journal with the model.
@@ -293,6 +310,7 @@ fn fuzz(input: FuzzInput) {
                             "an empty prepared append was not refused"
                         );
                         journal = open(&context, &mut opens, compression).await;
+                        reopened(&journal, &mut model);
                         check(&journal, &model).await;
                         continue;
                     }
@@ -341,12 +359,13 @@ fn fuzz(input: FuzzInput) {
                 }
 
                 Operation::Prune { min } => {
-                    let start = model.prune_target(min);
+                    let retained = model.prune_target(min);
                     assert_eq!(
                         journal.prune_target(min),
-                        start,
+                        retained,
                         "prune_target diverges from the model"
                     );
+                    let start = min.clamp(model.start, model.size());
                     let pruned;
                     (journal, pruned) = journal.prune(min).await.expect("prune failed");
                     assert_eq!(
@@ -356,10 +375,11 @@ fn fuzz(input: FuzzInput) {
                     );
                     assert_eq!(
                         pruned,
-                        start > model.start,
+                        retained > model.retained,
                         "prune reported a wrong outcome"
                     );
                     model.start = start;
+                    model.retained = retained;
                     check(&journal, &model).await;
                 }
 
@@ -367,6 +387,7 @@ fn fuzz(input: FuzzInput) {
                     journal = journal.sync().await.expect("sync failed");
                     drop(journal);
                     journal = open(&context, &mut opens, compression).await;
+                    reopened(&journal, &mut model);
                     check(&journal, &model).await;
                 }
             }

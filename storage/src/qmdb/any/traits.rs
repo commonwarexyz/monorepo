@@ -133,7 +133,7 @@ pub trait DbAny: BatchableDb<Key: Key, Value: CodecShared + Clone> + Send + Sync
     /// Returns the root digest of the authenticated store.
     fn root(&self) -> Self::Digest;
 
-    /// Return the retained operation range `[start, end)`.
+    /// Return the readable operation range `[start, end)`.
     fn bounds(&self) -> Range<Location<Self::Family>>;
 
     /// Get the metadata associated with the last commit.
@@ -143,7 +143,8 @@ pub trait DbAny: BatchableDb<Key: Key, Value: CodecShared + Clone> + Send + Sync
 
     /// Prune historical operations prior to `prune_loc`.
     ///
-    /// The retained start in [`Self::bounds`] can remain below `prune_loc`.
+    /// Afterwards [`Self::bounds`] starts at `prune_loc`, unless it already started higher. A
+    /// reopened database may start below `prune_loc`.
     fn prune(
         self,
         prune_loc: Location<Self::Family>,
@@ -169,9 +170,7 @@ pub trait DbAny: BatchableDb<Key: Key, Value: CodecShared + Clone> + Send + Sync
     fn sync(self) -> impl Future<Output = Result<Self, Error<Self::Family>>> + Send;
 
     /// Destroy the database, removing all data from disk.
-    fn destroy(self) -> impl Future<Output = Result<(), Error<Self::Family>>> + Send
-    where
-        Self: Sized;
+    fn destroy(self) -> impl Future<Output = Result<(), Error<Self::Family>>> + Send;
 
     /// The location before which all operations are known to be inactive.
     fn inactivity_floor(&self) -> Location<Self::Family>;

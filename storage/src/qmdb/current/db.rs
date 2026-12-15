@@ -349,7 +349,7 @@ where
         self.any.prefetch_floor(candidates)
     }
 
-    /// Return the retained operation range `[start, end)`.
+    /// Return the readable operation range `[start, end)`.
     ///
     /// Proofs against [`Self::root`] also require the operations' bitmap chunks to be retained.
     pub fn bounds(&self) -> std::ops::Range<Location<F>> {
@@ -611,7 +611,8 @@ where
     /// index.
     ///
     /// `prune` requires no prior commit. After a crash, the database remains recoverable;
-    /// uncommitted operations are not guaranteed to survive.
+    /// uncommitted operations are not guaranteed to survive. A reopened database may start at the
+    /// oldest operation the log still stores, below `prune_loc`.
     ///
     /// `prune_loc` must be at most [`Self::sync_boundary`]: the ops log's lower bound must not
     /// advance past the point where the grafting overlay has been pruned. The bitmap and grafted
@@ -757,7 +758,7 @@ where
     /// fails; callers that want to reject a bad batch and keep the handle can check first.
     pub fn validate_batch(
         &self,
-        batch: &super::batch::MerkleizedBatch<F, H::Digest, U, N, S>,
+        batch: &super::batch::MerkleizedBatch<F, H, U, N, S>,
     ) -> Result<(), Error<F>> {
         self.any.validate_batch(&batch.inner)
     }
@@ -776,7 +777,7 @@ where
     #[boxed]
     pub async fn apply_batch(
         mut self,
-        batch: Arc<super::batch::MerkleizedBatch<F, H::Digest, U, N, S>>,
+        batch: Arc<super::batch::MerkleizedBatch<F, H, U, N, S>>,
     ) -> Result<Self, Error<F>>
     where
         I: 'static,
@@ -1554,7 +1555,7 @@ mod tests {
             let build =
                 |parent: &Arc<crate::qmdb::current::batch::MerkleizedBatch<_, _, _, 32, _>>| {
                     parent
-                        .new_batch::<Sha256>()
+                        .new_batch()
                         .write(cold, Some(child_write))
                         .write(hot, Some(child_write))
                 };
@@ -1626,7 +1627,7 @@ mod tests {
             assert_ne!(winner.root(), loser.root());
 
             let child = loser
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(hot, Some(Sha256::hash(&[b"child"])));
             let db = db.apply_batch(winner).await.unwrap();
 
@@ -1668,7 +1669,7 @@ mod tests {
             // Two identical children built before the apply.
             let build =
                 |parent: &Arc<crate::qmdb::current::batch::MerkleizedBatch<_, _, _, 32, _>>| {
-                    let mut child = parent.new_batch::<Sha256>();
+                    let mut child = parent.new_batch();
                     for idx in 100..140u64 {
                         let key = Sha256::hash(&[&idx.to_be_bytes()]);
                         child = child.write(key, Some(Sha256::fill(1)));
@@ -1808,7 +1809,7 @@ mod tests {
             // Apply a child of the unapplied parent after dropping the parent. Applying the child
             // also retains the roots the parent made graftable.
             let child = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(
                     Sha256::hash(&[b"child"]),
                     Some(Sha256::hash(&[&round.to_be_bytes()])),
@@ -1903,7 +1904,7 @@ mod tests {
 
         // Rewriting every key deactivates the parent's operations. That dirties every chunk the
         // parent made graftable, and the database retains none of their roots yet.
-        let mut child = parent.new_batch::<Sha256>();
+        let mut child = parent.new_batch();
         for &key in &keys {
             child = child.write(key, Some(Sha256::hash(&[b"child"])));
         }
@@ -2263,7 +2264,7 @@ mod tests {
         // chunks the parent completed.
         let batch = if descendant {
             let child = parent
-                .new_batch::<Crc32>()
+                .new_batch()
                 .write(Sha256::hash(&[b"child"]), Some(Sha256::hash(&[b"value"])))
                 .merkleize_with(&db, &mut Hold)
                 .await
@@ -2380,6 +2381,9 @@ mod tests {
     type FixedDbConfig = Config<OneCap, FConfig, Sequential>;
     type VariableDbConfig = Config<OneCap, VConfig<((), ())>, Sequential>;
 
+    /// Operations each log blob holds in the destroy configurations.
+    const LOG_ITEMS_PER_BLOB: u64 = 512;
+
     /// Partitions of the operations log, then of the frontier. Destroy removes them in that order
     /// before the grafted metadata.
     type Stages = [Vec<String>; 2];
@@ -2455,7 +2459,11 @@ mod tests {
                 let boundary = db.sync_boundary();
                 let db = db.prune(boundary).await.unwrap();
                 let db = db.sync().await.unwrap();
-                let committed = (db.bounds(), db.root());
+
+                // The reopened log starts at the start of the blob holding the pruning boundary.
+                let bounds = db.bounds();
+                let start = Location::new(*bounds.start - *bounds.start % LOG_ITEMS_PER_BLOB);
+                let committed = (start..bounds.end, db.root());
                 assert!(db.pruned_bits() > 0 && committed.0.start > 0);
 
                 // Destroy fails exactly when one of its mutations was refused.
@@ -2562,7 +2570,7 @@ mod tests {
     /// frontier. Its log keeps few blobs once pruned, so destroy has few places to stop.
     fn fixed_destroy_config() -> (FixedDbConfig, Stages) {
         let mut cfg = fixed_config::<OneCap>("interrupted-destroy");
-        cfg.log.items_per_blob = NZU64!(512);
+        cfg.log.items_per_blob = NZU64!(LOG_ITEMS_PER_BLOB);
         let log = &cfg.log.partition;
         let stages = [
             vec![format!("{log}-blobs"), format!("{log}-metadata")],
@@ -2575,7 +2583,7 @@ mod tests {
     /// frontier. Its log keeps few blobs once pruned, so destroy has few places to stop.
     fn variable_destroy_config() -> (VariableDbConfig, Stages) {
         let mut cfg = variable_config::<OneCap>("interrupted-destroy");
-        cfg.log.items_per_section = NZU64!(512);
+        cfg.log.items_per_section = NZU64!(LOG_ITEMS_PER_BLOB);
         let log = &cfg.log.partition;
         let stages = [
             vec![

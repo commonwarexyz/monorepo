@@ -50,7 +50,7 @@ use commonware_consensus_fuzz_core::{
     strategy::{AnyScope, FutureScope, SmallScope, Strategy as _, StrategyChoice},
 };
 use commonware_cryptography::{
-    Committable as _, Digest, Digestible as _, Hasher as _, Sha256, certificate::Scheme as _,
+    Committable as _, Digest, Digestible as _, Hasher as _, Sha256, certificate::Roster as _,
     sha256::Digest as Sha256Digest,
 };
 use commonware_p2p::{Receiver, Recipients, Sender, simulated};
@@ -423,7 +423,7 @@ fn conflicting_proposal<P: Simplex>(
 
 fn send_notarize<P: Simplex>(
     scheme: &SchemeOf<P>,
-    sender: &mut impl Sender<PublicKey = PublicKeyOf<P>>,
+    sender: &mut impl Sender<Name = PublicKeyOf<P>>,
     proposal: Proposal<CommitmentOf<P>>,
 ) where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
@@ -437,7 +437,7 @@ fn send_notarize<P: Simplex>(
 
 fn send_finalize<P: Simplex>(
     scheme: &SchemeOf<P>,
-    sender: &mut impl Sender<PublicKey = PublicKeyOf<P>>,
+    sender: &mut impl Sender<Name = PublicKeyOf<P>>,
     proposal: Proposal<CommitmentOf<P>>,
 ) where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
@@ -449,7 +449,7 @@ fn send_finalize<P: Simplex>(
     let _ = sender.send(Recipients::All, message, true);
 }
 
-async fn drain<P: Simplex>(mut receiver: impl Receiver<PublicKey = PublicKeyOf<P>>) {
+async fn drain<P: Simplex>(mut receiver: impl Receiver<Name = PublicKeyOf<P>>) {
     while receiver.recv().await.is_ok() {}
 }
 
@@ -491,7 +491,7 @@ fn unknown_commitment<P: Simplex>(commitment: &CommitmentOf<P>) -> CommitmentOf<
 /// worst blocked and never reconstructs into a block.
 async fn disrupt_shards<P: Simplex>(
     scheme: SchemeOf<P>,
-    mut sender: impl Sender<PublicKey = PublicKeyOf<P>>,
+    mut sender: impl Sender<Name = PublicKeyOf<P>>,
     mut receiver: commonware_consensus_fuzz_core::clog::Receiver<PublicKeyOf<P>>,
     mut rng: FuzzRng,
     stale: Option<Arc<Mutex<Option<Bytes>>>>,
@@ -1277,8 +1277,8 @@ async fn poison_backfill<P: Simplex>(
     context: deterministic::Context,
     schemes: Vec<SchemeOf<P>>,
     leader: PublicKeyOf<P>,
-    mut sender: impl Sender<PublicKey = PublicKeyOf<P>>,
-    mut receiver: impl Receiver<PublicKey = PublicKeyOf<P>>,
+    mut sender: impl Sender<Name = PublicKeyOf<P>>,
+    mut receiver: impl Receiver<Name = PublicKeyOf<P>>,
     mut rng: FuzzRng,
     extended: Option<ExtendedPoison>,
 ) where
@@ -1526,16 +1526,16 @@ pub(crate) fn start<P: Simplex>(
     strategy: StrategyChoice,
     required_containers: u64,
     vote_network: (
-        impl Sender<PublicKey = PublicKeyOf<P>>,
-        impl Receiver<PublicKey = PublicKeyOf<P>>,
+        impl Sender<Name = PublicKeyOf<P>>,
+        impl Receiver<Name = PublicKeyOf<P>>,
     ),
     certificate_network: (
-        impl Sender<PublicKey = PublicKeyOf<P>>,
-        impl Receiver<PublicKey = PublicKeyOf<P>>,
+        impl Sender<Name = PublicKeyOf<P>>,
+        impl Receiver<Name = PublicKeyOf<P>>,
     ),
     resolver_network: (
-        impl Sender<PublicKey = PublicKeyOf<P>>,
-        impl Receiver<PublicKey = PublicKeyOf<P>>,
+        impl Sender<Name = PublicKeyOf<P>>,
+        impl Receiver<Name = PublicKeyOf<P>>,
     ),
     faults: CodingFaults<P>,
     view_offset: u64,
@@ -1743,12 +1743,12 @@ mod tests {
     use commonware_consensus::{
         Heightable as _,
         simplex::{
-            marshal::core::{ExpectedCommitment, Variant as _},
+            marshal::core::{CheckPayload, ExpectedCommitment, Variant as _},
             types::{Finalization, Notarization, Subject},
         },
     };
     use commonware_consensus_fuzz_core::SimplexCertificateMock;
-    use commonware_cryptography::certificate::Verifier as _;
+    use commonware_cryptography::certificate::{ConstantProvider, Verifier as _};
     use commonware_runtime::Runner as _;
 
     type TestCommitment = CommitmentOf<SimplexCertificateMock>;
@@ -1840,10 +1840,14 @@ mod tests {
                 .unwrap();
             assert_eq!(notarization.round(), round);
             let payload = notarization.proposal.payload;
-            assert!(CodingVariant::<SimplexCertificateMock>::check_payload(
-                &schemes[0],
-                payload
-            ));
+            let (_, config) = CodingVariant::<SimplexCertificateMock>::payload_config(
+                &ConstantProvider::<_, Epoch>::new(schemes[0].clone()),
+                round.epoch(),
+            )
+            .expect("a constant provider covers every epoch");
+            assert!(<CodingVariant<SimplexCertificateMock> as CheckPayload<
+                SchemeOf<SimplexCertificateMock>,
+            >>::check_payload(config, payload));
             assert!(!schemes[0].verify_certificate(
                 &mut context,
                 Subject::Notarize {

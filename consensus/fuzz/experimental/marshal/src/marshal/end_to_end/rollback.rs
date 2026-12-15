@@ -70,10 +70,10 @@ use commonware_consensus_fuzz_core::{
     strategy::StrategyChoice,
     utils::{Partition, apply_partition},
 };
-use commonware_cryptography::{Digest, PublicKey};
+use commonware_cryptography::Digest;
 use commonware_p2p::simulated::Oracle;
 use commonware_runtime::{Clock as _, deterministic};
-use commonware_utils::sync::Mutex;
+use commonware_utils::{Array, sync::Mutex};
 use rand::RngExt as _;
 pub(super) use rollback::armed;
 use std::{
@@ -186,7 +186,7 @@ where
 
 /// The steps of an armed rollback plan on a marshal run (see the module docs),
 /// whose nodes record what they report as digests of type `D`.
-pub(super) struct Driver<K: PublicKey, D: Digest> {
+pub(super) struct Driver<K: Array, D: Digest> {
     plan: RollbackPlan,
     view: View,
     roles: Roles,
@@ -233,7 +233,7 @@ pub(super) fn arm<P: Simplex, D: Digest>(
     }))
 }
 
-impl<K: PublicKey, D: Digest> Driver<K, D> {
+impl<K: Array, D: Digest> Driver<K, D> {
     /// Waits until a node reaches the trigger view.
     ///
     /// # Panics
@@ -423,14 +423,14 @@ impl<K: PublicKey, D: Digest> Driver<K, D> {
 /// What a runner's crash block does to its victim, whose records are digests
 /// of type `D`: the armed crash, or the steps of an armed rollback around the
 /// crash of `L`.
-pub(super) enum Schedule<K: PublicKey, D: Digest> {
+pub(super) enum Schedule<K: Array, D: Digest> {
     /// The armed crash's plan.
     Crash(crash::Plan),
     /// The armed rollback.
     Rollback(Box<Driver<K, D>>),
 }
 
-impl<K: PublicKey, D: Digest> Schedule<K, D> {
+impl<K: Array, D: Digest> Schedule<K, D> {
     /// The node the schedule is about: the crash victim, or `L`.
     pub(super) fn victim(&self) -> usize {
         match self {

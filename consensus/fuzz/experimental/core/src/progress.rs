@@ -28,10 +28,10 @@ use crate::{
     gray_failure, rollback, slow, state_bounds,
     utils::apply_partition,
 };
-use commonware_cryptography::PublicKey;
 use commonware_macros::select;
 use commonware_p2p::simulated::{Link, Oracle};
 use commonware_runtime::{Clock, deterministic};
+use commonware_utils::Array;
 use std::{
     fmt::Write as _,
     future::Future,
@@ -65,7 +65,7 @@ pub enum HealMode {
 /// Without slow links or clogs those two steps do nothing, so the heal is the
 /// full mesh alone. Under [`HealMode::Progress`] the heal then opens the
 /// measured window of an armed fault budget ([`open_window`]).
-pub async fn heal<P: PublicKey>(
+pub async fn heal<P: Array>(
     oracle: &Oracle<P, deterministic::Context>,
     participants: &[P],
     link: &Link,

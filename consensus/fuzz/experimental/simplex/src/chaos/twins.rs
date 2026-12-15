@@ -362,9 +362,9 @@ fn spawn_twin_pair<P: Simplex>(
             floor: Floor::Genesis(application::genesis::<Sha256>(Epoch::new(
                 commonware_consensus_fuzz_core::EPOCH,
             ))),
-            leader_timeout: Duration::from_secs(1),
+            leader_timeout: NZDuration!(Duration::from_secs(1)),
             certification_timeout: Duration::from_millis(1_500),
-            timeout_retry: Duration::from_secs(10),
+            timeout_retry: NZDuration!(Duration::from_secs(10)),
             fetch_timeout: NZDuration!(Duration::from_secs(1)),
             fetch_retry_delay: Duration::from_millis(100),
             view_retention: Delta::new(10),
@@ -430,9 +430,9 @@ fn spawn_twin_pair<P: Simplex>(
             floor: Floor::Genesis(application::genesis::<Sha256>(Epoch::new(
                 commonware_consensus_fuzz_core::EPOCH,
             ))),
-            leader_timeout: Duration::from_secs(1),
+            leader_timeout: NZDuration!(Duration::from_secs(1)),
             certification_timeout: Duration::from_millis(1_500),
-            timeout_retry: Duration::from_secs(10),
+            timeout_retry: NZDuration!(Duration::from_secs(10)),
             fetch_timeout: NZDuration!(Duration::from_secs(1)),
             fetch_retry_delay: Duration::from_millis(100),
             view_retention: Delta::new(10),

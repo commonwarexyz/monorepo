@@ -16,7 +16,7 @@ use commonware_consensus_fuzz_core::{
     MAX_RAW_BYTES,
     network::{ActivityKind, CertificatePoison, LedgerRecord},
 };
-use commonware_cryptography::PublicKey;
+use commonware_utils::Array;
 use std::time::Duration;
 
 /// Input of the tape-first poison targets.
@@ -181,7 +181,7 @@ pub struct Report {
 }
 
 impl Report {
-    fn new<P: PublicKey>(state: String, end: Duration, poison: &CertificatePoison<P>) -> Self {
+    fn new<P: Array>(state: String, end: Duration, poison: &CertificatePoison<P>) -> Self {
         let ledger = poison.ledger();
         let found = poisoned(&ledger);
         let retry_check = match found {

@@ -52,10 +52,10 @@ use commonware_consensus_fuzz_core::{
     utils::Partition,
     yielding_sync,
 };
-use commonware_cryptography::{PublicKey, sha256::Digest as Sha256Digest};
+use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::simulated::{Error as SimError, Link, Oracle};
 use commonware_runtime::{Clock, Runner, Supervisor, deterministic};
-use commonware_utils::FuzzRng;
+use commonware_utils::{Array, FuzzRng};
 use rand::RngExt as _;
 use std::{collections::HashSet, fmt::Write as _, sync::Arc, time::Duration};
 
@@ -106,14 +106,14 @@ pub(crate) type ChaosValidator<P> = ManagedValidator<P, ChaosReporter<P>>;
 /// node whose state changes. A full-topology reset (`apply_partition`) would
 /// drop in-flight traffic between healthy quorum members, which is only
 /// repaired by the engines' 10s retry.
-struct Connectivity<P: PublicKey> {
+struct Connectivity<P: Array> {
     oracle: Oracle<P, deterministic::Context>,
     participants: Vec<P>,
     link: Link,
     disconnected: Vec<bool>,
 }
 
-impl<P: PublicKey> Connectivity<P> {
+impl<P: Array> Connectivity<P> {
     fn new(oracle: Oracle<P, deterministic::Context>, participants: Vec<P>, link: Link) -> Self {
         let disconnected = vec![false; participants.len()];
         Self {

@@ -39,7 +39,7 @@ pub(crate) struct ByzantineLeaderAtViewElector<S: Scheme<Sha256Digest>> {
 impl<S: Scheme<Sha256Digest>> ElectorConfig<S> for ByzantineLeaderAtView {
     type Elector = ByzantineLeaderAtViewElector<S>;
 
-    fn build(self, participants: &commonware_utils::ordered::Set<S::PublicKey>) -> Self::Elector {
+    fn build(self, participants: &commonware_utils::ordered::Set<S::Name>) -> Self::Elector {
         ByzantineLeaderAtViewElector {
             attack_view: self.attack_view,
             fallback: RoundRobin::<Sha256>::default().build(participants),

@@ -6,7 +6,7 @@
 
 use crate::{
     Context,
-    index::{Factory as IndexFactory, Unordered},
+    index::Factory as IndexFactory,
     journal::{authenticated, contiguous::Mutable},
     merkle::{self, Location},
     qmdb::{
@@ -95,7 +95,7 @@ where
             Config = <C as sync::Journal<F>>::Config,
         > + sync::Journal<F, Context = E, Op = Operation<F, U>>
         + 'static,
-    I: IndexFactory + IndexBuild<F> + Unordered<Value = Location<F>>,
+    I: IndexFactory + IndexBuild<F>,
     H: Hasher,
     U: Update,
     S: Strategy,
@@ -142,7 +142,7 @@ where
             Config = <C as sync::Journal<F>>::Config,
         > + sync::Journal<F, Context = E, Op = Operation<F, U>>
         + 'static,
-    I: IndexFactory + IndexBuild<F> + Unordered<Value = Location<F>>,
+    I: IndexFactory + IndexBuild<F>,
     H: Hasher,
     U: Update,
     S: Strategy,
@@ -173,6 +173,9 @@ where
 
     async fn persist_sync_result(mut self) -> Result<Self, qmdb::Error<F>> {
         self.log = self.log.persist_boundary().await?;
+
+        // Recording the boundary releases blobs, which the retained gauge counts.
+        self.update_metrics();
         Ok(self)
     }
 

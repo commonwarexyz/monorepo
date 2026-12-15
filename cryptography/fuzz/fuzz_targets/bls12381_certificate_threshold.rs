@@ -17,8 +17,8 @@ use commonware_cryptography::{
         },
     },
     certificate::{
-        AssemblyError, Attestation, ConstantProvider, Provider, Scheme as CertScheme, Scoped,
-        Signers, Subject, Verifier,
+        AssemblyError, Attestation, ConstantProvider, Provider, Roster as _, Scheme as CertScheme,
+        Scoped, Signers, Subject, UnboundedCodec, Verifier,
     },
     ed25519::{self, PrivateKey as Ed25519PrivateKey},
     impl_certificate_bls12381_threshold,
@@ -35,7 +35,7 @@ use std::{collections::BTreeSet, num::NonZeroU32, sync::Arc};
 const NAMESPACE: &[u8] = b"fuzz-bls12381-threshold-certificate";
 
 /// Subject type for the generated scheme. Borrows its message so it can be `Copy`
-/// (required by `verify_certificates_bisect`).
+/// (required by `verify_certificates`).
 #[derive(Clone, Copy, Debug)]
 pub struct TestSubject<'a> {
     message: &'a [u8],
@@ -60,16 +60,22 @@ fn subject(message: &[u8]) -> TestSubject<'_> {
 }
 
 /// A [`Provider`] that only implements a verify-only scope, exercising the
-/// default `scheme` (returns `None`).
+/// default `verifier` (returns `None`).
 #[derive(Clone)]
-struct DefaultAllProvider<S: CertScheme>(Arc<S>);
+struct DefaultAllProvider<S: CertScheme + UnboundedCodec>(Arc<S>);
 
-impl<S: CertScheme> Provider for DefaultAllProvider<S> {
+impl<S: CertScheme + UnboundedCodec> Provider for DefaultAllProvider<S> {
     type Scope = ();
-    type Scheme = S;
+    type Verifier = S;
 
     fn scoped(&self, _: ()) -> Option<Scoped<S>> {
         Some(Scoped::verifier(self.0.clone()))
+    }
+
+    fn certificate_codec_config_unbounded(
+        &self,
+    ) -> <<S as Verifier>::Certificate as commonware_codec::Read>::Cfg {
+        S::certificate_codec_config_unbounded()
     }
 }
 
@@ -148,8 +154,7 @@ where
         })
         .collect();
     let verifier = Scheme::verifier(NAMESPACE, participants.clone(), polynomial.clone());
-    let cert_verifier =
-        Scheme::<ed25519::PublicKey, V>::certificate_verifier(NAMESPACE, *polynomial.public());
+    let cert_verifier = CertificateVerifier::<V>::new(NAMESPACE, *polynomial.public());
     let quorum = N3f1::quorum(n) as usize;
     let n = n as usize;
 
@@ -301,25 +306,23 @@ where
                 }
             }
             Op::VerifyStoredCertificates => {
-                let Some(items) = NonEmpty::try_new(
-                    certs
-                        .iter()
-                        .map(|(message, certificate)| (subject(message), certificate)),
-                ) else {
+                if certs.is_empty() {
                     continue;
-                };
-                assert!(verifier.verify_certificates::<_, Sha256Digest, _>(
-                    &mut rng,
-                    items,
-                    &Sequential,
-                ));
+                }
+                let items: Vec<(TestSubject<'_>, &Certificate<V>)> = certs
+                    .iter()
+                    .map(|(message, certificate)| (subject(message), certificate))
+                    .collect();
+                let verified =
+                    verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &items, &Sequential);
+                assert_eq!(verified, vec![true; items.len()]);
             }
             Op::BisectStoredCertificates => {
                 // Empty input exercises the length-zero early return.
                 let none: Vec<(TestSubject<'_>, &Certificate<V>)> = Vec::new();
                 assert!(
                     verifier
-                        .verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &none, &Sequential)
+                        .verify_certificates::<_, Sha256Digest>(&mut rng, &none, &Sequential)
                         .is_empty()
                 );
 
@@ -331,11 +334,8 @@ where
                     .map(|(message, certificate)| (subject(message), certificate))
                     .collect();
                 items.push((subject(b"corrupt"), &bad));
-                let verified = verifier.verify_certificates_bisect::<_, Sha256Digest>(
-                    &mut rng,
-                    &items,
-                    &Sequential,
-                );
+                let verified =
+                    verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &items, &Sequential);
                 assert_eq!(verified.len(), certs.len() + 1);
                 assert!(verified[..certs.len()].iter().all(|&v| v));
                 assert!(!verified[certs.len()]);
@@ -373,14 +373,14 @@ where
 
                 // `Provider` implementations: `ConstantProvider` exposes a full
                 // signing scheme, while `DefaultAllProvider` serves a verify-only
-                // scope so the default `scheme` returns `None`.
+                // scope so the default `verifier` returns `None`.
                 let constant =
                     ConstantProvider::<Scheme<ed25519::PublicKey, V>>::new(verifier.clone());
                 assert!(constant.scoped(()).is_some());
-                assert!(constant.scheme(()).is_some());
+                assert!(constant.verifier(()).is_some());
                 let default_all = DefaultAllProvider(Arc::new(verifier.clone()));
                 assert!(default_all.scoped(()).is_some());
-                assert!(default_all.scheme(()).is_none());
+                assert!(default_all.verifier(()).is_none());
             }
         }
     }

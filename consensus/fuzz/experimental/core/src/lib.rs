@@ -53,8 +53,8 @@ use commonware_consensus::{
     types::{Delta, Epoch, TermLength, View, ViewDelta},
 };
 use commonware_cryptography::{
-    Digest, PublicKey as CryptoPublicKey, Sha256,
-    certificate::{Scheme as CertificateScheme, Verifier},
+    Digest, Sha256,
+    certificate::{Roster, Scheme as CertificateScheme, ScopeCfg, Verifier},
     sha256::Digest as Sha256Digest,
 };
 use commonware_p2p::simulated::{Config as NetworkConfig, Link, Network, Oracle};
@@ -68,7 +68,7 @@ use commonware_storage::journal::{
     segmented::variable::{Config as JConfig, Journal, Recovery},
 };
 use commonware_utils::{
-    FuzzRng, NZDuration, NZU16, NZU32, NZUsize, NonZeroDuration, channel::mpsc, probability,
+    Array, FuzzRng, NZDuration, NZU16, NZU32, NZUsize, NonZeroDuration, channel::mpsc, probability,
 };
 #[cfg(any(feature = "mocks", test))]
 pub use simplex::{
@@ -222,10 +222,7 @@ pub fn degraded_link() -> Link {
     }
 }
 
-async fn setup_degraded_network<P: CryptoPublicKey, E: Clock>(
-    oracle: &mut Oracle<P, E>,
-    participants: &[P],
-) {
+async fn setup_degraded_network<P: Array, E: Clock>(oracle: &mut Oracle<P, E>, participants: &[P]) {
     let Some(victim) = participants.last() else {
         return;
     };
@@ -745,7 +742,7 @@ impl FuzzInput {
     }
 }
 
-pub type PublicKeyOf<P> = <<P as simplex::Simplex>::Scheme as Verifier>::PublicKey;
+pub type PublicKeyOf<P> = <<P as simplex::Simplex>::Scheme as Roster>::Name;
 pub type CertCfgOf<P> =
     <<<P as simplex::Simplex>::Scheme as Verifier>::Certificate as commonware_codec::Read>::Cfg;
 
@@ -891,16 +888,16 @@ pub fn start_disrupter_with_epoch<P: simplex::Simplex>(
     required_containers: u64,
     epoch: Epoch,
     vote_network: (
-        impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+        impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
     ),
     certificate_network: (
-        impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+        impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
     ),
     resolver_network: (
-        impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+        impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
     ),
 ) {
     start_disrupter_with_epoch_and_relay::<P>(
@@ -924,16 +921,16 @@ pub fn start_disrupter_with_epoch_and_relay<P: simplex::Simplex>(
     required_containers: u64,
     epoch: Epoch,
     vote_network: (
-        impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+        impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
     ),
     certificate_network: (
-        impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+        impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
     ),
     resolver_network: (
-        impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+        impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
     ),
     block_relay: Option<Arc<block_relay::Relay<PublicKeyOf<P>>>>,
 ) {
@@ -960,16 +957,16 @@ pub(crate) fn start_disrupter_with_epoch_relay_and_tag<P: simplex::Simplex>(
     required_containers: u64,
     epoch: Epoch,
     vote_network: (
-        impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+        impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
     ),
     certificate_network: (
-        impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+        impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
     ),
     resolver_network: (
-        impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+        impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
     ),
     block_relay: Option<Arc<block_relay::Relay<PublicKeyOf<P>>>>,
     block_relay_tag: Option<u64>,
@@ -1310,12 +1307,12 @@ pub fn build_validator<
 where
     P: simplex::Simplex,
     EC: ElectorConfig<P::Scheme>,
-    PendingSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    PendingReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    RecoveredSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    RecoveredReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    ResolverSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    ResolverReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    PendingSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
     let partition = validator.to_string();
     build_validator_with_reporter::<P, EC, _, _, _, _, _, _, _>(
@@ -1425,19 +1422,16 @@ where
             Context = SimplexContext<Sha256Digest, PublicKeyOf<P>>,
             Digest = Sha256Digest,
         >,
-    Relay: ConsensusRelay<
-            Digest = Sha256Digest,
-            PublicKey = PublicKeyOf<P>,
-            Plan = Plan<PublicKeyOf<P>>,
-        >,
+    Relay:
+        ConsensusRelay<Digest = Sha256Digest, Name = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>,
     R: Reporter<Activity = Activity<P::Scheme, Sha256Digest>>,
-    B: commonware_p2p::Blocker<PublicKey = PublicKeyOf<P>>,
-    PendingSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    PendingReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    RecoveredSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    RecoveredReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    ResolverSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    ResolverReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    B: commonware_p2p::Blocker<Name = PublicKeyOf<P>>,
+    PendingSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
     start_validator_engine_with_settings::<P, EC, _, _, _, _, _, _, _, _, _, _>(
         context,
@@ -1503,19 +1497,16 @@ where
             Context = SimplexContext<Sha256Digest, PublicKeyOf<P>>,
             Digest = Sha256Digest,
         >,
-    Relay: ConsensusRelay<
-            Digest = Sha256Digest,
-            PublicKey = PublicKeyOf<P>,
-            Plan = Plan<PublicKeyOf<P>>,
-        >,
+    Relay:
+        ConsensusRelay<Digest = Sha256Digest, Name = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>,
     R: Reporter<Activity = Activity<P::Scheme, Sha256Digest>>,
-    B: commonware_p2p::Blocker<PublicKey = PublicKeyOf<P>>,
-    PendingSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    PendingReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    RecoveredSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    RecoveredReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    ResolverSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    ResolverReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    B: commonware_p2p::Blocker<Name = PublicKeyOf<P>>,
+    PendingSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
     let (vote_sender, vote_receiver) = pending;
     let (certificate_sender, certificate_receiver) = recovered;
@@ -1532,9 +1523,9 @@ where
         mailbox_size,
         epoch: Epoch::new(EPOCH),
         floor: Floor::Genesis(application::genesis::<Sha256>(Epoch::new(EPOCH))),
-        leader_timeout,
+        leader_timeout: NonZeroDuration::new_panic(leader_timeout),
         certification_timeout,
-        timeout_retry: settings.timeout_retry,
+        timeout_retry: NonZeroDuration::new_panic(settings.timeout_retry),
         fetch_timeout: settings.fetch_timeout,
         fetch_retry_delay: settings.fetch_retry_delay,
         view_retention: settings.view_retention,
@@ -1638,7 +1629,7 @@ pub async fn journaled_votes_with_digest<S, D>(
     read: u64,
 ) -> JournaledVotes<D>
 where
-    S: CertificateScheme,
+    S: CertificateScheme<Certificate: commonware_codec::Read<Cfg: ScopeCfg<Epoch>>>,
     D: Digest,
 {
     let context = context.with_attribute("read", read);
@@ -1692,7 +1683,7 @@ async fn open_voter_journal<S, D>(
     partition: &str,
 ) -> Recovery<deterministic::Context, Artifact<S, D>>
 where
-    S: CertificateScheme,
+    S: CertificateScheme<Certificate: commonware_codec::Read<Cfg: ScopeCfg<Epoch>>>,
     D: Digest,
 {
     let mut passes = 0;
@@ -1973,12 +1964,12 @@ where
     P: simplex::Simplex,
     EC: ElectorConfig<P::Scheme>,
     R: HarnessReporter<P, EC, application::Mailbox<Sha256Digest, PublicKeyOf<P>>>,
-    PendingSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    PendingReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    RecoveredSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    RecoveredReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    ResolverSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    ResolverReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    PendingSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
     let reporter = match existing {
         Some(reporter) => reporter,
@@ -2077,12 +2068,12 @@ pub fn spawn_filtered_honest_validator<
 where
     P: simplex::Simplex,
     EC: ElectorConfig<P::Scheme>,
-    PendingSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    PendingReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    RecoveredSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    RecoveredReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    ResolverSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    ResolverReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    PendingSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
     spawn_filtered_validator_with_reporter::<
         P,
@@ -2153,12 +2144,12 @@ where
     P: simplex::Simplex,
     EC: ElectorConfig<P::Scheme>,
     R: HarnessReporter<P, EC, block_relay::Mailbox<PublicKeyOf<P>>>,
-    PendingSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    PendingReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    RecoveredSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    RecoveredReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    ResolverSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    ResolverReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    PendingSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
     spawn_filtered_validator_with_settings_in::<P, EC, R, _, _, _, _, _, _>(
         partition,
@@ -2221,12 +2212,12 @@ where
     P: simplex::Simplex,
     EC: ElectorConfig<P::Scheme>,
     R: HarnessReporter<P, EC, block_relay::Mailbox<PublicKeyOf<P>>>,
-    PendingSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    PendingReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    RecoveredSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    RecoveredReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    ResolverSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    ResolverReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    PendingSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
     let reporter_cfg = reporter::Config {
         participants: participants.try_into().expect("public keys are unique"),
@@ -2309,12 +2300,12 @@ where
     P: simplex::Simplex,
     EC: ElectorConfig<P::Scheme>,
     R: HarnessReporter<P, EC, block_relay::Mailbox<PublicKeyOf<P>>>,
-    PendingSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    PendingReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    RecoveredSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    RecoveredReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    ResolverSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    ResolverReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    PendingSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
     let partition = validator.to_string();
     spawn_filtered_validator_with_reporter_in::<P, EC, R, _, _, _, _, _, _>(
@@ -2639,16 +2630,16 @@ pub trait TwinsBackend<P: simplex::Simplex> {
         idx: usize,
         topology: &TwinsTopology<P, Self::Case>,
         vote: (
-            impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-            impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+            impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+            impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
         ),
         certificate: (
-            impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-            impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+            impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+            impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
         ),
         resolver: (
-            impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-            impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+            impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+            impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
         ),
     );
 
@@ -2682,16 +2673,16 @@ pub trait TwinsBackend<P: simplex::Simplex> {
         _idx: usize,
         _topology: &TwinsTopology<P, Self::Case>,
         _vote: (
-            impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-            impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+            impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+            impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
         ),
         _certificate: (
-            impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-            impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+            impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+            impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
         ),
         _resolver: (
-            impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-            impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+            impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+            impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
         ),
     ) {
         panic!("backend secondary hook called while configured for a Disrupter");

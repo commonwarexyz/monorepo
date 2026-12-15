@@ -35,7 +35,7 @@ use std::{
     cell::RefCell,
     marker::PhantomData,
     mem,
-    num::NonZeroU64,
+    num::{NonZeroU32, NonZeroU64},
     ptr,
     rc::Rc,
     sync::{Arc, Weak},
@@ -127,8 +127,8 @@ impl Local {
     /// run queue's owner is taken.
     pub fn new(
         parker: &Parker,
-        ring_size: u32,
-        storage_depth: usize,
+        ring_size: NonZeroU32,
+        storage_depth: NonZeroU32,
         seat: Option<(u32, Arc<Pool>, NonZeroU64)>,
     ) -> std::io::Result<Self> {
         let (mailbox, timers) = match &seat {
@@ -329,8 +329,13 @@ impl Local {
     }
 
     /// Detach observation without running callbacks under the local borrow.
+    /// Once cleanup has taken the driver, closing has already detached every
+    /// observer, so this does nothing. A subscriber to a warning of the
+    /// driver's destruction can still release an operation of this worker then.
     fn orphan(&mut self, id: WaiterId) {
-        self.driver.as_mut().unwrap().orphan(id, &mut self.deferred);
+        if let Some(driver) = &mut self.driver {
+            driver.orphan(id, &mut self.deferred);
+        }
     }
 
     /// Requests the driver still tracks, including queued ones, for the

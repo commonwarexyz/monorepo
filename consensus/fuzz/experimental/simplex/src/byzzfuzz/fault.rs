@@ -3,7 +3,7 @@
 use crate::byzzfuzz::{intercept::InterceptChannel, scope::MessageScope};
 use commonware_consensus::types::View;
 use commonware_consensus_fuzz_core::utils::SetPartition;
-use commonware_cryptography::PublicKey;
+use commonware_utils::Array;
 
 /// What a matching process fault does after the message-scope filter selects
 /// a byzantine outbound message.
@@ -30,7 +30,7 @@ impl ProcessAction {
 /// forwarder drops the original to those receivers only after the intercept is
 /// enqueued successfully; the injector then executes `action`.
 #[derive(Clone, Debug)]
-pub struct ProcessFault<P: PublicKey> {
+pub struct ProcessFault<P: Array> {
     pub view: u64,
     pub receivers: Vec<P>,
     pub action: ProcessAction,

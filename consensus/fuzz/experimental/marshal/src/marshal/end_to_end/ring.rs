@@ -661,7 +661,7 @@ where
     A::Block: RingBlock<Context = A::Context>,
     A::Context: Viewable + Clone + Send + Sync,
 {
-    type SigningScheme = A::SigningScheme;
+    type Verifier = A::Verifier;
     type Context = A::Context;
     type Block = A::Block;
     type Input = ();
@@ -1032,7 +1032,7 @@ where
     A::Block: RingBlock<Context = A::Context>,
     A::Context: Viewable + Clone + Send + Sync,
 {
-    type SigningScheme = A::SigningScheme;
+    type Verifier = A::Verifier;
     type Context = A::Context;
     type Block = A::Block;
     type Input = ();
@@ -1235,7 +1235,7 @@ type CodingPrimaryApp<P> =
 pub(crate) trait CodingApplication<P: Simplex>:
     Application<
         deterministic::Context,
-        SigningScheme = SchemeOf<P>,
+        Verifier = SchemeOf<P>,
         Context = CodingCtx<P>,
         Block = CodingB<P>,
         Input = (),
@@ -1246,7 +1246,7 @@ pub(crate) trait CodingApplication<P: Simplex>:
 impl<P: Simplex, A> CodingApplication<P> for A where
     A: Application<
             deterministic::Context,
-            SigningScheme = SchemeOf<P>,
+            Verifier = SchemeOf<P>,
             Context = CodingCtx<P>,
             Block = CodingB<P>,
             Input = (),

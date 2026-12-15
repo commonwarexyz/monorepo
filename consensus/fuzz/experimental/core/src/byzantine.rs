@@ -25,12 +25,12 @@
 //! default, so a fuzz run keeps nothing.
 
 use commonware_actor::{Feedback, Unreliable};
-use commonware_cryptography::PublicKey;
 use commonware_p2p::{
     CheckedSender, LimitedSender, Recipients,
     simulated::{SplitForwarder, SplitOrigin},
 };
 use commonware_runtime::{IoBuf, IoBufs};
+use commonware_utils::Array;
 use std::{cell::RefCell, collections::BTreeMap, time::SystemTime};
 
 thread_local! {
@@ -159,7 +159,7 @@ impl<S> Counting<S> {
 }
 
 impl<S: LimitedSender> LimitedSender for Counting<S> {
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
     type Checked<'a>
         = CountingChecked<S::Checked<'a>>
     where
@@ -167,7 +167,7 @@ impl<S: LimitedSender> LimitedSender for Counting<S> {
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         let actor = self.actor;
         self.inner
@@ -182,9 +182,9 @@ pub struct CountingChecked<C> {
 }
 
 impl<C: CheckedSender> CheckedSender for CountingChecked<C> {
-    type PublicKey = C::PublicKey;
+    type Name = C::Name;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         self.inner.recipients()
     }
 
@@ -204,7 +204,7 @@ impl<C: CheckedSender> CheckedSender for CountingChecked<C> {
 /// A scripted round may give the secondary an empty set, or one holding only
 /// the twin itself. Such a message is accepted by the network but reaches no
 /// one, so it is not counted.
-pub fn twin_secondary<K: PublicKey, F: SplitForwarder<K>>(
+pub fn twin_secondary<K: Array, F: SplitForwarder<K>>(
     forwarder: F,
     twin: K,
 ) -> impl SplitForwarder<K> {
@@ -221,7 +221,7 @@ pub fn twin_secondary<K: PublicKey, F: SplitForwarder<K>>(
     }
 }
 
-fn reaches_other<K: PublicKey>(recipients: &Recipients<K>, twin: &K) -> bool {
+fn reaches_other<K: Array>(recipients: &Recipients<K>, twin: &K) -> bool {
     match recipients {
         Recipients::All => true,
         Recipients::Some(peers) => peers.iter().any(|peer| peer != twin),

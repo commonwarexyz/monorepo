@@ -31,10 +31,9 @@
 
 use crate::{clog, fault_log, progress::Watch};
 use arbitrary::{Arbitrary, Unstructured};
-use commonware_cryptography::PublicKey;
 use commonware_p2p::simulated::{Link, Oracle};
 use commonware_runtime::{Clock, Handle, Spawner, Supervisor as _, deterministic};
-use commonware_utils::{FuzzRng, Probability};
+use commonware_utils::{Array, FuzzRng, Probability};
 use rand::RngExt as _;
 use std::{
     any::Any, cell::RefCell, collections::BTreeSet, fmt, future::Future, ops::RangeInclusive,
@@ -412,14 +411,14 @@ fn record(event: Event, touched: &[(usize, usize)]) {
 /// the pair hold ([`clog::attach_pairs`]) that the receivers the builder
 /// registers next join. Call it once per network, before registration. With no
 /// armed plan, or another kind, it does nothing.
-pub fn attach<P: PublicKey>() {
+pub fn attach<P: Array>() {
     if armed().is_some_and(|plan| plan.kind == GrayKind::Hold) {
         HOLD.set(Some(Box::new(clog::attach_pairs::<P>())));
     }
 }
 
 /// The links and the hold the controller changes.
-struct Links<P: PublicKey> {
+struct Links<P: Array> {
     plan: GrayFailurePlan,
     oracle: Oracle<P, deterministic::Context>,
     participants: Vec<P>,
@@ -427,7 +426,7 @@ struct Links<P: PublicKey> {
     hold: Option<clog::PairHold<P>>,
 }
 
-impl<P: PublicKey> Clone for Links<P> {
+impl<P: Array> Clone for Links<P> {
     fn clone(&self) -> Self {
         Self {
             plan: self.plan,
@@ -439,7 +438,7 @@ impl<P: PublicKey> Clone for Links<P> {
     }
 }
 
-impl<P: PublicKey> Links<P> {
+impl<P: Array> Links<P> {
     async fn set(&self, pairs: &[(usize, usize)], link: &Link) {
         for &(sender, receiver) in pairs {
             let (sender, receiver) = (
@@ -522,12 +521,12 @@ impl<P: PublicKey> Links<P> {
 pub type Reached = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Applies the armed plan of a run to its network (see the module docs).
-pub struct GrayController<P: PublicKey> {
+pub struct GrayController<P: Array> {
     links: Links<P>,
     task: Option<Handle<()>>,
 }
 
-impl<P: PublicKey> GrayController<P> {
+impl<P: Array> GrayController<P> {
     /// Starts the armed plan on the network of `oracle`, whose participants are
     /// `participants` in index order and whose loss-free link is `base`. Call
     /// it once the network is up and before the engines start. A

@@ -26,7 +26,6 @@ use commonware_runtime::{
     signal::Signal,
     telemetry::metrics::{Metric, Registered},
 };
-use governor::clock::{Clock as GovernorClock, ReasonablyRealtime};
 use rand::{TryCryptoRng, TryRng};
 use std::{cell::Cell, future::Future, ops::RangeInclusive, sync::Arc, time::SystemTime};
 
@@ -155,16 +154,6 @@ impl<E: Clock> Clock for YieldingSyncContext<E> {
         self.inner.sleep_until(deadline)
     }
 }
-
-impl<E: Clock> GovernorClock for YieldingSyncContext<E> {
-    type Instant = SystemTime;
-
-    fn now(&self) -> Self::Instant {
-        self.current()
-    }
-}
-
-impl<E: Clock> ReasonablyRealtime for YieldingSyncContext<E> {}
 
 impl<E: Metrics> Metrics for YieldingSyncContext<E> {
     fn register<N: Into<String>, H: Into<String>, M: Metric>(

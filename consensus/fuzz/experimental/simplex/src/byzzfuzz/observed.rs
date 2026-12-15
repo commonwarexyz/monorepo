@@ -12,8 +12,8 @@ use commonware_consensus::{
     Viewable,
     simplex::types::{Certificate, Proposal, Vote},
 };
-use commonware_cryptography::{PublicKey, sha256::Digest as Sha256Digest};
-use commonware_utils::sync::Mutex;
+use commonware_cryptography::sha256::Digest as Sha256Digest;
+use commonware_utils::{Array, sync::Mutex};
 use rand::RngExt as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -52,8 +52,8 @@ impl ObservedState {
 
     pub fn observe_vote<S, P>(&self, v: &Vote<S, Sha256Digest>)
     where
-        S: commonware_consensus::simplex::scheme::Scheme<Sha256Digest, PublicKey = P>,
-        P: PublicKey,
+        S: commonware_consensus::simplex::scheme::Scheme<Sha256Digest, Name = P>,
+        P: Array,
     {
         match v {
             Vote::Notarize(n) => {
@@ -86,8 +86,8 @@ impl ObservedState {
 
     pub fn observe_certificate<S, P>(&self, c: &Certificate<S, Sha256Digest>)
     where
-        S: commonware_consensus::simplex::scheme::Scheme<Sha256Digest, PublicKey = P>,
-        P: PublicKey,
+        S: commonware_consensus::simplex::scheme::Scheme<Sha256Digest, Name = P>,
+        P: Array,
     {
         let view = c.view().get();
         match c {

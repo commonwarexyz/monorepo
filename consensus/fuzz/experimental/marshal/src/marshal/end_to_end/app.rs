@@ -527,7 +527,7 @@ where
     S: Scheme,
     B: BuildableBlock<Context = C>,
 {
-    type SigningScheme = S;
+    type Verifier = S;
     type Context = C;
     type Block = B;
     type Input = ();
@@ -892,7 +892,7 @@ where
     S: Scheme,
     B: BuildableBlock<Context = C>,
 {
-    type SigningScheme = S;
+    type Verifier = S;
     type Context = C;
     type Block = B;
     type Input = ();
@@ -1048,7 +1048,7 @@ where
     S: Scheme,
     B: BuildableBlock<Context = C>,
 {
-    type SigningScheme = S;
+    type Verifier = S;
     type Context = C;
     type Block = B;
     type Input = ();

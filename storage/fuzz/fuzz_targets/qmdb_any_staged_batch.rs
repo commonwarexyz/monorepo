@@ -138,7 +138,7 @@ macro_rules! staged_scenario {
                     None => None,
                 };
                 let new_batch = || match &parent {
-                    Some(parent) => parent.new_batch::<Sha256>(),
+                    Some(parent) => parent.new_batch(),
                     None => db.new_batch(),
                 };
 

@@ -981,7 +981,7 @@ pub fn check_certificate_leader_derivation<E, S, L>(
         return;
     };
     let elector = elector.build(&first.participants);
-    let mut derived: BTreeMap<u64, (S::PublicKey, &'static str)> = BTreeMap::new();
+    let mut derived: BTreeMap<u64, (S::Name, &'static str)> = BTreeMap::new();
     for reporter in reporters {
         let mut derive = |round: Round, certificate: &_, kind: &'static str, target: u64| {
             let next = Round::new(round.epoch(), View::new(target));
@@ -1089,7 +1089,7 @@ where
 /// order (view, then notarize, nullify, finalize), panics with `Invariant violation: validator
 /// {me:?} reported its own {kind} vote in view {v} before it was durable (journal floor {f})`.
 pub fn check_reported_votes_durable<E, S, L>(
-    me: &S::PublicKey,
+    me: &S::Name,
     reporter: &Reporter<E, S, L, Sha256Digest>,
     journaled: &JournaledVotes,
 ) where
@@ -1363,7 +1363,7 @@ where
         .filter(|(owner, _)| !byzantine.contains(owner))
         .all(|(owner, reporter)| {
             let mut heard = HashSet::new();
-            let mut hear = |signers: &HashSet<S::PublicKey>| {
+            let mut hear = |signers: &HashSet<S::Name>| {
                 heard.extend(
                     signers
                         .iter()
@@ -1867,7 +1867,7 @@ fn check_vote_invariants_with_byzantine<E, S, L>(
     // protocol's "Embedded VRF" documentation additionally requires every
     // certificate type for a view to yield the same seed, which selects the
     // following view's leader.
-    let mut leaders: HashMap<u64, S::PublicKey> = HashMap::new();
+    let mut leaders: HashMap<u64, S::Name> = HashMap::new();
     let mut leader_conflicts: BTreeMap<u64, BTreeSet<Vec<u8>>> = BTreeMap::new();
     for reporter in reporters {
         let observed = reporter.leaders.lock();
@@ -1919,7 +1919,7 @@ fn check_vote_invariants_with_byzantine<E, S, L>(
     // term boundary may rotate it. Views are grouped with the same
     // independent term arithmetic as the coverage checks. Leader records are
     // keyed by `View`, so this is sound only for the single-epoch harnesses.
-    let mut term_leaders: BTreeMap<u64, (u64, S::PublicKey)> = BTreeMap::new();
+    let mut term_leaders: BTreeMap<u64, (u64, S::Name)> = BTreeMap::new();
     for (&view, leader) in &leaders {
         if view == 0 {
             continue;
@@ -2055,10 +2055,10 @@ fn check_vote_invariants_with_byzantine<E, S, L>(
     // so a correct signer can never produce a vote for view 0 and no quorum
     // certificate of any kind can exist there. Byzantine signers can sign
     // anything, so their view-0 votes are ignored. Checked inline below.
-    let mut seen_nullify: HashMap<u64, HashSet<S::PublicKey>> = HashMap::new();
-    let mut seen_finalize: HashMap<u64, HashSet<S::PublicKey>> = HashMap::new();
-    let mut seen_notarize_payload: HashMap<(u64, S::PublicKey), Sha256Digest> = HashMap::new();
-    let mut seen_finalize_payload: HashMap<(u64, S::PublicKey), Sha256Digest> = HashMap::new();
+    let mut seen_nullify: HashMap<u64, HashSet<S::Name>> = HashMap::new();
+    let mut seen_finalize: HashMap<u64, HashSet<S::Name>> = HashMap::new();
+    let mut seen_notarize_payload: HashMap<(u64, S::Name), Sha256Digest> = HashMap::new();
+    let mut seen_finalize_payload: HashMap<(u64, S::Name), Sha256Digest> = HashMap::new();
     let mut notarize_conflicts: BTreeMap<(u64, Vec<u8>), BTreeSet<Sha256Digest>> = BTreeMap::new();
     let mut finalize_conflicts: BTreeMap<(u64, Vec<u8>), BTreeSet<Sha256Digest>> = BTreeMap::new();
     let mut correct_vote_views: BTreeSet<(u64, Vec<u8>)> = BTreeSet::new();
@@ -2069,7 +2069,7 @@ fn check_vote_invariants_with_byzantine<E, S, L>(
     let mut nullification_cert_views: BTreeSet<u64> = BTreeSet::new();
     let mut finalization_cert_payloads: BTreeMap<u64, BTreeSet<Sha256Digest>> = BTreeMap::new();
     for reporter in reporters {
-        let correct = |pk: &S::PublicKey| {
+        let correct = |pk: &S::Name| {
             reporter
                 .participants
                 .index(pk)
@@ -2503,7 +2503,7 @@ fn check_vote_invariants_with_byzantine<E, S, L>(
     // observable premise: its proposal is the leader's first notarize vote,
     // and its equivocation handling prevents a correct leader from supplying
     // multiple proposal payloads.
-    let leader_is_correct = |leader: &S::PublicKey| {
+    let leader_is_correct = |leader: &S::Name| {
         reporters.first().is_some_and(|reporter| {
             reporter
                 .participants
@@ -4356,7 +4356,9 @@ mod tests {
     };
     use commonware_parallel::Sequential;
     use commonware_runtime::{Runner as _, deterministic};
-    use commonware_utils::{NZU32, TestRng, non_empty, ordered::Set, sequence::U64, test_rng};
+    use commonware_utils::{
+        NZDuration, NZU32, TestRng, non_empty, ordered::Set, sequence::U64, test_rng,
+    };
     use std::time::Duration;
 
     const N: u32 = 4;
@@ -4968,7 +4970,11 @@ mod tests {
     /// Stable-term elector configured like an engine started with
     /// `optimistic_views`; reporters and the reference elector share it.
     fn term_elector(term_length: TermLength, optimistic_views: ViewDelta) -> RoundRobin {
-        RoundRobin::default().with_term(term_length, Duration::from_secs(10), optimistic_views)
+        RoundRobin::default().with_term(
+            term_length,
+            NZDuration!(Duration::from_secs(10)),
+            optimistic_views,
+        )
     }
 
     /// Summary reporter whose elector carries the checked term length and the
@@ -5107,7 +5113,7 @@ mod tests {
             &HashSet::new(),
             RoundRobin::default().with_term(
                 term_length,
-                Duration::from_secs(10),
+                NZDuration!(Duration::from_secs(10)),
                 ViewDelta::zero(),
             ),
             Epoch::new(0),
@@ -5134,7 +5140,7 @@ mod tests {
             &HashSet::new(),
             RoundRobin::default().with_term(
                 term_length,
-                Duration::from_secs(10),
+                NZDuration!(Duration::from_secs(10)),
                 ViewDelta::zero(),
             ),
             Epoch::new(0),
@@ -5164,7 +5170,7 @@ mod tests {
             &HashSet::new(),
             RoundRobin::default().with_term(
                 term_length,
-                Duration::from_secs(10),
+                NZDuration!(Duration::from_secs(10)),
                 ViewDelta::zero(),
             ),
             Epoch::new(0),
@@ -5197,7 +5203,7 @@ mod tests {
             &HashSet::new(),
             RoundRobin::default().with_term(
                 term_length,
-                Duration::from_secs(10),
+                NZDuration!(Duration::from_secs(10)),
                 ViewDelta::zero(),
             ),
             Epoch::new(0),
@@ -5238,7 +5244,7 @@ mod tests {
             &HashSet::new(),
             RoundRobin::default().with_term(
                 term_length,
-                Duration::from_secs(10),
+                NZDuration!(Duration::from_secs(10)),
                 ViewDelta::zero(),
             ),
             Epoch::new(0),
@@ -5265,7 +5271,7 @@ mod tests {
             &HashSet::new(),
             RoundRobin::default().with_term(
                 term_length,
-                Duration::from_secs(10),
+                NZDuration!(Duration::from_secs(10)),
                 ViewDelta::zero(),
             ),
             Epoch::new(0),
@@ -5296,7 +5302,7 @@ mod tests {
             &HashSet::new(),
             RoundRobin::default().with_term(
                 term_length,
-                Duration::from_secs(10),
+                NZDuration!(Duration::from_secs(10)),
                 ViewDelta::zero(),
             ),
             Epoch::new(0),
@@ -5321,7 +5327,7 @@ mod tests {
             &HashSet::new(),
             RoundRobin::default().with_term(
                 term_length,
-                Duration::from_secs(10),
+                NZDuration!(Duration::from_secs(10)),
                 ViewDelta::zero(),
             ),
             Epoch::new(0),
@@ -5347,7 +5353,7 @@ mod tests {
             &HashSet::new(),
             RoundRobin::default().with_term(
                 term_length,
-                Duration::from_secs(10),
+                NZDuration!(Duration::from_secs(10)),
                 ViewDelta::zero(),
             ),
             Epoch::new(0),
@@ -5373,7 +5379,7 @@ mod tests {
             &HashSet::new(),
             RoundRobin::default().with_term(
                 term_length,
-                Duration::from_secs(10),
+                NZDuration!(Duration::from_secs(10)),
                 ViewDelta::zero(),
             ),
             Epoch::new(0),
@@ -5403,7 +5409,7 @@ mod tests {
             0,
             RoundRobin::default().with_term(
                 term_length,
-                Duration::from_secs(10),
+                NZDuration!(Duration::from_secs(10)),
                 ViewDelta::zero(),
             ),
             Epoch::new(0),
@@ -5444,7 +5450,7 @@ mod tests {
             &HashSet::new(),
             RoundRobin::default().with_term(
                 term_length,
-                Duration::from_secs(10),
+                NZDuration!(Duration::from_secs(10)),
                 ViewDelta::zero(),
             ),
             Epoch::new(0),
@@ -5828,7 +5834,7 @@ mod tests {
     /// genesis-started history [`vote_reporter`] models.
     fn vote_recorder<S: Scheme<Sha256Digest>>(
         observer: usize,
-        participants: &[S::PublicKey],
+        participants: &[S::Name],
         schemes: &[S],
     ) -> RecordingReporter<TestRng, S, RoundRobin, Sha256Digest> {
         let recorder = RecordingReporter::new(
@@ -8553,7 +8559,7 @@ mod tests {
         check_certificate_leader_derivation(
             RoundRobin::default().with_term(
                 term_length,
-                Duration::from_secs(10),
+                NZDuration!(Duration::from_secs(10)),
                 ViewDelta::zero(),
             ),
             term_length,

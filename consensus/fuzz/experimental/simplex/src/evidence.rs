@@ -456,8 +456,8 @@ struct Equivocator<S, R> {
 
 impl<S, R> Equivocator<S, R>
 where
-    S: LimitedSender<PublicKey = PublicKey>,
-    R: Receiver<PublicKey = PublicKey>,
+    S: LimitedSender<Name = PublicKey>,
+    R: Receiver<Name = PublicKey>,
 {
     /// The first vote of a `kind` pair, if `heard` is the honest vote the kind waits
     /// for.
@@ -733,13 +733,13 @@ impl<R, G> fmt::Debug for Tap<R, G> {
 
 impl<R, G> Receiver for Tap<R, G>
 where
-    R: Receiver<PublicKey = PublicKey>,
+    R: Receiver<Name = PublicKey>,
     G: FnMut() -> u64 + Send + 'static,
 {
     type Error = R::Error;
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
 
-    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::Name>, Self::Error> {
         let (sender, message) = self.inner.recv().await?;
         if sender == self.equivocator {
             let gauge = (self.gauge)();
@@ -827,13 +827,13 @@ impl<R: Reporter<Activity = Exported>> Reporter for Planted<R> {
 #[derive(Clone)]
 struct Blocking<B: Blocker> {
     inner: B,
-    swallowed: Option<B::PublicKey>,
+    swallowed: Option<B::Name>,
 }
 
 impl<B: Blocker> Blocker for Blocking<B> {
-    type PublicKey = B::PublicKey;
+    type Name = B::Name;
 
-    fn block(&mut self, peer: Self::PublicKey) -> Feedback {
+    fn block(&mut self, peer: Self::Name) -> Feedback {
         if self.swallowed.as_ref() == Some(&peer) {
             return Feedback::Ok;
         }
@@ -844,7 +844,7 @@ impl<B: Blocker> Blocker for Blocking<B> {
         self.inner.block(peer)
     }
 
-    fn blocked(&mut self) -> BlockedSubscription<Self::PublicKey> {
+    fn blocked(&mut self) -> BlockedSubscription<Self::Name> {
         self.inner.blocked()
     }
 }

@@ -40,14 +40,14 @@ use commonware_consensus_fuzz_core::{
     spawn_filtered_validator_with_settings_in, spawn_network_fault_scheduler, state_bounds,
     utils::{Action, Partition, apply_partition, link_peers},
 };
-use commonware_cryptography::{PublicKey, sha256::Digest as Sha256Digest};
+use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_macros::select;
 use commonware_p2p::{CheckedSender, LimitedSender, Recipients, simulated::Oracle};
 use commonware_runtime::{
     Clock, IoBuf, IoBufs, Metrics as _, Runner as _, Spawner as _, Supervisor as _, deterministic,
 };
 use commonware_utils::{
-    NonZeroDuration,
+    Array, NonZeroDuration,
     sync::{Mutex, Once},
 };
 use futures::future::join_all;
@@ -86,7 +86,11 @@ pub(crate) fn plan_elector(
     if term_length.get() == 1 {
         rotation
     } else {
-        rotation.with_term(term_length, TERM_STALL_TIMEOUT, lookahead)
+        rotation.with_term(
+            term_length,
+            NonZeroDuration::new_panic(TERM_STALL_TIMEOUT),
+            lookahead,
+        )
     }
 }
 
@@ -206,12 +210,12 @@ where
     P: Simplex,
     EC: ElectorConfig<P::Scheme>,
     R: HarnessReporter<P, EC, block_relay::Mailbox<PublicKeyOf<P>>>,
-    VS: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    VR: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    CS: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    CR: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    XS: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    XR: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    VS: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    VR: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    CS: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    CR: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    XS: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    XR: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
     let handed = settings(&spec.knobs, spec.replay_buffer);
     let values = EngineValues {
@@ -297,12 +301,12 @@ impl<P: Simplex> OldTargetEngines<P> {
         resolver: (XS, XR),
     ) -> Recorder<P>
     where
-        VS: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        VR: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-        CS: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        CR: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-        XS: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        XR: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+        VS: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        VR: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+        CS: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        CR: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+        XS: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        XR: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
     {
         let spec = EngineSpec {
             knobs: self.knobs,
@@ -357,7 +361,7 @@ pub fn old_target_run<P: Simplex<Elector = RoundRobin>>(
 type Sink = Option<Arc<Mutex<TranscriptBuilder>>>;
 
 /// The participant index of `key`.
-fn index_of<K: PublicKey>(participants: &[K], key: &K) -> u32 {
+fn index_of<K: Array>(participants: &[K], key: &K) -> u32 {
     participants
         .iter()
         .position(|participant| participant == key)
@@ -375,7 +379,7 @@ struct Tap<K> {
     participants: Arc<[K]>,
 }
 
-impl<K: PublicKey> Tap<K> {
+impl<K: Array> Tap<K> {
     fn record<'a>(
         &self,
         direction: Direction,
@@ -398,11 +402,11 @@ impl<K: PublicKey> Tap<K> {
 #[derive(Clone)]
 struct TapSender<S: LimitedSender> {
     inner: S,
-    tap: Tap<S::PublicKey>,
+    tap: Tap<S::Name>,
 }
 
 impl<S: LimitedSender> LimitedSender for TapSender<S> {
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
     type Checked<'a>
         = TapChecked<S::Checked<'a>>
     where
@@ -410,7 +414,7 @@ impl<S: LimitedSender> LimitedSender for TapSender<S> {
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         let tap = self.tap.clone();
         self.inner
@@ -421,13 +425,13 @@ impl<S: LimitedSender> LimitedSender for TapSender<S> {
 
 struct TapChecked<C: CheckedSender> {
     inner: C,
-    tap: Tap<C::PublicKey>,
+    tap: Tap<C::Name>,
 }
 
 impl<C: CheckedSender> CheckedSender for TapChecked<C> {
-    type PublicKey = C::PublicKey;
+    type Name = C::Name;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         self.inner.recipients()
     }
 
@@ -451,7 +455,7 @@ impl<C: CheckedSender> CheckedSender for TapChecked<C> {
 /// A receiver that records every message it receives and passes it on unchanged.
 struct TapReceiver<R: commonware_p2p::Receiver> {
     inner: R,
-    tap: Tap<R::PublicKey>,
+    tap: Tap<R::Name>,
 }
 
 impl<R: commonware_p2p::Receiver> fmt::Debug for TapReceiver<R> {
@@ -462,14 +466,14 @@ impl<R: commonware_p2p::Receiver> fmt::Debug for TapReceiver<R> {
 
 impl<R: commonware_p2p::Receiver> commonware_p2p::Receiver for TapReceiver<R> {
     type Error = R::Error;
-    type PublicKey = R::PublicKey;
+    type Name = R::Name;
 
     fn capacity(&self) -> NonZeroUsize {
         self.inner.capacity()
     }
 
-    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::PublicKey>, Self::Error> {
-        let (sender, payload): (Self::PublicKey, IoBuf) = self.inner.recv().await?;
+    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::Name>, Self::Error> {
+        let (sender, payload): (Self::Name, IoBuf) = self.inner.recv().await?;
         self.tap.record(
             Direction::Receive,
             std::slice::from_ref(&sender),
@@ -485,11 +489,11 @@ fn tap_pair<S, R>(
     sink: &Sink,
     engine: u32,
     channel: Channel,
-    participants: &Arc<[S::PublicKey]>,
+    participants: &Arc<[S::Name]>,
 ) -> (TapSender<S>, TapReceiver<R>)
 where
     S: LimitedSender,
-    R: commonware_p2p::Receiver<PublicKey = S::PublicKey>,
+    R: commonware_p2p::Receiver<Name = S::Name>,
 {
     let tap = Tap {
         sink: sink.clone(),

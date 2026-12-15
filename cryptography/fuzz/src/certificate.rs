@@ -18,7 +18,10 @@ use commonware_cryptography::{
         ops::{aggregate, compute_public},
         variant::Variant,
     },
-    certificate::{AssemblyError, Scheme as CertScheme, Scoped, Subject, Verifier as CertVerifier},
+    certificate::{
+        AssemblyError, Roster as _, Scheme as CertScheme, Scoped, Subject, UnboundedCodec,
+        Verifier as CertVerifier, individual,
+    },
     ed25519::{self, PrivateKey as Ed25519PrivateKey},
     secp256r1::standard::PrivateKey as SecpPrivateKey,
     sha256::Digest as Sha256Digest,
@@ -47,7 +50,7 @@ const MAX_STORED_CERTIFICATES: usize = 16;
 /// Committee sizes that straddle the 1-byte signer-bitmap boundaries (8/9, 16/17).
 const COMMITTEE_SIZES: [u32; 8] = [4, 5, 7, 8, 9, 15, 16, 17];
 
-/// Borrowed-message subject shared by every scheme; `Copy` for `verify_certificates_bisect`.
+/// Borrowed-message subject shared by every scheme; `Copy` for `verify_certificates`.
 #[derive(Clone, Copy, Debug)]
 pub struct TestSubject<'a> {
     message: &'a [u8],
@@ -96,7 +99,7 @@ mod multisig_scheme {
 /// A cryptographic setting: how to build a committee, derive subjects, and corrupt a certificate.
 pub trait Fixture {
     /// Concrete certificate scheme exercised by this setting.
-    type Scheme: CertScheme;
+    type Scheme: CertScheme + UnboundedCodec;
 
     /// Whether the scheme benefits from batch verification (cross-checked against the trait).
     const BATCHABLE: bool;
@@ -117,7 +120,7 @@ pub trait Fixture {
 pub struct Ed25519;
 
 impl Fixture for Ed25519 {
-    type Scheme = ed25519_scheme::Scheme;
+    type Scheme = ed25519_scheme::Scheme<ed25519::PublicKey>;
     const BATCHABLE: bool = true;
 
     fn setup(rng: &mut FuzzRng, n: u32) -> Option<(Vec<Self::Scheme>, Self::Scheme)> {
@@ -126,6 +129,7 @@ impl Fixture for Ed25519 {
             .collect();
         let participants: Set<ed25519::PublicKey> =
             keys.iter().map(|k| k.public_key()).try_collect().ok()?;
+        let participants = BiMap::from(participants);
         let signers = keys
             .into_iter()
             .map(|k| ed25519_scheme::Scheme::signer(NAMESPACE, participants.clone(), k).unwrap())
@@ -141,9 +145,9 @@ impl Fixture for Ed25519 {
     fn corrupt(
         certificate: &<Self::Scheme as CertVerifier>::Certificate,
     ) -> <Self::Scheme as CertVerifier>::Certificate {
-        let mut bad = certificate.clone();
-        bad.signatures.swap(0, 1);
-        bad
+        let mut signatures = certificate.signatures().to_vec();
+        signatures.swap(0, 1);
+        individual::Certificate::new(certificate.signers().clone(), signatures)
     }
 }
 
@@ -183,9 +187,9 @@ impl Fixture for Secp256r1 {
     fn corrupt(
         certificate: &<Self::Scheme as CertVerifier>::Certificate,
     ) -> <Self::Scheme as CertVerifier>::Certificate {
-        let mut bad = certificate.clone();
-        bad.signatures.swap(0, 1);
-        bad
+        let mut signatures = certificate.signatures().to_vec();
+        signatures.swap(0, 1);
+        individual::Certificate::new(certificate.signers().clone(), signatures)
     }
 }
 
@@ -377,8 +381,8 @@ where
     let cfg = verifier.certificate_codec_config();
 
     assert!(<F::Scheme as CertScheme>::is_attributable());
-    assert_eq!(<F::Scheme as CertVerifier>::is_batchable(), F::BATCHABLE);
-    let _ = <F::Scheme as CertVerifier>::certificate_codec_config_unbounded();
+    assert_eq!(<F::Scheme as CertScheme>::is_batchable(), F::BATCHABLE);
+    let _ = <F::Scheme as UnboundedCodec>::certificate_codec_config_unbounded();
     assert!(verifier.me().is_none());
     assert!(signers[0].me().is_some());
     let _ = verifier.participants();
@@ -521,24 +525,22 @@ where
                 }
             }
             Op::VerifyStoredCertificates => {
-                let Some(items) = NonEmpty::try_new(
-                    certs
-                        .iter()
-                        .map(|(message, certificate)| (F::subject(message), certificate)),
-                ) else {
+                if certs.is_empty() {
                     continue;
-                };
-                assert!(verifier.verify_certificates::<_, Sha256Digest, _>(
-                    &mut rng,
-                    items,
-                    &Sequential,
-                ));
+                }
+                let items: Vec<Item<'_, F>> = certs
+                    .iter()
+                    .map(|(message, certificate)| (F::subject(message), certificate))
+                    .collect();
+                let verified =
+                    verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &items, &Sequential);
+                assert_eq!(verified, vec![true; items.len()]);
             }
             Op::BisectStoredCertificates => {
                 let none: Vec<Item<'_, F>> = Vec::new();
                 assert!(
                     verifier
-                        .verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &none, &Sequential)
+                        .verify_certificates::<_, Sha256Digest>(&mut rng, &none, &Sequential)
                         .is_empty()
                 );
                 if certs.is_empty() {
@@ -552,11 +554,8 @@ where
                     .map(|(message, certificate)| (F::subject(message), certificate))
                     .collect();
                 items.push((F::subject(&certs[0].0), &bad));
-                let verified = verifier.verify_certificates_bisect::<_, Sha256Digest>(
-                    &mut rng,
-                    &items,
-                    &Sequential,
-                );
+                let verified =
+                    verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &items, &Sequential);
                 assert_eq!(verified.len(), items.len());
                 assert!(verified[..certs.len()].iter().all(|&v| v));
                 assert!(!verified[certs.len()]);

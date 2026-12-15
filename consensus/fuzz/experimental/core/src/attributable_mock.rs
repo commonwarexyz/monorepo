@@ -12,8 +12,8 @@ use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, ReadExt, Writ
 use commonware_cryptography::{
     Digest,
     certificate::{
-        self, AssemblyError, Attestation, Membership, Scheme as CertificateScheme, Signers,
-        Verification, Verifier,
+        self, AssemblyError, Attestation, Membership, Roster, Scheme as CertificateScheme, Signers,
+        UnboundedCodec, Verification, Verifier,
     },
     ed25519::PublicKey as Ed25519PublicKey,
 };
@@ -121,7 +121,6 @@ impl Scheme {
 impl Verifier for Scheme {
     type Subject<'a, D: Digest> = <Inner as Verifier>::Subject<'a, D>;
     type Faults = <Inner as Verifier>::Faults;
-    type PublicKey = Ed25519PublicKey;
     type Certificate = Certificate;
 
     fn verify_certificate<R, D>(
@@ -141,10 +140,6 @@ impl Verifier for Scheme {
                 .verify_certificate(rng, subject, &certificate.id, strategy)
     }
 
-    fn is_batchable() -> bool {
-        Inner::is_batchable()
-    }
-
     fn max_certificate_size(participants: u32) -> usize {
         // The signers precede the id the wrapped mock assembled.
         BitMap::<1>::max_encode_size(u64::from(participants))
@@ -154,22 +149,28 @@ impl Verifier for Scheme {
     fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {
         self.participants().len()
     }
+}
 
+impl UnboundedCodec for Scheme {
     fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {
         u32::MAX as usize
     }
 }
 
-impl CertificateScheme for Scheme {
-    type Signature = <Inner as CertificateScheme>::Signature;
+impl Roster for Scheme {
+    type Name = Ed25519PublicKey;
 
     fn me(&self) -> Option<Membership> {
         self.inner.me()
     }
 
-    fn participants(&self) -> &Set<Self::PublicKey> {
+    fn participants(&self) -> &Set<Self::Name> {
         self.inner.participants()
     }
+}
+
+impl CertificateScheme for Scheme {
+    type Signature = <Inner as CertificateScheme>::Signature;
 
     fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
         self.inner.sign(subject).map(Self::from_inner)
@@ -269,6 +270,10 @@ impl CertificateScheme for Scheme {
     fn is_attributable() -> bool {
         Inner::is_attributable()
     }
+
+    fn is_batchable() -> bool {
+        Inner::is_batchable()
+    }
 }
 
 #[cfg(test)]
@@ -330,11 +335,11 @@ mod tests {
             )
         };
         let batch_verifies = |certificate: &Certificate| {
-            schemes[3].verify_certificates::<_, Sha256Digest, _>(
+            schemes[3].verify_certificates::<_, Sha256Digest>(
                 &mut test_rng(),
-                non_empty![(subject(), certificate)],
+                &[(subject(), certificate)],
                 &Sequential,
-            )
+            ) == [true]
         };
         assert_eq!(certificate.signers, signers(&[0, 1, 2]));
         assert!(verifies(&certificate));

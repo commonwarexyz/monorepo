@@ -22,10 +22,8 @@ use commonware_consensus::{
     types::{Height, Round, TermLength, ViewDelta, coding::Commitment},
 };
 use commonware_consensus_fuzz_core::{network::CertificatePoison, reach, simplex::Simplex};
-use commonware_cryptography::{
-    Digest, Digestible, Hasher, PublicKey, sha256::Digest as Sha256Digest,
-};
-use commonware_utils::sync::Mutex;
+use commonware_cryptography::{Digest, Digestible, Hasher, sha256::Digest as Sha256Digest};
+use commonware_utils::{Array, sync::Mutex};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Debug,
@@ -37,7 +35,7 @@ use std::{
 };
 
 type PublicKeyOf<P> =
-    <<P as Simplex>::Scheme as commonware_cryptography::certificate::Verifier>::PublicKey;
+    <<P as Simplex>::Scheme as commonware_cryptography::certificate::Roster>::Name;
 type GenericCtx<P, D> = SimplexContext<D, PublicKeyOf<P>>;
 type VerifiedContexts<P, D> = HashMap<(Round, D), Vec<GenericCtx<P, D>>>;
 type CertifyVerdicts<D> = HashMap<(Round, D), (usize, bool)>;
@@ -492,7 +490,7 @@ impl<P: Simplex, C: Copy, D: ConsensusParentDigest> HeaderMismatchInvariant<P, C
 /// has stopped delivering blocks, so the absence of any answer matched to a
 /// fresh request for the view is evidence that the fetch was retired by an
 /// answer which resolved nothing.
-pub(super) fn check_certificate_backfill_retry<P: commonware_cryptography::PublicKey>(
+pub(super) fn check_certificate_backfill_retry<P: commonware_utils::Array>(
     poison: &CertificatePoison<P>,
     progress: &str,
 ) {
@@ -612,7 +610,7 @@ pub(crate) fn check_all_blocks<B, D, K>(
 ) where
     B: CertifiableBlock<Digest = Sha256Digest, Context = SimplexContext<D, K>>,
     D: ConsensusParentDigest,
-    K: PublicKey,
+    K: Array,
 {
     let stack = stack.unwrap_or("unspecified");
     for (idx, app) in honest_apps {
@@ -641,7 +639,7 @@ pub(crate) fn check_local_blocks<B, D, K>(
 ) where
     B: CertifiableBlock<Digest = Sha256Digest, Context = SimplexContext<D, K>>,
     D: ConsensusParentDigest,
-    K: PublicKey,
+    K: Array,
 {
     check_in_order(idx, &app.delivered(), floor, restarts, stack);
     check_parent_linkage(idx, &app.blocks(), genesis, floor, stack);
@@ -662,7 +660,7 @@ pub(crate) fn check_no_rejected_delivery<B, D, K>(
 ) where
     B: CertifiableBlock<Digest = Sha256Digest, Context = SimplexContext<D, K>>,
     D: Digest,
-    K: PublicKey,
+    K: Array,
 {
     for (height, block) in blocks {
         if *height == Height::zero() {
@@ -695,7 +693,7 @@ pub(crate) fn check_parent_linkage<B, D, K>(
 ) where
     B: CertifiableBlock<Digest = Sha256Digest, Context = SimplexContext<D, K>>,
     D: ConsensusParentDigest,
-    K: PublicKey,
+    K: Array,
 {
     if let Some((height, block)) = blocks.first_key_value() {
         if *height == Height::zero() {

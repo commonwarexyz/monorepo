@@ -648,7 +648,7 @@ pub fn link(from: usize, to: usize) -> Link {
 pub struct Recording<B: Blocker> {
     inner: B,
     blocker: usize,
-    participants: Vec<B::PublicKey>,
+    participants: Vec<B::Name>,
     calls: Log<Call>,
     clock: Arc<deterministic::Context>,
     started: SystemTime,
@@ -661,7 +661,7 @@ impl<B: Blocker> Recording<B> {
     pub const fn new(
         inner: B,
         blocker: usize,
-        participants: Vec<B::PublicKey>,
+        participants: Vec<B::Name>,
         calls: Log<Call>,
         clock: Arc<deterministic::Context>,
         started: SystemTime,
@@ -679,12 +679,12 @@ impl<B: Blocker> Recording<B> {
 }
 
 impl<B: Blocker> Blocker for Recording<B> {
-    type PublicKey = B::PublicKey;
+    type Name = B::Name;
 
     /// # Panics
     ///
     /// Panics when `peer` is not a participant.
-    fn block(&mut self, peer: Self::PublicKey) -> Feedback {
+    fn block(&mut self, peer: Self::Name) -> Feedback {
         let blocked = self
             .participants
             .iter()
@@ -710,7 +710,7 @@ impl<B: Blocker> Blocker for Recording<B> {
         self.inner.block(peer)
     }
 
-    fn blocked(&mut self) -> BlockedSubscription<Self::PublicKey> {
+    fn blocked(&mut self) -> BlockedSubscription<Self::Name> {
         self.inner.blocked()
     }
 }
@@ -745,7 +745,7 @@ impl<S> Corrupting<S> {
 }
 
 impl<S: LimitedSender> LimitedSender for Corrupting<S> {
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
     type Checked<'a>
         = CorruptingChecked<S::Checked<'a>>
     where
@@ -753,7 +753,7 @@ impl<S: LimitedSender> LimitedSender for Corrupting<S> {
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         let corruption = self.corruption;
         let sent = self.sent.clone();
@@ -773,9 +773,9 @@ pub struct CorruptingChecked<C> {
 }
 
 impl<C: CheckedSender> CheckedSender for CorruptingChecked<C> {
-    type PublicKey = C::PublicKey;
+    type Name = C::Name;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         self.inner.recipients()
     }
 

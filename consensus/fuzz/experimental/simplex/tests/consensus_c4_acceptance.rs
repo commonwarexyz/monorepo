@@ -280,9 +280,9 @@ struct QueueReceiver {
 
 impl Receiver for QueueReceiver {
     type Error = io::Error;
-    type PublicKey = evidence::PublicKey;
+    type Name = evidence::PublicKey;
 
-    async fn recv(&mut self) -> Result<Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<Message<Self::Name>, Self::Error> {
         self.messages
             .pop_front()
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "queue empty"))

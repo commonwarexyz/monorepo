@@ -21,7 +21,7 @@ use commonware_runtime::{
     Runner as _, Storage, WriteOptions, deterministic, tokio,
 };
 use commonware_runtime_fuzz::storage_model::*;
-use commonware_utils::FuzzRng;
+use commonware_utils::{FuzzRng, NZUsize};
 use futures::StreamExt as _;
 use libfuzzer_sys::fuzz_target;
 use std::{
@@ -1298,7 +1298,7 @@ fn fuzz(input: FuzzInput) {
             let cfg = tokio::Config::new()
                 .with_storage_directory(dir_ref.clone())
                 .with_storage_blob_layouts(layouts.clone())
-                .with_worker_threads(1)
+                .with_worker_threads(NZUsize!(1))
                 .with_catch_panics(false);
             tok_ref.model.layouts = layouts;
             tokio::Runner::new(cfg).start(|context| async move {

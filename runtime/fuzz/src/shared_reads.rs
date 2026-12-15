@@ -1056,7 +1056,7 @@ fn execute<S: Blob>(
     });
     let cfg = deterministic::Config::new().with_rng(FuzzRng::from(input.entropy.clone()));
     shared.note(|| Event::Runner {
-        cycle: cfg.cycle(),
+        cycle: cfg.cycle().get(),
         timeout: cfg.timeout(),
         catch_panics: cfg.catch_panics(),
     });

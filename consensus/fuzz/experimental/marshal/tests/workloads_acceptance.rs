@@ -1678,7 +1678,7 @@ fn r17_exact_five_workload_targets_and_inline_disrupter_basic_target() {
     let exp_dir = manifest_dir
         .parent()
         .expect("experimental parent dir exists");
-    for sibling in ["simplex", "aggregation", "structures"] {
+    for sibling in ["simplex", "structures"] {
         let targets_dir = exp_dir.join(sibling).join("fuzz_targets");
         if targets_dir.is_dir() {
             for entry in fs::read_dir(targets_dir).expect("sibling fuzz_targets readable") {

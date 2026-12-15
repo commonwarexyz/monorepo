@@ -54,7 +54,7 @@ use commonware_consensus_fuzz_core::{
 };
 use commonware_cryptography::{
     Digest as _, Digested, Digestible, Hasher, Sha256,
-    certificate::{ConstantProvider, Verifier as _},
+    certificate::{ConstantProvider, UnboundedCodec as _},
     sha256::Digest as Sha256Digest,
 };
 use commonware_macros::select;
@@ -64,7 +64,7 @@ use commonware_runtime::{
     Clock as _, Handle, Spawner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
 use commonware_storage::archive::immutable;
-use commonware_utils::{FuzzRng, NZDuration, NZU64, NZUsize, SystemTimeExt as _};
+use commonware_utils::{FuzzRng, NZDuration, NZU8, NZU32, NZU64, NZUsize, SystemTimeExt as _};
 use rand::RngExt as _;
 use std::{
     cell::RefCell, collections::BTreeSet, fmt, future::Future, marker::PhantomData,
@@ -347,16 +347,16 @@ impl<K, B: Clone> Clone for ResolverBlockRecorder<K, B> {
 
 impl<K, B> Blocker for ResolverBlockRecorder<K, B>
 where
-    K: commonware_cryptography::PublicKey,
-    B: Blocker<PublicKey = K>,
+    K: commonware_utils::Array,
+    B: Blocker<Name = K>,
 {
-    type PublicKey = K;
+    type Name = K;
 
     #[allow(
         clippy::disallowed_methods,
         reason = "a recording blocker forwards the resolver's block, which logged it"
     )]
-    fn block(&mut self, peer: Self::PublicKey) -> Feedback {
+    fn block(&mut self, peer: Self::Name) -> Feedback {
         if let Some(record) = &self.record {
             let (node, participants, clock) = &**record;
             super::coding_disrupter::record_resolver_block(
@@ -368,7 +368,7 @@ where
         self.inner.block(peer)
     }
 
-    fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::PublicKey> {
+    fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::Name> {
         self.inner.blocked()
     }
 }
@@ -525,7 +525,7 @@ where
     let resolver = resolver::init(
         context.child("resolver"),
         resolver::Config {
-            public_key: validator.clone(),
+            name: validator.clone(),
             peer_provider: oracle.manager(),
             blocker: ResolverBlockRecorder {
                 inner: tap_blocker(tap, oracle.control(validator.clone())),
@@ -548,7 +548,7 @@ where
 
     // Coding disseminates shards on the block channel instead of whole blocks.
     let shard_config: shards::Config<_, _, _, _, _, _> = shards::Config {
-        scheme_provider: provider,
+        verifier_provider: provider,
         blocker: tap_blocker(tap, oracle.control(validator.clone())),
         block_codec_config: (),
         strategy: Sequential,
@@ -580,8 +580,8 @@ where
                 config.partition_prefix
             ),
             freezer_table_initial_size: 64,
-            freezer_table_resize_frequency: 10,
-            freezer_table_resize_chunk_size: 10,
+            freezer_table_resize_frequency: NZU8!(10),
+            freezer_table_resize_chunk_size: NZU32!(10),
             freezer_key_partition: format!(
                 "{}-finalizations-by-height-freezer-key",
                 config.partition_prefix
@@ -616,8 +616,8 @@ where
                 config.partition_prefix
             ),
             freezer_table_initial_size: 64,
-            freezer_table_resize_frequency: 10,
-            freezer_table_resize_chunk_size: 10,
+            freezer_table_resize_frequency: NZU8!(10),
+            freezer_table_resize_chunk_size: NZU32!(10),
             freezer_key_partition: format!(
                 "{}-finalized-blocks-freezer-key",
                 config.partition_prefix
@@ -671,7 +671,7 @@ where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
     A: commonware_consensus::Application<
             deterministic::Context,
-            SigningScheme = SchemeOf<P>,
+            Verifier = SchemeOf<P>,
             Context = CodingCtx<P>,
             Block = CodingB<P>,
             Input = (),
@@ -683,7 +683,7 @@ where
             application,
             marshal: marshal_mailbox,
             shards,
-            scheme_provider: provider,
+            verifier_provider: provider,
             strategy: Sequential,
             epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
         },
@@ -769,13 +769,13 @@ where
     P: Simplex,
     A: commonware_consensus::Application<
             deterministic::Context,
-            SigningScheme = SchemeOf<P>,
+            Verifier = SchemeOf<P>,
             Context = CodingCtx<P>,
             Block = CodingB<P>,
             Input = (),
         >,
 {
-    type SigningScheme = SchemeOf<P>;
+    type Verifier = SchemeOf<P>;
     type Context = CodingCtx<P>;
     type Block = CodingB<P>;
     type Input = ();
@@ -950,13 +950,13 @@ where
     P: Simplex,
     A: commonware_consensus::Application<
             deterministic::Context,
-            SigningScheme = SchemeOf<P>,
+            Verifier = SchemeOf<P>,
             Context = CodingCtx<P>,
             Block = CodingB<P>,
             Input = (),
         >,
 {
-    type SigningScheme = SchemeOf<P>;
+    type Verifier = SchemeOf<P>;
     type Context = CodingCtx<P>;
     type Block = CodingB<P>;
     type Input = ();
@@ -1012,24 +1012,24 @@ pub(crate) fn start_engine_coding_with_networks<P: Simplex, EC, A, R, X>(
     genesis_commitment: CommitmentOf<P>,
     forwarding: ForwardPolicy,
     vote: (
-        impl Sender<PublicKey = PublicKeyOf<P>>,
-        impl Receiver<PublicKey = PublicKeyOf<P>>,
+        impl Sender<Name = PublicKeyOf<P>>,
+        impl Receiver<Name = PublicKeyOf<P>>,
     ),
     certificate: (
-        impl Sender<PublicKey = PublicKeyOf<P>>,
-        impl Receiver<PublicKey = PublicKeyOf<P>>,
+        impl Sender<Name = PublicKeyOf<P>>,
+        impl Receiver<Name = PublicKeyOf<P>>,
     ),
     resolver: (
-        impl Sender<PublicKey = PublicKeyOf<P>>,
-        impl Receiver<PublicKey = PublicKeyOf<P>>,
+        impl Sender<Name = PublicKeyOf<P>>,
+        impl Receiver<Name = PublicKeyOf<P>>,
     ),
 ) -> Handle<()>
 where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
     EC: ElectorConfig<SchemeOf<P>>,
     A: CertifiableAutomaton<Context = CodingCtx<P>, Digest = CommitmentOf<P>>,
-    R: Relay<Digest = CommitmentOf<P>, PublicKey = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>,
-    X: Blocker<PublicKey = PublicKeyOf<P>>,
+    R: Relay<Digest = CommitmentOf<P>, Name = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>,
+    X: Blocker<Name = PublicKeyOf<P>>,
 {
     let partition = format!("engine-{validator}");
     start_engine_coding_with_partition::<P, _, _, _, _>(
@@ -1064,24 +1064,24 @@ pub(crate) fn start_engine_coding_with_partition<P: Simplex, EC, A, R, X>(
     genesis_commitment: CommitmentOf<P>,
     forwarding: ForwardPolicy,
     vote: (
-        impl Sender<PublicKey = PublicKeyOf<P>>,
-        impl Receiver<PublicKey = PublicKeyOf<P>>,
+        impl Sender<Name = PublicKeyOf<P>>,
+        impl Receiver<Name = PublicKeyOf<P>>,
     ),
     certificate: (
-        impl Sender<PublicKey = PublicKeyOf<P>>,
-        impl Receiver<PublicKey = PublicKeyOf<P>>,
+        impl Sender<Name = PublicKeyOf<P>>,
+        impl Receiver<Name = PublicKeyOf<P>>,
     ),
     resolver: (
-        impl Sender<PublicKey = PublicKeyOf<P>>,
-        impl Receiver<PublicKey = PublicKeyOf<P>>,
+        impl Sender<Name = PublicKeyOf<P>>,
+        impl Receiver<Name = PublicKeyOf<P>>,
     ),
 ) -> Handle<()>
 where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
     EC: ElectorConfig<SchemeOf<P>>,
     A: CertifiableAutomaton<Context = CodingCtx<P>, Digest = CommitmentOf<P>>,
-    R: Relay<Digest = CommitmentOf<P>, PublicKey = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>,
-    X: Blocker<PublicKey = PublicKeyOf<P>>,
+    R: Relay<Digest = CommitmentOf<P>, Name = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>,
+    X: Blocker<Name = PublicKeyOf<P>>,
 {
     let engine = Engine::new(
         YieldingSyncContext::new(context.child("engine"), yielding_sync::turns()),
@@ -1096,9 +1096,9 @@ where
             mailbox_size: NZUsize!(1024),
             epoch: Epoch::zero(),
             floor: Floor::Genesis(genesis_commitment),
-            leader_timeout: Duration::from_secs(1),
+            leader_timeout: NZDuration!(Duration::from_secs(1)),
             certification_timeout: Duration::from_secs(2),
-            timeout_retry: Duration::from_secs(10),
+            timeout_retry: NZDuration!(Duration::from_secs(10)),
             fetch_timeout: NZDuration!(Duration::from_secs(1)),
             fetch_retry_delay: Duration::from_millis(100),
             view_retention: Delta::new(10),

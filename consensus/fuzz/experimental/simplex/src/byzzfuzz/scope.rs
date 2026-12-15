@@ -2,7 +2,8 @@
 //! at their view and do not use this type.
 
 use commonware_consensus::simplex::types::{Certificate, Vote};
-use commonware_cryptography::{PublicKey, sha256::Digest as Sha256Digest};
+use commonware_cryptography::sha256::Digest as Sha256Digest;
+use commonware_utils::Array;
 use rand::{Rng, RngExt as _};
 
 /// `MessageScope::Any` weight in [`sample`].
@@ -96,8 +97,8 @@ pub fn sample(rng: &mut impl Rng) -> MessageScope {
 
 pub fn vote_kind<S, P>(vote: &Vote<S, Sha256Digest>) -> VoteKind
 where
-    S: commonware_consensus::simplex::scheme::Scheme<Sha256Digest, PublicKey = P>,
-    P: PublicKey,
+    S: commonware_consensus::simplex::scheme::Scheme<Sha256Digest, Name = P>,
+    P: Array,
 {
     match vote {
         Vote::Notarize(_) => VoteKind::Notarize,
@@ -108,8 +109,8 @@ where
 
 pub fn certificate_kind<S, P>(cert: &Certificate<S, Sha256Digest>) -> CertificateKind
 where
-    S: commonware_consensus::simplex::scheme::Scheme<Sha256Digest, PublicKey = P>,
-    P: PublicKey,
+    S: commonware_consensus::simplex::scheme::Scheme<Sha256Digest, Name = P>,
+    P: Array,
 {
     match cert {
         Certificate::Notarization(_) => CertificateKind::Notarization,

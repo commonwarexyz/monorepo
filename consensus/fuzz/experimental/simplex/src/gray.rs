@@ -36,9 +36,9 @@ use commonware_consensus_fuzz_core::{
     simplex,
     utils::Partition,
 };
-use commonware_cryptography::PublicKey;
 use commonware_p2p::simulated::Oracle;
 use commonware_runtime::{Clock as _, deterministic};
+use commonware_utils::Array;
 use futures::future::select_all;
 use rand::RngExt as _;
 use std::{num::NonZeroU32, ops::RangeInclusive};
@@ -118,7 +118,7 @@ pub(crate) async fn phases<K, R>(
     reporters: &mut [(K, R)],
     target: u64,
 ) where
-    K: PublicKey,
+    K: Array,
     R: Monitor<Index = View>,
 {
     let plan = *controller.plan();
@@ -242,7 +242,7 @@ pub(crate) mod tests {
         static RECUT_VICTIM: Cell<bool> = const { Cell::new(false) };
     }
 
-    async fn cut<K: PublicKey>(
+    async fn cut<K: Array>(
         oracle: &Oracle<K, deterministic::Context>,
         participants: &[K],
         node: usize,
@@ -260,7 +260,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(super) async fn plant_phase1<K: PublicKey>(
+    pub(super) async fn plant_phase1<K: Array>(
         oracle: &Oracle<K, deterministic::Context>,
         participants: &[K],
     ) {
@@ -269,7 +269,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(super) async fn plant_phase2<K: PublicKey>(
+    pub(super) async fn plant_phase2<K: Array>(
         oracle: &Oracle<K, deterministic::Context>,
         participants: &[K],
         victim: usize,

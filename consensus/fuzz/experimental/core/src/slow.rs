@@ -32,12 +32,11 @@
 
 use crate::{FAULT_PHASE, clog::PLAN_TAIL_BYTES};
 use arbitrary::{Arbitrary, Unstructured};
-use commonware_cryptography::PublicKey;
 use commonware_macros::select;
 use commonware_p2p::simulated::{Link, Oracle};
 use commonware_runtime::{Clock, Handle, Spawner, Supervisor, deterministic};
 use commonware_utils::{
-    FuzzRng, Probability,
+    Array, FuzzRng, Probability,
     channel::{fallible::OneshotExt as _, oneshot},
 };
 use rand::RngExt as _;
@@ -528,7 +527,7 @@ fn class_link(sender: usize, receiver: usize) -> Option<Link> {
 ///
 /// Without an attached plan, or one without spells, it does nothing and
 /// creates no context.
-pub fn spells<P: PublicKey>(
+pub fn spells<P: Array>(
     context: &deterministic::Context,
     oracle: &Oracle<P, deterministic::Context>,
     participants: &[P],
@@ -552,7 +551,7 @@ pub fn spells<P: PublicKey>(
 
 /// Swaps the links of `spells` in time order, until `stopped` fires. A swap is
 /// never stopped half done.
-async fn run_spells<P: PublicKey>(
+async fn run_spells<P: Array>(
     context: deterministic::Context,
     oracle: Oracle<P, deterministic::Context>,
     participants: Vec<P>,

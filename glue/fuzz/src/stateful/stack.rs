@@ -57,7 +57,7 @@ use commonware_runtime::{
     Handle, Quota, Spawner, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
 use commonware_storage::{archive::prunable, mmr, translator::TwoCap};
-use commonware_utils::{NZDuration, NZU32, NZU64, NZUsize};
+use commonware_utils::{NZDuration, NZU32, NZU64, NZUsize, NonZeroDuration};
 use std::{num::NonZeroU64, time::Duration};
 
 /// Per-peer rate whose burst also sizes every simulated channel's receiver capacity.
@@ -108,7 +108,11 @@ pub(super) fn round_robin(term_length: TermLength) -> RoundRobin<Sha256> {
     if term_length.get() == 1 {
         RoundRobin::default()
     } else {
-        RoundRobin::default().with_term(term_length, TERM_STALL_TIMEOUT, ViewDelta::zero())
+        RoundRobin::default().with_term(
+            term_length,
+            NonZeroDuration::new_panic(TERM_STALL_TIMEOUT),
+            ViewDelta::zero(),
+        )
     }
 }
 
@@ -209,18 +213,18 @@ where
     MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
     A: Application<
             Runtime,
-            SigningScheme = Scheme,
+            Verifier = Scheme,
             Context = Ctx<M>,
             Block = Block<M>,
             Databases = Databases<B>,
             Provider = (),
             Input = (),
         >,
-    VS: SenderTrait<PublicKey = PublicKey>,
-    CS: SenderTrait<PublicKey = PublicKey>,
-    RS: SenderTrait<PublicKey = PublicKey>,
-    BS: SenderTrait<PublicKey = PublicKey>,
-    FS: SenderTrait<PublicKey = PublicKey>,
+    VS: SenderTrait<Name = PublicKey>,
+    CS: SenderTrait<Name = PublicKey>,
+    RS: SenderTrait<Name = PublicKey>,
+    BS: SenderTrait<Name = PublicKey>,
+    FS: SenderTrait<Name = PublicKey>,
     EC: ElectorConfig,
 {
     context.spawn(move |context| async move {
@@ -239,18 +243,18 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
     A: Application<
             Runtime,
-            SigningScheme = Scheme,
+            Verifier = Scheme,
             Context = Ctx<M>,
             Block = Block<M>,
             Databases = Databases<B>,
             Provider = (),
             Input = (),
         >,
-    VS: SenderTrait<PublicKey = PublicKey>,
-    CS: SenderTrait<PublicKey = PublicKey>,
-    RS: SenderTrait<PublicKey = PublicKey>,
-    BS: SenderTrait<PublicKey = PublicKey>,
-    FS: SenderTrait<PublicKey = PublicKey>,
+    VS: SenderTrait<Name = PublicKey>,
+    CS: SenderTrait<Name = PublicKey>,
+    RS: SenderTrait<Name = PublicKey>,
+    BS: SenderTrait<Name = PublicKey>,
+    FS: SenderTrait<Name = PublicKey>,
     EC: ElectorConfig,
 {
     let EngineConfig {
@@ -273,7 +277,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     let resolver = marshal_resolver::init(
         context.child("marshal_resolver"),
         marshal_resolver::Config {
-            public_key: identity.clone(),
+            name: identity.clone(),
             peer_provider: oracle.manager(),
             blocker: oracle.control(identity.clone()),
             mailbox_size: MAILBOX_SIZE,
@@ -313,7 +317,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
 
     // The startup plan decides between marshal reconciliation and peer state
     // sync. A node that syncs discovers its floor through its probe first.
-    let mut plan = SyncPlan::init(storage("stateful_startup"), partition_prefix.clone()).await;
+    let mut plan = SyncPlan::init(storage("stateful_startup"), partition_prefix.clone(), ()).await;
     let resumed = plan.floor().is_some();
     let should_state_sync = plan.should_sync(state_sync);
     assert!(
@@ -474,9 +478,9 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
             replay_buffer: IO_BUFFER_SIZE,
             write_buffer: IO_BUFFER_SIZE,
             page_cache,
-            leader_timeout: LEADER_TIMEOUT,
+            leader_timeout: NonZeroDuration::new_panic(LEADER_TIMEOUT),
             certification_timeout: CERTIFICATION_TIMEOUT,
-            timeout_retry: TIMEOUT_RETRY,
+            timeout_retry: NonZeroDuration::new_panic(TIMEOUT_RETRY),
             view_retention: VIEW_RETENTION,
             skip: SkipPolicy::Enabled {
                 timeout: SKIP_TIMEOUT,
@@ -552,6 +556,6 @@ impl RawChannels {
 
 /// Assert the receiver trait is in scope for both channel shapes.
 const _: fn() = || {
-    fn assert_receiver<R: ReceiverTrait<PublicKey = PublicKey>>() {}
+    fn assert_receiver<R: ReceiverTrait<Name = PublicKey>>() {}
     assert_receiver::<ChannelReceiver>();
 };

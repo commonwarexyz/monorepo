@@ -32,10 +32,11 @@ use commonware_consensus::{
         types::{Certificate, Vote},
     },
 };
-use commonware_cryptography::{PublicKey, sha256::Digest as Sha256Digest};
+use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::{Message, Receiver};
 use commonware_resolver::p2p::mocks::{Message as ResolverMessage, Payload as ResolverPayload};
 use commonware_utils::{
+    Array,
     channel::mpsc::{self, UnboundedReceiver, UnboundedSender},
     sequence::U64,
 };
@@ -64,7 +65,7 @@ pub enum InterceptChannel {
 /// faults before enqueuing), so the injector can deliver directly without
 /// re-checking.
 #[derive(Clone, Debug)]
-pub struct Intercept<P: PublicKey> {
+pub struct Intercept<P: Array> {
     pub channel: InterceptChannel,
     pub view: u64,
     pub bytes: Vec<u8>,
@@ -133,7 +134,7 @@ impl SenderViewCell {
 /// Construct an unbounded intercept channel. Sender side is sync (matches
 /// the [`commonware_p2p::simulated::SplitForwarder`] closure contract);
 /// receiver side is async.
-pub fn channel<P: PublicKey>() -> (
+pub fn channel<P: Array>() -> (
     UnboundedSender<Intercept<P>>,
     UnboundedReceiver<Intercept<P>>,
 ) {
@@ -151,8 +152,8 @@ pub fn channel<P: PublicKey>() -> (
 /// engine unchanged.
 pub struct RoundTrackingReceiver<P, R, F>
 where
-    P: PublicKey,
-    R: Receiver<PublicKey = P>,
+    P: Array,
+    R: Receiver<Name = P>,
     F: Fn(&[u8]) -> Option<u64> + Send + 'static,
 {
     inner: R,
@@ -162,8 +163,8 @@ where
 
 impl<P, R, F> RoundTrackingReceiver<P, R, F>
 where
-    P: PublicKey,
-    R: Receiver<PublicKey = P>,
+    P: Array,
+    R: Receiver<Name = P>,
     F: Fn(&[u8]) -> Option<u64> + Send + 'static,
 {
     pub fn new(inner: R, cell: SenderViewCell, extract: F) -> Self {
@@ -177,8 +178,8 @@ where
 
 impl<P, R, F> Debug for RoundTrackingReceiver<P, R, F>
 where
-    P: PublicKey,
-    R: Receiver<PublicKey = P>,
+    P: Array,
+    R: Receiver<Name = P>,
     F: Fn(&[u8]) -> Option<u64> + Send + 'static,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -190,18 +191,18 @@ where
 
 impl<P, R, F> Receiver for RoundTrackingReceiver<P, R, F>
 where
-    P: PublicKey,
-    R: Receiver<PublicKey = P>,
+    P: Array,
+    R: Receiver<Name = P>,
     F: Fn(&[u8]) -> Option<u64> + Send + Sync + 'static,
 {
     type Error = R::Error;
-    type PublicKey = P;
+    type Name = P;
 
     fn capacity(&self) -> NonZeroUsize {
         self.inner.capacity()
     }
 
-    async fn recv(&mut self) -> Result<Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<Message<Self::Name>, Self::Error> {
         let msg = self.inner.recv().await?;
         if let Some(view) = (self.extract)(msg.1.as_ref()) {
             self.cell.update(view);
@@ -216,7 +217,7 @@ pub fn vote_view_extractor<S: Scheme<Sha256Digest>>(
 ) -> impl Fn(&[u8]) -> Option<u64> + Send + Sync + 'static {
     move |bytes: &[u8]| {
         let v = Vote::<S, Sha256Digest>::decode(Copying(bytes)).ok()?;
-        pool.observe_vote::<S, S::PublicKey>(&v);
+        pool.observe_vote::<S, S::Name>(&v);
         Some(v.view().get())
     }
 }
@@ -231,7 +232,7 @@ pub fn certificate_view_extractor<S: Scheme<Sha256Digest>>(
 ) -> impl Fn(&[u8]) -> Option<u64> + Send + Sync + 'static {
     move |bytes: &[u8]| {
         let c = Certificate::<S, Sha256Digest>::decode_cfg(Copying(bytes), &cert_codec).ok()?;
-        pool.observe_certificate::<S, S::PublicKey>(&c);
+        pool.observe_certificate::<S, S::Name>(&c);
         Some(c.view().get())
     }
 }
@@ -256,7 +257,7 @@ pub(crate) fn observe_resolver_wire_view<S: Scheme<Sha256Digest>>(
         ResolverPayload::Request(key) => Some(u64::from(key)),
         ResolverPayload::Response(b) => {
             let c = Certificate::<S, Sha256Digest>::decode_cfg(b, cert_codec).ok()?;
-            pool.observe_certificate::<S, S::PublicKey>(&c);
+            pool.observe_certificate::<S, S::Name>(&c);
             Some(c.view().get())
         }
         ResolverPayload::Error => None,

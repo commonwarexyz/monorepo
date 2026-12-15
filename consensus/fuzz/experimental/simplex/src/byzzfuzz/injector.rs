@@ -76,10 +76,10 @@ where
     pub fn start<VS>(
         self,
         vote_sender: VS,
-        intercept_rx: UnboundedReceiver<Intercept<S::PublicKey>>,
+        intercept_rx: UnboundedReceiver<Intercept<S::Name>>,
     ) -> Handle<()>
     where
-        VS: commonware_p2p::Sender<PublicKey = S::PublicKey>,
+        VS: commonware_p2p::Sender<Name = S::Name>,
     {
         let context = self.context.child("run");
         context.spawn(move |_| self.run(Counting::new(vote_sender, ACTOR), intercept_rx))
@@ -88,9 +88,9 @@ where
     async fn run<VS>(
         self,
         mut vote_sender: VS,
-        mut intercept_rx: UnboundedReceiver<Intercept<S::PublicKey>>,
+        mut intercept_rx: UnboundedReceiver<Intercept<S::Name>>,
     ) where
-        VS: commonware_p2p::Sender<PublicKey = S::PublicKey>,
+        VS: commonware_p2p::Sender<Name = S::Name>,
     {
         // Destructure so `context` can be borrowed as `&mut Rng` independently
         // of the immutable `scheme` / `strategy` borrows that `handle_intercept`
@@ -110,10 +110,10 @@ where
         scheme: &S,
         strategy: &St,
         vote_sender: &mut VS,
-        item: Intercept<S::PublicKey>,
+        item: Intercept<S::Name>,
         rng: &mut R,
     ) where
-        VS: commonware_p2p::Sender<PublicKey = S::PublicKey>,
+        VS: commonware_p2p::Sender<Name = S::Name>,
         R: Rng,
     {
         if item.action == ProcessAction::Omit {

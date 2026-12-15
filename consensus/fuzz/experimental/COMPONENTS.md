@@ -23,7 +23,6 @@ A harness for a new protocol is usually A1 + A2 + A13 + B3 + B4 + an oracle.
 | A7 | Leader electors | `consensus/src/simplex/elector.rs` |
 | A8 | Marshal simulation harness | `consensus/src/simplex/marshal/mocks/harness.rs` |
 | A9 | Marshal mock application and block | `consensus/src/simplex/marshal/mocks/` |
-| A10 | Aggregation mocks | `consensus/src/aggregation/mocks/` |
 | A11 | Resolver wire types and `TargetedResolver` | `resolver/src/` |
 | A12 | Trace collector | `runtime/src/telemetry/traces/collector.rs` |
 | A13 | Fuzz and test RNGs | `utils/src/rng.rs` |
@@ -78,8 +77,7 @@ A harness for a new protocol is usually A1 + A2 + A13 + B3 + B4 + an oracle.
 | D8 | Marshal golden and prefix tests | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/` |
 | D9 | Marshal crash under a cut | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/crash.rs` |
 | D10 | Marshal gray-failure runs | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/gray.rs` |
-| E1 | Aggregation engine harness | `consensus/fuzz/experimental/aggregation/src/aggregation.rs` |
-| E2 | Codec round-trip targets | `consensus/fuzz/experimental/aggregation/src/aggregation_decode.rs` |
+| E2 | Codec round-trip targets | `consensus/fuzz/experimental/structures/fuzz_targets/exp_simplex_messages.rs` |
 | E3 | Data-structure targets | `consensus/fuzz/experimental/structures/fuzz_targets/` |
 | F1 | Run, reproduce, measure | `consensus/fuzz/experimental/justfile` |
 
@@ -123,7 +121,7 @@ A harness for a new protocol is usually A1 + A2 + A13 + B3 + B4 + an oracle.
 - **Goal:** A cheap mock certificate scheme (no real cryptography) for fast fuzzing, plus real-scheme fixtures for when signatures matter.
 - **Path:** `cryptography/src/certificate/mocks.rs` (`impl_certificate_mock`, `fixture_with`); `consensus/src/simplex/mocks/scheme.rs`; `consensus/src/simplex/scheme/` (`fixture`)
 - **When to use:** The mock scheme for almost every target (the `*_cert_mock*` names). The ed25519, secp256r1 and BLS fixtures for codec and reporter-filtering targets.
-- **Example:** `consensus/fuzz/experimental/core/src/simplex.rs` (`SimplexCertificateMock`, `fixture_with`); `consensus/fuzz/experimental/aggregation/src/aggregation_certificate_mock.rs` (`impl_certificate_mock`); `consensus/fuzz/experimental/structures/fuzz_targets/exp_simplex_reporter_filtering.rs` (`fixture`)
+- **Example:** `consensus/fuzz/experimental/core/src/simplex.rs` (`SimplexCertificateMock`, `fixture_with`); `consensus/fuzz/experimental/structures/fuzz_targets/exp_simplex_reporter_filtering.rs` (`fixture`)
 - **Gotchas:** The flags in `fixture_with::<ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>` change verification behavior. Match the flags of the variant you extend. Setting `ATTRIBUTABLE` alone does not make a simplex variant attributable; use `attributable_mock::fixture` (B2).
 
 ### A7. Leader electors
@@ -144,12 +142,6 @@ A harness for a new protocol is usually A1 + A2 + A13 + B3 + B4 + an oracle.
 - **Path:** `consensus/src/simplex/marshal/mocks/application.rs` (`Application`, `manual_ack`); `consensus/src/simplex/marshal/mocks/block.rs` (`Block`)
 - **When to use:** Any marshal harness that checks delivery order or ack handling.
 - **Example:** `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/invariants.rs` (`check_pending_acks`); `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/coding_stack.rs` (`setup_validator_coding`)
-
-### A10. Aggregation mocks
-- **Goal:** An application, monitor and reporter for running aggregation engines in tests.
-- **Path:** `consensus/src/aggregation/mocks/` (`Application`, `Monitor`, `Reporter`)
-- **When to use:** Any aggregation harness.
-- **Example:** `consensus/fuzz/experimental/aggregation/src/aggregation.rs` (`spawn_engines`)
 
 ### A11. Resolver wire types and `TargetedResolver`
 - **Goal:** Decode or forge resolver backfill messages, and observe or script fetches by implementing `TargetedResolver`.
@@ -593,19 +585,13 @@ A harness for a new protocol is usually A1 + A2 + A13 + B3 + B4 + an oracle.
 - **Example:** `consensus/fuzz/experimental/marshal/fuzz_targets/exp_marshal_e2e_standard_deferred_cert_mock_gray_failure.rs`, `exp_marshal_e2e_coding_cert_mock_gray_failure.rs`; the tests of `gray.rs` (as C17's, on both stacks)
 - **Gotchas:** Node 0 runs the honest stack instead of the Disrupter. Each phase waits `MARSHAL_LIVENESS_WINDOW` (360 s) and fails as `marshal: no progress` (B18). The run then requires that no validator blocked another, and the runners' end checks run over four honest nodes (on coding, RD-1 and RB-1 over four shard engines). Every other run keeps its schedule and stack label: without knobs the bound stays 64 and the delay zero.
 
-## E. Aggregation and structures
-
-### E1. Aggregation engine harness
-- **Goal:** Honest aggregation engines on A1 and A2 with fuzzed links, partitions and timeouts, plus a bad-ack injector. It checks that no certificates conflict and that the target height is reached.
-- **Path:** `consensus/fuzz/experimental/aggregation/src/aggregation.rs` (`FuzzInput`, `fuzz`, `spawn_engines`, `spawn_bad_ack_injector`, `check_no_conflicting_certs`)
-- **When to use:** Target `exp_aggregation_cert_mock`. It is also a compact template for an engine harness outside simplex.
-- **Example:** `consensus/fuzz/experimental/aggregation/fuzz_targets/exp_aggregation_cert_mock.rs`
+## E. Structures
 
 ### E2. Codec round-trip targets
 - **Goal:** The pattern for wire types: build an arbitrary value, encode it, decode it and compare; also feed the raw input to `read_cfg` to reach the error paths.
-- **Path:** `consensus/fuzz/experimental/aggregation/src/aggregation_decode.rs` (`fuzz`); `consensus/fuzz/experimental/structures/fuzz_targets/exp_simplex_messages.rs`
+- **Path:** `consensus/fuzz/experimental/structures/fuzz_targets/exp_simplex_messages.rs`
 - **When to use:** Any new encoded type in consensus.
-- **Example:** `consensus/fuzz/experimental/aggregation/fuzz_targets/exp_aggregation_decode.rs`
+- **Example:** `consensus/fuzz/experimental/structures/fuzz_targets/exp_simplex_messages.rs` (`assert_activity_roundtrip`)
 - **Gotchas:** Assert `encode().len() == encode_size()`, and decode borrowed bytes through `Copying`.
 
 ### E3. Data-structure targets

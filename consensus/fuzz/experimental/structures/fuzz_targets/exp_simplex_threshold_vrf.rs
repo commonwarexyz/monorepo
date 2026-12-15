@@ -17,7 +17,7 @@ use commonware_cryptography::{
         tle,
     },
     certificate::{
-        AssemblyError, Attestation, Membership, Scheme as _, Verifier as _, mocks::Fixture,
+        AssemblyError, Attestation, Membership, Roster as _, Scheme as _, Verifier, mocks::Fixture,
     },
     ed25519::{PrivateKey, PublicKey},
     sha256::Digest,
@@ -364,7 +364,7 @@ struct Committee<V: Variant> {
     signers: Vec<Scheme<V>>,
     verifier: Scheme<V>,
     member: Scheme<V>,
-    certificate_verifier: Scheme<V>,
+    certificate_verifier: vrf::CertificateVerifier<V>,
 }
 
 impl<V: Variant> Committee<V> {
@@ -411,9 +411,7 @@ impl<V: Variant> Committee<V> {
         let moved = Scheme::<V>::signer(NAMESPACE, committee.clone(), polynomial.clone(), share);
         assert!(moved.is_none());
 
-        let certificate_verifier = Scheme::<V>::certificate_verifier(NAMESPACE, identity);
-        assert_eq!(certificate_verifier.me(), None);
-        assert!(certificate_verifier.share().is_none());
+        let certificate_verifier = vrf::CertificateVerifier::<V>::new(NAMESPACE, identity);
         assert_eq!(certificate_verifier.identity(), &identity);
 
         assert!(Scheme::<V>::is_batchable());
@@ -653,18 +651,26 @@ fn check_certificates<V: Variant>(
 
     // A batch holds exactly when each of its certificates verifies alone, whether or not the
     // instance knows the committee.
-    for scheme in [committee.role(role), &committee.certificate_verifier] {
-        for ((subject, certificate), valid) in zip_eq(&pairs, &expected) {
-            let verified =
-                scheme.verify_certificate::<_, Digest>(context, *subject, certificate, &Sequential);
-            assert_eq!(verified, *valid);
-        }
-        let bisected = scheme.verify_certificates_bisect::<_, Digest>(context, &pairs, &Sequential);
-        assert_eq!(bisected, expected);
-        let batch = non_empty![@pairs.iter().copied()];
-        let verified = scheme.verify_certificates::<_, Digest, _>(context, batch, &Sequential);
-        assert_eq!(verified, expected.iter().all(|valid| *valid));
+    check_batch(context, committee.role(role), &pairs, &expected);
+    check_batch(context, &committee.certificate_verifier, &pairs, &expected);
+}
+
+/// Checks that `scheme` verifies each certificate alone and in a batch as `expected` says.
+fn check_batch<'a, V: Variant, S>(
+    context: &mut deterministic::Context,
+    scheme: &S,
+    pairs: &[(Subject<'a, Digest>, &'a Certificate<V>)],
+    expected: &[bool],
+) where
+    S: for<'b> Verifier<Subject<'b, Digest> = Subject<'b, Digest>, Certificate = Certificate<V>>,
+{
+    for ((subject, certificate), valid) in zip_eq(pairs, expected) {
+        let verified =
+            scheme.verify_certificate::<_, Digest>(context, *subject, certificate, &Sequential);
+        assert_eq!(verified, *valid);
     }
+    let verified = scheme.verify_certificates::<_, Digest>(context, pairs, &Sequential);
+    assert_eq!(verified, expected);
 }
 
 fn check_seed<V: Variant>(
@@ -713,14 +719,14 @@ fn check_seed<V: Variant>(
             round: forged_round,
         },
     );
-    for scheme in [scheme, &committee.certificate_verifier] {
-        assert!(seed.verify(scheme));
-        assert!(!stray.verify(scheme));
-        assert_eq!(
-            forged.verify(scheme),
-            forged.signature == recovered.seed_signature
-        );
-    }
+    let forged_verifies = forged.signature == recovered.seed_signature;
+    let check = |verifies: &dyn Fn(&Seed<V>) -> bool| {
+        assert!(verifies(&seed));
+        assert!(!verifies(&stray));
+        assert_eq!(verifies(&forged), forged_verifies);
+    };
+    check(&|seed| scheme.verify_seed(seed));
+    check(&|seed| committee.certificate_verifier.verify_seed(seed));
 
     // The seed decrypts exactly the messages encrypted for its round.
     let expected = (target == round).then(|| tle::Block::new(message));

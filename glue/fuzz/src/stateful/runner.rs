@@ -38,20 +38,8 @@ use commonware_utils::{
 };
 use rand::RngExt as _;
 use std::{
-    cell::{Cell, RefCell},
-    collections::BTreeSet,
-    fmt,
-    marker::PhantomData,
-    num::NonZeroUsize,
-    panic,
-    sync::Arc,
+    collections::BTreeSet, fmt, marker::PhantomData, num::NonZeroUsize, panic, sync::Arc,
     time::Duration,
-};
-#[cfg(feature = "dkg")]
-use std::{
-    future::Future,
-    pin::Pin,
-    task::{Context, Poll},
 };
 
 /// Environment variable enabling the per-run report.
@@ -196,148 +184,15 @@ static IN_FLIGHT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 /// does not determine the run on its own.
 static CONTROLS: Mutex<String> = Mutex::new(String::new());
 
-/// A panic recorded inside a [`tolerating`] scope.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Panic {
-    /// The engine whose task raised the panic, or `None` if the task belongs
-    /// to no engine.
-    pub(crate) engine: Option<usize>,
-    /// Where the panic was raised and what it said.
-    pub(crate) message: String,
-}
-
-thread_local! {
-    /// The panics raised on this thread while a [`tolerating`] scope is open
-    /// on it, or `None` outside one.
-    static RECORDED: RefCell<Option<Vec<Panic>>> = const { RefCell::new(None) };
-
-    /// The engine whose task this thread is polling, if the task belongs to
-    /// one.
-    static RUNNING: Cell<Option<usize>> = const { Cell::new(None) };
-}
-
-/// Marks what this thread is running until dropped: a task of one engine, or
-/// code that belongs to no engine.
-struct Running {
-    previous: Option<usize>,
-}
-
-impl Running {
-    fn enter(engine: Option<usize>) -> Self {
-        Self {
-            previous: RUNNING.replace(engine),
-        }
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        RUNNING.set(self.previous);
-    }
-}
-
-/// A future whose panics are attributed to one engine, or to no engine.
-///
-/// The attribution covers every poll of the future and its drop, which is
-/// where the state of an aborted task is released.
-#[cfg(feature = "dkg")]
-struct Attributed<Fut> {
-    engine: Option<usize>,
-    /// Present until the future is dropped.
-    future: Option<Pin<Box<Fut>>>,
-}
-
-#[cfg(feature = "dkg")]
-impl<Fut: Future> Future for Attributed<Fut> {
-    type Output = Fut::Output;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let _running = Running::enter(this.engine);
-        this.future
-            .as_mut()
-            .expect("the future is present until it is dropped")
-            .as_mut()
-            .poll(cx)
-    }
-}
-
-#[cfg(feature = "dkg")]
-impl<Fut> Drop for Attributed<Fut> {
-    fn drop(&mut self) {
-        let _running = Running::enter(self.engine);
-        self.future = None;
-    }
-}
-
-/// The future `start` returns, run so that a panic it raises is attributed
-/// to `engine`.
-///
-/// The attribution covers `start` itself, every poll of the future, and its
-/// drop. The deterministic runtime runs every task on the thread that started
-/// it, so one thread-local mark names the engine whose task is running.
-#[cfg(feature = "dkg")]
-pub(crate) fn attributed<Fut: Future>(
-    engine: usize,
-    start: impl FnOnce() -> Fut,
-) -> impl Future<Output = Fut::Output> {
-    let future = {
-        let _running = Running::enter(Some(engine));
-        Box::pin(start())
-    };
-    Attributed {
-        engine: Some(engine),
-        future: Some(future),
-    }
-}
-
-/// Run `run` attributed to no engine, whatever task calls it.
-///
-/// This is for harness code an engine's task calls into, so that a panic in
-/// it is never taken for the engine's.
-pub(crate) fn unattributed<T>(run: impl FnOnce() -> T) -> T {
-    let _running = Running::enter(None);
-    run()
-}
-
-/// `future`, run attributed to no engine, whatever task awaits it.
-///
-/// This is for a future of the harness that an engine's task awaits: where
-/// [`unattributed`] covers one call, this covers every poll of the future
-/// and its drop.
-#[cfg(feature = "dkg")]
-pub(crate) fn unattributed_future<Fut: Future>(future: Fut) -> impl Future<Output = Fut::Output> {
-    Attributed {
-        engine: None,
-        future: Some(Box::pin(future)),
-    }
-}
-
 /// Print the reproducing input before the process aborts.
 ///
 /// The hook is installed ahead of libFuzzer's, which prints and aborts, so
-/// anything queued after it would never reach the terminal. Inside a
-/// [`tolerating`] scope a panic is only recorded.
+/// anything queued after it would never reach the terminal.
 fn install_input_panic_hook() {
     static HOOK: Once = Once::new();
     HOOK.call_once(|| {
         let previous = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
-            let recorded = RECORDED.with(|recorded| {
-                recorded
-                    .borrow_mut()
-                    .as_mut()
-                    .map(|panics| {
-                        panics.push(Panic {
-                            engine: RUNNING.get(),
-                            message: info.to_string(),
-                        })
-                    })
-                    .is_some()
-            });
-            if recorded {
-                return;
-            }
             let controls = CONTROLS.lock().clone();
             if !controls.is_empty() {
                 eprintln!("Panicked with input: {controls}");
@@ -349,28 +204,6 @@ fn install_input_panic_hook() {
             previous(info);
         }));
     });
-}
-
-/// Run `run` with every panic raised on this thread recorded instead of
-/// reported, and return what it returned, or the payload of the panic that
-/// left it, together with the recorded panics.
-///
-/// This is for a run whose runtime catches the panics of its tasks because
-/// some of them are tolerated. Under libFuzzer every panic aborts the process
-/// from the panic hook, before the runtime can catch it, so while `run`
-/// executes the hook only records. The caller judges what was recorded: the
-/// deterministic runtime polls every task on the thread that started it, so
-/// the record holds exactly the panics of the run, each with the engine its
-/// task was [`attributed`] to.
-#[cfg(feature = "dkg")]
-pub(crate) fn tolerating<T>(run: impl FnOnce() -> T) -> (std::thread::Result<T>, Vec<Panic>) {
-    install_input_panic_hook();
-    RECORDED.with(|recorded| *recorded.borrow_mut() = Some(Vec::new()));
-    let result = panic::catch_unwind(panic::AssertUnwindSafe(run));
-    let recorded = RECORDED
-        .with(|recorded| recorded.borrow_mut().take())
-        .unwrap_or_default();
-    (result, recorded)
 }
 
 /// A run report every driver produces: printable, and able to say whether the

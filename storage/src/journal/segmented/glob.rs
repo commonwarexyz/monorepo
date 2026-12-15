@@ -630,7 +630,8 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
         self.0.size(section)
     }
 
-    /// Prune sections before min.
+    /// Remove sections below `min` and reject access to them until restart.
+    /// The floor never decreases, even if no sections exist. Returns true only on removal.
     pub async fn prune(mut self, min: u64) -> Result<(Self, bool), Error> {
         let (inner, pruned) = self.0.prune(min).await?;
         self.0 = inner;

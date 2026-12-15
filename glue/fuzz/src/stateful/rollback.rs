@@ -418,11 +418,11 @@ impl Filter {
         raw: RawChannels,
         scheme: &Scheme,
     ) -> EngineChannels<
-        impl SenderTrait<PublicKey = PublicKey> + use<M>,
-        impl SenderTrait<PublicKey = PublicKey> + use<M>,
-        impl SenderTrait<PublicKey = PublicKey> + use<M>,
-        impl SenderTrait<PublicKey = PublicKey> + use<M>,
-        impl SenderTrait<PublicKey = PublicKey> + use<M>,
+        impl SenderTrait<Name = PublicKey> + use<M>,
+        impl SenderTrait<Name = PublicKey> + use<M>,
+        impl SenderTrait<Name = PublicKey> + use<M>,
+        impl SenderTrait<Name = PublicKey> + use<M>,
+        impl SenderTrait<Name = PublicKey> + use<M>,
     > {
         let forwarder = |channel| self.forwarder::<M>(channel, scheme.clone());
         let (vote, _) = raw.vote.0.split_with(forwarder(Channel::Vote));

@@ -1,0 +1,38 @@
+[package]
+name = "commonware-cryptography-crc"
+edition.workspace = true
+rust-version.workspace = true
+publish = true
+version.workspace = true
+license.workspace = true
+description = "Compute CRC-32C checksums."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/cryptography/crc"
+documentation = "https://docs.rs/commonware-cryptography-crc"
+
+[lints]
+workspace = true
+
+[dependencies]
+commonware-macros.workspace = true
+commonware-simd.workspace = true
+
+[dev-dependencies]
+commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-bench.workspace = true
+commonware-invariants.workspace = true
+criterion.workspace = true
+
+[lib]
+bench = false
+
+[[bench]]
+name = "crc32c"
+harness = false
+path = "src/benches/bench.rs"
+required-features = [ "std" ]
+
+[features]
+default = [ "std" ]
+std = [ "commonware-simd/std" ]

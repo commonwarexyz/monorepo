@@ -232,7 +232,7 @@ impl<B: Backend, M: Marshal> CorrectApp<B, M> {
 }
 
 impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
-    type SigningScheme = Scheme;
+    type Verifier = Scheme;
     type Context = Ctx<M>;
     type Block = Block<M>;
     type Databases = Databases<B>;
@@ -466,7 +466,7 @@ impl<B: Backend, M: Marshal> FaultyApp<B, M> {
 }
 
 impl<B: Backend, M: Marshal> Application<Runtime> for FaultyApp<B, M> {
-    type SigningScheme = Scheme;
+    type Verifier = Scheme;
     type Context = Ctx<M>;
     type Block = Block<M>;
     type Databases = Databases<B>;

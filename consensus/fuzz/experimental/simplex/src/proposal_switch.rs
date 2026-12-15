@@ -609,7 +609,7 @@ struct Rewriting<T> {
 }
 
 impl<T: LimitedSender> LimitedSender for Rewriting<T> {
-    type PublicKey = T::PublicKey;
+    type Name = T::Name;
     type Checked<'a>
         = RewritingChecked<T::Checked<'a>>
     where
@@ -617,7 +617,7 @@ impl<T: LimitedSender> LimitedSender for Rewriting<T> {
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         let plant = self.plant;
         let done = self.done.clone();
@@ -639,9 +639,9 @@ struct RewritingChecked<C> {
 }
 
 impl<C: CheckedSender> CheckedSender for RewritingChecked<C> {
-    type PublicKey = C::PublicKey;
+    type Name = C::Name;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         self.inner.recipients()
     }
 

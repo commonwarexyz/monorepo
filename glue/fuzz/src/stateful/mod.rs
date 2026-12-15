@@ -59,7 +59,7 @@
 //! - `probe` drives the real `Probe` actors through their public boundaries
 //!   under an adversarial event program and checks floor provenance.
 //! - `observe` holds what a probe driver watches an actor through and seeds a
-//!   marshal with, shared with the DKG probe driver.
+//!   marshal with.
 //! - `invariants` records what each engine delivered, committed, and verified,
 //!   and holds the checks.
 //! - `torn_crash` crashes a whole runtime so unsynced writes can tear, and
@@ -82,7 +82,6 @@ mod marshal;
 #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
 mod net_faults;
 #[cfg(any(
-    feature = "dkg",
     feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-cert-mock-twins",
     feature = "stateful-cert-mock-twins-coding"

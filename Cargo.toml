@@ -17,6 +17,7 @@ members = [
     "conformance/macros",
     "consensus",
     "cryptography",
+    "cryptography/crc",
     "cryptography/curve25519",
     "cryptography/fn-dsa",
     "cryptography/ml-dsa",
@@ -39,9 +40,9 @@ members = [
     "utils",
     "examples/bridge",
     "examples/chat",
-    "examples/dkg",
     "examples/estimator",
     "examples/log",
+    "examples/upgrade",
 
     # Fuzz builds
     "actor/fuzz",
@@ -52,7 +53,6 @@ members = [
     "coding/fuzz",
     "collector/fuzz",
     "consensus/fuzz",
-    "consensus/fuzz/experimental/aggregation",
     "consensus/fuzz/experimental/core",
     "consensus/fuzz/experimental/marshal",
     "consensus/fuzz/experimental/simplex",
@@ -73,15 +73,7 @@ members = [
     "storage/fuzz",
     "utils/fuzz"
 ]
-exclude = [
-    ".github/dylints/benchmark_allocator",
-    ".github/dylints/borrowed_child_context",
-    ".github/dylints/child_attribute_name_conflict",
-    ".github/dylints/implied_bounds",
-    ".github/dylints/owned_span_parent",
-    ".github/dylints/span_name_style",
-    ".github/dylints/tracing_int_fields",
-]
+exclude = [".github/dylints"]
 resolver = "2"
 
 [workspace.metadata.dylint]
@@ -163,13 +155,13 @@ commonware-conformance = { version = "2026.11.0", path = "conformance" }
 commonware-conformance-macros = { version = "2026.11.0", path = "conformance/macros" }
 commonware-consensus = { version = "2026.11.0", path = "consensus" }
 commonware-cryptography = { version = "2026.11.0", path = "cryptography", default-features = false }
+commonware-cryptography-crc = { version = "2026.11.0", path = "cryptography/crc", default-features = false }
 commonware-cryptography-curve25519 = { version = "2026.11.0", path = "cryptography/curve25519", default-features = false }
 commonware-cryptography-fn-dsa = { version = "2026.11.0", path = "cryptography/fn-dsa", default-features = false }
 commonware-cryptography-ml-dsa = { version = "2026.11.0", path = "cryptography/ml-dsa", default-features = false }
 commonware-cryptography-ml-kem = { version = "2026.11.0", path = "cryptography/ml-kem", default-features = false }
 commonware-deployer = { version = "2026.11.0", path = "deployer", default-features = false }
 commonware-formatting = { version = "2026.11.0", path = "formatting", default-features = false }
-commonware-glue = { version = "2026.11.0", path = "glue" }
 commonware-invariants = { version = "2026.11.0", path = "invariants" }
 commonware-macros = { version = "2026.11.0", path = "macros", default-features = false }
 commonware-macros-impl = { version = "2026.11.0", path = "macros/impl" }
@@ -186,8 +178,6 @@ commonware-utils = { version = "2026.11.0", path = "utils", default-features = f
 console-subscriber = "0.5.0"
 const-hex = { version = "1.19.1", default-features = false }
 cpufeatures = "0.3.1"
-crc = "3.4.0"
-crc-fast = { version = "1.10.0", default-features = false }
 criterion = "0.8.2"
 crossbeam-deque = "0.8.7"
 crossbeam-queue = "0.3.13"
@@ -205,7 +195,6 @@ futures = "0.3.34"
 futures-timer = "3.0.4"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 glob = "0.3.3"
-governor = "0.10.4"
 gungraun = "0.19.4"
 hashbrown = { version = "0.17.1", default-features = false, features = ["default-hasher"] }
 http-body-util = "0.1.4"
@@ -259,7 +248,7 @@ sysinfo = "0.39.6"
 tempfile = "3.27.0"
 thiserror = { version = "2.0.18", default-features = false }
 tikv-jemallocator = "0.7.0"
-tokio = "1.52.3"
+tokio = "1.54.2"
 toml = "1.1.3"
 tracing = "0.1.44"
 tracing-opentelemetry = "0.33.0"
@@ -281,6 +270,11 @@ debug = true
 overflow-checks = true
 # Keep line tables for file:line in panics and backtraces, but skip variable-level
 # debuginfo to speed up codegen and linking. Use `debug = 2` for debugger sessions.
+debug = "line-tables-only"
+
+# Pin host build-script and proc-macro debuginfo so test, doc-test, and all-targets
+# builds share the same compile units in kache (inherited by [profile.test]).
+[profile.dev.build-override]
 debug = "line-tables-only"
 
 [profile.release]
@@ -338,6 +332,9 @@ opt-level = 3
 [profile.test.package.commonware-cryptography]
 opt-level = 3
 
+[profile.test.package.commonware-cryptography-crc]
+opt-level = 3
+
 [profile.test.package.commonware-cryptography-fn-dsa]
 opt-level = 3
 
@@ -345,12 +342,6 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.commonware-cryptography-ml-kem]
-opt-level = 3
-
-[profile.test.package.crc]
-opt-level = 3
-
-[profile.test.package.crc-fast]
 opt-level = 3
 
 [profile.test.package.ctutils]

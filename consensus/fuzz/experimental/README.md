@@ -15,10 +15,9 @@ fuzz targets of `main`; see [its README](../README.md).
 | [`simplex/`](./simplex) | `commonware-consensus-fuzz-simplex` | Simplex consensus harnesses: mode dispatch, invariants, happens-before and state coverage, ByzzFuzz, Mallory, and chaos. |
 | [`marshal/`](./marshal) | `commonware-consensus-fuzz-marshal` | Marshal store, end-to-end, and scenario harnesses. |
 | [`structures/`](./structures) | `commonware-consensus-fuzz-structures` | Data-structure and message targets. Self-contained, no library. |
-| [`aggregation/`](./aggregation) | `commonware-consensus-fuzz-aggregation` | Aggregation engine and decode harnesses. |
 
-`simplex`, `marshal`, and `aggregation` depend on `core`. `structures` depends only on
-the published crates.
+`simplex` and `marshal` depend on `core`. `structures` depends only on the published
+crates.
 
 [`COMPONENTS.md`](./COMPONENTS.md) catalogs the reusable harness and test components.
 
@@ -153,11 +152,6 @@ cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/simplex exp_simpl
 - `exp_simplex_messages`
 - `exp_simplex_reporter_filtering`
 - `exp_simplex_threshold_vrf`
-
-### `aggregation` (`--fuzz-dir consensus/fuzz/experimental/aggregation`)
-
-- `exp_aggregation_cert_mock`
-- `exp_aggregation_decode`
 
 ## Simplex Fuzzing
 

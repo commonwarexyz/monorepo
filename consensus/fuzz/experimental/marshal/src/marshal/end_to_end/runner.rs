@@ -140,7 +140,7 @@ use commonware_consensus_fuzz_core::{
 };
 use commonware_cryptography::{
     Committable as _, Digest, Digestible,
-    certificate::{ConstantProvider, Scheme as CertificateScheme},
+    certificate::{ConstantProvider, Roster as _, Scheme as CertificateScheme},
     sha256::Digest as Sha256Digest,
 };
 use commonware_p2p::{CheckedSender, LimitedSender, Recipients, simulated::Link};
@@ -343,7 +343,7 @@ async fn run_liveness_phases<BL, KEY>(
     stack: &str,
 ) where
     BL: Block,
-    KEY: commonware_cryptography::PublicKey,
+    KEY: commonware_utils::Array,
 {
     // Phase 1: hold the pre-GST network fault until either every honest
     // marshal reaches `required` or the fault phase expires. The root
@@ -477,7 +477,7 @@ pub(super) fn signer_of<P: Simplex>(scheme: &SchemeOf<P>) -> Participant {
 /// [`yielding_sync::turns`] executor iterations, plus one to start and one to
 /// finish, and each iteration while it waits advances the clock one cycle.
 fn sync_settled(read: SystemTime, crashed: SystemTime) -> bool {
-    crashed >= read + deterministic::Config::new().cycle() * (yielding_sync::turns() + 2)
+    crashed >= read + deterministic::Config::new().cycle().get() * (yielding_sync::turns() + 2)
 }
 
 /// What a crash victim's marshal answered before the cut: its processed height,
@@ -1538,9 +1538,9 @@ pub(super) fn force_poison(input: &mut MarshalDisrupterInput) {
 /// Releases the clock of a ledger poison when the root future ends or unwinds:
 /// the runtime asserts that no context outlives the run, and on a panic that
 /// assertion would replace the panic's own message.
-struct LedgerClock<K: commonware_cryptography::PublicKey>(Option<CertificatePoison<K>>);
+struct LedgerClock<K: commonware_utils::Array>(Option<CertificatePoison<K>>);
 
-impl<K: commonware_cryptography::PublicKey> Drop for LedgerClock<K> {
+impl<K: commonware_utils::Array> Drop for LedgerClock<K> {
     fn drop(&mut self) {
         if let Some(ledger) = self.0.as_ref() {
             ledger.stop_ledger();
@@ -1549,7 +1549,7 @@ impl<K: commonware_cryptography::PublicKey> Drop for LedgerClock<K> {
 }
 
 /// Evaluates the retry check of a ledger poison at the current simulated time.
-fn evaluate_retry<K: commonware_cryptography::PublicKey>(
+fn evaluate_retry<K: commonware_utils::Array>(
     ledger: &CertificatePoison<K>,
     context: &deterministic::Context,
 ) {
@@ -1570,7 +1570,7 @@ pub(crate) enum Recorded<I, L> {
 }
 
 impl<S: LimitedSender> LimitedSender for Recorded<S, LedgerSender<S>> {
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
     type Checked<'a>
         = Recorded<S::Checked<'a>, LedgerChecked<S::Checked<'a>>>
     where
@@ -1578,7 +1578,7 @@ impl<S: LimitedSender> LimitedSender for Recorded<S, LedgerSender<S>> {
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         match self {
             Self::Plain(inner) => inner.check(recipients).map(Recorded::Plain),
@@ -1588,9 +1588,9 @@ impl<S: LimitedSender> LimitedSender for Recorded<S, LedgerSender<S>> {
 }
 
 impl<C: CheckedSender> CheckedSender for Recorded<C, LedgerChecked<C>> {
-    type PublicKey = C::PublicKey;
+    type Name = C::Name;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         match self {
             Self::Plain(inner) => inner.recipients(),
             Self::Ledger(inner) => inner.recipients(),
@@ -1608,7 +1608,7 @@ impl<C: CheckedSender> CheckedSender for Recorded<C, LedgerChecked<C>> {
 impl<R, K> Reporter for Recorded<R, LedgerReporter<R, K>>
 where
     R: Reporter,
-    K: commonware_cryptography::PublicKey,
+    K: commonware_utils::Array,
     LedgerReporter<R, K>: Reporter<Activity = R::Activity>,
 {
     type Activity = R::Activity;
@@ -1627,17 +1627,17 @@ where
 #[derive(Clone)]
 pub(crate) struct LedgerSender<S: LimitedSender> {
     inner: S,
-    poison: Option<CertificatePoison<S::PublicKey>>,
+    poison: Option<CertificatePoison<S::Name>>,
 }
 
 impl<S: LimitedSender> LedgerSender<S> {
-    pub(crate) const fn new(inner: S, poison: Option<CertificatePoison<S::PublicKey>>) -> Self {
+    pub(crate) const fn new(inner: S, poison: Option<CertificatePoison<S::Name>>) -> Self {
         Self { inner, poison }
     }
 }
 
 impl<S: LimitedSender> LimitedSender for LedgerSender<S> {
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
     type Checked<'a>
         = LedgerChecked<S::Checked<'a>>
     where
@@ -1645,7 +1645,7 @@ impl<S: LimitedSender> LimitedSender for LedgerSender<S> {
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         let poison = self.poison.clone();
         self.inner
@@ -1657,13 +1657,13 @@ impl<S: LimitedSender> LimitedSender for LedgerSender<S> {
 /// The checked sender of a [LedgerSender].
 pub(crate) struct LedgerChecked<C: CheckedSender> {
     inner: C,
-    poison: Option<CertificatePoison<C::PublicKey>>,
+    poison: Option<CertificatePoison<C::Name>>,
 }
 
 impl<C: CheckedSender> CheckedSender for LedgerChecked<C> {
-    type PublicKey = C::PublicKey;
+    type Name = C::Name;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         self.inner.recipients()
     }
 
@@ -1686,12 +1686,12 @@ impl<C: CheckedSender> CheckedSender for LedgerChecked<C> {
 /// finalization and certification the engine reports, and forwards every
 /// activity unchanged. Without a poison it only forwards.
 #[derive(Clone)]
-pub(crate) struct LedgerReporter<R, K: commonware_cryptography::PublicKey> {
+pub(crate) struct LedgerReporter<R, K: commonware_utils::Array> {
     inner: R,
     poison: Option<CertificatePoison<K>>,
 }
 
-impl<R, K: commonware_cryptography::PublicKey> LedgerReporter<R, K> {
+impl<R, K: commonware_utils::Array> LedgerReporter<R, K> {
     pub(crate) const fn new(inner: R, poison: Option<CertificatePoison<K>>) -> Self {
         Self { inner, poison }
     }
@@ -1702,7 +1702,7 @@ where
     S: SimplexScheme<D>,
     D: commonware_cryptography::Digest,
     R: Reporter<Activity = Activity<S, D>>,
-    K: commonware_cryptography::PublicKey,
+    K: commonware_utils::Array,
 {
     type Activity = R::Activity;
 

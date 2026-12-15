@@ -4,9 +4,8 @@ use arbitrary::Arbitrary;
 use commonware_codec::codec::FixedSize;
 use commonware_cryptography::{Signer, ed25519};
 use commonware_p2p::{
-    AddressableManager as _, AddressableTrackedPeers, Channel, Manager as _, Provider as _,
-    Receiver as ReceiverTrait, Recipients, Sender as SenderTrait, TrackedPeers, simulated,
-    types::Address,
+    AddressableManager as _, Channel, Manager as _, Provider as _, Receiver as ReceiverTrait,
+    Recipients, Sender as SenderTrait, TrackedPeers, simulated, types::Address,
 };
 use commonware_runtime::{Clock, IoBuf, Quota, Runner, Supervisor as _, deterministic};
 use commonware_utils::{
@@ -371,8 +370,7 @@ fn fuzz(input: FuzzInput) {
                     let primary = mask_to_address_map(primary_mask, &peer_pks);
                     let secondary = mask_to_address_map(secondary_mask, &peer_pks);
                     let mut socket_manager = oracle.socket_manager();
-                    let _ =
-                        socket_manager.track(id, AddressableTrackedPeers::new(primary, secondary));
+                    let _ = socket_manager.track(id, TrackedPeers::new(primary, secondary));
                 }
 
                 Operation::PeerSetLookup { id } => {

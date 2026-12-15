@@ -22,7 +22,9 @@ use commonware_storage::{
     rmap::RMap,
 };
 use commonware_storage_fuzz::faulted_recovery;
-use commonware_utils::{Entropy, NZU16, NZU64, NZUsize, Probability, sequence::FixedBytes};
+use commonware_utils::{
+    Entropy, NZU8, NZU16, NZU32, NZU64, NZUsize, Probability, sequence::FixedBytes,
+};
 use libfuzzer_sys::fuzz_target;
 
 type Key = FixedBytes<16>;
@@ -80,8 +82,8 @@ fn config() -> Config<()> {
         metadata_partition: "immutable-recovery-metadata".into(),
         freezer_table_partition: "immutable-recovery-table".into(),
         freezer_table_initial_size: 4,
-        freezer_table_resize_frequency: 1,
-        freezer_table_resize_chunk_size: 1,
+        freezer_table_resize_frequency: NZU8!(1),
+        freezer_table_resize_chunk_size: NZU32!(1),
         freezer_key_partition: "immutable-recovery-keys".into(),
         // A page size that no key-record size divides, so terminal boundary entries straddle
         // pages and restore exercises the multi-page tail read.

@@ -514,10 +514,9 @@ fn fuzz(input: FuzzInput) {
                     let pruned;
                     (journal, pruned) = journal.prune(min).await.expect("prune failed");
                     assert_eq!(pruned, expected, "prune reported a wrong outcome");
-                    if pruned {
-                        model.sections.retain(|&section, _| section >= min);
-                        model.floor = min;
-                    }
+                    // The floor advances even when no section is removed.
+                    model.sections.retain(|&section, _| section >= min);
+                    model.floor = model.floor.max(min);
                     check(&journal, &model).await;
                 }
 

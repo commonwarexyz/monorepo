@@ -596,8 +596,8 @@ fn fuzz(input: FuzzInput) {
                         match result {
                             Ok((journal, did_prune)) => {
                                 oversized = journal;
+                                prune_floor = prune_floor.max(min);
                                 if did_prune {
-                                    prune_floor = prune_floor.max(min);
                                     counts.retain(|&section, _| section >= min);
                                     durable.retain(|&section, _| section >= min);
                                     model.retain(|&section, _| section >= min);

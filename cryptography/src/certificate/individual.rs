@@ -1,37 +1,46 @@
 //! Certificates that carry one signature from each signer.
 //!
-//! An individual certificate pairs a bitmap of its signers with each signer's signature. A verifier
-//! checks every signature on its own, so any [`Signer`] can back one and each signature stays
-//! attributable to its signer. [`Generic`] implements the scheme for signing keys of one type, and
-//! each scheme module provides a macro that wraps it in a protocol's [`Scheme`] implementation.
+//! An individual certificate pairs a bitmap of its signers with each signer's signature. Any
+//! [`Signer`] can back one and each signature stays attributable to its signer. [`Generic`]
+//! implements the scheme for signing keys of one type, verifying signatures one by one or in
+//! batches when the public key implements [`BatchVerifier`]. Each scheme module provides a macro
+//! that wraps it in a protocol's [`Scheme`] implementation.
 
 #[cfg(feature = "mocks")]
 pub mod mocks;
 
 use crate::{
-    Signature, Signer, Verifier as _,
-    certificate::{AssemblyError, Attestation, Namespace, Scheme, Signers, Subject, Verification},
+    BatchEntry, BatchVerifier, Signature, Signer, Verifier as _,
+    certificate::{
+        AssemblyError, Attestation, Namespace, Scheme, Signers, Subject, Verification, Verifier,
+    },
 };
 #[cfg(not(feature = "std"))]
-use alloc::{collections::BTreeSet, vec::Vec};
-use bytes::BufMut;
+use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
+use bytes::{BufMut, Bytes};
 use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize, Read, ReadRangeExt, Write, types::lazy::Lazy,
 };
+use commonware_parallel::Strategy;
 use commonware_utils::{
-    Participant, Widen,
+    Array, Faults, Participant, Widen,
     iter::NonEmpty,
     ordered::{BiMap, Quorum, Set},
 };
+use core::fmt;
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
-/// Individual certificate scheme for a committee whose identity keys `P` order and index its
+/// Individual certificate scheme for a committee whose participant names `P` order and index its
 /// participants. Each participant signs with a key of type `K`, and its signing public key sits
-/// at the same index as its identity key.
-#[derive(Clone, Debug)]
-pub struct Generic<P: crate::PublicKey, K: Signer, N: Namespace> {
+/// at the same index as its name.
+///
+/// The `verify_*` methods check signatures one by one. When `K::PublicKey` implements
+/// [`BatchVerifier`], callers can also choose the `verify_*_batch` methods to check signatures
+/// in one batch.
+#[derive(Clone)]
+pub struct Generic<P: Array, K: Signer, N: Namespace> {
     /// Participants in the committee.
     pub participants: BiMap<P, K::PublicKey>,
     /// Key used for generating signatures.
@@ -40,12 +49,20 @@ pub struct Generic<P: crate::PublicKey, K: Signer, N: Namespace> {
     pub namespace: N,
 }
 
-impl<P: crate::PublicKey, K: Signer, N: Namespace> Generic<P, K, N> {
+impl<P: Array, K: Signer, N: Namespace> fmt::Debug for Generic<P, K, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Generic")
+            .field("participants", &self.participants)
+            .field("signer", &self.signer_index())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
     /// Creates a new scheme instance with the provided key material.
     ///
-    /// Participants have both an identity key and a signing key. The identity key
-    /// is used for participant set ordering and indexing, while the signing key is used for
-    /// signing and verification.
+    /// Each participant has a name and a signing key. The name is used for participant set
+    /// ordering and indexing, while the signing key is used for signing and verification.
     ///
     /// Returns `None` if the provided private key does not match any signing key
     /// in the participant set.
@@ -70,9 +87,8 @@ impl<P: crate::PublicKey, K: Signer, N: Namespace> Generic<P, K, N> {
 
     /// Builds a verifier that can authenticate signatures and certificates.
     ///
-    /// Participants have both an identity key and a signing key. The identity key
-    /// is used for participant set ordering and indexing, while the signing key is used for
-    /// verification.
+    /// Each participant has a name and a signing key. The name is used for participant set
+    /// ordering and indexing, while the signing key is used for verification.
     pub fn verifier(namespace: &[u8], participants: BiMap<P, K::PublicKey>) -> Self {
         Self {
             participants,
@@ -81,7 +97,7 @@ impl<P: crate::PublicKey, K: Signer, N: Namespace> Generic<P, K, N> {
         }
     }
 
-    /// Returns the ordered set of identity keys.
+    /// Returns the ordered set of participant names.
     pub const fn participants(&self) -> &Set<P> {
         self.participants.keys()
     }
@@ -167,7 +183,7 @@ impl<P: crate::PublicKey, K: Signer, N: Namespace> Generic<P, K, N> {
         Verification::new(verified, invalid.into_iter().collect())
     }
 
-    /// Assembles a certificate from a non-empty collection of attestations.
+    /// Assembles a certificate with signatures in signer index order.
     pub fn assemble<S, I>(
         &self,
         attestations: NonEmpty<I>,
@@ -176,11 +192,17 @@ impl<P: crate::PublicKey, K: Signer, N: Namespace> Generic<P, K, N> {
         S: Scheme<Signature = K::Signature>,
         I: Iterator<Item = Attestation<S>>,
     {
-        // Collect the signers and signatures.
-        let mut entries = Vec::new();
+        let participants = self.participants();
+
+        // Cap the initial reservation at the committee size because the caller controls
+        // the iterator's size hint.
+        let attestations = attestations.into_iter();
+        let mut entries = Vec::with_capacity(attestations.size_hint().0.min(participants.len()));
+
+        // Collect each signer and its decoded signature in one pass over the attestations.
         for Attestation { signer, signature } in attestations {
-            self.participants
-                .value(signer.into())
+            participants
+                .key(signer)
                 .ok_or(AssemblyError::UnknownSigner(signer))?;
             let signature = signature
                 .get()
@@ -189,20 +211,24 @@ impl<P: crate::PublicKey, K: Signer, N: Namespace> Generic<P, K, N> {
             entries.push((signer, signature));
         }
 
-        // Sort the signatures by signer index.
+        // Sort by signer index so the signatures follow the bitmap's iteration order.
         entries.sort_by_key(|(signer, _)| *signer);
-        let (signer, signatures): (Vec<Participant>, Vec<_>) = entries.into_iter().unzip();
-        let signers = Signers::try_from((self.participants.keys(), signer))?
-            .require(self.participants.quorum::<S::Faults>())?;
-        let signatures = signatures.into_iter().map(Lazy::from).collect();
 
-        Ok(Certificate {
-            signers,
-            signatures,
-        })
+        // Reject duplicate signers and require a quorum of distinct participants.
+        let signers = Signers::try_from((participants, entries.iter().map(|(signer, _)| *signer)))?
+            .require(participants.quorum::<S::Faults>())?;
+
+        // Store decoded signatures. Keeping a deferred Lazy would also keep its input
+        // buffer alive for the lifetime of the certificate.
+        let signatures = entries
+            .into_iter()
+            .map(|(_, signature)| Lazy::from(signature))
+            .collect();
+
+        Ok(Certificate::new(signers, signatures))
     }
 
-    /// Verifies a certificate by checking each signature individually.
+    /// Checks the quorum required by `S` and verifies each signature individually.
     pub fn verify_certificate<S, R>(
         &self,
         _rng: &mut R,
@@ -210,28 +236,18 @@ impl<P: crate::PublicKey, K: Signer, N: Namespace> Generic<P, K, N> {
         certificate: &Certificate<K::Signature>,
     ) -> bool
     where
-        S: Scheme,
+        S: Verifier,
         R: CryptoRng,
     {
-        // If the certificate signers length does not match the participant set, return false.
-        if certificate.signers.len() != self.participants.len() {
-            return false;
-        }
-
-        // If the certificate signers and signatures counts differ, return false.
-        if certificate.signers.count() != certificate.signatures.len() {
-            return false;
-        }
-
-        // If the certificate does not meet the quorum, return false.
-        if certificate.signers.count() < Widen::widen(self.participants.quorum::<S::Faults>()) {
+        // Check the signer count and quorum before decoding signatures.
+        if !certificate.valid_for::<S::Faults>(self.participants()) {
             return false;
         }
 
         // Verify each signature against its signer's key.
         let namespace = subject.namespace(&self.namespace);
         let message = subject.message();
-        for (signer, signature) in certificate.signers.iter().zip(&certificate.signatures) {
+        for (signer, signature) in certificate.signers().iter().zip(certificate.signatures()) {
             let Some(public_key) = self.participants.value(signer.into()) else {
                 return false;
             };
@@ -249,11 +265,6 @@ impl<P: crate::PublicKey, K: Signer, N: Namespace> Generic<P, K, N> {
     /// Returns whether signatures can be attributed to individual signers.
     pub const fn is_attributable() -> bool {
         true
-    }
-
-    /// Returns whether this scheme benefits from batch verification.
-    pub const fn is_batchable() -> bool {
-        false
     }
 
     /// Returns an upper bound on the encoded certificate size for at most `participants`
@@ -278,13 +289,256 @@ impl<P: crate::PublicKey, K: Signer, N: Namespace> Generic<P, K, N> {
     }
 }
 
-/// Certificate carrying a signer bitmap and one signature per signer.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Certificate<S: Signature> {
+impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N>
+where
+    K::PublicKey: BatchVerifier,
+{
+    /// Verifies attestations in one batch. If the batch fails, checks each candidate attestation
+    /// individually to identify invalid signers.
+    ///
+    /// On inputs with duplicate signers, every attestation of a signer that has an invalid
+    /// attestation is excluded from `verified`.
+    pub fn verify_attestations_batch<S, R, I>(
+        &self,
+        rng: &mut R,
+        subject: impl Subject<Namespace = N>,
+        attestations: I,
+        strategy: &impl Strategy,
+    ) -> Verification<S>
+    where
+        S: Scheme<Signature = K::Signature>,
+        R: CryptoRng,
+        I: IntoIterator<Item = Attestation<S>>,
+    {
+        // All attestations authenticate the same message.
+        let namespace = subject.namespace(&self.namespace);
+        let message = subject.message();
+
+        // Exclude unknown signers and undecodable signatures before drawing randomness.
+        let attestations = attestations.into_iter();
+        let mut invalid = BTreeSet::new();
+        let mut candidates = Vec::with_capacity(attestations.size_hint().0);
+        for attestation in attestations {
+            let Some(public_key) = self.participants.value(attestation.signer.into()) else {
+                invalid.insert(attestation.signer);
+                continue;
+            };
+            if attestation.signature.get().is_none() {
+                invalid.insert(attestation.signer);
+                continue;
+            }
+            candidates.push((attestation, public_key));
+        }
+
+        // Verify all candidates in one batch, skipping an empty batch to leave `rng` untouched.
+        if !candidates.is_empty()
+            && !K::PublicKey::verify_batch(
+                rng,
+                &candidates,
+                |_, (attestation, public_key)| BatchEntry {
+                    namespace,
+                    message: &message,
+                    public_key,
+                    signature: attestation.signature.get().expect("validated signature"),
+                },
+                strategy,
+            )
+        {
+            // Check each candidate individually to identify invalid signers.
+            for (attestation, public_key) in &candidates {
+                let signature = attestation.signature.get().expect("validated signature");
+                if !public_key.verify(namespace, &message, signature) {
+                    invalid.insert(attestation.signer);
+                }
+            }
+        }
+
+        // Reject every attestation from a signer that fails verification.
+        let verified = candidates
+            .into_iter()
+            .filter(|(attestation, _)| !invalid.contains(&attestation.signer))
+            .map(|(attestation, _)| attestation)
+            .collect();
+
+        Verification::new(verified, invalid.into_iter().collect())
+    }
+
+    /// Stages a certificate and returns the subject's namespace and message.
+    ///
+    /// Returns `None` if the certificate structure or a signature encoding is invalid. Earlier
+    /// signatures may already have been staged.
+    fn stage_certificate<'a, F: Faults>(
+        &'a self,
+        subject: impl Subject<Namespace = N>,
+        certificate: &'a Certificate<K::Signature>,
+        mut stage: impl FnMut(&'a K::PublicKey, &'a K::Signature),
+    ) -> Option<(&'a [u8], Bytes)> {
+        // Check the signer count and quorum before decoding signatures.
+        if !certificate.valid_for::<F>(self.participants()) {
+            return None;
+        }
+
+        // Stage each signing key and decoded signature in signer index order.
+        for (signer, signature) in certificate.signers().iter().zip(certificate.signatures()) {
+            stage(self.participants.value(signer.into())?, signature.get()?);
+        }
+
+        Some((subject.namespace(&self.namespace), subject.message()))
+    }
+
+    /// Checks the quorum required by `S` and verifies all signatures in one batch.
+    pub fn verify_certificate_batch<S, R>(
+        &self,
+        rng: &mut R,
+        subject: impl Subject<Namespace = N>,
+        certificate: &Certificate<K::Signature>,
+        strategy: &impl Strategy,
+    ) -> bool
+    where
+        S: Verifier,
+        R: CryptoRng,
+    {
+        // Stage every key and signature before drawing verification randomness.
+        let mut entries = Vec::with_capacity(certificate.signatures().len());
+        let Some((namespace, message)) =
+            self.stage_certificate::<S::Faults>(subject, certificate, |public_key, signature| {
+                entries.push((public_key, signature));
+            })
+        else {
+            return false;
+        };
+
+        // Verify all staged entries in one batch.
+        K::PublicKey::verify_batch(
+            rng,
+            &entries,
+            |_, (public_key, signature)| BatchEntry {
+                namespace,
+                message: &message,
+                public_key,
+                signature,
+            },
+            strategy,
+        )
+    }
+
+    /// Returns `true` only if every certificate meets the quorum required by `S` and verifies
+    /// for its subject. A failed batch does not identify which certificates failed.
+    ///
+    /// For one result per certificate, use [`Verifier::verify_certificates`].
+    pub fn verify_certificates_batch<'a, S, R, T, I>(
+        &self,
+        rng: &mut R,
+        certificates: NonEmpty<I>,
+        strategy: &impl Strategy,
+    ) -> bool
+    where
+        S: Verifier,
+        T: Subject<Namespace = N>,
+        R: CryptoRng,
+        I: Iterator<Item = (T, &'a Certificate<K::Signature>)>,
+    {
+        // Stage every certificate and its message before drawing verification randomness.
+        let per_certificate = self.participants.len();
+        let certificates = certificates.into_iter();
+        let mut messages = Vec::with_capacity(certificates.size_hint().0);
+        let mut entries =
+            Vec::with_capacity(certificates.size_hint().0.saturating_mul(per_certificate));
+        for (subject, certificate) in certificates {
+            let index = messages.len();
+            let Some(message) = self.stage_certificate::<S::Faults>(
+                subject,
+                certificate,
+                |public_key, signature| {
+                    entries.push((index, public_key, signature));
+                },
+            ) else {
+                return false;
+            };
+            messages.push(message);
+        }
+
+        // Verify all staged entries across every certificate in one batch.
+        K::PublicKey::verify_batch(
+            rng,
+            &entries,
+            |_, (index, public_key, signature)| BatchEntry {
+                namespace: messages[*index].0,
+                message: &messages[*index].1,
+                public_key,
+                signature,
+            },
+            strategy,
+        )
+    }
+}
+
+/// Immutable payload shared by a [`Certificate`] and its clones.
+// One Arc allocation holds both fields because they share a lifetime. Cloning a
+// certificate increments just one reference count.
+#[derive(PartialEq, Eq, Hash)]
+struct Inner<S: Signature> {
     /// Bitmap of participant indices that contributed signatures.
-    pub signers: Signers,
-    /// Signatures emitted by the respective participants ordered by signer index.
-    pub signatures: Vec<Lazy<S>>,
+    signers: Signers,
+
+    /// One signature per set bit, in ascending signer index order.
+    signatures: Vec<Lazy<S>>,
+}
+
+/// Certificate carrying a signer bitmap and one signature per signer.
+///
+/// A certificate is a handle to an immutable payload. Cloning creates a new handle in `O(1)`,
+/// and clones share the results of lazy signature decoding. Equality and hashing depend only
+/// on the signer bitmap and signatures.
+///
+/// ```text
+///   Certificate -+            +-> signer bitmap
+///                +-> payload -+
+///   clone -------+            +-> lazy signatures
+/// ```
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Certificate<S: Signature> {
+    inner: Arc<Inner<S>>,
+}
+
+impl<S: Signature> Certificate<S> {
+    /// Returns whether the bitmap spans the committee, the signature and signer counts match,
+    /// and the signer count meets the quorum required by `F`.
+    fn valid_for<F: Faults>(&self, participants: &Set<impl Ord>) -> bool {
+        self.signers().len() == participants.len()
+            && self.signers().count() == self.signatures().len()
+            && self.signers().count() >= Widen::widen(participants.quorum::<F>())
+    }
+
+    /// Pairs signatures with signers in the order of [`Signers::iter`].
+    pub fn new(signers: Signers, signatures: Vec<Lazy<S>>) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                signers,
+                signatures,
+            }),
+        }
+    }
+
+    /// Returns the bitmap of participant indices that contributed signatures.
+    pub fn signers(&self) -> &Signers {
+        &self.inner.signers
+    }
+
+    /// Returns the signatures in signer index order.
+    pub fn signatures(&self) -> &[Lazy<S>] {
+        &self.inner.signatures
+    }
+}
+
+// Show signers and signatures as fields of Certificate. A derive would expose the inner field.
+impl<S: Signature> fmt::Debug for Certificate<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Certificate")
+            .field("signers", &self.inner.signers)
+            .field("signatures", &self.inner.signatures)
+            .finish()
+    }
 }
 
 #[cfg(feature = "arbitrary")]
@@ -294,23 +548,20 @@ impl<S: Signature + for<'a> arbitrary::Arbitrary<'a>> arbitrary::Arbitrary<'_> f
         let signatures = (0..signers.count())
             .map(|_| u.arbitrary::<S>().map(Lazy::from))
             .collect::<arbitrary::Result<Vec<_>>>()?;
-        Ok(Self {
-            signers,
-            signatures,
-        })
+        Ok(Self::new(signers, signatures))
     }
 }
 
 impl<S: Signature> Write for Certificate<S> {
     fn write(&self, writer: &mut impl BufMut) {
-        self.signers.write(writer);
-        self.signatures.write(writer);
+        self.inner.signers.write(writer);
+        self.inner.signatures.write(writer);
     }
 }
 
 impl<S: Signature> EncodeSize for Certificate<S> {
     fn encode_size(&self) -> usize {
-        self.signers.encode_size() + self.signatures.encode_size()
+        self.inner.signers.encode_size() + self.inner.signatures.encode_size()
     }
 }
 
@@ -336,24 +587,116 @@ impl<S: Signature> Read for Certificate<S> {
             ));
         }
 
-        Ok(Self {
-            signers,
-            signatures,
-        })
+        Ok(Self::new(signers, signatures))
     }
 }
 
 /// Generates a protocol's signing scheme wrapper, named `Scheme`, over an individual certificate
 /// scheme for signing keys of type `$private_key`.
 ///
+/// Prefix with `batch,` when `<$private_key as Signer>::PublicKey` implements [`BatchVerifier`].
+/// A scheme declared with `batch,` verifies attestations and certificates in batches, isolates
+/// invalid certificates by bisection in `Verifier::verify_certificates`, and reports
+/// `Scheme::is_batchable` as `true`. Without `batch,`, the scheme verifies signatures one by one
+/// and reports `Scheme::is_batchable` as `false`.
+///
 /// `$name` names the signature scheme in the generated docs. The optional `$param: $bound` adds a
 /// type parameter to `Scheme`, after the identity type, that `$private_key` may use. The other
 /// parameters are those of the scheme macros built on it, such as
-/// [`impl_certificate_secp256r1`](crate::impl_certificate_secp256r1).
+/// `impl_certificate_secp256r1` and `impl_certificate_ed25519`.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! impl_certificate_individual {
     (
+        batch,
+        $name:literal,
+        $subject:ty,
+        $namespace:ty,
+        $faults:ty,
+        $private_key:ty
+        $(, $param:ident: $bound:path)?
+    ) => {
+        $crate::impl_certificate_individual!(
+            @impl batch;
+            $name,
+            $subject,
+            $namespace,
+            $faults,
+            $private_key
+            $(, $param: $bound)?
+        );
+    };
+    (
+        $name:literal,
+        $subject:ty,
+        $namespace:ty,
+        $faults:ty,
+        $private_key:ty
+        $(, $param:ident: $bound:path)?
+    ) => {
+        $crate::impl_certificate_individual!(
+            @impl single;
+            $name,
+            $subject,
+            $namespace,
+            $faults,
+            $private_key
+            $(, $param: $bound)?
+        );
+    };
+    (@verify_certificate single, $self:ident, $rng:ident, $subject:ident, $certificate:ident, $strategy:ident) => {{
+        let _ = $strategy;
+        $self
+            .generic
+            .verify_certificate::<Self, _>($rng, $subject, $certificate)
+    }};
+    (@verify_certificate batch, $self:ident, $rng:ident, $subject:ident, $certificate:ident, $strategy:ident) => {
+        $self.generic.verify_certificate_batch::<Self, _>(
+            $rng,
+            $subject,
+            $certificate,
+            $strategy,
+        )
+    };
+    (@verify_certificates single) => {};
+    (@verify_certificates batch) => {
+        fn verify_certificates<'a, R, D>(
+            &self,
+            rng: &mut R,
+            certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
+            strategy: &impl commonware_parallel::Strategy,
+        ) -> $crate::certificate::__private::Vec<bool>
+        where
+            R: rand_core::CryptoRng,
+            D: $crate::Digest,
+        {
+            $crate::certificate::bisect(certificates, |range| {
+                let range = commonware_utils::iter::NonEmpty::try_new(range.iter().cloned())
+                    .expect("bisection ranges are non-empty");
+                self.generic
+                    .verify_certificates_batch::<Self, _, _, _>(rng, range, strategy)
+            })
+        }
+    };
+    (@verify_attestations single, $self:ident, $rng:ident, $subject:ident, $attestations:ident, $strategy:ident) => {{
+        let _ = $strategy;
+        $self
+            .generic
+            .verify_attestations($rng, $subject, $attestations)
+    }};
+    (@verify_attestations batch, $self:ident, $rng:ident, $subject:ident, $attestations:ident, $strategy:ident) => {
+        $self
+            .generic
+            .verify_attestations_batch($rng, $subject, $attestations, $strategy)
+    };
+    (@is_batchable single) => {
+        false
+    };
+    (@is_batchable batch) => {
+        true
+    };
+    (
+        @impl $mode:ident;
         $name:literal,
         $subject:ty,
         $namespace:ty,
@@ -369,7 +712,8 @@ macro_rules! impl_certificate_individual {
             )]
             ///
             /// Returns a [`commonware_cryptography::certificate::mocks::Fixture`] whose keys and
-            /// scheme instances share a consistent ordering.
+            /// scheme instances share a consistent ordering. The fixture draws each signing key
+            /// separately from the identity key. `Fixture::private_keys` holds the identity keys.
             pub fn fixture<$($param,)? R>(
                 rng: &mut R,
                 namespace: &[u8],
@@ -393,19 +737,20 @@ macro_rules! impl_certificate_individual {
 
         #[doc = ::core::concat!($name, " signing scheme wrapper.")]
         #[derive(Clone, Debug)]
-        pub struct Scheme<P: $crate::PublicKey $(, $param: $bound)?> {
+        pub struct Scheme<N: commonware_utils::Array $(, $param: $bound)?> {
             /// Verification state, plus the signing material of a signer.
-            generic: $crate::certificate::individual::Generic<P, $private_key, $namespace>,
-            /// Index of the local identity key for an instance built with [`Self::member`].
+            generic: $crate::certificate::individual::Generic<N, $private_key, $namespace>,
+            /// Index of the local participant name for an instance built with [`Self::member`].
             member: Option<commonware_utils::Participant>,
         }
 
-        impl<P: $crate::PublicKey $(, $param: $bound)?> Scheme<P $(, $param)?> {
-            /// Creates a new scheme instance with the provided key material.
+        impl<N: commonware_utils::Array $(, $param: $bound)?> Scheme<N $(, $param)?> {
+            /// Returns a signer at the name paired with `private_key`'s public key, or `None`
+            /// if that public key is absent from the map.
             pub fn signer(
                 namespace: &[u8],
                 participants: commonware_utils::ordered::BiMap<
-                    P,
+                    N,
                     <$private_key as $crate::Signer>::PublicKey,
                 >,
                 private_key: $private_key,
@@ -427,7 +772,7 @@ macro_rules! impl_certificate_individual {
             pub fn verifier(
                 namespace: &[u8],
                 participants: commonware_utils::ordered::BiMap<
-                    P,
+                    N,
                     <$private_key as $crate::Signer>::PublicKey,
                 >,
             ) -> Self {
@@ -443,22 +788,22 @@ macro_rules! impl_certificate_individual {
             /// Builds a committee member that verifies like [`Self::verifier`] but also knows
             /// its own place in the participant set.
             ///
-            /// The instance cannot sign, and [`Scheme::me`] returns [`Membership::Member`] at
-            /// the position of the identity key `public_key` in the participant set. Returns
-            /// `None` if `public_key` is not a participant identity key.
+            /// The instance cannot sign, and [`Roster::me`] returns [`Membership::Member`] at
+            /// the position of `name` in the participant set. Returns `None` if `name` is not a
+            /// participant.
             ///
-            /// [`Scheme::me`]: commonware_cryptography::certificate::Scheme::me
+            /// [`Roster::me`]: commonware_cryptography::certificate::Roster::me
             /// [`Membership::Member`]: commonware_cryptography::certificate::Membership::Member
             pub fn member(
                 namespace: &[u8],
                 participants: commonware_utils::ordered::BiMap<
-                    P,
+                    N,
                     <$private_key as $crate::Signer>::PublicKey,
                 >,
-                public_key: &P,
+                name: &N,
             ) -> Option<Self> {
                 let member =
-                    commonware_utils::ordered::Quorum::index(participants.keys(), public_key)?;
+                    commonware_utils::ordered::Quorum::index(participants.keys(), name)?;
                 Some(Self {
                     generic: $crate::certificate::individual::Generic::verifier(
                         namespace,
@@ -467,14 +812,28 @@ macro_rules! impl_certificate_individual {
                     member: Some(member),
                 })
             }
+
+            /// Encoding configuration that allows unbounded certificate decoding from trusted local
+            /// storage.
+            pub const fn certificate_codec_config_unbounded(
+            ) -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg {
+                $crate::certificate::individual::Generic::<N, $private_key, $namespace>::certificate_codec_config_unbounded()
+            }
         }
 
-        impl<P: $crate::PublicKey $(, $param: $bound)?> $crate::certificate::Verifier
-            for Scheme<P $(, $param)?>
+        impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::UnboundedCodec
+            for Scheme<N $(, $param)?> {
+            fn certificate_codec_config_unbounded(
+            ) -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg {
+                $crate::certificate::individual::Generic::<N, $private_key, $namespace>::certificate_codec_config_unbounded()
+            }
+        }
+
+        impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Verifier
+            for Scheme<N $(, $param)?>
         {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type PublicKey = P;
             type Certificate = $crate::certificate::individual::Certificate<
                 <$private_key as $crate::Signer>::Signature,
             >;
@@ -484,44 +843,21 @@ macro_rules! impl_certificate_individual {
                 rng: &mut R,
                 subject: Self::Subject<'_, D>,
                 certificate: &Self::Certificate,
-                _strategy: &impl commonware_parallel::Strategy,
+                strategy: &impl commonware_parallel::Strategy,
             ) -> bool
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
             {
-                self.generic.verify_certificate::<Self, _>(
-                    rng,
-                    subject,
-                    certificate,
+                $crate::impl_certificate_individual!(
+                    @verify_certificate $mode, self, rng, subject, certificate, strategy
                 )
             }
 
-            fn verify_certificates<'a, R, D, I>(
-                &self,
-                rng: &mut R,
-                certificates: commonware_utils::iter::NonEmpty<I>,
-                _strategy: &impl commonware_parallel::Strategy,
-            ) -> bool
-            where
-                R: rand_core::CryptoRng,
-                D: $crate::Digest,
-                I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
-            {
-                for (subject, certificate) in certificates {
-                    if !self.generic.verify_certificate::<Self, _>(rng, subject, certificate) {
-                        return false;
-                    }
-                }
-                true
-            }
-
-            fn is_batchable() -> bool {
-                $crate::certificate::individual::Generic::<P, $private_key, $namespace>::is_batchable()
-            }
+            $crate::impl_certificate_individual!(@verify_certificates $mode);
 
             fn max_certificate_size(participants: u32) -> usize {
-                $crate::certificate::individual::Generic::<P, $private_key, $namespace>::max_certificate_size(participants)
+                $crate::certificate::individual::Generic::<N, $private_key, $namespace>::max_certificate_size(participants)
             }
 
             fn certificate_codec_config(
@@ -529,16 +865,12 @@ macro_rules! impl_certificate_individual {
             ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
                 self.generic.certificate_codec_config()
             }
-
-            fn certificate_codec_config_unbounded() -> <Self::Certificate as commonware_codec::Read>::Cfg {
-                $crate::certificate::individual::Generic::<P, $private_key, $namespace>::certificate_codec_config_unbounded()
-            }
         }
 
-        impl<P: $crate::PublicKey $(, $param: $bound)?> $crate::certificate::Scheme
-            for Scheme<P $(, $param)?>
+        impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Roster
+            for Scheme<N $(, $param)?>
         {
-            type Signature = <$private_key as $crate::Signer>::Signature;
+            type Name = N;
 
             fn me(&self) -> Option<$crate::certificate::Membership> {
                 self.generic
@@ -547,9 +879,15 @@ macro_rules! impl_certificate_individual {
                     .or(self.member.map($crate::certificate::Membership::Member))
             }
 
-            fn participants(&self) -> &commonware_utils::ordered::Set<Self::PublicKey> {
+            fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
                 self.generic.participants()
             }
+        }
+
+        impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Scheme
+            for Scheme<N $(, $param)?>
+        {
+            type Signature = <$private_key as $crate::Signer>::Signature;
 
             fn sign<D: $crate::Digest>(
                 &self,
@@ -578,17 +916,15 @@ macro_rules! impl_certificate_individual {
                 rng: &mut R,
                 subject: Self::Subject<'_, D>,
                 attestations: I,
-                _strategy: &impl commonware_parallel::Strategy,
+                strategy: &impl commonware_parallel::Strategy,
             ) -> $crate::certificate::Verification<Self>
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
                 I: IntoIterator<Item = $crate::certificate::Attestation<Self>>,
             {
-                self.generic.verify_attestations(
-                    rng,
-                    subject,
-                    attestations,
+                $crate::impl_certificate_individual!(
+                    @verify_attestations $mode, self, rng, subject, attestations, strategy
                 )
             }
 
@@ -625,7 +961,11 @@ macro_rules! impl_certificate_individual {
             }
 
             fn is_attributable() -> bool {
-                $crate::certificate::individual::Generic::<P, $private_key, $namespace>::is_attributable()
+                $crate::certificate::individual::Generic::<N, $private_key, $namespace>::is_attributable()
+            }
+
+            fn is_batchable() -> bool {
+                $crate::impl_certificate_individual!(@is_batchable $mode)
             }
         }
     };
@@ -633,10 +973,10 @@ macro_rules! impl_certificate_individual {
 
 /// Generates the tests every individual certificate scheme shares, in the invoking test module.
 ///
-/// `$impl_certificate` names the scheme's macro, which the invoking crate exports, and
-/// `$private_key` the signing key type the tests use. The optional `$variant` is the extra type
-/// parameter of the scheme's `Certificate` and `Scheme`. The invoking module must be a child of
-/// the scheme's module.
+/// Prefix with `batch,` for a scheme that batch-verifies signatures. `$impl_certificate` is the
+/// path to the scheme's macro from the invoking crate's root. `$private_key` is the signing key
+/// type the tests use. The optional `$variant` is the extra type parameter of the scheme's
+/// `Certificate` and `Scheme`. The invoking module must be a child of the scheme's module.
 ///
 /// A scheme in another crate reaches the tests through this crate's `mocks` feature.
 #[cfg(any(test, feature = "mocks"))]
@@ -644,15 +984,63 @@ macro_rules! impl_certificate_individual {
 #[macro_export]
 #[allow(
     clippy::crate_in_macro_def,
-    reason = "The invoking crate exports the scheme's macro."
+    reason = "The scheme macro path starts at the invoking crate's root."
 )]
 macro_rules! certificate_tests {
-    ($impl_certificate:ident, $private_key:ty $(, $variant:ty)?) => {
+    (batch, $($impl_certificate:ident)::+, $private_key:ty $(, $variant:ty)?) => {
+        $crate::certificate::individual::certificate_tests!(
+            @impl batch,
+            ($($impl_certificate)::+),
+            $private_key
+            $(, $variant)?
+        );
+    };
+    ($($impl_certificate:ident)::+, $private_key:ty $(, $variant:ty)?) => {
+        $crate::certificate::individual::certificate_tests!(
+            @impl single,
+            ($($impl_certificate)::+),
+            $private_key
+            $(, $variant)?
+        );
+    };
+    (@batchable_test single) => {
+        #[test]
+        fn test_is_not_batchable() {
+            assert!(!TestScheme::is_batchable());
+        }
+    };
+    (@batchable_test batch) => {
+        #[test]
+        fn test_is_batchable() {
+            assert!(TestScheme::is_batchable());
+        }
+    };
+    (@verify_certificates_test single) => {
+        /// Each certificate is verified once and gets its own result.
+        #[test]
+        fn test_verify_certificates_verifies_each_once() {
+            let (verified, calls) = run_verify_certificates_with_one_invalid();
+            assert_eq!(verified, [true, false, true, true]);
+            assert_eq!(calls, 4);
+        }
+    };
+    (@verify_certificates_test batch) => {
+        /// A batch with one invalid certificate isolates it.
+        #[test]
+        fn test_verify_certificates_isolates_invalid() {
+            let (verified, calls) = run_verify_certificates_with_one_invalid();
+            assert_eq!(verified, [true, false, true, true]);
+
+            // A failed batch is checked again in parts.
+            assert!(calls > verified.len());
+        }
+    };
+    (@impl $mode:ident, ($($impl_certificate:ident)::+), $private_key:ty $(, $variant:ty)?) => {
         use $crate::{
             Signer as _,
             certificate::{
-                AssemblyError, Attestation, Membership, Scheme as _, Signers, Subject,
-                Verifier as _, individual::Generic,
+                AssemblyError, Attestation, Membership, Roster as _, Scheme as _, Signers, Subject,
+                UnboundedCodec, Verifier as _, individual::Generic,
             },
             sha256::Digest as Sha256Digest,
         };
@@ -664,7 +1052,7 @@ macro_rules! certificate_tests {
         use commonware_parallel::Sequential;
         use commonware_utils::{
             Faults, N3f1, Participant, TryCollect, Widen, non_empty,
-            ordered::{BiMap, Quorum as _},
+            ordered::{BiMap, Quorum as _, Set},
             test_rng,
         };
         use rand_core::CryptoRng;
@@ -707,10 +1095,10 @@ macro_rules! certificate_tests {
             use super::TestSubject;
             use commonware_utils::N3f1;
 
-            crate::$impl_certificate!(TestSubject, Vec<u8>, N3f1);
+            crate::$($impl_certificate)::+!(TestSubject, Vec<u8>, N3f1);
         }
 
-        fn subject() -> TestSubject {
+        const fn subject() -> TestSubject {
             TestSubject {
                 message: Bytes::from_static(MESSAGE),
             }
@@ -731,14 +1119,13 @@ macro_rules! certificate_tests {
             let private_keys: Vec<_> = (0..n).map(|_| PrivateKey::random(&mut *rng)).collect();
 
             // The signing keys double as identity keys.
-            let participants = private_keys
-                .iter()
-                .map(|sk| {
-                    let pk = sk.public_key();
-                    (pk.clone(), pk)
-                })
-                .try_collect()
-                .unwrap();
+            let participants = BiMap::from(
+                private_keys
+                    .iter()
+                    .map($crate::Signer::public_key)
+                    .try_collect::<Set<_>>()
+                    .unwrap(),
+            );
 
             (private_keys, participants)
         }
@@ -862,7 +1249,7 @@ macro_rules! certificate_tests {
                 }
             }
 
-            crate::$impl_certificate!(CountingSubject, Vec<u8>, N3f1);
+            crate::$($impl_certificate)::+!(CountingSubject, Vec<u8>, N3f1);
 
             let mut rng = test_rng();
             let (private_keys, participants) = setup_keys(&mut rng, 5);
@@ -978,11 +1365,7 @@ macro_rules! certificate_tests {
             assert!(TestScheme::is_attributable());
         }
 
-        #[test]
-        fn test_is_not_batchable() {
-            assert!(!Generic::<PublicKey, PrivateKey, Vec<u8>>::is_batchable());
-            assert!(!TestScheme::is_batchable());
-        }
+        $crate::certificate::individual::certificate_tests!(@batchable_test $mode);
 
         #[test]
         fn test_sign_vote_roundtrip() {
@@ -1096,8 +1479,8 @@ macro_rules! certificate_tests {
                 .unwrap();
 
             // Verify the certificate carries one signature per signer.
-            assert_eq!(certificate.signers.count(), quorum);
-            assert_eq!(certificate.signatures.len(), quorum);
+            assert_eq!(certificate.signers().count(), quorum);
+            assert_eq!(certificate.signatures().len(), quorum);
         }
 
         #[test]
@@ -1124,7 +1507,7 @@ macro_rules! certificate_tests {
 
             // Verify signers are sorted by signer index.
             let expected: Vec<_> = indexed.iter().map(|(idx, _)| *idx).collect();
-            assert_eq!(certificate.signers.iter().collect::<Vec<_>>(), expected);
+            assert_eq!(certificate.signers().iter().collect::<Vec<_>>(), expected);
             assert!(verifier.verify_certificate::<_, Sha256Digest>(
                 &mut rng,
                 subject(),
@@ -1172,11 +1555,11 @@ macro_rules! certificate_tests {
             ));
 
             // Corrupted certificate fails.
-            let count = certificate.signatures.len();
+            let count = certificate.signatures().len();
             for position in 0..count {
-                let mut corrupted = certificate.clone();
-                corrupted.signatures[position] =
-                    certificate.signatures[(position + 1) % count].clone();
+                let mut signatures = certificate.signatures().to_vec();
+                signatures[position] = certificate.signatures()[(position + 1) % count].clone();
+                let corrupted = Certificate::new(certificate.signers().clone(), signatures);
                 assert!(
                     !verifier.verify_certificate::<_, Sha256Digest>(
                         &mut rng,
@@ -1194,8 +1577,9 @@ macro_rules! certificate_tests {
                 .unwrap()
                 .signature;
             for position in 0..count {
-                let mut corrupted = certificate.clone();
-                corrupted.signatures[position] = outsider.clone();
+                let mut signatures = certificate.signatures().to_vec();
+                signatures[position] = outsider.clone();
+                let corrupted = Certificate::new(certificate.signers().clone(), signatures);
                 assert!(
                     !verifier.verify_certificate::<_, Sha256Digest>(
                         &mut rng,
@@ -1227,9 +1611,26 @@ macro_rules! certificate_tests {
             );
 
             // Decode and verify roundtrip equality.
-            let decoded =
-                Certificate::decode_cfg(encoded, &schemes.len()).expect("decode certificate");
+            let decoded = Certificate::decode_cfg(encoded.clone(), &schemes.len())
+                .expect("decode certificate");
+
+            // Clones share both assembled and lazily decoded payloads.
+            for original in [&certificate, &decoded] {
+                let clone = original.clone();
+                assert!(core::ptr::eq(original.signers(), clone.signers()));
+                assert!(core::ptr::eq(original.signatures(), clone.signatures()));
+            }
             assert_eq!(decoded, certificate);
+
+            // The storage configuration, named on the type or through the trait, reads it too.
+            for cfg in [
+                TestScheme::certificate_codec_config_unbounded(),
+                <TestScheme as UnboundedCodec>::certificate_codec_config_unbounded(),
+            ] {
+                let decoded = Certificate::decode_cfg(encoded.clone(), &cfg)
+                    .expect("decode certificate");
+                assert_eq!(decoded, certificate);
+            }
         }
 
         #[test]
@@ -1307,16 +1708,17 @@ macro_rules! certificate_tests {
             let participants_len = schemes.len();
 
             let attestations = sign_all(&schemes[..3]);
-            let mut certificate = schemes[0]
+            let certificate = schemes[0]
                 .assemble(non_empty![@attestations], &Sequential)
                 .unwrap();
 
             // Artificially truncate to below quorum.
-            let mut signers: Vec<Participant> = certificate.signers.iter().collect();
+            let mut signers: Vec<Participant> = certificate.signers().iter().collect();
             signers.pop();
-            certificate.signers =
-                Signers::new(participants_len.try_into().unwrap(), signers).unwrap();
-            certificate.signatures.pop();
+            let signers = Signers::new(participants_len.try_into().unwrap(), signers).unwrap();
+            let mut signatures = certificate.signatures().to_vec();
+            signatures.pop();
+            let certificate = Certificate::new(signers, signatures);
 
             assert!(!verifier.verify_certificate::<_, Sha256Digest>(
                 &mut rng,
@@ -1337,11 +1739,12 @@ macro_rules! certificate_tests {
                 .unwrap();
 
             // Keep the signer bitmap and drop the last signature or append a copy of the first.
-            let mut fewer = certificate.clone();
-            fewer.signatures.pop();
-            let mut more = certificate.clone();
-            more.signatures.push(certificate.signatures[0].clone());
-            for mismatched in [fewer, more] {
+            let mut fewer = certificate.signatures().to_vec();
+            fewer.pop();
+            let mut more = certificate.signatures().to_vec();
+            more.push(certificate.signatures()[0].clone());
+            for signatures in [fewer, more] {
+                let mismatched = Certificate::new(certificate.signers().clone(), signatures);
                 assert!(!verifier.verify_certificate::<_, Sha256Digest>(
                     &mut rng,
                     subject(),
@@ -1352,7 +1755,7 @@ macro_rules! certificate_tests {
         }
 
         #[test]
-        fn test_verify_certificates_batch() {
+        fn test_verify_several_certificates() {
             let mut rng = test_rng();
             let (schemes, verifier) = setup_signers(&mut rng, 4);
             let quorum = N3f1::quorum(schemes.len()) as usize;
@@ -1381,8 +1784,8 @@ macro_rules! certificate_tests {
                 );
             }
 
-            // Verify all certificates as a batch.
-            let certs_iter = messages.iter().zip(&certificates).map(|(msg, cert)| {
+            // Verify every certificate.
+            let mut certs_iter = messages.iter().zip(&certificates).map(|(msg, cert)| {
                 (
                     TestSubject {
                         message: msg.clone(),
@@ -1390,15 +1793,13 @@ macro_rules! certificate_tests {
                     cert,
                 )
             });
-            assert!(verifier.verify_certificates::<_, Sha256Digest, _>(
-                &mut rng,
-                non_empty![@certs_iter],
-                &Sequential
-            ));
+            assert!(certs_iter.all(|(subject, certificate)| {
+                verifier.verify_certificate::<_, Sha256Digest>(&mut rng, subject, certificate, &Sequential)
+            }));
         }
 
         #[test]
-        fn test_verify_certificates_batch_detects_failure() {
+        fn test_verify_several_certificates_detects_failure() {
             let mut rng = test_rng();
             let (schemes, verifier) = setup_signers(&mut rng, 4);
             let quorum = N3f1::quorum(schemes.len()) as usize;
@@ -1436,15 +1837,18 @@ macro_rules! certificate_tests {
                     })
                     .unwrap()
                     .signature;
-                let count = certificates[corrupt].signatures.len();
+                let count = certificates[corrupt].signatures().len();
                 let replacements = (0..count).flat_map(|position| {
-                    let next = certificates[corrupt].signatures[(position + 1) % count].clone();
+                    let next = certificates[corrupt].signatures()[(position + 1) % count].clone();
                     [(position, next), (position, outsider.clone())]
                 });
                 for (position, replacement) in replacements {
                     let mut corrupted = certificates.clone();
-                    corrupted[corrupt].signatures[position] = replacement;
-                    let certs_iter = messages.iter().zip(&corrupted).map(|(msg, cert)| {
+                    let mut signatures = certificates[corrupt].signatures().to_vec();
+                    signatures[position] = replacement;
+                    corrupted[corrupt] =
+                        Certificate::new(certificates[corrupt].signers().clone(), signatures);
+                    let mut certs_iter = messages.iter().zip(&corrupted).map(|(msg, cert)| {
                         (
                             TestSubject {
                                 message: msg.clone(),
@@ -1453,17 +1857,89 @@ macro_rules! certificate_tests {
                         )
                     });
                     assert!(
-                        !verifier.verify_certificates::<_, Sha256Digest, _>(
-                            &mut rng,
-                            non_empty![@certs_iter],
-                            &Sequential
-                        ),
+                        !certs_iter.all(|(subject, certificate)| {
+                            verifier.verify_certificate::<_, Sha256Digest>(
+                                &mut rng,
+                                subject,
+                                certificate,
+                                &Sequential,
+                            )
+                        }),
                         "a pair with signature {position} of certificate {corrupt} replaced must \
                          fail verification"
                     );
                 }
             }
         }
+
+        /// Verifies four certificates where the second is invalid and returns the verification
+        /// outcomes alongside the number of subject message preparations.
+        // The counting scheme built inside this helper uses only its signer and verifier
+        // constructors.
+        #[allow(dead_code)]
+        fn run_verify_certificates_with_one_invalid() -> (Vec<bool>, usize) {
+            /// Counts message preparation, which one certificate verification does once.
+            static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+            #[derive(Clone, Copy, Debug)]
+            pub struct CountingSubject {
+                message: &'static [u8],
+            }
+
+            impl Subject for CountingSubject {
+                type Namespace = Vec<u8>;
+
+                fn namespace<'a>(&self, derived: &'a Self::Namespace) -> &'a [u8] {
+                    derived
+                }
+
+                fn message(&self) -> Bytes {
+                    CALLS.fetch_add(1, Ordering::Relaxed);
+                    Bytes::from_static(self.message)
+                }
+            }
+
+            crate::$($impl_certificate)::+!(CountingSubject, Vec<u8>, N3f1);
+
+            let mut rng = test_rng();
+            let (private_keys, participants) = setup_keys(&mut rng, 4);
+            let schemes: Vec<_> = private_keys
+                .into_iter()
+                .map(|sk| Scheme::signer(NAMESPACE, participants.clone(), sk).unwrap())
+                .collect();
+            let verifier = Scheme::verifier(NAMESPACE, participants);
+            let certify = |message: &'static [u8]| {
+                let attestations: Vec<_> = schemes
+                    .iter()
+                    .map(|scheme| {
+                        scheme
+                            .sign::<Sha256Digest>(CountingSubject { message })
+                            .unwrap()
+                    })
+                    .collect();
+                schemes[0]
+                    .assemble(non_empty![@attestations], &Sequential)
+                    .unwrap()
+            };
+
+            // Four certificates, the second one over another message than its subject.
+            let messages: [&'static [u8]; 4] = [b"one", b"two", b"three", b"four"];
+            let mut certificates: Vec<_> = messages.iter().map(|message| certify(message)).collect();
+            certificates[1] = certify(b"other");
+            let batch: Vec<_> = messages
+                .iter()
+                .zip(&certificates)
+                .map(|(message, certificate)| (CountingSubject { message }, certificate))
+                .collect();
+
+            // Verify the batch and record how many subject preparations ran.
+            CALLS.store(0, Ordering::Relaxed);
+            let verified =
+                verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &batch, &Sequential);
+            (verified, CALLS.load(Ordering::Relaxed))
+        }
+
+        $crate::certificate::individual::certificate_tests!(@verify_certificates_test $mode);
 
         #[test]
         fn test_assemble_certificate_rejects_duplicate_signers() {
@@ -1527,11 +2003,11 @@ macro_rules! certificate_tests {
             assert_eq!(decoded, certificate);
 
             // Certificate with no signers is rejected.
-            let empty = Certificate {
-                signers: Signers::new(participant_count, std::iter::empty::<Participant>())
+            let empty = Certificate::new(
+                Signers::new(participant_count, std::iter::empty::<Participant>())
                     .unwrap(),
-                signatures: Vec::new(),
-            };
+                Vec::new(),
+            );
             assert!(Certificate::decode_cfg(empty.encode(), &participants_len).is_err());
 
             // Certificate with mismatched signature count is rejected.
@@ -1541,10 +2017,8 @@ macro_rules! certificate_tests {
             )
             .unwrap();
             for count in [1, 3] {
-                let mismatched = Certificate {
-                    signers: signers.clone(),
-                    signatures: certificate.signatures[..count].to_vec(),
-                };
+                let mismatched =
+                    Certificate::new(signers.clone(), certificate.signatures()[..count].to_vec());
                 assert!(
                     Certificate::decode_cfg(mismatched.encode(), &participants_len).is_err(),
                     "a certificate with two signers and {count} signatures must not decode"
@@ -1552,14 +2026,12 @@ macro_rules! certificate_tests {
             }
 
             // Certificate containing more signers than the participant set is rejected.
-            let mut signers = certificate.signers.iter().collect::<Vec<_>>();
+            let mut signers = certificate.signers().iter().collect::<Vec<_>>();
             signers.push(Participant::from_usize(participants_len));
-            let mut sigs = certificate.signatures.clone();
-            sigs.push(certificate.signatures[0].clone());
-            let extended = Certificate {
-                signers: Signers::new(participant_count + 1, signers).unwrap(),
-                signatures: sigs,
-            };
+            let mut sigs = certificate.signatures().to_vec();
+            sigs.push(certificate.signatures()[0].clone());
+            let extended =
+                Certificate::new(Signers::new(participant_count + 1, signers).unwrap(), sigs);
             assert!(Certificate::decode_cfg(extended.encode(), &participants_len).is_err());
         }
 
@@ -1570,18 +2042,18 @@ macro_rules! certificate_tests {
             let participants_len = schemes.len();
 
             let attestations = sign_all(&schemes[..3]);
-            let mut certificate = schemes[0]
+            let certificate = schemes[0]
                 .assemble(non_empty![@attestations], &Sequential)
                 .unwrap();
 
             // Add an unknown signer (out of range).
-            let mut signers: Vec<Participant> = certificate.signers.iter().collect();
+            let mut signers: Vec<Participant> = certificate.signers().iter().collect();
             signers.push(Participant::from_usize(participants_len));
-            certificate.signers =
+            let signers =
                 Signers::new((participants_len + 1).try_into().unwrap(), signers).unwrap();
-            certificate
-                .signatures
-                .push(certificate.signatures[0].clone());
+            let mut signatures = certificate.signatures().to_vec();
+            signatures.push(certificate.signatures()[0].clone());
+            let certificate = Certificate::new(signers, signatures);
 
             assert!(!verifier.verify_certificate::<_, Sha256Digest>(
                 &mut rng,
@@ -1598,7 +2070,7 @@ macro_rules! certificate_tests {
             let participants_len = schemes.len();
 
             let attestations = sign_all(&schemes[..3]);
-            let mut certificate = schemes[0]
+            let certificate = schemes[0]
                 .assemble(non_empty![@attestations], &Sequential)
                 .unwrap();
 
@@ -1611,9 +2083,10 @@ macro_rules! certificate_tests {
             ));
 
             // Make the signers bitmap size larger than the participant set.
-            let signers: Vec<Participant> = certificate.signers.iter().collect();
-            certificate.signers =
+            let signers: Vec<Participant> = certificate.signers().iter().collect();
+            let signers =
                 Signers::new((participants_len + 1).try_into().unwrap(), signers).unwrap();
+            let certificate = Certificate::new(signers, certificate.signatures().to_vec());
 
             // Certificate verification fails due to the size mismatch.
             assert!(!verifier.verify_certificate::<_, Sha256Digest>(
@@ -1631,17 +2104,17 @@ macro_rules! certificate_tests {
             let participants_len = schemes.len();
 
             let attestations = sign_all(&schemes[..3]);
-            let mut certificate = schemes[0]
+            let certificate = schemes[0]
                 .assemble(non_empty![@attestations], &Sequential)
                 .unwrap();
 
             // Make the signers bitmap size larger than the participant set.
-            let signers: Vec<Participant> = certificate.signers.iter().collect();
-            certificate.signers =
+            let signers: Vec<Participant> = certificate.signers().iter().collect();
+            let signers =
                 Signers::new((participants_len + 1).try_into().unwrap(), signers).unwrap();
-            certificate
-                .signatures
-                .push(certificate.signatures[0].clone());
+            let mut signatures = certificate.signatures().to_vec();
+            signatures.push(certificate.signatures()[0].clone());
+            let certificate = Certificate::new(signers, signatures);
 
             assert!(!verifier.verify_certificate::<_, Sha256Digest>(
                 &mut rng,
@@ -1656,3 +2129,42 @@ macro_rules! certificate_tests {
 #[cfg(any(test, feature = "mocks"))]
 #[doc(hidden)]
 pub use certificate_tests;
+
+#[test]
+fn generic_debug_requires_only_scheme_bounds() {
+    fn assert_debug<T: fmt::Debug>() {}
+
+    fn check<P: Array, K: Signer, N: Namespace>() {
+        assert_debug::<Generic<P, K, N>>();
+    }
+
+    check::<crate::ed25519::PublicKey, crate::ed25519::PrivateKey, Vec<u8>>();
+}
+
+// Exercise the shared batch certificate tests over a second BatchVerifier key type.
+#[cfg(all(test, feature = "bls12381"))]
+mod bls12381_batch_tests {
+    type Certificate = super::Certificate<crate::bls12381::Signature>;
+
+    macro_rules! impl_certificate_bls12381_batch {
+        ($subject:ty, $namespace:ty, $faults:ty) => {
+            $crate::impl_certificate_individual!(
+                batch,
+                "BLS12-381",
+                $subject,
+                $namespace,
+                $faults,
+                $crate::bls12381::PrivateKey
+            );
+        };
+    }
+    pub(crate) use impl_certificate_bls12381_batch;
+
+    mod suite {
+        crate::certificate::individual::certificate_tests!(
+            batch,
+            certificate::individual::bls12381_batch_tests::impl_certificate_bls12381_batch,
+            crate::bls12381::PrivateKey
+        );
+    }
+}

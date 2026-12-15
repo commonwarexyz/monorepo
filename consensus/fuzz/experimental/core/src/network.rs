@@ -26,13 +26,13 @@ use commonware_consensus::{
     },
     types::{Epoch, Round, View},
 };
-use commonware_cryptography::{Digest, PublicKey};
+use commonware_cryptography::Digest;
 use commonware_macros::select;
 use commonware_p2p::{Message, Receiver, simulated::SplitTarget};
 use commonware_parallel::Sequential;
 use commonware_resolver::p2p::mocks::{Message as ResolverMessage, Payload as ResolverPayload};
 use commonware_runtime::{Clock, deterministic};
-use commonware_utils::{SystemTimeExt as _, iter::NonEmpty, sequence::U64, sync::Mutex};
+use commonware_utils::{Array, SystemTimeExt as _, iter::NonEmpty, sequence::U64, sync::Mutex};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fmt,
@@ -46,11 +46,11 @@ use std::{
 };
 
 /// A split-router that routes messages by origin public key.
-pub struct Router<P: PublicKey> {
+pub struct Router<P: Array> {
     byzantine: Arc<HashSet<P>>,
 }
 
-impl<P: PublicKey> Router<P> {
+impl<P: Array> Router<P> {
     pub fn new(byzantine: impl IntoIterator<Item = P>) -> Self {
         Self {
             byzantine: Arc::new(byzantine.into_iter().collect()),
@@ -68,7 +68,7 @@ impl<P: PublicKey> Router<P> {
     }
 }
 
-impl<P: PublicKey> Clone for Router<P> {
+impl<P: Array> Clone for Router<P> {
     fn clone(&self) -> Self {
         Self {
             byzantine: self.byzantine.clone(),
@@ -80,8 +80,8 @@ impl<P: PublicKey> Clone for Router<P> {
 #[derive(Debug)]
 pub struct ByzantineFirstReceiver<P, R>
 where
-    P: PublicKey,
-    R: Receiver<PublicKey = P>,
+    P: Array,
+    R: Receiver<Name = P>,
 {
     primary: R,
     secondary: R,
@@ -89,8 +89,8 @@ where
 
 impl<P, R> ByzantineFirstReceiver<P, R>
 where
-    P: PublicKey,
-    R: Receiver<PublicKey = P>,
+    P: Array,
+    R: Receiver<Name = P>,
 {
     pub const fn new(primary: R, secondary: R) -> Self {
         Self { primary, secondary }
@@ -99,11 +99,11 @@ where
 
 impl<P, R> Receiver for ByzantineFirstReceiver<P, R>
 where
-    P: PublicKey,
-    R: Receiver<PublicKey = P>,
+    P: Array,
+    R: Receiver<Name = P>,
 {
     type Error = R::Error;
-    type PublicKey = P;
+    type Name = P;
 
     fn capacity(&self) -> NonZeroUsize {
         self.primary
@@ -111,7 +111,7 @@ where
             .saturating_add(self.secondary.capacity().get())
     }
 
-    async fn recv(&mut self) -> Result<Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<Message<Self::Name>, Self::Error> {
         select! {
             msg = self.primary.recv() => msg,
             msg = self.secondary.recv() => msg,
@@ -128,7 +128,7 @@ pub struct NotarizeOmissionReceiver<S, D, R>
 where
     D: Digest,
     S: Scheme<D>,
-    R: Receiver<PublicKey = S::PublicKey>,
+    R: Receiver<Name = S::Name>,
 {
     inner: R,
     omitted: Arc<AtomicUsize>,
@@ -139,7 +139,7 @@ impl<S, D, R> NotarizeOmissionReceiver<S, D, R>
 where
     D: Digest,
     S: Scheme<D>,
-    R: Receiver<PublicKey = S::PublicKey>,
+    R: Receiver<Name = S::Name>,
 {
     pub const fn new(inner: R, omitted: Arc<AtomicUsize>) -> Self {
         Self {
@@ -149,7 +149,7 @@ where
         }
     }
 
-    fn should_omit(&self, (_, message): &Message<S::PublicKey>) -> bool {
+    fn should_omit(&self, (_, message): &Message<S::Name>) -> bool {
         matches!(Vote::<S, D>::decode(message.clone()), Ok(Vote::Notarize(_)))
     }
 }
@@ -158,7 +158,7 @@ impl<S, D, R> std::fmt::Debug for NotarizeOmissionReceiver<S, D, R>
 where
     D: Digest,
     S: Scheme<D>,
-    R: Receiver<PublicKey = S::PublicKey>,
+    R: Receiver<Name = S::Name>,
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NotarizeOmissionReceiver").finish()
@@ -169,16 +169,16 @@ impl<S, D, R> Receiver for NotarizeOmissionReceiver<S, D, R>
 where
     D: Digest,
     S: Scheme<D>,
-    R: Receiver<PublicKey = S::PublicKey>,
+    R: Receiver<Name = S::Name>,
 {
     type Error = R::Error;
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
 
     fn capacity(&self) -> NonZeroUsize {
         self.inner.capacity()
     }
 
-    async fn recv(&mut self) -> Result<Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<Message<Self::Name>, Self::Error> {
         loop {
             let message = self.inner.recv().await?;
             if self.should_omit(&message) {
@@ -207,7 +207,7 @@ pub struct FinalizationOmissionReceiver<S, D, R>
 where
     D: Digest,
     S: Scheme<D>,
-    R: Receiver<PublicKey = S::PublicKey>,
+    R: Receiver<Name = S::Name>,
 {
     inner: R,
     scheme: S,
@@ -220,7 +220,7 @@ impl<S, D, R> FinalizationOmissionReceiver<S, D, R>
 where
     D: Digest,
     S: Scheme<D>,
-    R: Receiver<PublicKey = S::PublicKey>,
+    R: Receiver<Name = S::Name>,
 {
     pub const fn new(
         inner: R,
@@ -237,7 +237,7 @@ where
         }
     }
 
-    fn is_finalization(&self, (_, message): &Message<S::PublicKey>) -> bool {
+    fn is_finalization(&self, (_, message): &Message<S::Name>) -> bool {
         let certificate = match self.channel {
             FinalizationOmissionChannel::Certificate => Certificate::<S, D>::decode_cfg(
                 message.clone(),
@@ -263,7 +263,7 @@ impl<S, D, R> std::fmt::Debug for FinalizationOmissionReceiver<S, D, R>
 where
     D: Digest,
     S: Scheme<D>,
-    R: Receiver<PublicKey = S::PublicKey>,
+    R: Receiver<Name = S::Name>,
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FinalizationOmissionReceiver")
@@ -276,16 +276,16 @@ impl<S, D, R> Receiver for FinalizationOmissionReceiver<S, D, R>
 where
     D: Digest,
     S: Scheme<D>,
-    R: Receiver<PublicKey = S::PublicKey>,
+    R: Receiver<Name = S::Name>,
 {
     type Error = R::Error;
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
 
     fn capacity(&self) -> NonZeroUsize {
         self.inner.capacity()
     }
 
-    async fn recv(&mut self) -> Result<Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<Message<Self::Name>, Self::Error> {
         loop {
             let message = self.inner.recv().await?;
             if self.is_finalization(&message) {
@@ -318,7 +318,7 @@ pub const POISON_ACTOR: &str = "certificate_poison";
 /// A disarmed poison neither records nor rewrites anything: its receivers forward
 /// every message until it is armed.
 #[derive(Clone, Debug)]
-pub struct CertificatePoison<P: PublicKey> {
+pub struct CertificatePoison<P: Array> {
     view: Arc<Mutex<Option<View>>>,
     /// Requests seen in flight, keyed the way the resolver matches responses.
     requests: Arc<Mutex<BTreeMap<(P, u64), View>>>,
@@ -329,7 +329,7 @@ pub struct CertificatePoison<P: PublicKey> {
     ledger: Option<Arc<Ledger>>,
 }
 
-impl<P: PublicKey> Default for CertificatePoison<P> {
+impl<P: Array> Default for CertificatePoison<P> {
     fn default() -> Self {
         Self {
             view: Arc::new(Mutex::new(None)),
@@ -408,7 +408,7 @@ impl Ledger {
 /// [CertificatePoison::start_ledger].
 pub const LEDGER_NO_CLOCK: &str = "poison ledger: no clock";
 
-impl<P: PublicKey> CertificatePoison<P> {
+impl<P: Array> CertificatePoison<P> {
     /// An armed poison.
     pub fn new() -> Self {
         Self::default()
@@ -544,14 +544,14 @@ pub struct CertificatePoisonReceiver<S, D, R>
 where
     D: Digest,
     S: Scheme<D>,
-    R: Receiver<PublicKey = S::PublicKey>,
+    R: Receiver<Name = S::Name>,
 {
     inner: R,
     /// Material for the replacement certificate; absent in observer mode.
     forge: Option<PoisonForge<S, D>>,
-    poison: Option<CertificatePoison<S::PublicKey>>,
+    poison: Option<CertificatePoison<S::Name>>,
     /// Set when this node only observes the requests sent to it.
-    observer: Option<RequestObserver<S::PublicKey>>,
+    observer: Option<RequestObserver<S::Name>>,
 }
 
 /// Identity a receiver needs to record requests on the poisoned node's behalf.
@@ -575,7 +575,7 @@ impl<S, D, R> CertificatePoisonReceiver<S, D, R>
 where
     D: Digest,
     S: Scheme<D>,
-    R: Receiver<PublicKey = S::PublicKey>,
+    R: Receiver<Name = S::Name>,
 {
     /// Poisons the first nullification answer this node requested for a view
     /// `poisonable` admits.
@@ -585,7 +585,7 @@ where
         epoch: Epoch,
         payload: D,
         poisonable: Box<dyn Fn(View) -> bool + Send>,
-        poison: Option<CertificatePoison<S::PublicKey>>,
+        poison: Option<CertificatePoison<S::Name>>,
     ) -> Self {
         Self {
             inner,
@@ -603,9 +603,9 @@ where
     /// Records the requests `tracked` asks `me` to serve, and rewrites nothing.
     pub const fn observer(
         inner: R,
-        me: S::PublicKey,
-        tracked: S::PublicKey,
-        poison: Option<CertificatePoison<S::PublicKey>>,
+        me: S::Name,
+        tracked: S::Name,
+        poison: Option<CertificatePoison<S::Name>>,
     ) -> Self {
         Self {
             inner,
@@ -675,7 +675,7 @@ impl<S, D, R> std::fmt::Debug for CertificatePoisonReceiver<S, D, R>
 where
     D: Digest,
     S: Scheme<D>,
-    R: Receiver<PublicKey = S::PublicKey>,
+    R: Receiver<Name = S::Name>,
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CertificatePoisonReceiver")
@@ -689,16 +689,16 @@ impl<S, D, R> Receiver for CertificatePoisonReceiver<S, D, R>
 where
     D: Digest,
     S: Scheme<D>,
-    R: Receiver<PublicKey = S::PublicKey>,
+    R: Receiver<Name = S::Name>,
 {
     type Error = R::Error;
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
 
     fn capacity(&self) -> NonZeroUsize {
         self.inner.capacity()
     }
 
-    async fn recv(&mut self) -> Result<Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<Message<Self::Name>, Self::Error> {
         let (peer, message) = self.inner.recv().await?;
         let Some(poison) = self.poison.as_ref().filter(|poison| poison.armed()) else {
             return Ok((peer, message));
@@ -937,11 +937,11 @@ pub struct WedgeRequest {
 /// Holds the phase flag, the armed correct-message rules, the byzantine
 /// omission policy, the per-category withholding counters, the observation log,
 /// and the two recovery controls.
-pub struct Wedge<P: PublicKey, D: Digest> {
+pub struct Wedge<P: Array, D: Digest> {
     state: Arc<WedgeState<P, D>>,
 }
 
-impl<P: PublicKey, D: Digest> Clone for Wedge<P, D> {
+impl<P: Array, D: Digest> Clone for Wedge<P, D> {
     fn clone(&self) -> Self {
         Self {
             state: self.state.clone(),
@@ -949,7 +949,7 @@ impl<P: PublicKey, D: Digest> Clone for Wedge<P, D> {
     }
 }
 
-struct WedgeState<P: PublicKey, D: Digest> {
+struct WedgeState<P: Array, D: Digest> {
     clock: deterministic::Context,
     origin: SystemTime,
     byzantine: P,
@@ -971,7 +971,7 @@ struct WedgeState<P: PublicKey, D: Digest> {
     victim_requests: Mutex<Vec<WedgeRequest>>,
 }
 
-impl<P: PublicKey, D: Digest> Wedge<P, D> {
+impl<P: Array, D: Digest> Wedge<P, D> {
     /// Builds the shared state. `labels` names each participant in the log.
     ///
     /// No correct-message rule starts armed; the scenario arms the ones its
@@ -1169,19 +1169,14 @@ impl<P: PublicKey, D: Digest> Wedge<P, D> {
 
 /// Identity a [`WedgeReceiver`] needs to apply the scenario's rules.
 pub struct WedgeNode<S: Scheme<D>, D: Digest> {
-    wedge: Wedge<S::PublicKey, D>,
-    me: S::PublicKey,
+    wedge: Wedge<S::Name, D>,
+    me: S::Name,
     role: WedgeRole,
     scheme: S,
 }
 
 impl<S: Scheme<D>, D: Digest> WedgeNode<S, D> {
-    pub const fn new(
-        wedge: Wedge<S::PublicKey, D>,
-        me: S::PublicKey,
-        role: WedgeRole,
-        scheme: S,
-    ) -> Self {
+    pub const fn new(wedge: Wedge<S::Name, D>, me: S::Name, role: WedgeRole, scheme: S) -> Self {
         Self {
             wedge,
             me,
@@ -1228,7 +1223,7 @@ pub struct WedgeReceiver<S, D, BL, R>
 where
     D: Digest,
     S: Scheme<D>,
-    R: Receiver<PublicKey = S::PublicKey>,
+    R: Receiver<Name = S::Name>,
 {
     inner: R,
     channel: WedgeChannel,
@@ -1241,7 +1236,7 @@ where
     D: Digest,
     S: Scheme<D>,
     BL: Block<Digest = D> + Decode<Cfg = ()>,
-    R: Receiver<PublicKey = S::PublicKey>,
+    R: Receiver<Name = S::Name>,
 {
     pub const fn new(inner: R, node: Option<WedgeNode<S, D>>, channel: WedgeChannel) -> Self {
         Self {
@@ -1253,7 +1248,7 @@ where
     }
 
     /// Control 2: hands the victim the recorded attack-view nullification once.
-    fn injection(&self) -> Option<Message<S::PublicKey>> {
+    fn injection(&self) -> Option<Message<S::Name>> {
         let node = self.node.as_ref()?;
         if node.role != WedgeRole::Victim || self.channel != WedgeChannel::Certificate {
             return None;
@@ -1287,7 +1282,7 @@ where
 
     /// Applies the scenario's rules to one message, returning true if it is
     /// withheld.
-    fn apply(&self, peer: &S::PublicKey, message: &commonware_runtime::IoBuf) -> bool {
+    fn apply(&self, peer: &S::Name, message: &commonware_runtime::IoBuf) -> bool {
         let Some(node) = self.node.as_ref() else {
             return false;
         };
@@ -1563,7 +1558,7 @@ impl<S, D, BL, R> fmt::Debug for WedgeReceiver<S, D, BL, R>
 where
     D: Digest,
     S: Scheme<D>,
-    R: Receiver<PublicKey = S::PublicKey>,
+    R: Receiver<Name = S::Name>,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WedgeReceiver")
@@ -1578,16 +1573,16 @@ where
     D: Digest,
     S: Scheme<D>,
     BL: Block<Digest = D> + Decode<Cfg = ()>,
-    R: Receiver<PublicKey = S::PublicKey>,
+    R: Receiver<Name = S::Name>,
 {
     type Error = R::Error;
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
 
     fn capacity(&self) -> NonZeroUsize {
         self.inner.capacity()
     }
 
-    async fn recv(&mut self) -> Result<Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<Message<Self::Name>, Self::Error> {
         loop {
             if let Some(message) = self.injection() {
                 return Ok(message);
@@ -1627,19 +1622,19 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct QueueReceiver<P: PublicKey> {
+    struct QueueReceiver<P: Array> {
         messages: VecDeque<Message<P>>,
     }
 
-    impl<P: PublicKey> Receiver for QueueReceiver<P> {
+    impl<P: Array> Receiver for QueueReceiver<P> {
         type Error = io::Error;
-        type PublicKey = P;
+        type Name = P;
 
         fn capacity(&self) -> NonZeroUsize {
             NonZeroUsize::new(self.messages.len()).unwrap_or(NonZeroUsize::MIN)
         }
 
-        async fn recv(&mut self) -> Result<Message<Self::PublicKey>, Self::Error> {
+        async fn recv(&mut self) -> Result<Message<Self::Name>, Self::Error> {
             self.messages
                 .pop_front()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "queue exhausted"))

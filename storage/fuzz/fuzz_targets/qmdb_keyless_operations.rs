@@ -16,7 +16,7 @@ use commonware_storage::{
 };
 use commonware_utils::{FuzzRng, NZU16, NZU64, NZUsize};
 use libfuzzer_sys::fuzz_target;
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU64};
 
 const MAX_OPERATIONS: usize = 50;
 const MAX_PROOF_OPS: u64 = 100;
@@ -228,6 +228,7 @@ impl<'a> Arbitrary<'a> for FuzzInput {
 
 const PAGE_SIZE: NonZeroU16 = NZU16!(127);
 const PAGE_CACHE_SIZE: usize = 8;
+const ITEMS_PER_SECTION: NonZeroU64 = NZU64!(7);
 
 type Db<F, S> = Keyless<F, deterministic::Context, Vec<u8>, Sha256, S>;
 
@@ -246,7 +247,7 @@ fn test_config<S: Strategy>(test_name: &str, strategy: S) -> Config<CodecConfig,
             replay_buffer: NZUsize!(1024),
             compression: None,
             codec_config: ((0..=10000).into(), ()),
-            items_per_section: NZU64!(7),
+            items_per_section: ITEMS_PER_SECTION,
             page_cache,
         },
         init_concurrency: NZUsize!(2),
@@ -404,7 +405,7 @@ fn fuzz_family<F: Family, S: Strategy>(
                         .await
                         .expect("valid parent must merkleize");
                     let Err(err) = parent
-                        .new_batch::<Sha256>()
+                        .new_batch()
                         .append(vec![1u8; 1])
                         .with_inactivity_floor(child_floor).merkleize(&db)
                         .await
@@ -834,7 +835,12 @@ fn fuzz_family<F: Family, S: Strategy>(
                                 Error::NoRetainedCommit(bound) => {
                                     assert_eq!(bound, cap);
                                     assert_ne!(cap, 0);
-                                    assert!(selected.is_none_or(|(end, _)| end <= before_bounds.start));
+
+                                    // A reopen starts at the oldest retained section, which can
+                                    // hold commits below the pruning boundary.
+                                    let start = *before_bounds.start;
+                                    let retained_start = start - start % ITEMS_PER_SECTION;
+                                    assert!(selected.is_none_or(|(end, _)| *end <= retained_start));
                                 }
                                 _ => unreachable!(),
                             }

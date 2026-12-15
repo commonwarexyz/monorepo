@@ -48,10 +48,9 @@ use commonware_consensus_fuzz_core::{
     strategy::StrategyChoice,
     utils::Partition,
 };
-use commonware_cryptography::PublicKey;
 use commonware_p2p::simulated::Oracle;
 use commonware_runtime::{Clock as _, Supervisor as _, deterministic};
-use commonware_utils::NZUsize;
+use commonware_utils::{Array, NZUsize};
 use rand::RngExt as _;
 use std::{cell::Cell, num::NonZeroUsize, ops::RangeInclusive, time::Duration};
 
@@ -211,7 +210,7 @@ pub(super) async fn phases<BL, K>(
     stack: &str,
 ) where
     BL: Block,
-    K: PublicKey,
+    K: Array,
 {
     let plan = *controller.plan();
     if let StartTrigger::AfterProgress(progress) = plan.start {
@@ -317,7 +316,7 @@ pub(crate) mod tests {
         static RECUT_VICTIM: Cell<bool> = const { Cell::new(false) };
     }
 
-    async fn cut<K: PublicKey>(
+    async fn cut<K: Array>(
         oracle: &Oracle<K, deterministic::Context>,
         participants: &[K],
         node: usize,
@@ -335,7 +334,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(super) async fn plant_phase1<K: PublicKey>(
+    pub(super) async fn plant_phase1<K: Array>(
         oracle: &Oracle<K, deterministic::Context>,
         participants: &[K],
     ) {
@@ -344,7 +343,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(super) async fn plant_phase2<K: PublicKey>(
+    pub(super) async fn plant_phase2<K: Array>(
         oracle: &Oracle<K, deterministic::Context>,
         participants: &[K],
         victim: usize,

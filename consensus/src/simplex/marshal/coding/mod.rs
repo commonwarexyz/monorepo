@@ -99,9 +99,10 @@ mod tests {
                     harness::{
                         self, BLOCKS_PER_EPOCH, CodingB, CodingCtx, CodingHarness, D,
                         EmptyProvider, K, LINK, NAMESPACE, NUM_VALIDATORS, QUORUM, S, TEST_QUOTA,
-                        TestHarness, UNRELIABLE_LINK, V, default_leader, genesis_commitment,
-                        make_coding_block, opened_cache_epochs, setup_network_links,
-                        setup_network_with_participants,
+                        TestHarness, UNRELIABLE_LINK, Unheld, V, answer_parent_request,
+                        default_leader, genesis_commitment, held_marshal, make_coding_block,
+                        opened_cache_epochs, proposed_without_marshal, setup_network_links,
+                        setup_network_with_participants, take_proposed,
                     },
                     store::{Op, Recording},
                     verifying::{
@@ -112,7 +113,7 @@ mod tests {
                 resolver::handler,
             },
             scheme::bls12381_threshold::vrf as bls12381_threshold_vrf,
-            types::{Activity, Finalization, Proposal},
+            types::{Activity, CertificateActivity, Finalization, Proposal},
         },
         types::{Epoch, Epocher, FixedEpocher, Height, Round, View, ViewDelta, coding::Commitment},
     };
@@ -122,7 +123,9 @@ mod tests {
     use commonware_coding::{Config as CodingConfig, ReedSolomon, Scheme as _};
     use commonware_cryptography::{
         Committable, Digested, Digestible, Hasher,
-        certificate::{ConstantProvider, Membership, Scheme as _, Verifier as _, mocks::Fixture},
+        certificate::{
+            ConstantProvider, Membership, Provider, Roster as _, Scoped, mocks::Fixture,
+        },
         sha256::Sha256,
     };
     use commonware_macros::{select, test_group, test_traced};
@@ -141,7 +144,7 @@ mod tests {
     };
     use commonware_storage::archive::{Archive as _, Identifier as ArchiveID, immutable};
     use commonware_utils::{
-        NZU16, NZU64, NZUsize,
+        NZU8, NZU16, NZU32, NZU64, NZUsize,
         channel::oneshot::{self, error::TryRecvError},
         sync::Mutex,
         vec::NonEmptyVec,
@@ -202,7 +205,7 @@ mod tests {
     }
 
     impl core::Buffer<TestCodingVariant> for RecordingCodingBuffer {
-        type PublicKey = K;
+        type Name = K;
 
         async fn find_by_digest(&self, _digest: D) -> Option<Arc<TestCodedBlock>> {
             None
@@ -387,12 +390,12 @@ mod tests {
     }
 
     impl TargetedResolver for RecordingResolver {
-        type PublicKey = K;
+        type Name = K;
 
         fn fetch_targeted(
             &mut self,
             fetch: impl Into<Fetch<Self::Key, Self::Subscriber>> + Send,
-            targets: NonEmptyVec<Self::PublicKey>,
+            targets: NonEmptyVec<Self::Name>,
         ) -> Feedback {
             self.targeted.lock().push((fetch.into().key, targets));
             Feedback::Ok
@@ -400,7 +403,7 @@ mod tests {
 
         fn fetch_all_targeted<F>(
             &mut self,
-            fetches: impl IntoIterator<Item = (F, NonEmptyVec<Self::PublicKey>)>,
+            fetches: impl IntoIterator<Item = (F, NonEmptyVec<Self::Name>)>,
         ) -> Feedback
         where
             F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,
@@ -422,17 +425,10 @@ mod tests {
     >;
 
     /// Builds a marshal actor configuration for tests.
-    fn test_config(
+    fn test_config<P: Provider<Scope = Epoch, Verifier = S>>(
         partition_prefix: &str,
-        provider: ConstantProvider<S, Epoch>,
-    ) -> Config<
-        ConstantProvider<S, Epoch>,
-        FixedEpocher,
-        Sequential,
-        CodingB,
-        Arc<TestCodedBlock>,
-        TestCommitment,
-    > {
+        provider: P,
+    ) -> Config<P, FixedEpocher, Sequential, CodingB, Arc<TestCodedBlock>, TestCommitment> {
         Config {
             provider,
             epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
@@ -457,7 +453,7 @@ mod tests {
         context: &deterministic::Context,
         partition_prefix: &str,
         config: &Config<
-            ConstantProvider<S, Epoch>,
+            impl Provider<Scope = Epoch, Verifier = S>,
             FixedEpocher,
             Sequential,
             CodingB,
@@ -473,8 +469,8 @@ mod tests {
                     "{partition_prefix}-finalizations-by-height-freezer-table"
                 ),
                 freezer_table_initial_size: 64,
-                freezer_table_resize_frequency: 10,
-                freezer_table_resize_chunk_size: 10,
+                freezer_table_resize_frequency: NZU8!(10),
+                freezer_table_resize_chunk_size: NZU32!(10),
                 freezer_key_partition: format!(
                     "{partition_prefix}-finalizations-by-height-freezer-key"
                 ),
@@ -504,8 +500,8 @@ mod tests {
                     "{partition_prefix}-finalized_blocks-freezer-table"
                 ),
                 freezer_table_initial_size: 64,
-                freezer_table_resize_frequency: 10,
-                freezer_table_resize_chunk_size: 10,
+                freezer_table_resize_frequency: NZU8!(10),
+                freezer_table_resize_chunk_size: NZU32!(10),
                 freezer_key_partition: format!("{partition_prefix}-finalized_blocks-freezer-key"),
                 freezer_key_page_cache: config.page_cache.clone(),
                 freezer_value_partition: format!(
@@ -530,7 +526,7 @@ mod tests {
     async fn start_coding_actor_with_recording(
         context: deterministic::Context,
         partition_prefix: &str,
-        provider: ConstantProvider<S, Epoch>,
+        provider: impl Provider<Scope = Epoch, Verifier = S>,
         buffer: RecordingCodingBuffer,
     ) -> (
         core::Mailbox<S, TestCodingVariant>,
@@ -571,7 +567,7 @@ mod tests {
         .await;
         let control = oracle.control(me.clone());
         let shard_config: shards::Config<_, _, _, _, _, _> = shards::Config {
-            scheme_provider: provider,
+            verifier_provider: provider,
             blocker: control.clone(),
             block_codec_config: (),
             strategy: Sequential,
@@ -669,8 +665,35 @@ mod tests {
         chain
     }
 
+    /// The group key verifies every epoch. Only epoch zero still has a roster.
+    #[derive(Clone)]
+    struct Reshared(Arc<S>);
+
+    impl Provider for Reshared {
+        type Scope = Epoch;
+        type Verifier = S;
+
+        fn scoped(&self, _: Epoch) -> Option<Scoped<S>> {
+            Some(Scoped::verifier(self.0.clone()))
+        }
+
+        fn verifier(&self, epoch: Epoch) -> Option<Arc<S>> {
+            (epoch == Epoch::zero()).then(|| self.0.clone())
+        }
+
+        fn certificate_codec_config_unbounded(&self) {
+            S::certificate_codec_config_unbounded()
+        }
+    }
+
+    #[rstest]
+    #[case::known_roster(Epoch::zero(), Outcome::Invalid)]
+    #[case::missing_roster(Epoch::new(1), Outcome::Ignored)]
     #[test_traced("WARN")]
-    fn test_coding_notarized_delivery_rejects_dishonest_payload_config() {
+    fn test_coding_notarized_delivery_rejects_dishonest_payload_config(
+        #[case] epoch: Epoch,
+        #[case] expected: Outcome,
+    ) {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
             let Fixture {
@@ -678,7 +701,7 @@ mod tests {
                 schemes,
                 ..
             } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
-            let provider = ConstantProvider::new(schemes[0].clone());
+            let provider = Reshared(Arc::new(schemes[0].clone()));
             let honest_config = coding_config_for_participants(NUM_VALIDATORS as u16);
             let dishonest_config = coding_config_for_participants((NUM_VALIDATORS + 3) as u16);
             assert_ne!(honest_config, dishonest_config);
@@ -697,7 +720,7 @@ mod tests {
                 .expect("recording resolver should keep its sender");
 
             let genesis = genesis_block();
-            let round = Round::new(Epoch::zero(), View::new(1));
+            let round = Round::new(epoch, View::new(1));
             let height = Height::new(1);
             let candidate_ctx = CodingCtx {
                 round,
@@ -729,11 +752,7 @@ mod tests {
                     })
                     .accepted()
             );
-            assert_eq!(
-                response_rx.await.unwrap(),
-                Outcome::Invalid,
-                "notarized delivery should reject a dishonest coding config"
-            );
+            assert_eq!(response_rx.await.unwrap(), expected);
 
             context.sleep(Duration::from_millis(100)).await;
             assert!(
@@ -888,7 +907,7 @@ mod tests {
                         application: application.clone(),
                         marshal: mailbox,
                         shards,
-                        scheme_provider: provider,
+                        verifier_provider: provider,
                         epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                         strategy: Sequential,
                     },
@@ -954,7 +973,7 @@ mod tests {
                 application: MockVerifyingApp::<CodingB, S>::new(),
                 marshal,
                 shards,
-                scheme_provider: provider,
+                verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -1021,7 +1040,7 @@ mod tests {
                 application: MockVerifyingApp::<CodingB, S>::new(),
                 marshal,
                 shards,
-                scheme_provider: provider,
+                verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -1076,7 +1095,7 @@ mod tests {
                 application: MockVerifyingApp::<CodingB, S>::new(),
                 marshal,
                 shards,
-                scheme_provider: provider,
+                verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -1145,7 +1164,7 @@ mod tests {
                 application: MockVerifyingApp::<CodingB, S>::new(),
                 marshal,
                 shards,
-                scheme_provider: provider,
+                verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -1190,7 +1209,10 @@ mod tests {
     /// Registers a certification gate at view 5 of epoch 0 and at `notarized`, has the wrapper
     /// report a notarization at `notarized`, and returns whether the gate at view 5 of epoch 0
     /// remains.
-    fn epoch_zero_gate_remains(notarized: Round) -> bool {
+    ///
+    /// The wrapper takes the notarization as the activity of an engine, or with `certificate`
+    /// as a certificate alone.
+    fn epoch_zero_gate_remains(notarized: Round, certificate: bool) -> bool {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
             let Fixture {
@@ -1214,7 +1236,7 @@ mod tests {
                 application: MockVerifyingApp::<CodingB, S>::new(),
                 marshal,
                 shards,
-                scheme_provider: provider,
+                verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -1229,7 +1251,11 @@ mod tests {
             }
             let proposal = Proposal::new(notarized, View::zero(), commitment);
             let notarization = CodingHarness::make_notarization(proposal, &schemes, QUORUM);
-            marshaled.report(Activity::Notarization(notarization));
+            if certificate {
+                marshaled.report_certificate(CertificateActivity::Notarization(notarization));
+            } else {
+                marshaled.report(Activity::Notarization(notarization));
+            }
 
             // Certification of the notarized round follows its notarization, so the report
             // must keep its gate.
@@ -1246,7 +1272,7 @@ mod tests {
     #[test_traced("WARN")]
     fn test_coding_later_epoch_activity_releases_earlier_epoch() {
         let notarized = Round::new(Epoch::new(1), View::new(1));
-        assert!(!epoch_zero_gate_remains(notarized));
+        assert!(!epoch_zero_gate_remains(notarized, false));
     }
 
     /// Within an epoch only a finalization prunes, so a notarization at a later view keeps the
@@ -1254,7 +1280,17 @@ mod tests {
     #[test_traced("WARN")]
     fn test_coding_same_epoch_activity_keeps_gates() {
         let notarized = Round::new(Epoch::zero(), View::new(7));
-        assert!(epoch_zero_gate_remains(notarized));
+        assert!(epoch_zero_gate_remains(notarized, false));
+    }
+
+    /// A certificate reported alone releases what the same certificate releases as the activity
+    /// of an engine: every earlier epoch, and nothing within its own epoch.
+    #[test_traced("WARN")]
+    fn test_coding_certificate_report_releases_earlier_epoch_only() {
+        let later_epoch = Round::new(Epoch::new(1), View::new(1));
+        assert!(!epoch_zero_gate_remains(later_epoch, true));
+        let same_epoch = Round::new(Epoch::zero(), View::new(7));
+        assert!(epoch_zero_gate_remains(same_epoch, true));
     }
 
     /// Pending verification must own a transiently buffered block before certification waits
@@ -1288,7 +1324,7 @@ mod tests {
                 application: MockVerifyingApp::<CodingB, S>::new(),
                 marshal: marshal.clone(),
                 shards,
-                scheme_provider: provider,
+                verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -1464,6 +1500,36 @@ mod tests {
         harness::restart_restores_finalization_below_gap_before_floor::<CodingHarness>();
     }
 
+    #[test_traced("WARN")]
+    fn test_coding_start_anchor_starts_above_anchor_and_closes_epoch() {
+        harness::start_anchor_starts_above_anchor_and_closes_epoch::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_start_anchor_advances_floor_and_keeps_history() {
+        harness::start_anchor_advances_floor_and_keeps_history::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_pending_anchor_completes_on_restart_without_walkback() {
+        harness::pending_anchor_completes_on_restart_without_walkback::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_pending_anchor_without_block_clears_on_restart() {
+        harness::pending_anchor_without_block_clears_on_restart::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_conflicting_start_anchor_keeps_processed_height() {
+        harness::conflicting_start_anchor_keeps_processed_height::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_genesis_restart_after_height_one_floor_stores_genesis() {
+        harness::genesis_restart_after_height_one_floor_stores_genesis::<CodingHarness>();
+    }
+
     #[rstest]
     // The archived tip is the finalization of block three, above the repaired block.
     #[case::below_tip(false)]
@@ -1553,6 +1619,7 @@ mod tests {
                     value_write_buffer: config.value_write_buffer,
                     key_page_cache: config.page_cache.clone(),
                 },
+                (),
                 (),
             )
             .await;
@@ -1856,7 +1923,7 @@ mod tests {
                 application: mock_app,
                 marshal,
                 shards,
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -1973,6 +2040,11 @@ mod tests {
         harness::broadcast_caches_block::<CodingHarness>();
     }
 
+    #[test_traced("WARN")]
+    fn test_coding_scheme_change() {
+        harness::scheme_change::<CodingHarness>();
+    }
+
     /// Test that certifying a lower-view block after a higher-view block succeeds.
     ///
     /// This is a critical test for crash recovery scenarios where a validator may need
@@ -2013,7 +2085,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -2140,7 +2212,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -2402,7 +2474,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -2497,7 +2569,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -2696,7 +2768,7 @@ mod tests {
                 application: mock_app,
                 marshal: v1_marshal.clone(),
                 shards: v1_shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[1].clone()),
+                verifier_provider: ConstantProvider::new(schemes[1].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -2756,7 +2828,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -2843,7 +2915,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -2953,7 +3025,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -3240,7 +3312,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: limited_epocher,
                 strategy: Sequential,
             };
@@ -3342,7 +3414,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -3508,7 +3580,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -3601,7 +3673,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -3712,7 +3784,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -3863,7 +3935,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -4051,7 +4123,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -4145,7 +4217,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -4799,7 +4871,7 @@ mod tests {
                     application: application.clone(),
                     marshal: mailbox.clone(),
                     shards,
-                    scheme_provider: provider,
+                    verifier_provider: provider,
                     epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                     strategy: Sequential,
                 },
@@ -4961,7 +5033,7 @@ mod tests {
                     application: application.clone(),
                     marshal: mailbox.clone(),
                     shards,
-                    scheme_provider: provider,
+                    verifier_provider: provider,
                     epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                     strategy: Sequential,
                 },
@@ -5612,7 +5684,7 @@ mod tests {
                 application: WalkingVerifyingApp::default(),
                 marshal,
                 shards,
-                scheme_provider: provider,
+                verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -5674,7 +5746,7 @@ mod tests {
                 application: mock_app,
                 marshal: setup.mailbox,
                 shards: setup.extra,
-                scheme_provider: EmptyProvider,
+                verifier_provider: EmptyProvider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -5780,7 +5852,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -5902,7 +5974,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -6025,7 +6097,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -6119,7 +6191,7 @@ mod tests {
                     application: mock_app,
                     marshal: marshal.clone(),
                     shards: shards.clone(),
-                    scheme_provider: provider.clone(),
+                    verifier_provider: provider.clone(),
                     epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                     strategy: Sequential,
                 };
@@ -6220,7 +6292,7 @@ mod tests {
                     .with_propose_result(candidate.inner().clone()),
                 marshal: marshal.clone(),
                 shards,
-                scheme_provider: provider,
+                verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -6317,7 +6389,7 @@ mod tests {
                     .with_propose_result(child),
                 marshal: marshal.clone(),
                 shards,
-                scheme_provider: provider,
+                verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -6428,7 +6500,7 @@ mod tests {
                         .with_propose_result(child),
                     marshal: setup.mailbox.clone(),
                     shards: setup.extra.clone(),
-                    scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                    verifier_provider: ConstantProvider::new(schemes[0].clone()),
                     epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                     strategy: Sequential,
                 };
@@ -6513,7 +6585,7 @@ mod tests {
                     .with_propose_result(child),
                 marshal: setup.mailbox.clone(),
                 shards: setup.extra.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher,
                 strategy: Sequential,
             };
@@ -6638,7 +6710,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: setup.extra.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -6691,7 +6763,7 @@ mod tests {
                 application: MockVerifyingApp::<CodingB, S>::new(),
                 marshal: setup.mailbox.clone(),
                 shards: setup.extra.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -6782,7 +6854,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -6891,7 +6963,7 @@ mod tests {
                 application: application.clone(),
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -6963,7 +7035,7 @@ mod tests {
                 application,
                 marshal: setup.mailbox,
                 shards: setup.extra,
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -7015,6 +7087,375 @@ mod tests {
                 "the wait for a block that lost its round must end"
             );
             drop(certify_b);
+        });
+    }
+
+    /// The [`Marshaled`] wrapper the held-marshal proposal tests run.
+    type HeldMarshaled = Marshaled<
+        deterministic::Context,
+        MockVerifyingApp<CodingB, S>,
+        CodingB,
+        ReedSolomon<Sha256>,
+        Sha256,
+        harness::P,
+        Sequential,
+        FixedEpocher,
+    >;
+
+    /// Builds a child of `parent` under the consensus context of a proposal request.
+    fn build_child(context: CodingCtx, parent: &CodingB) -> CodingB {
+        let height = parent.height().next();
+        make_coding_block(context, parent.digest(), height, height.get())
+    }
+
+    /// Returns a [`Marshaled`] wrapper over `marshal` whose application builds a child of each
+    /// parent. No engine serves its shard mailbox, which a proposal does not use.
+    fn child_proposer(
+        context: deterministic::Context,
+        marshal: core::Mailbox<S, TestCodingVariant>,
+        scheme: S,
+    ) -> HeldMarshaled {
+        let (sender, _) = mailbox::new(context.child("shards"), NZUsize!(1));
+        Marshaled::new(
+            context,
+            MarshaledConfig {
+                application: MockVerifyingApp::new()
+                    .with_build(build_child)
+                    .with_handoff(Handoff::Stage(())),
+                marshal,
+                shards: shards::Mailbox::new(sender),
+                verifier_provider: ConstantProvider::new(scheme),
+                epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
+                strategy: Sequential,
+            },
+        )
+    }
+
+    /// Propose and prepare build on this wrapper's previous proposal without a marshal request,
+    /// so they complete while marshal has not handled the parent.
+    #[rstest]
+    #[case::propose(false)]
+    #[case::prepare(true)]
+    #[test_traced("WARN")]
+    fn test_coding_build_on_own_proposal_skips_marshal(#[case] prepare: bool) {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // Create the validator set, whose size fixes the coding configuration.
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let coding_config = coding_config_for_participants(NUM_VALIDATORS as u16);
+
+            // No actor serves the marshal mailbox, so a request stays unanswered unless the
+            // test answers it.
+            let (marshal, mut held) = held_marshal::<TestCodingVariant>(context.child("marshal"));
+            let mut marshaled =
+                child_proposer(context.child("marshaled"), marshal, schemes[0].clone());
+
+            // Propose view 1 on a block this node did not build. The wrapper requests that
+            // block from marshal, and the test answers.
+            let genesis: Arc<TestCodedBlock> =
+                Arc::new(encode_block(genesis_block(), coding_config));
+            let first_round = Round::new(Epoch::zero(), View::new(1));
+            let first = marshaled
+                .propose(CodingCtx {
+                    round: first_round,
+                    leader: default_leader(),
+                    parent: (View::zero(), genesis.commitment()),
+                })
+                .await;
+            answer_parent_request(&mut held, Round::zero(), &genesis).await;
+            let first = first.await.expect("the first proposal must build");
+
+            // Consensus locks the first proposal in, which queues its block for marshal.
+            assert!(
+                marshaled
+                    .broadcast(first, Plan::Propose { round: first_round })
+                    .accepted()
+            );
+
+            // Build view 2 on the first proposal while its block is still queued.
+            let second_round = Round::new(Epoch::zero(), View::new(2));
+            let ctx = CodingCtx {
+                round: second_round,
+                leader: default_leader(),
+                parent: (View::new(1), first),
+            };
+            let second = if prepare {
+                let decision = marshaled.prepare(ctx).await;
+                let Handoff::Stage(commitment) = proposed_without_marshal(&context, decision).await
+                else {
+                    panic!("prepare must stage the child");
+                };
+                commitment
+            } else {
+                let proposal = marshaled.propose(ctx).await;
+                proposed_without_marshal(&context, proposal).await
+            };
+
+            // The mailbox holds the first block and nothing else, so the second proposal sent
+            // no request.
+            let (round, parent) = take_proposed(&mut held).await;
+            assert_eq!((round, parent.commitment()), (first_round, first));
+            assert!(held.try_recv().is_err());
+
+            // The second block extends the first.
+            assert!(
+                marshaled
+                    .broadcast(
+                        second,
+                        Plan::Propose {
+                            round: second_round
+                        }
+                    )
+                    .accepted()
+            );
+            let (_, block) = take_proposed(&mut held).await;
+            assert_eq!(
+                (block.commitment(), block.parent(), block.height()),
+                (second, parent.digest(), Height::new(2))
+            );
+        });
+    }
+
+    /// A proposal fetches its parent by round when the wrapper no longer holds the block.
+    #[rstest]
+    #[case::restarted(Unheld::Restarted)]
+    #[case::finalized(Unheld::Finalized)]
+    #[case::replaced(Unheld::Replaced)]
+    #[test_traced("WARN")]
+    fn test_coding_propose_requests_unheld_parent(#[case] unheld: Unheld) {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // Create the validator set, whose size fixes the coding configuration and whose
+            // schemes sign the finalization one case reports.
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let coding_config = coding_config_for_participants(NUM_VALIDATORS as u16);
+
+            // No actor serves the marshal mailbox, so a request stays unanswered unless the
+            // test answers it.
+            let (marshal, mut held) = held_marshal::<TestCodingVariant>(context.child("marshal"));
+            let mut marshaled = child_proposer(
+                context.child("marshaled"),
+                marshal.clone(),
+                schemes[0].clone(),
+            );
+
+            // Build view 1, lock it in, and take its block from the mailbox.
+            let genesis: Arc<TestCodedBlock> =
+                Arc::new(encode_block(genesis_block(), coding_config));
+            let first_round = Round::new(Epoch::zero(), View::new(1));
+            let first = marshaled
+                .propose(CodingCtx {
+                    round: first_round,
+                    leader: default_leader(),
+                    parent: (View::zero(), genesis.commitment()),
+                })
+                .await;
+            answer_parent_request(&mut held, Round::zero(), &genesis).await;
+            let first = first.await.expect("the first proposal must build");
+            assert!(
+                marshaled
+                    .broadcast(first, Plan::Propose { round: first_round })
+                    .accepted()
+            );
+            let (_, first_block) = take_proposed(&mut held).await;
+
+            // Make the wrapper lose the block.
+            match unheld {
+                Unheld::Restarted => {
+                    marshaled =
+                        child_proposer(context.child("restarted"), marshal, schemes[0].clone());
+                }
+                Unheld::Finalized => {
+                    let finalization = CodingHarness::make_finalization(
+                        Proposal::new(first_round, View::zero(), first),
+                        &schemes,
+                        QUORUM,
+                    );
+                    assert!(
+                        marshaled
+                            .report(Activity::Finalization(finalization))
+                            .accepted()
+                    );
+                    assert!(matches!(
+                        held.recv().await,
+                        Some(core::Message::Finalization { .. })
+                    ));
+                }
+                Unheld::Replaced => {
+                    let round = Round::new(Epoch::zero(), View::new(2));
+                    let second = marshaled
+                        .propose(CodingCtx {
+                            round,
+                            leader: default_leader(),
+                            parent: (View::new(1), first),
+                        })
+                        .await;
+                    let second = proposed_without_marshal(&context, second).await;
+                    assert!(
+                        marshaled
+                            .broadcast(second, Plan::Propose { round })
+                            .accepted()
+                    );
+                    take_proposed(&mut held).await;
+                }
+            }
+
+            // Propose view 3 on the first block and answer the request for its parent.
+            let round = Round::new(Epoch::zero(), View::new(3));
+            let proposal = marshaled
+                .propose(CodingCtx {
+                    round,
+                    leader: default_leader(),
+                    parent: (View::new(1), first),
+                })
+                .await;
+            answer_parent_request(&mut held, first_round, &first_block).await;
+            let commitment = proposal.await.expect("the proposal must build");
+
+            // The built block extends the first block.
+            assert!(
+                marshaled
+                    .broadcast(commitment, Plan::Propose { round })
+                    .accepted()
+            );
+            let (_, block) = take_proposed(&mut held).await;
+            assert_eq!(
+                (block.parent(), block.height()),
+                (first_block.digest(), Height::new(2))
+            );
+        });
+    }
+
+    /// At an epoch boundary the proposer re-proposes the boundary block it built without a
+    /// request to marshal. Finalizing the re-proposal's round releases the kept block, so the
+    /// first proposal of the next epoch requests it from marshal.
+    #[test_traced("WARN")]
+    fn test_coding_propose_on_own_boundary_block() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // Create the validator set, whose size fixes the coding configuration and whose
+            // schemes sign the boundary block's finalization.
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let coding_config = coding_config_for_participants(NUM_VALIDATORS as u16);
+
+            // No actor serves the marshal mailbox, so a request stays unanswered unless the
+            // test answers it.
+            let (marshal, mut held) = held_marshal::<TestCodingVariant>(context.child("marshal"));
+            let mut marshaled =
+                child_proposer(context.child("marshaled"), marshal, schemes[0].clone());
+
+            // Build the last block of epoch 0 on a block this node did not build, lock it in,
+            // and take it from the mailbox.
+            let boundary_height = Height::new(BLOCKS_PER_EPOCH.get() - 1);
+            let boundary_view = View::new(boundary_height.get());
+            let boundary_round = Round::new(Epoch::zero(), boundary_view);
+            let parent_height = boundary_height.previous().unwrap();
+            let parent_view = View::new(parent_height.get());
+            let parent: Arc<TestCodedBlock> = Arc::new(encode_block(
+                make_coding_block(
+                    CodingCtx {
+                        round: Round::new(Epoch::zero(), parent_view),
+                        leader: default_leader(),
+                        parent: (View::zero(), genesis_commitment()),
+                    },
+                    Sha256::hash(&[b"ancestor"]),
+                    parent_height,
+                    0,
+                ),
+                coding_config,
+            ));
+            let boundary = marshaled
+                .propose(CodingCtx {
+                    round: boundary_round,
+                    leader: default_leader(),
+                    parent: (parent_view, parent.commitment()),
+                })
+                .await;
+            answer_parent_request(&mut held, Round::new(Epoch::zero(), parent_view), &parent).await;
+            let boundary = boundary.await.expect("the boundary proposal must build");
+            assert!(
+                marshaled
+                    .broadcast(
+                        boundary,
+                        Plan::Propose {
+                            round: boundary_round
+                        }
+                    )
+                    .accepted()
+            );
+            let (_, boundary_block) = take_proposed(&mut held).await;
+            assert_eq!(boundary_block.height(), boundary_height);
+
+            // The next view names the boundary block as its parent. The wrapper re-proposes
+            // the block and sends marshal no request.
+            let reproposal_round = Round::new(Epoch::zero(), boundary_view.next());
+            let reproposal = marshaled
+                .propose(CodingCtx {
+                    round: reproposal_round,
+                    leader: default_leader(),
+                    parent: (boundary_view, boundary),
+                })
+                .await;
+            assert_eq!(
+                proposed_without_marshal(&context, reproposal).await,
+                boundary
+            );
+            assert!(held.try_recv().is_err());
+
+            // Lock the re-proposal in and finalize it, which ends epoch 0.
+            assert!(
+                marshaled
+                    .broadcast(
+                        boundary,
+                        Plan::Propose {
+                            round: reproposal_round
+                        }
+                    )
+                    .accepted()
+            );
+            take_proposed(&mut held).await;
+            let finalization = CodingHarness::make_finalization(
+                Proposal::new(reproposal_round, boundary_view, boundary),
+                &schemes,
+                QUORUM,
+            );
+            assert!(
+                marshaled
+                    .report(Activity::Finalization(finalization))
+                    .accepted()
+            );
+            assert!(matches!(
+                held.recv().await,
+                Some(core::Message::Finalization { .. })
+            ));
+
+            // The first proposal of epoch 1 names the boundary block as its parent at view
+            // zero. The wrapper requests the block from marshal and builds on it.
+            let round = Round::new(Epoch::new(1), View::new(1));
+            let commitment = marshaled
+                .propose(CodingCtx {
+                    round,
+                    leader: default_leader(),
+                    parent: (View::zero(), boundary),
+                })
+                .await;
+            answer_parent_request(
+                &mut held,
+                Round::new(Epoch::new(1), View::zero()),
+                &boundary_block,
+            )
+            .await;
+            let commitment = commitment.await.expect("the proposal must build");
+            assert!(
+                marshaled
+                    .broadcast(commitment, Plan::Propose { round })
+                    .accepted()
+            );
+            let (_, block) = take_proposed(&mut held).await;
+            assert_eq!(
+                (block.parent(), block.height()),
+                (boundary_block.digest(), boundary_height.next())
+            );
         });
     }
 }

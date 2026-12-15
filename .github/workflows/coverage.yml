@@ -73,7 +73,7 @@ jobs:
         overwrite: true
     # Proc macros run while the tests are built, so only this job records their coverage.
     - name: Generate build coverage report
-      run: cargo +"$NIGHTLY_VERSION" llvm-cov report --branch --lcov --output-path lcov-build.info
+      run: cargo +"$NIGHTLY_VERSION" llvm-cov report --branch --lcov --skip-functions --output-path lcov-build.info
     - name: Store build coverage report
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -84,13 +84,13 @@ jobs:
   # Fast runs the slow tests only on macOS, so these partitions, which use the all profile, are the
   # only Linux runs of the slow tests.
   Coverage:
-    name: "Coverage (partition: ${{ matrix.partition }}/20)"
+    name: "Coverage (partition: ${{ matrix.partition }}/24)"
     needs: Build
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       matrix:
-        partition: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+        partition: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -130,7 +130,7 @@ jobs:
         name: coverage-tests
         path: ${{ runner.temp }}
     - name: Generate coverage report
-      run: cargo +"$NIGHTLY_VERSION" llvm-cov nextest --branch --archive-file "$RUNNER_TEMP/coverage.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" --lcov --output-path lcov-${{ matrix.partition }}.info --partition slice:${{ matrix.partition }}/20 --profile all
+      run: cargo +"$NIGHTLY_VERSION" llvm-cov nextest --branch --archive-file "$RUNNER_TEMP/coverage.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" --lcov --skip-functions --output-path lcov-${{ matrix.partition }}.info --partition slice:${{ matrix.partition }}/24 --profile all
     - name: Store coverage report
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -142,7 +142,7 @@ jobs:
   # and fails unless every coverage partition succeeded.
   Upload:
     name: Upload
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     needs: Coverage
     if: always()
     steps:

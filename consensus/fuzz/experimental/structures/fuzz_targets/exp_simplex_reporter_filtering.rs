@@ -33,7 +33,7 @@ const NAMESPACE: &[u8] = b"simplex_reporter_filtering";
 const WRONG_NAMESPACE: &[u8] = b"simplex_reporter_filtering_wrong";
 const MAX_RAW_BYTES: usize = 256;
 
-type Ed25519Scheme = ed25519::Scheme;
+type Ed25519Scheme = ed25519::Scheme<PublicKey>;
 type Bls12381MultisigMinPk = bls12381_multisig::Scheme<PublicKey, MinPk>;
 type Bls12381MultisigMinSig = bls12381_multisig::Scheme<PublicKey, MinSig>;
 type ThresholdSchemeMinPk = bls12381_threshold_vrf::Scheme<PublicKey, MinPk>;

@@ -56,7 +56,7 @@ impl Digestible for CommitmentBlock {
 
 type TestCommitment = Commitment<CommitmentBlock, ReedSolomon<Sha256>, Sha256>;
 
-type Ed25519Scheme = ed25519::Scheme;
+type Ed25519Scheme = ed25519::Scheme<PublicKey>;
 type Bls12381MultisigMinPk = bls12381_multisig::Scheme<PublicKey, MinPk>;
 type Bls12381MultisigMinSig = bls12381_multisig::Scheme<PublicKey, MinSig>;
 type ThresholdSchemeMinPk = bls12381_threshold_vrf::Scheme<PublicKey, MinPk>;
@@ -331,7 +331,7 @@ fn assert_subject_views(proposal: &Proposal<sha256::Digest>) {
 
 fn assert_structured_surface<S>(schemes: &[S], signer: usize, proposal: Proposal<sha256::Digest>)
 where
-    S: SimplexScheme<sha256::Digest> + CertificateScheme<PublicKey = PublicKey>,
+    S: SimplexScheme<sha256::Digest> + CertificateScheme<Name = PublicKey>,
 {
     assert_subject_views(&proposal);
 
@@ -451,7 +451,7 @@ fn structured<S>(
     signer: u8,
     proposal: Proposal<sha256::Digest>,
 ) where
-    S: SimplexScheme<sha256::Digest> + CertificateScheme<PublicKey = PublicKey>,
+    S: SimplexScheme<sha256::Digest> + CertificateScheme<Name = PublicKey>,
 {
     let signer = signer as usize % schemes.len();
     assert_structured_surface(schemes, signer, proposal.clone());

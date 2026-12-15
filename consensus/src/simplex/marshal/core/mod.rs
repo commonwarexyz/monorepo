@@ -56,8 +56,10 @@ mod staged;
 mod stream;
 
 mod mailbox;
+#[cfg(any(test, feature = "mocks"))]
+pub(crate) use mailbox::Message;
 pub use mailbox::{CommitmentFallback, DigestFallback, Mailbox};
 
 mod subscriptions;
 mod variant;
-pub use variant::{Buffer, ExpectedCommitment, Variant};
+pub use variant::{Buffer, CheckPayload, ExpectedCommitment, Variant};

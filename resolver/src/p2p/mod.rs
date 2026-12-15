@@ -26,6 +26,24 @@
 //! Each request is sent with a unique ID, and each response includes the ID of the request it
 //! responds to.
 //!
+//! The resolver ignores decoded responses unless both the sender and the ID match an
+//! outstanding request.
+//!
+//! # Upgrading Request Keys
+//!
+//! If the resolver cannot decode a message, it asks [`Config::blocker`] to block the sender.
+//! To change the key encoding on the same channel, first deploy code that can decode and
+//! serve requests in both formats.
+//!
+//! For example, if all peers must upgrade by epoch 10, wait until that epoch begins to send
+//! the new format. Older requests may still be in flight.
+//!
+//! ```text
+//! Upgraded peer      Before epoch 10    From epoch 10
+//! Accepts            old and new        old and new
+//! Sends              old                new
+//! ```
+//!
 //! # Targeting
 //!
 //! Callers can restrict fetches to specific target peers using
@@ -252,18 +270,21 @@ pub trait Producer: Clone + Send + 'static {
 #[cfg(test)]
 mod tests {
     use super::{
-        Config, Engine, Mailbox,
+        Config, Engine, Mailbox, REQUEST_OVERHEAD,
         mocks::{Consumer, Key, Producer},
+        wire::{Message, Payload},
     };
     use crate::{Delivery, Fetch, Outcome, Resolution, Resolver, TargetedResolver};
     use bytes::Bytes;
+    use commonware_codec::Encode;
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_macros::{select, test_traced};
     use commonware_p2p::{
-        Address, AddressableManager as _, Blocker, Manager as _, Provider, TrackedPeers,
+        Address, AddressableManager as _, Blocker, Manager as _, Provider, Receiver as _,
+        Recipients, Sender as _, TrackedPeers,
         authenticated::lookup,
         simulated::{Link, Network, Oracle, Receiver, Sender},
         utils::mocks::NoopBlocker,
@@ -273,8 +294,9 @@ mod tests {
         telemetry::metrics::count_running_tasks,
     };
     use commonware_stream::{
+        Entry as _, SakeCupsSuite,
         cups::{self, Cups},
-        sake::{self, Sake},
+        sake::{self, Identity, Sake},
     };
     use commonware_utils::{
         NZDuration, NZU32, NZUsize,
@@ -463,8 +485,8 @@ mod tests {
 
     fn setup_and_spawn_actor<C, R>(
         context: &deterministic::Context,
-        provider: impl Provider<PublicKey = PublicKey>,
-        blocker: impl Blocker<PublicKey = PublicKey>,
+        provider: impl Provider<Name = PublicKey>,
+        blocker: impl Blocker<Name = PublicKey>,
         signer: impl Signer<PublicKey = PublicKey>,
         connection: (
             Sender<PublicKey, deterministic::Context>,
@@ -484,8 +506,8 @@ mod tests {
 
     fn setup_and_spawn_actor_with_producer<C, R, Pro>(
         context: &deterministic::Context,
-        provider: impl Provider<PublicKey = PublicKey>,
-        blocker: impl Blocker<PublicKey = PublicKey>,
+        provider: impl Provider<Name = PublicKey>,
+        blocker: impl Blocker<Name = PublicKey>,
         signer: impl Signer<PublicKey = PublicKey>,
         connection: (
             Sender<PublicKey, deterministic::Context>,
@@ -2230,6 +2252,63 @@ mod tests {
                 _ = cons_out1.recv() => panic!("unexpected event"),
                 _ = context.sleep(Duration::from_millis(100)) => {},
             };
+        });
+    }
+
+    /// A malformed request or response blocks its sender even with no fetch in progress.
+    #[test_traced]
+    fn test_undecodable_message_blocks_sender() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // Only peer 0 runs the resolver.
+            let (mut oracle, mut schemes, peers, mut connections) =
+                setup_network_and_peers(&context, &[0, 1, 2, 3, 4]).await;
+            for peer in 1..peers.len() {
+                add_link(&mut oracle, LINK.clone(), &peers, 0, peer).await;
+            }
+            let key = Key(1);
+            let value = Bytes::from_static(b"value");
+            let mut producer = Producer::default();
+            producer.insert(key.clone(), value.clone());
+            let _mailbox = setup_and_spawn_actor(
+                &context,
+                oracle.manager(),
+                oracle.control(peers[0].clone()),
+                schemes.remove(0),
+                connections.remove(0),
+                dummy_consumer(),
+                producer,
+            );
+
+            // Three peers send a truncated request, a truncated response and an unknown tag.
+            let id = 7;
+            let request = Message {
+                id,
+                payload: Payload::Request(key),
+            }
+            .encode();
+            let response = Message::<Key> {
+                id,
+                payload: Payload::Response(value),
+            }
+            .encode();
+            let recipient = Recipients::One(peers[0].clone());
+            for (peer, bytes) in [
+                (1, request.slice(..request.len() - 1)),
+                (2, response.slice(..response.len() - 1)),
+                (3, Bytes::from_static(&[u8::MAX; REQUEST_OVERHEAD])),
+            ] {
+                let (mut sender, _) = connections.remove(0);
+                sender.send(recipient.clone(), bytes, false);
+                wait_for_blocked(&context, &oracle, &peers[0], &peers[peer]).await;
+            }
+
+            // The remaining peer can still fetch the same value.
+            let (mut sender, mut receiver) = connections.remove(0);
+            sender.send(recipient, request, false);
+            let (from, bytes) = receiver.recv().await.unwrap();
+            assert_eq!(from, peers[0]);
+            assert_eq!(bytes.as_ref(), response.as_ref());
+            assert_eq!(oracle.blocked().await.unwrap().len(), 3);
         });
     }
 
@@ -5049,11 +5128,16 @@ mod tests {
         }
     }
 
-    /// Mailbox, oracle, and task handles (engine, network) of a peer started by
+    /// Entry every peer started by [`start_lookup_peer`] registers its peer sets under: peers
+    /// named by their Ed25519 keys at SAKE V1 and CUPS V1.
+    type Legacy = cups::Entry<sake::Keyed<PublicKey, sake::X25519>>;
+
+    /// Mailbox, oracle, entry, and task handles (engine, network) of a peer started by
     /// [`start_lookup_peer`].
     type LookupPeer = (
         Mailbox<Key, PublicKey, ()>,
-        lookup::Oracle<PublicKey>,
+        lookup::Oracle<PublicKey, SakeCupsSuite>,
+        Legacy,
         [Handle<()>; 2],
     );
 
@@ -5073,19 +5157,16 @@ mod tests {
     {
         let context = context.child(label);
         let public_key = signer.public_key();
+        let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+            Identity::new(signer.public_key()).with(signer, sake::X25519),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        ));
+        let legacy: Legacy = upgrader.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
         let (mut network, mut oracle) = lookup::Network::new(
             context.child("network"),
             lookup::Config::local(
-                Cups::<_, ChaCha20Poly1305>::new(
-                    Sake {
-                        signer,
-                        kem: sake::X25519,
-                        synchrony_bound: Duration::from_secs(5),
-                        max_handshake_age: Duration::from_secs(10),
-                        version: sake::Version::V1,
-                    },
-                    cups::Version::V1,
-                ),
+                upgrader,
                 b"_COMMONWARE_RESOLVER_TEST",
                 listen,
                 NZUsize!(2),
@@ -5095,7 +5176,7 @@ mod tests {
         );
 
         // Make peer membership and the resolver channel available when connections start.
-        oracle.track(0, peers);
+        oracle.track(0, legacy.peers(peers));
         let connection = network.register(0, Quota::per_second(RATE_LIMIT));
         let network = network.start();
 
@@ -5116,7 +5197,7 @@ mod tests {
             },
         );
         let engine = engine.start(connection);
-        (mailbox, oracle, [engine, network])
+        (mailbox, oracle, legacy, [engine, network])
     }
 
     /// A delayed response must not answer a different request after the requester restarts.
@@ -5145,19 +5226,20 @@ mod tests {
 
             // Start a server that holds each response until the test releases it.
             let (producer, mut requests) = GatedProducer::new();
-            let (_server_mailbox, mut server_oracle, _server_handles) = start_lookup_peer(
-                &context,
-                "server",
-                server.clone(),
-                server_addr,
-                peers(requester_addr),
-                dummy_consumer(),
-                producer,
-            );
+            let (_server_mailbox, mut server_oracle, server_entry, _server_handles) =
+                start_lookup_peer(
+                    &context,
+                    "server",
+                    server.clone(),
+                    server_addr,
+                    peers(requester_addr),
+                    dummy_consumer(),
+                    producer,
+                );
 
             // Allow the peers to connect before fetching so the held response belongs to
             // the requester's first request ID.
-            let (mut mailbox, _oracle, handles) = start_lookup_peer(
+            let (mut mailbox, _oracle, _entry, handles) = start_lookup_peer(
                 &context,
                 "requester",
                 requester.clone(),
@@ -5178,10 +5260,10 @@ mod tests {
 
             // Reconnect before fetching a different key with the new requester's first ID.
             // Its consumer rejects the old value if it is attributed to the new key.
-            server_oracle.track(1, peers(restarted_addr));
+            server_oracle.track(1, server_entry.peers(peers(restarted_addr)));
             let (mut consumer, mut delivered) = consumer();
             consumer.add_expected(new_key.clone(), new_value.clone());
-            let (mut mailbox, mut oracle, _handles) = start_lookup_peer(
+            let (mut mailbox, mut oracle, _entry, _handles) = start_lookup_peer(
                 &context,
                 "requester_restarted",
                 requester.clone(),

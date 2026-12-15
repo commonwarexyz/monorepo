@@ -7,7 +7,7 @@ use commonware_cryptography::{
     Signer,
     ed25519::{PrivateKey, Signature as Ed25519Signature},
     handshake::sake::{
-        Ack, Context, Error, Syn, SynAck, Version, X25519, dial_end, dial_start, listen_end,
+        Ack, Context, Error, Names, Syn, SynAck, Version, X25519, dial_end, dial_start, listen_end,
         listen_start,
     },
     secp256r1::standard,
@@ -33,6 +33,9 @@ const SAKE_V1_NAMESPACE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_SAKE";
 const SAKE_V1_MODES: [u8; 1] = [1];
 const CONFIRMATION_D2L: &[u8] = b"confirmation_d2l";
 const CHOSEN_KEY_TIME: u64 = 0;
+/// The names each side of a handshake goes by, its own first. [`Version::V2`] commits them.
+const DIALER_NAMES: Names<'static> = Names::new(b"dialer", b"listener");
+const LISTENER_NAMES: Names<'static> = Names::new(b"listener", b"dialer");
 
 /// Input of the handshake target.
 ///
@@ -210,7 +213,7 @@ fn fuzz_handshake(input: &FuzzInput) {
         listen_secret.public_key(),
         input.version,
     );
-    let (dial_state, syn) = dial_start(&mut dial_rng, dial_ctx);
+    let (dial_state, syn) = dial_start(&mut dial_rng, dial_ctx, DIALER_NAMES);
 
     let listen_ctx = Context::<_, _, X25519>::new(
         b"handshake_fuzz",
@@ -220,7 +223,8 @@ fn fuzz_handshake(input: &FuzzInput) {
         dial_secret.public_key(),
         input.version,
     );
-    let Ok((listen_state, synack)) = listen_start(&mut listen_rng, listen_ctx, syn) else {
+    let Ok((listen_state, synack)) = listen_start(&mut listen_rng, listen_ctx, LISTENER_NAMES, syn)
+    else {
         return;
     };
 
@@ -281,7 +285,7 @@ fn fuzz_listen_with_random_syn(input: &FuzzInput) {
         dial_secret.public_key(),
         input.version,
     );
-    let _ = listen_start(&mut listen_rng, ctx, msg);
+    let _ = listen_start(&mut listen_rng, ctx, LISTENER_NAMES, msg);
 }
 
 fn fuzz_dial_with_random_synack(input: &FuzzInput) {
@@ -318,7 +322,7 @@ fn fuzz_dial_with_random_synack(input: &FuzzInput) {
         listen_secret.public_key(),
         input.version,
     );
-    let (state, _syn) = dial_start(&mut dial_rng, ctx);
+    let (state, _syn) = dial_start(&mut dial_rng, ctx, DIALER_NAMES);
     let _ = dial_end(state, msg);
 }
 
@@ -362,7 +366,7 @@ fn fuzz_listen_with_random_ack(input: &FuzzInput) {
         listen_secret.public_key(),
         input.version,
     );
-    let (_dial_state, syn) = dial_start(&mut dial_rng, dial_ctx);
+    let (_dial_state, syn) = dial_start(&mut dial_rng, dial_ctx, DIALER_NAMES);
 
     let listen_ctx = Context::<_, _, X25519>::new(
         b"handshake_fuzz",
@@ -372,7 +376,9 @@ fn fuzz_listen_with_random_ack(input: &FuzzInput) {
         dial_secret.public_key(),
         input.version,
     );
-    let Ok((listen_state, _synack)) = listen_start(&mut listen_rng, listen_ctx, syn) else {
+    let Ok((listen_state, _synack)) =
+        listen_start(&mut listen_rng, listen_ctx, LISTENER_NAMES, syn)
+    else {
         return;
     };
 
@@ -439,14 +445,15 @@ fn chosen_secp256r1_key(input: &FuzzInput) {
         claimed_key.clone(),
         Version::V1,
     );
-    let (listen_state, synack) = match listen_start(&mut listen_rng, listen_ctx, syn) {
-        Err(Error::InvalidSignature) => {
-            fuzz_handshake(input);
-            return;
-        }
-        Err(error) => panic!("unexpected Syn rejection: {error}"),
-        Ok(success) => success,
-    };
+    let (listen_state, synack) =
+        match listen_start(&mut listen_rng, listen_ctx, LISTENER_NAMES, syn) {
+            Err(Error::InvalidSignature) => {
+                fuzz_handshake(input);
+                return;
+            }
+            Err(error) => panic!("unexpected Syn rejection: {error}"),
+            Ok(success) => success,
+        };
 
     let synack = synack.encode();
     let listener_time = u64::from_be_bytes(

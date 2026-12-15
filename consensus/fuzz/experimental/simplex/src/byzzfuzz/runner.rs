@@ -84,7 +84,7 @@ fn genesis_payload() -> Sha256Digest {
     Sha256::hash(&[&(Bytes::from_static(b"genesis"), Epoch::new(EPOCH)).encode()])
 }
 
-fn block_partition_allows<P: commonware_cryptography::PublicKey>(
+fn block_partition_allows<P: commonware_utils::Array>(
     participants: &[P],
     sender_idx: usize,
     recipient: &P,

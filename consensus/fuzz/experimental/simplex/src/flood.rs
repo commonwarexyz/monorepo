@@ -561,8 +561,8 @@ struct Flooder<S, R> {
 
 impl<S, R> Flooder<S, R>
 where
-    S: LimitedSender<PublicKey = PublicKey>,
-    R: Receiver<PublicKey = PublicKey>,
+    S: LimitedSender<Name = PublicKey>,
+    R: Receiver<Name = PublicKey>,
 {
     fn sign(&self, choice: &Choice) -> Vec<u8> {
         let round = Round::new(Epoch::new(EPOCH), choice.view);
@@ -717,11 +717,11 @@ impl<R> fmt::Debug for Tap<R> {
     }
 }
 
-impl<R: Receiver<PublicKey = PublicKey>> Receiver for Tap<R> {
+impl<R: Receiver<Name = PublicKey>> Receiver for Tap<R> {
     type Error = R::Error;
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
 
-    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::Name>, Self::Error> {
         let (sender, message) = self.inner.recv().await?;
         if sender == self.flooder
             && let Some(class) = self.sent.lock().get(message.as_ref()).copied()

@@ -69,11 +69,11 @@ use commonware_consensus_fuzz_core::{
     utils::apply_partition,
 };
 use commonware_cryptography::{
-    Digestible as _, PublicKey, certificate::ConstantProvider, sha256::Digest as Sha256Digest,
+    Digestible as _, certificate::ConstantProvider, sha256::Digest as Sha256Digest,
 };
 use commonware_p2p::simulated::{Link, Oracle};
 use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
-use commonware_utils::{FuzzRng, probability};
+use commonware_utils::{Array, FuzzRng, probability};
 use std::{collections::BTreeSet, time::Duration};
 
 /// View the byzantine node leads and alone notarizes. The round-robin elector
@@ -302,13 +302,13 @@ impl ScenarioTemplate {
 ///
 /// Every link mutation the scenario performs goes through this type, so the
 /// recorded state is the state the harness asked the oracle for.
-struct Topology<K: PublicKey> {
+struct Topology<K: Array> {
     oracle: Oracle<K, deterministic::Context>,
     participants: Vec<K>,
     up: BTreeSet<(usize, usize)>,
 }
 
-impl<K: PublicKey> Topology<K> {
+impl<K: Array> Topology<K> {
     /// Wraps an oracle whose links are already a full mesh.
     fn meshed(oracle: Oracle<K, deterministic::Context>, participants: Vec<K>) -> Self {
         let up = Self::pairs(participants.len());
@@ -696,7 +696,7 @@ pub fn run_scenario<P: Simplex>(
 /// Nothing generated reaches this: the pre-GST program runs to completion
 /// inside the stage loop above, and this heals every link, advances the phase,
 /// and disarms every correct-message rule unconditionally.
-async fn gst<K: PublicKey, D: commonware_cryptography::Digest>(
+async fn gst<K: Array, D: commonware_cryptography::Digest>(
     topology: &mut Topology<K>,
     wedge: &Wedge<K, D>,
 ) {
@@ -709,7 +709,7 @@ async fn gst<K: PublicKey, D: commonware_cryptography::Digest>(
 ///
 /// `budget` caps the simulated time generated actions may add; scripted
 /// template actions pass `None` and are not charged.
-async fn apply_action<K: PublicKey, D: commonware_cryptography::Digest>(
+async fn apply_action<K: Array, D: commonware_cryptography::Digest>(
     context: &deterministic::Context,
     topology: &mut Topology<K>,
     wedge: &Wedge<K, D>,

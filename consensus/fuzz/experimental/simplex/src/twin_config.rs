@@ -454,7 +454,7 @@ pub(crate) mod observe {
         types::Activity,
     };
     use commonware_consensus_fuzz_core::{TwinsElector, simplex};
-    use commonware_cryptography::{certificate::Verifier, sha256::Digest as Sha256Digest};
+    use commonware_cryptography::{certificate::Roster, sha256::Digest as Sha256Digest};
     use commonware_runtime::deterministic;
     use commonware_utils::ordered::Set;
     use std::{cell::RefCell, collections::BTreeSet};
@@ -538,7 +538,7 @@ pub(crate) mod observe {
     /// The terms of `elector` once built for `participants`.
     pub(crate) fn terms<P: simplex::Simplex>(
         elector: &TwinsElector<P>,
-        participants: &[<P::Scheme as Verifier>::PublicKey],
+        participants: &[<P::Scheme as Roster>::Name],
     ) -> Terms {
         let set: Set<_> = participants.try_into().expect("public keys are unique");
         <TwinsElector<P> as commonware_consensus::simplex::elector::Config<P::Scheme>>::build(

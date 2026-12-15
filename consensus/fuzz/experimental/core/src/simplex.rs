@@ -17,6 +17,7 @@ use commonware_consensus::{
 use commonware_cryptography::ed25519::PublicKey as Ed25519PublicKey;
 use commonware_cryptography::{Sha256, certificate, sha256::Digest as Sha256Digest};
 use commonware_runtime::deterministic;
+use commonware_utils::NZDuration;
 use std::time::Duration;
 
 /// Returns a round-robin elector config for the fuzzed term length and
@@ -25,7 +26,11 @@ pub(crate) fn round_robin(term_length: TermLength, optimistic_views: ViewDelta) 
     if term_length.get() == 1 {
         RoundRobin::default()
     } else {
-        RoundRobin::default().with_term(term_length, Duration::from_secs(12), optimistic_views)
+        RoundRobin::default().with_term(
+            term_length,
+            NZDuration!(Duration::from_secs(12)),
+            optimistic_views,
+        )
     }
 }
 
@@ -52,7 +57,7 @@ pub struct ByzantineFirstLeaderElector<S: Scheme<Sha256Digest>> {
 impl<S: Scheme<Sha256Digest>> ElectorConfig<S> for ByzantineFirstLeaderRoundRobin {
     type Elector = ByzantineFirstLeaderElector<S>;
 
-    fn build(self, participants: &commonware_utils::ordered::Set<S::PublicKey>) -> Self::Elector {
+    fn build(self, participants: &commonware_utils::ordered::Set<S::Name>) -> Self::Elector {
         Self::Elector {
             fallback: round_robin(self.term_length, self.optimistic_views).build(participants),
         }
@@ -92,14 +97,14 @@ impl Default for CustomRoundRobinShuffled {
 impl<S: Scheme<Sha256Digest>> ElectorConfig<S> for CustomRoundRobinShuffled {
     type Elector = <RoundRobin<Sha256> as ElectorConfig<S>>::Elector;
 
-    fn build(self, participants: &commonware_utils::ordered::Set<S::PublicKey>) -> Self::Elector {
+    fn build(self, participants: &commonware_utils::ordered::Set<S::Name>) -> Self::Elector {
         let config = RoundRobin::<Sha256>::shuffled(b"fuzz_shuffled_seed_round_robin");
         let config = if self.term_length.get() == 1 {
             config
         } else {
             config.with_term(
                 self.term_length,
-                Duration::from_secs(12),
+                NZDuration!(Duration::from_secs(12)),
                 self.optimistic_views,
             )
         };
@@ -111,7 +116,7 @@ pub trait Simplex: 'static
 where
     <<Self::Scheme as certificate::Verifier>::Certificate as Read>::Cfg: Default,
 {
-    type Scheme: Scheme<Sha256Digest>;
+    type Scheme: Scheme<Sha256Digest> + certificate::UnboundedCodec;
     type Elector: ElectorConfig<Self::Scheme>;
     fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector;
 
@@ -128,7 +133,7 @@ where
         namespace: &[u8],
         n: u32,
     ) -> (
-        Vec<<Self::Scheme as certificate::Verifier>::PublicKey>,
+        Vec<<Self::Scheme as certificate::Roster>::Name>,
         Vec<Self::Scheme>,
     );
 
@@ -159,7 +164,7 @@ impl Simplex for SimplexCertificateMock {
         namespace: &[u8],
         n: u32,
     ) -> (
-        Vec<<Self::Scheme as certificate::Verifier>::PublicKey>,
+        Vec<<Self::Scheme as certificate::Roster>::Name>,
         Vec<Self::Scheme>,
     ) {
         let fixture = cert_mock::fixture_with::<false, true, true, _>(context, namespace, n);
@@ -188,7 +193,7 @@ impl Simplex for SimplexCertificateMockAttributable {
         namespace: &[u8],
         n: u32,
     ) -> (
-        Vec<<Self::Scheme as certificate::Verifier>::PublicKey>,
+        Vec<<Self::Scheme as certificate::Roster>::Name>,
         Vec<Self::Scheme>,
     ) {
         attributable_mock::fixture(context, namespace, n)
@@ -205,7 +210,7 @@ pub struct SimplexEd25519;
 
 #[cfg(any(feature = "mocks", test))]
 impl Simplex for SimplexEd25519 {
-    type Scheme = ed25519::Scheme;
+    type Scheme = ed25519::Scheme<Ed25519PublicKey>;
     type Elector = RoundRobin;
 
     fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector {
@@ -217,7 +222,7 @@ impl Simplex for SimplexEd25519 {
         namespace: &[u8],
         n: u32,
     ) -> (
-        Vec<<Self::Scheme as certificate::Verifier>::PublicKey>,
+        Vec<<Self::Scheme as certificate::Roster>::Name>,
         Vec<Self::Scheme>,
     ) {
         let fixture = ed25519::fixture(context, namespace, n);
@@ -244,7 +249,7 @@ impl Simplex for SimplexSecp256r1 {
         namespace: &[u8],
         n: u32,
     ) -> (
-        Vec<<Self::Scheme as certificate::Verifier>::PublicKey>,
+        Vec<<Self::Scheme as certificate::Roster>::Name>,
         Vec<Self::Scheme>,
     ) {
         let fixture = secp256r1::fixture(context, namespace, n);
@@ -272,7 +277,7 @@ impl Simplex for SimplexCertificateMockCustomRoundRobin {
         namespace: &[u8],
         n: u32,
     ) -> (
-        Vec<<Self::Scheme as certificate::Verifier>::PublicKey>,
+        Vec<<Self::Scheme as certificate::Roster>::Name>,
         Vec<Self::Scheme>,
     ) {
         let fixture = cert_mock::fixture_with::<false, true, true, _>(context, namespace, n);
@@ -301,7 +306,7 @@ impl Simplex for SimplexCertificateMockByzantineFirstLeader {
         namespace: &[u8],
         n: u32,
     ) -> (
-        Vec<<Self::Scheme as certificate::Verifier>::PublicKey>,
+        Vec<<Self::Scheme as certificate::Roster>::Name>,
         Vec<Self::Scheme>,
     ) {
         let fixture = cert_mock::fixture_with::<false, true, true, _>(context, namespace, n);

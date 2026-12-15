@@ -501,14 +501,14 @@ impl Recorder {
     }
 }
 
-struct Links<K: commonware_cryptography::PublicKey> {
+struct Links<K: commonware_utils::Array> {
     oracle: Oracle<K, deterministic::Context>,
     participants: Vec<K>,
     live: Vec<usize>,
     link: Link,
 }
 
-impl<K: commonware_cryptography::PublicKey> Links<K> {
+impl<K: commonware_utils::Array> Links<K> {
     async fn remove(
         &self,
         from: usize,

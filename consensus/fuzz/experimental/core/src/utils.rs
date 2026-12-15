@@ -1,9 +1,8 @@
 use crate::{clog, slow};
 use commonware_consensus::types::View;
-use commonware_cryptography::PublicKey;
 use commonware_p2p::simulated::{Link, Oracle, Receiver, Sender};
 use commonware_runtime::{Clock, Quota};
-use commonware_utils::NZU32;
+use commonware_utils::{Array, NZU32};
 use std::collections::HashMap;
 
 /// FNV-1a hash for deterministic hashing.
@@ -119,7 +118,7 @@ impl Partition {
     }
 }
 
-pub async fn link_peers<P: PublicKey, E: Clock>(
+pub async fn link_peers<P: Array, E: Clock>(
     oracle: &mut Oracle<P, E>,
     validators: &[P],
     action: Action,
@@ -160,7 +159,7 @@ pub async fn link_peers<P: PublicKey, E: Clock>(
 /// permits it, and ensure the link is removed otherwise. Used by the
 /// round-indexed network fault scheduler to toggle topology mid-run.
 /// Each link goes through [`slow::link`].
-pub async fn apply_partition<P: PublicKey, E: Clock>(
+pub async fn apply_partition<P: Array, E: Clock>(
     oracle: &Oracle<P, E>,
     validators: &[P],
     partition: Option<&SetPartition>,
@@ -185,7 +184,7 @@ pub async fn apply_partition<P: PublicKey, E: Clock>(
 
 /// Registers channels 0, 1 and 2 of each validator. Each receiver goes through
 /// [`clog::wrap`], so it joins the hold of a clogged run.
-pub async fn register<P: PublicKey, E: Clock>(
+pub async fn register<P: Array, E: Clock>(
     oracle: &mut Oracle<P, E>,
     validators: &[P],
 ) -> HashMap<
@@ -201,7 +200,7 @@ pub async fn register<P: PublicKey, E: Clock>(
 
 /// Registers channels 0, 1 and 2 of each validator, as [`register`] does, with
 /// plain receivers that no clog holds.
-pub async fn register_plain<P: PublicKey, E: Clock>(
+pub async fn register_plain<P: Array, E: Clock>(
     oracle: &mut Oracle<P, E>,
     validators: &[P],
 ) -> HashMap<
@@ -218,7 +217,7 @@ pub async fn register_plain<P: PublicKey, E: Clock>(
     .await
 }
 
-async fn register_with<P: PublicKey, E: Clock>(
+async fn register_with<P: Array, E: Clock>(
     oracle: &mut Oracle<P, E>,
     validators: &[P],
     wrap: impl Fn(&P, Receiver<P>) -> clog::Receiver<P>,

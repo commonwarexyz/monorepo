@@ -15,7 +15,10 @@ use commonware_consensus::{
     },
     types::{TermLength, View},
 };
-use commonware_cryptography::{Digest, certificate::Verifier};
+use commonware_cryptography::{
+    Digest,
+    certificate::{Roster, Verifier},
+};
 use commonware_p2p::{
     Recipients,
     simulated::{SplitOrigin, SplitTarget},
@@ -25,14 +28,14 @@ use commonware_runtime::IoBuf;
 use commonware_utils::sequence::U64;
 use std::sync::Arc;
 
-type PublicKey<P> = <<P as simplex::Simplex>::Scheme as Verifier>::PublicKey;
+type PublicKey<P> = <<P as simplex::Simplex>::Scheme as Roster>::Name;
 type TwinRecipients<P> = Recipients<PublicKey<P>>;
 type ForwardedRecipients<P> = Option<TwinRecipients<P>>;
 
 /// Narrows a twin half's intended recipients to the identities its mask admits:
 /// a broadcast becomes the mask, a targeted send keeps the targets inside the
 /// mask and reaches no one when none remain.
-pub fn within_mask<P: commonware_cryptography::PublicKey>(
+pub fn within_mask<P: commonware_utils::Array>(
     intended: &Recipients<P>,
     mask: Vec<P>,
 ) -> Recipients<P> {
@@ -66,7 +69,7 @@ pub fn resolver_view<P: simplex::Simplex, D: Digest>(
 }
 
 pub(crate) fn vote_forwarder<P: simplex::Simplex, D: Digest>(
-    participants: Arc<[<P::Scheme as Verifier>::PublicKey]>,
+    participants: Arc<[<P::Scheme as Roster>::Name]>,
     scenario: Scenario,
     term_length: TermLength,
 ) -> impl Fn(SplitOrigin, &TwinRecipients<P>, &IoBuf) -> ForwardedRecipients<P>
@@ -97,7 +100,7 @@ pub(crate) fn recording_vote_forwarder<P: simplex::Simplex, D: Digest>(
     + Clone
     + 'static,
     twin: usize,
-    participants: Arc<[<P::Scheme as Verifier>::PublicKey]>,
+    participants: Arc<[<P::Scheme as Roster>::Name]>,
     scenario: Scenario,
     term_length: TermLength,
 ) -> impl Fn(SplitOrigin, &TwinRecipients<P>, &IoBuf) -> ForwardedRecipients<P>
@@ -151,7 +154,7 @@ pub(crate) fn recording_vote_forwarder<P: simplex::Simplex, D: Digest>(
 }
 
 pub(crate) fn certificate_forwarder<P: simplex::Simplex, D: Digest>(
-    participants: Arc<[<P::Scheme as Verifier>::PublicKey]>,
+    participants: Arc<[<P::Scheme as Roster>::Name]>,
     scenario: Scenario,
     term_length: TermLength,
     scheme: P::Scheme,
@@ -174,10 +177,10 @@ pub(crate) fn certificate_forwarder<P: simplex::Simplex, D: Digest>(
 }
 
 pub(crate) fn vote_router<P: simplex::Simplex, D: Digest>(
-    participants: Arc<[<P::Scheme as Verifier>::PublicKey]>,
+    participants: Arc<[<P::Scheme as Roster>::Name]>,
     scenario: Scenario,
     term_length: TermLength,
-) -> impl Fn(&(<P::Scheme as Verifier>::PublicKey, IoBuf)) -> SplitTarget + Send + Sync + 'static {
+) -> impl Fn(&(<P::Scheme as Roster>::Name, IoBuf)) -> SplitTarget + Send + Sync + 'static {
     move |(sender, message)| {
         let Ok(vote) = Vote::<P::Scheme, D>::decode(message.clone()) else {
             return SplitTarget::None;
@@ -187,11 +190,11 @@ pub(crate) fn vote_router<P: simplex::Simplex, D: Digest>(
 }
 
 pub(crate) fn certificate_router<P: simplex::Simplex, D: Digest>(
-    participants: Arc<[<P::Scheme as Verifier>::PublicKey]>,
+    participants: Arc<[<P::Scheme as Roster>::Name]>,
     scenario: Scenario,
     term_length: TermLength,
     scheme: P::Scheme,
-) -> impl Fn(&(<P::Scheme as Verifier>::PublicKey, IoBuf)) -> SplitTarget + Send + Sync + 'static {
+) -> impl Fn(&(<P::Scheme as Roster>::Name, IoBuf)) -> SplitTarget + Send + Sync + 'static {
     let codec = scheme.certificate_codec_config();
     move |(sender, message)| {
         let Ok(certificate) = Certificate::<P::Scheme, D>::decode_cfg(message.clone(), &codec)
@@ -208,7 +211,7 @@ pub(crate) fn certificate_router<P: simplex::Simplex, D: Digest>(
 }
 
 pub(crate) fn resolver_forwarder<P: simplex::Simplex, D: Digest>(
-    participants: Arc<[<P::Scheme as Verifier>::PublicKey]>,
+    participants: Arc<[<P::Scheme as Roster>::Name]>,
     scenario: Scenario,
     term_length: TermLength,
     scheme: P::Scheme,
@@ -230,11 +233,11 @@ pub(crate) fn resolver_forwarder<P: simplex::Simplex, D: Digest>(
 }
 
 pub(crate) fn resolver_router<P: simplex::Simplex, D: Digest>(
-    participants: Arc<[<P::Scheme as Verifier>::PublicKey]>,
+    participants: Arc<[<P::Scheme as Roster>::Name]>,
     scenario: Scenario,
     term_length: TermLength,
     scheme: P::Scheme,
-) -> impl Fn(&(<P::Scheme as Verifier>::PublicKey, IoBuf)) -> SplitTarget + Send + Sync + 'static {
+) -> impl Fn(&(<P::Scheme as Roster>::Name, IoBuf)) -> SplitTarget + Send + Sync + 'static {
     let codec = scheme.certificate_codec_config();
     move |(sender, message)| {
         let Some(view) = resolver_view::<P, D>(message, &codec) else {

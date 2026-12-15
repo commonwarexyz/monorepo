@@ -51,13 +51,13 @@ use commonware_consensus::{
     },
 };
 use commonware_consensus_fuzz_core::utils::SetPartition;
-use commonware_cryptography::{PublicKey, sha256::Digest as Sha256Digest};
+use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::{
     Recipients,
     simulated::{SplitForwarder, SplitOrigin},
 };
 use commonware_runtime::IoBuf;
-use commonware_utils::{channel::mpsc::UnboundedSender, sync::Mutex};
+use commonware_utils::{Array, channel::mpsc::UnboundedSender, sync::Mutex};
 use std::{fmt::Write as _, sync::Arc};
 
 // -----------------------------------------------------------------------------
@@ -70,11 +70,7 @@ use std::{fmt::Write as _, sync::Arc};
 /// decisions on this list -- including the sender here would let a
 /// partition that isolates every real peer still appear as a non-empty
 /// kept set (`[sender]`), masking what is effectively a full drop.
-fn expand<P: PublicKey>(
-    recipients: &Recipients<P>,
-    participants: &[P],
-    sender_idx: usize,
-) -> Vec<P> {
+fn expand<P: Array>(recipients: &Recipients<P>, participants: &[P], sender_idx: usize) -> Vec<P> {
     let sender = participants.get(sender_idx);
     match recipients {
         Recipients::All => participants
@@ -99,7 +95,7 @@ fn expand<P: PublicKey>(
 /// every channel (vote, cert, resolver, undecodable) consults this same
 /// function with no scope predicate. Returns `None` (= drop entirely)
 /// when nothing is left.
-fn filter_by_partition<P: PublicKey>(
+fn filter_by_partition<P: Array>(
     recipients: Vec<P>,
     participants: &[P],
     sender_idx: usize,
@@ -130,7 +126,7 @@ fn filter_by_partition<P: PublicKey>(
 }
 
 /// Compact log representation for a recipient set.
-fn idx_of<P: PublicKey>(set: &[P], participants: &[P]) -> Vec<usize> {
+fn idx_of<P: Array>(set: &[P], participants: &[P]) -> Vec<usize> {
     set.iter()
         .filter_map(|pk| participants.iter().position(|q| q == pk))
         .collect()
@@ -140,7 +136,7 @@ fn idx_of<P: PublicKey>(set: &[P], participants: &[P]) -> Vec<usize> {
 /// fault (message view, action, and scope), then remove its targets from
 /// normal delivery only if the enqueue succeeds.
 #[allow(clippy::too_many_arguments)]
-fn intercept_proc_fault_targets<P: PublicKey>(
+fn intercept_proc_fault_targets<P: Array>(
     channel: InterceptChannel,
     sender_idx: usize,
     message_view: u64,
@@ -196,16 +192,16 @@ fn intercept_proc_fault_targets<P: PublicKey>(
 /// Per-message forwarder for a sender's vote channel. See module docs.
 #[allow(clippy::too_many_arguments)]
 pub fn make_vote<S: Scheme<Sha256Digest>>(
-    participants: Arc<[S::PublicKey]>,
+    participants: Arc<[S::Name]>,
     sender_idx: usize,
     network_schedule: Arc<Mutex<Vec<NetworkFault>>>,
-    proc_schedule: Arc<Mutex<Vec<ProcessFault<S::PublicKey>>>>,
+    proc_schedule: Arc<Mutex<Vec<ProcessFault<S::Name>>>>,
     sender_view: SenderViewCell,
-    intercept_tx: Option<UnboundedSender<Intercept<S::PublicKey>>>,
+    intercept_tx: Option<UnboundedSender<Intercept<S::Name>>>,
     pool: Arc<ObservedState>,
     gate: FaultGate,
-) -> impl SplitForwarder<S::PublicKey> {
-    move |_origin: SplitOrigin, recipients: &Recipients<S::PublicKey>, message: &IoBuf| {
+) -> impl SplitForwarder<S::Name> {
+    move |_origin: SplitOrigin, recipients: &Recipients<S::Name>, message: &IoBuf| {
         let decoded = Vote::<S, Sha256Digest>::decode(message.clone()).ok();
         let Some(msg) = decoded else {
             // Undecodable: still apply the network partition (partitions
@@ -234,10 +230,10 @@ pub fn make_vote<S: Scheme<Sha256Digest>>(
                 Some(kept) => Some(Recipients::Some(kept)),
             };
         };
-        pool.observe_vote::<S, S::PublicKey>(&msg);
+        pool.observe_vote::<S, S::Name>(&msg);
         let message_view = msg.view().get();
         sender_view.update(message_view);
-        let kind = scope::vote_kind::<S, S::PublicKey>(&msg);
+        let kind = scope::vote_kind::<S, S::Name>(&msg);
         let view = sender_view.get();
         let expanded = expand(recipients, &participants, sender_idx);
         let kept = if gate.gst_reached() {
@@ -290,16 +286,16 @@ pub fn make_vote<S: Scheme<Sha256Digest>>(
 #[allow(clippy::too_many_arguments)]
 pub fn make_certificate<S: Scheme<Sha256Digest>>(
     cert_codec: <S::Certificate as Read>::Cfg,
-    participants: Arc<[S::PublicKey]>,
+    participants: Arc<[S::Name]>,
     sender_idx: usize,
     network_schedule: Arc<Mutex<Vec<NetworkFault>>>,
-    proc_schedule: Arc<Mutex<Vec<ProcessFault<S::PublicKey>>>>,
+    proc_schedule: Arc<Mutex<Vec<ProcessFault<S::Name>>>>,
     sender_view: SenderViewCell,
-    intercept_tx: Option<UnboundedSender<Intercept<S::PublicKey>>>,
+    intercept_tx: Option<UnboundedSender<Intercept<S::Name>>>,
     pool: Arc<ObservedState>,
     gate: FaultGate,
-) -> impl SplitForwarder<S::PublicKey> {
-    move |_origin: SplitOrigin, recipients: &Recipients<S::PublicKey>, message: &IoBuf| {
+) -> impl SplitForwarder<S::Name> {
+    move |_origin: SplitOrigin, recipients: &Recipients<S::Name>, message: &IoBuf| {
         let decoded = Certificate::<S, Sha256Digest>::decode_cfg(message.clone(), &cert_codec).ok();
         let Some(msg) = decoded else {
             // Undecodable: still apply the network partition (total per
@@ -328,10 +324,10 @@ pub fn make_certificate<S: Scheme<Sha256Digest>>(
                 Some(kept) => Some(Recipients::Some(kept)),
             };
         };
-        pool.observe_certificate::<S, S::PublicKey>(&msg);
+        pool.observe_certificate::<S, S::Name>(&msg);
         let message_view = msg.view().get();
         sender_view.update(message_view);
-        let kind = scope::certificate_kind::<S, S::PublicKey>(&msg);
+        let kind = scope::certificate_kind::<S, S::Name>(&msg);
         let view = sender_view.get();
         let expanded = expand(recipients, &participants, sender_idx);
         let kept = if gate.gst_reached() {
@@ -387,16 +383,16 @@ pub fn make_certificate<S: Scheme<Sha256Digest>>(
 #[allow(clippy::too_many_arguments)]
 pub fn make_resolver<S: Scheme<Sha256Digest>>(
     cert_codec: <S::Certificate as Read>::Cfg,
-    participants: Arc<[S::PublicKey]>,
+    participants: Arc<[S::Name]>,
     sender_idx: usize,
     network_schedule: Arc<Mutex<Vec<NetworkFault>>>,
-    proc_schedule: Arc<Mutex<Vec<ProcessFault<S::PublicKey>>>>,
+    proc_schedule: Arc<Mutex<Vec<ProcessFault<S::Name>>>>,
     sender_view: SenderViewCell,
-    intercept_tx: Option<UnboundedSender<Intercept<S::PublicKey>>>,
+    intercept_tx: Option<UnboundedSender<Intercept<S::Name>>>,
     pool: Arc<ObservedState>,
     gate: FaultGate,
-) -> impl SplitForwarder<S::PublicKey> {
-    move |_origin: SplitOrigin, recipients: &Recipients<S::PublicKey>, message: &IoBuf| {
+) -> impl SplitForwarder<S::Name> {
+    move |_origin: SplitOrigin, recipients: &Recipients<S::Name>, message: &IoBuf| {
         // Fold any view carried by the outgoing wire bytes into the
         // sender's round cell *before* reading it; otherwise the resolver
         // send would be filtered against a stale rnd(m). Wire decode +

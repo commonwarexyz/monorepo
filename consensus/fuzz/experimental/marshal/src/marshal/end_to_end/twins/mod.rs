@@ -156,7 +156,7 @@ impl fmt::Debug for MarshalTwinsInputDebug<'_> {
 
 pub type SchemeOf<P> = <P as Simplex>::Scheme;
 pub type PublicKeyOf<P> =
-    <<P as Simplex>::Scheme as commonware_cryptography::certificate::Verifier>::PublicKey;
+    <<P as Simplex>::Scheme as commonware_cryptography::certificate::Roster>::Name;
 pub type Ctx<P> = SimplexContext<Sha256Digest, PublicKeyOf<P>>;
 pub type B<P> = MockBlock<Sha256Digest, Ctx<P>>;
 type PrimaryApp<P> = AlwaysAcceptBlockBuilderApp<Ctx<P>, SchemeOf<P>>;
@@ -689,16 +689,16 @@ where
         idx: usize,
         topology: &TwinsTopology<P, Self::Case>,
         vote: (
-            impl Sender<PublicKey = PublicKeyOf<P>>,
-            impl Receiver<PublicKey = PublicKeyOf<P>>,
+            impl Sender<Name = PublicKeyOf<P>>,
+            impl Receiver<Name = PublicKeyOf<P>>,
         ),
         certificate: (
-            impl Sender<PublicKey = PublicKeyOf<P>>,
-            impl Receiver<PublicKey = PublicKeyOf<P>>,
+            impl Sender<Name = PublicKeyOf<P>>,
+            impl Receiver<Name = PublicKeyOf<P>>,
         ),
         resolver: (
-            impl Sender<PublicKey = PublicKeyOf<P>>,
-            impl Receiver<PublicKey = PublicKeyOf<P>>,
+            impl Sender<Name = PublicKeyOf<P>>,
+            impl Receiver<Name = PublicKeyOf<P>>,
         ),
     ) {
         let primary_application = AlwaysAcceptBlockBuilderApp::<Ctx<P>, SchemeOf<P>>::new(
@@ -773,16 +773,16 @@ where
         idx: usize,
         topology: &TwinsTopology<P, Self::Case>,
         vote: (
-            impl Sender<PublicKey = PublicKeyOf<P>>,
-            impl Receiver<PublicKey = PublicKeyOf<P>>,
+            impl Sender<Name = PublicKeyOf<P>>,
+            impl Receiver<Name = PublicKeyOf<P>>,
         ),
         certificate: (
-            impl Sender<PublicKey = PublicKeyOf<P>>,
-            impl Receiver<PublicKey = PublicKeyOf<P>>,
+            impl Sender<Name = PublicKeyOf<P>>,
+            impl Receiver<Name = PublicKeyOf<P>>,
         ),
         resolver: (
-            impl Sender<PublicKey = PublicKeyOf<P>>,
-            impl Receiver<PublicKey = PublicKeyOf<P>>,
+            impl Sender<Name = PublicKeyOf<P>>,
+            impl Receiver<Name = PublicKeyOf<P>>,
         ),
     ) {
         // Only a second engine gets here: the core runs the disrupter itself.

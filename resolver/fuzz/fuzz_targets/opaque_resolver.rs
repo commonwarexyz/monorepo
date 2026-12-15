@@ -13,7 +13,7 @@ use commonware_resolver::{
 use commonware_runtime::{
     Clock, Runner, Supervisor as _, deterministic, telemetry::metrics::count_running_tasks,
 };
-use commonware_utils::{FuzzRng, channel::oneshot, sync::Mutex, vec::NonEmptyVec};
+use commonware_utils::{FuzzRng, NZDuration, channel::oneshot, sync::Mutex, vec::NonEmptyVec};
 use libfuzzer_sys::fuzz_target;
 use std::{
     collections::{HashMap, VecDeque},
@@ -251,7 +251,7 @@ fn run(input: FuzzInput) -> String {
             fetcher,
             consumer,
             NonZeroUsize::new(mailbox_size).unwrap(),
-            Duration::from_millis(input.retry_ms),
+            NZDuration!(Duration::from_millis(input.retry_ms)),
         );
         context.sleep(Duration::from_millis(SETTLE_MS)).await;
         assert_eq!(count_running_tasks(&context, "resolver"), 1);

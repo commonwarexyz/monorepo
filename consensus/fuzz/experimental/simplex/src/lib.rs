@@ -57,9 +57,7 @@ pub use commonware_consensus_fuzz_core::{
     SimplexCertificateMock, SimplexCertificateMockByzantineFirstLeader,
     SimplexCertificateMockCustomRoundRobin,
 };
-use commonware_cryptography::{
-    PublicKey, Sha256, certificate::Verifier, sha256::Digest as Sha256Digest,
-};
+use commonware_cryptography::{Sha256, certificate::Verifier, sha256::Digest as Sha256Digest};
 use commonware_macros::select;
 use commonware_p2p::simulated::{Link, Oracle, SplitTarget};
 use commonware_parallel::Sequential;
@@ -71,7 +69,8 @@ use commonware_runtime::{
     telemetry::traces::collector::{CollectingLayer, TraceStorage},
 };
 use commonware_utils::{
-    FuzzRng, NZDuration, NZUsize, SystemTimeExt as _, probability, sequence::U64, sync::Once,
+    Array, FuzzRng, NZDuration, NZUsize, NonZeroDuration, SystemTimeExt as _, probability,
+    sequence::U64, sync::Once,
 };
 use futures::future::join_all;
 use rand::RngExt as _;
@@ -328,7 +327,7 @@ async fn reach_gst<K, R>(
     reporters: &mut [(K, R)],
 ) -> Heal
 where
-    K: PublicKey,
+    K: Array,
     R: Monitor<Index = View>,
 {
     let at = match scheduler {
@@ -417,7 +416,7 @@ async fn spawn_finalizers<K, R>(
     baselines: Option<&[u64]>,
 ) -> (Vec<Handle<()>>, Vec<Watch>)
 where
-    K: PublicKey,
+    K: Array,
     R: Monitor<Index = View>,
 {
     let mut finalizers = Vec::new();
@@ -480,7 +479,7 @@ async fn join_finalizers<K, R>(
     participants: &[K],
     reporters: &mut [(K, R)],
 ) where
-    K: PublicKey,
+    K: Array,
     R: Monitor<Index = View>,
 {
     progress::wait(
@@ -554,7 +553,7 @@ pub(crate) fn counted_deadline(required: u64) -> Duration {
 ///
 /// Panics if `phase` checks safety only, or if a task did not run to its end.
 #[cfg(any(feature = "mocks", test))]
-pub(crate) async fn join_counted<K: PublicKey, T: Send + 'static>(
+pub(crate) async fn join_counted<K: Array, T: Send + 'static>(
     context: &deterministic::Context,
     phase: &Phase<'_>,
     finalizers: Vec<Handle<T>>,
@@ -615,7 +614,7 @@ pub(crate) async fn wait_safety_only<K, R>(
     reporters: &mut [(K, R)],
     skip: Option<&K>,
 ) where
-    K: PublicKey,
+    K: Array,
     R: Monitor<Index = View>,
 {
     if trusted {
@@ -729,7 +728,7 @@ async fn wait_honest_terms<K, R, E, S, L>(
     term_length: TermLength,
 ) -> Option<u64>
 where
-    K: PublicKey,
+    K: Array,
     R: Monitor<Index = View>,
     E: rand_core::CryptoRng,
     S: commonware_consensus::simplex::scheme::Scheme<Sha256Digest>,
@@ -903,12 +902,12 @@ fn spawn_filtered_audited_validator<
 where
     P: simplex::Simplex,
     EC: ElectorConfig<P::Scheme>,
-    PendingSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    PendingReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    RecoveredSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    RecoveredReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-    ResolverSender: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-    ResolverReceiver: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    PendingSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
     continuation::spawn_validator::<
         P,
@@ -1092,16 +1091,16 @@ impl<P: simplex::Simplex, R> fmt::Debug for SniffingReceiver<P, R> {
 impl<P, R> commonware_p2p::Receiver for SniffingReceiver<P, R>
 where
     P: simplex::Simplex,
-    R: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+    R: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
     type Error = R::Error;
-    type PublicKey = PublicKeyOf<P>;
+    type Name = PublicKeyOf<P>;
 
     fn capacity(&self) -> NonZeroUsize {
         self.inner.capacity()
     }
 
-    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::Name>, Self::Error> {
         let (sender, payload) = self.inner.recv().await?;
         if let Some(sniff) = &self.sink
             && let Some((view, kind)) = sniff_event::<P>(self.channel, &payload, &self.cert_cfg)
@@ -1161,7 +1160,7 @@ where
 ///
 /// The read is a request to the network actor, so a driver calls this after it
 /// has taken the auditor state its tests pin.
-pub(crate) async fn check_honest_blocks<K: PublicKey>(
+pub(crate) async fn check_honest_blocks<K: Array>(
     oracle: &Oracle<K, deterministic::Context>,
     participants: &[K],
     byzantine: &HashSet<usize>,
@@ -1171,7 +1170,7 @@ pub(crate) async fn check_honest_blocks<K: PublicKey>(
 
 /// [`check_honest_blocks`] for a run whose harness may corrupt the packets of
 /// the participants in `corrupted`: a block of one of them is not judged.
-pub(crate) async fn check_honest_blocks_with_corrupted<K: PublicKey>(
+pub(crate) async fn check_honest_blocks_with_corrupted<K: Array>(
     oracle: &Oracle<K, deterministic::Context>,
     participants: &[K],
     byzantine: &HashSet<usize>,
@@ -2520,16 +2519,16 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
         partition: String,
         relay_tag: u64,
         vote: (
-            impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-            impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+            impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+            impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
         ),
         certificate: (
-            impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-            impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+            impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+            impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
         ),
         resolver: (
-            impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-            impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+            impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+            impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
         ),
     ) -> ActivityRecorder<deterministic::Context, P::Scheme, TwinsElector<P>, Sha256Digest> {
         let reporter_cfg = reporter::Config {
@@ -2599,9 +2598,9 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
                 mailbox_size: self.input.mailbox_size,
                 epoch: Epoch::new(EPOCH),
                 floor: Floor::Genesis(application::genesis::<Sha256>(Epoch::new(EPOCH))),
-                leader_timeout: settings.leader_timeout,
+                leader_timeout: NonZeroDuration::new_panic(settings.leader_timeout),
                 certification_timeout: settings.certification_timeout,
-                timeout_retry: settings.timeout_retry,
+                timeout_retry: NonZeroDuration::new_panic(settings.timeout_retry),
                 fetch_timeout: settings.fetch_timeout,
                 fetch_retry_delay: settings.fetch_retry_delay,
                 view_retention: settings.view_retention,
@@ -2651,12 +2650,12 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
         Box<dyn storage_copy::Instance>,
     )
     where
-        VS: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        VR: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-        CS: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        CR: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
-        RS: commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-        RR: commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+        VS: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        VR: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+        CS: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        CR: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+        RS: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+        RR: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
     {
         let reporter_cfg = reporter::Config {
             participants: participants
@@ -2712,9 +2711,9 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
                     mailbox_size,
                     epoch: Epoch::new(EPOCH),
                     floor: Floor::Genesis(application::genesis::<Sha256>(Epoch::new(EPOCH))),
-                    leader_timeout,
+                    leader_timeout: NonZeroDuration::new_panic(leader_timeout),
                     certification_timeout,
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention: Delta::new(10),
@@ -2883,16 +2882,16 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
         idx: usize,
         topology: &TwinsTopology<P, Self::Case>,
         vote: (
-            impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-            impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+            impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+            impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
         ),
         certificate: (
-            impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-            impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+            impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+            impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
         ),
         resolver: (
-            impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-            impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+            impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+            impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
         ),
     ) {
         if self.copy.is_some() {
@@ -2976,16 +2975,16 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
         idx: usize,
         topology: &TwinsTopology<P, Self::Case>,
         vote: (
-            impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-            impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+            impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+            impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
         ),
         certificate: (
-            impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-            impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+            impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+            impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
         ),
         resolver: (
-            impl commonware_p2p::Sender<PublicKey = PublicKeyOf<P>>,
-            impl commonware_p2p::Receiver<PublicKey = PublicKeyOf<P>>,
+            impl commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+            impl commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
         ),
     ) {
         assert!(
@@ -4275,7 +4274,7 @@ mod tests {
     }
 
     /// Places the filter of [`WITHHOLD_HONEST_BLOCKS`], once.
-    pub(super) fn withhold_honest_blocks<K: PublicKey>(
+    pub(super) fn withhold_honest_blocks<K: Array>(
         relay: &block_relay::Relay<K>,
         participants: &[K],
         faults: u32,
@@ -4290,7 +4289,7 @@ mod tests {
 
     /// Places the block of [`PLANT_HONEST_BLOCK`], once: the lowest participant
     /// index not in `byzantine` blocks the next such index.
-    pub(super) fn plant_block<K: PublicKey>(
+    pub(super) fn plant_block<K: Array>(
         oracle: &Oracle<K, deterministic::Context>,
         participants: &[K],
         byzantine: &HashSet<usize>,

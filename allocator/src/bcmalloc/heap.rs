@@ -4050,6 +4050,88 @@ mod tests {
         assert_eq!(used(&region), 0, "the spare gave its slab back");
     }
 
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6291.
+    #[test]
+    fn trimming_returns_a_message_cached_by_a_spare_to_an_idle_heap() {
+        let test = TestRegion::new(16, 1).with_spare_heaps(1);
+        let region = test.region();
+        let heap = region.heap().unwrap();
+        let (_, spare) = region.borrow_spare(0).unwrap();
+        let small = layout(HOMEBOUND, 8);
+        // SAFETY: the spare is borrowed for both allocations.
+        let blocks = (0..2)
+            .map(|_| NonNull::new(unsafe { spare.alloc(small) }).unwrap())
+            .collect();
+        region.release(spare);
+
+        // Giving up the heap sends both blocks to the spare in a message of this heap.
+        free_all(&heap, small, blocks);
+        drop(heap);
+        region.trim();
+        assert_eq!(used(&region), 0, "the message slab is still held");
+    }
+
+    #[test]
+    fn trimming_reads_mail_inherited_between_release_and_rescue() {
+        let test = TestRegion::new(16, 2).with_spare_heaps(1);
+        let region = test.region();
+        let owner = region.heap().unwrap();
+        let sender = region.heap().unwrap();
+        let small = layout(HOMEBOUND, 8);
+        let blocks = alloc_many(&owner, small, 2);
+        owner.flush();
+
+        // The sender uses a block of the spare for its message to the owner.
+        let (_, spare) = region.borrow_spare(0).unwrap();
+        let message = layout(MESSAGE_BYTES, 8);
+        // SAFETY: the spare is borrowed and the sender frees its block once with its layout.
+        unsafe {
+            let envelope = NonNull::new(spare.alloc(message)).unwrap();
+            sender.dealloc(envelope, message);
+        }
+        region.release(spare);
+        free_all(&sender, small, blocks);
+        drop(sender);
+
+        // A fork in give_up after vacate but before rescue leaves the child with this inbox.
+        let owner = owner.leak();
+        assert!(owner.release_claim());
+        region.vacate();
+        region.trim();
+        assert_eq!(used(&region), 0, "the spare kept the returned message");
+    }
+
+    #[test]
+    fn trimming_returns_a_message_that_travels_through_two_spares() {
+        let test = TestRegion::new(16, 1).with_spare_heaps(3);
+        let region = test.region();
+        let (_, owner) = region.borrow_spare(0).unwrap();
+        let (_, recipient) = region.borrow_spare(1).unwrap();
+        let (_, sender) = region.borrow_spare(2).unwrap();
+        let message = layout(MESSAGE_BYTES, 8);
+        let small = layout(HOMEBOUND, 8);
+        // Give the sender a block of the owner to use for its message to the recipient.
+        // SAFETY: all three spares are borrowed and each block is freed once with its layout.
+        unsafe {
+            let envelope = NonNull::new(owner.alloc(message)).unwrap();
+            sender.dealloc(envelope, message);
+            for _ in 0..2 {
+                let block = NonNull::new(recipient.alloc(small)).unwrap();
+                sender.dealloc(block, small);
+            }
+        }
+        region.release(owner);
+        region.release(recipient);
+        region.release(sender);
+
+        region.trim();
+        assert_eq!(
+            used(&region),
+            0,
+            "the message must reach its owner and be released"
+        );
+    }
+
     /// Frees into a chain of `n` idle spare heaps and checks that the rescue nests `depth` deep.
     /// Spare `i` holds a full message bin of blocks of spare `i + 1`, whose last miss was an
     /// overflow, and a bound heap posts two blocks to spare 0. If `foreign`, the message that
@@ -4139,8 +4221,6 @@ mod tests {
         }
         bound.flush();
         drop(bound);
-        // One trim leaves a slab per spare here, which a second returns.
-        region.trim();
         region.trim();
         assert_eq!(used(&region), 0, "every block went back");
     }
@@ -4210,7 +4290,6 @@ mod tests {
         // The owner takes its envelopes in, and every block goes back.
         owner.flush();
         drop(owner);
-        region.trim();
         region.trim();
         assert_eq!(used(&region), 0, "every block went back");
     }

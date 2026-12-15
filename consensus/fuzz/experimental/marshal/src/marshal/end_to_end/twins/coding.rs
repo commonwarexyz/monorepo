@@ -276,16 +276,16 @@ where
         idx: usize,
         topology: &TwinsTopology<P, Self::Case>,
         vote: (
-            impl Sender<PublicKey = PublicKeyOf<P>>,
-            impl Receiver<PublicKey = PublicKeyOf<P>>,
+            impl Sender<Name = PublicKeyOf<P>>,
+            impl Receiver<Name = PublicKeyOf<P>>,
         ),
         certificate: (
-            impl Sender<PublicKey = PublicKeyOf<P>>,
-            impl Receiver<PublicKey = PublicKeyOf<P>>,
+            impl Sender<Name = PublicKeyOf<P>>,
+            impl Receiver<Name = PublicKeyOf<P>>,
         ),
         resolver: (
-            impl Sender<PublicKey = PublicKeyOf<P>>,
-            impl Receiver<PublicKey = PublicKeyOf<P>>,
+            impl Sender<Name = PublicKeyOf<P>>,
+            impl Receiver<Name = PublicKeyOf<P>>,
         ),
     ) {
         let node = &state.validators[idx];
@@ -349,16 +349,16 @@ where
         idx: usize,
         topology: &TwinsTopology<P, Self::Case>,
         vote: (
-            impl Sender<PublicKey = PublicKeyOf<P>>,
-            impl Receiver<PublicKey = PublicKeyOf<P>>,
+            impl Sender<Name = PublicKeyOf<P>>,
+            impl Receiver<Name = PublicKeyOf<P>>,
         ),
         certificate: (
-            impl Sender<PublicKey = PublicKeyOf<P>>,
-            impl Receiver<PublicKey = PublicKeyOf<P>>,
+            impl Sender<Name = PublicKeyOf<P>>,
+            impl Receiver<Name = PublicKeyOf<P>>,
         ),
         resolver: (
-            impl Sender<PublicKey = PublicKeyOf<P>>,
-            impl Receiver<PublicKey = PublicKeyOf<P>>,
+            impl Sender<Name = PublicKeyOf<P>>,
+            impl Receiver<Name = PublicKeyOf<P>>,
         ),
     ) {
         if self.second == SecondInstance::Engine {

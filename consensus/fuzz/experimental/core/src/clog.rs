@@ -43,7 +43,6 @@
 use crate::{FAULT_PHASE, FUZZ_LOG_ENV};
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus::Monitor;
-use commonware_cryptography::PublicKey;
 use commonware_macros::select;
 use commonware_p2p::{
     Message,
@@ -51,7 +50,7 @@ use commonware_p2p::{
 };
 use commonware_runtime::{Clock, Handle, IoBuf, Spawner, Supervisor, deterministic, reschedule};
 use commonware_utils::{
-    FuzzRng,
+    Array, FuzzRng,
     channel::{fallible::OneshotExt as _, mpsc, oneshot},
     sync::Mutex,
 };
@@ -395,7 +394,7 @@ struct HoldState<P> {
     wakers: Vec<mpsc::UnboundedSender<()>>,
 }
 
-impl<P: PublicKey> Hold<P> {
+impl<P: Array> Hold<P> {
     const fn new() -> Self {
         Self {
             state: Mutex::new(HoldState {
@@ -539,7 +538,7 @@ impl Drop for Armed {
 /// last clog ends, with nothing held. A later [`attach`] in the same run
 /// replaces the task and the hold as the ones that [`release_all`], [`settle`]
 /// and [`wrap`] reach. Inside [`gated`], the task first waits for the gate.
-pub fn attach<P: PublicKey>(context: &deterministic::Context, participants: &[P]) {
+pub fn attach<P: Array>(context: &deterministic::Context, participants: &[P]) {
     let Some(plan) = ARMED.with_borrow(|armed| armed.clone()) else {
         return;
     };
@@ -737,11 +736,11 @@ pub fn pair_hold_attached() -> bool {
 
 /// The pair hold of a run (see [`attach_pairs`]): which origins' messages to
 /// which receivers are held now.
-pub struct PairHold<P: PublicKey> {
+pub struct PairHold<P: Array> {
     hold: Arc<Hold<P>>,
 }
 
-impl<P: PublicKey> Clone for PairHold<P> {
+impl<P: Array> Clone for PairHold<P> {
     fn clone(&self) -> Self {
         Self {
             hold: self.hold.clone(),
@@ -749,7 +748,7 @@ impl<P: PublicKey> Clone for PairHold<P> {
     }
 }
 
-impl<P: PublicKey> PairHold<P> {
+impl<P: Array> PairHold<P> {
     /// Holds exactly the directed pairs of `pairs`, each an origin and a
     /// receiver, from now on, and wakes every wrapped receiver. A pair that was
     /// held and is not in `pairs` is released: its receiver delivers what it
@@ -796,7 +795,7 @@ impl<P: PublicKey> PairHold<P> {
 /// # Panics
 ///
 /// Panics if this run attached a clog plan.
-pub fn attach_pairs<P: PublicKey>() -> PairHold<P> {
+pub fn attach_pairs<P: Array>() -> PairHold<P> {
     assert!(
         !clogged_run(),
         "a pair hold does not combine with a clog plan"
@@ -824,7 +823,7 @@ fn holds(plan: &ClogPlan, active: &[bool], nodes: usize) -> Vec<(bool, bool)> {
     holds
 }
 
-async fn clogger<P: PublicKey>(
+async fn clogger<P: Array>(
     context: deterministic::Context,
     hold: Arc<Hold<P>>,
     participants: Vec<P>,
@@ -916,7 +915,7 @@ async fn clogger<P: PublicKey>(
 /// Changes the hold of each node whose held directions differ between `current`
 /// and `wanted`, records it in [`log`] (and on stderr when `CONSENSUS_FUZZ_LOG`
 /// is set), and then wakes every wrapped receiver.
-fn apply<P: PublicKey>(
+fn apply<P: Array>(
     context: &deterministic::Context,
     hold: &Hold<P>,
     participants: &[P],
@@ -946,7 +945,7 @@ fn apply<P: PublicKey>(
 /// [`attach_pairs`] until [`detach_pairs`]. With no such hold, or one for
 /// another key type, the receiver is plain: it only forwards, with no timing
 /// effect.
-pub fn wrap<P: PublicKey>(key: &P, receiver: simulated::Receiver<P>) -> Receiver<P> {
+pub fn wrap<P: Array>(key: &P, receiver: simulated::Receiver<P>) -> Receiver<P> {
     let hold = ACTIVE
         .with_borrow(|active| active.as_ref().map(|active| active.hold.clone()))
         .or_else(|| PAIRS.with_borrow(Clone::clone));
@@ -971,13 +970,13 @@ pub fn wrap<P: PublicKey>(key: &P, receiver: simulated::Receiver<P>) -> Receiver
 /// poll until the queue is empty. A plain receiver only forwards.
 ///
 /// [`recv`]: commonware_p2p::Receiver::recv
-pub struct Receiver<P: PublicKey> {
+pub struct Receiver<P: Array> {
     inner: simulated::Receiver<P>,
     held: Option<Queue<P>>,
 }
 
 /// The queue of a held [`Receiver`].
-struct Queue<P: PublicKey> {
+struct Queue<P: Array> {
     me: P,
     hold: Arc<Hold<P>>,
     wake: mpsc::UnboundedReceiver<()>,
@@ -987,7 +986,7 @@ struct Queue<P: PublicKey> {
     len: usize,
 }
 
-impl<P: PublicKey> Queue<P> {
+impl<P: Array> Queue<P> {
     fn new(me: P, hold: Arc<Hold<P>>) -> Self {
         Self {
             wake: hold.waker(),
@@ -1042,7 +1041,7 @@ impl<P: PublicKey> Queue<P> {
 
     /// Queues every message `inner` has ready now, each held or not by the hold
     /// at this time. Nothing is awaited, so a dropped future loses nothing.
-    fn catch_up<R: commonware_p2p::Receiver<PublicKey = P>>(&mut self, inner: &mut R) {
+    fn catch_up<R: commonware_p2p::Receiver<Name = P>>(&mut self, inner: &mut R) {
         while let Some(Ok((origin, payload))) = inner.recv().now_or_never() {
             let held = Hold::holds(&self.hold.state.lock(), &origin, &self.me);
             self.enqueue(origin, payload, held);
@@ -1062,7 +1061,7 @@ impl<P: PublicKey> Queue<P> {
     }
 }
 
-impl<P: PublicKey> Receiver<P> {
+impl<P: Array> Receiver<P> {
     /// A receiver that only forwards `inner`.
     pub const fn plain(inner: simulated::Receiver<P>) -> Self {
         Self { inner, held: None }
@@ -1099,9 +1098,9 @@ impl<P: PublicKey> Receiver<P> {
     }
 }
 
-impl<P: PublicKey> commonware_p2p::Receiver for Receiver<P> {
+impl<P: Array> commonware_p2p::Receiver for Receiver<P> {
     type Error = Error;
-    type PublicKey = P;
+    type Name = P;
 
     async fn recv(&mut self) -> Result<Message<P>, Error> {
         let Self { inner, held } = self;
@@ -1149,7 +1148,7 @@ impl<P: PublicKey> commonware_p2p::Receiver for Receiver<P> {
     }
 }
 
-impl<P: PublicKey> fmt::Debug for Receiver<P> {
+impl<P: Array> fmt::Debug for Receiver<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Receiver")
             .field("inner", &self.inner)
@@ -1833,7 +1832,7 @@ mod tests {
 
     impl commonware_p2p::Receiver for Feed {
         type Error = Error;
-        type PublicKey = Key;
+        type Name = Key;
 
         async fn recv(&mut self) -> Result<Message<Key>, Error> {
             self.0.recv().await.ok_or(Error::NetworkClosed)

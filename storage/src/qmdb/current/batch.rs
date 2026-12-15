@@ -28,7 +28,7 @@ use crate::{
 };
 use ahash::AHashMap;
 use commonware_codec::Codec;
-use commonware_cryptography::{Digest, Hasher};
+use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use commonware_utils::{
     Widen,
@@ -183,8 +183,8 @@ impl<R: Readable, B: Readable<Family = R::Family, Digest = R::Digest>> Readable
 }
 
 /// Result of merkleizing a batch.
-type MerkleizeResult<F, D, U, const N: usize, S> =
-    Result<Arc<MerkleizedBatch<F, D, U, N, S>>, Error<F>>;
+type MerkleizeResult<F, H, U, const N: usize, S> =
+    Result<Arc<MerkleizedBatch<F, H, U, N, S>>, Error<F>>;
 
 /// A speculative batch of mutations whose root digest has not yet been computed,
 /// in contrast to [`MerkleizedBatch`].
@@ -237,22 +237,22 @@ where
 /// not include the new state. Reads through a stale batch return [`Error::StaleRead`], and
 /// applying it or merkleizing a child of it returns [`Error::StaleBatch`] without changing the
 /// database (see [`crate::qmdb::chain`]).
-pub struct MerkleizedBatch<F: Graftable, D: Digest, U: update::Update, const N: usize, S: Strategy>
+pub struct MerkleizedBatch<F: Graftable, H: Hasher, U: update::Update, const N: usize, S: Strategy>
 {
     /// Inner any-layer batch (ops tree, diff, floor, commit loc, sizes).
-    pub(crate) inner: Arc<any::batch::MerkleizedBatch<F, D, U, S>>,
+    pub(crate) inner: Arc<any::batch::MerkleizedBatch<F, H, U, S>>,
 
     /// Grafted tree state.
-    pub(crate) grafted: Arc<merkle::batch::MerkleizedBatch<F, D, S>>,
+    pub(crate) grafted: Arc<merkle::batch::MerkleizedBatch<F, H::Digest, S>>,
 
     /// This batch's bitmap overlays, oldest first (see [`BitmapView`]).
     pub(crate) bitmap: Overlays<N>,
 
     /// The canonical root, including the ops, grafted, pending, and partial contributions.
-    pub(crate) canonical_root: D,
+    pub(crate) canonical_root: H::Digest,
 
     /// Witness binding the ops root to `canonical_root`.
-    pub(crate) ops_root_witness: OpsRootWitness<F, D>,
+    pub(crate) ops_root_witness: OpsRootWitness<F, H::Digest>,
 
     /// Physical bitmap pruning boundary when the batch was merkleized.
     pruned_chunks: u64,
@@ -461,7 +461,7 @@ where
         slots: Vec<Slot<V::Value>>,
         unstaged: Vec<(K, Option<V::Value>)>,
         db: &super::db::Db<F, E, C, I, H, update::Unordered<K, V>, N, S>,
-    ) -> MerkleizeResult<F, H::Digest, update::Unordered<K, V>, N, S>
+    ) -> MerkleizeResult<F, H, update::Unordered<K, V>, N, S>
     where
         E: Context,
         C: Mutable<Item = Operation<F, update::Unordered<K, V>>>,
@@ -485,7 +485,7 @@ where
         unstaged: Vec<(K, Option<V::Value>)>,
         db: &super::db::Db<F, E, C, I, H, update::Unordered<K, V>, N, S>,
         policy: &mut P,
-    ) -> MerkleizeResult<F, H::Digest, update::Unordered<K, V>, N, S>
+    ) -> MerkleizeResult<F, H, update::Unordered<K, V>, N, S>
     where
         E: Context,
         C: Mutable<Item = Operation<F, update::Unordered<K, V>>>,
@@ -549,7 +549,7 @@ where
         slots: Vec<Slot<V::Value>>,
         unstaged: Vec<(K, Option<V::Value>)>,
         db: &super::db::Db<F, E, C, I, H, update::Ordered<K, V>, N, S>,
-    ) -> MerkleizeResult<F, H::Digest, update::Ordered<K, V>, N, S>
+    ) -> MerkleizeResult<F, H, update::Ordered<K, V>, N, S>
     where
         E: Context,
         C: Mutable<Item = Operation<F, update::Ordered<K, V>>>,
@@ -573,7 +573,7 @@ where
         unstaged: Vec<(K, Option<V::Value>)>,
         db: &super::db::Db<F, E, C, I, H, update::Ordered<K, V>, N, S>,
         policy: &mut P,
-    ) -> MerkleizeResult<F, H::Digest, update::Ordered<K, V>, N, S>
+    ) -> MerkleizeResult<F, H, update::Ordered<K, V>, N, S>
     where
         E: Context,
         C: Mutable<Item = Operation<F, update::Ordered<K, V>>>,
@@ -618,7 +618,7 @@ where
     pub async fn merkleize<E, C, I>(
         self,
         db: &super::db::Db<F, E, C, I, H, update::Unordered<K, V>, N, S>,
-    ) -> MerkleizeResult<F, H::Digest, update::Unordered<K, V>, N, S>
+    ) -> MerkleizeResult<F, H, update::Unordered<K, V>, N, S>
     where
         E: Context,
         C: Mutable<Item = Operation<F, update::Unordered<K, V>>>,
@@ -638,7 +638,7 @@ where
         self,
         db: &super::db::Db<F, E, C, I, H, update::Unordered<K, V>, N, S>,
         policy: &mut P,
-    ) -> MerkleizeResult<F, H::Digest, update::Unordered<K, V>, N, S>
+    ) -> MerkleizeResult<F, H, update::Unordered<K, V>, N, S>
     where
         E: Context,
         C: Mutable<Item = Operation<F, update::Unordered<K, V>>>,
@@ -682,7 +682,7 @@ where
     pub async fn merkleize<E, C, I>(
         self,
         db: &super::db::Db<F, E, C, I, H, update::Ordered<K, V>, N, S>,
-    ) -> MerkleizeResult<F, H::Digest, update::Ordered<K, V>, N, S>
+    ) -> MerkleizeResult<F, H, update::Ordered<K, V>, N, S>
     where
         E: Context,
         C: Mutable<Item = Operation<F, update::Ordered<K, V>>>,
@@ -702,7 +702,7 @@ where
         self,
         db: &super::db::Db<F, E, C, I, H, update::Ordered<K, V>, N, S>,
         policy: &mut P,
-    ) -> MerkleizeResult<F, H::Digest, update::Ordered<K, V>, N, S>
+    ) -> MerkleizeResult<F, H, update::Ordered<K, V>, N, S>
     where
         E: Context,
         C: Mutable<Item = Operation<F, update::Ordered<K, V>>>,
@@ -834,11 +834,11 @@ where
 /// Builds a chunk overlay from the diff, computes grafted leaves from dirty chunks, and
 /// produces the `Arc<MerkleizedBatch>` directly.
 async fn compute_current_layer<F, E, U, C, I, H, const N: usize, S>(
-    inner: Arc<any::batch::MerkleizedBatch<F, H::Digest, U, S>>,
+    inner: Arc<any::batch::MerkleizedBatch<F, H, U, S>>,
     db: &super::db::Db<F, E, C, I, H, U, N, S>,
     grafted_parent: &Arc<merkle::batch::MerkleizedBatch<F, H::Digest, S>>,
     mut bitmap: BitmapView<'_, N>,
-) -> Result<Arc<MerkleizedBatch<F, H::Digest, U, N, S>>, Error<F>>
+) -> Result<Arc<MerkleizedBatch<F, H, U, N, S>>, Error<F>>
 where
     F: Graftable,
     E: Context,
@@ -1065,21 +1065,21 @@ impl<const N: usize> bitmap::Readable<N> for BitmapView<'_, N> {
     }
 }
 
-impl<F: Graftable, D: Digest, U: update::Update, const N: usize, S: Strategy>
-    MerkleizedBatch<F, D, U, N, S>
+impl<F: Graftable, H: Hasher, U: update::Update, const N: usize, S: Strategy>
+    MerkleizedBatch<F, H, U, N, S>
 {
     /// Return the canonical root.
-    pub const fn root(&self) -> D {
+    pub const fn root(&self) -> H::Digest {
         self.canonical_root
     }
 
     /// Return the QMDB ops-only root.
-    pub fn ops_root(&self) -> D {
+    pub fn ops_root(&self) -> H::Digest {
         self.inner.root()
     }
 
     /// Return the witness binding [`Self::ops_root`] to [`Self::root`].
-    pub const fn ops_root_witness(&self) -> &OpsRootWitness<F, D> {
+    pub const fn ops_root_witness(&self) -> &OpsRootWitness<F, H::Digest> {
         &self.ops_root_witness
     }
 
@@ -1110,9 +1110,9 @@ impl<F: Graftable, D: Digest, U: update::Update, const N: usize, S: Strategy>
     /// position.
     ///
     /// Replaying a chain's nodes in order reproduces each batch's grafted tree.
-    pub fn grafted_nodes(&self) -> Vec<(Position<F>, D)> {
+    pub fn grafted_nodes(&self) -> Vec<(Position<F>, H::Digest)> {
         // The sort gives equal results an equal order.
-        let mut nodes: Vec<(Position<F>, D)> = self
+        let mut nodes: Vec<(Position<F>, H::Digest)> = self
             .grafted
             .local_nodes()
             .map(|(pos, digest)| {
@@ -1130,7 +1130,7 @@ impl<F: Graftable, D: Digest, U: update::Update, const N: usize, S: Strategy>
     ///
     /// All commitments (`base`, `db`, `tip`, and `ancestors`) contain ops roots. In particular,
     /// `bounds().tip.root` equals [`Self::ops_root`], not [`Self::root`].
-    pub fn bounds(&self) -> &Bounds<F, D> {
+    pub fn bounds(&self) -> &Bounds<F, H::Digest> {
         self.inner.bounds()
     }
 
@@ -1156,8 +1156,8 @@ impl<F: Graftable, D: Digest, U: update::Update, const N: usize, S: Strategy>
     }
 }
 
-impl<F: Graftable, D: Digest, U: update::Update, const N: usize, S: Strategy>
-    MerkleizedBatch<F, D, U, N, S>
+impl<F: Graftable, H: Hasher, U: update::Update, const N: usize, S: Strategy>
+    MerkleizedBatch<F, H, U, N, S>
 where
     Operation<F, U>: Codec,
 {
@@ -1169,12 +1169,9 @@ where
     /// A child can be created from a stale parent. While the database is at none of the chain's
     /// states, the child's reads return [`Error::StaleRead`], and merkleizing it returns
     /// [`Error::StaleBatch`].
-    pub fn new_batch<H>(self: &Arc<Self>) -> UnmerkleizedBatch<F, H, U, N, S>
-    where
-        H: Hasher<Digest = D>,
-    {
+    pub fn new_batch(self: &Arc<Self>) -> UnmerkleizedBatch<F, H, U, N, S> {
         UnmerkleizedBatch {
-            inner: self.inner.new_batch::<H>(),
+            inner: self.inner.new_batch(),
             grafted_parent: Arc::clone(&self.grafted),
             bitmap_parent: self.bitmap.clone(),
         }
@@ -1183,15 +1180,14 @@ where
     /// Return the operations-tree frontier at this batch's first operation, with the order, errors,
     /// and retention of [`any::batch::MerkleizedBatch::pinned_nodes`]. Replaying
     /// [`Self::operations`] onto it at the batch's inactivity floor recomputes [`Self::ops_root`].
-    pub fn ops_pinned_nodes<E, C, I, H>(
+    pub fn ops_pinned_nodes<E, C, I>(
         &self,
         db: &super::db::Db<F, E, C, I, H, U, N, S>,
-    ) -> Result<Vec<D>, Error<F>>
+    ) -> Result<Vec<H::Digest>, Error<F>>
     where
         E: Context,
         C: Contiguous<Item = Operation<F, U>>,
         I: UnorderedIndex<Value = Location<F>>,
-        H: Hasher<Digest = D>,
     {
         self.inner.pinned_nodes(&db.any)
     }
@@ -1201,7 +1197,7 @@ where
     /// # Errors
     ///
     /// Returns [`Error::StaleRead`] if `db` is not at a state of this batch's chain.
-    pub async fn get<E, C, I, H>(
+    pub async fn get<E, C, I>(
         &self,
         key: &U::Key,
         db: &super::db::Db<F, E, C, I, H, U, N, S>,
@@ -1210,7 +1206,6 @@ where
         E: Context,
         C: Contiguous<Item = Operation<F, U>>,
         I: UnorderedIndex<Value = Location<F>> + 'static,
-        H: Hasher<Digest = D>,
     {
         self.inner.get(key, &db.any).await
     }
@@ -1222,7 +1217,7 @@ where
     /// # Errors
     ///
     /// Returns [`Error::StaleRead`] if `db` is not at a state of this batch's chain.
-    pub async fn get_many<E, C, I, H>(
+    pub async fn get_many<E, C, I>(
         &self,
         keys: &[impl Borrow<U::Key> + Sync],
         db: &super::db::Db<F, E, C, I, H, U, N, S>,
@@ -1231,18 +1226,17 @@ where
         E: Context,
         C: Contiguous<Item = Operation<F, U>>,
         I: UnorderedIndex<Value = Location<F>> + 'static,
-        H: Hasher<Digest = D>,
     {
         self.inner.get_many(keys, &db.any).await
     }
 }
 
-impl<F, K, V, D, const N: usize, S: Strategy> MerkleizedBatch<F, D, update::Ordered<K, V>, N, S>
+impl<F, K, V, H, const N: usize, S: Strategy> MerkleizedBatch<F, H, update::Ordered<K, V>, N, S>
 where
     F: Graftable,
     K: Key,
     V: ValueEncoding,
-    D: Digest,
+    H: Hasher,
     Operation<F, update::Ordered<K, V>>: Codec,
 {
     /// Returns the smallest active key strictly greater than `key` in this batch's view.
@@ -1253,7 +1247,7 @@ where
     /// # Errors
     ///
     /// Returns [`Error::StaleRead`] if `db` is not at a state of this batch's chain.
-    pub async fn get_next_key<E, C, I, H>(
+    pub async fn get_next_key<E, C, I>(
         &self,
         key: &K,
         db: &super::db::Db<F, E, C, I, H, update::Ordered<K, V>, N, S>,
@@ -1262,7 +1256,6 @@ where
         E: Context,
         C: Contiguous<Item = Operation<F, update::Ordered<K, V>>>,
         I: crate::index::Ordered<Value = Location<F>>,
-        H: Hasher<Digest = D>,
     {
         self.inner.get_next_key(key, &db.any).await
     }
@@ -1275,7 +1268,7 @@ where
     /// # Errors
     ///
     /// Returns [`Error::StaleRead`] if `db` is not at a state of this batch's chain.
-    pub async fn get_prev_key<E, C, I, H>(
+    pub async fn get_prev_key<E, C, I>(
         &self,
         key: &K,
         db: &super::db::Db<F, E, C, I, H, update::Ordered<K, V>, N, S>,
@@ -1284,7 +1277,6 @@ where
         E: Context,
         C: Contiguous<Item = Operation<F, update::Ordered<K, V>>>,
         I: crate::index::Ordered<Value = Location<F>>,
-        H: Hasher<Digest = D>,
     {
         self.inner.get_prev_key(key, &db.any).await
     }
@@ -1314,7 +1306,7 @@ where
     ///
     /// Once the DB moves to another state, reads through it return [`Error::StaleRead`] and
     /// applying it returns [`Error::StaleBatch`].
-    pub fn to_batch(&self) -> Arc<MerkleizedBatch<F, H::Digest, U, N, S>> {
+    pub fn to_batch(&self) -> Arc<MerkleizedBatch<F, H, U, N, S>> {
         let grafted = self.grafted_batch();
         Arc::new(MerkleizedBatch {
             inner: self.any.to_batch(),
@@ -1327,20 +1319,20 @@ where
     }
 }
 
-impl<F: Graftable, D: Digest, U: update::Update, const N: usize, S: Strategy>
-    crate::qmdb::sync::MerkleizedBatch for MerkleizedBatch<F, D, U, N, S>
+impl<F: Graftable, H: Hasher, U: update::Update, const N: usize, S: Strategy>
+    crate::qmdb::sync::MerkleizedBatch for MerkleizedBatch<F, H, U, N, S>
 where
     Operation<F, U>: Codec,
 {
     type Family = F;
-    type Digest = D;
+    type Digest = H::Digest;
 
-    fn root(&self) -> D {
+    fn root(&self) -> H::Digest {
         self.root()
     }
 
     /// The root is the ops root, which the sync engine verifies against.
-    fn target(&self) -> crate::qmdb::sync::Target<F, D> {
+    fn target(&self) -> crate::qmdb::sync::Target<F, H::Digest> {
         crate::qmdb::sync::Target {
             root: self.ops_root(),
             range: commonware_utils::non_empty_range!(self.sync_boundary(), self.bounds().tip.size),
@@ -1356,6 +1348,7 @@ mod tests {
         mmb, mmr,
         qmdb::{
             ProofExt,
+            any::batch::tests::ReleaseAtLimits,
             current::{tests::fixed_config, unordered::fixed},
             floor::Hold,
         },
@@ -1368,6 +1361,7 @@ mod tests {
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{NZUsize, bitmap::Prunable as BitMap};
     use std::{
+        cell::Cell,
         collections::BTreeMap,
         future::Future as _,
         task::Context as TaskContext,
@@ -1971,7 +1965,7 @@ mod tests {
     }
 
     impl<F: Graftable, const N: usize> Writes<F, N> {
-        fn of(batch: &MerkleizedBatch<F, Digest, TestUpdate, N, Sequential>) -> Self {
+        fn of(batch: &MerkleizedBatch<F, Sha256, TestUpdate, N, Sequential>) -> Self {
             let writes = Self {
                 pruned_chunks: batch.pruned_chunks(),
                 chunks: batch.chunks(),
@@ -2045,7 +2039,7 @@ mod tests {
     /// Check that a batch's witness binds its operations root to its canonical root, and that an
     /// ops-level proof of its operations and pinned nodes verifies under that operations root.
     fn check_frontier<F: Graftable, const N: usize>(
-        batch: &MerkleizedBatch<F, Digest, TestUpdate, N, Sequential>,
+        batch: &MerkleizedBatch<F, Sha256, TestUpdate, N, Sequential>,
         db: &TestDb<F, N>,
     ) {
         assert!(
@@ -2095,7 +2089,7 @@ mod tests {
             .merkleize_with(&db, &mut Hold)
             .await
             .unwrap();
-        let child = write_keys(parent.new_batch::<Sha256>(), 0..count, 1)
+        let child = write_keys(parent.new_batch(), 0..count, 1)
             .merkleize_with(&db, &mut Hold)
             .await
             .unwrap();
@@ -2113,7 +2107,7 @@ mod tests {
         // Writes cover only their own batch: an empty child of the written parent writes the one
         // chunk its commit lands in.
         let empty = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .merkleize_with(&db, &mut Hold)
             .await
             .unwrap();
@@ -2200,7 +2194,7 @@ mod tests {
 
             // An empty batch adds one commit, so it reaches `graftable_at` and grafts chunk 0.
             let transition = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .merkleize_with(&db, &mut Hold)
                 .await
                 .unwrap();
@@ -2247,7 +2241,7 @@ mod tests {
             // Save the writes of an unapplied parent and a child that rewrites the first 16 keys,
             // and seed a mirror, before anything is pruned.
             let parent = db.new_batch().merkleize(&db).await.unwrap();
-            let child = write_keys(parent.new_batch::<Sha256>(), 0..16, 4)
+            let child = write_keys(parent.new_batch(), 0..16, 4)
                 .merkleize_with(&db, &mut Hold)
                 .await
                 .unwrap();
@@ -2268,7 +2262,7 @@ mod tests {
             let base = db.to_batch();
             let saved_base = Writes::of(&base);
             assert!(saved_base.chunks.is_empty() && saved_base.nodes.is_empty());
-            let held = write_keys(parent.new_batch::<Sha256>(), 0..16, 4);
+            let held = write_keys(parent.new_batch(), 0..16, 4);
             let boundary = db.sync_boundary();
             db = db.prune(boundary).await.unwrap();
             assert!(db.bitmap().pruned_chunks() > 0);
@@ -2302,5 +2296,117 @@ mod tests {
             db.destroy().await.unwrap();
             assert_eq!(Writes::of(&child), saved);
         });
+    }
+
+    /// Merkleize a grandchild that writes `keys` while the last handle to its unapplied
+    /// grandparent is dropped. Its canonical root must be the one computed with the grandparent
+    /// alive, and the one a rebuild from storage computes after the chain is applied. `grafts` is
+    /// whether the grandchild writes grafted nodes of its own. `direct` applies the grandchild
+    /// without first applying its parent.
+    async fn dropped_grandparent<F: Graftable>(
+        ctx: deterministic::Context,
+        keys: Range<u64>,
+        grafts: bool,
+        direct: bool,
+    ) {
+        // Commit three grafted chunks (two grafted peaks) on both MMR and MMB, so the grandparent
+        // can overwrite a grafted peak the grandchild leaves untouched.
+        let partition = "dropped-grafted-ancestor";
+        let mut db = TestDb::<F, 32>::init(
+            ctx.child("storage"),
+            fixed_config::<OneCap>(partition),
+            None,
+        )
+        .await
+        .unwrap();
+        let seed = write_keys(db.new_batch(), 0..900, 0)
+            .merkleize_with(&db, &mut Hold)
+            .await
+            .unwrap();
+        db = db.apply_batch(seed).await.unwrap();
+        db = db.commit().await.unwrap();
+        assert_eq!(db.grafted_tree.peaks().count(), 2);
+
+        // The grandparent overwrites grafted nodes, and the parent adds one key.
+        let grandparent = write_keys(db.new_batch(), 0..8, 1)
+            .merkleize_with(&db, &mut Hold)
+            .await
+            .unwrap();
+        let grandparent_nodes = grandparent.grafted_nodes();
+        assert!(!grandparent_nodes.is_empty());
+        let parent = write_keys(grandparent.new_batch(), 1000..1001, 2)
+            .merkleize_with(&db, &mut Hold)
+            .await
+            .unwrap();
+        assert!(parent.grafted_nodes().is_empty());
+        let expected = write_keys(parent.new_batch(), keys.clone(), 3)
+            .merkleize_with(&db, &mut Hold)
+            .await
+            .unwrap()
+            .root();
+
+        // Drop the last grandparent handle while the child is merkleized.
+        let dropped = Arc::downgrade(&grandparent);
+        let mut policy = ReleaseAtLimits(Cell::new(vec![grandparent]));
+        let child = write_keys(parent.new_batch(), keys, 3)
+            .merkleize_with(&db, &mut policy)
+            .await
+            .unwrap();
+        assert!(dropped.upgrade().is_none());
+        let child_nodes = child.grafted_nodes();
+        assert_eq!(!child_nodes.is_empty(), grafts);
+
+        // The grandparent must overwrite a peak of the child's root that the child does not
+        // rewrite, or the child recomputes it instead of reading it from the grandparent's record.
+        let size = Position::try_from(child.bounds().tip.size).unwrap();
+        let peaks: Vec<_> = F::peaks(size).map(|(pos, _)| pos).collect();
+        assert!(
+            grandparent_nodes
+                .iter()
+                .any(|(pos, _)| peaks.contains(pos) && child_nodes.iter().all(|(p, _)| p != pos))
+        );
+        assert_eq!(child.root(), expected);
+        check_frontier(&child, &db);
+
+        // The root the database reports after applying the chain survives a reopen.
+        if direct {
+            drop(parent);
+        } else {
+            db = db.apply_batch(parent).await.unwrap();
+        }
+        db = db.apply_batch(child).await.unwrap();
+        assert_eq!(db.root(), expected);
+        db = db.commit().await.unwrap();
+        db = db.sync().await.unwrap();
+        drop(db);
+        let db =
+            TestDb::<F, 32>::init(ctx.child("reopen"), fixed_config::<OneCap>(partition), None)
+                .await
+                .unwrap();
+        assert_eq!(db.root(), expected);
+        db.destroy().await.unwrap();
+    }
+
+    /// A batch must keep the grafted nodes of an unapplied ancestor that is dropped while the
+    /// batch is merkleized, whether or not the batch hashes grafted leaves of its own.
+    fn merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile<F: Graftable>() {
+        // Adding a key touches no grafted chunk. Rewriting a committed key does.
+        for (keys, grafts) in [(1001..1002, false), (500..501, true)] {
+            for direct in [false, true] {
+                let keys = keys.clone();
+                deterministic::Runner::default()
+                    .start(|ctx| dropped_grandparent::<F>(ctx, keys, grafts, direct));
+            }
+        }
+    }
+
+    #[test_traced]
+    fn test_merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile_mmr() {
+        merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile::<mmr::Family>();
+    }
+
+    #[test_traced]
+    fn test_merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile_mmb() {
+        merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile::<mmb::Family>();
     }
 }

@@ -108,6 +108,7 @@ use futures::{Stream, future::BoxFuture, stream::FuturesUnordered};
 use std::{
     collections::VecDeque,
     io, mem,
+    num::NonZeroU32,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, Waker},
@@ -341,13 +342,13 @@ impl Driver {
     ///
     /// [`Config::with_ring_size`]: crate::iouring::Config::with_ring_size
     pub fn new(
-        ring_size: u32,
-        storage_depth: usize,
+        ring_size: NonZeroU32,
+        storage_depth: NonZeroU32,
         unparker: Unparker,
         now: Instant,
     ) -> io::Result<Self> {
-        assert!(ring_size > 0 && ring_size.is_power_of_two() && ring_size <= 32_768);
-        assert!(storage_depth > 0);
+        assert!(ring_size.is_power_of_two() && ring_size.get() <= 32_768);
+        let ring_size = ring_size.get();
 
         // Deferred task work runs during GETEVENTS, supplied by service or park.
         let ring = IoUring::new(ring_size)?;
@@ -357,7 +358,7 @@ impl Driver {
             ring,
             state: State {
                 waiters: Waiters::new(size),
-                ready_queue: ReadyQueue::new(size, storage_depth),
+                ready_queue: ReadyQueue::new(size, storage_depth.get() as usize),
                 acquiring: FuturesUnordered::new(),
                 acquisition_waker: Arc::new(unparker.clone()).into(),
                 pending_deadlines: VecDeque::with_capacity(size),
@@ -1137,11 +1138,13 @@ pub mod tests {
                 },
                 sys::tests::{cq_entries, fail_next_enter, last_enter, set_dropped_completions},
             },
+            operation::Operation,
+            sched::local::{Local, Scope},
             wheel::BUDGET,
         },
         storage::{hold::Hold, iouring::open::Shared},
     };
-    use commonware_utils::{TestRng, channel::oneshot};
+    use commonware_utils::{NZU32, NZUsize, TestRng, channel::oneshot, sync::Mutex};
     use rand::RngExt as _;
     use std::{
         cell::{Cell, RefCell},
@@ -1153,6 +1156,7 @@ pub mod tests {
         },
         panic::{AssertUnwindSafe, catch_unwind},
         path::PathBuf,
+        rc::Rc,
         sync::Arc,
         task::Wake,
         thread,
@@ -1359,7 +1363,10 @@ pub mod tests {
             let start = Instant::now();
             let parker = Parker::new();
             Self {
-                driver: Driver::new(size, size as usize, parker.unparker(), start).unwrap(),
+                driver: {
+                    let size = NZU32!(size);
+                    Driver::new(size, size, parker.unparker(), start).unwrap()
+                },
                 parker,
                 deferred: Deferred::default(),
                 tracked: Vec::new(),
@@ -3323,7 +3330,8 @@ pub mod tests {
         let handles_without_driver = handles(&parker);
         for cancel in [false, true] {
             // A park with a short deadline leaves its ring wait queued.
-            let mut driver = Driver::new(128, 128, unparker.clone(), Instant::now()).unwrap();
+            let mut driver =
+                Driver::new(NZU32!(128), NZU32!(128), unparker.clone(), Instant::now()).unwrap();
             assert!(
                 driver
                     .park(&parker, 0, Some(Instant::now() + Duration::from_millis(2)))
@@ -3359,6 +3367,68 @@ pub mod tests {
         }
     }
 
+    /// Cleanup destroys the driver it has taken while the worker is still
+    /// installed. A subscriber to the warning of a failed cancel can then drop
+    /// an operation of that worker, whose release finds nothing to release.
+    #[test]
+    fn test_cancel_warning_can_drop_an_operation_after_retirement() {
+        /// A tracing layer that drops the held operation on the first event.
+        struct Release(Arc<Mutex<Option<Operation>>>);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Release {
+            fn on_event(
+                &self,
+                _: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let operation = self.0.lock().take().unwrap();
+                assert!(!Local::current().unwrap().borrow().has_driver());
+                drop(operation);
+            }
+        }
+
+        // A park with a short deadline leaves its ring wait queued.
+        let parker = Parker::new();
+        let local = Local::new(&parker, NZU32!(128), NZU32!(128), None).unwrap();
+        let owner = Rc::new(RefCell::new(local));
+        let _scope = Scope::install(owner.clone());
+        assert!(
+            owner
+                .borrow_mut()
+                .park(&parker, 0, Some(Instant::now() + Duration::from_millis(2)))
+                .unwrap()
+        );
+
+        // An unstaged receive holds the identity of this worker.
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let operation = Operation::register(recv(socket, 1, None));
+
+        // Close the worker as cleanup does. No request remains.
+        owner.borrow_mut().begin_closing();
+        assert!(owner.borrow().mailbox().close().is_empty());
+        assert_eq!(owner.borrow_mut().close_io(), 0);
+
+        // Run the callbacks that closing produced.
+        let mut deferred = Deferred::default();
+        owner.borrow_mut().swap_deferred(&mut deferred);
+        drop(deferred);
+
+        // Take the driver as cleanup does, and fail the cancel of its ring wait
+        // when it is destroyed.
+        let driver = owner.borrow_mut().take_driver().unwrap();
+        let _fault = inject(&driver, Fault::FailCancel);
+
+        // Destroy the driver with the worker still installed. A subscriber to
+        // the warning of the failed cancel drops the operation.
+        let held = Arc::new(Mutex::new(Some(operation)));
+        let subscriber = tracing_subscriber::registry().with(Release(held.clone()));
+        tracing::subscriber::with_default(subscriber, || drop(driver));
+        assert!(
+            held.lock().is_none(),
+            "the warning did not reach the subscriber"
+        );
+    }
+
     /// A drop whose cancel fails keeps the word allocated before it reports
     /// the failure, so a tracing subscriber that panics on the warning cannot
     /// free the word under a wait left queued. The unwind still drops the
@@ -3368,7 +3438,8 @@ pub mod tests {
         // A park with a short deadline leaves its ring wait queued.
         let parker = Parker::new();
         let handles_without_driver = handles(&parker);
-        let mut driver = Driver::new(128, 128, parker.unparker(), Instant::now()).unwrap();
+        let mut driver =
+            Driver::new(NZU32!(128), NZU32!(128), parker.unparker(), Instant::now()).unwrap();
         let slot = driver.ring.slot();
         assert!(
             driver
@@ -3392,7 +3463,8 @@ pub mod tests {
 
         // The unwind dropped the ring, so the next driver on this thread takes
         // the released slot.
-        let next = Driver::new(128, 128, parker.unparker(), Instant::now()).unwrap();
+        let next =
+            Driver::new(NZU32!(128), NZU32!(128), parker.unparker(), Instant::now()).unwrap();
         assert_eq!(next.ring.slot(), slot);
     }
 
@@ -4010,7 +4082,13 @@ pub mod tests {
         let permit = file.gate().clone().try_lock_owned().unwrap();
         let parker = Parker::new();
         let mailbox = Arc::new(Mailbox::new(parker.unparker()));
-        let mut driver = Driver::new(2, 2, mailbox.unparker.clone(), Instant::now()).unwrap();
+        let mut driver = Driver::new(
+            NZU32!(2),
+            NZU32!(2),
+            mailbox.unparker.clone(),
+            Instant::now(),
+        )
+        .unwrap();
         let mut deferred = Deferred::default();
         let (sender, receiver) = oneshot::channel();
         driver.admit(
@@ -4264,26 +4342,28 @@ pub mod tests {
 
         // In the child, run a worker that loses a completion.
         if std::env::var_os(CHILD).is_some() {
-            crate::iouring::Runner::new(crate::iouring::Config::default().with_worker_threads(1))
-                .start(|context| async move {
-                    // Keep a receive pending, so cleanup has a request to
-                    // retire.
-                    let (socket, _peer) = UnixStream::pair().unwrap();
-                    let _operation =
-                        crate::iouring::operation::Operation::register(recv(socket, 1, None));
+            crate::iouring::Runner::new(
+                crate::iouring::Config::default().with_worker_threads(NZUsize!(1)),
+            )
+            .start(|context| async move {
+                // Keep a receive pending, so cleanup has a request to
+                // retire.
+                let (socket, _peer) = UnixStream::pair().unwrap();
+                let _operation =
+                    crate::iouring::operation::Operation::register(recv(socket, 1, None));
 
-                    // Mark the worker's ring as having dropped a completion.
-                    {
-                        let owner = crate::iouring::sched::local::Local::current().unwrap();
-                        let local = owner.borrow();
-                        set_dropped_completions(&local.driver().ring, true);
-                    }
+                // Mark the worker's ring as having dropped a completion.
+                {
+                    let owner = crate::iouring::sched::local::Local::current().unwrap();
+                    let local = owner.borrow();
+                    set_dropped_completions(&local.driver().ring, true);
+                }
 
-                    // A short sleep makes the worker enter the ring again,
-                    // which fails the worker.
-                    context.sleep(Duration::from_millis(1)).await;
-                    futures::future::pending::<()>().await;
-                });
+                // A short sleep makes the worker enter the ring again,
+                // which fails the worker.
+                context.sleep(Duration::from_millis(1)).await;
+                futures::future::pending::<()>().await;
+            });
 
             // Cleanup must abort the process instead of returning here.
             panic!("worker cleanup returned after a dropped completion");
@@ -5010,7 +5090,8 @@ pub mod tests {
         // A park with a short deadline leaves its ring wait queued.
         let parker = Parker::new();
         let handles_without_driver = handles(&parker);
-        let mut driver = Driver::new(128, 128, parker.unparker(), Instant::now()).unwrap();
+        let mut driver =
+            Driver::new(NZU32!(128), NZU32!(128), parker.unparker(), Instant::now()).unwrap();
         assert!(
             driver
                 .park(&parker, 0, Some(Instant::now() + Duration::from_millis(2)))

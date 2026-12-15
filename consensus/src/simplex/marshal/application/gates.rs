@@ -46,6 +46,8 @@ struct Inner<D: Digest, B> {
     /// for its round afterwards, for example by a build that completes late. A block staged at
     /// or below this cutoff is marked sent, so such a block cannot go out twice.
     decided: Option<Round>,
+    /// The local proposal locked in at the highest round above the decided cutoff.
+    latest: Option<(Round, D, B)>,
 }
 
 /// A shared, thread-safe registry of in-flight certification gate tasks and
@@ -66,6 +68,9 @@ struct Inner<D: Digest, B> {
 /// broadcast via [`crate::Relay::broadcast`] (or certification demands
 /// durability first), keeping marshal's mailbox free of any propose-time
 /// handshake.
+///
+/// The lock-in broadcast keeps the selected block in [`latest`](Self::latest) so the next
+/// proposal can build on it while marshal is still storing it.
 ///
 /// [`claim`](Self::claim) drops a gate when certification claims its round for another
 /// block, and [`retain_after`](Self::retain_after) drops it once consensus finalizes its
@@ -90,6 +95,7 @@ impl<D: Digest, B: Clone> Gates<D, B> {
                 proposals: BTreeMap::new(),
                 sent: BTreeSet::new(),
                 decided: None,
+                latest: None,
             })),
         }
     }
@@ -108,16 +114,30 @@ impl<D: Digest, B: Clone> Gates<D, B> {
         self.inner.lock().certifications.remove(&(round, digest))
     }
 
-    /// Removes and returns the staged proposal for `(round, digest)`, if present, and whether
-    /// it must not be sent because it was already sent or was staged at or below the decided
-    /// cutoff.
+    /// Takes the staged block and ack for `(round, digest)` at lock-in. The block becomes
+    /// the cached parent if its round is above the decided cutoff and at least as high as
+    /// the cached round.
     ///
-    /// The taken block and ack are handed to marshal exactly once: by the lock-in
-    /// broadcast, or by certification if it arrives first. The lock-in broadcast sends a
-    /// proposal that was not sent, so the proposal counts as sent once taken.
+    /// The flag tells the relay to skip sending a block already sent or staged at or below
+    /// the cutoff. Taking the proposal marks `(round, digest)` as sent.
+    ///
+    /// Lock-in and [`claim`](Self::claim) consume the same entry. In Simplex the leader
+    /// locks in its proposal before publishing the vote peers need to notarize it, so
+    /// certification follows lock-in.
     pub(crate) fn take_staged(&self, round: Round, digest: D) -> Option<(Staged<B>, bool)> {
         let mut inner = self.inner.lock();
         let staged = inner.proposals.remove(&(round, digest))?;
+
+        // Consensus locks in the parent before requesting its child. An abandoned prepare
+        // can finish staging later in the same round.
+        if inner.decided.is_none_or(|decided| round > decided)
+            && inner
+                .latest
+                .as_ref()
+                .is_none_or(|(latest, _, _)| round >= *latest)
+        {
+            inner.latest = Some((round, digest, staged.block.clone()));
+        }
 
         // The mark outlives the entry: a build that completes late or an epoch boundary
         // re-proposal can stage the same block for this round again after the lock-in or
@@ -138,6 +158,16 @@ impl<D: Digest, B: Clone> Gates<D, B> {
         let mut inner = self.inner.lock();
         let block = inner.proposals.get(&(round, digest))?.block.clone();
         inner.sent.insert((round, digest)).then_some(block)
+    }
+
+    /// Returns the latest locked-in proposal if `digest` identifies it.
+    ///
+    /// The digest binds the block's contents, so this is the block marshal would deliver for
+    /// the same digest.
+    pub(crate) fn latest(&self, digest: D) -> Option<B> {
+        let inner = self.inner.lock();
+        let (_, latest, block) = inner.latest.as_ref()?;
+        (*latest == digest).then(|| block.clone())
     }
 
     /// Removes and returns the certification gate task for `(round, digest)`, if present, and
@@ -186,8 +216,8 @@ impl<D: Digest, B: Clone> Gates<D, B> {
         gate
     }
 
-    /// Discards all entries and sent marks whose round is at or before `finalized_round` and
-    /// raises the decided cutoff to it.
+    /// Discards all entries, sent marks, and the cached parent whose round is at or
+    /// before `finalized_round` and raises the decided cutoff to it.
     ///
     /// A discarded staged proposal drops its ack, which abandons the propose
     /// durability handshake for that (already decided) round.
@@ -201,6 +231,9 @@ impl<D: Digest, B: Clone> Gates<D, B> {
             .proposals
             .retain(|(round, _), _| *round > finalized_round);
         inner.sent.retain(|(round, _)| *round > finalized_round);
+        inner
+            .latest
+            .take_if(|(round, _, _)| *round <= finalized_round);
     }
 
     /// Stages `block` for its relay broadcast and completes the propose
@@ -947,5 +980,102 @@ mod tests {
             );
             assert!(gate.await.is_err(), "gate must be abandoned, not resolved");
         });
+    }
+
+    /// A prepared block becomes a cached parent at lock-in and leaves the cache at finalization.
+    #[test]
+    fn test_latest_from_lock_in_until_finalization() {
+        // A prepare broadcast sends the candidate while consensus can still abandon it.
+        let gates = TestGates::new();
+        let digest = Sha256::hash(&[b"block"]);
+        let mut stage = Box::pin(gates.stage(round(2), digest, 7, |_| {}, "test"));
+        assert!((&mut stage).now_or_never().is_none());
+        assert_eq!(gates.send_staged(round(2), digest), Some(7));
+        assert_eq!(gates.latest(digest), None);
+
+        // Lock-in keeps the block even when the prepare broadcast already sent it.
+        assert!(gates.take_staged(round(2), digest).is_some());
+        assert_eq!(gates.latest(digest), Some(7));
+        assert_eq!(gates.latest(Sha256::hash(&[b"other"])), None);
+
+        // Finalizing an earlier round keeps the block. Finalizing its own round releases it.
+        gates.retain_after(round(1));
+        assert_eq!(gates.latest(digest), Some(7));
+        gates.retain_after(round(2));
+        assert_eq!(gates.latest(digest), None);
+    }
+
+    /// An abandoned prepare can finish encoding after consensus locks in its replacement.
+    #[test]
+    fn test_latest_ignores_late_prepare() {
+        // Consensus drops the prepare receiver and locks in another block for the same round.
+        let gates = TestGates::new();
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        let selected = Sha256::hash(&[b"selected"]);
+        let mut proposal = Box::pin(gates.stage(round(3), selected, 7, |_| {}, "proposal"));
+        assert!((&mut proposal).now_or_never().is_none());
+        assert!(gates.take_staged(round(3), selected).is_some());
+
+        // The late prepare stages its block before discovering the closed receiver.
+        let abandoned = Sha256::hash(&[b"abandoned"]);
+        let mut prepare = Box::pin(gates.stage(
+            round(3),
+            abandoned,
+            8,
+            |digest| assert!(!tx.send_lossy(digest)),
+            "prepare",
+        ));
+        assert!((&mut prepare).now_or_never().is_none());
+
+        // The child still finds the selected parent without asking marshal.
+        assert_eq!(gates.latest(selected), Some(7));
+        assert_eq!(gates.latest(abandoned), None);
+    }
+
+    /// Lock-in keeps the proposal with the highest round.
+    #[rstest]
+    #[case::lower_round(2, false)]
+    #[case::same_round(3, true)]
+    #[case::higher_round(4, true)]
+    fn test_latest_tracks_highest_locked_round(#[case] view: u64, #[case] replaces: bool) {
+        // Lock in a block at round 3.
+        let gates = TestGates::new();
+        let current = Sha256::hash(&[b"current"]);
+        let mut stage = Box::pin(gates.stage(round(3), current, 7, |_| {}, "test"));
+        assert!((&mut stage).now_or_never().is_none());
+        assert!(gates.take_staged(round(3), current).is_some());
+
+        // Only lock-in can replace the parent, even when a higher round is staged.
+        let other = Sha256::hash(&[b"other"]);
+        let mut restage = Box::pin(gates.stage(round(view), other, 8, |_| {}, "test"));
+        assert!((&mut restage).now_or_never().is_none());
+        assert_eq!(gates.latest(current), Some(7));
+        assert!(gates.take_staged(round(view), other).is_some());
+
+        // Exactly one of the two blocks is the latest.
+        assert_eq!(gates.latest(other), replaces.then_some(8));
+        assert_eq!(gates.latest(current), (!replaces).then_some(7));
+    }
+
+    /// A late lock-in cannot restore a retired parent.
+    #[rstest]
+    #[case::below_cutoff(2, false)]
+    #[case::at_cutoff(3, false)]
+    #[case::above_cutoff(4, true)]
+    fn test_latest_respects_decided_cutoff(#[case] view: u64, #[case] kept: bool) {
+        // Finalize round 3 while the slot is empty.
+        let gates = TestGates::new();
+        gates.retain_after(round(3));
+
+        // Lock in a block after the cutoff has been set.
+        let digest = Sha256::hash(&[b"block"]);
+        let mut stage = Box::pin(gates.stage(round(view), digest, 7, |_| {}, "test"));
+        assert!((&mut stage).now_or_never().is_none());
+        assert!(gates.take_staged(round(view), digest).is_some());
+
+        // A retired block is neither kept nor served. A block above the cutoff is both.
+        assert_eq!(gates.inner.lock().latest.is_some(), kept);
+        assert_eq!(gates.latest(digest), kept.then_some(7));
     }
 }
