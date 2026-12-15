@@ -393,8 +393,17 @@ fn state_sync_partitioned_restart_stays_stuck_until_network_heals_multi_db(
 #[test_group("slow")]
 #[test_traced("DEBUG")]
 fn rapid_crashes(#[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin) {
-    run_rapid_crashes(SingleDbEngine::new(NUM_VALIDATORS).with_elector(elector.clone()));
-    run_rapid_crashes(MultiDbEngine::new(NUM_VALIDATORS).with_elector(elector));
+    // Fast validators must keep the agreement block while a restarted peer catches up.
+    run_rapid_crashes(
+        SingleDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector.clone())
+            .with_restart_retention(),
+    );
+    run_rapid_crashes(
+        MultiDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector)
+            .with_restart_retention(),
+    );
 }
 
 #[rstest]
