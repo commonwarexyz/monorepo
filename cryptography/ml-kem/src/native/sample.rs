@@ -253,7 +253,12 @@ fn neon_candidates<S: Neon>(simd: S, words: &[u64], spread: S::U8) -> (S::U16, S
 /// Writes the lanes of `candidates` whose bits are set in `lanes` to `coefficients`, in order, or
 /// as many as fit, and returns how many it wrote. It may overwrite coefficients after them.
 #[inline(always)]
-fn neon_keep<S: Neon>(simd: S, candidates: S::U16, lanes: usize, coefficients: &mut [u16]) -> usize {
+fn neon_keep<S: Neon>(
+    simd: S,
+    candidates: S::U16,
+    lanes: usize,
+    coefficients: &mut [u16],
+) -> usize {
     let kept = simd.u8_table_lookup(
         simd.u8_table(simd.u16_as_u8(candidates)),
         simd.u8_load(&NEON_COMPACT[lanes]),

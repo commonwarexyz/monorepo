@@ -249,7 +249,12 @@ fn neon_candidates<S: Neon>(simd: S, bytes: &[u8], widen: S::U8) -> (S::U32, S::
 /// Writes the lanes of `candidates` whose bits are set in `lanes` to `coefficients`, in order, or
 /// as many as fit, and returns how many it wrote. It may overwrite coefficients after them.
 #[inline(always)]
-fn neon_keep<S: Neon>(simd: S, candidates: S::U32, lanes: usize, coefficients: &mut [u32]) -> usize {
+fn neon_keep<S: Neon>(
+    simd: S,
+    candidates: S::U32,
+    lanes: usize,
+    coefficients: &mut [u32],
+) -> usize {
     let kept = simd.u8_table_lookup(
         simd.u8_table(simd.u32_as_u8(candidates)),
         simd.u8_load(&COMPACT[lanes]),
@@ -667,7 +672,9 @@ pub mod fuzz {
                 alongside: {
                     let len = u.int_in_range(0..=40 * SHAKE256 + 1)?;
                     let byte: u8 = u.arbitrary()?;
-                    (0..len).map(|i| byte ^ (i as u8).wrapping_mul(29)).collect()
+                    (0..len)
+                        .map(|i| byte ^ (i as u8).wrapping_mul(29))
+                        .collect()
                 },
                 parameters: PhantomData,
             })
@@ -768,7 +775,24 @@ pub mod fuzz {
 
             // Room for every candidate kept, for none, and for counts that end inside each vector
             // of the x86v4c path and of the NEON path.
-            for room in [SHAKE128 / 3, 0, 1, 2, 3, 5, 6, 7, 9, 15, 16, 17, 23, 31, 32, 33] {
+            for room in [
+                SHAKE128 / 3,
+                0,
+                1,
+                2,
+                3,
+                5,
+                6,
+                7,
+                9,
+                15,
+                16,
+                17,
+                23,
+                31,
+                32,
+                33,
+            ] {
                 let expected = &kept[..room.min(kept.len())];
                 assert_eq!(
                     backends::run!(&Reject(block, room)),
