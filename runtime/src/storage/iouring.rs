@@ -581,11 +581,7 @@ impl Blob {
         }
 
         let origin = Origin::capture();
-        let shared = self.shared.clone();
-        let direct = offload(move || Ok(shared.open_direct().is_some()))
-            .await
-            .unwrap_or(false);
-        (direct, origin)
+        (self.shared.prepare_direct().await, origin)
     }
 
     /// Register a read of the `len` bytes at physical `offset` on the current worker.

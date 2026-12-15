@@ -29,7 +29,11 @@ use crate::{
     },
 };
 use commonware_formatting::hex;
-use commonware_utils::sync::AsyncMutex;
+use commonware_utils::{
+    channel::oneshot,
+    futures::Shared as SharedFuture,
+    sync::{AsyncMutex, Mutex},
+};
 use once_cell::sync::OnceCell;
 use std::{
     fs::File,
@@ -51,6 +55,9 @@ pub(crate) struct Shared {
     /// succeeds or is rejected, and `None` once the filesystem rejected direct I/O for this open.
     /// Declared before `file` so both descriptors close before the hold is released.
     direct: OnceCell<Option<File>>,
+    /// One descriptor job for all concurrent first reads. The job clears
+    /// this before delivery so a temporary failure can be retried.
+    opening: Mutex<Option<SharedFuture<oneshot::Receiver<bool>>>>,
     file: Option<Held>,
     tracker: Tracker,
     /// Serializes kernel durability operations through terminal accounting.
@@ -90,6 +97,7 @@ impl Shared {
     pub(super) fn new(file: File, hold: Arc<Hold>, generation: &Generation) -> Arc<Self> {
         Arc::new(Self {
             direct: OnceCell::new(),
+            opening: Mutex::default(),
             file: Some(Held::new(file, hold)),
             tracker: Tracker::default(),
             durability: Arc::new(AsyncMutex::new(())),
@@ -271,6 +279,38 @@ impl Shared {
         open_direct(&self.direct, self)
     }
 
+    /// Have concurrent cold reads observe one job. The job owns the open
+    /// until completion, independent of which readers keep polling.
+    pub(super) async fn prepare_direct(self: &Arc<Self>) -> bool {
+        let Some(pool) = crate::iouring::storage_pool() else {
+            return self.open_direct().is_some();
+        };
+
+        // Build the channel outside the lock since tracing can reenter.
+        let (send, receive) = oneshot::channel();
+        let (wait, submit) = {
+            let mut opening = self.opening.lock();
+            if let Some(ready) = self.direct_status() {
+                return ready;
+            }
+            let submit = opening.is_none();
+            let wait = opening.get_or_insert_with(|| SharedFuture::new(receive));
+            (wait.clone(), submit)
+        };
+        if submit {
+            let shared = self.clone();
+            pool.submit_job(move |admitted| {
+                let ready = admitted.is_ok() && shared.open_direct().is_some();
+                let wait = shared.opening.lock().take();
+                drop(wait);
+                let _ = send.send(ready);
+            });
+        }
+        // A reader can move to an executor with a depleted cooperative
+        // budget. It must not postpone an already delivered result.
+        tokio::task::unconstrained(wait).await.unwrap_or(false)
+    }
+
     /// A cached direct descriptor decision, including a permanent rejection.
     pub(super) fn direct_status(&self) -> Option<bool> {
         self.direct.get().map(Option::is_some)
@@ -299,6 +339,7 @@ mod tests {
         pub(crate) fn detached(file: File, hold: Arc<Hold>) -> Arc<Self> {
             Arc::new(Self {
                 direct: OnceCell::new(),
+                opening: Mutex::default(),
                 file: Some(Held::new(file, hold)),
                 tracker: Tracker::default(),
                 durability: Arc::new(AsyncMutex::new(())),

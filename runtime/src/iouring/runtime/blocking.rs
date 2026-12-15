@@ -2006,6 +2006,37 @@ mod tests {
         });
     }
 
+    /// All cold readers can wait on one descriptor job. The reader that
+    /// submitted it may disappear without cancelling it or delaying the others.
+    #[test]
+    fn test_concurrent_direct_reads_share_the_open_job() {
+        Runner::new(config().with_max_blocking_threads(NZU32!(1))).start(|context| async move {
+            let (blob, _) = context.open("p", b"blob").await.unwrap();
+            blob.write_at(0, b"ok", WriteOptions::SYNC).await.unwrap();
+            let (entered, entering) = oneshot::channel();
+            let (release, wait) = mpsc::channel();
+            context.shared.submit_job(move |admitted| {
+                admitted.unwrap();
+                entered.send(()).unwrap();
+                wait.recv_timeout(TEST_TIMEOUT).unwrap();
+            });
+            entering.await.unwrap();
+
+            let mut reads: Vec<_> = (0..16)
+                .map(|_| Box::pin(blob.read_at(0, 2, ReadOptions::DONT_CACHE)))
+                .collect();
+            for read in &mut reads {
+                assert!(futures::poll!(read).is_pending());
+            }
+            assert_eq!(context.shared.blocking.state().queue.len(), 1);
+            drop(reads.remove(0));
+            release.send(()).unwrap();
+            for read in reads {
+                assert_eq!(read.await.unwrap().coalesce().as_ref(), b"ok");
+            }
+        });
+    }
+
     /// A failed first thread start must not run a namespace operation or
     /// destroy a retired file on the ring worker. Shutdown owns the last retry.
     #[test]
