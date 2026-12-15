@@ -2498,14 +2498,21 @@ where
         self.find_block_in_storage_by_commitment(commitment).await
     }
 
-    /// Issue each repair once. The resolver retries it until delivery or cancellation.
-    /// A duplicate queued behind a successful delivery would start another fetch.
-    fn request_block_repair(
+    /// Check local storage on every pass and request a missing block only once.
+    async fn find_or_request_repair<Buf: Buffer<V>>(
         &mut self,
+        buffer: &Buf,
         resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
         height: Height,
         commitment: V::Commitment,
-    ) {
+    ) -> Option<V::Block> {
+        if let Some(block) = self.find_block_by_commitment(buffer, commitment).await {
+            // The buffer may support lookup without notifying waiters.
+            self.block_subscriptions.notify(&block);
+            return Some(block);
+        }
+
+        // The resolver retries each repair. A queued duplicate could reopen a completed fetch.
         if !self.block_repairs.contains(&(height, commitment))
             && let FetchAdmission::Issued = self
                 .floor
@@ -2513,6 +2520,7 @@ where
         {
             self.block_repairs.insert((height, commitment));
         }
+        None
     }
 
     fn fill_block_repair(&mut self, height: Height, commitment: V::Commitment) {
@@ -2564,16 +2572,15 @@ where
                     .await
                     .expect("finalization missing");
                 let commitment = finalization.proposal.payload;
-                if let Some(block) = self.find_block_by_commitment(buffer, commitment).await {
-                    // The buffer may support lookup without notifying waiters.
-                    self.block_subscriptions.notify(&block);
+                if let Some(block) = self
+                    .find_or_request_repair(buffer, resolver, last_finalized, commitment)
+                    .await
+                {
                     let stored;
                     (self, stored) = self
                         .store_finalization(last_finalized, &block, Some(finalization), application)
                         .await;
                     wrote |= stored;
-                } else {
-                    self.request_block_repair(resolver, last_finalized, commitment);
                 }
             }
         }
@@ -2604,32 +2611,26 @@ where
 
             // Iterate backwards, repairing blocks as we go.
             while height > gap_start {
-                if let Some(block) = self
-                    .find_block_by_commitment(buffer, parent_commitment)
+                // SAFETY: The finalized block at the cursor commits to its parent
+                // at the preceding height.
+                let parent_height = height
+                    .previous()
+                    .expect("cursor above gap start has a parent");
+                let Some(block) = self
+                    .find_or_request_repair(buffer, resolver, parent_height, parent_commitment)
                     .await
-                {
-                    self.block_subscriptions.notify(&block);
-                    let finalization = self.cache.get_finalization_for(parent_digest).await;
-                    let next = (block.height(), block.parent(), V::parent_commitment(&block));
-                    let stored;
-                    (self, stored) = self
-                        .store_finalization(next.0, &block, finalization, application)
-                        .await;
-                    wrote |= stored;
-                    debug!(height = %next.0, "repaired block");
-                    (height, parent_digest, parent_commitment) = next;
-                } else {
-                    // Request the next missing commitment.
-                    //
-                    // SAFETY: Finalized blocks are archived only after the
-                    // parent relationship needed for walkback has been
-                    // validated by marshal.
-                    let parent_height = height
-                        .previous()
-                        .expect("cursor above gap start has a parent");
-                    self.request_block_repair(resolver, parent_height, parent_commitment);
+                else {
                     break 'cache_repair;
-                }
+                };
+                let finalization = self.cache.get_finalization_for(parent_digest).await;
+                let next = (block.height(), block.parent(), V::parent_commitment(&block));
+                let stored;
+                (self, stored) = self
+                    .store_finalization(next.0, &block, finalization, application)
+                    .await;
+                wrote |= stored;
+                debug!(height = %next.0, "repaired block");
+                (height, parent_digest, parent_commitment) = next;
             }
         }
 
