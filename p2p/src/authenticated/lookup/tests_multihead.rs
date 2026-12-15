@@ -349,11 +349,14 @@ fn test_multihead_byzantine_adversaries_and_slow_peers() {
             byz_pk.clone(),
             Address::Symmetric(SocketAddr::new(byz_ip, 8080)),
         ));
-        entries.push((
+
+        // Keep honest dialers from reserving the slow reader's slot during
+        // its single inbound handshake with each host.
+        let inbound_only = Map::from_iter_dedup([(
             slow_pk.clone(),
             Address::Symmetric(SocketAddr::new(slow_ip, 8080)),
-        ));
-        let peer_map = Map::from_iter_dedup(entries);
+        )]);
+        let peers = TrackedPeers::new(Map::from_iter_dedup(entries), inbound_only);
 
         let mut oracles = Vec::new();
         let mut senders = Vec::new();
@@ -381,7 +384,7 @@ fn test_multihead_byzantine_adversaries_and_slow_peers() {
             let host_ctx = honest_hosts[i].context();
             let (mut network, mut oracle) = Network::new(host_ctx.child("network"), cfg);
             let (sender, mut receiver) = network.register(CH, Quota::per_second(NZU32!(200)));
-            oracle.track(0, keyed_peers(peer_map.clone()));
+            oracle.track(0, keyed_peers(peers.clone()));
             network.start();
             oracles.push(oracle);
             senders.push(sender);
