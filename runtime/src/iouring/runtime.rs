@@ -2283,12 +2283,19 @@ impl crate::Runner for Runner {
                 }));
                 let failures = &mut pool_failures;
                 async move {
-                    let mut root = pin!(root);
+                    let mut root = pin!(Some(root));
                     poll_fn(|cx| {
                         if let Some(panic) = failures.try_take() {
+                            // Destroy the interrupted root outside the unwind,
+                            // since its destructor may panic, and then resume.
+                            Panics::contain(|| root.as_mut().set(None));
                             resume_unwind(panic);
                         }
-                        root.as_mut().poll(cx)
+
+                        root.as_mut()
+                            .as_pin_mut()
+                            .expect("an interrupted root cannot be polled again")
+                            .poll(cx)
                     })
                     .await
                 }
