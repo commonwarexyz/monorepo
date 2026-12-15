@@ -16,9 +16,11 @@
 //!
 //! Batch reads consult the database at the time of the read for data their batch chain does not
 //! hold, and return a `StaleRead` error once the database is at no state of that chain.
+//! Methods that use the batch's own [`Reader`] report failures through [`BatchError`].
+//! Storage methods that take a database explicitly return the storage error directly.
 
 use super::{
-    BatchContext, InitError, ManagedDb, Merkleized as MerkleizedTrait, Shared, StateSyncDb,
+    Closed, InitError, ManagedDb, Merkleized as MerkleizedTrait, Reader, StateSyncDb,
     SyncEngineConfig, Unmerkleized as UnmerkleizedTrait, validate_initialization,
 };
 use commonware_cryptography::Digest;
@@ -33,6 +35,19 @@ use commonware_storage::{
 };
 use commonware_utils::channel::{mpsc, ring};
 use std::{future::Future, ops::Deref, sync::Arc};
+use thiserror::Error as ThisError;
+
+/// Why a batch operation that reads its database failed.
+#[derive(Debug, ThisError)]
+pub enum BatchError<F: Family> {
+    /// The database is closed.
+    #[error(transparent)]
+    Closed(#[from] Closed),
+
+    /// The database refused the operation.
+    #[error(transparent)]
+    Database(#[from] Error<F>),
+}
 
 /// A QMDB database that glue can manage and state-sync.
 pub trait Qmdb: sync::Database<Config: Send> + Sync {
@@ -107,7 +122,7 @@ pub(super) fn floor_candidates<F: Family, D: Digest>(
 /// A [`Qmdb`] batch before merkleization, reading through to its database's applied state.
 pub struct Unmerkleized<D: Qmdb> {
     pub(super) batch: D::Batch,
-    pub(super) db: Shared<D>,
+    pub(super) db: Reader<D>,
 }
 
 impl<D: Qmdb> Deref for Unmerkleized<D> {
@@ -120,12 +135,12 @@ impl<D: Qmdb> Deref for Unmerkleized<D> {
 
 impl<D: Qmdb> UnmerkleizedTrait for Unmerkleized<D> {
     type Merkleized = Merkleized<D>;
-    type Error = Error<D::Family>;
+    type Error = BatchError<D::Family>;
 
-    async fn merkleize(self) -> Result<Merkleized<D>, Error<D::Family>> {
+    async fn merkleize(self) -> Result<Merkleized<D>, BatchError<D::Family>> {
         let Self { batch, db } = self;
         let inner = {
-            let guard = db.read().await;
+            let guard = db.read().await?;
             guard.merkleize(batch).await?
         };
         Ok(Merkleized { inner, db })
@@ -135,7 +150,7 @@ impl<D: Qmdb> UnmerkleizedTrait for Unmerkleized<D> {
 /// A [`Qmdb`] batch after merkleization, reading through to its database's applied state.
 pub struct Merkleized<D: Qmdb> {
     pub(super) inner: Arc<D::MerkleizedBatch>,
-    pub(super) db: Shared<D>,
+    pub(super) db: Reader<D>,
 }
 
 impl<D: Qmdb> Merkleized<D> {
@@ -205,12 +220,9 @@ impl<D: Qmdb> ManagedDb<D::Context> for D {
         D::initial_target()
     }
 
-    fn new_batch(database: BatchContext<'_, Self>) -> Unmerkleized<D> {
-        let (database, shared) = database.into_parts();
-        Unmerkleized {
-            batch: Qmdb::new_batch(database),
-            db: shared,
-        }
+    async fn new_batch(db: Reader<Self>) -> Result<Unmerkleized<D>, Closed> {
+        let batch = Qmdb::new_batch(&*db.read().await?);
+        Ok(Unmerkleized { batch, db })
     }
 
     fn matches_sync_target(batch: &Merkleized<D>, target: &Self::SyncTarget) -> bool {

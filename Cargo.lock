@@ -2444,6 +2444,7 @@ dependencies = [
  "bytes",
  "commonware-actor",
  "commonware-allocator",
+ "commonware-bench",
  "commonware-broadcast",
  "commonware-codec",
  "commonware-conformance",
@@ -2463,6 +2464,7 @@ dependencies = [
  "rand_core 0.10.1",
  "rstest",
  "thiserror 2.0.18",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

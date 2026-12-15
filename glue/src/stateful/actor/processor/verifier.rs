@@ -5,7 +5,7 @@
 //! touching the application, [`Verifier::next`] selects one block to process at a time, and
 //! [`Verifier::process`] processes that block once for all concurrent requests that need it.
 
-use super::{Application, Execution, ExecutionStep, PrepareBatchesError, ReplayPath};
+use super::{Application, Execution, PrepareBatchesError, ReplayPath};
 use commonware_consensus::{
     Block, CertifiableBlock, Heightable, Roundable,
     simplex::marshal::{
@@ -16,7 +16,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digestible, certificate::Verifier as CertificateVerifier};
 use commonware_runtime::{
-    Clock, Supervisor,
+    Clock, Spawner,
     telemetry::{metrics::histogram::Timer, traces::TracedExt as _},
 };
 use commonware_utils::Array;
@@ -24,14 +24,22 @@ use futures::StreamExt;
 use std::future::{Future, pending};
 use tracing::{Instrument as _, debug, info_span, warn};
 
-type PreparedStep<B> = (ExecutionStep<<B as Digestible>::Digest>, BoxedAncestry<B>);
+/// Work left after acquiring ancestry or processing a block.
+pub(in crate::stateful::actor) enum Next<B: Block> {
+    /// Join processing of the next ancestor or the requested block.
+    Process(BoxedAncestry<B>),
+    /// The anchor passed the target. Compare the held block with canonical history.
+    CheckHistory(BoxedAncestry<B>),
+    /// Accept the verification or hand the recovered parent to the builder.
+    Complete,
+}
 
 /// A request's acquired ancestry and the execution steps that remain before it completes.
 ///
 /// Each step checks its parent's state again when it forks batches.
 pub(in crate::stateful::actor) struct Prepared<B: Block> {
-    /// The request's block, or a proposal's parent, followed by its ancestors. The final
-    /// verification step takes it, leaving an empty ancestry.
+    /// The path for a remaining verification step or proposal. A verification
+    /// answered from stored state has no more use for its ancestry.
     ancestry: BoxedAncestry<B>,
     /// Missing blocks still to process before the request's own block, if any.
     replay: Option<ReplayPath<B>>,
@@ -62,7 +70,7 @@ where
 
 impl<E, A> Verifier<E, A>
 where
-    E: Supervisor + Clock,
+    E: Spawner + Clock,
     A: Application<E>,
 {
     /// Acquires a request's block, its parent when `verify` is set, and the missing path to
@@ -70,8 +78,9 @@ where
     ///
     /// A verification of a cached block, or of a block at or below the branch anchor's height,
     /// needs no execution and is answered from the cache or the canonical block at that height.
-    /// Ancestry that ends before known state leaves a verification pending, so it abstains, and
-    /// makes recovery return [`PrepareBatchesError::Incomplete`].
+    /// A known conflict rules the block out. Without a verdict, missing ancestry leaves
+    /// a verification pending and a proposal incomplete. Both keep the path
+    /// they already acquired when the anchor advances.
     pub(in crate::stateful::actor) fn prepare<S, V, N>(
         &self,
         context: E,
@@ -99,66 +108,50 @@ where
             };
             let digest = block.digest();
 
-            // A cached block was already processed, and a block at or below the branch anchor
-            // cannot be processed on the applied state, so both are answered without execution:
-            // the cached block is valid, and the other is valid only if it is the canonical block
-            // at its height. A canonical block marshal cannot return yet leaves the verification
-            // pending.
-            if verify {
-                let cached = execution.pending_contains(&digest);
-                let anchor = execution.branch_anchor();
-                if cached || block.height() <= anchor.height {
-                    let valid = if cached {
-                        true
-                    } else {
-                        async {
-                            if block.height() == anchor.height {
-                                return digest == anchor.digest;
-                            }
-                            let Some(canonical) =
-                                marshal.get_block(Identifier::Height(block.height())).await
-                            else {
-                                warn!(
-                                    target_height = block.height().get(),
-                                    anchor_height = anchor.height.get(),
-                                    "verification waiting on missing canonical block"
-                                );
-                                return pending().await;
-                            };
-                            canonical.digest() == digest
+            // Below the anchor, compare with the historical canonical block.
+            // At or above it, a live acquisition checks the anchor and cache.
+            let verification_round = verify.then(|| block.context().round());
+            let (parent, ancestry) = if let Some(round) = verification_round {
+                let parent = match execution
+                    .acquire_parent(&block, round, ancestry.next(), true)
+                    .await
+                {
+                    Ok(parent) => parent,
+                    Err(PrepareBatchesError::Stale) => {
+                        // The anchor may already have passed this height when we wake.
+                        // Compare the block we hold before asking for any more ancestry.
+                        let Some(canonical) = marshal
+                            .get_block(Identifier::Height(block.height()))
+                            .instrument(info_span!(
+                                "stateful.processor.is_already_processed",
+                                height = block.height().traced(),
+                                digest = %digest,
+                            ))
+                            .await
+                        else {
+                            warn!(
+                                target_height = block.height().get(),
+                                anchor_height = execution.branch_anchor().height.get(),
+                                "verification waiting on missing canonical block"
+                            );
+                            return pending().await;
+                        };
+                        if canonical.digest() != digest {
+                            return Err(PrepareBatchesError::Invalid);
                         }
-                        .instrument(info_span!(
-                            "stateful.processor.is_already_processed",
-                            height = block.height().traced(),
-                            digest = %digest,
-                        ))
-                        .await
-                    };
-                    return if valid {
-                        Ok(Prepared {
-                            ancestry: BoxedAncestry::new(marshal_ancestry::with_prefix(
-                                [block],
-                                ancestry,
-                            )),
-                            replay: None,
-                            verify: false,
-                            timer,
-                        })
-                    } else {
-                        Err(PrepareBatchesError::Invalid)
-                    };
-                }
-            }
+                        None
+                    }
+                    Err(error) => return Err(error),
+                };
 
-            // A verification also acquires the block's parent and recovers state through it.
-            // Recovery targets the first block itself: the parent a proposal builds on.
-            let (parent, ancestry) = if verify {
-                let Some(parent) = ancestry.next().await else {
-                    debug!(
-                        ?digest,
-                        "verification waiting on incomplete parent ancestry"
-                    );
-                    return pending().await;
+                // A known verdict needs no further ancestry or execution.
+                let Some(parent) = parent else {
+                    return Ok(Prepared {
+                        ancestry,
+                        replay: None,
+                        verify: false,
+                        timer,
+                    });
                 };
                 (
                     parent.clone(),
@@ -171,25 +164,15 @@ where
                 )
             };
 
-            // Collect the missing path unless that block is already cached or the branch anchor.
-            // A verification waits for a path that ends before known state, since the missing
-            // blocks can still arrive, and a proposal declines.
-            let replay = if execution.pending_contains(&parent.digest())
-                || execution.branch_anchor().digest == parent.digest()
-            {
+            // Replay only the missing path back to known state.
+            let replay = if execution.holds_state(&parent.digest()) {
                 None
             } else {
-                match execution.prepare_replay(&context, &marshal, parent).await {
-                    Ok(path) => Some(path),
-                    Err(PrepareBatchesError::Incomplete) if verify => {
-                        debug!(
-                            ?digest,
-                            "verification waiting on incomplete recovery ancestry"
-                        );
-                        return pending().await;
-                    }
-                    Err(error) => return Err(error),
-                }
+                Some(
+                    execution
+                        .prepare_replay(&context, &marshal, parent, verification_round)
+                        .await?,
+                )
             };
 
             Ok(Prepared {
@@ -201,50 +184,58 @@ where
         }
     }
 
-    /// Returns the next execution step: each block on the missing path in height order, then the
-    /// block itself when verifying. Returns [`None`] once the request has no step left.
+    /// Walks the replay path in height order, then verifies the requested block.
     pub(in crate::stateful::actor) fn next<P>(
         &self,
         context: &E,
         provider: &P,
         prepared: &mut Prepared<A::Block>,
-    ) -> Option<PreparedStep<A::Block>>
+    ) -> Next<A::Block>
     where
         P: BlockProvider<Block = A::Block> + Clone,
     {
-        // The missing path comes first. Once it is exhausted, the request's own block is the
-        // last step. That step takes the acquired ancestry: cloning a stream with a pending parent
-        // fetch would subscribe to that parent again. Clearing the flag makes the following call
-        // return no step.
-        let ancestry = match prepared
-            .replay
-            .as_mut()
-            .and_then(|path| self.execution.next_replay(context, provider, path))
-        {
-            Some(ancestry) => ancestry,
-            None => {
-                prepared.replay = None;
-                if !std::mem::take(&mut prepared.verify) {
-                    return None;
-                }
-                std::mem::replace(
-                    &mut prepared.ancestry,
-                    BoxedAncestry::new(marshal_ancestry::from_iter::<A::Block>([])),
-                )
+        // Finalization can advance several heights during a fetch or between steps.
+        // Retain the anchor step itself so admission compares its digest.
+        //
+        //     replay  1 -- 2 -- 3 -- 4     requested 5
+        //                       ^
+        //     skip 1 and 2    anchor
+        let mut historical = false;
+        if let Some(path) = &mut prepared.replay {
+            let height = self.execution.branch_anchor().height;
+            while let Some(skipped) = path.blocks.pop_if(|block| block.height() < height) {
+                path.parent = skipped;
             }
-        };
+            if let Some(ancestry) = self.execution.next_replay(context, provider, path) {
+                return Next::Process(ancestry);
+            }
 
-        // The step identifies the block for admission decisions while the ancestry travels with
-        // the execution.
-        let block = ancestry
-            .peek()
-            .expect("prepared execution must have its block");
-        let step = ExecutionStep {
-            digest: block.digest(),
-            parent: block.parent(),
-            round: block.context().round(),
-        };
-        Some((step, ancestry))
+            // A proposal must fork from its parent. Only a verification can finish
+            // from the historical block once the anchor has passed that height.
+            historical = prepared.verify
+                && prepared
+                    .ancestry
+                    .peek()
+                    .expect("verification has a held block")
+                    .height()
+                    < height;
+            prepared.replay = None;
+        }
+
+        // Move the caller's block into its last step. A fresh cursor can be missing
+        // that block or subscribe to the same parent a second time.
+        if !std::mem::take(&mut prepared.verify) {
+            return Next::Complete;
+        }
+        let ancestry = std::mem::replace(
+            &mut prepared.ancestry,
+            BoxedAncestry::new(marshal_ancestry::from_iter::<A::Block>([])),
+        );
+        if historical {
+            Next::CheckHistory(ancestry)
+        } else {
+            Next::Process(ancestry)
+        }
     }
 
     /// Processes one step from [`Self::next`] as a candidate, sharing the call with concurrent
@@ -252,7 +243,7 @@ where
     ///
     /// The request joins the processing when this is called, so the returned future holds it
     /// before its first poll. Dropping that future leaves the processing running for any other
-    /// request that holds the processing, and cancels it otherwise. `context` must outlive every
+    /// request or finalization holding it. The last holder cancels it. `context` must outlive every
     /// request that may join the processing, so it is the actor's.
     pub(in crate::stateful::actor) fn process(
         &self,
@@ -265,12 +256,15 @@ where
             .digest();
         let flight = self.execution.join_flight(&self.app, context, ancestry);
         async move {
-            let Some(flight) = flight else {
-                return Ok(());
-            };
-            flight.await.inspect_err(|error| {
+            // The actor can finalize another branch after the shared flight completes
+            // but before this holder polls. Only a competing finalization marks the entry.
+            let discarded = flight.await.inspect_err(|error| {
                 warn!(?digest, ?error, "candidate processing failed");
-            })
+            })?;
+            if discarded.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(PrepareBatchesError::Invalid);
+            }
+            Ok(())
         }
     }
 }

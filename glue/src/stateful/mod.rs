@@ -17,24 +17,27 @@
 //!   [`sync_targets`](Application::sync_targets). A mismatched proposal panics. A verification
 //!   votes `false` if [`Application::process`] rejects the block or its result does not match.
 //!
-//! Requests that reach the same block while it is being processed share one call to
-//! [`Application::process`], so a build on an uncertified parent and the parent's own verification
-//! can process the parent once. The call runs until it finishes or every request that joined it is
-//! cancelled. A successful result is kept as pending state and answers every later verification of
-//! its block. A failed call is not remembered, so a later request processes the block again.
+//! Requests for the same block share one call to [`Application::process`]. The call runs
+//! until it finishes, the actor stops, or the last interested request or finalization leaves.
+//! A successful result answers later verifications while its state is cached. A failed call
+//! leaves no cached state.
 //!
 //! Batches are forked, and missing parent state recovered, before [`Application::prepare`] is
 //! called, even when it keeps its default decline.
 //!
-//! Upon finalization of block `b`:
+//! When the actor begins finalizing block `b` it selects the winning branch.
 //!
-//! * Wait for processing of `b` and of competing blocks to finish, and reject requests on
-//!   competing branches. Processing of descendants of `b` continues.
-//! * Take the pending state of `b`, or reconstruct it with [`Application::process`] as a
-//!   [`Finality::Finalized`] block.
-//! * Discard pending state that does not descend from `b`.
-//! * Call [`Application::capture`], apply the state to the databases, and call
-//!   [`Application::finalized`]. Acknowledge `b` once the hook resolves and the state is durable.
+//! ```text
+//! select b --> discard competing state --> join processing of b, if any
+//!                                                      |
+//!          use the cached result or reconstruct b <-----+
+//!                             |
+//!                             v
+//!          capture --> apply --> finalized hook + durable state --> acknowledge
+//! ```
+//!
+//! A request on a known losing branch cannot publish its result, even if the winner is
+//! still being reconstructed. A queued finalization has no effect until the actor begins it.
 //!
 //! The [`db`] traits group one or more databases into a [`db::DatabaseSet`]. [`db::p2p`] fetches
 //! and serves state sync operations, and [`probe`] discovers a recent finalization to sync from.
@@ -97,9 +100,13 @@
 //! [`Finality::Candidate`] blocks. Each recovered state is retained once its processing
 //! completes, even if the request is later cancelled, and it answers the block's own verification.
 //!
-//! Recovery runs alongside other requests and processes one block at a time. Finalization can
-//! proceed while a request waits for ancestry, and the request then restarts its walk from the
-//! finalized state. Pruning waits for every active processing call before removing history.
+//! Recovery processes one block at a time. A finalization joins processing of its own
+//! block. Other work can delay a mutation for one storage call, such as merkleization.
+//! A request keeps its blocks if finalization overtakes replay. It compares its path
+//! at the new anchor and rejects a known conflict. A verification can check an older
+//! block against canonical history. A proposal on an older parent declines.
+//! Pruning removes history below a durable target that no descendant of the finalized
+//! tip needs.
 //!
 //! Once its parent's state is ready, a proposal forks batches from it and builds. Finalization
 //! waits until the build finishes or is cancelled.
@@ -132,8 +139,10 @@ use commonware_consensus::{
     types::Epoch,
 };
 use commonware_cryptography::certificate::{ScopeCfg, Verifier};
+use commonware_storage::{merkle::Family, qmdb};
 use db::DatabaseSet;
 use std::future::Future;
+use thiserror::Error;
 
 mod actor;
 pub use actor::{Config, Mailbox, PruneConfig, Stateful, SyncPlan};
@@ -143,6 +152,67 @@ pub mod probe;
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// Why an [`Application`] call failed to execute a block.
+///
+/// | Variant | [`process`](Application::process) | [`prepare`](Application::prepare) and [`propose`](Application::propose) |
+/// | --- | --- | --- |
+/// | [`Stale`](Self::Stale) | rejects the discarded branch | declines |
+/// | [`Invalid`](Self::Invalid) | same as [`None`] | declines |
+/// | [`Closed`](Self::Closed) | the request ends without an answer | the request ends without an answer |
+/// | [`Fatal`](Self::Fatal) | panics | panics |
+#[derive(Debug, Error)]
+pub enum ExecutionError {
+    /// The batch can no longer read or seal against its recorded ancestry.
+    /// A competing finalization can invalidate the chain. Dropping an unapplied
+    /// ancestor can also prevent a descendant from sealing.
+    #[error("stale execution: batch ancestry is no longer available")]
+    Stale,
+
+    /// A read found its database closed (see [`db::Closed`]), which happens only once the actor
+    /// has stopped.
+    #[error("closed: the database is gone")]
+    Closed,
+
+    /// The block's execution is invalid for its inputs, for example because it declares an
+    /// inactivity floor that regresses or passes its commit, reads below its chain's floor, or
+    /// reads a location past the end of its batch.
+    #[error("invalid execution: {0}")]
+    Invalid(String),
+
+    /// Any other storage failure.
+    #[error("storage failure: {0}")]
+    Fatal(String),
+}
+
+impl From<db::Closed> for ExecutionError {
+    fn from(_: db::Closed) -> Self {
+        Self::Closed
+    }
+}
+
+impl<F: Family> From<db::qmdb::BatchError<F>> for ExecutionError {
+    fn from(err: db::qmdb::BatchError<F>) -> Self {
+        match err {
+            db::qmdb::BatchError::Closed(closed) => closed.into(),
+            db::qmdb::BatchError::Database(err) => err.into(),
+        }
+    }
+}
+
+impl<F: Family> From<qmdb::Error<F>> for ExecutionError {
+    fn from(err: qmdb::Error<F>) -> Self {
+        match err {
+            qmdb::Error::StaleRead | qmdb::Error::StaleBatch => Self::Stale,
+            qmdb::Error::FloorRegressed(..)
+            | qmdb::Error::FloorBeyondCommit(..)
+            | qmdb::Error::BelowInactivityFloor(_)
+            | qmdb::Error::LocationOutOfBounds(..)
+            | qmdb::Error::LocationOutOfOrder(..) => Self::Invalid(err.to_string()),
+            err => Self::Fatal(err.to_string()),
+        }
+    }
+}
 
 /// The output of a successful [`Application::prepare`] or [`Application::propose`] call.
 pub struct Proposed<A: Application<E>, E> {
@@ -179,6 +249,11 @@ pub struct Input<Upstream, Provider> {
 /// Methods may run concurrently on different clones. Given the same inputs and database state,
 /// every clone must produce the same state transition. Mutable state that affects execution
 /// must live in the supplied database batches.
+///
+/// Returned state must support descendants before its block is applied, including during
+/// [`capture`](Self::capture). [`Stateful`] retains the batches it receives. If a call
+/// seals additional intermediate QMDB batches, keep those alive while descendants can
+/// still need them for [merkleization](commonware_storage::qmdb#batch-validity).
 pub trait Application<E>: Clone + Send + 'static {
     /// The verifier of consensus certificates, shared with the marshal supplied through
     /// [`Config::marshal`](crate::stateful::Config::marshal).
@@ -232,17 +307,19 @@ pub trait Application<E>: Clone + Send + 'static {
         _ancestry: impl Ancestry<Self::Block>,
         _batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         _input: Input<Self::Input, Self::Provider>,
-    ) -> impl Future<Output = Handoff<Proposed<Self, E>>> + Send {
-        async { Handoff::Wait }
+    ) -> impl Future<Output = Result<Handoff<Proposed<Self, E>>, ExecutionError>> + Send {
+        async { Ok(Handoff::Wait) }
     }
 
     /// Builds a block on top of the provided parent ancestry.
     ///
-    /// Returns the block and its merkleized state, or [`None`] if no block is built.
+    /// Returns the block and its merkleized state, or [`None`] if no block is built. An
+    /// [`ExecutionError::Stale`] or [`ExecutionError::Invalid`] also declines (see
+    /// [`ExecutionError`] for the other errors).
     ///
     /// The merkleized state must match [`sync_targets`](Self::sync_targets) for the returned block:
     /// [`Stateful`] panics otherwise. Applications using
-    /// [`qmdb::current`](commonware_storage::qmdb::current) must also ensure the block commits to
+    /// [`qmdb::current`] must also ensure the block commits to
     /// the merkleized batch's canonical root, because the sync targets cover only the ops root and
     /// operation range.
     ///
@@ -254,16 +331,17 @@ pub trait Application<E>: Clone + Send + 'static {
         ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         input: Input<Self::Input, Self::Provider>,
-    ) -> impl Future<Output = Option<Proposed<Self, E>>> + Send;
+    ) -> impl Future<Output = Result<Option<Proposed<Self, E>>, ExecutionError>> + Send;
 
     /// Processes an existing block on its parent's state and returns the merkleized result, or
-    /// [`None`] if the block is invalid.
+    /// [`None`] if the block is invalid. Storage errors from batch operations propagate as an
+    /// [`ExecutionError`] (see its table for how each is handled).
     ///
     /// [`Stateful`] calls this to verify a peer's block, to build on an uncertified parent, to
     /// recover missing ancestry, and to finalize a block without pending state. Concurrent
-    /// requests for the same block share one call, and a pending state answers every later
-    /// verification of its block. `ancestry` starts with the block, followed by its parent and
-    /// earlier ancestors fetched on demand, and [`Ancestry::peek`] returns the block without
+    /// requests for the same block share one call. A cached result answers later verifications
+    /// while the block remains on the branch. `ancestry` starts with the block, then its parent
+    /// and earlier ancestors fetched on demand. [`Ancestry::peek`] returns the block without
     /// fetching its parent. `context` pairs the block's consensus context with a runtime context
     /// that [`Stateful`] owns, since one call can serve several requests.
     ///
@@ -280,31 +358,36 @@ pub trait Application<E>: Clone + Send + 'static {
     ///
     /// For a [`Finality::Finalized`] block, honest voters already accepted the block as a
     /// candidate, so checks that do not affect the resulting state may be skipped. The block must
-    /// still produce its state, and [`None`] or mismatched sync targets make [`Stateful`] panic.
+    /// still produce its state, and [`None`] or mismatched sync targets make [`Stateful`] panic
+    /// unless it is stopping.
     ///
     /// Processing must finish without waiting for a later finalization, including through
-    /// further ancestry reads, and may await other asynchronous I/O. Pruning, and finalization of
-    /// this block or of a competing block, wait for this call to end, and [`Stateful`] handles no
-    /// other message meanwhile. Data needed to produce finalized state must survive pruning and
-    /// state sync.
+    /// further ancestry reads, and may await other asynchronous I/O. Finalizing this block waits
+    /// for this call and reuses its result. Finalizing a competing block waits only for
+    /// a storage call in flight on these batches. If the new database state is outside
+    /// their chain, propagate stale reads and stale merkleizations as
+    /// [`ExecutionError::Stale`]. The [`From`] conversion from QMDB errors does this.
+    /// Different blocks can produce the same database state, so [`Stateful`] checks
+    /// block ancestry independently. Data needed to produce finalized state must survive
+    /// pruning and state sync.
     ///
     /// [`Stateful`] checks only [`sync_targets`](Self::sync_targets), so implementations must
     /// check any other block commitments, such as the canonical root of
-    /// [`qmdb::current`](commonware_storage::qmdb::current).
+    /// [`qmdb::current`].
     ///
-    /// [`Stateful`] drops this future before it completes when every request waiting on it is
-    /// cancelled or the actor stops, so implementations must be cancellation-safe. A dropped call
-    /// must leave the application's own state consistent.
-    ///
+    /// The actor drops an unfinished call when it stops or when no request or finalization
+    /// still needs it. Cancellation must leave the application's own state consistent.
     /// Processing may overlap finalization. Read through the provided batches without holding
-    /// database locks (see [`db::Shared::read`]).
+    /// database locks (see [`db::Reader::read`]).
     fn process(
         &mut self,
         context: (E, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         finality: Finality,
-    ) -> impl Future<Output = Option<<Self::Databases as DatabaseSet<E>>::Merkleized>> + Send;
+    ) -> impl Future<
+        Output = Result<Option<<Self::Databases as DatabaseSet<E>>::Merkleized>, ExecutionError>,
+    > + Send;
 
     /// Captures data from a finalized block's state before it is applied.
     ///
@@ -317,7 +400,7 @@ pub trait Application<E>: Clone + Send + 'static {
     /// the returned value after the batches are applied.
     ///
     /// [`Stateful`] handles no other message while this future or [`finalized`](Self::finalized) is
-    /// pending (processing of the block's descendants may continue). Keep this capture cheap, and
+    /// pending (requests already running keep running). Keep this capture cheap, and
     /// spawn expensive follow-on work from [`finalized`](Self::finalized) instead of awaiting it.
     ///
     /// # Panics
