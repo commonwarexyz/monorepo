@@ -21,7 +21,6 @@ use commonware_cryptography_ml_dsa as ml_dsa;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use commonware_cryptography_ml_kem::MlKem768;
 use commonware_runtime::{Error as RuntimeError, Runner as _, deterministic, mocks};
-use commonware_utils::sequence::U64;
 use rstest::rstest;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -1345,6 +1344,27 @@ fn stock<N>(name: N, peer: u64) -> Sake<N> {
     )
 }
 
+#[test]
+fn numeric_labels_authenticate_and_exchange_records() {
+    // Use fixed-width numeric labels for the two peers.
+    let dialer = Cups::<_, ChaCha20Poly1305>::new(stock(10u64, 0));
+    let listener = Cups::new(stock(20u64, 1));
+    let entry = dialer.named::<ed25519::PublicKey, _>(X25519, 7, cups::Version::V1);
+    let accepted = entry.suite(&key(0));
+
+    // The listener authenticates the dialer's label under its registered key.
+    let (name, used, delivered) = upgrade(
+        dialer,
+        20,
+        entry.suite(&key(1)),
+        listener,
+        vec![accepted.clone()],
+    );
+    assert_eq!(name, 10);
+    assert_eq!(used, accepted);
+    delivered.unwrap();
+}
+
 /// Checks that a multi-configuration peer and a single-configuration peer, each named by a label,
 /// connect under labeled suites, whichever side dials.
 #[test]
@@ -1575,10 +1595,10 @@ fn test_a_keyed_name_must_be_a_key() {
 
     // An Ed25519 key is longer than a number.
     let (dialing, _) = handshake(
-        stock(U64::new(0), 0),
-        U64::new(1),
+        stock(0u64, 0),
+        1,
         keyed(Legacy::V1),
-        stock(U64::new(1), 1),
+        stock(1u64, 1),
         vec![keyed(Legacy::V1)],
     );
     assert!(matches!(dialing, Err(Error::UnableToDecode(_))));
@@ -2055,7 +2075,10 @@ fn test_signature_width_follows_the_suite(#[values(false, true)] ml_dsa_first: b
     let signature = identity.sign(&ed25519_suite, NAMESPACE, MESSAGE).unwrap();
     assert_eq!(
         signature.as_ref(),
-        ed25519_signer.sign(NAMESPACE.get(), MESSAGE).encode().as_ref()
+        ed25519_signer
+            .sign(NAMESPACE.get(), MESSAGE)
+            .encode()
+            .as_ref()
     );
 }
 

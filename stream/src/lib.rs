@@ -10,8 +10,8 @@
 )]
 
 commonware_macros::stability_scope!(BETA {
+    use commonware_codec::CodecFixedShared;
     use commonware_cryptography::{Cipher, Kem, PublicKey, transcript::Transcript};
-    use commonware_utils::Array;
     use commonware_runtime::{Clock, IoBufs, Sink, Stream};
     use rand_core::CryptoRng;
     use std::{error::Error, future::Future};
@@ -66,7 +66,7 @@ commonware_macros::stability_scope!(BETA {
         }
     }
 
-    impl<N: Array, C: Cipher> SakeCups<N, C> {
+    impl<N: CodecFixedShared + Clone + 'static, C: Cipher> SakeCups<N, C> {
         /// Returns the [Entry] of a protocol in which a peer's name is a label for its key of type
         /// `P`, run with the KEM `K` at SAKE V2 with `scheme`, then with records of `cups`.
         /// The KEM value only names its type.
@@ -143,7 +143,7 @@ commonware_macros::stability_scope!(BETA {
     /// assert_eq!(legacy.suite(&()), legacy.suite(&()));
     /// assert_ne!(legacy.suite(&()), named.suite(&key));
     /// ```
-    pub trait Entry: Clone + Send + Sync + 'static {
+    pub trait Entry: Clone {
         /// Suite a peer set registers for a peer under this entry.
         type Suite;
 

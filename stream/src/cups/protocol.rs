@@ -937,18 +937,21 @@ mod test {
     #[test]
     fn test_suite_reports_its_entry() {
         #[derive(Clone)]
-        struct Own;
+        struct Own<'a>(&'a u8);
 
-        impl crate::Entry for Own {
+        impl crate::Entry for Own<'_> {
             type Suite = ();
             type Key = u8;
 
-            fn suite(&self, _key: &u8) {}
+            fn suite(&self, key: &u8) {
+                assert_eq!(key, self.0);
+            }
         }
 
         let cups = Cups::<_, RecordCipher>::new(TestHandshake(None));
+        let key = 7;
         for version in [Version::V0, Version::V1] {
-            let suite = crate::Entry::suite(&cups.entry(Own, version), &7);
+            let suite = crate::Entry::suite(&cups.entry(Own(&key), version), &key);
             assert_eq!(suite.handshake(), &());
             assert_eq!(suite.version(), version);
             assert_eq!(suite, Suite::new((), version));

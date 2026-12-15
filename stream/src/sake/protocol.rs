@@ -3,7 +3,8 @@ use crate::{
     utils::codec::{Error as FrameError, recv_frame, send_frame},
 };
 use commonware_codec::{
-    Buf, Copying, DecodeExt, Encode, Error as CodecError, FixedSize, Read, ReadExt as _, Write,
+    Buf, CodecFixedShared, Copying, DecodeExt, Encode, EncodeShared, Error as CodecError,
+    FixedSize, Read, ReadExt as _, Write,
 };
 use commonware_cryptography::{
     Kem, PublicKey, Signer, Verifier,
@@ -15,7 +16,7 @@ use commonware_cryptography::{
 };
 use commonware_formatting::hex;
 use commonware_runtime::{Buf as _, BufMut, Clock, IoBuf, IoBufMut, IoBufs, Sink, Stream};
-use commonware_utils::{Array, DurationExt, NonEmptyBytes, SystemTimeExt};
+use commonware_utils::{DurationExt, NonEmptyBytes, SystemTimeExt};
 use rand_core::CryptoRng;
 use std::{
     any::{Any, TypeId, type_name},
@@ -639,7 +640,8 @@ impl<S: Signer, K: Kem> Mode for Pair<S, K> {
 }
 
 /// Implements [crate::Handshake] with SAKE, running one or more configurations under one local
-/// name.
+/// name. SAKE authenticates names by their fixed-size encodings, so distinct names must
+/// have distinct encodings.
 ///
 /// A configuration is a public key type and a KEM. [Identity::with] adds a signer to the
 /// configuration of its types, and a configuration holds any number of signers, told apart by
@@ -860,7 +862,7 @@ impl<N> Sake<N> {
     }
 }
 
-impl<N: Array> Sake<N> {
+impl<N: Encode> Sake<N> {
     /// Returns the [Entry](crate::Entry) of a protocol in which a peer is named by its key of
     /// type `P`, run with the KEM `K` at the legacy `version`. The KEM value only names its
     /// type. Under SAKE V2 a peer named by its key takes a [Self::named] entry with that key.
@@ -1017,7 +1019,7 @@ impl<N> Identity<N> {
     }
 }
 
-impl<N: Array> Identity<N> {
+impl<N: EncodeShared + 'static> Identity<N> {
     /// Signs `message` in `namespace` with the signer whose public key `own` names for the
     /// local name, returning the encoded signature bytes.
     ///
@@ -1240,7 +1242,7 @@ fn frame_size(size: usize) -> u32 {
     u32::try_from(size).expect("handshake frame size must fit in u32")
 }
 
-impl<N: Array> crate::Handshake for Sake<N> {
+impl<N: CodecFixedShared + Clone + 'static> crate::Handshake for Sake<N> {
     type Name = N;
     type Suite = Suite;
     type Error = Error;
