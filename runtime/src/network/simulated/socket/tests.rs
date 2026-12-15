@@ -3,8 +3,8 @@ use super::{
     Revocation,
 };
 use crate::{
-    Clock, Error, IoBuf, Listener as _, Network as _, Runner, Sink as _, Spawner, Stream as _,
-    Supervisor as _,
+    Clock, Error, Handle, IoBuf, IoBufs, Listener as _, Network as _, Runner, Sink as _, Spawner,
+    Stream, Supervisor as _,
     deterministic::{Config as DeterministicConfig, Runner as DeterministicRunner},
     network::tests,
 };
@@ -12,8 +12,9 @@ use bytes::Bytes;
 use commonware_macros::{select, test_group};
 use commonware_utils::{NZDuration, NZUsize, SystemTimeExt as _, channel::oneshot};
 use futures::{
-    FutureExt as _,
+    FutureExt as _, StreamExt as _,
     future::join,
+    stream::FuturesUnordered,
     task::{ArcWake, waker},
 };
 use rand::Rng as _;
@@ -1606,6 +1607,85 @@ impl ArcWake for PauseWake {
     }
 }
 
+thread_local! {
+    static AFTER_PUBLISH: std::cell::Cell<Option<Arc<PauseWake>>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn after_publish() {
+    if let Some(pause) = AFTER_PUBLISH.take() {
+        PauseWake::wake_by_ref(&pause);
+    }
+}
+
+/// Start a read that only its own wake can resume.
+async fn park_reader(
+    context: impl Spawner,
+    mut stream: impl Stream,
+    len: usize,
+    grouped: bool,
+) -> Handle<Result<IoBufs, Error>> {
+    // A grouped read must run its own callback before the outer task can resume it.
+    let (parked, waiting) = oneshot::channel();
+    let reader = context.spawn(move |_| async move {
+        let mut read = Box::pin(async {
+            if grouped {
+                let mut reads = FuturesUnordered::new();
+                reads.push(stream.recv(len));
+                reads.next().await.unwrap()
+            } else {
+                stream.recv(len).await
+            }
+        });
+        assert!(futures::poll!(&mut read).is_pending());
+        parked.send(()).unwrap();
+        read.await
+    });
+
+    // Only start the worker after the socket has registered its waiter.
+    waiting.await.unwrap();
+    reader
+}
+
+#[rstest]
+#[case::direct(false)]
+#[case::grouped(true)]
+fn test_worker_publishes_one_byte_before_dispatch(#[case] grouped: bool) {
+    let config = DeterministicConfig::default().with_read_write_timeout(None);
+    DeterministicRunner::new(config).orchestrate(|world| async move {
+        // With no read deadline, the byte is the only event that can resume the reader.
+        let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
+        let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
+        let addr = SocketAddr::new(b.ip(), 8080);
+        let mut listener = b.bind(addr).await.unwrap();
+        let (mut tx, _) = a.dial(addr).await.unwrap();
+        let (_, _, rx) = listener.accept().await.unwrap();
+        let reader = park_reader(b.child("reader"), rx, 1, grouped).await;
+
+        // Suspend the worker immediately after it releases the fabric lock.
+        //
+        // worker     deliver byte -> unlock ..........................> dispatch
+        // executor                         read byte -> release worker
+        let (entered, entering) = std::sync::mpsc::channel();
+        let pause = Arc::new(PauseWake(entered, std::sync::Barrier::new(2)));
+        let gate = pause.clone();
+        let worker = std::thread::spawn(move || {
+            AFTER_PUBLISH.set(Some(gate));
+            tx.send(b"x").now_or_never().unwrap().unwrap();
+        });
+        entering.recv().unwrap();
+
+        // Release the worker even if the clock jumps straight to the watchdog.
+        let result = select! {
+            result = reader => Some(result.unwrap()),
+            _ = world.sleep(Duration::from_millis(10)) => None,
+        };
+        pause.1.wait();
+        worker.join().unwrap();
+        let data = result.expect("clock skipped a readable socket").unwrap();
+        assert_eq!(data.coalesce(), b"x");
+    });
+}
+
 #[test]
 fn test_crash_wakes_accept_during_an_earlier_dial() {
     DeterministicRunner::default().orchestrate(|world| async move {
@@ -1825,15 +1905,8 @@ fn test_sibling_wakes_during_cancel(
         let (mut first, _) = a.dial(addr).await.unwrap();
         let (_, _, first_rx) = listener.accept().await.unwrap();
         let (mut other, _) = a.dial(addr).await.unwrap();
-        let (_, _, mut receiver) = listener.accept().await.unwrap();
-        let (parked, waiting) = oneshot::channel();
-        let reader = b.child("reader").spawn(move |_| async move {
-            let mut read = Box::pin(receiver.recv(len));
-            assert!(futures::poll!(&mut read).is_pending());
-            parked.send(()).unwrap();
-            read.await
-        });
-        waiting.await.unwrap();
+        let (_, _, receiver) = listener.accept().await.unwrap();
+        let reader = park_reader(b.child("reader"), receiver, len, true).await;
 
         // X fills its window. Y's first byte is due but cannot pass X on the same link.
         //
@@ -1857,6 +1930,7 @@ fn test_sibling_wakes_during_cancel(
             net.update_link(a.ip(), b.ip(), Link::new(ms(1))).unwrap();
             other.send(b"b").await.unwrap();
         }
+
         // The watchdog releases the worker even if no socket event wakes Y.
         let worker = std::thread::spawn(move || drop(first_rx));
         entering.recv().unwrap();

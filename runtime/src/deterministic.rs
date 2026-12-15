@@ -136,6 +136,7 @@ use futures::{
 use pin_project::pin_project;
 use rand::{CryptoRng, Rng, SeedableRng, TryCryptoRng, TryRng, prelude::SliceRandom, rngs::StdRng};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BinaryHeap, HashMap},
     convert::Infallible,
     mem::{replace, take},
@@ -1054,11 +1055,13 @@ impl Runner {
                 });
                 trace!(id, "processing task");
 
-                // Prepare task for polling
+                // Only this exact waker lets a socket enqueue the task directly.
+                // A combinator can supply a waker that must run its own callback.
                 let waker = waker(Arc::new(TaskWaker {
                     task: Arc::downgrade(&task),
                     tasks: Arc::downgrade(&executor.tasks),
                 }));
+                let _poll = PollScope::enter(&waker, id, &executor.tasks);
                 let mut cx = task::Context::from_waker(&waker);
 
                 // Poll the task
@@ -1270,6 +1273,58 @@ impl Task {
         if let Mode::Work(future) = &self.mode {
             let retired = future.lock().take();
             drop(retired);
+        }
+    }
+}
+
+thread_local! {
+    static POLLING: RefCell<Option<(task::Waker, SocketTask)>> = const { RefCell::new(None) };
+}
+
+/// Restore the outer task when a nested runner returns or a poll unwinds.
+struct PollScope(Option<(task::Waker, SocketTask)>);
+
+impl PollScope {
+    fn enter(waker: &task::Waker, id: u128, tasks: &Arc<Tasks>) -> Self {
+        let task = SocketTask {
+            id,
+            tasks: Arc::downgrade(tasks),
+        };
+        Self(POLLING.replace(Some((waker.clone(), task))))
+    }
+}
+
+impl Drop for PollScope {
+    fn drop(&mut self) {
+        POLLING.set(self.0.take());
+    }
+}
+
+/// A socket can publish a direct task wake without invoking a user callback.
+#[derive(Clone)]
+pub(crate) struct SocketTask {
+    id: u128,
+    tasks: Weak<Tasks>,
+}
+
+impl SocketTask {
+    pub(crate) fn current(waker: &task::Waker) -> Option<Self> {
+        POLLING.with_borrow(|poll| {
+            let (current, task) = poll.as_ref()?;
+            current.will_wake(waker).then(|| task.clone())
+        })
+    }
+
+    pub(crate) fn schedule(self) {
+        let Some(tasks) = self.tasks.upgrade() else {
+            return;
+        };
+
+        // The table serializes this enqueue with completion and host revocation.
+        // No task reference or user-owned future drops under the fabric lock.
+        let running = tasks.running.lock();
+        if running.contains_key(&self.id) {
+            tasks.ready.lock().push(self.id);
         }
     }
 }

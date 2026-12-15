@@ -2,7 +2,7 @@
 
 use super::{
     Behavior, Config, DialOutcome, EPHEMERAL_PORT_RANGE, Fabric, FabricInner, IoDeadlineWaiter,
-    IoWaitTarget, ListenerEntry, PendingDial, Pipe, Reservation, sample_latency,
+    IoWaitTarget, ListenerEntry, PendingDial, Pipe, Reservation, Waiter, sample_latency,
 };
 use crate::{
     Error, IoBufs,
@@ -143,26 +143,15 @@ struct Writer {
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        // The reader sees EOF after the last outstanding byte.
-        let (retired, reader) = {
-            let mut inner = self.fabric.inner.lock();
-            let Some(pipe) = inner.pipes.get_mut(&self.pipe_id) else {
-                return;
-            };
+        // Notify EOF before the canceled writer's destructor can block.
+        let _retired = self.fabric.change(|inner, wakers| {
+            let pipe = inner.pipes.get_mut(&self.pipe_id)?;
             pipe.sink_closed = true;
-            let reader = if pipe.no_more_arrivals() {
-                pipe.recv_waker.notification()
-            } else {
-                None
-            };
-            (pipe.send_waker.retire(), reader)
-        };
-
-        // Notify the reader before the canceled writer's destructor can block.
-        if let Some(waker) = reader {
-            waker.wake();
-        }
-        drop(retired);
+            if pipe.no_more_arrivals() {
+                wakers.extend(pipe.recv_waker.notification());
+            }
+            pipe.send_waker.retire()
+        });
     }
 }
 
@@ -231,11 +220,11 @@ impl Writer {
 
             // Credit can change during the copy. Debit only the bytes the pipe accepts.
             poll_fn(|cx| {
-                let cx_waker = cx.waker().clone();
+                let cx_waker = Waiter::new(cx.waker());
                 let mut wakers = Vec::new();
                 let mut retired = None;
+                let mut inner = self.fabric.inner.lock();
                 let poll = {
-                    let mut inner = self.fabric.inner.lock();
                     if self.owner_revoked.is_set() {
                         Poll::Ready(Err(Error::SendFailed))
                     } else {
@@ -298,9 +287,7 @@ impl Writer {
                         }
                     }
                 };
-                for waker in wakers {
-                    waker.wake();
-                }
+                self.fabric.dispatch(inner, wakers);
                 drop(retired);
                 poll
             })
@@ -371,11 +358,11 @@ impl Reader {
         );
 
         poll_fn(|cx| {
-            let cx_waker = cx.waker().clone();
-            let mut writer = None;
+            let cx_waker = Waiter::new(cx.waker());
+            let mut wakers = Vec::new();
             let mut retired = None;
+            let mut inner = self.fabric.inner.lock();
             let poll = {
-                let mut inner = self.fabric.inner.lock();
                 let target = len.max(inner.config.read_buffer_size.get());
 
                 // A later delivery cannot undo an expired deadline.
@@ -408,7 +395,7 @@ impl Reader {
                     }
                     if pulled_total > 0 {
                         pipe.in_flight_bytes -= pulled_total;
-                        writer = pipe.send_waker.notification();
+                        wakers.extend(pipe.send_waker.notification());
                     }
 
                     // Return exact requested length, report failure/EOF/timeout, or park
@@ -433,9 +420,7 @@ impl Reader {
                     Poll::Ready(Err(Error::RecvFailed))
                 }
             };
-            if let Some(waker) = writer {
-                waker.wake();
-            }
+            self.fabric.dispatch(inner, wakers);
             drop(retired);
             poll
         })
@@ -474,7 +459,7 @@ impl crate::Listener for Listener {
 
     async fn accept(&mut self) -> Result<(SocketAddr, Self::Sink, Self::Stream), Error> {
         poll_fn(|cx| {
-            let waker = cx.waker().clone();
+            let waker = Waiter::new(cx.waker());
             let (poll, retired) = {
                 let mut inner = self.fabric.inner.lock();
                 let Some(entry) = inner
@@ -572,7 +557,8 @@ impl Network {
         inner: &mut FabricInner,
         socket: SocketAddr,
         listener_id: u64,
-    ) -> Result<(Sink, Stream, Option<Waker>), Error> {
+        wakers: &mut Vec<Waker>,
+    ) -> Result<(Sink, Stream), Error> {
         let local_ip = self.ip;
         let remote_ip = socket.ip();
         let Some(listener) = inner
@@ -652,7 +638,8 @@ impl Network {
             listener_sink,
             listener_stream,
         ));
-        Ok((dialer_sink, dialer_stream, listener.accept_waker.take()))
+        wakers.extend(listener.accept_waker.take().and_then(Waiter::notify));
+        Ok((dialer_sink, dialer_stream))
     }
 }
 
@@ -711,10 +698,11 @@ impl crate::Network for Network {
         };
 
         poll_fn(|cx| {
-            let cx_waker = cx.waker().clone();
+            let cx_waker = Waiter::new(cx.waker());
             let mut retired = None;
+            let mut wakers = Vec::new();
+            let mut inner = self.fabric.inner.lock();
             let poll = 'lock: {
-                let mut inner = self.fabric.inner.lock();
                 if !self.is_active() {
                     break 'lock Poll::Ready(Err(Error::ConnectionFailed));
                 }
@@ -726,9 +714,12 @@ impl crate::Network for Network {
                     |id| inner.pending_dials[&id].outcome,
                 );
                 match outcome {
-                    DialOutcome::Ready(listener_id) => {
-                        Poll::Ready(self.establish_connection(&mut inner, socket, listener_id))
-                    }
+                    DialOutcome::Ready(listener_id) => Poll::Ready(self.establish_connection(
+                        &mut inner,
+                        socket,
+                        listener_id,
+                        &mut wakers,
+                    )),
                     DialOutcome::Failed | DialOutcome::TimedOut => {
                         inner.stats.failures += 1;
                         let err = if outcome == DialOutcome::TimedOut {
@@ -773,13 +764,9 @@ impl crate::Network for Network {
             };
 
             // Waking the listener and dropping the old dial waker can reenter the fabric.
+            self.fabric.dispatch(inner, wakers);
             drop(retired);
-            poll.map_ok(|(sink, stream, accept)| {
-                if let Some(waker) = accept {
-                    waker.wake();
-                }
-                (sink, stream)
-            })
+            poll
         })
         .await
     }

@@ -26,10 +26,13 @@ mod tests;
 use super::scheduler::{Delivery, Item, Priority, Scheduler};
 use crate::{
     Error,
-    deterministic::{AuditHasher, Auditor, BoxDynRng, Revocation},
+    deterministic::{AuditHasher, Auditor, BoxDynRng, Revocation, SocketTask},
 };
 use bytes::Bytes;
-use commonware_utils::{DurationExt as _, NZUsize, SystemTimeExt as _, sync::Mutex};
+use commonware_utils::{
+    DurationExt as _, NZUsize, SystemTimeExt as _,
+    sync::{Mutex, MutexGuard},
+};
 pub use handles::{Listener, Network, Sink, Stream};
 pub use oracle::{Behavior, Link, NetworkError, Oracle, Statistics};
 use rand::Rng as _;
@@ -132,6 +135,37 @@ fn sample_latency(link: Link, runtime: Option<&FabricRuntime>) -> Duration {
     Duration::from_nanos_saturating(link.latency.as_nanos().saturating_add_signed(offset))
 }
 
+/// Make a waiting task ready under the same lock that publishes the socket result.
+/// Other wakers can call back into the network and must run after unlock.
+///
+/// ```text
+/// worker     lock -> publish -> queue task -> unlock -> callbacks
+/// executor                                     lock -> check ready -> skip if idle
+/// ```
+enum Waiter {
+    Task(SocketTask),
+    Callback(Waker),
+}
+
+impl Waiter {
+    fn new(waker: &Waker) -> Self {
+        match SocketTask::current(waker) {
+            Some(task) => Self::Task(task),
+            None => Self::Callback(waker.clone()),
+        }
+    }
+
+    fn notify(self) -> Option<Waker> {
+        match self {
+            Self::Task(task) => {
+                task.schedule();
+                None
+            }
+            Self::Callback(waker) => Some(waker),
+        }
+    }
+}
+
 /// A binding owns its pending connections and the waiter for the next accept.
 ///
 /// ```text
@@ -143,7 +177,7 @@ struct ListenerEntry {
     /// Revocation flag of the owning host incarnation.
     owner_revoked: Arc<Revocation>,
     incoming: VecDeque<(SocketAddr, Sink, Stream)>,
-    accept_waker: Option<Waker>,
+    accept_waker: Option<Waiter>,
 }
 
 impl ListenerEntry {
@@ -156,7 +190,7 @@ impl Drop for ListenerEntry {
     fn drop(&mut self) {
         // The fabric releases bindings outside its lock. A crash must wake a pending
         // accept even if a dialer is still notifying the previous one.
-        if let Some(waker) = self.accept_waker.take() {
+        if let Some(waker) = self.accept_waker.take().and_then(Waiter::notify) {
             waker.wake();
         }
     }
@@ -186,7 +220,7 @@ struct PendingDial {
     remote: SocketAddr,
     outcome: DialOutcome,
     deadline: Option<SystemTime>,
-    waker: Option<Waker>,
+    waker: Option<Waiter>,
 }
 
 impl PendingDial {
@@ -202,7 +236,7 @@ impl PendingDial {
 
     fn finish(&mut self, outcome: DialOutcome, wakers: &mut Vec<Waker>) {
         self.outcome = outcome;
-        if let Some(waker) = self.waker.take() {
+        if let Some(waker) = self.waker.take().and_then(Waiter::notify) {
             wakers.push(waker);
         }
     }
@@ -237,44 +271,50 @@ struct IoDeadlineWaiter {
 }
 
 /// A worker can pause in another socket's callback before dispatching a batch.
-/// Keep one registration reachable until a notification actually runs.
-///
-/// ```text
-///   worker releases partial data ----+
-///                                    +--> take registered waker --> wake
-///   last byte or deadline -----------+
-/// ```
+/// A deadline can still reach this registration after a cut removes the pipe.
 struct Readiness {
     slot: Option<Arc<Notification>>,
 }
 
 #[derive(Default)]
 struct Notification {
-    waker: Mutex<Option<Waker>>,
+    waker: Mutex<Option<Waiter>>,
 }
 
 impl Readiness {
-    fn replace(&mut self, waker: Waker) -> Option<Waker> {
+    fn replace(&mut self, waker: Waiter) -> Option<Waiter> {
         let slot = self.slot.get_or_insert_default();
         slot.waker.lock().replace(waker)
     }
 
-    // Only the waiting operation can retire its registration. Peer closure
-    // must leave it available to notifications the clock already collected.
-    fn retire(&self) -> Option<Waker> {
+    // Release a canceled operation's callback even if a notification is queued.
+    fn retire(&self) -> Option<Waiter> {
         self.slot.as_ref()?.waker.lock().take()
     }
 
     fn notification(&self) -> Option<Waker> {
-        let slot = self.slot.as_ref()?;
-        slot.waker.lock().is_some().then(|| slot.clone().into())
+        self.slot.as_ref()?.notification()
+    }
+}
+
+impl Notification {
+    fn notification(self: &Arc<Self>) -> Option<Waker> {
+        let mut waiter = self.waker.lock();
+        match waiter.as_ref()? {
+            Waiter::Task(_) => waiter.take().and_then(Waiter::notify),
+            Waiter::Callback(_) => Some(self.clone().into()),
+        }
     }
 }
 
 impl Wake for Notification {
     fn wake(self: Arc<Self>) {
-        let pending = self.waker.lock().take();
-        if let Some(waker) = pending {
+        // A delayed callback cannot claim a new task's registration after unlock.
+        let pending = self
+            .waker
+            .lock()
+            .take_if(|w| matches!(w, Waiter::Callback(_)));
+        if let Some(Waiter::Callback(waker)) = pending {
             waker.wake();
         }
     }
@@ -384,6 +424,8 @@ struct Reservation {
 
 /// Run-scoped executor handles held by the fabric until teardown retires the run.
 struct FabricRuntime {
+    /// The only thread that can move virtual time.
+    poller: std::thread::ThreadId,
     time: Arc<Mutex<SystemTime>>,
     rng: Arc<Mutex<BoxDynRng>>,
     auditor: Arc<Auditor>,
@@ -538,7 +580,7 @@ impl FabricInner {
                         waiter.target.blocked(pipe, self.config.send_window_size)
                     });
                     if let Some(slot) = waiter.notification.upgrade() {
-                        wakers.push(slot.into());
+                        wakers.extend(slot.notification());
                     }
                 } else {
                     self.settle_dial(id, at, wakers);
@@ -856,7 +898,12 @@ impl Fabric {
         let now = *time.lock();
         let mut inner = FabricInner {
             config: cp.config,
-            runtime: Some(FabricRuntime { time, rng, auditor }),
+            runtime: Some(FabricRuntime {
+                poller: std::thread::current().id(),
+                time,
+                rng,
+                auditor,
+            }),
             default_link: cp.default_link,
             links: cp.links,
             partitions: cp.partitions,
@@ -908,28 +955,49 @@ impl Fabric {
 
     /// Publish a change and its notifications together. Callbacks can reenter the fabric.
     fn change<T>(&self, apply: impl FnOnce(&mut FabricInner, &mut Vec<Waker>) -> T) -> T {
-        // A single wake has no sibling to strand. Standalone sockets have no virtual clock.
         let mut wakers = Vec::new();
         let mut inner = self.inner.lock();
         let result = apply(&mut inner, &mut wakers);
-        if wakers.len() <= 1 || inner.runtime.is_none() {
-            drop(inner);
+        self.dispatch(inner, wakers);
+        result
+    }
+
+    /// Publish worker callbacks before releasing the lock. The poller dispatches its
+    /// own callbacks directly because it cannot skip time until they return.
+    fn dispatch(&self, mut inner: MutexGuard<'_, FabricInner>, mut wakers: Vec<Waker>) {
+        // Keep batches separate so a reentrant command never runs its caller's callbacks.
+        let batch = if !wakers.is_empty()
+            && inner
+                .runtime
+                .as_ref()
+                .is_some_and(|r| r.poller != std::thread::current().id())
+        {
+            let id = inner.next_id();
+            inner
+                .notifying
+                .insert(id, mem::take(&mut wakers).into_iter());
+            Some(id)
+        } else {
+            None
+        };
+        drop(inner);
+
+        // The clock can claim any callback the worker has not started.
+        #[cfg(test)]
+        tests::after_publish();
+        let Some(id) = batch else {
             for waker in wakers {
                 waker.wake();
             }
-            return result;
-        }
-
-        // Keep batches separate so a reentrant command never runs its caller's callbacks.
-        let id = inner.next_id();
-        inner.notifying.insert(id, wakers.into_iter());
+            return;
+        };
+        let mut inner = self.inner.lock();
         while let Some(waker) = inner.notifying.get_mut(&id).and_then(Iterator::next) {
             drop(inner);
             waker.wake();
             inner = self.inner.lock();
         }
         inner.notifying.remove(&id);
-        result
     }
 
     /// Detach live sockets and return only the configuration needed for recovery.
@@ -957,7 +1025,7 @@ impl Fabric {
             }
         }
         for dial in retired.pending_dials.into_values() {
-            if let Some(waker) = dial.waker {
+            if let Some(waker) = dial.waker.and_then(Waiter::notify) {
                 waker.wake();
             }
         }
@@ -988,7 +1056,7 @@ impl Fabric {
         self.change(|inner, wakers| {
             // Claim accept notifications before dropping listeners and their queued sockets.
             for (_, mut entry) in inner.listeners.extract_if(.., |addr, _| addr.ip() == ip) {
-                wakers.extend(entry.accept_waker.take());
+                wakers.extend(entry.accept_waker.take().and_then(Waiter::notify));
                 dropped_listeners.push(entry);
             }
 
