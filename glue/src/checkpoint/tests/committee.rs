@@ -9,7 +9,7 @@ use commonware_consensus::{
         types::{
             Anchor, BlockRef, CertificateId, ChainProposal, ClosingReport, DigestedLeader,
             Extension, LeaderBlock, Lqc, PathLimits, Position, TipRecord, TransactionBlockHeader,
-            ViewMessage, VoteBody, genesis_history,
+            ViewMessage, Vote, VoteBody, genesis_history,
         },
     },
     types::{Height, Round, View},
@@ -32,8 +32,8 @@ impl Fixture {
 
     pub(crate) fn with_prefix(count: u64) -> Self {
         let count = u32::try_from(count).unwrap();
-        let old = committee(7, count);
-        let next = committee(8, 0);
+        let old = committee(7, count.max(2), if count == 0 { 1 } else { 2 });
+        let next = committee(8, 2, if count == 0 { 1 } else { 3 });
         assert!(
             old.identities
                 .iter()
@@ -73,19 +73,137 @@ impl Fixture {
             holds,
         )?;
         configure(&mut next);
-        let selected = Selected::verify::<Sha256, _>(
-            &next.config,
-            &next.verifier,
-            &closing(
+        let selected = if self.candidate.through() == 0 {
+            let proof = closing(
                 &next,
                 Some(self.candidate.id()),
                 next.config.genesis().tips().to_vec(),
-            ),
-            &mut test_rng(),
-            &Sequential,
-        )?;
+            );
+            Selected::verify::<Sha256, _>(
+                &next.config,
+                &next.verifier,
+                &proof,
+                &mut test_rng(),
+                &Sequential,
+            )?
+        } else {
+            open_live(&next, &self.next.config, self.candidate.id())?
+        };
         Ok((next, selected))
     }
+}
+
+fn open_live(
+    committee: &Committee<Ed25519>,
+    template: &Protocol<D>,
+    predecessor: CertificateId<D>,
+) -> Result<Selected<D>, Error> {
+    let genesis = committee.config.genesis();
+    assert_eq!(genesis.vqc(), predecessor);
+    let tips = genesis.tips().to_vec();
+    let initial = TipRecord::at_tips(genesis_history::<Sha256>(genesis), tips.clone()).unwrap();
+    let (leader, votes) = ordinary(
+        committee,
+        View::new(1),
+        genesis.vqc(),
+        predecessor,
+        &initial,
+        &[],
+    );
+    let proof = committee
+        .verifier
+        .assemble_lqc::<_, Sha256, _>(&mut test_rng(), leader.clone(), &votes, &Sequential)
+        .unwrap();
+    let selected = Selected::verify::<Sha256, _>(
+        &committee.config,
+        &committee.verifier,
+        &proof,
+        &mut test_rng(),
+        &Sequential,
+    )?;
+
+    // Opening validators inherit the tips. Only the adopted successors vote for new payloads.
+    let mut active = committee.clone();
+    active.config = Protocol::resume(template.parameters().clone(), selected.checkpoint().clone())?;
+    assert_eq!(active.config.genesis(), genesis);
+    assert_eq!(active.config.predecessor(), Some(predecessor));
+    configure(&mut active);
+    let messages = votes.into_iter().map(ViewMessage::Vote).collect::<Vec<_>>();
+    let parent = committee
+        .verifier
+        .assemble_vqc::<_, Sha256, _>(&mut test_rng(), leader, &messages, &Sequential)
+        .unwrap();
+    let history = TipRecord::at_tips(parent.leader().history(), tips).unwrap();
+    let first = active.config.start_index() + 1;
+    let payloads = [first, first + 1].map(|amount| Sha256::hash(&[&amount.to_be_bytes()]));
+    let (leader, votes) = ordinary(
+        &active,
+        View::new(2),
+        parent.id::<Sha256>(),
+        predecessor,
+        &history,
+        &payloads,
+    );
+    let proof = active
+        .verifier
+        .assemble_lqc::<_, Sha256, _>(&mut test_rng(), leader, &votes, &Sequential)
+        .unwrap();
+    assert!(
+        active
+            .verifier
+            .verify_lqc::<_, Sha256, _>(&mut test_rng(), &proof, &Sequential)
+            .is_some()
+    );
+    Ok(selected)
+}
+
+fn ordinary(
+    committee: &Committee<Ed25519>,
+    view: View,
+    parent: CertificateId<D>,
+    predecessor: CertificateId<D>,
+    history: &TipRecord<D>,
+    payloads: &[D],
+) -> (LeaderBlock<Ed25519, D>, Vec<Vote<Ed25519, D>>) {
+    let codec = committee.codec();
+    let proposals = history
+        .tips()
+        .iter()
+        .enumerate()
+        .map(|(index, &tip)| {
+            let path = if index == 0 {
+                payloads.to_vec()
+            } else {
+                Vec::new()
+            };
+            ChainProposal::new(tip.chain(), Anchor::Tip(tip), path, codec.pipeline_depth()).unwrap()
+        })
+        .collect();
+    let leader = LeaderBlock::with_predecessor(
+        Round::new(committee.config.epoch(), view),
+        parent,
+        Some(predecessor),
+        history.commitment::<Sha256>(),
+        proposals,
+        codec,
+    )
+    .unwrap();
+    let mut positions = vec![Position::new(0); codec.chains()];
+    positions[0] = Position::new(payloads.len().try_into().unwrap());
+    let body = VoteBody::for_leader(
+        DigestedLeader::new::<Sha256>(&leader),
+        positions,
+        vec![Extension::empty(); codec.chains()],
+        codec,
+    )
+    .unwrap();
+    let votes = committee
+        .signers
+        .iter()
+        .take(codec.view_quorum())
+        .map(|signer| signer.sign_vote(body.clone()).unwrap())
+        .collect();
+    (leader, votes)
 }
 
 pub(crate) fn candidate(
@@ -175,16 +293,16 @@ fn close_prefix(committee: &Committee<Ed25519>, count: u32) -> Arc<Candidate<D>>
     verify_candidate(committee, &proof)
 }
 
-fn committee(epoch: u64, count: u32) -> Committee<Ed25519> {
+fn committee(epoch: u64, depth: u32, closing_view: u64) -> Committee<Ed25519> {
     let mut committee = Committee::builder(epoch, 6)
-        .limits(PathLimits::new(count.max(2), 1))
+        .limits(PathLimits::new(depth, 1))
         .build();
     let parameters = committee
         .config
         .parameters()
         .as_ref()
         .clone()
-        .with_closing_view::<Ed25519, D>(NonZeroU64::new(if count == 0 { 1 } else { 2 }).unwrap())
+        .with_closing_view::<Ed25519, D>(NonZeroU64::new(closing_view).unwrap())
         .unwrap();
     committee.config =
         Protocol::from_parameters(Arc::new(parameters), committee.config.genesis().clone())

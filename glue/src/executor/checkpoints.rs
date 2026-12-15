@@ -120,7 +120,7 @@ impl<S: Scheme, B: Block> Checkpoints<S, B> {
         }
         let next = opening.start_index().checked_add(1)?;
         let mut checkpoints = Self::new(chain, interval);
-        checkpoints.first = Height::new(next / interval.get());
+        checkpoints.first = Height::new(next / interval);
         Some(checkpoints)
     }
 
