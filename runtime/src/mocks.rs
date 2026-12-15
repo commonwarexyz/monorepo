@@ -34,6 +34,34 @@ cfg_if::cfg_if! {
     }
 }
 
+#[cfg(all(any(test, feature = "test-utils"), not(target_arch = "wasm32")))]
+use tokio::{runtime::Builder, task::coop};
+
+/// Run a check with one unit of Tokio's cooperative budget left.
+/// A ready channel can spend this unit and leave the next ready channel yielding.
+///
+/// Call from outside Tokio, such as a synchronous test or the deterministic runtime.
+#[cfg(all(any(test, feature = "test-utils"), not(target_arch = "wasm32")))]
+pub fn with_last_budget_unit<F: Future>(check: F) -> F::Output {
+    Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            // Spend the budget except for the last permit, which restores itself on drop.
+            poll_fn(|cx| {
+                loop {
+                    let permit = std::task::ready!(coop::poll_proceed(cx));
+                    if !coop::has_budget_remaining() {
+                        return Poll::Ready(());
+                    }
+                    permit.made_progress();
+                }
+            })
+            .await;
+            check.await
+        })
+}
+
 /// In-memory storage with exclusive logical opens and durable snapshot inspection.
 #[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone, Default)]

@@ -1,7 +1,7 @@
 //! Utility functions for interacting with any runtime.
 
 use commonware_utils::sync::{Condvar, Mutex};
-use futures::task::ArcWake;
+use futures::{FutureExt as _, task::ArcWake};
 use std::{
     any::Any,
     future::Future,
@@ -43,6 +43,17 @@ impl Default for Execution {
     fn default() -> Self {
         Self::Shared(false)
     }
+}
+
+/// Poll once and return the output if ready. On native targets an exhausted cooperative scheduling
+/// budget cannot by itself defer the result.
+///
+/// Use only for bounded completion checks. A pending future is dropped, so
+/// pass a mutable reference or a shared observer to keep waiting elsewhere.
+pub fn poll_once<F: Future>(future: F) -> Option<F::Output> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let future = tokio::task::unconstrained(future);
+    future.now_or_never()
 }
 
 /// Yield control back to the runtime.

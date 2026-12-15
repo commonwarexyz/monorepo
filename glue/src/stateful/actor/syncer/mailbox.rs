@@ -71,25 +71,24 @@ where
     /// Sends a target update and waits until the sync coordinator records it.
     ///
     /// Returns `None` once the update is recorded, or the converged [`Artifact`] if state sync
-    /// finished first.
-    ///
-    /// Panics if the syncer stops without responding.
+    /// finished first. An interrupted floor closes the response without
+    /// recording the target.
     pub async fn retarget(
         &self,
         anchor: Anchor<BlockDigest<A, E>>,
         targets: SyncTargets<A, E>,
-    ) -> Option<Artifact<E, A>> {
+    ) -> Result<Option<Artifact<E, A>>, oneshot::error::RecvError> {
         loop {
             let (update, observed) = TipUpdate::with_observation(anchor, targets.clone());
             let (response, receiver) = oneshot::channel();
             let _ = self.sender.enqueue(Message::Retarget { update, response });
 
-            match receiver.await.expect("Syncer should respond to retarget") {
-                Some(artifact) => return Some(artifact),
+            match receiver.await? {
+                Some(artifact) => return Ok(Some(artifact)),
                 None => {
                     // Enqueueing can race with convergence, so wait for the coordinator to record it.
                     if observed.await.is_ok() {
-                        return None;
+                        return Ok(None);
                     }
 
                     // The update was dropped unrecorded. Retry until it is recorded or the
@@ -144,7 +143,7 @@ mod tests {
                 "response receiver should be alive"
             );
 
-            let result = retarget.await;
+            let result = retarget.await.unwrap();
             assert_eq!(
                 result.expect("retry should return artifact").anchor,
                 expected.anchor
@@ -173,7 +172,7 @@ mod tests {
 
             update.record(|_, _| {});
 
-            assert!(retarget.await.is_none());
+            assert!(retarget.await.unwrap().is_none());
         });
     }
 }

@@ -3,7 +3,7 @@
 //! This module provides `Manager`, a reusable component that handles
 //! section-based blob storage, pruning, syncing, and metrics.
 
-use crate::journal::Error;
+use crate::journal::{Error, durability::join_syncs};
 use commonware_formatting::hex;
 use commonware_runtime::{
     Blob, Error as RError, Handle, Metrics, Storage,
@@ -14,6 +14,7 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, Gauge, GaugeExt, MetricsExt as _},
 };
 use commonware_utils::futures::try_join_all;
+use futures::FutureExt as _;
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     future::Future,
@@ -424,21 +425,33 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
         assert!(previous.is_none(), "section {section} was not taken");
     }
 
-    /// Sync every `selected` section that needs a sync. Clean sections stay in place. An error
-    /// drops the extracted sections.
-    async fn sync_selected(&mut self, selected: impl Fn(u64) -> bool) -> Result<(), Error> {
+    /// Extract the writers of `sections` that need a sync, looking up each section. Returns them
+    /// with the number of selected sections present, including clean sections left in place.
+    fn extract_dirty(&mut self, sections: &BTreeSet<u64>) -> (Vec<(u64, F::Buffer)>, u64) {
         let mut count = 0;
-        let futures: Vec<_> = self
-            .blobs
-            .extract_if(.., |&section, blob| {
-                if !selected(section) {
-                    return false;
-                }
-                count += 1;
-                blob.needs_sync()
-            })
-            .map(|(section, blob)| async move { blob.sync().await.map(|blob| (section, blob)) })
-            .collect();
+        let mut dirty = Vec::new();
+        for &section in sections {
+            let Entry::Occupied(entry) = self.blobs.entry(section) else {
+                continue;
+            };
+            count += 1;
+            if entry.get().needs_sync() {
+                dirty.push(entry.remove_entry());
+            }
+        }
+        (dirty, count)
+    }
+
+    /// Sync the extracted `dirty` writers and restore them. `count` is the number of selected
+    /// sections. An error drops the extracted sections.
+    async fn sync_extracted(
+        &mut self,
+        dirty: Vec<(u64, F::Buffer)>,
+        count: u64,
+    ) -> Result<(), Error> {
+        let futures = dirty
+            .into_iter()
+            .map(|(section, blob)| async move { blob.sync().await.map(|blob| (section, blob)) });
         let blobs = try_join_all(futures).await.map_err(Error::Runtime)?;
         self.blobs.extend(blobs);
 
@@ -455,8 +468,8 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
             self.prune_guard(section)?;
         }
 
-        self.sync_selected(|section| sections.contains(&section))
-            .await?;
+        let (dirty, count) = self.extract_dirty(&sections);
+        self.sync_extracted(dirty, count).await?;
         Ok(self)
     }
 
@@ -480,22 +493,12 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
         }
 
         // Extract only writers with sync work. Restore them once every sync has started.
-        let mut count = 0;
-        let futures: Vec<_> = self
-            .blobs
-            .extract_if(.., |section, blob| {
-                if !sections.contains(section) {
-                    return false;
-                }
-                count += 1;
-                blob.needs_sync()
-            })
-            .map(|(section, blob)| async move {
-                blob.start_sync()
-                    .await
-                    .map(|(blob, handle)| ((section, blob), handle))
-            })
-            .collect();
+        let (dirty, count) = self.extract_dirty(&sections);
+        let futures = dirty.into_iter().map(|(section, blob)| async move {
+            blob.start_sync()
+                .await
+                .map(|(blob, handle)| ((section, blob), handle.fuse()))
+        });
         let (blobs, handles): (Vec<_>, Vec<_>) = try_join_all(futures)
             .await
             .map_err(Error::Runtime)?
@@ -506,13 +509,21 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
         // Count every selected section, including reused syncs and clean sections left in place,
         // matching `sync` and `sync_all`.
         self.synced.inc_by(count);
-        let handle = Handle::from_future(async move { try_join_all(handles).await.map(|_| ()) });
+        let handle = Handle::from_future(join_syncs(handles));
         Ok((self, handle))
     }
 
     /// Sync all sections to storage.
     pub async fn sync_all(mut self) -> Result<Self, Error> {
-        self.sync_selected(|_| true).await?;
+        let mut count = 0;
+        let dirty = self
+            .blobs
+            .extract_if(.., |_, blob| {
+                count += 1;
+                blob.needs_sync()
+            })
+            .collect();
+        self.sync_extracted(dirty, count).await?;
         Ok(self)
     }
 
@@ -770,10 +781,7 @@ pub(super) mod tests {
         telemetry::metrics::{Metric, Registered},
     };
     use commonware_utils::{NZU16, NZUsize, channel::oneshot, sync::Mutex};
-    use futures::{
-        FutureExt as _,
-        future::{BoxFuture, Shared},
-    };
+    use futures::future::{BoxFuture, Shared};
     use std::{
         ops::{Range, RangeInclusive},
         sync::{

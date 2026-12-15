@@ -57,15 +57,19 @@ use super::{
 };
 use crate::{
     Context, SyncCompletion,
-    journal::{Error, durability::Barrier},
+    journal::{
+        Error,
+        durability::{Barrier, join_syncs},
+    },
     metadata::{Config as MetadataConfig, Error as MetadataError, Metadata},
 };
 use commonware_codec::{Codec, CodecFixedShared, CodecShared};
-use commonware_runtime::{Handle, ReadOptions};
+use commonware_runtime::{Error as RError, Handle, ReadOptions, poll_once};
 use commonware_utils::sequence::U64 as SectionKey;
 use futures::{FutureExt as _, future::try_join};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    future::Future,
     num::NonZeroUsize,
 };
 use tracing::warn;
@@ -113,6 +117,20 @@ pub struct Config<C> {
 
     /// Codec configuration for values.
     pub codec_config: C,
+}
+
+/// A journal submits at most one joint batch per request.
+pub(crate) async fn wait_for_batch(batch: Option<SyncCompletion>) -> Result<(), RError> {
+    if let Some(batch) = batch {
+        batch.await?;
+    }
+    Ok(())
+}
+
+/// A data failure is already fatal. Success and shutdown both need to rule out a
+/// completed marker failure before the caller can proceed or stop cleanly.
+const fn check_marker_after(data: &Result<(), RError>) -> bool {
+    matches!(data, Ok(()) | Err(RError::Closed | RError::Aborted))
 }
 
 /// Durable recovery state for a journal that validates every uncommitted value during replay.
@@ -170,10 +188,11 @@ impl<E: Context> Tracking<E> {
     ///
     /// Returns whether a marker generation is still in flight.
     fn observe_marker_sync(&mut self) -> Result<bool, Error> {
-        let Some(completion) = self.marker_sync_pending.as_mut() else {
+        // Poll a clone, so a marker that failed stays observable.
+        let Some(completion) = self.marker_sync_pending.clone() else {
             return Ok(false);
         };
-        let Some(result) = completion.now_or_never() else {
+        let Some(result) = poll_once(completion) else {
             return Ok(true);
         };
         result.map_err(|err| Error::Metadata(MetadataError::Runtime(err)))?;
@@ -705,55 +724,90 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         self,
         section: u64,
     ) -> Result<(Self, Handle<()>, Reader<E::Blob, V>), Error> {
-        let (journal, handle) = self.start_sync(section).await?;
-        let reader = journal.values.capture(section)?;
-        Ok((journal, handle, reader))
+        let (mut journal, handle) = self.start_sync(section).await?;
+        let reader = journal.values.capture(section);
+
+        // Shutdown can skip the flush. Surface the marker error here because
+        // a failed capture cannot return the handle that reports it.
+        if let Err(Error::SectionNotFlushed(_)) = &reader
+            && let Some(tracking) = &mut journal.tracking
+        {
+            tracking.observe_marker_sync()?;
+        }
+        Ok((journal, handle, reader?))
+    }
+
+    /// Surface a completed marker failure when a data error prevents submission.
+    /// If shutdown interrupted the marker, report the data error.
+    pub(crate) fn check_marker_on_data_error(&mut self) -> Result<(), Error> {
+        let tracking = self
+            .tracking
+            .as_mut()
+            .expect("journal must retain its tracking state");
+        match tracking.observe_marker_sync() {
+            Ok(_)
+            | Err(Error::Metadata(MetadataError::Runtime(RError::Closed | RError::Aborted))) => {
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Start a joint data sync and publish only previously completed tracked boundaries.
-    ///
-    /// The returned handle covers only the requested data syncs. Marker generations trail data
-    /// durability, and a marker failure surfaces as [Error::Metadata] when a later request
-    /// observes it.
     pub(crate) async fn start_sync_tracked(
         mut self,
         sections: &BTreeSet<u64>,
-        active: &BTreeSet<u64>,
-    ) -> Result<(Self, Handle<()>), Error> {
+    ) -> Result<(Self, Option<SyncCompletion>), Error> {
         let mut tracking = self
             .tracking
             .take()
             .expect("tracked sync preserves its recovery state");
-        let marker_pending = tracking.observe_marker_sync()?;
-        let lengths = sections
-            .iter()
-            .map(|&section| Ok((section, self.index.section_len(section)?)))
-            .collect::<Result<Vec<_>, Error>>()?;
-        let ((index, index_handle), (values, values_handle)) = try_join(
-            self.index.start_sync(sections),
-            self.values.start_sync(sections),
-        )
-        .await?;
-        self.index = index;
-        self.values = values;
-        let completion: SyncCompletion =
-            async move { try_join(index_handle, values_handle).await.map(|_| ()) }
-                .boxed()
-                .shared();
 
-        // Bind every selected target to the new joint completion. The recorded length becomes
-        // publishable only once this completion is observed to have succeeded.
-        for (section, length) in lengths {
-            tracking.barrier(section).record(length, completion.clone());
-        }
+        // Shutdown leaves the failed marker observable. Return it before any new flush
+        // can stall or fail on the closing runtime.
+        let marker_pending = match tracking.observe_marker_sync() {
+            Err(Error::Metadata(MetadataError::Runtime(RError::Closed | RError::Aborted))) => {
+                self.tracking = Some(tracking);
+                return Ok((self, None));
+            }
+            observed => observed?,
+        };
 
-        // Do not mutate Metadata while its prior generation is in flight. Completed barriers stay
-        // as debt and are published when their section is no longer active, or on an empty flush.
+        // A request without sections submits nothing.
+        let data = if sections.is_empty() {
+            None
+        } else {
+            let lengths = sections
+                .iter()
+                .map(|&section| Ok((section, self.index.section_len(section)?)))
+                .collect::<Result<Vec<_>, Error>>()?;
+            let ((index, index_handle), (values, values_handle)) = try_join(
+                self.index.start_sync(sections),
+                self.values.start_sync(sections),
+            )
+            .await?;
+            self.index = index;
+            self.values = values;
+            let completion: SyncCompletion =
+                join_syncs([index_handle.fuse(), values_handle.fuse()])
+                    .boxed()
+                    .shared();
+
+            // Bind every selected target to the new joint completion. The recorded length
+            // becomes publishable only once this completion is observed to have succeeded.
+            for (section, length) in lengths {
+                tracking.barrier(section).record(length, completion.clone());
+            }
+            Some(completion)
+        };
+
+        // Defer marker updates while a metadata sync is in flight. A later sync can publish
+        // completed boundaries for sections it omits. An empty flush can publish all of them.
         if !marker_pending {
             let publish = tracking
                 .barriers
                 .iter_mut()
-                .filter(|(section, _)| !active.contains(section))
+                .filter(|(section, _)| !sections.contains(section))
                 .map(|(&section, barrier)| (section, barrier.boundary()))
                 .collect::<Vec<_>>();
             if tracking.stage_markers(publish) {
@@ -764,31 +818,55 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         }
 
         self.tracking = Some(tracking);
-        Ok((self, Handle::from_future(completion)))
+        Ok((self, data))
     }
 
-    /// Block until the selected data syncs are durable, surfacing any marker failure the
-    /// completed generation already exposed.
-    pub(crate) async fn sync_tracked(
-        self,
-        sections: &BTreeSet<u64>,
-        active: &BTreeSet<u64>,
-    ) -> Result<Self, Error> {
-        let (mut journal, handle) = self.start_sync_tracked(sections, active).await?;
-        handle.await?;
-        journal
+    /// A detached observer checks the marker current at submission. A later
+    /// request can advance the journal to a different generation.
+    pub(crate) fn sync_handle(
+        &self,
+        data: impl Future<Output = Result<(), RError>> + Send + 'static,
+    ) -> Handle<()> {
+        let marker = self
             .tracking
-            .as_mut()
-            .expect("tracking mode is preserved")
-            .observe_marker_sync()?;
-        Ok(journal)
+            .as_ref()
+            .expect("journal must track recovery markers")
+            .marker_sync_pending
+            .clone();
+        Handle::from_future(async move {
+            let result = data.await;
+            if check_marker_after(&result)
+                && let Some(status) = marker.and_then(poll_once)
+            {
+                status?;
+            }
+            result
+        })
+    }
+
+    /// A blocking sync owns the journal and can retire a completed marker.
+    /// Neither path waits for a trailing marker.
+    pub(crate) async fn finish_sync(
+        mut self,
+        data: impl Future<Output = Result<(), RError>>,
+    ) -> Result<Self, Error> {
+        let result = data.await;
+        if check_marker_after(&result) {
+            self.tracking
+                .as_mut()
+                .expect("journal must retain its tracking state")
+                .observe_marker_sync()?;
+        }
+        result?;
+        Ok(self)
     }
 
     /// Sync both journals for the given `sections`.
     pub async fn sync(mut self, sections: impl crate::Sections) -> Result<Self, Error> {
         if self.tracking.is_some() {
             let sections = sections.sections().collect::<BTreeSet<_>>();
-            return self.sync_tracked(&sections, &sections).await;
+            let (journal, sync) = self.start_sync_tracked(&sections).await?;
+            return journal.finish_sync(wait_for_batch(sync)).await;
         }
 
         let sections = sections.sections().collect::<Vec<_>>();
@@ -799,16 +877,19 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
 
     /// Start syncing both journals for the given `sections`.
     ///
-    /// The returned handle completes once both journals' syncs complete, failing with the first
-    /// error encountered. An error reported by the returned [Handle] is fatal to the journal:
-    /// the caller must stop using the returned journal.
+    /// The returned [Handle] succeeds only after both data syncs. If a worker stops, an already
+    /// available failure takes precedence over shutdown. A tracked journal also checks
+    /// for a failed recovery marker without waiting for a pending marker to finish.
+    /// Any handle error is fatal to the returned journal.
     pub async fn start_sync(
         mut self,
         sections: impl crate::Sections,
     ) -> Result<(Self, Handle<()>), Error> {
         if self.tracking.is_some() {
             let sections = sections.sections().collect::<BTreeSet<_>>();
-            return self.start_sync_tracked(&sections, &sections).await;
+            let (journal, sync) = self.start_sync_tracked(&sections).await?;
+            let handle = journal.sync_handle(wait_for_batch(sync));
+            return Ok((journal, handle));
         }
 
         let sections = sections.sections().collect::<Vec<_>>();
@@ -821,9 +902,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         self.values = values;
         Ok((
             self,
-            Handle::from_future(
-                async move { try_join(index_handle, values_handle).await.map(|_| ()) },
-            ),
+            Handle::from_future(join_syncs([index_handle.fuse(), values_handle.fuse()])),
         ))
     }
 
@@ -876,11 +955,12 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
                 removed |= !keep;
                 keep
             });
+            tracking.barriers = tracking.barriers.split_off(&min);
             if removed {
                 tracking.metadata = tracking.metadata.sync().await?;
                 tracking.marker_sync_pending = None;
+                tracking.retire_published();
             }
-            tracking.barriers = tracking.barriers.split_off(&min);
             self.tracking = Some(tracking);
         }
 
@@ -1407,6 +1487,37 @@ mod tests {
     }
 
     #[test_traced]
+    fn prune_retires_the_markers_it_persists() {
+        deterministic::Runner::default().start(|context| async move {
+            // A single data sync leaves one proof per section.
+            let mut journal = init_tracked(&context, test_cfg(), "prune-markers").await;
+            for section in 0..4 {
+                (journal, _, _, _) = journal
+                    .append(section, TestEntry::new(section, 0, 0), &[1; 16])
+                    .await
+                    .unwrap();
+            }
+            journal = journal.sync_all().await.unwrap();
+
+            // Prune persists the staged floors before a clean start can observe the marker.
+            let (journal, _) = journal.start_sync_tracked(&BTreeSet::new()).await.unwrap();
+            assert!(
+                journal
+                    .tracking
+                    .as_ref()
+                    .unwrap()
+                    .marker_sync_pending
+                    .is_some()
+            );
+            let (journal, removed) = journal.prune(1).await.unwrap();
+            assert!(removed);
+            let tracking = journal.tracking.as_ref().unwrap();
+            assert!(tracking.marker_sync_pending.is_none());
+            assert!(tracking.barriers.is_empty());
+        });
+    }
+
+    #[test_traced]
     fn test_sync_markers_reuses_completed_data_sync_and_waits_for_marker() {
         deterministic::Runner::default().start(|context| async move {
             let pending = PendingSyncs::default();
@@ -1776,10 +1887,8 @@ mod tests {
                             .unwrap();
                     }
                     journal = journal.sync_all().await.unwrap();
-                    journal = journal
-                        .sync_tracked(&BTreeSet::new(), &BTreeSet::new())
-                        .await
-                        .unwrap();
+                    let (next, sync) = journal.start_sync_tracked(&BTreeSet::new()).await.unwrap();
+                    journal = next.finish_sync(super::wait_for_batch(sync)).await.unwrap();
                     if let Some(marker) = &journal.tracking.as_ref().unwrap().marker_sync_pending {
                         marker.clone().await.unwrap();
                     }
@@ -1831,6 +1940,47 @@ mod tests {
                 drop(journal.sync_markers().await.unwrap());
             });
         }
+    }
+
+    #[rstest]
+    #[case::closed(RError::Closed)]
+    #[case::aborted(RError::Aborted)]
+    #[test_traced]
+    fn start_snapshot_reports_ended_marker(#[case] ended: RError) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Persist section zero and hold only its recovery marker.
+            let pending = PendingSyncs::default();
+            pending.unblock();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let journal = open_tracked(delayed, test_cfg()).await.unwrap();
+            let (journal, ..) = journal
+                .append(0, TestEntry::new(0, 0, 0), &[1; 16])
+                .await
+                .unwrap();
+            let journal = journal.sync(0).await.unwrap();
+            pending.arm();
+            let (journal, handle) = journal.start_sync([]).await.unwrap();
+            drop(handle);
+            let marker = next_pending_sync(&pending);
+
+            // Shutdown prevents the flush needed to capture section one.
+            let (journal, ..) = journal
+                .append(1, TestEntry::new(1, 0, 0), &[2; 16])
+                .await
+                .unwrap();
+            marker.release.send(Err(ended.clone())).unwrap();
+            let starts = pending.starts();
+            let error = journal.start_snapshot(1).await.map(drop).unwrap_err();
+            assert!(
+                matches!(&error, Error::Metadata(MetadataError::Runtime(err))
+                    if std::mem::discriminant(err) == std::mem::discriminant(&ended)),
+                "capture must report the marker interruption: {error:?}"
+            );
+            assert_eq!(pending.starts(), starts);
+        });
     }
 
     /// A snapshot reads its values before its sync completes and starts no sync beyond the joint

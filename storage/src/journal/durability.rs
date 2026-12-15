@@ -1,7 +1,42 @@
-//! Tracks a monotonic boundary below which storage is proven durable.
+//! Observe sync results and track the boundary proven durable.
 
 use crate::SyncCompletion;
-use futures::FutureExt as _;
+use commonware_runtime::{Error, poll_once};
+use commonware_utils::futures::try_join_all;
+use futures::{
+    FutureExt as _,
+    future::{FusedFuture, try_join},
+};
+
+/// Require every write for success. A ready failure takes precedence over shutdown.
+pub(crate) async fn join_syncs<F>(mut syncs: impl AsMut<[F]>) -> Result<(), Error>
+where
+    F: FusedFuture<Output = Result<(), Error>> + Unpin,
+{
+    // Borrow the observers so a short-circuiting join leaves the others available.
+    // One section or an index/value pair needs no extra allocation.
+    let syncs = syncs.as_mut();
+    let result = match syncs {
+        [] => return Ok(()),
+        [one] => return one.await,
+        [a, b] => try_join(a, b).await.map(|_| ()),
+        _ => try_join_all(syncs.iter_mut()).await.map(drop),
+    };
+
+    // Shutdown may be the caller's last observation. Check each unfinished write
+    // once for an already available failure without waiting for a stalled worker.
+    if matches!(result, Err(Error::Closed | Error::Aborted)) {
+        for sync in syncs {
+            if !sync.is_terminated()
+                && let Some(Err(error)) = poll_once(sync)
+                && !matches!(error, Error::Closed | Error::Aborted)
+            {
+                return Err(error);
+            }
+        }
+    }
+    result
+}
 
 /// The boundary below which every item is known durable.
 pub(crate) struct Barrier {
