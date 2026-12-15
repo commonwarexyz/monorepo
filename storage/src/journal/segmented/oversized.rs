@@ -57,7 +57,10 @@ use super::{
 };
 use crate::{
     Context, SyncCompletion,
-    journal::{Error, durability::Barrier},
+    journal::{
+        Error,
+        durability::{Barrier, join_syncs},
+    },
     metadata::{Config as MetadataConfig, Error as MetadataError, Metadata},
 };
 use commonware_codec::{Codec, CodecFixedShared, CodecShared};
@@ -122,6 +125,12 @@ pub(crate) async fn wait_for_batch(batch: Option<SyncCompletion>) -> Result<(), 
         batch.await?;
     }
     Ok(())
+}
+
+/// A data failure is already fatal. Success and shutdown both need to rule out a
+/// completed marker failure before the caller can proceed or stop cleanly.
+const fn check_marker_after(data: &Result<(), RError>) -> bool {
+    matches!(data, Ok(()) | Err(RError::Closed | RError::Aborted))
 }
 
 /// Durable recovery state for a journal that validates every uncommitted value during replay.
@@ -777,7 +786,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
             self.index = index;
             self.values = values;
             let completion: SyncCompletion =
-                async move { try_join(index_handle, values_handle).await.map(|_| ()) }
+                join_syncs([index_handle.fuse(), values_handle.fuse()])
                     .boxed()
                     .shared();
 
@@ -822,25 +831,30 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
             .marker_sync_pending
             .clone();
         Handle::from_future(async move {
-            data.await?;
-            if let Some(result) = marker.and_then(poll_once) {
-                result?;
+            let result = data.await;
+            if check_marker_after(&result)
+                && let Some(status) = marker.and_then(poll_once)
+            {
+                status?;
             }
-            Ok(())
+            result
         })
     }
 
-    /// A blocking sync still owns the journal and can retire a completed marker
-    /// after all covered data is durable. Neither path waits for a trailing marker.
+    /// A blocking sync owns the journal and can retire a completed marker.
+    /// Neither path waits for a trailing marker.
     pub(crate) async fn finish_sync(
         mut self,
         data: impl Future<Output = Result<(), RError>>,
     ) -> Result<Self, Error> {
-        data.await?;
-        self.tracking
-            .as_mut()
-            .expect("tracking mode is preserved")
-            .observe_marker_sync()?;
+        let result = data.await;
+        if check_marker_after(&result) {
+            self.tracking
+                .as_mut()
+                .expect("tracking mode is preserved")
+                .observe_marker_sync()?;
+        }
+        result?;
         Ok(self)
     }
 
@@ -860,9 +874,10 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
 
     /// Start syncing both journals for the given `sections`.
     ///
-    /// The returned [Handle] waits for both data syncs and propagates the first error.
-    /// After both succeed, a tracked journal also reports an already-failed recovery marker.
-    /// A pending marker may finish later. Any handle error is fatal to the returned journal.
+    /// The returned [Handle] succeeds only after both data syncs. If a worker stops, an already
+    /// available failure takes precedence over shutdown. A tracked journal also checks
+    /// for a failed recovery marker without waiting for a pending marker to finish.
+    /// Any handle error is fatal to the returned journal.
     pub async fn start_sync(
         mut self,
         sections: impl crate::Sections,
@@ -884,9 +899,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         self.values = values;
         Ok((
             self,
-            Handle::from_future(
-                async move { try_join(index_handle, values_handle).await.map(|_| ()) },
-            ),
+            Handle::from_future(join_syncs([index_handle.fuse(), values_handle.fuse()])),
         ))
     }
 

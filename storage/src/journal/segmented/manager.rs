@@ -3,7 +3,7 @@
 //! This module provides `Manager`, a reusable component that handles
 //! section-based blob storage, pruning, syncing, and metrics.
 
-use crate::journal::Error;
+use crate::journal::{Error, durability::join_syncs};
 use commonware_formatting::hex;
 use commonware_runtime::{
     Blob, Error as RError, Handle, Metrics, Storage,
@@ -14,6 +14,7 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, Gauge, GaugeExt, MetricsExt as _},
 };
 use commonware_utils::futures::try_join_all;
+use futures::FutureExt as _;
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     future::Future,
@@ -496,7 +497,7 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
         let futures = dirty.into_iter().map(|(section, blob)| async move {
             blob.start_sync()
                 .await
-                .map(|(blob, handle)| ((section, blob), handle))
+                .map(|(blob, handle)| ((section, blob), handle.fuse()))
         });
         let (blobs, handles): (Vec<_>, Vec<_>) = try_join_all(futures)
             .await
@@ -508,7 +509,7 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
         // Count every selected section, including reused syncs and clean sections left in place,
         // matching `sync` and `sync_all`.
         self.synced.inc_by(count);
-        let handle = Handle::from_future(async move { try_join_all(handles).await.map(|_| ()) });
+        let handle = Handle::from_future(join_syncs(handles));
         Ok((self, handle))
     }
 
@@ -780,10 +781,7 @@ pub(super) mod tests {
         telemetry::metrics::{Metric, Registered},
     };
     use commonware_utils::{NZU16, NZUsize, channel::oneshot, sync::Mutex};
-    use futures::{
-        FutureExt as _,
-        future::{BoxFuture, Shared},
-    };
+    use futures::future::{BoxFuture, Shared};
     use std::{
         ops::{Range, RangeInclusive},
         sync::{

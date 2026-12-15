@@ -2,10 +2,13 @@ use super::{Config, Translator};
 use crate::{
     Context, SyncCompletion,
     archive::{Error, Identifier},
-    journal::segmented::{
-        PrunedPrefix,
-        oversized::{
-            Config as OversizedConfig, Oversized, Record as OversizedRecord, wait_for_batch,
+    journal::{
+        durability::join_syncs,
+        segmented::{
+            PrunedPrefix,
+            oversized::{
+                Config as OversizedConfig, Oversized, Record as OversizedRecord, wait_for_batch,
+            },
         },
     },
     rmap::RMap,
@@ -15,14 +18,9 @@ use commonware_runtime::{
     BufMut, Error as RError, Handle, poll_once,
     telemetry::metrics::{Counter, Gauge, GaugeExt, MetricsExt as _},
 };
-use commonware_utils::{Array, futures::try_join_all, handles::Table};
+use commonware_utils::{Array, handles::Table};
 use std::collections::{BTreeMap, BTreeSet};
 use tracing::debug;
-
-/// Poll all outstanding writes together so a pending batch cannot hide a later failure.
-async fn wait_for_batches(batches: impl IntoIterator<Item = SyncCompletion>) -> Result<(), RError> {
-    try_join_all(batches).await.map(drop)
-}
 
 /// Index entry for the archive.
 #[derive(Debug, Clone, PartialEq)]
@@ -889,19 +887,12 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> crate::archive::Archiv
         let (mut archive, submitted) = self.0.submit().await?;
         submitted.map_err(crate::journal::Error::Runtime)?;
 
-        // Take the outstanding observers directly. No other operation can
-        // access this archive until the blocking sync returns.
-        archive.oversized = if archive.outstanding.len() <= 1 {
-            archive
-                .oversized
-                .finish_sync(wait_for_batch(archive.outstanding.pop()))
-                .await?
-        } else {
-            archive
-                .oversized
-                .finish_sync(wait_for_batches(archive.outstanding.drain(..)))
-                .await?
-        };
+        // The blocking sync has exclusive use of the archive's observers.
+        archive.oversized = archive
+            .oversized
+            .finish_sync(join_syncs(&mut archive.outstanding))
+            .await?;
+        archive.outstanding.clear();
         Ok(Self(archive))
     }
 
@@ -917,9 +908,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> crate::archive::Archiv
             [] | [_] => archive
                 .oversized
                 .sync_handle(wait_for_batch(archive.outstanding.first().cloned())),
-            batches => archive
-                .oversized
-                .sync_handle(wait_for_batches(batches.to_vec())),
+            batches => archive.oversized.sync_handle(join_syncs(batches.to_vec())),
         };
         Ok((Self(archive), handle))
     }

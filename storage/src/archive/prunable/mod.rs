@@ -235,9 +235,11 @@ mod tests {
     use commonware_codec::{Error as CodecError, FixedSize};
     use commonware_cryptography::Crc32;
     use commonware_macros::{test_group, test_traced};
+    #[cfg(not(target_arch = "wasm32"))]
+    use commonware_runtime::mocks::with_last_budget_unit;
     use commonware_runtime::{
-        Blob as _, Error as RError, Metrics as _, ReadOptions, Runner, Spawner as _, Storage as _,
-        Supervisor as _, WriteOptions, deterministic,
+        Blob as _, Error as RError, Handle, Metrics as _, ReadOptions, Runner, Spawner as _,
+        Storage as _, Supervisor as _, WriteOptions, deterministic,
         mocks::{
             DelayedSyncContext, MutationFaultContext, MutationFaults, PendingSyncs,
             drive_pending_syncs, fail_pending_syncs, release_next_pending_syncs,
@@ -246,8 +248,6 @@ mod tests {
         reschedule,
         telemetry::metrics::has_metric_value,
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    use commonware_runtime::{Handle, mocks::with_last_budget_unit};
     use commonware_utils::{
         NZU16, NZU64, NZUsize, probability,
         sequence::{FixedBytes, U64},
@@ -1662,7 +1662,6 @@ mod tests {
     }
 
     /// Submit one section and leave both data writes under the test's control.
-    #[cfg(not(target_arch = "wasm32"))]
     async fn pending_section(
         context: deterministic::Context,
     ) -> (
@@ -2002,25 +2001,97 @@ mod tests {
         });
     }
 
+    #[rstest::rstest]
+    #[case::held(None)]
+    #[case::closed(Some(RError::Closed))]
+    #[case::aborted(Some(RError::Aborted))]
     #[test_traced]
-    fn test_start_sync_reports_later_failure_while_first_batch_is_held() {
+    fn test_start_sync_reports_later_failure(#[case] first_error: Option<RError>) {
+        deterministic::Runner::default().start(|context| async move {
+            // Both the second handle and a blocking sync cover the two sections.
+            let (archive, pending, _first) = pending_section(context).await;
+            let (archive, second) = archive.put_start_sync(1, U64::new(1), &20).await.unwrap();
+            let mut sync = std::pin::pin!(archive.sync());
+            assert!(futures::poll!(&mut sync).is_pending());
+
+            // The second index fails while the first is still pending or has stopped.
+            let failed = pending.lock().remove(2);
+            failed.release.send(Err(RError::WriteFailed)).unwrap();
+            if let Some(err) = first_error {
+                pending.lock().remove(0).release.send(Err(err)).unwrap();
+            }
+
+            // Both observers must surface the failure without waiting for the value writes.
+            assert!(matches!(second.await, Err(RError::WriteFailed)));
+            assert!(matches!(
+                sync.await,
+                Err(Error::Journal(JournalError::Runtime(RError::WriteFailed)))
+            ));
+        });
+    }
+
+    /// A stopped index must not hide a ready failure in the same flush.
+    #[rstest::rstest]
+    #[case::value(1, false)]
+    #[case::sections(2, false)]
+    #[case::many_sections(31, false)]
+    #[case::marker(1, true)]
+    #[test_traced]
+    fn test_stopped_sync_reports_ready_failure(#[case] sections: u64, #[case] marker: bool) {
         deterministic::Runner::default().start(|context| async move {
             let pending = PendingSyncs::default();
             let delayed = DelayedSyncContext {
                 inner: context,
                 pending: pending.clone(),
             };
-            let archive = Archive::init(
+            let mut archive = Archive::init(
                 delayed.child("archive"),
-                test_config("held", NZU64!(1), FourCap),
+                test_config("stopped", NZU64!(1), FourCap),
             )
             .await
             .unwrap();
-            let (archive, _first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
-            let (_archive, second) = archive.put_start_sync(1, U64::new(1), &20).await.unwrap();
-            let failed = pending.lock().remove(2);
+
+            // A durable section leaves a marker for the next flush.
+            if marker {
+                let first;
+                (archive, first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+                release_pending_syncs(&pending);
+                first.await.unwrap();
+            }
+
+            // Submit every new section together and start observing both sync paths.
+            for index in 1..=sections {
+                archive = archive.put(index, U64::new(index), &20).await.unwrap();
+            }
+            let (archive, receipt) = archive.start_sync().await.unwrap();
+            let mut sync = std::pin::pin!(archive.sync());
+            assert!(futures::poll!(&mut sync).is_pending());
+
+            // Only the last write fails. Every other completion reports shutdown.
+            assert_eq!(
+                pending.lock().len(),
+                2 * sections as usize + usize::from(marker)
+            );
+            let failed = pending.lock().pop().unwrap();
+            for write in pending.lock().drain(..) {
+                write.release.send(Err(RError::Closed)).unwrap();
+            }
             failed.release.send(Err(RError::WriteFailed)).unwrap();
-            assert!(matches!(second.await, Err(RError::WriteFailed)));
+
+            // A blocking sync also identifies whether the marker failed.
+            assert!(matches!(receipt.await, Err(RError::WriteFailed)));
+            let err = sync.await.unwrap_err();
+            if marker {
+                assert!(matches!(
+                    err,
+                    Error::Metadata(metadata::Error::Runtime(RError::WriteFailed))
+                ));
+            } else {
+                assert!(matches!(
+                    err,
+                    Error::Journal(JournalError::Runtime(RError::WriteFailed))
+                ));
+            }
         });
     }
 
