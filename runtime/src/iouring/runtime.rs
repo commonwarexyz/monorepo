@@ -1427,7 +1427,6 @@ impl Worker {
             }
         }
 
-        let offload = role.is_pool() || mailbox.is_some();
         let seat = match role {
             Role::Pool(index) => Some((index, shared.pool.clone(), shared.tasks.id())),
             Role::Solo => None,
@@ -1458,9 +1457,7 @@ impl Worker {
                 .expect_err("a startup error must panic")
             })?;
         let mut worker = Self::new(shared, local, parker);
-        if offload {
-            worker.storage_scope = Some(blocking::StorageScope::install(&worker.shared));
-        }
+        worker.storage_scope = Some(blocking::StorageScope::install(&worker.shared));
         let output = worker.run_root(build, service);
         Ok((worker, output))
     }
