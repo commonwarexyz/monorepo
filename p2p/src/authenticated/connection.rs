@@ -71,12 +71,10 @@ pub(crate) trait Control {
     fn prepare(&self, msg: Self::Message) -> Option<(Self::Payload, &Counter)>;
 }
 
-/// Data and gossip count as sent when the batch is submitted. The peer loop supplies
-/// encoded greetings and pings and accounts for them separately.
+/// A message counts as sent when its batch is submitted to the stream.
 enum Pending<M> {
     Control(M, Counter),
     Data(EncodedData),
-    Raw(IoBufs),
 }
 
 /// Outbound queues, data send counters and the pending batch for one connection.
@@ -176,9 +174,9 @@ impl<N: Array, T: Control> Outbox<N, T> {
         Ok(())
     }
 
-    /// Appends `payload` to the pending batch without recording it as sent.
-    pub(crate) fn append(&mut self, payload: IoBufs) {
-        self.pending.push(Pending::Raw(payload));
+    /// Starts a batch with a greeting or ping ahead of queued messages.
+    pub(crate) fn append(&mut self, payload: T::Payload, counter: Counter) {
+        self.pending.push(Pending::Control(payload, counter));
     }
 
     /// Appends already-queued messages to the pending batch until it is full.
@@ -214,7 +212,7 @@ impl<N: Array, T: Control> Outbox<N, T> {
         sender: &mut S,
         map_send: impl Fn(S::Error) -> E,
     ) -> Result<(), E> {
-        // Charge data and gossip only when this batch reaches the writer.
+        // Count at submission because a kill can discard the batch during fill.
         for entry in self.pending.drain(..) {
             let payload = match entry {
                 Pending::Control(payload, counter) => {
@@ -228,7 +226,6 @@ impl<N: Array, T: Control> Outbox<N, T> {
                         .inc();
                     msg.payload
                 }
-                Pending::Raw(payload) => payload,
             };
             self.sending.push(payload);
         }
