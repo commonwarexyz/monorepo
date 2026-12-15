@@ -96,6 +96,53 @@ impl<K, V> BPlusTree<K, V> {
 }
 
 impl<K: Ord + Copy, V> BPlusTree<K, V> {
+    /// Build a tree from strictly increasing keys and their corresponding values.
+    /// A single leaf reuses both allocations. Larger inputs fill the tree from
+    /// the leaves up, without inserting individual keys or splitting nodes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the lengths differ or the keys are not strictly increasing.
+    pub fn from_sorted(keys: Vec<K>, values: Vec<V>) -> Self {
+        assert_eq!(keys.len(), values.len(), "keys and values must align");
+        assert!(
+            keys.is_sorted_by(|a, b| a < b),
+            "keys must strictly increase"
+        );
+        let capacity = Node::<K, V>::LEAF_CAPACITY;
+        if keys.len() <= capacity {
+            return Self {
+                root: Node::Leaf { keys, values },
+            };
+        }
+
+        let mut keys = keys.into_iter();
+        let mut values = values.into_iter();
+        let mut level: Vec<_> = node_sizes(keys.len(), capacity)
+            .map(|size| {
+                let leaf = Node::Leaf {
+                    keys: keys.by_ref().take(size).collect(),
+                    values: values.by_ref().take(size).collect(),
+                };
+                (leaf.min_key(), leaf)
+            })
+            .collect();
+
+        let capacity = Node::<K, V>::BRANCH_CAPACITY;
+        while level.len() > capacity {
+            let mut children = level.into_iter();
+            level = node_sizes(children.len(), capacity)
+                .map(|size| {
+                    let branch = Node::Branch(children.by_ref().take(size).collect());
+                    (branch.min_key(), branch)
+                })
+                .collect();
+        }
+        Self {
+            root: Node::Branch(level),
+        }
+    }
+
     /// Hint the cache lines holding the keys of the leaf that would contain `key`.
     #[inline]
     pub fn prefetch_keys(&self, key: &K) {
@@ -389,6 +436,15 @@ impl<K: Ord + Copy, V> Node<K, V> {
     }
 }
 
+/// Spread a level over the fewest possible nodes. Sharing the remainder
+/// across nodes keeps even the last node at least half full.
+fn node_sizes(len: usize, capacity: usize) -> impl Iterator<Item = usize> {
+    let count = len.div_ceil(capacity);
+    let size = len / count;
+    let extra = len % count;
+    (0..count).map(move |i| size + usize::from(i < extra))
+}
+
 /// Split a full vector and insert into the half containing the vacant slot.
 fn split_insert<T>(left: &mut Vec<T>, pos: usize, value: T) -> Vec<T> {
     let mid = left.len() / 2;
@@ -465,6 +521,42 @@ mod tests {
                 expected.range((Excluded(key), Unbounded)).next()
             );
         }
+    }
+
+    #[test]
+    fn test_from_sorted() {
+        let leaf = Node::<u32, u64>::LEAF_CAPACITY;
+        let branch = Node::<u32, u64>::BRANCH_CAPACITY;
+        for n in [0, 1, leaf, leaf + 1, leaf * branch, leaf * branch + 1] {
+            let n = u32::try_from(n).unwrap();
+            let keys = (0..n).collect();
+            let values = (0..n).map(u64::from).collect();
+            let mut tree = BPlusTree::from_sorted(keys, values);
+            let mut expected = (0..n).map(|k| (k, u64::from(k))).collect();
+            check_node(&tree.root, true);
+            check_map(&tree, &expected, n);
+
+            // Bulk-loaded nodes must also tolerate splits and merges.
+            tree.try_insert(n, u64::from(n)).unwrap();
+            expected.insert(n, u64::from(n));
+            for key in (0..=n).step_by(2) {
+                assert_eq!(tree.remove(&key), expected.remove(&key));
+            }
+            check_node(&tree.root, true);
+            check_map(&tree, &expected, n);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "keys must strictly increase")]
+    fn test_from_sorted_rejects_duplicates() {
+        BPlusTree::from_sorted(vec![1, 1], vec![2, 3]);
+    }
+
+    #[test]
+    #[should_panic(expected = "keys and values must align")]
+    fn test_from_sorted_rejects_misaligned_values() {
+        BPlusTree::from_sorted(vec![1, 2], vec![3]);
     }
 
     #[test]

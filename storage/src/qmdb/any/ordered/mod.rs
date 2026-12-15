@@ -467,7 +467,7 @@ fn find_prev_key_mut<'a, K: Ord, V>(
 mod test {
     use super::*;
     use crate::{
-        index::{ordered::Index as OrderedIndex, partitioned::ordered::SPILL_THRESHOLD},
+        index::ordered::Index as OrderedIndex,
         journal::{
             Error as JournalError, authenticated,
             contiguous::{self, fixed::Journal},
@@ -888,17 +888,17 @@ mod test {
     /// conflicts to read through.
     const CROWD: u16 = 16;
 
-    /// Run the neighbor scenario against `$db`. `$spill` is the number of extra keys that share a
-    /// partition, and `$spilled` reports how many partitions the index has spilled. An index
+    /// Run the neighbor scenario against `$db`. `$fill` is the number of extra keys that share a
+    /// partition, and `$split` counts partitions with more than one leaf. An index
     /// without partitions passes zero for both.
     macro_rules! test_neighbors {
-        ($name:ident, $db:ty, $config:path, $spill:expr, $spilled:expr) => {
+        ($name:ident, $db:ty, $config:path, $fill:expr, $split:expr) => {
             #[test]
             fn $name() {
                 deterministic::Runner::default().start(|context| async move {
                     type TestDb = $db;
-                    let spill: usize = $spill;
-                    let spilled: fn(&TestDb) -> usize = $spilled;
+                    let fill: usize = $fill;
+                    let split: fn(&TestDb) -> usize = $split;
 
                     let config = $config("neighbors");
                     let mut db = TestDb::init(context.child("db"), config.clone(), None)
@@ -948,12 +948,14 @@ mod test {
                         .copied()
                         .collect();
 
-                    // Fill the crowded keys' partition past the point where it spills, with keys
-                    // spread over many translated keys so that a lookup among them stays short.
-                    let filler: Vec<Digest> = (0..spill)
+                    // Add distinct two-byte suffixes so the crowded partition splits even
+                    // though all the initial collisions occupy just one leaf slot.
+                    let filler: Vec<Digest> = (0..fill)
                         .map(|i| {
                             let mut bytes = [0x20; 32];
-                            bytes[1] = 0x80 | (i % 128) as u8;
+                            bytes[1..3].copy_from_slice(
+                                &(0x8000 | u16::try_from(i).unwrap()).to_be_bytes(),
+                            );
                             bytes[30..].copy_from_slice(&u16::try_from(i).unwrap().to_be_bytes());
                             bytes.into()
                         })
@@ -1034,10 +1036,9 @@ mod test {
                         );
                         db = db.apply_batch(batch).await.unwrap();
 
-                        // The filler must have spilled its partition, or the phases that follow
-                        // would not query a spilled one.
+                        // Check that subsequent queries really cross leaf boundaries.
                         if phase == flooded {
-                            assert_eq!(spilled(&db), usize::from(spill > 0), "applied");
+                            assert_eq!(split(&db), usize::from(fill > 0), "applied");
                         }
                         assert_neighbors!(
                             &db,
@@ -1065,7 +1066,7 @@ mod test {
                             .await
                             .unwrap();
                         if phase == flooded {
-                            assert_eq!(spilled(&db), usize::from(spill > 0), "reopened");
+                            assert_eq!(split(&db), usize::from(fill > 0), "reopened");
                         }
                         assert_neighbors!(
                             &db,
@@ -1096,17 +1097,17 @@ mod test {
     );
     test_neighbors!(
         test_neighbors_any_fixed_partitioned,
-        any::ordered::fixed::partitioned::Db<mmr::Family, deterministic::Context, Digest, Digest, Sha256, OneCap, 1, Sequential>,
-        any::test::fixed_db_config_partitioned::<OneCap>,
-        SPILL_THRESHOLD + 8,
-        |db| db.index.spilled_count()
+        any::ordered::fixed::partitioned::Db<mmr::Family, deterministic::Context, Digest, Digest, Sha256, TwoCap, 1, Sequential>,
+        any::test::fixed_db_config_partitioned::<TwoCap>,
+        512,
+        |db| db.index.split_partitions()
     );
     test_neighbors!(
         test_neighbors_any_variable_partitioned,
-        any::ordered::variable::partitioned::Db<mmr::Family, deterministic::Context, Digest, Digest, Sha256, OneCap, 1, Sequential>,
-        any::test::variable_db_config_partitioned::<OneCap>,
-        SPILL_THRESHOLD + 8,
-        |db| db.index.spilled_count()
+        any::ordered::variable::partitioned::Db<mmr::Family, deterministic::Context, Digest, Digest, Sha256, TwoCap, 1, Sequential>,
+        any::test::variable_db_config_partitioned::<TwoCap>,
+        512,
+        |db| db.index.split_partitions()
     );
 
     // Current delegates neighbor lookups to Any. Check that each wrapper queries the right view.

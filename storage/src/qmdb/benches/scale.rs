@@ -42,10 +42,9 @@
 //! reads reach the storage layer. Pass a larger `cache_pages` to measure through an in-process
 //! cache of that many pages instead.
 //!
-//! The optional index flavor (default `ordered`) selects the key index: `ordered` is the P=3
-//! partitioned ordered index (the inline-SoA config for large key sets), `unordered` the P=2
-//! (65,536 partition) hash index. Bench a database with the flavor it was generated with, since the
-//! two db variants write different operation logs.
+//! The default `ordered` flavor uses the P=3 partitioned ordered index. The `unordered`
+//! flavor uses the P=2 partitioned hash index. Use the same flavor for generation and
+//! measurement because the two databases write different operation logs.
 //!
 //! Each invocation does exactly one reopen, so `init` numbers are warm only if the OS file cache is
 //! already warm. For the realistic cold-cache case (init at process start), have the driver drop the
