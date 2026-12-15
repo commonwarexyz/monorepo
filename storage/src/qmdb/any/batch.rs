@@ -3230,10 +3230,9 @@ impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H,
     /// return a value the database has since overwritten.
     ///
     /// A reachable applied ancestor stays in the walk so that a staged read records its diff entry
-    /// rather than a database location. The merkleizer's effective boundary lies below every
-    /// reachable ancestor, so only the entry carries the key's location at the recorded boundary,
-    /// and applying the child at that boundary needs it (see [`StagedLoc`]). The batch keeps every
-    /// retained diff, because a bounded initialization can make those layers unapplied again.
+    /// rather than a database location. The merkleizer's effective boundary still lies below every
+    /// reachable ancestor, so its diff entries remain anchored at that boundary and `apply_batch`
+    /// re-resolves them against the database (see [`StagedLoc`]).
     fn read_diffs(&self, db_size: Location<F>) -> impl Iterator<Item = &DiffSlice<U::Key, F>> {
         let mut reachable = iter::once_with(|| self.ancestors()).flatten();
         iter::once(self.diff.as_slice()).chain(

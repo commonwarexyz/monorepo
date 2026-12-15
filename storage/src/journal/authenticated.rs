@@ -744,9 +744,9 @@ where
 
         // `batch.ancestor_items` holds still-alive ancestors (walked via weak parent links), while
         // `batch.inner` holds ancestors that were unapplied at merkleize time. Because the two
-        // lists can differ in length, index `ancestor_items` from the back: both lists end at this
-        // batch's parent, so we need its last `remaining` entries. Reject before appending if any
-        // of them were dropped.
+        // lists can differ in length, index `ancestor_items` from the back: when `remaining > 0`,
+        // both lists end at the same newest ancestor, so we need the last `remaining` entries of
+        // `ancestor_items`. Reject before appending if any of them were dropped.
         let remaining = batch.inner.ancestor_count() - start;
         let first = batch.ancestor_items.len().checked_sub(remaining).ok_or(
             merkle::Error::AncestorDropped {
@@ -4969,8 +4969,9 @@ mod tests {
         executor.start(test_apply_batch_empty_child_after_parent_inner::<mmb::Family>);
     }
 
-    /// A descendant must be rejected with `AncestorDropped` when an ancestor's journal batch was
-    /// dropped before the descendant was merkleized, even though its Merkle batch was retained.
+    /// A descendant must be rejected with `AncestorDropped` when an unapplied ancestor's journal
+    /// batch was dropped before the descendant was merkleized, even though its Merkle record was
+    /// retained.
     async fn test_apply_batch_rejects_dropped_journal_ancestor_inner<F: Family + PartialEq>(
         context: Context,
     ) {
@@ -4987,8 +4988,8 @@ mod tests {
         let root = journal_root(&journal);
         let size = journal.size();
 
-        // In the chain A -> B -> C, A's Merkle batch outlives its journal batch, so C retains
-        // A's Merkle data but not A's items.
+        // In the chain A -> B -> C, A is dropped while unapplied, so C still inherits A's Merkle
+        // record from B but lacks A's journal items.
         let a = journal
             .new_batch()
             .add(create_operation::<F>(10))
@@ -4997,7 +4998,6 @@ mod tests {
             .new_batch()
             .add(create_operation::<F>(20))
             .merkleize(journal.merkle.mem());
-        let a_merkle = Arc::clone(&a.inner);
         drop(a);
         let c = b
             .new_batch()
@@ -5015,7 +5015,6 @@ mod tests {
             ),
             "applying C must fail with AncestorDropped, got {result:?}"
         );
-        drop(a_merkle);
 
         // Reopening recovers the state from before the rejected batch.
         let journal = create_empty_journal::<F>(context.child("reopen"), "dropped-items").await;
