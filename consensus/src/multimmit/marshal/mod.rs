@@ -51,6 +51,8 @@
 //! - [`Mailbox::floor_at`] serves the newest floor at or below an output index: an L-QC, its
 //!   leader's history record, and the exact last block of every chain once its order is emitted.
 //! - [`Mailbox::install_floor`] verifies a newer floor and resumes delivery after it.
+//!   [`Mailbox::install_floor_within`] also bounds the global resume index and supports
+//!   cancellation until marshal starts storing the floor.
 //! - `history_wait_seconds` measures time spent waiting for the current missing record.
 //!   A peer reporting it pruned leaves the fetch live. Repeated replies can all come from
 //!   one peer, so only the application decides when to supply a floor.
@@ -73,6 +75,7 @@ mod store;
 mod tests;
 #[cfg(feature = "fuzz")]
 pub(crate) use tests::{delivery, live};
+mod traits;
 mod types;
 mod verifier;
 mod wire;

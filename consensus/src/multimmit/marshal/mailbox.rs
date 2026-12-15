@@ -1,7 +1,7 @@
 //! The public mailbox.
 
 use super::{
-    input::{Lane, Message, Reply},
+    input::{Fence, Lane, Message, Reply},
     relay::Staged,
     store::blocks::Block,
     types::{Custody, Error, Floor, MarshalProgress, OutputIndex},
@@ -213,9 +213,34 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
     ///
     /// Fails with [`Error::Rejected`], leaving marshal unchanged, when the floor does not verify,
     /// is not newer than the installed one, or is behind the acknowledged output.
+    /// Dropping the future cancels the install until it starts storing the floor.
     pub async fn install_floor(&self, floor: Floor<S, H::Digest>) -> Result<(), Error> {
-        self.request(|reply| Message::Install { floor, reply })
-            .await
+        self.request(|reply| Message::Install {
+            floor,
+            fence: None,
+            reply,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Verifies and installs a newer floor whose global index is at most `at_most`.
+    ///
+    /// Marshal sends on `commit` after verifying the floor and obtaining its boundary blocks.
+    /// Closing the receiver before the send cancels the install. After the send, the install
+    /// runs to completion unless marshal stops. Returns the durable index after installation.
+    pub async fn install_floor_within(
+        &self,
+        floor: Floor<S, H::Digest>,
+        at_most: OutputIndex,
+        commit: oneshot::Sender<()>,
+    ) -> Result<OutputIndex, Error> {
+        self.request(|reply| Message::Install {
+            floor,
+            fence: Some(Fence { at_most, commit }),
+            reply,
+        })
+        .await
     }
 
     /// Drops what the newest floor at or below `below` (and at or below the acknowledged output)

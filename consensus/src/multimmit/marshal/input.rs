@@ -40,6 +40,14 @@ pub(crate) type CertificateReply<S, D> = Reply<Option<Arc<Lqc<S, D>>>>;
 /// The reply to a floor request.
 pub(crate) type FloorReply<S, D> = Reply<Option<(OutputIndex, Floor<S, D>)>>;
 
+/// Bounds a floor install and lets its caller cancel it until it commits.
+pub(crate) struct Fence {
+    /// The highest global index the floor may resume after.
+    pub(crate) at_most: OutputIndex,
+    /// Sent once before the install stores its proof or progress.
+    pub(crate) commit: oneshot::Sender<()>,
+}
+
 /// A public request.
 pub(crate) enum Message<H: Hasher, S: Scheme, B: Body<H>> {
     /// Hold a block durably in custody.
@@ -69,10 +77,11 @@ pub(crate) enum Message<H: Hasher, S: Scheme, B: Body<H>> {
         at: OutputIndex,
         reply: FloorReply<S, H::Digest>,
     },
-    /// Install a floor.
+    /// Install a floor within the optional fence and return its durable global index.
     Install {
         floor: Floor<S, H::Digest>,
-        reply: Reply<()>,
+        fence: Option<Fence>,
+        reply: Reply<OutputIndex>,
     },
     /// Drop what the newest floor at or below an output index makes obsolete.
     Prune {

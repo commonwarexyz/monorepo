@@ -112,7 +112,9 @@
 //!   evidence, and the mapping from the paper to the code.
 //! - [`marshal`]: ordering, block custody, and delivery.
 //! - [`scheme`]: the aggregate and threshold signatures behind votes and certificates.
+//! - [`checkpoint`]: certificates over execution checkpoints from the committee's nullification key.
 
+pub mod checkpoint;
 pub mod config;
 pub mod epoch;
 pub mod faults;

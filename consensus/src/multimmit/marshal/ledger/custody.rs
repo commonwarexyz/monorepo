@@ -4,7 +4,7 @@
 //! covering it is durable. A subscription resolves when the exact block is held durably; the
 //! broadcast buffer can supply it, but a subscription never starts a peer fetch.
 
-use super::{Error, Event, Ledger, PartKey, Probe};
+use super::{Error, Event, Ledger, PartKey, Probe, Want};
 use crate::{
     Reporter,
     multimmit::{
@@ -120,7 +120,11 @@ where
                 }
             }
             Message::FloorAt { at, reply } => self.floor_at(at, reply),
-            Message::Install { floor, reply } => self.install_floor(floor, reply),
+            Message::Install {
+                floor,
+                fence,
+                reply,
+            } => self.install_floor(floor, fence, reply),
             Message::Prune { below, reply } => self.prune(below, reply),
             Message::Progress { reply } => {
                 let _ = reply.send(Ok(self.progress()));
@@ -427,6 +431,16 @@ where
         if let Some(probe) = probe {
             let found = found.filter(|body| body.reference() == block);
             self.buffering.remove(&block);
+            if probe.want == Want::Floor {
+                self.cancel_floor_if_requested();
+                if !self
+                    .install
+                    .as_ref()
+                    .is_some_and(|install| install.wants(block))
+                {
+                    return;
+                }
+            }
             if self.blocks.index().admits(block) && !self.blocks.known(block) {
                 if let Some(body) =
                     found.filter(|body| body.encode_size() <= self.limits.max_block_bytes.get())
