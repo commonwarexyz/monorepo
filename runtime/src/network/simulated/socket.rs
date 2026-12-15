@@ -949,7 +949,7 @@ impl Fabric {
         };
         drop(inner);
 
-        // The clock can claim any callback the worker has not started.
+        // The executor can take any callback still in the batch.
         #[cfg(test)]
         tests::after_publish();
         let Some(id) = batch else {
@@ -958,9 +958,14 @@ impl Fabric {
             }
             return;
         };
+
+        // Taking a callback transfers it to the worker. Waiting for it to finish
+        // could deadlock a callback that needs simulated time to advance.
         let mut inner = self.inner.lock();
         while let Some(waker) = inner.notifying.get_mut(&id).and_then(Iterator::next) {
             drop(inner);
+            #[cfg(test)]
+            tests::after_claim();
             waker.wake();
             inner = self.inner.lock();
         }

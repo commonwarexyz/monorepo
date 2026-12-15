@@ -76,6 +76,11 @@
 pub mod storage;
 
 /// Controls and statistics for sockets in a multi-host simulation.
+///
+/// A worker that makes a socket ready queues a directly waiting task before the
+/// clock can skip ahead. A combinator such as `FuturesUnordered` uses its own
+/// waker. Once the worker claims that callback, simulated time can advance before
+/// the callback runs. Synchronize with the worker if the order matters.
 pub mod network {
     pub use crate::network::simulated::socket::{Behavior, Link, NetworkError, Oracle, Statistics};
 }
