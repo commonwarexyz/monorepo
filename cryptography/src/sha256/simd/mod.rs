@@ -154,6 +154,16 @@ fn supports_sha_ni_kernels() -> bool {
     }
 }
 
+/// Minimum active lanes for an available x16 kernel given CPU capabilities.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+const fn minimum_x16_batch_len_for(has_x16: bool, has_sha_ni: bool) -> Option<usize> {
+    if !has_x16 {
+        return None;
+    }
+    Some(if has_sha_ni { 7 } else { 2 })
+}
+
 /// Minimum active lanes for an available x16 kernel.
 ///
 /// Uses [ISA-L's shortage cutoffs]: keep up to six messages on SHA-NI, or one
@@ -167,7 +177,7 @@ pub(super) fn minimum_x16_batch_len() -> Option<usize> {
     if !supports_hash_x16() {
         return None;
     }
-    Some(if supports_sha_ni() { 7 } else { 2 })
+    minimum_x16_batch_len_for(true, supports_sha_ni())
 }
 
 /// Hash 16 equal-length contiguous messages with AVX-512 software SHA-256.
@@ -210,11 +220,11 @@ fn padded_len(len: usize) -> Option<usize> {
 }
 
 /// The layout in which [hash_strided] hashes `len`-byte messages with the
-/// AVX-512 kernel, or `None` when it hashes them one at a time.
+/// AVX-512 kernel for the given CPU capabilities.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-pub(super) fn strided_layout(len: usize) -> Option<StridedLayout> {
-    let min_width = minimum_x16_batch_len()?;
+fn strided_layout_for(len: usize, has_x16: bool, has_sha_ni: bool) -> Option<StridedLayout> {
+    let min_width = minimum_x16_batch_len_for(has_x16, has_sha_ni)?;
     let stride = padded_len(len)?;
     stride
         .checked_mul(X16_LANES)
@@ -222,6 +232,42 @@ pub(super) fn strided_layout(len: usize) -> Option<StridedLayout> {
     Some(StridedLayout::new(
         stride,
         NonZeroUsize::new(X16_LANES).expect("lane count is nonzero"),
+        NonZeroUsize::new(min_width).expect("minimum batch length is nonzero"),
+    ))
+}
+
+/// The layout in which [hash_strided] hashes `len`-byte messages with the
+/// AVX-512 kernel, or `None` when it hashes them one at a time.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn strided_layout(len: usize) -> Option<StridedLayout> {
+    if !supports_hash_x16() {
+        return None;
+    }
+    strided_layout_for(len, true, supports_sha_ni())
+}
+
+/// The [`strided_layout`] of `len`-byte messages when the alternative is
+/// hashing them in pairs, for the given CPU capabilities.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn strided_pair_layout_for(
+    len: usize,
+    has_x16: bool,
+    has_sha_ni: bool,
+    splits_512: bool,
+) -> Option<StridedLayout> {
+    let layout = strided_layout_for(len, has_x16, has_sha_ni)?;
+    if !has_sha_ni || (len != MMR_NODE_LEN && len != BMT_NODE_LEN) {
+        return Some(layout);
+    }
+    if splits_512 {
+        return None;
+    }
+    let min_width = (2 * layout.min_width.get()).min(layout.width.get());
+    Some(StridedLayout::new(
+        layout.stride,
+        layout.width,
         NonZeroUsize::new(min_width).expect("minimum batch length is nonzero"),
     ))
 }
@@ -237,19 +283,13 @@ pub(super) fn strided_layout(len: usize) -> Option<StridedLayout> {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 pub(super) fn strided_pair_layout(len: usize) -> Option<StridedLayout> {
-    let layout = strided_layout(len)?;
-    if !supports_sha_ni() || (len != MMR_NODE_LEN && len != BMT_NODE_LEN) {
-        return Some(layout);
-    }
-    if splits_512_bit_ops() {
+    if !supports_hash_x16() {
         return None;
     }
-    let min_width = (2 * layout.min_width.get()).min(layout.width.get());
-    Some(StridedLayout::new(
-        layout.stride,
-        layout.width,
-        NonZeroUsize::new(min_width).expect("minimum batch length is nonzero"),
-    ))
+    let has_sha_ni = supports_sha_ni();
+    let splits_512 =
+        has_sha_ni && (len == MMR_NODE_LEN || len == BMT_NODE_LEN) && splits_512_bit_ops();
+    strided_pair_layout_for(len, true, has_sha_ni, splits_512)
 }
 
 /// Return whether this is an AMD family 19h processor (Zen 3 and Zen 4). Those

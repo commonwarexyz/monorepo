@@ -579,7 +579,7 @@ commonware_macros::stability_scope!(BETA {
     }
 
     /// A grouping of equal-length messages that [`Hasher::hash_strided`] is efficient with, as
-    /// [`Hasher::strided_layout`] reports it.
+    /// [`Hasher::strided_layout`] and [`Hasher::strided_pair_layout`] report it.
     #[non_exhaustive]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct StridedLayout {
@@ -588,14 +588,14 @@ commonware_macros::stability_scope!(BETA {
         pub stride: usize,
         /// The number of messages per full group. Callers do best passing whole groups.
         pub width: NonZeroUsize,
-        /// The fewest messages for which [`Hasher::hash_strided`] uses its wide kernel rather than
-        /// falling back to per-message hashing. Always at most `width`.
+        /// The fewest messages for which the caller should prefer strided hashing over the
+        /// alternative considered by this layout. Always at most `width`.
         pub min_width: NonZeroUsize,
     }
 
     impl StridedLayout {
-        /// Create a layout for `width`-message groups of `stride`-byte slots, using the wide
-        /// kernel once at least `min_width` messages are available.
+        /// Create a layout for `width`-message groups of `stride`-byte slots, recommending strided
+        /// hashing once at least `min_width` messages are available.
         ///
         /// # Panics
         ///
