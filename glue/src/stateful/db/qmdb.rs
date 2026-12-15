@@ -68,12 +68,12 @@ pub trait Qmdb: sync::Database<Config: Send> + Sync {
     ) -> impl Future<Output = Result<(Self, Handle<()>), Error<Self::Family>>> + Send;
 
     /// Warm what a child of `batch` reads to raise the inactivity floor (see
-    /// [`ManagedDb::prefetch_floor`]). The default implementation reads nothing.
+    /// [`ManagedDb::prefetch_floor`]). The default implementation does not prefetch.
     fn prefetch_floor(
         &self,
         _batch: &Arc<Self::MerkleizedBatch>,
-    ) -> impl Future<Output = ()> + Send + 'static {
-        async {}
+    ) -> impl Future<Output = Option<usize>> + Send + 'static {
+        async { None }
     }
 }
 
@@ -220,7 +220,10 @@ impl<D: Qmdb> ManagedDb<D::Context> for D {
         sync::Database::prune_to_target(self, target).await
     }
 
-    fn prefetch_floor(&self, batch: &Merkleized<D>) -> impl Future<Output = ()> + Send + 'static {
+    fn prefetch_floor(
+        &self,
+        batch: &Merkleized<D>,
+    ) -> impl Future<Output = Option<usize>> + Send + 'static {
         Qmdb::prefetch_floor(self, &batch.inner)
     }
 

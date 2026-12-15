@@ -1942,7 +1942,7 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         &self,
         positions: &[u64],
         expectation: Expectation,
-    ) -> impl Future<Output = ()> + Send + 'static + use<E, A> {
+    ) -> impl Future<Output = usize> + Send + 'static + use<E, A> {
         let item_size = Inner::<E, A>::CHUNK_SIZE_U64;
         let mut warm = super::blobs::Warm::new(self.metrics.prefetch.clone(), expectation);
         let mut budget = super::blobs::Budget::new(expectation);
@@ -2207,14 +2207,14 @@ impl<'a, E: Context, A: CodecFixedShared> super::Contiguous for Reader<'a, E, A>
     fn prefetch(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<'a, E, A> {
+    ) -> impl Future<Output = usize> + Send + 'static + use<'a, E, A> {
         self.prefetch_as(positions, Expectation::Soon)
     }
 
     fn prefetch_once(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<'a, E, A> {
+    ) -> impl Future<Output = usize> + Send + 'static + use<'a, E, A> {
         self.prefetch_as(positions, Expectation::Once)
     }
 
@@ -2296,14 +2296,17 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Journal<E, A> {
         self.0.reader().probe_items(positions)
     }
 
-    fn prefetch(&self, positions: &[u64]) -> impl Future<Output = ()> + Send + 'static + use<E, A> {
+    fn prefetch(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = usize> + Send + 'static + use<E, A> {
         self.0.reader().prefetch_as(positions, Expectation::Soon)
     }
 
     fn prefetch_once(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<E, A> {
+    ) -> impl Future<Output = usize> + Send + 'static + use<E, A> {
         self.0.reader().prefetch_as(positions, Expectation::Once)
     }
 
@@ -2654,17 +2657,18 @@ mod tests {
             let cold = journal.try_read_many_sync(&positions);
             assert!(cold[..6].iter().all(Option::is_none));
             let prefetched = || counter(&context.encode(), "prefetched_pages");
-            journal.prefetch(&[0, 3, 9, 10, 19, 21, 24, 30]).await;
+            let read = journal.prefetch(&[0, 3, 9, 10, 19, 21, 24, 30]).await;
             let served = journal.try_read_many_sync(&positions);
             for (&pos, item) in positions.iter().zip(&served) {
                 assert_eq!(*item, Some(test_digest(pos)), "pos={pos}");
             }
 
-            // Prefetch reads are counted, and a prefetch of cached items reads nothing.
-            let read = prefetched();
+            // Prefetch reads are counted and reported, and a prefetch of cached items reads
+            // nothing.
             assert!(read > 0);
-            journal.prefetch(&positions).await;
-            assert_eq!(prefetched(), read);
+            assert_eq!(prefetched(), read as u64);
+            assert_eq!(journal.prefetch(&positions).await, 0);
+            assert_eq!(prefetched(), read as u64);
 
             // A prefetch outlives a prune that removes the blob it reads.
             cache.clear();

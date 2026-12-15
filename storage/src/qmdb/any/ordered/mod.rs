@@ -205,7 +205,7 @@ where
         &self,
         writes: &[W],
         deletes: &[D],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, K, V, C, I, H, N, S, W, D> {
+    ) -> impl Future<Output = usize> + Send + 'static + use<F, E, K, V, C, I, H, N, S, W, D> {
         let creates = writes
             .iter()
             .map(Borrow::borrow)
@@ -2027,14 +2027,14 @@ mod test {
         fn prefetch(
             &self,
             positions: &[u64],
-        ) -> impl Future<Output = ()> + Send + 'static + use<C> {
+        ) -> impl Future<Output = usize> + Send + 'static + use<C> {
             self.inner.prefetch(positions)
         }
 
         fn prefetch_once(
             &self,
             positions: &[u64],
-        ) -> impl Future<Output = ()> + Send + 'static + use<C> {
+        ) -> impl Future<Output = usize> + Send + 'static + use<C> {
             self.inner.prefetch_once(positions)
         }
 

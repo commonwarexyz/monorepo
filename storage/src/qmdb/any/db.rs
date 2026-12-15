@@ -396,7 +396,8 @@ where
     }
 
     /// Return a future that reads the storage holding the applied operations of `keys` into
-    /// the page cache, so later reads of those keys can avoid storage I/O.
+    /// the page cache, so later reads of those keys can avoid storage I/O, and resolves to the
+    /// number of pages it read from storage.
     ///
     /// The keys are looked up in the index before this returns, and every operation the index
     /// holds for a key's translated key is read. Keys absent from the index are skipped, but an
@@ -425,7 +426,7 @@ where
     pub fn prefetch<Q: Borrow<U::Key>>(
         &self,
         keys: &[Q],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S, Q> {
+    ) -> impl Future<Output = usize> + Send + 'static + use<F, E, C, I, H, U, N, S, Q> {
         let mut positions = Vec::with_capacity(keys.len());
         self.index
             .get_many(keys.iter().map(Borrow::borrow), |_, &loc| {
@@ -456,7 +457,7 @@ where
         &self,
         floor: Location<F>,
         candidates: usize,
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S> {
+    ) -> impl Future<Output = usize> + Send + 'static + use<F, E, C, I, H, U, N, S> {
         let candidates = candidates.min(self.active_keys);
         let mut positions = Vec::with_capacity(candidates);
         fill_from(

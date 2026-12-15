@@ -171,7 +171,10 @@ where
         Self::get_many(self, keys).await
     }
 
-    fn prefetch<Q: Borrow<U::Key>>(&self, keys: &[Q]) -> impl Future<Output = ()> + Send + 'static {
+    fn prefetch<Q: Borrow<U::Key>>(
+        &self,
+        keys: &[Q],
+    ) -> impl Future<Output = usize> + Send + 'static {
         Self::prefetch(self, keys)
     }
 
@@ -179,7 +182,7 @@ where
         &self,
         floor: Location<F>,
         candidates: usize,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> impl Future<Output = usize> + Send + 'static {
         Self::prefetch_floor(self, floor, candidates)
     }
 

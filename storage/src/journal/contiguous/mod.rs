@@ -241,9 +241,10 @@ pub trait Contiguous: Send + Sync {
     fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<Self::Item>>;
 
     /// Return a future that reads the storage backing `positions` (strictly increasing) into
-    /// the page cache, so later reads of them can avoid storage I/O.
+    /// the page cache, so later reads of them can avoid storage I/O, and resolves to the number
+    /// of pages it read from storage.
     ///
-    /// The default implementation does nothing.
+    /// The default implementation does nothing and reads no page.
     ///
     /// The future does not borrow the journal, so it can run alongside any journal operation, and
     /// it can be dropped at any point. Prefetching is best effort. Positions outside `bounds()`
@@ -252,8 +253,8 @@ pub trait Contiguous: Send + Sync {
     fn prefetch(
         &self,
         _positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<Self> {
-        std::future::ready(())
+    ) -> impl Future<Output = usize> + Send + 'static + use<Self> {
+        std::future::ready(0)
     }
 
     /// Like [Self::prefetch], for positions the caller expects to read once, such as a scan that
@@ -265,7 +266,7 @@ pub trait Contiguous: Send + Sync {
     fn prefetch_once(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<Self> {
+    ) -> impl Future<Output = usize> + Send + 'static + use<Self> {
         self.prefetch(positions)
     }
 
@@ -277,7 +278,7 @@ pub trait Contiguous: Send + Sync {
     fn prefetch_dense(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<Self> {
+    ) -> impl Future<Output = usize> + Send + 'static + use<Self> {
         self.prefetch_once(positions)
     }
 

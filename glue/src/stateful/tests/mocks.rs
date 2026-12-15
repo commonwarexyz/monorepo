@@ -232,13 +232,14 @@ impl<E: Send> ManagedDb<E> for TestDb {
     fn prefetch_floor(
         &self,
         _batch: &Self::Merkleized,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> impl Future<Output = Option<usize>> + Send + 'static {
         let control = self.control.clone();
         async move {
             if let Some(control) = control {
                 control.prefetched.fetch_add(1, Ordering::Relaxed);
                 control.progress.wake();
             }
+            Some(0)
         }
     }
 }
