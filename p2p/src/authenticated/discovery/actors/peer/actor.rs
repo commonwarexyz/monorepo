@@ -303,7 +303,7 @@ where
                         // (we send BitVec right after our greeting, and they may respond with Peers
                         // or NamedPeers).
                         types::Payload::BitVec(bit_vec) => {
-                            // Drop every BitVec message after the first that is over quota
+                            // Drop a BitVec message that is over quota
                             if !bit_vec_throttle.try_receive(first_bit_vec_received) {
                                 continue;
                             }
@@ -313,8 +313,8 @@ where
                             tracker.bit_vec(peer.clone(), id, bit_vec);
                         }
                         types::Payload::Peers(peers) => {
-                            // Drop every Peers or NamedPeers message after the first that is over
-                            // quota, before its records are verified
+                            // Drop a message that is over the quota that Peers and NamedPeers
+                            // share, before its records are verified
                             if !peers_throttle.try_receive(first_peers_received) {
                                 continue;
                             }
@@ -329,8 +329,8 @@ where
                             tracker.keyed(peers);
                         }
                         types::Payload::NamedPeers(peers) => {
-                            // Drop every Peers or NamedPeers message after the first that is over
-                            // quota, before its records are verified
+                            // Drop a message that is over the quota that Peers and NamedPeers
+                            // share, before its records are verified
                             if !peers_throttle.try_receive_as(
                                 &received_named_peers,
                                 &limited_named_peers,

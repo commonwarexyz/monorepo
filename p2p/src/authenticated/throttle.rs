@@ -35,7 +35,8 @@ impl<E: Clock> Throttle<E> {
     }
 
     /// Records a received message and returns whether it is admitted. If `limit` is set, the
-    /// message is admitted only if the rate limiter has a cell for it.
+    /// message is admitted only if the rate limiter has a cell for it, and a rejected message is
+    /// counted as rate limited.
     pub(crate) fn try_receive(&mut self, limit: bool) -> bool {
         admit(&mut self.limiter, &self.received, &self.limited, limit)
     }
