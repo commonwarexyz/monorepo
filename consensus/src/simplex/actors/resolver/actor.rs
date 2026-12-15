@@ -1358,9 +1358,11 @@ mod tests {
             let (requester_voter_sender, mut requester_voter_receiver) =
                 mailbox::new(context.child("requester_voter"), NZUsize!(8));
 
-            // Use the network control as the blocker so the requester's fetches skip
-            // peers blocked on the network.
+            // The resolver can retry an unlinked peer. Make the notarization
+            // holder the only eligible responder for the first fetch.
             let mut requester_control = oracle.control(participants[0].clone());
+            commonware_p2p::block!(requester_control, participants[2].clone(), "unavailable");
+            commonware_p2p::block!(requester_control, participants[3].clone(), "unavailable");
             let (requester, mut requester_mailbox) = Actor::<_, _, _, Sha256Digest, _>::new(
                 context.child("requester"),
                 Config {
@@ -1458,10 +1460,8 @@ mod tests {
                 } if fetched == &notarization
             ));
 
-            // Block the other peers and link the nullification holder so retries reach
-            // only that peer.
+            // Switch to the nullification holder once both directions are linked.
             commonware_p2p::block!(requester_control, participants[1].clone(), "unavailable");
-            commonware_p2p::block!(requester_control, participants[3].clone(), "unavailable");
             oracle
                 .add_link(
                     participants[0].clone(),
@@ -1472,6 +1472,10 @@ mod tests {
                 .unwrap();
             oracle
                 .add_link(participants[2].clone(), participants[0].clone(), link)
+                .await
+                .unwrap();
+            oracle
+                .unblock(participants[0].clone(), participants[2].clone())
                 .await
                 .unwrap();
             context.sleep(Duration::from_millis(10)).await;
