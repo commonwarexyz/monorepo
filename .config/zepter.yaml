@@ -1,7 +1,6 @@
 version:
   format: 1
-  # Minimum zepter version that is expected to work. This is just for printing a nice error
-  # message when someone tries to use an older version.
+  # Minimum zepter version that is expected to work. Zepter rejects older versions by default.
   binary: 1.80.0
 
 # The examples in the following comments assume crate `A` to have a dependency on crate `B`.
@@ -11,10 +10,8 @@ workflows:
         "lint",
         # Check that `A` activates the features of `B`.
         "propagate-feature",
-        # These are the features to check:
         "--features=std,arbitrary,mocks",
-        # Do not try to add a new section into `[features]` of `A` only because `B` exposes that feature.
-        # There are edge-cases where this is still needed, but we can add them manually.
+        # Skip a feature if crate `A` does not define it; add edge-case features manually.
         "--left-side-feature-missing=ignore",
         # Ignore the case that `A` is outside of the workspace. Otherwise it will report errors in external dependencies
         # that we have no influence on.
@@ -33,11 +30,10 @@ workflows:
     # Running `zepter` with no subcommand will check & fix.
     - [$check.0, "--fix"]
 
-# Will be displayed when any workflow fails:
 help:
   text: |
     Feature propagation failed. Check the errors above.
 
-    Install zepter (`cargo install zepter --locked`) and run `just fix-features` from the workspace root to fix feature propagation and formatting.
+    Install zepter (`cargo install zepter --locked`) if needed, then run `just fix-features` from the workspace root to fix feature propagation and formatting.
   links:
     - "https://github.com/ggwpez/zepter"

@@ -4,7 +4,7 @@
 
 The following docs outline how to run the `cargo-fuzz` fuzzer setup in the `codec` crate, but apply to all crates where fuzzing is enabled.
 
-To run the fuzzer, [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) is needed (e.g. `cargo install cargo-fuzz`).
+Install [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) with `cargo install cargo-fuzz`.
 
 > [!NOTE]
 > To run every fuzz target in a directory for `<max_time>` seconds each, use the [`justfile`](./justfile):
@@ -14,7 +14,7 @@ To run the fuzzer, [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) is ne
 > `cargo fuzz` sets `RUSTFLAGS` itself, so Cargo drops the repository's stability flag.
 > Before you run `cargo fuzz` directly, add `--cfg commonware_stability_WIP` to `RUSTFLAGS`. `just fuzz` sets it automatically.
 
-A fuzz target can then be run with:
+Run the `roundtrip` target from `codec/fuzz`:
 
 ```bash
 # Run with the default corpus (cargo-fuzz creates it if missing)
@@ -39,7 +39,7 @@ $ export PATH="$(rustc +nightly --print target-libdir)/../bin:$PATH"
 ```
 
 > [!NOTE]
-> `llvm-tools-preview` installs LLVM utilities in the nightly toolchain's `lib/rustlib/<ARCH>/bin` directory with versions matching that toolchain.
+> `llvm-tools-preview` installs LLVM utilities in the nightly toolchain's `lib/rustlib/<host>/bin` directory with versions matching that toolchain.
 > If you use `llvm-*` binaries from outside rustup, verify that `--version` on each tool matches the LLVM version reported by `rustc +nightly -vV`.
 
 Run the fuzzer first so `corpus/roundtrip/` contains inputs, then generate coverage reports:
