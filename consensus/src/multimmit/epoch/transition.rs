@@ -690,7 +690,7 @@ impl<D: Digest> Protocol<D> {
     ) -> Result<Self, Error> {
         let first = candidates.first().ok_or(Error::Missing)?;
         if !matches!(self.state, EpochState::Root)
-            || candidates.len() > self.codec_config().participants()
+            || candidates.len() > self.codec_config().candidate_limit()
             || sources.len() != self.codec_config().chains()
             || first.epoch.get().checked_add(1) != Some(self.epoch().get())
         {
@@ -737,7 +737,7 @@ impl<D: Digest> Protocol<D> {
             EpochState::Opening(opening) => opening,
             EpochState::Root | EpochState::Adopted(_) => return Err(Error::Configuration),
         };
-        if candidates.len() > self.codec_config().participants() {
+        if candidates.len() > self.codec_config().candidate_limit() {
             return Err(Error::Configuration);
         }
         let first = prior.prepared[&prior.preferred].0.clone();
@@ -758,7 +758,7 @@ impl<D: Digest> Protocol<D> {
                 }
                 continue;
             }
-            if opening.prepared.len() >= self.codec_config().participants()
+            if opening.prepared.len() >= self.codec_config().candidate_limit()
                 || candidate.epoch != first.epoch
                 || candidate.checkpoint != first.checkpoint
                 || candidate.predecessor != first.predecessor

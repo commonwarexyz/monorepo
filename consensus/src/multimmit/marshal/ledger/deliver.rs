@@ -6,7 +6,7 @@
 
 use super::{Error, Event, Ledger, Probe, Want, failed, order::Slot};
 use crate::{
-    Reporter,
+    Reporter, Viewable as _,
     multimmit::{
         marshal::{
             input::Delivered,
@@ -442,12 +442,16 @@ where
                 record,
                 verdict,
             } => {
-                let Some(after) =
-                    after.filter(|after| self.proof_after == Some(*after) && !self.verifying_proof)
-                else {
+                if !self.asked.in_flight(&Key::Proofs { after }) {
                     let _ = verdict.send(Outcome::Ignored);
                     return Ok(());
-                };
+                }
+                // A peer still running the epoch may have no close yet.
+                // Reject an earlier view before it takes the verification slot.
+                if self.verifying_proof || (after.is_none() && !self.codec.closing(lqc.view())) {
+                    let _ = verdict.send(Outcome::Unresolved);
+                    return Ok(());
+                }
                 self.verifying_proof = true;
                 self.verify(
                     super::Verify::Proof {

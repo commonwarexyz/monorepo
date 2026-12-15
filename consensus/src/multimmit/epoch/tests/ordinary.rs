@@ -1,5 +1,13 @@
 use super::*;
-use crate::multimmit::machine::{Change, Cursor, DurableEffect, EffectId, SignRequest};
+use crate::multimmit::{
+    machine::{Change, Cursor, DurableEffect, EffectId, SignRequest},
+    mocks::MockBody,
+};
+use commonware_codec::{DecodeExt as _, RangeCfg};
+use commonware_cryptography::{Digestible as _, Signer as _, ed25519};
+use commonware_p2p::{Receiver as _, Recipients, Sender as _};
+use commonware_runtime::Spawner as _;
+use commonware_utils::sync::AsyncMutex;
 
 #[test]
 fn carried_header_preserves_identity_and_rejects_foreign_availability() {
@@ -113,6 +121,7 @@ async fn seal_isolated_epoch(
         old.block(Plane::Data, 0, i);
     }
     old.await_ready(&old.all_nodes()).await;
+    old.app(0).log().lock().body = Some(|_| MockBody(42).digest());
     old.produce_once();
     old.wait_produced(&[0], 1, Duration::from_secs(5)).await;
     let before = old.journal_sections(0).await;
@@ -200,18 +209,29 @@ fn isolated_ordinary_producer_resumes_its_sealed_tail() {
             .ordinary(original.clone(), &mut test_rng(), &Sequential)
             .unwrap();
 
-        let mut next = Committee::<Next>::builder(9, 6)
+        let mut next = Committee::<Next>::builder(9, 7)
             .producers(vec![Participant::new(0)])
             .limits(PathLimits::new(0, 0))
             .build();
+        // Add one validator that never participated in the source epoch.
         next.network_keys = c.network_keys;
-        next.identities = c.identities;
+        let newcomer = (1000..)
+            .map(ed25519::PrivateKey::from_seed)
+            .find(|key| key.public_key() > c.identities[5])
+            .unwrap();
+        next.network_keys.push(newcomer);
+        next.identities = next
+            .network_keys
+            .iter()
+            .map(|key| key.public_key())
+            .collect();
         let opening = next
             .config
             .clone()
             .open_successor(
                 &[Some(ChainId::new(0))],
-                PriorParticipation::ImmediatePredecessor,
+                PriorParticipation::with_returning(7, Epoch::new(8), [(Participant::new(6), None)])
+                    .unwrap(),
                 &[ending],
                 |_| true,
             )
@@ -257,39 +277,76 @@ fn isolated_ordinary_producer_resumes_its_sealed_tail() {
                 .is_err()
         );
         let new_context = context.child("new");
-        let mut new = Cluster::from_committee(&new_context, ClusterOptions::new(9, 6), next).await;
+        let mut new = Cluster::from_committee(&new_context, ClusterOptions::new(9, 7), next).await;
         let events = RecordingReporter::default();
-        // Transfer the original signed envelope with the application body.
-        // Every new validator checks it under the source epoch's keys.
         let archive = Arc::new(index);
-        for (i, seal) in seals.into_iter().enumerate() {
+        let producer = new.identity(0);
+        let (mut sender, mut requests) = new.tap(0, 10).await;
+        let envelope = original.clone();
+        let expected = header.digest::<Sha256>();
+        let server = context.child("original").spawn(move |_| async move {
+            while let Ok((peer, request)) = requests.recv().await {
+                assert_eq!(D::decode(request).unwrap(), expected);
+                let reply = (MockBody(42), envelope.clone()).encode();
+                sender.send(Recipients::One(peer), reply, false);
+            }
+        });
+        for (i, seal) in seals.into_iter().map(Some).chain([None]).enumerate() {
             assert_eq!(new.reserve_slot(""), i);
-            let old = original.clone();
             let archive = Arc::clone(&archive);
+            let local = seal
+                .as_ref()
+                .and_then(|s| s.signed_blocks().next())
+                .cloned();
+            let channel = if local.is_none() {
+                Some(Arc::new(AsyncMutex::new(new.tap(i, 10).await)))
+            } else {
+                None
+            };
+            let producer = producer.clone();
             new.app(i).log().lock().validate = Some(Arc::new(move |ctx, payload| {
-                archive
-                    .verify_carried(
-                        &ctx.header(payload),
-                        old.clone(),
-                        &mut test_rng(),
-                        &Sequential,
-                    )
-                    .is_ok()
+                let archive = Arc::clone(&archive);
+                let channel = channel.clone();
+                let producer = producer.clone();
+                let local = local.clone();
+                Box::pin(async move {
+                    let header = ctx.header(payload);
+                    let (body, envelope) = if let Some(original) = local {
+                        (MockBody(42), original)
+                    } else {
+                        let mut channel = channel.as_ref().unwrap().lock().await;
+                        channel.0.send(
+                            Recipients::One(producer.clone()),
+                            header.digest::<Sha256>().encode(),
+                            false,
+                        );
+                        let (peer, reply) = channel.1.recv().await.unwrap();
+                        assert_eq!(peer, producer);
+                        <(MockBody, Bytes)>::decode_cfg(reply, &((), RangeCfg::from(1..=4096)))
+                            .unwrap()
+                    };
+                    body.digest() == payload
+                        && archive
+                            .verify_carried(&header, envelope, &mut test_rng(), &Sequential)
+                            .is_ok()
+                })
             }));
-            new.launch(LaunchSpec::new(i).transfer(seal).reporter(events.clone()))
-                .await;
+            let mut spec = LaunchSpec::new(i).reporter(events.clone());
+            if let Some(seal) = seal {
+                spec = spec.transfer(seal);
+            }
+            new.launch(spec).await;
             if i == 0 {
-                // Reopen with only the successor's keys and partition before
-                // any other validator can certify the transferred block.
                 new.await_ready(&[i]).await;
                 new.crash(i).await;
-                new.launch(LaunchSpec::new(i).reporter(events.clone()))
-                    .await;
             }
         }
+        new.launch(LaunchSpec::new(0).reporter(events.clone()))
+            .await;
         new.await_ready(&new.all_nodes()).await;
         new.wait_finalized_all(1, Duration::from_secs(15)).await;
-        for i in 0..6 {
+        server.abort();
+        for i in 0..7 {
             assert!(
                 new.app(i)
                     .log()
@@ -412,16 +469,39 @@ fn a_rejoining_voter_keeps_its_ordinary_lock_across_an_absence() {
         let seal = seal_for(
             context.child("seal"),
             authority::seal_config(prefix, &old.config, &old.verifier),
-            &close_empty_ordinary(&old),
+            None,
             Participant::new(6),
         )
         .await
         .unwrap();
-        assert!(last.config.transfer_for(name).is_err());
+        // Only the application-authenticated checkpoint and local signing partition
+        // are available. There is no need to fetch epoch 8's close or log.
+        let checkpoint = Checkpoint::from_active(&last.config, &last.verifier).unwrap();
+        let resumed = Protocol::resume(last.config.parameters().clone(), checkpoint).unwrap();
+        assert!(resumed.transfer_for(name).is_err());
+        let retry = seal_for(
+            context.child("retry"),
+            authority::seal_config(prefix, &old.config, &old.verifier),
+            None,
+            Participant::new(6),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seal, retry);
+        assert!(matches!(
+            seal_for(
+                context.child("switch_mode"),
+                authority::seal_config(prefix, &old.config, &old.verifier),
+                Some(&close_empty_ordinary(&old)),
+                Participant::new(6),
+            )
+            .await,
+            Err(crate::multimmit::OpenError::InvalidArtifact)
+        ));
         let mut wrong = seal.clone();
         wrong.transfer.epoch = middle.config.epoch();
         assert!(last.config.clone().import(&wrong).is_err());
-        let locked = last.config.import(&seal).unwrap();
+        let locked = resumed.import(&seal).unwrap();
         assert!(locked.transfer_for(name).unwrap().is_some());
         let profile = Profile::new::<Old>(
             locked,
@@ -468,7 +548,7 @@ fn an_offline_signer_can_seal_once_even_without_a_journal_entry() {
                         max_choices: NZUsize!(4),
                         max_bytes: NZUsize!(65536),
                     },
-                    &ending,
+                    Some(&ending),
                     Participant::new(5),
                 )
             };
