@@ -444,6 +444,19 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
     let a: [u16; 8] = u.arbitrary()?;
     let b: [u16; 8] = u.arbitrary()?;
 
+    // Both halves accumulate into the same four lanes.
+    let acc: [u32; 4] = u.arbitrary()?;
+    let (na, nb) = (n.u16_load(&a), n.u16_load(&b));
+    let (ea, eb) = (e.u16_load(&a), e.u16_load(&b));
+    assert_eq!(
+        words(n, n.u16_widen_madd_lo(n.u32_load(&acc), na, nb)),
+        words(e, e.u16_widen_madd_lo(e.u32_load(&acc), ea, eb))
+    );
+    assert_eq!(
+        words(n, n.u16_widen_madd_hi(n.u32_load(&acc), na, nb)),
+        words(e, e.u16_widen_madd_hi(e.u32_load(&acc), ea, eb))
+    );
+
     // One lane in four holds the saturating pair 0x8000 * 0x8000.
     let a: [u16; 8] = core::array::from_fn(|i| if b[i] & 3 == 0 { 0x8000 } else { a[i] });
     let b: [u16; 8] = core::array::from_fn(|i| if b[i] & 3 == 0 { 0x8000 } else { b[i] });
@@ -504,6 +517,17 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
     let a: [u32; 4] = u.arbitrary()?;
     let b: [u32; 4] = u.arbitrary()?;
     let c: [u32; 4] = u.arbitrary()?;
+    let (na, nb) = (n.u32_load(&a), n.u32_load(&b));
+    let (ea, eb) = (e.u32_load(&a), e.u32_load(&b));
+    assert_eq!(
+        longs(n, n.u32_widen_madd_lo(n.u64_load(&acc), na, nb)),
+        longs(e, e.u32_widen_madd_lo(e.u64_load(&acc), ea, eb))
+    );
+    assert_eq!(
+        longs(n, n.u32_widen_madd_hi(n.u64_load(&acc), na, nb)),
+        longs(e, e.u32_widen_madd_hi(e.u64_load(&acc), ea, eb))
+    );
+
     let na = n.u32x4_load(&a);
     let nb = n.u32x4_load(&b);
     let nc = n.u32x4_load(&c);

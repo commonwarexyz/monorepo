@@ -21,37 +21,12 @@ use super::{
 };
 #[cfg(not(feature = "std"))]
 use alloc::vec;
-use commonware_simd::{Neon, Operation, Simd, X86V4C};
+use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Length in bytes of the whole blocks of SHAKE256 that hold the 576 or 640 bytes of an encoded
 /// mask polynomial.
 pub const MASK_BYTES: usize = 5 * SHAKE256;
-
-/// Byte indices that move the lanes of 32 bits whose bits are set in the index of the entry to
-/// the first lanes of a vector, in order, for the NEON path of [RejectUniform]. The other lanes
-/// become zero. A static, since the kernel indexes it at run time.
-static COMPACT: [[u8; 16]; 16] = {
-    let mut compact = [[16; 16]; 16];
-    let mut mask = 0;
-    while mask < 16 {
-        let mut kept = 0;
-        let mut lane = 0;
-        while lane < 4 {
-            if mask & (1 << lane) != 0 {
-                let mut byte = 0;
-                while byte < 4 {
-                    compact[mask][4 * kept + byte] = (4 * lane + byte) as u8;
-                    byte += 1;
-                }
-                kept += 1;
-            }
-            lane += 1;
-        }
-        mask += 1;
-    }
-    compact
-};
 
 /// Reads a 23-bit candidate from every three bytes of a block of SHAKE128 and writes the candidates
 /// below `q` to `coefficients`, until the block ends or `coefficients` is full. Returns how many
@@ -119,14 +94,10 @@ impl RejectUniform<'_> {
     /// [Self::WIDEN] for a load that starts four bytes before its candidates. NEON loads the last
     /// candidates of a block so, since the sixteen bytes after them end past the block.
     const WIDEN_LAST: [u8; 16] = [4, 5, 6, 16, 7, 8, 9, 16, 10, 11, 12, 16, 13, 14, 15, 16];
-}
 
-impl<S: Simd> Operation<S> for RejectUniform<'_> {
-    type Output = usize;
-
-    fn portable(self, _: S) -> usize {
-        let mut accepted = 0;
-        for bytes in self.block.as_chunks::<3>().0 {
+    /// Continues after a prefix of `accepted` candidates that were all below `q`.
+    fn scalar(self, mut accepted: usize) -> usize {
+        for bytes in &self.block.as_chunks::<3>().0[accepted..] {
             if accepted == self.coefficients.len() {
                 break;
             }
@@ -138,6 +109,14 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
             accepted += usize::from(candidate < Q);
         }
         accepted
+    }
+}
+
+impl<S: Simd> Operation<S> for RejectUniform<'_> {
+    type Output = usize;
+
+    fn portable(self, _: S) -> usize {
+        self.scalar(0)
     }
 
     /// Tests sixteen candidates at a time and packs the ones to keep with one instruction.
@@ -184,87 +163,44 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
         accepted
     }
 
-    /// Tests sixteen candidates at a time, in four vectors of four. One table lookup widens the
-    /// candidates of a vector to lanes, and another packs the lanes to keep, with indices from
-    /// [COMPACT].
+    /// Almost all 23-bit candidates are below `q`. Write whole vectors in order
+    /// and check their maximum once. Only the public matrix seed determines rejection.
     #[inline(always)]
     fn neon(self, simd: S) -> usize
     where
         S: Neon,
     {
         const { assert!(S::U32_LANES == 4) };
+
+        // Each 16-byte load supplies twelve candidate bytes. Back up the final
+        // load so it ends at the block boundary.
         let widen = simd.u8_load(&Self::WIDEN);
-        let mut accepted = 0;
-        for first in (0..Self::NEON_VECTORS - 2).step_by(4) {
-            if accepted == self.coefficients.len() {
-                return accepted;
-            }
-
-            // Gather the top byte of each difference, in the order of the candidates, so that bit
-            // `i` of the mask marks candidate `i` to keep.
-            let [(c0, k0), (c1, k1), (c2, k2), (c3, k3)] = core::array::from_fn(|vector| {
-                let bytes = &self.block[12 * (first + vector)..];
-                neon_candidates(simd, bytes, widen)
-            });
-            let top = simd.u8_unzip_odd(simd.u8_unzip_odd(k0, k1), simd.u8_unzip_odd(k2, k3));
-            let bits = simd.u8_movemask(top) as usize;
-            for (vector, candidates) in [c0, c1, c2, c3].into_iter().enumerate() {
-                let lanes = (bits >> (4 * vector)) & 15;
-                accepted += neon_keep(simd, candidates, lanes, &mut self.coefficients[accepted..]);
-            }
+        let count = self.coefficients.len().min(SHAKE128 / 3);
+        let (vectors, _) = self.coefficients[..count].as_chunks_mut::<4>();
+        let mut maximum = simd.u32_splat(0);
+        for (i, output) in vectors.iter_mut().enumerate() {
+            let (input, indices) = if i == Self::NEON_VECTORS - 1 {
+                (
+                    &self.block[SHAKE128 - 16..],
+                    simd.u8_load(&Self::WIDEN_LAST),
+                )
+            } else {
+                (&self.block[i * 12..], widen)
+            };
+            let bytes = simd.u8_table(simd.u8_load(input));
+            let words = simd.u8_as_u32(simd.u8_table_lookup(bytes, indices));
+            let candidates = simd.u32_and(words, simd.u32_splat(0x7f_ffff));
+            maximum = simd.u32_max(maximum, candidates);
+            simd.u32_store(candidates, output);
         }
 
-        // The last two vectors. The sixteen bytes after the last candidates end past the block, so
-        // the last vector loads the last sixteen bytes of the block instead.
-        if accepted == self.coefficients.len() {
-            return accepted;
-        }
-        let (c0, k0) = neon_candidates(simd, &self.block[SHAKE128 - 24..], widen);
-        let (c1, k1) = neon_candidates(
-            simd,
-            &self.block[SHAKE128 - 16..],
-            simd.u8_load(&Self::WIDEN_LAST),
-        );
-        let bits = simd.u8_movemask(simd.u8_unzip_odd(simd.u8_unzip_odd(k0, k1), k0)) as usize;
-        for (candidates, lanes) in [(c0, bits & 15), (c1, (bits >> 4) & 15)] {
-            accepted += neon_keep(simd, candidates, lanes, &mut self.coefficients[accepted..]);
-        }
-        accepted
+        // A rejection leaves a gap. Repack from the start in that case, or
+        // continue with the last few candidates if the whole prefix was valid.
+        let difference = simd.u32_sub(simd.u32_splat(Q - 1), maximum);
+        let rejected = simd.u8_any(simd.u32_as_u8(simd.u32_shr::<31>(difference)));
+        let accepted = if rejected { 0 } else { vectors.len() * 4 };
+        self.scalar(accepted)
     }
-}
-
-/// Returns the four candidates of the bytes of `bytes` that `widen` selects, in lanes of 32 bits,
-/// and the bytes of each candidate minus `q`. The top byte of the difference has its top bit set
-/// if the candidate is below `q`.
-#[inline(always)]
-fn neon_candidates<S: Neon>(simd: S, bytes: &[u8], widen: S::U8) -> (S::U32, S::U8) {
-    // Clear bit 23, which is not part of a candidate.
-    let bytes = simd.u8_table(simd.u8_load(bytes));
-    let words = simd.u8_as_u32(simd.u8_table_lookup(bytes, widen));
-    let candidates = simd.u32_and(words, simd.u32_splat(0x7f_ffff));
-    let below = simd.u32_sub(candidates, simd.u32_splat(Q));
-    (candidates, simd.u32_as_u8(below))
-}
-
-/// Writes the lanes of `candidates` whose bits are set in `lanes` to `coefficients`, in order, or
-/// as many as fit, and returns how many it wrote. It may overwrite coefficients after them.
-#[inline(always)]
-fn neon_keep<S: Neon>(
-    simd: S,
-    candidates: S::U32,
-    lanes: usize,
-    coefficients: &mut [u32],
-) -> usize {
-    let kept = simd.u8_table_lookup(
-        simd.u8_table(simd.u32_as_u8(candidates)),
-        simd.u8_load(&COMPACT[lanes]),
-    );
-    write(
-        simd,
-        simd.u8_as_u32(kept),
-        lanes.count_ones() as usize,
-        coefficients,
-    )
 }
 
 /// Writes the first `count` lanes of `kept` to `coefficients`, or as many as fit, and returns how
@@ -284,35 +220,42 @@ fn write<S: Simd>(simd: S, kept: S::U32, count: usize, coefficients: &mut [u32])
     }
 }
 
-/// Reads a candidate from every half byte of `bytes`. Each candidate that it keeps encodes a number
-/// between `-eta` and `eta`, and the function writes the residue of that number to `coefficients`,
-/// until the bytes end or `coefficients` is full. Returns how many residues it wrote (the loop of
-/// FIPS 204, Algorithm 31).
-///
-/// The function may overwrite the coefficient after the ones it wrote. Its time depends on how many
-/// half bytes it rejects, and not on the numbers it keeps.
+/// Keeps the half bytes below the rejection limit of FIPS 204, Algorithm 31.
+/// Returns the number kept. A rejected candidate can overwrite the next free
+/// slot. Only rejection affects the write positions and stopping point.
 fn reject_bounded<P: Parameters>(bytes: &[u8], coefficients: &mut [u32]) -> usize {
+    let limit = if P::ETA == 2 { 15 } else { 9 };
     let mut accepted = 0;
     for byte in bytes {
         for half_byte in [u32::from(byte & 15), u32::from(byte >> 4)] {
             if accepted == coefficients.len() {
                 return accepted;
             }
-
-            // A half byte below the limit encodes `eta` minus a number below `2 * eta + 1`
-            // (FIPS 204, Algorithm 15). The multiplication and the shift compute the quotient by
-            // five. A division could take time that depends on the half byte.
-            let (limit, number) = if P::ETA == 2 {
-                (15, half_byte - ((half_byte * 205) >> 10) * 5)
-            } else {
-                (9, half_byte)
-            };
-            let signed = P::ETA.wrapping_sub(number);
-            coefficients[accepted] = signed.wrapping_add(Q & (signed >> 31).wrapping_neg());
+            coefficients[accepted] = half_byte;
             accepted += usize::from(half_byte < limit);
         }
     }
     accepted
+}
+
+/// Number of matrix streams that fill whole permutations without a public key to hash.
+struct MatrixWidth;
+
+impl<S: Simd> Operation<S> for MatrixWidth {
+    type Output = usize;
+
+    fn portable(self, _: S) -> usize {
+        STREAMS
+    }
+
+    fn arm_v9(self, _: S) -> usize
+    where
+        S: ArmV9,
+    {
+        // Each permutation advances two vector lanes and one scalar state.
+        let group = S::U64_LANES + 1;
+        STREAMS / group * group
+    }
 }
 
 /// A SHAKE256 computation, and the rest of its input, that absorbs its input in the permutations of
@@ -356,15 +299,29 @@ pub fn expand_a<S: Simd, const L: usize>(
     rows: &mut [[Poly; L]],
     mut alongside: Option<Alongside<'_, '_>>,
 ) {
-    let polys = rows.as_flattened_mut();
+    let mut pending = rows.as_flattened_mut();
     let mut blocks = [[0; SHAKE128]; STREAMS];
-    for (batch, polys) in polys.chunks_mut(STREAMS).enumerate() {
+    let width = simd.execute(MatrixWidth);
+    let mut offset = 0;
+    while !pending.is_empty() {
+        // The public key can fill a scalar slot on Armv9.
+        //
+        //   full key block left    (A A H) (A A A) (A A A)
+        //   matrix only            (A A A) (A A A)
+        let hashing = alongside
+            .as_ref()
+            .is_some_and(|(_, input)| input.len() >= SHAKE256);
+        let count = if hashing { STREAMS } else { width };
+        let (polys, rest) = pending.split_at_mut(count.min(pending.len()));
+        pending = rest;
+
         // The stream of the polynomial in row `r` and column `s` absorbs `s` and then `r`.
         let mut suffixes = [[0; 2]; STREAMS];
         for (stream, suffix) in suffixes.iter_mut().enumerate() {
-            let index = batch * STREAMS + stream;
+            let index = offset + stream;
             *suffix = [(index % L) as u8, (index / L) as u8];
         }
+        offset += polys.len();
         let batch = Batch::<SHAKE128>::new(rho, &suffixes[..polys.len()]);
         fill(
             simd,
@@ -410,6 +367,29 @@ pub fn expand_s<S: Simd, P: Parameters>(
             &mut None,
         );
     }
+
+    // Decode all accepted half bytes in a fixed pass (FIPS 204, Algorithm 15).
+    // For eta = 2, floor(205 * x / 1024) equals floor(x / 5) for 0 <= x < 15.
+    const { assert!(N.is_multiple_of(S::U32_LANES)) };
+    simd.execute(
+        #[inline(always)]
+        |simd: S| {
+            for poly in s1.iter_mut().chain(s2.iter_mut()) {
+                for lanes in poly.0.chunks_exact_mut(S::U32_LANES) {
+                    let x = simd.u32_load(lanes);
+                    let number = if P::ETA == 2 {
+                        let quotient = simd.u32_shr::<10>(simd.u32_mul(x, simd.u32_splat(205)));
+                        simd.u32_sub(x, simd.u32_mul(quotient, simd.u32_splat(5)))
+                    } else {
+                        x
+                    };
+                    let signed = simd.u32_sub(simd.u32_splat(P::ETA), number);
+                    let residue = simd.u32_min(signed, simd.u32_add(signed, simd.u32_splat(Q)));
+                    simd.u32_store(residue, lanes);
+                }
+            }
+        },
+    );
 }
 
 /// Expands `seed` and the counter `kappa` into the mask `y`, whose coefficients are residues of
@@ -799,6 +779,32 @@ pub mod fuzz {
                     expected,
                     "room {room}"
                 );
+            }
+        }
+
+        #[test]
+        fn reject_uniform_prefix_and_tail() {
+            // Place the only rejection in each lane in turn, then accept the whole block.
+            const COUNT: usize = SHAKE128 / 3;
+            for reject in 0..=COUNT {
+                let mut block = [0; SHAKE128];
+                let mut expected = Vec::new();
+                for (i, bytes) in block.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    let candidate = if i == reject { Q } else { Q - 1 - i as u32 };
+                    bytes.copy_from_slice(&candidate.to_le_bytes()[..3]);
+                    if i != reject {
+                        expected.push(candidate);
+                    }
+                }
+
+                // A short output can end within a vector, including just after a rejection.
+                for room in [3, 4, 31, 32, 33, COUNT - 1, COUNT] {
+                    assert_eq!(
+                        backends::run!(&Reject(block, room)),
+                        &expected[..room.min(expected.len())],
+                        "room {room}, rejection at {reject}"
+                    );
+                }
             }
         }
 

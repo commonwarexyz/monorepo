@@ -136,6 +136,10 @@ impl<const RATE: usize> Shake<RATE> {
     /// Starts a computation with no input. Only the two FIPS 202 rates are supported.
     pub const fn new() -> Self {
         const { assert!(RATE == SHAKE128 || RATE == SHAKE256) };
+        Self::empty()
+    }
+
+    const fn empty() -> Self {
         Self {
             state: [0; WORDS],
             absorbed: 0,
@@ -253,17 +257,55 @@ pub fn shake256(parts: &[&[u8]], output: &mut [u8]) {
     shake.finish().read(output);
 }
 
+/// Computes SHA3-256 or SHA3-512 over the concatenation of `parts` on the
+/// caller's SIMD backend. The output length selects the function.
+pub struct Sha3<'a, const N: usize> {
+    /// Input slices in message order.
+    pub parts: &'a [&'a [u8]],
+    /// Receives 32 bytes for SHA3-256 or 64 bytes for SHA3-512.
+    pub output: &'a mut [u8; N],
+}
+
+impl<const N: usize> Sha3<'_, N> {
+    #[inline(always)]
+    fn hash<S: Simd, const RATE: usize>(self, simd: S) {
+        // SHA-3 reserves twice the digest length as capacity (FIPS 202, Section 6.1).
+        const { assert!(RATE + 2 * N == 8 * WORDS) };
+        let mut state = Shake::<RATE>::empty();
+        for part in self.parts {
+            state.absorb(simd, part);
+        }
+
+        // The suffix 01 and the first padding bit occupy the three low bits.
+        state.pad(0x06).squeeze(simd, self.output);
+    }
+}
+
+impl<S: Simd> Operation<S> for Sha3<'_, 32> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        self.hash::<S, 136>(simd);
+    }
+}
+
+impl<S: Simd> Operation<S> for Sha3<'_, 64> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        self.hash::<S, 72>(simd);
+    }
+}
+
 /// Computes SHA3-256 over the concatenation of `parts`.
 pub fn sha3_256(parts: &[&[u8]]) -> [u8; 32] {
-    // SHA3-256 and SHAKE256 absorb the same number of bytes per block.
-    let mut state = Shake::<SHAKE256>::new();
-    for part in parts {
-        state.update(part);
-    }
-
-    // SHA3-256 appends the domain bits 01 and returns exactly 32 bytes.
     let mut output = [0; 32];
-    state.pad(0x06).read(&mut output);
+    dispatch(Sha3 {
+        parts,
+        output: &mut output,
+    });
     output
 }
 
@@ -276,7 +318,8 @@ mod tests {
     fn domain_padding_and_stream_boundaries() {
         let input = core::array::from_fn::<_, 337, _>(|i| i as u8);
         for len in [
-            0, 1, 7, 8, 9, 135, 136, 137, 167, 168, 169, 271, 272, 335, 336, 337,
+            0, 1, 7, 8, 9, 71, 72, 73, 135, 136, 137, 143, 144, 145, 167, 168, 169, 271, 272, 335,
+            336, 337,
         ] {
             // Leave an empty part between two possibly unaligned slices.
             let bytes = &input[..len];
@@ -284,6 +327,12 @@ mod tests {
             let parts: &[&[u8]] = &[left, &[], right];
             let expected: [u8; 32] = sha3::Sha3_256::digest(bytes).into();
             assert_eq!(sha3_256(parts), expected);
+            let mut digest = [0; 64];
+            dispatch(Sha3 {
+                parts,
+                output: &mut digest,
+            });
+            assert_eq!(digest[..], sha3::Sha3_512::digest(bytes)[..]);
 
             // Cross an output block boundary after a partial word.
             let mut reference = sha3::Shake128::default();

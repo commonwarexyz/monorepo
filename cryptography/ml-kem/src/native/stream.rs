@@ -3,19 +3,17 @@
 //! Most of the time of ML-KEM goes to Keccak, and many of its hashes do not depend on one
 //! another: the polynomials of the matrix and of the noise each expand from a seed and their own
 //! indices, and encapsulation hashes the key whose seed the matrix expands from. A [Stream] is one
-//! such computation, and [run] gives each stream one of the eight states of a [States], so that
-//! up to eight streams share every permutation. A stream that ends leaves its state to the next
-//! stream.
+//! such computation. [run] starts another stream whenever a state is free.
 //!
-//! On a backend whose vectors have fewer than eight lanes of 64 bits, a permutation costs one
-//! pass per vector of states in use. On Armv9, a pass permutes a vector of two states and a third
-//! state in 64-bit registers. [run] starts a stream in the first state that is free.
+//! On Armv9, each pass permutes two states in a vector and one in integer registers.
+//! Refilling these three slots together lets a long digest share more passes with
+//! short matrix streams. Other backends use all eight slots of [States].
 use super::{
-    keccak::{SHA3, SHA3_256, SHA3_512, SHAKE, SHAKE256, STATES, States},
+    keccak::{SHA3, SHA3_256, SHAKE, SHAKE256, STATES, States},
     poly::Poly,
     sample::{Matrix, Noise},
 };
-use commonware_simd::Simd;
+use commonware_simd::{ArmV9, Operation, Simd};
 
 /// A SHA-3 or SHAKE computation that hashes the concatenation of two byte strings and writes the
 /// first bytes of the output, at most a block of them.
@@ -81,12 +79,6 @@ impl<'a> Stream<'a> {
     /// `H` of FIPS 203).
     pub const fn sha3_256(first: &'a [u8], second: &'a [u8], output: &'a mut [u8; 32]) -> Self {
         Self::digest(SHA3_256, SHA3, [first, second], output)
-    }
-
-    /// Returns the stream that writes SHA3-512 of `first || second` to `output` (the function
-    /// `G` of FIPS 203).
-    pub const fn sha3_512(first: &'a [u8], second: &'a [u8], output: &'a mut [u8; 64]) -> Self {
-        Self::digest(SHA3_512, SHA3, [first, second], output)
     }
 
     /// Returns the stream that writes 32 bytes of SHAKE256 of `first || second` to `output` (the
@@ -156,14 +148,40 @@ impl<'a> Stream<'a> {
     }
 }
 
-/// Runs every stream of `streams` to its end.
-///
-/// Up to eight streams run at a time, and they start in the order of `streams`, so the longest
-/// should come first. The function zeroizes the states when it returns.
+/// Starts streams in input order and zeroizes the states on return. Supply the
+/// longest streams first so they can overlap the shorter ones.
 pub fn run<'a, S: Simd>(simd: S, streams: impl IntoIterator<Item = Stream<'a>>) {
-    let mut streams = streams.into_iter();
+    simd.execute(Run(streams.into_iter()));
+}
+
+struct Run<I>(I);
+
+impl<'a, S: Simd, I: Iterator<Item = Stream<'a>>> Operation<S> for Run<I> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        schedule::<S, STATES>(simd, self.0);
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, simd: S)
+    where
+        S: ArmV9,
+    {
+        schedule::<S, 3>(simd, self.0);
+    }
+}
+
+// Keep the stream loop in the selected backend's target-feature scope.
+#[inline(always)]
+fn schedule<'a, S: Simd, const WIDTH: usize>(
+    simd: S,
+    mut streams: impl Iterator<Item = Stream<'a>>,
+) {
+    const { assert!(WIDTH > 0 && WIDTH <= STATES) };
     let mut states = States::new();
-    let mut running: [Option<Stream<'a>>; STATES] = [const { None }; STATES];
+    let mut running: [Option<Stream<'a>>; WIDTH] = [const { None }; WIDTH];
     loop {
         // Start a waiting stream in every state that is free.
         let mut active = 0;

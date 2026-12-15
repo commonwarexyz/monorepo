@@ -37,6 +37,7 @@ use super::{
 use alloc::vec::Vec;
 #[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, vec};
+use commonware_cryptography_keccak::Sha3;
 use commonware_simd::Simd;
 use subtle::{Choice, ConditionallySelectable as _, ConstantTimeEq as _};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -181,7 +182,10 @@ pub fn generate<S: Simd, P: Parameters, const K: usize>(
 
     // Split `G(d || k)` into the seed `rho` of the matrix and the seed `sigma` of `s` and `e`.
     let mut seeds = Zeroizing::new([0; 2 * SEED]);
-    stream::run(simd, [Stream::sha3_512(d, &[K as u8], &mut seeds)]);
+    simd.execute(Sha3 {
+        parts: &[d, &[K as u8]],
+        output: &mut seeds,
+    });
     let (rho, sigma) = halves(&seeds);
 
     // Expand the polynomials of the matrix in the same permutations as those of `s` and then
@@ -213,7 +217,10 @@ pub fn generate<S: Simd, P: Parameters, const K: usize>(
     public_rho.copy_from_slice(rho);
     #[cfg(test)]
     key.rho.copy_from_slice(rho);
-    stream::run(simd, [Stream::sha3_256(ek, &[], &mut key.h)]);
+    simd.execute(Sha3 {
+        parts: &[ek],
+        output: &mut key.h,
+    });
     key.z.copy_from_slice(z);
     key
 }
@@ -322,7 +329,10 @@ pub fn encapsulate<S: Simd, P: Parameters, const K: usize>(
 
     // The hash of the message and of the key gives the secret and the seed of the randomness.
     let mut hashes = Zeroizing::new([0; 2 * SEED]);
-    stream::run(simd, [Stream::sha3_512(m, &h, &mut hashes)]);
+    simd.execute(Sha3 {
+        parts: &[m, &h],
+        output: &mut hashes,
+    });
     let (secret, r) = halves(&hashes);
     encrypt::<S, P, K>(simd, &a, &t, m, r, ct, None);
     Some(Zeroizing::new(*secret))
@@ -374,7 +384,10 @@ pub fn decapsulate<S: Simd, P: Parameters, const K: usize>(
     // Encrypt the message again, as the sender of `ct` would have. Hash `z` and `ct` into the
     // secret of a rejected ciphertext in the same permutations that expand `r`.
     let mut hashes = Zeroizing::new([0; 2 * SEED]);
-    stream::run(simd, [Stream::sha3_512(m.as_slice(), &key.h, &mut hashes)]);
+    simd.execute(Sha3 {
+        parts: &[m.as_slice(), &key.h],
+        output: &mut hashes,
+    });
     let (secret, r) = halves(&hashes);
     let mut rejection = Zeroizing::new([0; SEED]);
     let mut expected = [0; MAX_CIPHERTEXT];

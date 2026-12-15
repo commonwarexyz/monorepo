@@ -943,6 +943,12 @@ pub trait Neon: ClMul {
     /// `r[i] = high[i-8] mod 2^8` for `8 <= i < 16`.
     fn u16_narrow_pair(self, low: Self::U16, high: Self::U16) -> Self::U8;
 
+    /// `r[i] = (acc[i] + a[i] * b[i]) mod 2^32` for `0 <= i < 4` (UMLAL).
+    fn u16_widen_madd_lo(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32;
+
+    /// `r[i] = (acc[i] + a[i + 4] * b[i + 4]) mod 2^32` for `0 <= i < 4` (UMLAL2).
+    fn u16_widen_madd_hi(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32;
+
     /// Let `s(x) = x` if `x < 2^15`, otherwise `x - 2^16` (the lane as a two's complement
     /// integer). `r[i] = floor(2 * s(a[i]) * s(b[i]) / 2^16) mod 2^16`, except that
     /// `r[i] = 2^15 - 1` if `a[i] = b[i] = 2^15` (SQDMULH).
@@ -976,6 +982,12 @@ pub trait Neon: ClMul {
 
     /// `r[i] = (acc[i] + a[i] * b[i]) mod 2^64` for `0 <= i < 2`.
     fn u32_widen_madd(self, acc: Self::U64, a: Self::U32Half, b: Self::U32Half) -> Self::U64;
+
+    /// `r[i] = (acc[i] + a[i] * b[i]) mod 2^64` for `0 <= i < 2` (UMLAL).
+    fn u32_widen_madd_lo(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64;
+
+    /// `r[i] = (acc[i] + a[i + 2] * b[i + 2]) mod 2^64` for `0 <= i < 2` (UMLAL2).
+    fn u32_widen_madd_hi(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64;
 
     /// Let `s(x) = x` if `x < 2^31`, otherwise `x - 2^32` (the lane as a two's complement
     /// integer). `r[i] = floor(2 * s(a[i]) * s(b[i]) / 2^32) mod 2^32`, except that

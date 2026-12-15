@@ -1,4 +1,4 @@
-//! `Keccak-f[1600]`, SHAKE128, SHAKE256 and SHA3-256 (FIPS 202).
+//! `Keccak-f[1600]`, SHAKE128, SHAKE256, SHA3-256 and SHA3-512 (FIPS 202).
 //!
 //! Word `x + 5 * y` holds lane `(x, y)` in little-endian byte order. In a batch,
 //! each SIMD lane holds one independent state. The raw permutation takes no padding.
@@ -20,6 +20,6 @@
 commonware_macros::stability_scope!(ALPHA {
     mod permutation;
     mod sponge;
-    pub use sponge::{Permute, SHAKE128, SHAKE256, Shake, Squeeze, sha3_256, shake256};
+    pub use sponge::{Permute, SHAKE128, SHAKE256, Sha3, Shake, Squeeze, sha3_256, shake256};
     pub use permutation::{WORDS, permute, permute_hybrid, permute_many};
 });

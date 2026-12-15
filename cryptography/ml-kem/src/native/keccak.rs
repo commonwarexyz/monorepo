@@ -27,9 +27,6 @@ use zeroize::ZeroizeOnDrop;
 /// Rate in bytes of SHA3-256.
 pub const SHA3_256: usize = 136;
 
-/// Rate in bytes of SHA3-512.
-pub const SHA3_512: usize = 72;
-
 /// The domain separation bits 1111 that a SHAKE function appends to its input, followed by the
 /// first one bit of the padding, as one byte.
 pub const SHAKE: u8 = 0x1f;
@@ -84,59 +81,6 @@ impl Permute<'_> {
         }
     }
 
-    /// Returns vectors that hold word `i` of state `states[j]` in lane `j` of vector `i`. The
-    /// lanes past the end of `states` hold zeros.
-    #[inline(always)]
-    fn gather<S: Simd>(&self, simd: S, states: &[usize]) -> [S::U64; WORDS] {
-        let mut a = [simd.u64_splat(0); WORDS];
-        if let Some(first) = Self::adjacent::<S>(states) {
-            for (vector, words) in a.iter_mut().zip(self.words.iter()) {
-                *vector = simd.u64_load(&words[first..]);
-            }
-            return a;
-        }
-        for (vector, words) in a.iter_mut().zip(self.words.iter()) {
-            let mut lanes = [0; STATES];
-            for (lane, &state) in lanes.iter_mut().zip(states) {
-                *lane = words[state];
-            }
-            *vector = simd.u64_load(&lanes);
-        }
-        a
-    }
-
-    /// Writes lane `j` of the vectors `a` back to state `states[j]`, the inverse of
-    /// [Self::gather].
-    #[inline(always)]
-    fn scatter<S: Simd>(&mut self, simd: S, states: &[usize], a: [S::U64; WORDS]) {
-        if let Some(first) = Self::adjacent::<S>(states) {
-            for (vector, words) in a.into_iter().zip(self.words.iter_mut()) {
-                simd.u64_store(vector, &mut words[first..]);
-            }
-            return;
-        }
-        for (vector, words) in a.into_iter().zip(self.words.iter_mut()) {
-            let mut lanes = [0; STATES];
-            simd.u64_store(vector, &mut lanes);
-            for (lane, &state) in lanes.iter().zip(states) {
-                words[state] = *lane;
-            }
-        }
-    }
-
-    /// Returns the first of `states` if they follow one another and a whole vector from the first
-    /// fits in the eight states, so that [Self::gather] and [Self::scatter] can load and store whole
-    /// vectors. The lanes past the end of `states` then belong to states that are not active.
-    #[inline(always)]
-    fn adjacent<S: Simd>(states: &[usize]) -> Option<usize> {
-        let first = states[0];
-        let adjacent = states
-            .iter()
-            .zip(first..)
-            .all(|(&state, next)| state == next);
-        (adjacent && first + S::U64_LANES <= STATES).then_some(first)
-    }
-
     /// Returns the bits of `active` for the states of the vector that starts at state `first`.
     const fn lanes<S: Simd>(&self, first: usize) -> u32 {
         (self.active as u32 >> first) & ((1 << S::U64_LANES) - 1)
@@ -169,32 +113,37 @@ impl<S: Simd> Operation<S> for Permute<'_> {
     where
         S: ArmV9,
     {
-        let mut active = [0; STATES];
-        let mut count = 0;
-        for state in 0..STATES {
-            if self.active & (1 << state) != 0 {
-                active[count] = state;
-                count += 1;
+        const { assert!(S::U64_LANES == 2) };
+        let mut active = self.active;
+        while active != 0 {
+            // Take the first two active states, or finish the last one alone.
+            let first = active.trailing_zeros() as usize;
+            active &= active - 1;
+            if active == 0 {
+                self.registers(first);
+                break;
             }
-        }
-        let mut active = &active[..count];
-        while !active.is_empty() {
-            if active.len() == 1 {
-                self.registers(active[0]);
-                active = &[];
-            } else if active.len() <= S::U64_LANES {
-                let mut a = self.gather(simd, active);
-                keccak::permute_many(simd, &mut a);
-                self.scatter(simd, active, a);
-                active = &[];
+            let second = active.trailing_zeros() as usize;
+            active &= active - 1;
+            let mut vectors = core::array::from_fn(|i| {
+                simd.u64_load(&[self.words[i][first], self.words[i][second]])
+            });
+
+            // The third state advances in integer registers alongside the pair.
+            if active == 0 {
+                keccak::permute_many(simd, &mut vectors);
             } else {
-                let (vector, rest) = active.split_at(S::U64_LANES);
-                let mut a = self.gather(simd, vector);
-                let mut words = self.state(rest[0]);
-                keccak::permute_hybrid(simd, &mut a, &mut words);
-                self.scatter(simd, vector, a);
-                self.set_state(rest[0], words);
-                active = &rest[1..];
+                let third = active.trailing_zeros() as usize;
+                active &= active - 1;
+                let mut words = self.state(third);
+                keccak::permute_hybrid(simd, &mut vectors, &mut words);
+                self.set_state(third, words);
+            }
+
+            // Finished streams leave holes, so write each lane back to its own slot.
+            for (word, vector) in self.words.iter_mut().zip(vectors) {
+                word[first] = simd.u64_extract::<0>(vector);
+                word[second] = simd.u64_extract::<1>(vector);
             }
         }
     }
@@ -322,6 +271,9 @@ pub mod fuzz {
     use arbitrary::{Arbitrary, Unstructured};
     use commonware_simd::Operation;
     use sha3::digest::{Digest as _, ExtendableOutput as _, Update as _, XofReader as _};
+
+    /// Rate in bytes of SHA3-512.
+    const SHA3_512: usize = 72;
 
     /// Returns `len` bytes of the function with a rate of `rate` bytes whose input ends with
     /// `end`, from the `sha3` crate.
