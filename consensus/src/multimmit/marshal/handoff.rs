@@ -367,6 +367,27 @@ where
     Ok(())
 }
 
+/// Read the immutable link without reopening the mutable delivery state.
+pub(super) async fn read_link<E: Context>(
+    context: E,
+    prefix: &str,
+    old: Epoch,
+    max_bytes: usize,
+) -> Result<Option<(Bytes, Bytes)>, HandoffError> {
+    if max_bytes == 0 {
+        return Err(Error::Configuration.into());
+    }
+    let bound = RangeCfg::from(1..=max_bytes);
+    let link = DurableRecord::<_, (Bytes, Bytes)>::init(
+        context,
+        format!("{prefix}_link_{}", old.get()),
+        (bound, bound),
+        None,
+    )
+    .await?;
+    Ok(link.get()?.cloned())
+}
+
 /// Delivery state for one verified transition. Only one owner may open a
 /// deployment's boundary partition at once, like the underlying Marshal stores.
 pub struct Handoff<E: Context, D: Digest> {
@@ -520,18 +541,7 @@ impl<E: Context, D: Digest> Handoff<E, D> {
         old: Epoch,
         max_bytes: usize,
     ) -> Result<Option<(Bytes, Bytes)>, HandoffError> {
-        if max_bytes == 0 {
-            return Err(Error::Configuration.into());
-        }
-        let bound = RangeCfg::from(1..=max_bytes);
-        let link = DurableRecord::<_, (Bytes, Bytes)>::init(
-            context,
-            format!("{prefix}_link_{}", old.get()),
-            (bound, bound),
-            None,
-        )
-        .await?;
-        Ok(link.get()?.cloned())
+        read_link(context, prefix, old, max_bytes).await
     }
 
     /// Returns the verified selection supplied to [Self::open]. A different
@@ -628,4 +638,4 @@ impl<E: Context, D: Digest> Handoff<E, D> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

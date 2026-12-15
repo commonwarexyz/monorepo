@@ -382,6 +382,11 @@ impl<H: Hasher> fmt::Debug for CandidateVerifier<H> {
 }
 
 impl<H: Hasher> CandidateVerifier<H> {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) const fn id(&self) -> CertificateId<H::Digest> {
+        self.candidate.id()
+    }
+
     /// Returns the next certified ancestor block whose header must be supplied,
     /// or `None` when the payment cut is ready for [`Self::finish`] (or has failed).
     pub const fn wants(&self) -> Option<BlockRef<H::Digest>> {

@@ -221,6 +221,7 @@ where
         let durable = self.meta.durable();
         MarshalProgress {
             floor: durable.floor,
+            closed_history: durable.ack.closed.then_some(durable.ack.history),
             proven: OutputIndex::new(self.base.offset.saturating_add(self.order.cut().index())),
             delivered: OutputIndex::new(self.base.offset.saturating_add(self.delivery.index())),
             acknowledged: OutputIndex::new(self.base.offset.saturating_add(durable.ack.index())),
