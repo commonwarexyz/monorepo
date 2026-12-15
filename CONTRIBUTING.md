@@ -37,7 +37,7 @@ Before making a PR, to run all lints and tests, run:
 $ just pre-pr
 ```
 
-Use `just test -p <crate>` for routine development and reserve workspace-wide tests for changes that need them. The root [agent guidance](AGENTS.md) records the always-applicable repository constraints. Add a rule there only when it applies across crates, no tool (rustc, Clippy, Dylint, or CI) enforces it with a clear error, and no nearby code or linked guide states it.
+Use `just test -p <crate>` for routine development and reserve workspace-wide tests for changes that need them. Reserve the root [agent guidance](AGENTS.md) for rules that apply across crates. Omit a rule when a local lint (rustc, Clippy, or Dylint) rejects violations with a clear fix, and link to crate documentation or a task-specific guide instead of repeating its details.
 
 When creating a new crate, follow the `lib.rs` header conventions used across the workspace: crates that support `no_std` gate `std` behind a feature flag or `cfg(test)` (e.g. `#![cfg_attr(not(any(feature = "std", test)), no_std)]`), and every crate sets the Commonware logos:
 
@@ -58,14 +58,14 @@ For component-specific test and conformance guidance, see:
 ## Toolchain policy
 
 - Floating `stable`: builds and tests must pass before merging.
-- Pinned MSRV: must pass before merging; the version lives in `Cargo.toml`.
+- Pinned MSRV: builds must pass before merging (except `commonware-allocator/bcmalloc-allocator-api`); `Cargo.toml` sets `rust-version`.
 - Floating `nightly` builds: informational; report and investigate failures.
-- Required nightly tooling (Miri, dependency checks, API checks, coverage, and fuzzing) uses a pinned nightly; Dylint uses its own pinned compiler.
-- Clippy/rustfmt: pin when needed to avoid lint and formatting churn. Keep all tooling pins in [`.github/toolchains.toml`](.github/toolchains.toml) for local checks and CI.
+- Pinned nightly tooling: Miri, unused-dependency checks, unmarked-public-API checks, coverage, and fuzzing use the pinned `nightly` toolchain; Dylint uses its own compiler pin.
+- Clippy and `rustfmt`: pinned to avoid lint and formatting churn.
 
-Compiler upgrades are inputs CI should test immediately so we catch compatibility regressions when Rust releases ship.
+Floating `stable` and `nightly` builds test new Rust releases as they ship to catch compatibility regressions early.
 
-Lint recipes use the pinned rustup toolchains from [`.github/toolchains.toml`](.github/toolchains.toml). The Dylint `rust-toolchain` file is a symlink to this shared configuration so rustup discovers its compiler automatically. Set `NIGHTLY_VERSION` to override the tooling nightly, or to an empty value to use `cargo` from `PATH`.
+The lint and nightly-tool `just` recipes and CI read all tooling pins from [`.github/toolchains.toml`](.github/toolchains.toml). [`.github/dylints/rust-toolchain`](.github/dylints/rust-toolchain) symlinks to that file so rustup discovers Dylint's compiler automatically. Set `NIGHTLY_VERSION` to override the tooling nightly, or to an empty value to use `cargo` from `PATH`.
 
 Without rustup (for example, Nix), set `COMMONWARE_NO_RUSTUP=1` to use tools from `PATH` without toolchain selectors or installs. `RUSTFMT` can select a standalone formatter. Match the documented pins when running checks for CI, including Dylint's compiler.
 
