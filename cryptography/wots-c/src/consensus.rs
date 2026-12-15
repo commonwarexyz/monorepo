@@ -113,7 +113,7 @@ use commonware_utils::{
 };
 #[cfg(not(feature = "std"))]
 use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
-use core::{fmt::Debug, hash::Hash, marker::PhantomData, ops::Range};
+use core::{fmt::Debug, hash::Hash, marker::PhantomData, num::NonZeroUsize, ops::Range};
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
@@ -1472,7 +1472,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
             batch_inputs.push((roots, msg_digest, vote));
         }
 
-        let batch_ok = verify_votes_parallel::<V, E>(&batch_inputs, strategy);
+        let batch_ok = map_vote_batches::<V, _, _>(&batch_inputs, verify_votes_chunk, strategy);
         let mut ok_flags = vec![false; items.len()];
         for (item_idx, ok) in batch_indices.into_iter().zip(batch_ok) {
             ok_flags[item_idx] = ok;
@@ -1580,7 +1580,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
         if !self.collect_certificate_votes::<F>(subject, certificate, &mut batch_inputs) {
             return false;
         }
-        verify_votes_parallel::<V, E>(&batch_inputs, strategy)
+        map_vote_batches::<V, _, _>(&batch_inputs, verify_votes_chunk, strategy)
             .into_iter()
             .all(|ok| ok)
     }
@@ -1608,7 +1608,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> Generic<P, 
             .collect();
 
         // Every vote has its own verdict, so a bad neighbor never requires a retry.
-        let valid = verify_votes_parallel::<V, E>(&items, strategy);
+        let valid = map_vote_batches::<V, _, _>(&items, verify_votes_chunk, strategy);
         spans
             .into_iter()
             .map(|span| span.is_some_and(|range| valid[range].iter().all(|&ok| ok)))
@@ -1700,6 +1700,25 @@ fn collect_vote_range<T>(
     }
 }
 
+/// Keeps votes in input order so each certificate's range still selects its own results.
+fn map_vote_batches<V: Variant, T: Sync, R: Clone + Send>(
+    items: &[T],
+    process: impl Fn(&[T]) -> Vec<R> + Sync,
+    strategy: &impl Strategy,
+) -> Vec<R> {
+    // The signer advances the chains by TARGET_SUM steps in total.
+    // Verification takes each chain the rest of the way to W - 1.
+    let remaining = V::L * (V::W - 1) - V::TARGET_SUM as usize;
+    strategy.run_batches(items.len(), NonZeroUsize::MIN, remaining, |batches| {
+        if batches.is_whole() {
+            return process(items);
+        }
+        batches
+            .map_collect_vec(|ranges| ranges, |range| process(&items[range]))
+            .concat()
+    })
+}
+
 type VoteCheckItem<'a, V, E> = (&'a EpochRoots<V, E>, [u8; 32], &'a VoteSignature<V, E>);
 
 /// Runs WOTS+C public-key recovery and Merkle path checks for one chunk of votes.
@@ -1723,25 +1742,6 @@ fn verify_votes_chunk<V: Variant, E: EpochConfig>(chunk: &[VoteCheckItem<'_, V, 
             })
         })
         .collect()
-}
-
-/// Splits WOTS+C recovery and Merkle path verification across `strategy` in SIMD-friendly chunks.
-fn verify_votes_parallel<V: Variant, E: EpochConfig>(
-    items: &[VoteCheckItem<'_, V, E>],
-    strategy: &impl Strategy,
-) -> Vec<bool> {
-    if items.len() < 12 {
-        return verify_votes_chunk(items);
-    }
-    let target_chunks = if items.len() <= 40 { 4 } else { 8 };
-    let chunk_size = items.len().div_ceil(target_chunks).max(8);
-    let chunks: Vec<&[VoteCheckItem<'_, V, E>]> = items.chunks(chunk_size).collect();
-    let results = strategy.map_collect_vec(&chunks, |chunk| verify_votes_chunk(chunk));
-    let mut out = Vec::with_capacity(items.len());
-    for part in results {
-        out.extend(part);
-    }
-    out
 }
 
 // ============================================================================
@@ -2444,24 +2444,6 @@ fn recover_validator_leaves_chunk<P: IdentityPublicKey, V: Variant, E: EpochConf
         .collect()
 }
 
-fn recover_validator_leaves_parallel<P: IdentityPublicKey, V: Variant, E: EpochConfig>(
-    items: &[LightVoteCheckItem<'_, P, V, E>],
-    strategy: &impl Strategy,
-) -> Vec<Option<(u32, [u8; 32])>> {
-    if items.len() < 12 {
-        return recover_validator_leaves_chunk(items);
-    }
-    let target_chunks = if items.len() <= 40 { 4 } else { 8 };
-    let chunk_size = items.len().div_ceil(target_chunks).max(8);
-    let chunks: Vec<&[LightVoteCheckItem<'_, P, V, E>]> = items.chunks(chunk_size).collect();
-    let results = strategy.map_collect_vec(&chunks, |chunk| recover_validator_leaves_chunk(chunk));
-    let mut out = Vec::with_capacity(items.len());
-    for part in results {
-        out.extend(part);
-    }
-    out
-}
-
 impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
     LightClientVerifier<P, V, E, N>
 {
@@ -2531,7 +2513,8 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
         if !self.collect_light_votes::<F>(subject, certificate, proof, &mut items) {
             return false;
         }
-        let recovered = recover_validator_leaves_parallel(&items, strategy);
+        let recovered =
+            map_vote_batches::<V, _, _>(&items, recover_validator_leaves_chunk, strategy);
         self.verify_leaves(&recovered, &proof.validator_proof)
     }
 
@@ -2560,7 +2543,8 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
             .collect();
 
         // A missing leaf invalidates only its own multiproof.
-        let recovered = recover_validator_leaves_parallel(&items, strategy);
+        let recovered =
+            map_vote_batches::<V, _, _>(&items, recover_validator_leaves_chunk, strategy);
         spans
             .into_iter()
             .map(|(span, proof)| {
@@ -3040,7 +3024,7 @@ mod tests {
     };
     use commonware_cryptography_slh_dsa::{PrivateKey as SlhKey, SlhDsaBlake3_128f};
     use commonware_math::algebra::Random as _;
-    use commonware_parallel::Sequential;
+    use commonware_parallel::{Sequential, mocks::explore};
     use commonware_utils::{N3f1, TestRng, non_empty};
     use rand_core::Rng as _;
     use rstest::rstest;
@@ -3437,7 +3421,7 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            verifier.verify_certificates(&mut rng, &items, &Sequential),
+            explore(|strategy| verifier.verify_certificates(&mut rng, &items, strategy)),
             vec![true; 5]
         );
 
@@ -3470,7 +3454,7 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            verifier.verify_certificates(&mut rng, &full_items, &Sequential),
+            explore(|strategy| verifier.verify_certificates(&mut rng, &full_items, strategy)),
             [true, false, false, true, true]
         );
 
@@ -3492,7 +3476,7 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            light.verify_certificates(&mut rng, &light_items, &Sequential),
+            explore(|strategy| light.verify_certificates(&mut rng, &light_items, strategy)),
             [true, false, false, false, true]
         );
         assert!(

@@ -37,6 +37,7 @@ commonware-cryptography = { workspace = true, features = [ "mocks" ] }
 commonware-cryptography-slh-dsa.workspace = true
 commonware-invariants.workspace = true
 commonware-math.workspace = true
+commonware-parallel = { workspace = true, features = [ "test-utils" ] }
 commonware-utils = { workspace = true, features = [ "std" ] }
 rstest.workspace = true
 sha3.workspace = true
