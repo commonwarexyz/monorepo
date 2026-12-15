@@ -2367,6 +2367,8 @@ name = "commonware-cryptography-ml-dsa-fuzz"
 version = "2026.11.0"
 dependencies = [
  "arbitrary",
+ "commonware-codec",
+ "commonware-cryptography",
  "commonware-cryptography-ml-dsa",
  "libfuzzer-sys",
 ]
@@ -2399,8 +2401,13 @@ name = "commonware-cryptography-ml-kem-fuzz"
 version = "2026.11.0"
 dependencies = [
  "arbitrary",
+ "commonware-codec",
+ "commonware-cryptography",
  "commonware-cryptography-ml-kem",
+ "commonware-utils",
  "libfuzzer-sys",
+ "rand_core 0.10.1",
+ "sha3",
 ]
 
 [[package]]

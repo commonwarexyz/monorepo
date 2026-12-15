@@ -14,12 +14,24 @@ unused_dependencies = "allow"
 
 [dependencies]
 arbitrary.workspace = true
+commonware-codec.workspace = true
+commonware-cryptography.workspace = true
 commonware-cryptography-ml-kem = { workspace = true, features = [ "fuzz" ] }
+commonware-utils = { workspace = true, features = [ "arbitrary", "std" ] }
 libfuzzer-sys.workspace = true
+rand_core.workspace = true
+sha3.workspace = true
 
 [[bin]]
 name = "ml_kem"
 path = "fuzz_targets/ml_kem.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ml_kem_operations"
+path = "fuzz_targets/ml_kem_operations.rs"
 test = false
 doc = false
 bench = false
