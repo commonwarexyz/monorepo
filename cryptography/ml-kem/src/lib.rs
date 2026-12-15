@@ -41,8 +41,8 @@
 //!   native::MlKem512, native::MlKem768, native::MlKem1024   this crate       WIP, with alloc
 //! ```
 //!
-//! Builds inside this repository include `WIP`. Dependents include `ALPHA` and higher levels by
-//! default. A build in which neither row applies has no variants.
+//! Workspace builds include `WIP`. Dependents get `ALPHA` and higher levels by default. Without
+//! `WIP`, this crate exposes variants only on x86_64 and AArch64 with `std`.
 //!
 //! The native implementation uses the [CPU profiles of commonware-simd](commonware_simd). With
 //! `commonware-simd/std`, it selects a profile at runtime. Otherwise it uses the CPU features

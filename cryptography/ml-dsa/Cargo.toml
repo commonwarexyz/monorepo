@@ -30,15 +30,14 @@ sha3 = { workspace = true, optional = true }
 zeroize = { workspace = true, features = ["zeroize_derive"] }
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
-# With std, these targets use AWS-LC for ML-DSA. The six internal signing and raw-key
-# verification symbols embed the aws-lc-sys version and have no stable public C ABI.
-# Pin aws-lc-sys until AWS-LC exposes deterministic signing publicly (aws/aws-lc#3903).
+# The six signing and raw verification symbols in `aws_lc.rs` include the aws-lc-sys version in
+# their names. Update the pin and the link names together.
 aws-lc-rs.workspace = true
 aws-lc-sys = { version = "=0.47.0", default-features = false }
 
 [target.'cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies.ml-dsa]
-# RustCrypto provides the same parameter sets on other targets. Its alloc feature keeps
-# large values on the heap so unoptimized WebAssembly builds stay within stack limits.
+# RustCrypto supplies all three parameter sets on other targets. Its alloc feature keeps large
+# values off the stack in unoptimized WebAssembly builds.
 workspace = true
 features = ["alloc", "zeroize"]
 

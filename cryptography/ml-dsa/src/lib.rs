@@ -14,9 +14,9 @@
 //!   native::MlDsa44, native::MlDsa65, native::MlDsa87   any                 this crate         WIP, with alloc
 //! ```
 //!
-//! The `ml-dsa` crate is RustCrypto's pure Rust implementation. The [certificate] module and
-//! [impl_certificate_ml_dsa!] macro are available at `BETA`. Builds inside this repository include
-//! `WIP`. Dependents include `ALPHA` and higher levels by default.
+//! The platform variants, [certificate] module and [impl_certificate_ml_dsa!] macro are available
+//! at `BETA`. RustCrypto supplies the `ml-dsa` backend. The separate native variants require `WIP`.
+//! Workspace builds include `WIP`, and dependents get `ALPHA` and higher levels by default.
 //!
 //! The native implementation uses the [CPU profiles of commonware-simd](commonware_simd). With
 //! `commonware-simd/std`, it selects a profile at runtime. Otherwise it uses the CPU features
@@ -127,8 +127,7 @@ commonware_macros::stability_scope!(WIP {
     pub mod fuzz;
 });
 
-// Modules containing #[macro_export] macros must use verbose cfg.
-// See rust-lang/rust#52234: macro-expanded macro_export macros cannot be referenced by absolute paths.
+// Gate the module directly so the exported certificate macro remains accessible by absolute path.
 #[cfg(all(
     any(
         feature = "std",
@@ -148,7 +147,7 @@ commonware_macros::stability_scope!(WIP {
 ))] // BETA
 pub mod certificate;
 
-// The shared types are available whenever at least one backend is enabled.
+// The backends share their key and signature types. Expose them when any backend is enabled.
 commonware_macros::stability_scope!(BETA, cfg(any(
     feature = "std",
     test,
