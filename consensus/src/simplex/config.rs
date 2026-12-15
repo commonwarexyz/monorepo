@@ -181,10 +181,10 @@ where
 
     /// Reporter for the consensus engine.
     ///
-    /// Activity is exported for every tracked view, including votes that arrive up to
-    /// `view_retention` views below the highest finalized view; votes below that window
-    /// are dropped without being reported. Reported votes are not guaranteed to be
-    /// verified (see [`crate::simplex::types::Activity`]). Consider wrapping with
+    /// Activity is exported for every tracked view. Incoming votes up to `view_retention`
+    /// views below the highest finalized view are reported. Older incoming votes are
+    /// dropped. Reported votes may be unverified (see [`crate::simplex::types::Activity`]).
+    /// Consider wrapping with
     /// [`crate::simplex::scheme::reporter::AttributableReporter`] to automatically filter
     /// and verify activities based on scheme attributability.
     ///
@@ -222,6 +222,13 @@ where
     /// Certified root for the consensus engine.
     pub floor: Floor<S, D>,
 
+    /// Number of views per voter journal section. A value of one gives each view its own file.
+    ///
+    /// Keep this value fixed for the life of a batched [partition](Self::partition).
+    /// Startup rejects records whose section does not match `view / views_per_section`.
+    /// Existing per-view journals keep one file per view regardless of this setting.
+    pub views_per_section: NonZeroU64,
+
     /// Number of bytes to buffer when replaying during startup.
     pub replay_buffer: NonZeroUsize,
 
@@ -245,8 +252,9 @@ where
     /// stuck in a view.
     pub timeout_retry: NonZeroDuration,
 
-    /// Number of views behind the finalized tip to track (in memory and in the
-    /// journal) for recent activity.
+    /// Number of views behind the finalized tip to track for recent activity.
+    /// The [journal](crate::simplex#persistence) retains the whole section containing
+    /// the oldest active view.
     pub view_retention: ViewDelta,
 
     /// Policy governing whether `nullify(v)` may be broadcast before the normal round deadlines.

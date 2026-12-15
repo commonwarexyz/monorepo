@@ -40,7 +40,9 @@ use commonware_parallel::Sequential;
 use commonware_runtime::{
     Clock, IoBuf, Runner, Spawner, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
-use commonware_utils::{FuzzRng, NZDuration, NZU16, NZU32, NZUsize, NonZeroDuration, probability};
+use commonware_utils::{
+    FuzzRng, NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, probability,
+};
 pub(super) use connected::ConnectedPlan;
 use futures::future::join_all;
 use schemes::{
@@ -49,7 +51,7 @@ use schemes::{
 };
 use std::{
     collections::HashMap,
-    num::{NonZeroU16, NonZeroUsize},
+    num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     panic,
     sync::Arc,
     time::Duration,
@@ -57,6 +59,7 @@ use std::{
 
 const EPOCH: u64 = 333;
 
+const VIEWS_PER_SECTION: NonZeroU64 = NZU64!(16);
 const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
 const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(10);
 const FAULT_INJECTION_RATIO: u64 = 5;
@@ -452,6 +455,7 @@ where
             timeout: Duration::from_secs(11),
             budget: SkipBudget::Participants,
         },
+        views_per_section: VIEWS_PER_SECTION,
         replay_buffer: NZUsize!(1024 * 1024),
         write_buffer: NZUsize!(1024 * 1024),
         page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -702,6 +706,7 @@ fn run_with_twin_mutator<P: Simplex>(input: FuzzInput) {
                     timeout: Duration::from_secs(11),
                     budget: SkipBudget::Participants,
                 },
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
