@@ -1100,8 +1100,9 @@ derives every remaining ceiling before startup.
   and the chain stays behind for a full view. Correct voters verified the anchoring certificate,
   and every node keeps its newest durable certificate per chain, so a correct peer can answer.
   At most one request per chain is outstanding; a fetched certificate is admitted and verified
-  like any observed one. Certificates carried by an observed or recovered V-QC's or L-QC's leader
-  block are admitted the same way, so a node that missed the leader block still installs them.
+  like any observed one. Certificates of a certified-only chain (`d = 0`, any `e`) carried by an
+  observed or recovered V-QC's or L-QC's leader block are admitted the same way, so a node that
+  missed the leader block still installs them.
 - Verification, application, signing, recovery, and aggregation jobs each consume a class-specific
   permit plus reserved completion capacity before becoming mandatory. Remote application work has
   `min(d, max_verification_batch)` slots per producer and that width times the producer count

@@ -133,16 +133,15 @@ fn a_certificate_a_view_certificate_carries_is_admitted_without_its_leader_block
     assert!(certificate_request(&effects).is_none());
 }
 
-// With vote extensions (`e > 0`) the carried certificate is currently ignored, so the node stays
-// at genesis until another copy of the certificate arrives. The certificate is valid whatever `e`
-// is, and should be verified and installed as with `e = 0`.
 #[test]
-fn a_certificate_a_view_certificate_carries_is_ignored_with_vote_extensions() {
-    let (machine, _, effects) = exit_on_a_certified_placement(1);
-    assert!(certificate_verification(&effects).is_none());
+fn a_certificate_a_view_certificate_carries_is_admitted_with_vote_extensions() {
+    let (mut machine, header, effects) = exit_on_a_certified_placement(1);
+    let job = certificate_verification(&effects).expect("the carried certificate is verified");
+    let verified = machine.verify(&job, true, Until::CursorAdvance);
+    machine.drain_persisting(verified);
     assert_eq!(
         machine.durable.state.certified_height(CHAIN),
-        Some(Height::zero())
+        Some(header.height())
     );
 }
 

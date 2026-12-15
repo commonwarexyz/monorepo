@@ -945,8 +945,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         &mut self,
     ) -> Result<Capabilities<S, H::Digest>, StepError> {
         let mut capabilities = Capabilities::new();
-        // Requests, held and carried certificates exist only for qualifying chains.
-        if !self.chain.implies_certificates() {
+        // Carried certificates exist only for certified-only chains, and requests and held
+        // certificates only for qualifying ones.
+        if !self.chain.forwards_certificates() {
             return Ok(capabilities);
         }
         // Admit certificates waiting for capacity and those carried by authenticated proofs.
@@ -963,6 +964,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 self.observe_artifacts([artifact].into_iter())?
                     .into_capabilities(),
             );
+        }
+        if !self.chain.implies_certificates() {
+            return Ok(capabilities);
         }
 
         let view = self.durable.state.view;

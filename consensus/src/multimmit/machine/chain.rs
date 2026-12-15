@@ -180,6 +180,14 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             .is_some_and(|limits| limits.certified_only() && limits.extension_bound() == 0)
     }
 
+    /// Returns whether `chain` proposes no uncertified blocks (`d = 0`), so proposals place it only
+    /// through DA certificates.
+    pub(crate) fn certified_only(&self, chain: ChainId) -> bool {
+        self.limits
+            .get(chain)
+            .is_some_and(PathLimits::certified_only)
+    }
+
     /// Returns the path limits of `chain`.
     pub(super) fn chain_limits(&self, chain: ChainId) -> Result<PathLimits, ChainError> {
         self.limits.get(chain).ok_or(ChainError::Context)
