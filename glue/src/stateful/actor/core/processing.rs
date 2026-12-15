@@ -683,6 +683,7 @@ mod tests {
         instances: Arc<()>,
         gates: ProcessGates,
         proposal_gate: Arc<Mutex<Option<ApplicationGate>>>,
+        build_context: Arc<Mutex<Option<(deterministic::Context, Span)>>>,
         finalized_gate: Arc<Mutex<Option<ApplicationGate>>>,
         unexecutable: Option<Height>,
         process_calls: ProcessCalls,
@@ -699,6 +700,7 @@ mod tests {
                 instances: Arc::default(),
                 gates: Arc::default(),
                 proposal_gate: Arc::default(),
+                build_context: Arc::default(),
                 finalized_gate: Arc::default(),
                 unexecutable: None,
                 process_calls: ProcessCalls::default(),
@@ -752,13 +754,14 @@ mod tests {
 
         async fn propose(
             &mut self,
-            _context: (deterministic::Context, Self::Context),
+            context: (deterministic::Context, Self::Context),
             ancestry: impl Ancestry<Self::Block>,
             _batches: TestUnmerkleized,
             _input: Input<Self::Input, Self::Provider>,
         ) -> Result<Option<Proposed<Self, deterministic::Context>>, ExecutionError> {
             let gate = self.proposal_gate.lock().take();
             if let Some(mut gate) = gate {
+                *self.build_context.lock() = Some((context.0, Span::current()));
                 let _ = gate.started.send(());
                 let _ = (&mut gate.release).await;
             }
@@ -2798,6 +2801,48 @@ mod tests {
         });
     }
 
+    /// The build carries its tracing span into the application and supervises its own helpers.
+    #[rstest::rstest]
+    #[case::prepare(Managed::Prepare, "stateful.actor.prepare")]
+    #[case::propose(Managed::Propose, "stateful.actor.propose")]
+    fn build_task_context(#[case] request: Managed, #[case] expected_span: &str) {
+        let _tracing = tracing::subscriber::set_default(tracing_subscriber::Registry::default());
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Park the build after it receives its runtime context.
+            let (gate, started, release) = application_gate();
+            let app = ReplayGatedApp {
+                proposal_gate: Arc::new(Mutex::new(Some(gate))),
+                ..ReplayGatedApp::new(Height::new(1), [])
+            };
+            let observed = app.build_context.clone();
+            let (mailbox, _guards, processing) =
+                application_processing(&context, "build-helper", app, test_databases()).await;
+            let mut actor = Box::pin(processing.run());
+            let genesis = TestBlock::new(0, 0);
+            let round = TestBlock::child(&genesis, 1).context().round.to_string();
+            let caller = context.child("caller").spawn(move |caller| async move {
+                send_managed(&caller, &mailbox, request, vec![digested(genesis)]).await
+            });
+            select! {
+                result = started => result.expect("build must start"),
+                _ = &mut actor => panic!("actor ended before the build"),
+            }
+
+            // Stop the caller without giving the actor a turn to abort the build.
+            caller.abort();
+            assert!(caller.await.is_err());
+            let (build, span) = observed.lock().take().expect("application context");
+            let helper = build.child("helper").spawn(|_| async {});
+            helper.await.expect("the build still owns its helpers");
+            assert!(build.name().attributes.contains(&("round".into(), round)));
+            assert_eq!(span.metadata().unwrap().name(), expected_span);
+
+            // Let the actor observe the closed mailbox and finish.
+            release.send(()).expect("build must still be waiting");
+            actor.await;
+        });
+    }
+
     /// On a multithreaded runtime, the actor applies and acknowledges a finalized block
     /// while the application builds without yielding.
     #[test]
@@ -2910,20 +2955,28 @@ mod tests {
         });
     }
 
-    /// A returned fatal error stops the actor before it applies or acknowledges
+    /// A fatal error or panic stops the actor before it applies or acknowledges
     /// another block, even while the build task is still dropping its clone.
     #[rstest::rstest]
     #[case::interrupted(false, false)]
     #[case::durable(true, false)]
     #[case::next_block(true, true)]
-    fn build_failure_during_clone_cleanup(#[case] durable: bool, #[case] report: bool) {
-        commonware_runtime::tokio::Runner::default().start(|context| async move {
+    fn build_failure_during_clone_cleanup(
+        #[case] durable: bool,
+        #[case] report: bool,
+        #[values(false, true)] panics: bool,
+    ) {
+        let config = commonware_runtime::tokio::Config::new().with_catch_panics(true);
+        commonware_runtime::tokio::Runner::new(config).start(|context| async move {
             // The worker cannot finish dropping the application clone until the actor exits.
             let (started, entered) = oneshot::channel();
             let (release, gate) = std::sync::mpsc::channel();
             let cleanup = Mutex::new(Some((started, gate)));
             let app = TestApp::default()
-                .with_build_hook(|| Err(ExecutionError::Fatal("failure before cleanup".into())))
+                .with_build_hook(move || {
+                    assert!(!panics, "injected build panic");
+                    Err(ExecutionError::Fatal("failure before cleanup".into()))
+                })
                 .with_build_cleanup(move || {
                     let (started, gate) = cleanup.lock().take().expect("one proposal");
                     started.send(()).unwrap();
@@ -2979,9 +3032,14 @@ mod tests {
             let result = result.expect("actor acknowledged a block after the build failed");
             assert!(receipt.await.is_err());
             assert!(proposal.await.is_none());
-            let error = result.expect_err("actor lost the returned application error");
+            let error = result.expect_err("actor lost the application failure");
             let message = error.downcast_ref::<String>().expect("build diagnostic");
-            assert!(message.contains("failure before cleanup"), "{message}");
+            let expected = if panics {
+                "application panicked"
+            } else {
+                "failure before cleanup"
+            };
+            assert!(message.contains(expected), "{message}");
         });
     }
 

@@ -302,10 +302,9 @@ where
     ///   check and insert in the cache (no await in between)
     /// ```
     ///
-    /// The application runs on a supervised child, so synchronous work in either task
-    /// leaves the other free to run. Caller cancellation aborts the child and checks
-    /// its result. At mailbox closure or an interrupted flush, the actor
-    /// checks completed results and leaves unfinished calls to the supervisor.
+    /// Caller cancellation aborts the child and checks its result. At mailbox closure
+    /// or an interrupted flush, the actor checks completed results and leaves unfinished
+    /// calls to the supervisor.
     ///
     /// Returns [`PrepareBatchesError::Stale`] if a finalization invalidated the parent,
     /// the application's batches, or the built state. Returns [`PrepareBatchesError::Invalid`] if the
@@ -320,7 +319,7 @@ where
         self,
         (context, failure): (E, Arc<OnceLock<String>>),
         strategy: T,
-        (runtime_context, consensus_context): (E, A::Context),
+        consensus_context: A::Context,
         ancestry: BoxedAncestry<A::Block>,
         input: Input<A::Input, A::Provider>,
         proposal: &mut Proposal<Digested<A::Block>>,
@@ -340,39 +339,42 @@ where
             result = execution.fork_batches(&parent) => result?,
         };
 
-        // Record a fatal result before dropping either the call or its application
-        // clone. The task handle only delivers the result after both drops.
+        // The task handle delivers its result only after cleanup. Record fatal errors
+        // before dropping the call and keep the clone outside the panic boundary.
         const PANIC: &str = "application panicked while building a proposal";
-        let mut call = context.child("application").spawn(move |_| async move {
-            let record = |result| {
-                if let Err(err @ ExecutionError::Fatal(_)) = &result {
-                    let _ = failure.set(format!("build failed: {err}"));
-                }
-                result
-            };
-            let invoke = async {
-                let mut app = app;
-                let context = (runtime_context, consensus_context);
-                if handoff {
-                    let call = pin!(app.prepare(context, ancestry, batches, input));
-                    record(call.await)
-                } else {
-                    let call = pin!(app.propose(context, ancestry, batches, input));
-                    record(
-                        call.await
-                            .map(|proposed| proposed.map_or(Handoff::Wait, Handoff::Vote)),
-                    )
-                }
-            };
+        let mut call = context.child("application").spawn(move |task| {
+            let mut app = app;
+            let context = (task.with_attribute("round", round), consensus_context);
+            async move {
+                let record = |result| {
+                    if let Err(err @ ExecutionError::Fatal(_)) = &result {
+                        let _ = failure.set(format!("build failed: {err}"));
+                    }
+                    result
+                };
+                let invoke = async {
+                    if handoff {
+                        let call = pin!(app.prepare(context, ancestry, batches, input));
+                        record(call.await)
+                    } else {
+                        let call = pin!(app.propose(context, ancestry, batches, input));
+                        record(
+                            call.await
+                                .map(|proposed| proposed.map_or(Handoff::Wait, Handoff::Vote)),
+                        )
+                    }
+                };
 
-            // Preserve the runtime's panic policy as well as the actor's exit check.
-            match AssertUnwindSafe(invoke).catch_unwind().await {
-                Ok(result) => result,
-                Err(panic) => {
-                    let _ = failure.set(PANIC.into());
-                    resume_unwind(panic)
+                // Preserve the runtime's panic policy as well as the actor's exit check.
+                match AssertUnwindSafe(invoke).catch_unwind().await {
+                    Ok(result) => result,
+                    Err(panic) => {
+                        let _ = failure.set(PANIC.into());
+                        resume_unwind(panic)
+                    }
                 }
             }
+            .in_current_span()
         });
 
         // A failure can settle between the two branch polls. Aborting a spawned

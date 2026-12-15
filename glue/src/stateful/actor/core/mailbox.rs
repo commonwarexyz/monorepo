@@ -109,7 +109,7 @@ where
     A: Application<E>,
 {
     pub(super) span: Span,
-    pub(super) context: (E, A::Context),
+    pub(super) context: A::Context,
     pub(super) upstream: A::Input,
     pub(super) proposal: Proposal<Digested<A::Block>>,
 }
@@ -309,7 +309,7 @@ where
         );
         let request = ProposalRequest {
             span,
-            context,
+            context: context.1,
             upstream,
             proposal: Proposal::Prepare(response),
         };
@@ -333,7 +333,7 @@ where
         );
         let request = ProposalRequest {
             span,
-            context,
+            context: context.1,
             upstream,
             proposal: Proposal::Propose(response),
         };

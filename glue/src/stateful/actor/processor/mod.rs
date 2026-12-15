@@ -2305,10 +2305,7 @@ mod tests {
                 .build(
                     (context.child("actor"), Default::default()),
                     Sequential,
-                    (
-                        context.child("build"),
-                        consensus_context(parent.digest(), view),
-                    ),
+                    consensus_context(parent.digest(), view),
                     BoxedAncestry::new(marshal_ancestry::from_iter([digested(parent.clone())])),
                     Input {
                         upstream: (),

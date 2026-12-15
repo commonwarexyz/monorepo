@@ -349,10 +349,13 @@ pub trait Application<E>: Clone + Send + 'static {
     /// must also ensure the block commits to the merkleized batch's canonical root, because the
     /// sync targets cover only the ops root and operation range.
     ///
-    /// The call runs in its own task alongside finalization. Reads and merkleization wait while
-    /// [`Stateful`] mutates a database, as when a finalized block applies or a prune runs, and
-    /// such a mutation waits for the one storage call the build has in flight. Read through the
-    /// provided batches without holding database locks (see [`db::Reader::read`]).
+    /// The call runs alongside finalization in its own task. The runtime context belongs to
+    /// that task, so helpers spawned from it share the build's lifetime. Yield regularly or
+    /// offload long stretches of CPU work so the runtime can schedule finalization.
+    ///
+    /// Reads and merkleization wait while [`Stateful`] mutates a database. A mutation waits
+    /// for the one storage call the build has in flight. Read through the provided batches
+    /// without holding database locks (see [`db::Reader::read`]).
     ///
     /// Finalizing the parent leaves the batches valid. Finalizing a competing block makes later
     /// reads and merkleization fail on batches whose chain the databases are no longer on, and

@@ -141,7 +141,7 @@ where
             } => match message {
                 Message::Propose(ProposalRequest {
                     span,
-                    context: (_, context),
+                    context,
                     proposal,
                     ..
                 }, _) => {
