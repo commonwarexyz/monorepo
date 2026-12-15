@@ -16,7 +16,8 @@
 //!
 //! A blocking worker has no driver. Registration there hands the request
 //! to the blocking I/O worker, and the operation observes it through a
-//! [`Proxied`] (see [`proxy`]).
+//! [`Proxied`] (see [`proxy`]). A read that moves while opening its direct
+//! descriptor uses the same handoff to reach its original worker.
 //!
 //! [`proxy`]: super::engine::proxy
 
@@ -50,13 +51,44 @@ enum State {
         /// Permanent observation path once forwarding is requested.
         receiver: Option<oneshot::Receiver<Result<RequestOutput, Error>>>,
     },
-    /// Request handed to the blocking I/O worker.
+    /// Request handed to its owning worker through the mailbox.
     Proxied(Proxied),
     /// Request rejected by a closing worker, or by a blocking I/O worker that
     /// has failed, with closure not yet observed.
     Closed,
     /// Observation completed or released, with no cancellation identity retained.
     Done,
+}
+
+/// The worker that began a read whose descriptor is still being opened.
+/// Keeping a weak mailbox preserves its identity without keeping it alive.
+pub(crate) struct Origin(Weak<Mailbox>);
+
+impl Origin {
+    /// Preserve ring identity across descriptor preparation. Blocking tasks
+    /// prepare inline and register through their proxy in the same poll.
+    pub(crate) fn capture() -> Option<Self> {
+        Local::with_current(|local| {
+            local
+                .filter(|local| local.has_driver())
+                .map(|local| Self(Arc::downgrade(local.mailbox())))
+        })
+    }
+
+    /// A read that moved during preparation still belongs to its first worker.
+    /// On that worker, use normal admission so batches register together.
+    #[inline]
+    pub(crate) fn register(origin: Option<&Self>, request: Request) -> Operation {
+        if let Some(Self(mailbox)) = origin
+            && Local::owner(mailbox).is_none()
+        {
+            let state =
+                Proxied::register_on(request, mailbox).map_or(State::Closed, State::Proxied);
+            return Operation { state };
+        }
+
+        Operation::register(request)
+    }
 }
 
 /// Handle to an I/O request registered on a worker.

@@ -1,4 +1,9 @@
-//! The handoff of a blocking task's I/O requests to the blocking I/O worker.
+//! Handing I/O requests to a worker through its mailbox.
+//!
+//! A read that moves during direct descriptor preparation goes to the worker
+//! that first polled it. [`Proxied::register_on`] sends the admission straight
+//! to that worker. Only the operation can release the ticket because the read
+//! belongs to the original worker, independent of the task that resumes it.
 //!
 //! A blocking worker has no ring, since the kernel resources of a ring
 //! must not grow with blocking concurrency. Its root carries a [`Scope`], which
@@ -64,10 +69,9 @@ use std::{
     time::Instant,
 };
 
-/// A message of the blocking I/O handoff, carried in
-/// [`mailbox::Message::Proxy`].
+/// A handoff message carried in [`mailbox::Message::Proxy`].
 pub enum Message {
-    /// Admit a request that a blocking task hands to the blocking I/O worker.
+    /// Admit a request handed over by another thread.
     Admit(Box<Admission>),
     /// Stop observing a request handed over with [`Self::Admit`].
     Release(Arc<Ticket>),
@@ -84,7 +88,7 @@ impl Message {
         mailbox::Message::Proxy(Self::Release(ticket))
     }
 
-    /// Apply this handoff message to `driver`, the blocking I/O worker's, at
+    /// Apply this handoff message to the owning worker's `driver` at
     /// `now`, collecting callbacks in `deferred`. Runs no user code.
     pub fn apply(self, driver: &mut Driver, now: Instant, deferred: &mut Deferred) {
         match self {
@@ -126,7 +130,7 @@ impl Message {
     }
 }
 
-/// A request that a blocking task hands to the blocking I/O worker.
+/// A request handed to its owning worker through its mailbox.
 pub struct Admission {
     /// The request, owned by the message until the worker admits it.
     request: Request,
@@ -144,7 +148,7 @@ impl Admission {
         self.request.retains_on_orphan()
     }
 
-    /// Admit the request to `driver`, the blocking I/O worker's, at `now`, and
+    /// Admit the request to the owning worker's `driver` at `now`, and
     /// record its waiter ID in its ticket.
     fn admit(self, driver: &mut Driver, now: Instant, deferred: &mut Deferred) {
         let Self {
@@ -167,11 +171,11 @@ impl Admission {
     }
 }
 
-/// The identity of a handed-over request, shared by its operation, the proxy
-/// that handed it over, and the blocking I/O worker.
+/// The identity of a handed-over request, shared by its operation, the
+/// worker that admits it and, for a blocking task, the task's proxy.
 ///
 /// The ticket exists from registration, since the operation can be released
-/// before the blocking I/O worker has taken the request. The waiter ID that a
+/// before the owning worker has taken the request. The waiter ID that a
 /// release needs does not exist at registration. The worker's driver assigns
 /// it on admission, when the worker records it in the ticket, and the worker
 /// reads it back when it applies the release.
@@ -210,7 +214,7 @@ impl Ticket {
 
     /// End the request's observation. Returns whether this call ended it, in
     /// which case the caller sends [`Message::Release`] to stop the
-    /// observation on the blocking I/O worker.
+    /// observation on the owning worker.
     fn release(&self) -> bool {
         !self.released.swap(true, Ordering::AcqRel)
     }
@@ -374,17 +378,16 @@ pub fn sync(request: SyncRequest, sender: oneshot::Sender<Result<(), Error>>) {
 
 /// An operation's end of a handed-over request: its ticket and the channel its
 /// result comes through, which it observes from the start, whichever thread
-/// polls it, since it can never poll the request on the worker that performs
-/// its I/O.
+/// polls it.
 ///
 /// Dropping it releases the request unless its observation has ended. The
 /// channel, not a worker, holds the waker of the operation's last poll until
 /// the next poll or the drop. A drop usually destroys that waker at once,
 /// rather than deferring the destruction as a worker with a ring does, and a
 /// panic of its destructor then fails the task that drops the operation, unless
-/// that task is already unwinding. If the blocking I/O worker is sending the
-/// result meanwhile, it can destroy the waker instead, once its send ends, and
-/// a panic of the destructor then fails the blocking I/O worker and the runner.
+/// that task is already unwinding. If the owning worker is sending the result
+/// meanwhile, it can destroy the waker instead, once its send ends, and a
+/// panic of the destructor then fails that worker.
 pub struct Proxied(
     /// What the operation keeps until its observation ends.
     Option<Handoff>,
@@ -392,7 +395,7 @@ pub struct Proxied(
 
 /// What a proxied operation keeps until its observation ends.
 struct Handoff {
-    /// The blocking I/O worker, without extending its lifetime.
+    /// The owning worker, without extending its lifetime.
     mailbox: Weak<Mailbox>,
     /// The request's identity, released by the operation's drop or by the end
     /// of the registering root, whichever comes first.
@@ -408,11 +411,27 @@ impl Proxied {
     /// and destroying the request can run user code, so the caller holds no
     /// borrow of its worker.
     pub fn register(request: Request) -> Option<Self> {
+        Self::handoff(request, send)
+    }
+
+    /// Send a read that moved during preparation to its original worker.
+    /// Bypass the current thread's proxy even if a blocking task resumed it.
+    pub fn register_on(request: Request, mailbox: &Weak<Mailbox>) -> Option<Self> {
+        Self::handoff(request, |admission| {
+            mailbox.upgrade()?.send(Message::admit(admission)).ok()?;
+            Some(mailbox.clone())
+        })
+    }
+
+    /// Share a ticket with the worker that admits the request.
+    fn handoff(
+        request: Request,
+        send: impl FnOnce(Admission) -> Option<Weak<Mailbox>>,
+    ) -> Option<Self> {
         let (sender, receiver) = oneshot::channel();
 
-        // The ticket identifies the request on both sides. This operation keeps
-        // a copy to release the request when dropped, and the proxy keeps one
-        // to release it when the root ends.
+        // This operation keeps a copy to release the request when dropped.
+        // A blocking task's proxy also keeps one to release when its root ends.
         let ticket = Arc::new(Ticket::new());
         let admission = Admission {
             request,

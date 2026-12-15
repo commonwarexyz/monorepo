@@ -44,6 +44,7 @@
 //! buffered. The first uncached read of a nonempty range opens a second, read-only `O_DIRECT`
 //! descriptor on the open's file. The open keeps the descriptor until it is dropped, so every open
 //! that served an uncached read holds two descriptors. The first such read waits for the open.
+//! A pending read still targets the first worker if it moves during preparation.
 //! A [crate::Blob::read_many] stream starts preparation on first poll. Once the descriptor
 //! decision is ready the batch registers every read together, before yielding any range or
 //! returning a [crate::Blob::start_read_many] handle.
@@ -89,7 +90,7 @@ use crate::{
             WriteAtRequest, WriteIntent,
         },
         offload, offload_guarded,
-        operation::{self, Operation},
+        operation::{self, Operation, Origin},
         storage_pool,
     },
 };
@@ -534,19 +535,26 @@ impl Blob {
 
     /// Open the direct descriptor on first use for a nonempty uncached read.
     ///
-    /// Returns whether this read can use the descriptor. Filesystem rejection or any other failure
-    /// to open the descriptor selects buffered I/O for this read.
-    async fn prepare_direct_read(&self, options: ReadOptions, reads_bytes: bool) -> bool {
+    /// Capture the owner only on the cold path. Rejection or a temporary
+    /// failure to open the descriptor selects buffered I/O for this read.
+    async fn prepare_direct_read(
+        &self,
+        options: ReadOptions,
+        reads_bytes: bool,
+    ) -> (bool, Option<Origin>) {
         if !reads_bytes || !options.contains(ReadOptions::DONT_CACHE) {
-            return false;
+            return (false, None);
         }
         if let Some(ready) = self.shared.direct_status() {
-            return ready;
+            return (ready, None);
         }
+
+        let origin = Origin::capture();
         let shared = self.shared.clone();
-        offload(move || Ok(shared.open_direct().is_some()))
+        let direct = offload(move || Ok(shared.open_direct().is_some()))
             .await
-            .unwrap_or(false)
+            .unwrap_or(false);
+        (direct, origin)
     }
 
     /// Register a read of the `len` bytes at physical `offset` on the current worker.
@@ -555,7 +563,14 @@ impl Blob {
     /// read reports 0 as the end of the blob. When `direct` is set, a range with a representable
     /// aligned superset uses the open's direct descriptor. Other ranges use a buffered read into a
     /// new buffer, with the `RWF_DONTCACHE` hint when uncached and while the open supports it.
-    fn register(&self, direct: bool, offset: u64, len: usize, options: ReadOptions) -> RangeRead {
+    fn register(
+        &self,
+        direct: bool,
+        origin: Option<&Origin>,
+        offset: u64,
+        len: usize,
+        options: ReadOptions,
+    ) -> RangeRead {
         if len == 0 {
             return RangeRead::Ready(Some(Ok(IoBufsMut::default())));
         }
@@ -572,7 +587,7 @@ impl Blob {
                 };
                 ReadAtRequest::new(self.shared.clone(), offset, buf, cache)
             });
-        RangeRead::Pending(Operation::register(Request::ReadAt(request)))
+        RangeRead::Pending(Origin::register(origin, Request::ReadAt(request)))
     }
 
     /// Register a read of every physical range of a batch on the current worker, returning the
@@ -582,12 +597,12 @@ impl Blob {
     async fn register_all(&self, ranges: &[(u64, usize)], options: ReadOptions) -> Vec<RangeRead> {
         // An uncached batch opens the direct descriptor at most once, and only when it has a
         // range to read.
-        let direct = self
+        let (direct, origin) = self
             .prepare_direct_read(options, ranges.iter().any(|&(_, len)| len > 0))
             .await;
         ranges
             .iter()
-            .map(|&(offset, len)| self.register(direct, offset, len, options))
+            .map(|&(offset, len)| self.register(direct, origin.as_ref(), offset, len, options))
             .collect()
     }
 }
@@ -628,8 +643,9 @@ impl crate::Blob for Blob {
         // The registered read's own buffer is returned, so an uncached direct read hands out its
         // aligned buffer narrowed to the range without a copy.
         let offset = self.physical_offset(offset, len)?;
-        let direct = self.prepare_direct_read(options, len > 0).await;
-        self.register(direct, offset, len, options).await
+        let (direct, origin) = self.prepare_direct_read(options, len > 0).await;
+        self.register(direct, origin.as_ref(), offset, len, options)
+            .await
     }
 
     async fn read_at_buf(
@@ -654,9 +670,8 @@ impl crate::Blob for Blob {
         // An uncached read reads its aligned superset directly when it can and copies the range
         // into the caller's buffers. Any other read fills the caller's buffers through the open's
         // file, with the RWF_DONTCACHE hint when uncached.
-        let direct = self
-            .prepare_direct_read(options, true)
-            .await
+        let (direct, origin) = self.prepare_direct_read(options, true).await;
+        let direct = direct
             .then(|| ReadAtRequest::direct(self.shared.clone(), offset, len))
             .flatten();
         let (request, original_bufs) = match direct {
@@ -673,7 +688,7 @@ impl crate::Blob for Blob {
             }
         };
 
-        let output = Operation::register(Request::ReadAt(request))
+        let output = Origin::register(origin.as_ref(), Request::ReadAt(request))
             .await
             .map_err(|_| Error::ReadFailed)?;
         let RequestOutput::ReadAt(result) = output else {
@@ -700,7 +715,7 @@ impl crate::Blob for Blob {
         let ranges = self.physical_ranges(ranges);
 
         // Constructing the stream needs no worker. After direct descriptor preparation,
-        // register every read on the polling worker at once.
+        // register every read on the first polling worker.
         stream::once(async move {
             match ranges {
                 Ok(ranges) => self.register_all(&ranges, options).await,
@@ -3208,6 +3223,7 @@ mod tests {
             assert!(
                 blob.prepare_direct_read(ReadOptions::DONT_CACHE, true)
                     .await
+                    .0
             );
             storage.remove("partition", Some(b"queued")).await.unwrap();
             drop(storage);
@@ -4154,6 +4170,70 @@ mod tests {
             drop(blob);
             context.remove("partition", None).await.unwrap();
         });
+    }
+
+    /// A first direct read can move after dispatching its descriptor open, before
+    /// the ring has seen the read. A different runner must not adopt that read.
+    #[test]
+    fn test_cold_reads_keep_their_first_worker() {
+        for shutdown in [false, true] {
+            let (storage, directory) = create_test_storage();
+            let cfg = iouring::Config::default()
+                .with_worker_threads(NZUsize!(1))
+                .with_max_blocking_threads(NZU32!(1));
+
+            let pending = iouring::Runner::new(cfg).start(|ctx| async move {
+                let (blob, _) = storage.open("p", b"blob").await.unwrap();
+                blob.write_at(0, b"abc", WriteOptions::SYNC).await.unwrap();
+
+                // Keep the descriptor job queued until every read has yielded.
+                let (entered, gate) = oneshot::channel();
+                let (release, wait) = std::sync::mpsc::channel();
+                let busy = ctx.child("busy").shared(true).spawn(move |_| async move {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                });
+                gate.await.unwrap();
+
+                let mut reads = Box::pin(async move {
+                    let opts = ReadOptions::DONT_CACHE;
+                    let buf = IoBufMut::with_capacity(3);
+                    let (single, buffered, batch) = futures::join!(
+                        blob.read_at(0, 3, opts),
+                        blob.read_at_buf(0, 3, buf, opts),
+                        blob.read_many(&[(0, 3)], opts).try_collect::<Vec<_>>(),
+                    );
+                    if shutdown {
+                        assert!(matches!(single, Err(Error::ReadFailed)));
+                        assert!(matches!(buffered, Err(Error::ReadFailed)));
+                        assert!(matches!(batch, Err(Error::ReadFailed)));
+                    } else {
+                        assert_eq!(single.unwrap().coalesce().as_ref(), b"abc");
+                        assert_eq!(buffered.unwrap().coalesce().as_ref(), b"abc");
+                        assert_eq!(batch.unwrap().pop().unwrap().1.coalesce().as_ref(), b"abc");
+                    }
+                });
+                assert!(futures::poll!(&mut reads).is_pending());
+                release.send(()).unwrap();
+                busy.await.unwrap();
+
+                if shutdown {
+                    return Some(reads);
+                }
+
+                let observer = thread::spawn(move || futures::executor::block_on(reads));
+                while !observer.is_finished() {
+                    ctx.sleep(Duration::from_millis(1)).await;
+                }
+                observer.join().unwrap();
+                None
+            });
+
+            if let Some(reads) = pending {
+                iouring::Runner::default().start(|_| reads);
+            }
+            fs::remove_dir_all(directory).unwrap();
+        }
     }
 
     /// Constructing a read_many stream needs no worker and registers nothing. The worker that
