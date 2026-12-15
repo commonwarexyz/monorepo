@@ -53,24 +53,12 @@ impl<K: Ord + Copy, V> Partition<K, V> {
         prefetch::prefetch_lines(self.vals.as_ptr(), self.vals.len(), PREFETCH_LINES);
     }
 
-    /// Move every entry out of the partition, leaving it empty, returning one `(key, values)` pair
-    /// per distinct key with its values in their current run order.
-    pub(super) fn drain_runs(&mut self) -> Vec<(K, Vec<V>)> {
-        let keys = std::mem::take(&mut self.keys);
-        let vals = std::mem::take(&mut self.vals);
-        let mut vals = vals.into_iter();
-        let mut runs = Vec::new();
-        let mut i = 0;
-        while i < keys.len() {
-            let key = keys[i];
-            let mut j = i + 1;
-            while j < keys.len() && keys[j] == key {
-                j += 1;
-            }
-            runs.push((key, vals.by_ref().take(j - i).collect()));
-            i = j;
-        }
-        runs
+    /// Move every `(key, value)` entry out of the partition in sorted key / run order, leaving it
+    /// empty.
+    pub(super) fn drain(&mut self) -> std::iter::Zip<std::vec::IntoIter<K>, std::vec::IntoIter<V>> {
+        std::mem::take(&mut self.keys)
+            .into_iter()
+            .zip(std::mem::take(&mut self.vals))
     }
 
     /// Index of the first entry whose key is `>= key` (the start of `key`'s run, or its insertion
@@ -294,16 +282,16 @@ mod tests {
     }
 
     #[test]
-    fn test_partition_drain_runs() {
+    fn test_partition_drain() {
         let mut p = Partition::<u16, u64>::default();
         // Two runs: key 10 with three appended values, key 20 with one.
         for (k, v) in [(10u16, 1u64), (20, 2), (10, 11), (10, 111)] {
             insert(&mut p, k, v);
         }
         assert_eq!(p.len(), 4);
-        let runs = p.drain_runs();
-        // One pair per distinct key, ascending, preserving each run's order.
-        assert_eq!(runs, vec![(10, vec![1, 11, 111]), (20, vec![2])]);
+        let entries: Vec<_> = p.drain().collect();
+        // Sorted by key, preserving each run's append order.
+        assert_eq!(entries, vec![(10, 1), (10, 11), (10, 111), (20, 2)]);
         // The partition is left empty.
         assert!(p.is_empty());
         assert_eq!(p.len(), 0);
