@@ -21,7 +21,6 @@ use commonware_cryptography_ml_dsa as ml_dsa;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use commonware_cryptography_ml_kem::MlKem768;
 use commonware_runtime::{Error as RuntimeError, Runner as _, deterministic, mocks};
-use commonware_utils::sequence::U64;
 use rstest::rstest;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -49,16 +48,24 @@ fn label(peer: u64) -> Name {
     key(peer + 100)
 }
 
-/// Returns the handshake of `peer` under `name` with a configuration for each of `kinds`.
-fn multi(name: Name, peer: u64, kinds: &[TestKind]) -> Sake<Name> {
-    let mut handshake = Sake::new(name, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
+fn multi_identity(name: Name, peer: u64, kinds: &[TestKind]) -> Identity<Name> {
+    let mut identity = Identity::new(name);
     for kind in kinds {
-        handshake = match kind {
-            TestKind::Ed25519 => handshake.with(ed25519::PrivateKey::from_seed(peer), X25519),
-            TestKind::Secp256r1 => handshake.with(secp256r1::PrivateKey::from_seed(peer), X25519),
+        identity = match kind {
+            TestKind::Ed25519 => identity.with(ed25519::PrivateKey::from_seed(peer), X25519),
+            TestKind::Secp256r1 => identity.with(secp256r1::PrivateKey::from_seed(peer), X25519),
         };
     }
-    handshake
+    identity
+}
+
+/// Returns the handshake of `peer` under `name` with a configuration for each of `kinds`.
+fn multi(name: Name, peer: u64, kinds: &[TestKind]) -> Sake<Name> {
+    Sake::new(
+        multi_identity(name, peer, kinds),
+        SYNCHRONY_BOUND,
+        MAX_HANDSHAKE_AGE,
+    )
 }
 
 /// Returns the suite of a peer named by its Ed25519 key at the legacy `version`.
@@ -538,7 +545,7 @@ impl Mode for Counting {
 fn counting<P: 'static, K: 'static>(handshake: &mut Sake<Name>) -> Arc<AtomicUsize> {
     let id = Id::of::<P, K>();
     let listens = Arc::new(AtomicUsize::new(0));
-    for (types, mode) in Arc::make_mut(&mut handshake.signers.0) {
+    for (types, mode) in Arc::make_mut(&mut handshake.identity.signers) {
         if *types == id.types {
             *mode = Arc::new(Counting {
                 inner: mode.clone(),
@@ -611,14 +618,22 @@ fn test_listener_checks_only_the_claimed_version(#[case] v2: bool) {
     assert_eq!(listener_checks.load(Ordering::Relaxed), 1);
 }
 
+fn held_identity(name: Name, peers: &[u64]) -> Identity<Name> {
+    let mut identity = Identity::new(name);
+    for peer in peers {
+        identity = identity.with(ed25519::PrivateKey::from_seed(*peer), X25519);
+    }
+    identity
+}
+
 /// Returns the Ed25519 and X25519 handshake of a peer under `name` that holds the keys of
 /// `peers`, added in that order.
 fn holding(name: Name, peers: &[u64]) -> Sake<Name> {
-    let mut handshake = Sake::new(name, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
-    for peer in peers {
-        handshake = handshake.with(ed25519::PrivateKey::from_seed(*peer), X25519);
-    }
-    handshake
+    Sake::new(
+        held_identity(name, peers),
+        SYNCHRONY_BOUND,
+        MAX_HANDSHAKE_AGE,
+    )
 }
 
 /// Returns the suite of a peer whose name is a label for the Ed25519 key of `peer`, with
@@ -661,7 +676,7 @@ fn test_own_suite_chooses_the_signer(
 ) {
     let handshake = holding(key(0), &[0, 10]);
     let chosen = handshake
-        .signers
+        .identity
         .local(&peer, own.as_ref(), &key(0).encode());
     let Some((signer, suite)) = expected else {
         assert!(matches!(chosen, Err(Error::Unsupported)));
@@ -678,7 +693,7 @@ fn test_own_suite_chooses_the_signer(
 fn test_a_label_has_no_legacy_own_suite(#[values(Legacy::V0, Legacy::V1)] version: Legacy) {
     let handshake = holding(label(0), &[0, 10]);
     let chosen = handshake
-        .signers
+        .identity
         .local(&keyed(version), None, &label(0).encode());
     assert!(matches!(chosen, Err(Error::UnableToDecode(_))));
 }
@@ -847,23 +862,19 @@ fn test_a_key_has_one_suite_under_v2() {
     }
 }
 
-/// Checks that clones of a handshake share one list of signers, and that a handshake built
+/// Checks that clones of an identity share one list of signers, and that an identity built
 /// from a clone with another signer leaves the signers of the first as they were.
 #[test]
 fn test_clones_share_their_signers() {
-    let handshake = holding(label(0), &[0]);
-    let clone = handshake.clone();
-    assert!(Arc::ptr_eq(&handshake.signers.0, &clone.signers.0));
+    let identity = held_identity(label(0), &[0]);
+    let clone = identity.clone();
+    assert!(Arc::ptr_eq(&identity.signers, &clone.signers));
 
     let built = clone.with(ed25519::PrivateKey::from_seed(10), X25519);
-    assert!(!Arc::ptr_eq(&handshake.signers.0, &built.signers.0));
+    assert!(!Arc::ptr_eq(&identity.signers, &built.signers));
     assert!(built.sign(&labeled(10, 7), NAMESPACE, MESSAGE).is_some());
-    assert!(
-        handshake
-            .sign(&labeled(10, 7), NAMESPACE, MESSAGE)
-            .is_none()
-    );
-    assert!(handshake.sign(&labeled(0, 7), NAMESPACE, MESSAGE).is_some());
+    assert!(identity.sign(&labeled(10, 7), NAMESPACE, MESSAGE).is_none());
+    assert!(identity.sign(&labeled(0, 7), NAMESPACE, MESSAGE).is_some());
 }
 
 /// Checks that a listener returns the listed own suite that names the key it answered with.
@@ -981,7 +992,7 @@ fn test_listener_refuses_an_unknown_key_before_the_syn(
             dialer: key_hash(&key(dialer).encode()),
             listener: key_hash(&key(listener).encode()),
         };
-        send_claim(&mut dialer_sink, label(0), Some(claim))
+        send_claim(&mut dialer_sink, &label(0), Some(claim))
             .await
             .unwrap();
         let syn = vec![0; Syn::<ed25519::Signature, X25519>::SIZE];
@@ -1172,8 +1183,9 @@ impl Sink for Unwritten {
 fn test_dial_panics_on_an_own_suite_that_does_not_pair(#[case] suite: Suite, #[case] own: Suite) {
     deterministic::Runner::default().start(|context| async move {
         let (_peer_sink, mut stream) = mocks::Channel::init();
-        let _ = multi(key(0), 0, &[TestKind::Ed25519, TestKind::Secp256r1])
-            .with(ed25519::PrivateKey::from_seed(10), X25519)
+        let identity = multi_identity(key(0), 0, &[TestKind::Ed25519, TestKind::Secp256r1])
+            .with(ed25519::PrivateKey::from_seed(10), X25519);
+        let _ = Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE)
             .dial(
                 context,
                 b"sake",
@@ -1248,7 +1260,7 @@ fn test_upgrade_dial_with_another_record_version_panics() {
         let _ = crate::Upgrader::dial(
             upgrader,
             context,
-            NAMESPACE,
+            NAMESPACE.get(),
             1024,
             label(1),
             cups::Suite::new(labeled(1, 7), cups::Version::V1),
@@ -1325,8 +1337,32 @@ fn test_pairs() {
 
 /// Returns a [Sake] handshake of `peer` under `name` over Ed25519 and X25519.
 fn stock<N>(name: N, peer: u64) -> Sake<N> {
-    Sake::new(name, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE)
-        .with(ed25519::PrivateKey::from_seed(peer), X25519)
+    Sake::new(
+        Identity::new(name).with(ed25519::PrivateKey::from_seed(peer), X25519),
+        SYNCHRONY_BOUND,
+        MAX_HANDSHAKE_AGE,
+    )
+}
+
+#[test]
+fn numeric_labels_authenticate_and_exchange_records() {
+    // Use fixed-width numeric labels for the two peers.
+    let dialer = Cups::<_, ChaCha20Poly1305>::new(stock(10u64, 0));
+    let listener = Cups::new(stock(20u64, 1));
+    let entry = dialer.named::<ed25519::PublicKey, _>(X25519, 7, cups::Version::V1);
+    let accepted = entry.suite(&key(0));
+
+    // The listener authenticates the dialer's label under its registered key.
+    let (name, used, delivered) = upgrade(
+        dialer,
+        20,
+        entry.suite(&key(1)),
+        listener,
+        vec![accepted.clone()],
+    );
+    assert_eq!(name, 10);
+    assert_eq!(used, accepted);
+    delivered.unwrap();
 }
 
 /// Checks that a multi-configuration peer and a single-configuration peer, each named by a label,
@@ -1445,11 +1481,10 @@ fn test_a_peer_is_keyed_per_configuration() {
     let v1_recoverable = Suite::keyed::<recoverable::PublicKey, _>(X25519, Legacy::V1);
     let dialer = || {
         Sake::new(
-            name(signer(0).public_key()),
+            Identity::new(name(signer(0).public_key())).with(signer(0), X25519),
             SYNCHRONY_BOUND,
             MAX_HANDSHAKE_AGE,
         )
-        .with(signer(0), X25519)
     };
 
     // A name of another type than the key creates the keyed entry when its bytes encode a key
@@ -1459,11 +1494,10 @@ fn test_a_peer_is_keyed_per_configuration() {
 
     // Transport V1 succeeds when the name bytes equal the recoverable key.
     let listener = Sake::new(
-        name(signer(1).public_key()),
+        Identity::new(name(signer(1).public_key())).with(signer(1), X25519),
         SYNCHRONY_BOUND,
         MAX_HANDSHAKE_AGE,
-    )
-    .with(signer(1), X25519);
+    );
     let (dialed, listened) = handshake(
         dialer(),
         name(signer(1).public_key()),
@@ -1475,9 +1509,13 @@ fn test_a_peer_is_keyed_per_configuration() {
 
     // Legacy record sign/verify reject V1 when the signer's key type differs from N.
     let d = dialer();
-    assert!(d.sign(&v1_recoverable, NAMESPACE, b"msg").is_none());
-    let raw_sig = signer(0).sign(NAMESPACE, b"msg").encode();
-    assert!(!d.verify(
+    assert!(
+        d.identity()
+            .sign(&v1_recoverable, NAMESPACE, b"msg")
+            .is_none()
+    );
+    let raw_sig = signer(0).sign(NAMESPACE.get(), b"msg").encode();
+    assert!(!d.identity().verify(
         &name(signer(0).public_key()),
         &v1_recoverable,
         NAMESPACE,
@@ -1488,9 +1526,13 @@ fn test_a_peer_is_keyed_per_configuration() {
     // V2 connects under recoverable::PublicKey even when N is secp256r1::PublicKey.
     let standard = secp256r1::PrivateKey::from_seed(2);
     let make_listener = || -> Sake<Wide> {
-        Sake::new(standard.public_key(), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE)
-            .with(standard.clone(), X25519)
-            .with(signer(1), X25519)
+        Sake::new(
+            Identity::new(standard.public_key())
+                .with(standard.clone(), X25519)
+                .with(signer(1), X25519),
+            SYNCHRONY_BOUND,
+            MAX_HANDSHAKE_AGE,
+        )
     };
     let v2_suite = Suite::named(signer(0).public_key(), X25519, 0);
     let (dialed, listened) = handshake(
@@ -1507,10 +1549,18 @@ fn test_a_peer_is_keyed_per_configuration() {
     let std_b = secp256r1::PrivateKey::from_seed(11);
     let v1_standard = Suite::keyed::<secp256r1::PublicKey, _>(X25519, Legacy::V1);
     let (dialed, listened) = handshake(
-        Sake::new(std_a.public_key(), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE).with(std_a, X25519),
+        Sake::new(
+            Identity::new(std_a.public_key()).with(std_a, X25519),
+            SYNCHRONY_BOUND,
+            MAX_HANDSHAKE_AGE,
+        ),
         std_b.public_key(),
         v1_standard.clone(),
-        Sake::new(std_b.public_key(), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE).with(std_b, X25519),
+        Sake::new(
+            Identity::new(std_b.public_key()).with(std_b, X25519),
+            SYNCHRONY_BOUND,
+            MAX_HANDSHAKE_AGE,
+        ),
         vec![v1_standard],
     );
     assert_eq!(dialed.unwrap().summarize(), listened.unwrap().2.summarize());
@@ -1545,10 +1595,10 @@ fn test_a_keyed_name_must_be_a_key() {
 
     // An Ed25519 key is longer than a number.
     let (dialing, _) = handshake(
-        stock(U64::new(0), 0),
-        U64::new(1),
+        stock(0u64, 0),
+        1,
         keyed(Legacy::V1),
-        stock(U64::new(1), 1),
+        stock(1u64, 1),
         vec![keyed(Legacy::V1)],
     );
     assert!(matches!(dialing, Err(Error::UnableToDecode(_))));
@@ -1656,9 +1706,13 @@ mod ml_kem_tests {
     /// Returns the handshake of `peer` under `name` with an X25519 and a `kem` configuration
     /// for its Ed25519 key.
     fn two_kems<K: Kem>(name: Name, peer: u64, kem: K) -> Sake<Name> {
-        Sake::new(name, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE)
-            .with(ed25519::PrivateKey::from_seed(peer), X25519)
-            .with(ed25519::PrivateKey::from_seed(peer), kem)
+        Sake::new(
+            Identity::new(name)
+                .with(ed25519::PrivateKey::from_seed(peer), X25519)
+                .with(ed25519::PrivateKey::from_seed(peer), kem),
+            SYNCHRONY_BOUND,
+            MAX_HANDSHAKE_AGE,
+        )
     }
 
     /// Checks that the KEM of a suite tells apart two configurations with one key type. A listener
@@ -1839,8 +1893,24 @@ fn test_signer_is_added_once() {
     let _ = multi(key(0), 0, &[TestKind::Ed25519, TestKind::Ed25519]);
 }
 
-const NAMESPACE: &[u8] = b"multi_signatures";
+const NAMESPACE: NonEmptyBytes<'_> = NonEmptyBytes!(b"multi_signatures");
 const MESSAGE: &[u8] = b"message";
+
+#[test]
+fn application_signatures_exclude_transcript_summaries() {
+    let namespace = NonEmptyBytes!(&[0]);
+    let signer = multi_identity(key(0), 0, &[TestKind::Ed25519]);
+    let suite = named_suite(0, TestKind::Ed25519);
+    let summary = Transcript::new(NAMESPACE.get(), Framing::V1).summarize();
+    let transcript = summary.sign(&ed25519::PrivateKey::from_seed(0)).encode();
+
+    // Even a signature over the exact summary bytes belongs to one domain.
+    let application = signer.sign(&suite, namespace, summary.as_ref()).unwrap();
+    let signature = ed25519::Signature::decode(application).unwrap();
+    assert!(!summary.verify(&key(0), &signature));
+    assert!(!signer.verify(&key(0), &suite, namespace, summary.as_ref(), &transcript));
+    assert!(!signer.verify_keyed(&key(0), namespace, summary.as_ref(), &transcript));
+}
 
 /// Checks that a signature made for a suite verifies under the key that suite gives the peer
 /// and under no other: not for another message, under a suite that gives another key, or under
@@ -1854,8 +1924,8 @@ fn test_signature_verifies_under_its_configuration(
         TestKind::Ed25519 => TestKind::Secp256r1,
         TestKind::Secp256r1 => TestKind::Ed25519,
     };
-    let signer = multi(label(0), 0, &kinds);
-    let verifier = multi(label(1), 1, &kinds);
+    let signer = multi_identity(label(0), 0, &kinds);
+    let verifier = multi_identity(label(1), 1, &kinds);
 
     // The signature verifies under the suite it was made for.
     let suite = named_suite(0, kind);
@@ -1885,8 +1955,8 @@ fn test_signature_verifies_under_its_configuration(
 #[test]
 fn test_keyed_signature_verifies_under_the_name() {
     let kinds = [TestKind::Ed25519, TestKind::Secp256r1];
-    let signer = multi(key(0), 0, &kinds);
-    let verifier = multi(key(1), 1, &kinds);
+    let signer = multi_identity(key(0), 0, &kinds);
+    let verifier = multi_identity(key(1), 1, &kinds);
     let suite = keyed(Legacy::V1);
     let signature = signer.sign(&suite, NAMESPACE, MESSAGE).unwrap();
     assert!(verifier.verify(&key(0), &suite, NAMESPACE, MESSAGE, signature.as_ref()));
@@ -1895,7 +1965,7 @@ fn test_keyed_signature_verifies_under_the_name() {
     assert!(!verifier.verify_keyed(&key(2), NAMESPACE, MESSAGE, signature.as_ref()));
 
     // Legacy V0/V1 sign rejects a keyed suite when the local peer is not named by that key.
-    let labeled = multi(label(0), 0, &kinds);
+    let labeled = multi_identity(label(0), 0, &kinds);
     assert!(labeled.sign(&suite, NAMESPACE, MESSAGE).is_none());
 
     // An Ed25519 name is not a secp256r1 key: sign returns None, and verify rejects a
@@ -1903,17 +1973,17 @@ fn test_keyed_signature_verifies_under_the_name() {
     let secp_v1 = Suite::keyed::<secp256r1::PublicKey, _>(X25519, Legacy::V1);
     assert!(signer.sign(&secp_v1, NAMESPACE, MESSAGE).is_none());
     let signature = secp256r1::PrivateKey::from_seed(0)
-        .sign(NAMESPACE, MESSAGE)
+        .sign(NAMESPACE.get(), MESSAGE)
         .encode();
     assert!(!verifier.verify(&key(0), &secp_v1, NAMESPACE, MESSAGE, signature.as_ref()));
 }
 
-/// Checks that a handshake without the configuration a suite selects neither signs nor
+/// Checks that an identity without the configuration a suite selects neither signs nor
 /// verifies under it.
 #[test]
 fn test_signature_needs_the_configuration() {
-    let full = multi(label(0), 0, &[TestKind::Ed25519, TestKind::Secp256r1]);
-    let partial = multi(label(1), 1, &[TestKind::Ed25519]);
+    let full = multi_identity(label(0), 0, &[TestKind::Ed25519, TestKind::Secp256r1]);
+    let partial = multi_identity(label(1), 1, &[TestKind::Ed25519]);
     let suite = named_suite(0, TestKind::Secp256r1);
     assert!(partial.sign(&suite, NAMESPACE, MESSAGE).is_none());
     let signature = full.sign(&suite, NAMESPACE, MESSAGE).unwrap();
@@ -1926,51 +1996,43 @@ fn test_signature_needs_the_configuration() {
 #[test]
 fn test_sign_uses_the_key_the_own_suite_names() {
     let made_by = |signature: &IoBuf, peer: u64| {
-        let expected = ed25519::PrivateKey::from_seed(peer).sign(NAMESPACE, MESSAGE);
+        let expected = ed25519::PrivateKey::from_seed(peer).sign(NAMESPACE.get(), MESSAGE);
         signature.as_ref() == expected.encode().as_ref()
     };
     let versions = [Legacy::V0, Legacy::V1];
 
     // A named suite names its key, held or not, in whatever order the signers were added.
     for added in [[0, 10], [10, 0]] {
-        let handshake = holding(label(0), &added);
+        let identity = held_identity(label(0), &added);
         for peer in added {
             let suite = labeled(peer, 7);
-            let signature = handshake.sign(&suite, NAMESPACE, MESSAGE).unwrap();
+            let signature = identity.sign(&suite, NAMESPACE, MESSAGE).unwrap();
             assert!(made_by(&signature, peer));
-            assert!(handshake.verify(&label(0), &suite, NAMESPACE, MESSAGE, signature.as_ref()));
+            assert!(identity.verify(&label(0), &suite, NAMESPACE, MESSAGE, signature.as_ref()));
         }
-        assert!(
-            handshake
-                .sign(&labeled(99, 7), NAMESPACE, MESSAGE)
-                .is_none()
-        );
+        assert!(identity.sign(&labeled(99, 7), NAMESPACE, MESSAGE).is_none());
 
         // A keyed suite names the key the local name encodes, and a label encodes none.
         for version in versions {
-            assert!(
-                handshake
-                    .sign(&keyed(version), NAMESPACE, MESSAGE)
-                    .is_none()
-            );
+            assert!(identity.sign(&keyed(version), NAMESPACE, MESSAGE).is_none());
         }
     }
 
     // A keyed suite names the key the local name encodes at each version, although key 10 is
     // the default signer.
-    let handshake = holding(key(0), &[0, 10]);
+    let identity = held_identity(key(0), &[0, 10]);
     for version in versions {
         let suite = keyed(version);
-        let signature = handshake.sign(&suite, NAMESPACE, MESSAGE).unwrap();
+        let signature = identity.sign(&suite, NAMESPACE, MESSAGE).unwrap();
         assert!(made_by(&signature, 0));
-        assert!(handshake.verify(&key(0), &suite, NAMESPACE, MESSAGE, signature.as_ref()));
+        assert!(identity.verify(&key(0), &suite, NAMESPACE, MESSAGE, signature.as_ref()));
     }
 
     // A suite whose configuration was not added, or holds another key type than the name
     // encodes, names no held key.
     let secp = Suite::named(secp256r1::PrivateKey::from_seed(0).public_key(), X25519, 7);
-    assert!(handshake.sign(&secp, NAMESPACE, MESSAGE).is_none());
-    let both = multi(key(0), 0, &[TestKind::Ed25519, TestKind::Secp256r1]);
+    assert!(identity.sign(&secp, NAMESPACE, MESSAGE).is_none());
+    let both = multi_identity(key(0), 0, &[TestKind::Ed25519, TestKind::Secp256r1]);
     assert!(both.sign(&secp, NAMESPACE, MESSAGE).is_some());
     let secp_keyed = Suite::keyed::<secp256r1::PublicKey, _>(X25519, Legacy::V1);
     assert!(both.sign(&secp_keyed, NAMESPACE, MESSAGE).is_none());
@@ -1983,13 +2045,13 @@ fn test_signature_width_follows_the_suite(#[values(false, true)] ml_dsa_first: b
     type MlDsa = ml_dsa::PrivateKey<ml_dsa::MlDsa65>;
     let ed25519_signer = ed25519::PrivateKey::from_seed(0);
     let ml_dsa_signer = MlDsa::from_seed(0);
-    let handshake = Sake::new(label(0), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
-    let handshake = if ml_dsa_first {
-        handshake
+    let identity = Identity::new(label(0));
+    let identity = if ml_dsa_first {
+        identity
             .with(ml_dsa_signer.clone(), X25519)
             .with(ed25519_signer.clone(), X25519)
     } else {
-        handshake
+        identity
             .with(ed25519_signer.clone(), X25519)
             .with(ml_dsa_signer.clone(), X25519)
     };
@@ -1999,21 +2061,24 @@ fn test_signature_width_follows_the_suite(#[values(false, true)] ml_dsa_first: b
         (&ed25519_suite, ed25519::Signature::SIZE),
         (&ml_dsa_suite, ml_dsa::Signature::<ml_dsa::MlDsa65>::SIZE),
     ];
-    assert_eq!(handshake.max_signature_size(), widths[1].1);
+    assert_eq!(identity.max_signature_size(), widths[1].1);
     assert_eq!(
-        handshake.keyed_signature_size(),
+        identity.keyed_signature_size(),
         Some(ed25519::Signature::SIZE)
     );
 
     for (suite, width) in widths {
-        let signature = handshake.sign(suite, NAMESPACE, MESSAGE).unwrap();
+        let signature = identity.sign(suite, NAMESPACE, MESSAGE).unwrap();
         assert_eq!(signature.len(), width);
-        assert!(handshake.verify(&label(0), suite, NAMESPACE, MESSAGE, signature.as_ref()));
+        assert!(identity.verify(&label(0), suite, NAMESPACE, MESSAGE, signature.as_ref()));
     }
-    let signature = handshake.sign(&ed25519_suite, NAMESPACE, MESSAGE).unwrap();
+    let signature = identity.sign(&ed25519_suite, NAMESPACE, MESSAGE).unwrap();
     assert_eq!(
         signature.as_ref(),
-        ed25519_signer.sign(NAMESPACE, MESSAGE).encode().as_ref()
+        ed25519_signer
+            .sign(NAMESPACE.get(), MESSAGE)
+            .encode()
+            .as_ref()
     );
 }
 
@@ -2128,7 +2193,7 @@ fn test_listen_panics_on_an_unpaired_admission(#[case] peer: Suite, #[case] own:
     deterministic::Runner::timed(Duration::from_secs(5)).start(move |context| async move {
         let (mut dialer_sink, mut listener_stream) = mocks::Channel::init();
         let (mut listener_sink, _dialer_stream) = mocks::Channel::init();
-        send_claim(&mut dialer_sink, label(0), None).await.unwrap();
+        send_claim(&mut dialer_sink, &label(0), None).await.unwrap();
         let _ = holding(label(1), &[1])
             .listen(
                 context,

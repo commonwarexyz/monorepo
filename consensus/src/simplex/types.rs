@@ -328,8 +328,8 @@ where
 }
 
 /// Certificate represents aggregated votes ([Notarization], [Nullification], [Finalization]).
-#[derive(Clone, Debug, PartialEq)]
-pub enum Certificate<S: Scheme, D: Digest> {
+#[derive(Clone, Debug)]
+pub enum Certificate<S: Verifier, D: Digest> {
     /// A recovered certificate for a notarization.
     Notarization(Notarization<S, D>),
     /// A recovered certificate for a nullification.
@@ -359,7 +359,7 @@ impl std::fmt::Display for Kind {
     }
 }
 
-impl<S: Scheme, D: Digest> Certificate<S, D> {
+impl<S: Verifier, D: Digest> Certificate<S, D> {
     /// Returns an upper bound on the encoded size of any certificate for a committee of at most
     /// `participants`.
     pub fn max_encode_size(participants: u32) -> usize {
@@ -399,7 +399,18 @@ impl<S: Scheme, D: Digest> Certificate<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Write for Certificate<S, D> {
+impl<S: Verifier, D: Digest> PartialEq for Certificate<S, D> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Notarization(a), Self::Notarization(b)) => a == b,
+            (Self::Nullification(a), Self::Nullification(b)) => a == b,
+            (Self::Finalization(a), Self::Finalization(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl<S: Verifier, D: Digest> Write for Certificate<S, D> {
     fn write(&self, writer: &mut impl BufMut) {
         match self {
             Self::Notarization(v) => {
@@ -418,7 +429,7 @@ impl<S: Scheme, D: Digest> Write for Certificate<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> EncodeSize for Certificate<S, D> {
+impl<S: Verifier, D: Digest> EncodeSize for Certificate<S, D> {
     fn encode_size(&self) -> usize {
         1 + match self {
             Self::Notarization(v) => v.encode_size(),
@@ -428,7 +439,7 @@ impl<S: Scheme, D: Digest> EncodeSize for Certificate<S, D> {
     }
 }
 
-impl<S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Certificate<S, D> {
+impl<S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Certificate<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
@@ -454,7 +465,7 @@ impl<S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Cer
     }
 }
 
-impl<S: Scheme, D: Digest> Epochable for Certificate<S, D> {
+impl<S: Verifier, D: Digest> Epochable for Certificate<S, D> {
     fn epoch(&self) -> Epoch {
         match self {
             Self::Notarization(v) => v.epoch(),
@@ -464,7 +475,7 @@ impl<S: Scheme, D: Digest> Epochable for Certificate<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Viewable for Certificate<S, D> {
+impl<S: Verifier, D: Digest> Viewable for Certificate<S, D> {
     fn view(&self) -> View {
         match self {
             Self::Notarization(v) => v.view(),
@@ -475,7 +486,7 @@ impl<S: Scheme, D: Digest> Viewable for Certificate<S, D> {
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Scheme, D: Digest> arbitrary::Arbitrary<'_> for Certificate<S, D>
+impl<S: Verifier, D: Digest> arbitrary::Arbitrary<'_> for Certificate<S, D>
 where
     S::Certificate: for<'a> arbitrary::Arbitrary<'a>,
     D: for<'a> arbitrary::Arbitrary<'a>,

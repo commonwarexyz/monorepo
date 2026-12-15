@@ -12,12 +12,16 @@ use commonware_cryptography::Signer;
 #[cfg(test)]
 use commonware_cryptography::Verifier;
 use commonware_runtime::{BufMut, Clock, IoBuf};
-use commonware_utils::{Array, SystemTimeExt, sync::RwLock, union};
+use commonware_utils::{Array, NonEmptyBytes, SystemTimeExt, sync::RwLock, union};
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 use thiserror::Error;
 
 /// Suffix appended to the discovery IP namespace for named address records.
 const NAMED_SUFFIX: &[u8] = b"_NAMED";
+
+const fn record_namespace(bytes: &[u8]) -> NonEmptyBytes<'_> {
+    NonEmptyBytes::new(bytes).expect("discovery appends a nonempty suffix to the namespace prefix")
+}
 
 /// Returns the signing namespace for named address records derived from `ip_namespace`.
 pub fn named_namespace(ip_namespace: &[u8]) -> Vec<u8> {
@@ -355,9 +359,7 @@ pub struct NamedInfo<N: Array> {
     /// The name of the peer.
     pub name: N,
 
-    /// Application-chosen scheme byte naming the registry entry (key type, KEM, and record
-    /// protocol) of the suite this record was signed under. The signature binds it. It does not
-    /// identify a key.
+    /// Application-chosen byte identifying the registry entry. The signature covers this byte.
     pub scheme: u8,
 
     /// Length-prefixed encoded signature over `(name, ingress, timestamp, scheme)`.
@@ -714,7 +716,11 @@ impl<N: Array, S: 'static> Myself<N, S> {
     /// Signs a legacy keyed [Info] with the key the own suite `suite` names.
     fn sign_keyed(&self, suite: &S) -> Option<Info<N>> {
         let message = (self.ingress.clone(), self.timestamp).encode();
-        let signature = RawSignature(self.keys.sign(suite, &self.namespace, &message)?);
+        let signature = RawSignature(self.keys.sign(
+            suite,
+            record_namespace(&self.namespace),
+            &message,
+        )?);
         Some(Info {
             ingress: self.ingress.clone(),
             timestamp: self.timestamp,
@@ -727,7 +733,9 @@ impl<N: Array, S: 'static> Myself<N, S> {
     fn sign_named(&self, suite: &S, scheme: u8) -> Option<NamedInfo<N>> {
         let namespace = named_namespace(&self.namespace);
         let message = NamedInfo::payload(&self.name, &self.ingress, self.timestamp, scheme);
-        let signature = self.keys.sign(suite, &namespace, message.as_ref())?;
+        let signature = self
+            .keys
+            .sign(suite, record_namespace(&namespace), message.as_ref())?;
         Some(NamedInfo {
             ingress: self.ingress.clone(),
             timestamp: self.timestamp,
@@ -796,15 +804,15 @@ impl<P: Signer, S> Records<P::PublicKey, S> for Keyed<P> {
         <P::Signature as FixedSize>::SIZE
     }
 
-    fn sign(&self, _: &S, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
-        Some(self.0.sign(namespace, message).encode().into())
+    fn sign(&self, _: &S, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
+        Some(self.0.sign(namespace.get(), message).encode().into())
     }
 
     fn verify(
         &self,
         name: &P::PublicKey,
         _: &S,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
@@ -822,12 +830,12 @@ impl<P: Signer, S> Records<P::PublicKey, S> for Keyed<P> {
     fn verify_keyed(
         &self,
         name: &P::PublicKey,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
         P::Signature::decode(Copying(signature))
-            .is_ok_and(|sig| name.verify(namespace, message, &sig))
+            .is_ok_and(|sig| name.verify(namespace.get(), message, &sig))
     }
 }
 
@@ -842,7 +850,7 @@ impl<P: Signer> Records<P::PublicKey, u8> for Parity<P> {
         <P::Signature as FixedSize>::SIZE
     }
 
-    fn sign(&self, suite: &u8, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
+    fn sign(&self, suite: &u8, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf> {
         self.0.sign(suite, namespace, message)
     }
 
@@ -850,7 +858,7 @@ impl<P: Signer> Records<P::PublicKey, u8> for Parity<P> {
         &self,
         name: &P::PublicKey,
         suite: &u8,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
@@ -868,7 +876,7 @@ impl<P: Signer> Records<P::PublicKey, u8> for Parity<P> {
     fn verify_keyed(
         &self,
         name: &P::PublicKey,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
@@ -885,7 +893,7 @@ pub struct InfoVerifier<U: Upgrader> {
     me: U::Name,
 
     /// Reads and verifies signatures under the key a suite gives a peer.
-    handshake: Arc<U>,
+    identity: Arc<U::Identity>,
 
     /// The suites of every tracked peer set, updated by the tracker directory.
     known: KnownSuites<U::Name, U::Suite>,
@@ -905,7 +913,7 @@ pub struct InfoVerifier<U: Upgrader> {
 }
 
 impl<U: Upgrader> InfoVerifier<U> {
-    /// Create a new [InfoVerifier] that verifies records with `handshake`.
+    /// Verifies records with the identity of `handshake`.
     #[cfg(test)]
     pub fn new(
         handshake: U,
@@ -914,24 +922,26 @@ impl<U: Upgrader> InfoVerifier<U> {
         ip_namespace: Vec<u8>,
     ) -> Self {
         Self::from_arc(
-            Arc::new(handshake),
+            handshake.name(),
+            Arc::new(handshake.identity().clone()),
             peer_gossip_max_count,
             synchrony_bound,
             ip_namespace,
         )
     }
 
-    /// Create a new [InfoVerifier] sharing an existing `Arc<U>`.
+    /// Shares the local identity with the record signer.
     pub fn from_arc(
-        handshake: Arc<U>,
+        me: U::Name,
+        identity: Arc<U::Identity>,
         peer_gossip_max_count: usize,
         synchrony_bound: Duration,
         ip_namespace: Vec<u8>,
     ) -> Self {
         let named_namespace = named_namespace(&ip_namespace);
         Self {
-            me: handshake.name(),
-            handshake,
+            me,
+            identity,
             known: KnownSuites::default(),
             peer_gossip_max_count,
             synchrony_bound,
@@ -945,15 +955,15 @@ impl<U: Upgrader> InfoVerifier<U> {
         self.known.clone()
     }
 
-    /// Returns an upper bound on the encoded width of any signature of the upgrader.
+    /// Returns an upper bound on the encoded width of any signature of the identity.
     pub fn max_signature_size(&self) -> usize {
-        self.handshake.max_signature_size()
+        self.identity.max_signature_size()
     }
 
     /// Returns the encoded width of a legacy `Greeting` or `Peers` signature, or `None` when
     /// peer names are not signing keys.
     pub fn keyed_signature_size(&self) -> Option<usize> {
-        self.handshake.keyed_signature_size()
+        self.identity.keyed_signature_size()
     }
 
     /// Validate the peer information of a `Peers` message: each entry must verify under the key
@@ -979,8 +989,8 @@ impl<U: Upgrader> InfoVerifier<U> {
     /// Validate a `NamedPeers` message.
     ///
     /// A message for a set this node does not track is skipped as a whole. A message for a
-    /// tracked set of a legacy entry is rejected, with or without records, because that set
-    /// answers with legacy records. Otherwise each record is checked, after self and synchrony
+    /// tracked set that registers a legacy suite is rejected, even with no records.
+    /// Otherwise each record is checked, after self and synchrony
     /// checks, against the suite that set `peers.index` registers for its peer. The set must
     /// name the peer, and the record must carry that suite's scheme byte and verify under it,
     /// or the whole message is rejected.
@@ -988,7 +998,8 @@ impl<U: Upgrader> InfoVerifier<U> {
     /// ```text
     ///   set `peers.index`          message
     ///   not tracked              skipped as a whole
-    ///   tracked, legacy entry    rejected, also when it holds no record
+    ///   tracked, no members      only an empty reply is accepted
+    ///   tracked, legacy suite    rejected, even with no records
     ///   tracked, named entry     every record checked, one failure rejects the message
     /// ```
     #[allow(clippy::type_complexity)]
@@ -1016,11 +1027,12 @@ impl<U: Upgrader> InfoVerifier<U> {
         if set
             .values()
             .next()
-            .is_some_and(|suite| self.handshake.scheme(suite).is_none())
+            .is_some_and(|suite| self.identity.scheme(suite).is_none())
         {
             return Err(Error::Uncovered);
         }
 
+        let namespace = record_namespace(&self.named_namespace);
         let mut verified = Vec::new();
         for info in peers.named {
             self.check(clock, &info.name, info.timestamp)?;
@@ -1030,15 +1042,15 @@ impl<U: Upgrader> InfoVerifier<U> {
             let Some(suite) = set.get(&info.name) else {
                 return Err(Error::Uncovered);
             };
-            if self.handshake.scheme(suite) != Some(info.scheme) {
+            if self.identity.scheme(suite) != Some(info.scheme) {
                 return Err(Error::InvalidSignature);
             }
             let message =
                 NamedInfo::payload(&info.name, &info.ingress, info.timestamp, info.scheme);
-            if !self.handshake.verify(
+            if !self.identity.verify(
                 &info.name,
                 suite,
-                &self.named_namespace,
+                namespace,
                 message.as_ref(),
                 info.signature.as_ref(),
             ) {
@@ -1060,7 +1072,7 @@ impl<U: Upgrader> InfoVerifier<U> {
         suite: &U::Suite,
     ) -> Result<(), Error> {
         self.check(clock, &info.name, info.timestamp)?;
-        if self.handshake.scheme(suite).is_some() {
+        if self.identity.scheme(suite).is_some() {
             return Err(Error::InvalidSignature);
         }
         self.verify_keyed_info(info)
@@ -1069,9 +1081,9 @@ impl<U: Upgrader> InfoVerifier<U> {
     /// Verify a legacy [Info] signature under the key its name is.
     fn verify_keyed_info(&self, info: &Info<U::Name>) -> Result<(), Error> {
         let message = (info.ingress.clone(), info.timestamp).encode();
-        if !self.handshake.verify_keyed(
+        if !self.identity.verify_keyed(
             &info.name,
-            &self.ip_namespace,
+            record_namespace(&self.ip_namespace),
             &message,
             info.signature.0.as_ref(),
         ) {
@@ -1091,14 +1103,14 @@ impl<U: Upgrader> InfoVerifier<U> {
         suite: &U::Suite,
     ) -> Result<(), Error> {
         self.check(clock, &info.name, info.timestamp)?;
-        if self.handshake.scheme(suite) != Some(info.scheme) {
+        if self.identity.scheme(suite) != Some(info.scheme) {
             return Err(Error::InvalidSignature);
         }
         let message = NamedInfo::payload(&info.name, &info.ingress, info.timestamp, info.scheme);
-        if !self.handshake.verify(
+        if !self.identity.verify(
             &info.name,
             suite,
-            &self.named_namespace,
+            record_namespace(&self.named_namespace),
             message.as_ref(),
             info.signature.as_ref(),
         ) {
@@ -1130,6 +1142,8 @@ mod tests {
     use crate::authenticated::{
         MAX_PAYLOAD_OVERHEAD,
         data::allocations::{allocation_calls_during, frame},
+        discovery::HasIdentity as _,
+        stream::test_upgrader,
     };
     use commonware_codec::Decode;
     use commonware_cryptography::{
@@ -1142,7 +1156,7 @@ mod tests {
     use commonware_stream::{
         SakeCups, SakeCupsSuite, Upgrader as _,
         cups::{self, Cups},
-        sake::{self, Sake, X25519},
+        sake::{self, Identity, Sake, X25519},
     };
     use commonware_utils::{hostname, sequence::FixedBytes, test_rng};
     use std::{net::SocketAddr, time::Duration};
@@ -1154,14 +1168,7 @@ mod tests {
 
     /// Returns the handshake of the holder of `signer`, named by its key.
     fn upgrader(signer: PrivateKey) -> TestUpgrader {
-        Cups::new(
-            Sake::new(
-                signer.public_key(),
-                Duration::from_secs(5),
-                Duration::from_secs(10),
-            )
-            .with(signer, sake::X25519),
-        )
+        test_upgrader(signer, Duration::from_secs(5), Duration::from_secs(10))
     }
 
     /// Returns the keyed secp256r1 suite for [TestUpgrader].
@@ -1182,9 +1189,9 @@ mod tests {
     fn verify_keyed(upgrader: &TestUpgrader, info: &Info<PublicKey>) -> bool {
         let message = (info.ingress.clone(), info.timestamp).encode();
         Records::verify_keyed(
-            upgrader,
+            upgrader.identity(),
             &info.name,
-            NAMESPACE,
+            NonEmptyBytes!(NAMESPACE),
             &message,
             info.signature.0.as_ref(),
         )
@@ -2020,12 +2027,12 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let upgrader = |ed25519: ed25519::PrivateKey, ml_dsa: MlDsa| -> MultiUpgrader {
                 let handshake = Sake::new(
-                    ed25519.public_key(),
+                    Identity::new(ed25519.public_key())
+                        .with(ed25519, X25519)
+                        .with(ml_dsa, X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
-                )
-                .with(ed25519, X25519)
-                .with(ml_dsa, X25519);
+                );
                 Cups::new(handshake)
             };
             let keyed_suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
@@ -2047,7 +2054,7 @@ mod tests {
                     ingress: SocketAddr::from(([8, 8, 8, 8], 8080)).into(),
                     timestamp,
                     namespace: NAMESPACE.to_vec(),
-                    keys: Arc::new(keys),
+                    keys: Arc::new(keys.identity().clone()),
                 }
                 .sign(suite)
                 .unwrap()
@@ -2188,12 +2195,12 @@ mod tests {
             let upgrader = |seed: u64, ml_dsa: MlDsa| -> MultiUpgrader {
                 let ed25519 = ed25519::PrivateKey::from_seed(seed);
                 let handshake = Sake::new(
-                    ed25519.public_key(),
+                    Identity::new(ed25519.public_key())
+                        .with(ed25519, X25519)
+                        .with(ml_dsa, X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
-                )
-                .with(ed25519, X25519)
-                .with(ml_dsa, X25519);
+                );
                 Cups::new(handshake)
             };
             let named_suite =
@@ -2205,7 +2212,7 @@ mod tests {
                     ingress: SocketAddr::from(([8, 8, 8, 8], 8080)).into(),
                     timestamp,
                     namespace: NAMESPACE.to_vec(),
-                    keys: Arc::new(keys),
+                    keys: Arc::new(keys.identity().clone()),
                 }
                 .sign(suite)
                 .unwrap();
@@ -2263,6 +2270,8 @@ mod tests {
     enum Tracked {
         /// No set at the index. Another index holds a set that names the record's peer.
         Nothing,
+        /// The set exists but registers no suites.
+        Empty,
         /// A set of a named entry that names only the verifier.
         OnlyVerifier,
         /// A set of a legacy entry that names the record's peer.
@@ -2283,11 +2292,12 @@ mod tests {
     /// as it holds no more records than the gossip bound. A message over the bound
     /// is rejected before the index is looked up. A tracked set of a named entry checks every
     /// record, also a set that names only the verifier (a record of a stranger is uncovered),
-    /// and accepts a message without records. A tracked set of a legacy entry rejects the
-    /// message whatever it holds, also without records.
+    /// and accepts a message without records. A set registering a legacy suite rejects both.
     #[rstest::rstest]
     #[case::untracked(Tracked::Nothing, 2, Outcome::Empty)]
     #[case::untracked_over_the_bound(Tracked::Nothing, 5, Outcome::TooMany)]
+    #[case::empty_set(Tracked::Empty, 1, Outcome::Uncovered)]
+    #[case::empty_set_without_records(Tracked::Empty, 0, Outcome::Empty)]
     #[case::only_the_verifier(Tracked::OnlyVerifier, 1, Outcome::Uncovered)]
     #[case::only_the_verifier_without_records(Tracked::OnlyVerifier, 0, Outcome::Empty)]
     #[case::legacy(Tracked::Legacy, 1, Outcome::Uncovered)]
@@ -2304,9 +2314,13 @@ mod tests {
             // The verifier holds an ML-DSA key and allows at most 4 records per message.
             let (ed25519, ml_dsa) = (ed25519::PrivateKey::from_seed(9), MlDsa::from_seed(9));
             let me = ed25519.public_key();
-            let handshake = Sake::new(me.clone(), Duration::from_secs(5), Duration::from_secs(10))
-                .with(ed25519, X25519)
-                .with(ml_dsa.clone(), X25519);
+            let handshake = Sake::new(
+                Identity::new(me.clone())
+                    .with(ed25519, X25519)
+                    .with(ml_dsa.clone(), X25519),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            );
             let handshake: MultiUpgrader = Cups::new(handshake);
             let verifier =
                 InfoVerifier::new(handshake, 4, Duration::from_secs(30), NAMESPACE.to_vec());
@@ -2333,6 +2347,7 @@ mod tests {
             // Track the set of the case at index 0, or the peer's set at index 1 only.
             let (index, set) = match tracked {
                 Tracked::Nothing => (1, HashMap::from([(peer, named_suite(&peer_key))])),
+                Tracked::Empty => (0, HashMap::new()),
                 Tracked::OnlyVerifier => (0, HashMap::from([(me, named_suite(&ml_dsa))])),
                 Tracked::Legacy => (0, HashMap::from([(peer, keyed_suite)])),
             };
@@ -2423,17 +2438,18 @@ mod tests {
             let key = ed25519::PrivateKey::from_seed(1);
             let suite = SakeCupsSuite::named(key.public_key(), X25519, SCHEME, cups::Version::V1);
             let handshake = |name: Name| -> Labeled {
-                Cups::new(
-                    Sake::new(name, Duration::from_secs(5), Duration::from_secs(10))
-                        .with(key.clone(), X25519),
-                )
+                Cups::new(Sake::new(
+                    Identity::new(name).with(key.clone(), X25519),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                ))
             };
             let record = Myself {
                 name: name.clone(),
                 ingress: ingress.clone(),
                 timestamp,
                 namespace: ADDRESS_NAMESPACE.to_vec(),
-                keys: Arc::new(handshake(name.clone())),
+                keys: Arc::new(handshake(name.clone()).identity().clone()),
             }
             .sign(&suite);
             let Some(Signed::Named(record)) = record else {
@@ -2490,21 +2506,18 @@ mod tests {
                 cups::Version::V1,
             );
             let handshake = |key: ed25519::PrivateKey| -> Legacy {
-                Cups::new(
-                    Sake::new(
-                        key.public_key(),
-                        Duration::from_secs(5),
-                        Duration::from_secs(10),
-                    )
-                    .with(key, X25519),
-                )
+                Cups::new(Sake::new(
+                    Identity::new(key.public_key()).with(key, X25519),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                ))
             };
             let record = Myself {
                 name: key.public_key(),
                 ingress: ingress.clone(),
                 timestamp,
                 namespace: ADDRESS_NAMESPACE.to_vec(),
-                keys: Arc::new(handshake(key.clone())),
+                keys: Arc::new(handshake(key.clone()).identity().clone()),
             }
             .sign(&suite);
             let Some(Signed::Keyed(record)) = record else {

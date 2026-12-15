@@ -162,8 +162,11 @@ impl From<Version> for Mode {
 /// let signer = ed25519::PrivateKey::from_seed(0);
 /// let key = signer.public_key();
 /// let upgrader: SakeCups<ed25519::PublicKey, ChaCha20Poly1305> = SakeCups::new(
-///     sake::Sake::new(key.clone(), Duration::from_secs(5), Duration::from_secs(10))
-///         .with(signer, sake::X25519),
+///     sake::Sake::new(
+///         sake::Identity::new(key.clone()).with(signer, sake::X25519),
+///         Duration::from_secs(5),
+///         Duration::from_secs(10),
+///     ),
 /// );
 /// let entry = upgrader.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
 /// let suite = entry.suite(&key);
@@ -181,8 +184,11 @@ impl From<Version> for Mode {
 /// # let signer = ed25519::PrivateKey::from_seed(0);
 /// # let key = signer.public_key();
 /// # let upgrader: SakeCups<ed25519::PublicKey, ChaCha20Poly1305> = SakeCups::new(
-/// #     sake::Sake::new(key.clone(), Duration::from_secs(5), Duration::from_secs(10))
-/// #         .with(signer, sake::X25519),
+/// #     sake::Sake::new(
+/// #         sake::Identity::new(key.clone()).with(signer, sake::X25519),
+/// #         Duration::from_secs(5),
+/// #         Duration::from_secs(10),
+/// #     ),
 /// # );
 /// # let entry = upgrader.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
 /// let mut suite = entry.suite(&key);
@@ -199,8 +205,11 @@ impl From<Version> for Mode {
 /// # let signer = ed25519::PrivateKey::from_seed(0);
 /// # let key = signer.public_key();
 /// # let upgrader: SakeCups<ed25519::PublicKey, ChaCha20Poly1305> = SakeCups::new(
-/// #     sake::Sake::new(key.clone(), Duration::from_secs(5), Duration::from_secs(10))
-/// #         .with(signer, sake::X25519),
+/// #     sake::Sake::new(
+/// #         sake::Identity::new(key.clone()).with(signer, sake::X25519),
+/// #         Duration::from_secs(5),
+/// #         Duration::from_secs(10),
+/// #     ),
 /// # );
 /// # let entry = upgrader.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
 /// let suite = entry.suite(&key);
@@ -270,7 +279,7 @@ impl<E: crate::Entry> crate::Entry for Entry<E> {
 /// the handshake's own suite with the record version of the connection.
 ///
 /// A caller reaches the handshake through the public `handshake` field, for example to create
-/// the entries of a [Sake](crate::sake::Sake) or to sign with one of its keys.
+/// the entries of a [Sake](crate::sake::Sake) or to access its [identity](crate::sake::Identity).
 ///
 /// # Panics
 ///
@@ -928,18 +937,21 @@ mod test {
     #[test]
     fn test_suite_reports_its_entry() {
         #[derive(Clone)]
-        struct Own;
+        struct Own<'a>(&'a u8);
 
-        impl crate::Entry for Own {
+        impl crate::Entry for Own<'_> {
             type Suite = ();
             type Key = u8;
 
-            fn suite(&self, _key: &u8) {}
+            fn suite(&self, key: &u8) {
+                assert_eq!(key, self.0);
+            }
         }
 
         let cups = Cups::<_, RecordCipher>::new(TestHandshake(None));
+        let key = 7;
         for version in [Version::V0, Version::V1] {
-            let suite = crate::Entry::suite(&cups.entry(Own, version), &7);
+            let suite = crate::Entry::suite(&cups.entry(Own(&key), version), &key);
             assert_eq!(suite.handshake(), &());
             assert_eq!(suite.version(), version);
             assert_eq!(suite, Suite::new((), version));

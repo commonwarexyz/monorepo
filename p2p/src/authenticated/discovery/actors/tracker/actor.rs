@@ -215,7 +215,11 @@ where
                     replaced.kill();
                 }
             }
-            Message::Construct { name, id } => {
+            Message::Construct {
+                name,
+                id,
+                peer_start,
+            } => {
                 // Kill if peer is not authorized
                 if !self.directory.eligible(&name) {
                     self.kill_peer(&name);
@@ -225,7 +229,7 @@ where
                 let Some(slot) = self.mailbox_slot(&name, id) else {
                     return;
                 };
-                if let Some(bit_vec) = self.directory.get_random_bit_vec(&name) {
+                if let Some(bit_vec) = self.directory.get_random_bit_vec(&name, peer_start) {
                     let peer = self.mailbox(&name, slot);
                     peer.bit_vec(bit_vec);
                 } else {
@@ -397,7 +401,7 @@ mod tests {
     };
     use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
     use commonware_utils::{
-        NZUsize, SystemTimeExt,
+        NZUsize, NonEmptyBytes, SystemTimeExt,
         bitmap::BitMap,
         ordered::{Map, Set},
     };
@@ -599,7 +603,7 @@ mod tests {
             assert_eq!(tracker_info.ingress, cfg.myself.ingress);
             assert!(cfg.myself.keys.verify_keyed(
                 &tracker_info.name,
-                &ip_namespace,
+                NonEmptyBytes::new(&ip_namespace).unwrap(),
                 &(tracker_info.ingress.clone(), tracker_info.timestamp).encode(),
                 tracker_info.signature.0.as_ref(),
             ));
@@ -625,7 +629,7 @@ mod tests {
             let (peer_mailbox, mut peer_receiver) =
                 peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(1));
             let reservation = connect_to_peer(&new_mailbox, &boot_pk, peer_mailbox).await;
-            new_mailbox.construct(boot_pk.clone(), reservation.id());
+            new_mailbox.construct(boot_pk.clone(), reservation.id(), None);
 
             match futures::future::select(
                 Box::pin(peer_receiver.recv()),
@@ -733,7 +737,7 @@ mod tests {
             let (peer_mailbox, mut peer_receiver) =
                 peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(1));
             let reservation = connect_to_peer(&mailbox, &peer1_pk, peer_mailbox).await;
-            mailbox.construct(peer1_pk.clone(), reservation.id());
+            mailbox.construct(peer1_pk.clone(), reservation.id(), None);
             assert!(matches!(
                 peer_receiver.recv().await,
                 Some(peer::Message::BitVec(_))
@@ -850,7 +854,7 @@ mod tests {
                 "connected peer present in the new set should not be killed when the old set rolls off"
             );
 
-            mailbox.construct(peer1_pk.clone(), reservation.id());
+            mailbox.construct(peer1_pk.clone(), reservation.id(), None);
             assert!(
                 matches!(
                     peer_receiver.recv().await,
@@ -1470,7 +1474,7 @@ mod tests {
 
             let r1 = connect_to_peer(&mailbox, &peer1_pk, peer_mailbox1.clone()).await;
 
-            mailbox.construct(peer1_pk.clone(), r1.id());
+            mailbox.construct(peer1_pk.clone(), r1.id(), None);
             let bit_vec0 = match peer_receiver1.recv().await {
                 Some(peer::Message::BitVec(bv)) => bv,
                 _ => panic!("Expected BitVec for set 0"),
@@ -1497,7 +1501,7 @@ mod tests {
             mailbox.peers(vec![(types::Signed::Keyed(peer1_info), ())]);
             context.sleep(Duration::from_millis(10)).await;
 
-            mailbox.construct(peer1_pk.clone(), r1.id());
+            mailbox.construct(peer1_pk.clone(), r1.id(), None);
             let bit_vec0_updated = match peer_receiver1.recv().await {
                 Some(peer::Message::BitVec(bv)) => bv,
                 _ => panic!("Expected updated BitVec for set 0"),
@@ -1555,7 +1559,7 @@ mod tests {
             // Run this several times since the bitvec given may have index 1 or 2.
             let mut indices = HashSet::new();
             for _ in 0..100 {
-                mailbox.construct(peer2_pk.clone(), r2.id());
+                mailbox.construct(peer2_pk.clone(), r2.id(), None);
                 let Some(peer::Message::BitVec(bv)) = peer_receiver2.recv().await else {
                     panic!("Unexpected message type");
                 };
@@ -1821,7 +1825,12 @@ mod tests {
         let (signer, local) = new_signer_and_pk(0);
         let boot = new_signer_and_pk(99).1;
         let address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9000);
-        let cfg = default_test_config(context, signer, vec![(boot.clone(), address.into(), 0)]);
+        let mut cfg = default_test_config(
+            context,
+            signer.clone(),
+            vec![(boot.clone(), address.into(), 0)],
+        );
+        cfg.myself.keys = Arc::new(types::Parity(types::Keyed(signer)));
         let (mailbox, oracle) = setup_suites(context.child("actor"), cfg);
         (mailbox, oracle, local, boot)
     }
@@ -1928,7 +1937,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let (mailbox, mut oracle, local, boot) = setup_bootstrapper(&context);
-            let (_old, mut old_receiver) = dial_bootstrapper(&context, &mailbox, &boot, 0).await;
+            let (old, mut old_receiver) = dial_bootstrapper(&context, &mailbox, &boot, 0).await;
             oracle.track(0, suited(&local, &boot, 7));
 
             // Three replacement dials under suite 7 fail. The old connection stays open.
@@ -1948,6 +1957,27 @@ mod tests {
                 metrics.contains(&format!(r#"replacement_failures_total{{peer="{boot}"}} 3"#)),
                 "{metrics}"
             );
+
+            // A replay under suite 7 looks current until the old link reports its greeting.
+            let key = PrivateKey::from_seed(99);
+            let replay = types::NamedInfo::sign(
+                boot.clone(),
+                IP_NAMESPACE,
+                SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9000),
+                100,
+                7,
+                |namespace, message| key.sign(namespace, message),
+            );
+            mailbox.peers(vec![(types::Signed::Named(replay), 7)]);
+            let primary = Set::try_from([local, boot.clone()]).unwrap();
+            let position = primary.position(&boot).unwrap() as u64;
+            for (start, known) in [(None, true), (Some(200), false)] {
+                mailbox.construct(boot.clone(), old.id(), start);
+                let Some(peer::Message::BitVec(vector)) = old_receiver.recv().await else {
+                    panic!("expected a bit vector on the old link");
+                };
+                assert_eq!(vector.bits.get(position), known);
+            }
 
             // The fourth dial connects as a replacement of the old connection, which closes once
             // the router has installed it.
@@ -2303,12 +2333,12 @@ mod tests {
             // The replacement receives the bit vector it asks for. A request from the old
             // connection is answered on the old connection and not on the replacement. The
             // tracker handles it before it answers the query that follows.
-            mailbox.construct(pk.clone(), replacement.id());
+            mailbox.construct(pk.clone(), replacement.id(), None);
             assert!(matches!(
                 new_receiver.recv().await,
                 Some(peer::Message::BitVec(_))
             ));
-            mailbox.construct(pk.clone(), old.id());
+            mailbox.construct(pk.clone(), old.id(), None);
             let _ = mailbox.dialable().await;
             assert!(matches!(
                 old_receiver.recv().now_or_never(),
@@ -2337,13 +2367,13 @@ mod tests {
             // Gossip from the released old connection is not answered on the replacement.
             let released = old.id();
             drop(old);
-            mailbox.construct(pk.clone(), released);
+            mailbox.construct(pk.clone(), released, None);
             mailbox.bit_vec(pk.clone(), released, bit_vec);
             let _ = mailbox.dialable().await;
             assert!(new_receiver.recv().now_or_never().is_none());
 
             // The replacement is the peer's connection and still receives what it asks for.
-            mailbox.construct(pk, replacement.id());
+            mailbox.construct(pk, replacement.id(), None);
             assert!(matches!(
                 new_receiver.recv().await,
                 Some(peer::Message::BitVec(_))

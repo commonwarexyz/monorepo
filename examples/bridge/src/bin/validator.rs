@@ -28,7 +28,7 @@ use commonware_runtime::{
 use commonware_stream::{
     Entry as _, Upgrader as _,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Identity, Sake},
     utils::Timeout,
 };
 use commonware_utils::{NZDuration, NZU16, NZU32, NZUsize, TryCollect, ordered::Set, union};
@@ -107,14 +107,11 @@ fn main() {
 
     // Configure the handshake and the registry entry every peer runs: peers named by their
     // Ed25519 keys at SAKE V1 and CUPS V1.
-    let upgrader = Cups::<_, ChaCha20Poly1305>::new(
-        Sake::new(
-            signer.public_key(),
-            Duration::from_secs(5),
-            Duration::from_secs(10),
-        )
-        .with(signer.clone(), sake::X25519),
-    );
+    let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+        Identity::new(signer.public_key()).with(signer.clone(), sake::X25519),
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    ));
     let legacy =
         upgrader.keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
 
@@ -181,14 +178,11 @@ fn main() {
 
     // Configure indexer
     let indexer_upgrader = Timeout::new(
-        Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                signer.public_key(),
-                Duration::from_secs(1),
-                Duration::from_secs(60),
-            )
-            .with(signer, sake::X25519),
-        ),
+        Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+            Identity::new(signer.public_key()).with(signer, sake::X25519),
+            Duration::from_secs(1),
+            Duration::from_secs(60),
+        )),
         NZDuration!(Duration::from_secs(5)),
     );
 

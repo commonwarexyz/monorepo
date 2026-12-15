@@ -11,7 +11,6 @@ use commonware_runtime::{
     Error as RuntimeError, IoBuf, IoBufs, Runner as _, Spawner as _, Stream, Supervisor as _,
     deterministic, mocks,
 };
-use commonware_utils::Array;
 use std::time::Duration;
 
 /// Namespace both peers bind.
@@ -54,7 +53,7 @@ pub(super) fn paired<D, L>(
 ) -> Paired<D::Suite, L::Suite, D::Name>
 where
     D: Handshake<Error = Error>,
-    D::Name: Array,
+    D::Name: 'static,
     D::Suite: Send + 'static,
     L: Handshake<Name = D::Name, Error = Error>,
     L::Suite: Clone + Send + 'static,
@@ -85,7 +84,7 @@ pub(super) fn admitted<D, L>(
 ) -> (Paired<D::Suite, L::Suite, D::Name>, usize)
 where
     D: Handshake<Error = Error>,
-    D::Name: Array,
+    D::Name: 'static,
     D::Suite: Send + 'static,
     L: Handshake<Name = D::Name, Error = Error>,
     L::Suite: Clone + Send + 'static,
@@ -103,7 +102,7 @@ pub(super) fn handshake<D, L>(
 ) -> Outcome<L::Suite, D::Name>
 where
     D: Handshake<Error = Error>,
-    D::Name: Array,
+    D::Name: 'static,
     D::Suite: Send + 'static,
     L: Handshake<Name = D::Name, Error = Error>,
     L::Suite: Clone + Send + 'static,
@@ -139,7 +138,7 @@ pub(super) fn relayed<D, L>(
 ) -> Outcome<L::Suite, D::Name>
 where
     D: Handshake<Error = Error>,
-    D::Name: Array,
+    D::Name: 'static,
     D::Suite: Send + 'static,
     L: Handshake<Name = D::Name, Error = Error>,
     L::Suite: Clone + Send + 'static,
@@ -168,7 +167,7 @@ pub(super) fn counted<D, L>(
 ) -> (Outcome<L::Suite, D::Name>, usize)
 where
     D: Handshake<Error = Error>,
-    D::Name: Array,
+    D::Name: 'static,
     D::Suite: Send + 'static,
     L: Handshake<Name = D::Name, Error = Error>,
     L::Suite: Clone + Send + 'static,
@@ -217,7 +216,7 @@ fn run<D, L>(
 ) -> (Paired<D::Suite, L::Suite, D::Name>, usize)
 where
     D: Handshake<Error = Error>,
-    D::Name: Array,
+    D::Name: 'static,
     D::Suite: Send + 'static,
     L: Handshake<Name = D::Name, Error = Error>,
     L::Suite: Clone + Send + 'static,

@@ -20,7 +20,9 @@ use crate::{
         ops::{self, aggregate, batch},
         variant::Variant,
     },
-    certificate::{AssemblyError, Attestation, Namespace, Scheme, Signers, Subject, Verification},
+    certificate::{
+        AssemblyError, Attestation, Namespace, Scheme, Signers, Subject, Verification, Verifier,
+    },
 };
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, vec::Vec};
@@ -257,7 +259,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
         })
     }
 
-    /// Verifies a certificate.
+    /// Checks the quorum required by `S` and verifies the aggregate signature.
     pub fn verify_certificate<S, R>(
         &self,
         _rng: &mut R,
@@ -265,7 +267,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
         certificate: &Certificate<V>,
     ) -> bool
     where
-        S: Scheme,
+        S: Verifier,
         R: CryptoRng,
     {
         // If the certificate signers length does not match the participant set, return false.
@@ -705,9 +707,7 @@ mod tests {
             ops::compute_public,
             variant::{MinPk, MinSig, Variant},
         },
-        certificate::{
-            Attestation, Membership, Roster as _, Scheme as _, UnboundedCodec, Verifier as _,
-        },
+        certificate::{Attestation, Membership, Roster as _, Scheme as _, Scoped, UnboundedCodec},
         ed25519::{self, PrivateKey as Ed25519PrivateKey},
         sha256::Digest as Sha256Digest,
     };
@@ -1273,38 +1273,51 @@ mod tests {
     }
 
     fn test_verify_certificate_rejects_sub_quorum<V: Variant>() {
+        // Collect three genuine votes from a committee of four.
         let mut rng = test_rng();
-        let (schemes, verifier) = setup_signers::<V>(&mut rng, 4);
-        let participants_len = schemes.len();
-
-        let attestations: Vec<_> = schemes
-            .iter()
+        let (keys, participants) = setup_keys::<V>(&mut rng, 4);
+        let subject = TestSubject {
+            message: Bytes::from_static(MESSAGE),
+        };
+        let attestations: Vec<_> = keys
+            .into_iter()
             .take(3)
-            .map(|s| {
-                s.sign::<Sha256Digest>(TestSubject {
-                    message: Bytes::from_static(MESSAGE),
-                })
-                .unwrap()
+            .map(|key| {
+                Scheme::<_, V>::signer(NAMESPACE, participants.clone(), key)
+                    .unwrap()
+                    .sign::<Sha256Digest>(subject.clone())
+                    .unwrap()
             })
             .collect();
 
-        let mut certificate = schemes[0]
-            .assemble(non_empty![@attestations], &Sequential)
-            .unwrap();
-
-        // Artificially truncate to below quorum
-        let mut signers: Vec<Participant> = certificate.signers.iter().collect();
-        signers.pop();
-        certificate.signers = Signers::new(participants_len.try_into().unwrap(), signers).unwrap();
-
-        assert!(!verifier.verify_certificate::<_, Sha256Digest>(
-            &mut rng,
-            TestSubject {
-                message: Bytes::from_static(MESSAGE),
-            },
-            &certificate,
-            &Sequential,
-        ));
+        // Match the aggregate to each bitmap so only the quorum can reject two votes.
+        let scheme = Scheme::<_, V>::verifier(NAMESPACE, participants.clone());
+        let verifier = Generic::<_, V, Vec<u8>>::verifier(NAMESPACE, participants);
+        for (count, expected) in [(3, true), (2, false)] {
+            let votes = &attestations[..count];
+            let signatures = votes.iter().map(|vote| vote.signature.get().unwrap());
+            let certificate = Certificate {
+                signers: Signers::new(4, votes.iter().map(|vote| vote.signer)).unwrap(),
+                signature: aggregate::combine_signatures::<V, _>(non_empty![@signatures]).into(),
+            };
+            assert_eq!(
+                scheme.verify_certificate::<_, Sha256Digest>(
+                    &mut rng,
+                    subject.clone(),
+                    &certificate,
+                    &Sequential,
+                ),
+                expected
+            );
+            assert_eq!(
+                verifier.verify_certificate::<Scoped<Scheme<ed25519::PublicKey, V>>, _>(
+                    &mut rng,
+                    subject.clone(),
+                    &certificate,
+                ),
+                expected
+            );
+        }
     }
 
     #[test]

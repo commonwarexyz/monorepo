@@ -886,7 +886,6 @@ impl<N: Array, V: Variant> certificate::Verifier for Scheme<N, V> {
     where
         R: CryptoRng,
         D: Digest,
-        Subject<'a, D>: Copy,
     {
         bisect_certificates(
             self.identity(),
@@ -943,7 +942,6 @@ impl<V: Variant> certificate::Verifier for CertificateVerifier<V> {
     where
         R: CryptoRng,
         D: Digest,
-        Subject<'a, D>: Copy,
     {
         bisect_certificates(&self.identity, &self.namespace, rng, certificates, strategy)
     }
