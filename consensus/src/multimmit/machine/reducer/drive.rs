@@ -945,8 +945,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         &mut self,
     ) -> Result<Capabilities<S, H::Digest>, StepError> {
         let mut capabilities = Capabilities::new();
-        // Requests, held and carried certificates exist only for qualifying chains.
-        if !self.chain.implies_certificates() {
+        // Chains with a nonzero proposal depth use neither recovery path.
+        if !self.chain.forwards_certificates() {
             return Ok(capabilities);
         }
         // Admit certificates waiting for capacity and those carried by authenticated proofs.
@@ -963,6 +963,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 self.observe_artifacts([artifact].into_iter())?
                     .into_capabilities(),
             );
+        }
+        // Without an explicit certificate, a placed tip justifies a fetch only if
+        // neither proposals nor vote extensions can have placed an uncertified block.
+        if !self.chain.implies_certificates() {
+            return Ok(capabilities);
         }
 
         let view = self.durable.state.view;
