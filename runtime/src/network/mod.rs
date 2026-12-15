@@ -5,7 +5,7 @@ use commonware_macros::stability_scope;
 stability_scope!(ALPHA {
     pub(crate) mod audited;
     pub(crate) mod bandwidth;
-    pub(crate) mod deterministic;
+    pub(crate) mod faulty;
     pub(crate) mod scheduler;
     pub mod simulated;
 });

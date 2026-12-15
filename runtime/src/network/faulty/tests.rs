@@ -1,9 +1,9 @@
-use super::{Behavior, Link, NetworkError, Oracle, Revocation};
+use super::{Behavior, Fabric, Link, Network, NetworkError, Oracle, Revocation};
 use crate::{
     Clock, Error, IoBuf, Listener as _, Network as _, Runner, Sink as _, Spawner, Stream as _,
     Supervisor as _,
     deterministic::{Config as DeterministicConfig, Runner as DeterministicRunner},
-    network::{deterministic as DeterministicNetwork, tests},
+    network::tests,
 };
 use bytes::Bytes;
 use commonware_macros::test_group;
@@ -35,7 +35,7 @@ where
     R::Context: Spawner + Clock,
 {
     runner.start(|context| async move {
-        tests::test_network_trait(context, DeterministicNetwork::Network::default).await;
+        tests::test_network_trait(context, Network::default).await;
     });
 }
 
@@ -48,7 +48,7 @@ where
     R::Context: Spawner + Clock,
 {
     runner.start(|context| async move {
-        tests::stress_test_network_trait(context, DeterministicNetwork::Network::default).await;
+        tests::stress_test_network_trait(context, Network::default).await;
     });
 }
 
@@ -56,7 +56,7 @@ where
 fn issue_6082_regression_ephemeral_ports_reused_after_close() {
     let runner = DeterministicRunner::default();
     runner.start(|_| async move {
-        let network = DeterministicNetwork::Network::default();
+        let network = Network::default();
         let mut listener = network
             .bind(SocketAddr::from(([127, 0, 0, 1], 8080)))
             .await
@@ -93,7 +93,7 @@ fn issue_6082_regression_ephemeral_ports_reused_after_close() {
 fn test_port_zero_binds_distinct_ports_and_rebinds_after_drop() {
     let runner = DeterministicRunner::default();
     runner.start(|_| async move {
-        let network = DeterministicNetwork::Network::default();
+        let network = Network::default();
         let l1 = network
             .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .await
@@ -118,7 +118,7 @@ fn test_port_zero_binds_distinct_ports_and_rebinds_after_drop() {
 fn test_ipv6_scope_id_preserved_on_bind_and_dial() {
     let runner = DeterministicRunner::default();
     runner.start(|_| async move {
-        let network = DeterministicNetwork::Network::default();
+        let network = Network::default();
         let ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
         let s2 = SocketAddr::V6(SocketAddrV6::new(ip, 8000, 0, 2));
         let s3 = SocketAddr::V6(SocketAddrV6::new(ip, 8000, 0, 3));
@@ -138,17 +138,16 @@ fn test_ipv6_scope_id_preserved_on_bind_and_dial() {
 fn test_host_ip_isolation_revocation_and_port_release() {
     let runner = DeterministicRunner::default();
     runner.start(|_| async move {
-        let fabric = Arc::new(DeterministicNetwork::Fabric::default());
+        let fabric = Arc::new(Fabric::default());
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         let ip_v6 = IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1));
         let rev_a1 = Arc::new(Revocation::default());
         let rev_b = Arc::new(Revocation::default());
         let rev_v6 = Arc::new(Revocation::default());
-        let host_a =
-            DeterministicNetwork::Network::new(fabric.clone(), ip_a, rev_a1.clone(), false);
-        let host_b = DeterministicNetwork::Network::new(fabric.clone(), ip_b, rev_b, false);
-        let host_v6 = DeterministicNetwork::Network::new(fabric.clone(), ip_v6, rev_v6, false);
+        let host_a = Network::new(fabric.clone(), ip_a, rev_a1.clone(), false);
+        let host_b = Network::new(fabric.clone(), ip_b, rev_b, false);
+        let host_v6 = Network::new(fabric.clone(), ip_v6, rev_v6, false);
 
         assert!(matches!(
             host_a.bind(SocketAddr::new(ip_b, 9000)).await,

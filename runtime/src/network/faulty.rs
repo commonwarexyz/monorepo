@@ -1,4 +1,4 @@
-//! Deterministic in-memory network with simulated links, faults, timeouts, and bandwidth caps.
+//! In-memory sockets with simulated delays, outages, and bandwidth limits.
 //!
 //! Hosts on the same executor share one fabric. All links use the runtime scheduler.
 //!

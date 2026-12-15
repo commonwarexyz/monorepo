@@ -77,7 +77,7 @@ pub mod storage;
 
 /// Controls and statistics for sockets in a multi-host simulation.
 pub mod network {
-    pub use crate::network::deterministic::{Behavior, Link, NetworkError, Oracle, Statistics};
+    pub use crate::network::faulty::{Behavior, Link, NetworkError, Oracle, Statistics};
 }
 pub use crate::storage::faulty::{
     Config as FaultConfig, PartialWriteMode, ResizeConfig, WriteConfig,
@@ -87,7 +87,7 @@ use crate::{
     Panicked, child_label,
     network::{
         audited::Network as AuditedNetwork,
-        deterministic::{Fabric, Network as DeterministicNetwork, NetworkCheckpoint},
+        faulty::{Fabric, Network as FaultyNetwork, NetworkCheckpoint},
         metered::Network as MeteredNetwork,
     },
     prefixed_name,
@@ -493,7 +493,7 @@ impl HostState {
             ),
         };
         let revoked = Arc::new(Revocation::default());
-        let base_network = DeterministicNetwork::new(
+        let base_network = FaultyNetwork::new(
             executor.fabric.clone(),
             ip,
             revoked.clone(),
@@ -1347,7 +1347,7 @@ impl Tasks {
     }
 }
 
-type Network = MeteredNetwork<AuditedNetwork<DeterministicNetwork>>;
+type Network = MeteredNetwork<AuditedNetwork<FaultyNetwork>>;
 type Storage = MeteredStorage<AuditedStorage<FaultyStorage<MemStorage>>>;
 
 /// A blob handle whose open stays exclusive until its final owner drops or the blob is removed.
@@ -6418,7 +6418,7 @@ mod tests {
 
         // 2. Dropping the last alarm waker cannot change the saved network or DNS.
         struct SleepDropMutator {
-            oracle: crate::network::deterministic::Oracle,
+            oracle: network::Oracle,
             host_a: Host,
             ip_a: IpAddr,
             ip_b: IpAddr,

@@ -513,11 +513,7 @@ impl crate::Listener for Listener {
     }
 }
 
-/// Deterministic implementation of [crate::Network].
-///
-/// Supports multi-headed per-IP hosts, reusable ephemeral ports, unidirectional links with
-/// latency/jitter/blackhole/failure behavior, handshake RTT, configurable connect and read/write
-/// timeouts, partitions, online status, and max-min fair bandwidth caps.
+/// One host's sockets on a shared fabric with link faults and bandwidth limits.
 #[derive(Clone)]
 pub struct Network {
     fabric: Arc<Fabric>,
