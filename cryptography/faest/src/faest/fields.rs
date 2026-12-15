@@ -52,7 +52,7 @@ impl<S: Simd, K: ClmulKernel> Operation<S> for ClmulAdapter<K> {
     }
 }
 
-/// Executes `kernel` inside a single `commonware-simd` dispatch using the best CLMUL engine.
+/// Runs `kernel` with the carry-less multiplication backend selected for this CPU.
 #[inline(always)]
 pub(crate) fn dispatch_clmul<K: ClmulKernel>(kernel: K) -> K::Output {
     dispatch(ClmulAdapter(kernel))
@@ -183,7 +183,7 @@ const fn square_expand_u64(v: u64) -> (u64, u64) {
     )
 }
 
-/// Reduces a degree-<64*M binary polynomial modulo `X^(64*N) + X^S3 + X^S2 + X^S1 + 1`.
+/// Reduces a binary polynomial of degree below `64 * M` modulo `X^(64*N) + X^S3 + X^S2 + X^S1 + 1`.
 #[inline(always)]
 fn reduce_pentanomial<
     const N: usize,
@@ -206,13 +206,28 @@ fn reduce_pentanomial<
 
 /// Operations on the FAEST binary extension fields GF(2^128), GF(2^192), and GF(2^256).
 pub(crate) trait BinaryField: Copy + Default + Zeroize {
+    /// Encoded width of one field element in bytes.
     const NUM_BYTES: usize;
+
+    /// Extension degree over GF(2), also the security parameter in bits.
     const LAMBDA: usize;
+
+    /// Number of 32-bit words in the AES key.
     const NK: usize = Self::LAMBDA / 32;
+
+    /// Bit distance between schedule words that require SubWord.
     const IWD_INC: usize = if Self::LAMBDA == 192 { 192 } else { 128 };
+
+    /// Number of substituted key bytes between round constants.
     const RCON_EVERY: usize = 4 * (Self::LAMBDA / 128);
+
+    /// Images of the seven nonconstant byte basis elements in the extension field.
     const ALPHA: [Self; 7];
+
+    /// Eight linear coefficients and the constant term of the affine S-box map.
     const SBOX_C: [Self; 9];
+
+    /// Field embedding of the byte 0x02 for MixColumns.
     const BC_2: Self;
 
     fn zero() -> Self;
@@ -221,6 +236,7 @@ pub(crate) trait BinaryField: Copy + Default + Zeroize {
     fn store(self, dst: &mut [u8]);
     fn add(self, rhs: Self) -> Self;
     fn add_assign(&mut self, rhs: Self);
+
     /// Coefficients of a polynomial product before reduction modulo the field polynomial.
     type Product: Default + AsMut<[u64]> + IntoIterator<Item = u64>;
 
@@ -1001,6 +1017,7 @@ pub(crate) fn bf2_matrix_mul_tbl(
     columns: usize,
     table_words: usize,
 ) {
+    // Pack the input once. The final word excludes bits beyond the declared row count.
     let row_words = rows.div_ceil(64);
     let mut src_words = [0u64; 32];
     debug_assert!(row_words <= src_words.len());
@@ -1008,6 +1025,7 @@ pub(crate) fn bf2_matrix_mul_tbl(
         *slot = load_src_word(src, w, rows);
     }
 
+    // Each output bit is the parity of a dot product with one packed column.
     let full_bytes = columns / 8;
     if row_words == 2 {
         let s0 = src_words[0];
@@ -1103,6 +1121,7 @@ mod tests {
     use super::*;
     use commonware_simd::{Operation, Simd, check_consistent};
 
+    /// Compare field products and leaf hashes across the SIMD backends.
     #[test]
     fn binary_field_simd_consistent_across_profiles() {
         let a = [

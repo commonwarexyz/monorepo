@@ -55,7 +55,7 @@ pub(crate) const fn validate_sk(sk: &[u8], params: &Params) -> bool {
     sk.len() == params.sk_size && (sk[params.owf_input_size] & 0x03) != 0x03
 }
 
-/// Computes the public key (`owf_input || owf_output`) and extended witness from a valid secret key.
+/// Derives the public key and the extended witness from a valid private key.
 pub(crate) fn expand_sk(sk: &[u8], pk: &mut [u8], witness: &mut [u8], params: &Params) {
     let in_len = params.owf_input_size;
     let out_len = params.owf_output_size;
@@ -127,7 +127,7 @@ impl SigOffsets {
     }
 }
 
-/// Produces a FAEST v3.0 signature using randomness/tag `rho` absorbed into `H3`.
+/// Signs with the supplied `rho` input to `H3`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sign_with_randomness(
     sig: &mut [u8],
@@ -146,6 +146,7 @@ pub(crate) fn sign_with_randomness(
     let c_mult_bytes = params.c_mult_bytes();
     let off = SigOffsets::new(params);
 
+    // Derive the tree seed and IV from the key, message digest and supplied rho.
     let mu = hash_mu(owf_input, owf_output, msg, lambda);
 
     let mut root_key = [0u8; MAX_LAMBDA_BYTES];
@@ -160,6 +161,7 @@ pub(crate) fn sign_with_randomness(
     sig[off.iv_pre_start..off.iv_pre_start + IV_SIZE].copy_from_slice(&iv_pre);
     let iv = h4(&iv_pre, &mu[..2 * lb], lambda);
 
+    // Commit to the VOLE correlations before deriving the first challenge.
     let mut u = vec![0u8; ell_bytes];
     let mut v_row = vec![0u8; (ell + 2 * N_MASK) * lb];
     let mut v_col = vec![0u8; lambda * ell_bytes];
@@ -187,7 +189,7 @@ pub(crate) fn sign_with_randomness(
     transpose_matrix(&v_col, ell_bytes, v_row_main, lb, lambda, ell);
     v_col.zeroize();
 
-    // Compute chall_1 = H2_1(mu || hcom || c || c_mult || iv_pre).
+    // Bind the message, commitment, corrections and IV input in the first challenge.
     let mut chall_1 = [0u8; 8 * MAX_LAMBDA_BYTES + 8];
     let chall_1_len = 8 * lb + 8;
     {
@@ -200,7 +202,7 @@ pub(crate) fn sign_with_randomness(
         h2.finalize_domain(DOMAIN_H2_1, &mut chall_1[..chall_1_len]);
     }
 
-    // Compute u_tilde = vole_hash(chall_1, [u_0, 0..0, u_1, ..., u_bar]).
+    // Expand each bit of u into a field element before hashing it with the extra mask rows.
     let uh_0_bytes = lb * (ell + D_ZK - 1);
     let mut uh = vec![0u8; uh_0_bytes + 4 * lb];
     for bit_idx in 0..ell {
@@ -216,7 +218,7 @@ pub(crate) fn sign_with_randomness(
     );
     uh.zeroize();
 
-    // Compute v_tilde = vole_hash(chall_1, V_row || v_bar) and chall_2.
+    // Bind both VOLE hashes and the masked witness in the second challenge.
     let mut h2_chall2 = ShakeCtx::new(lambda);
     h2_chall2.update(&chall_1[..chall_1_len]);
     h2_chall2.update(&sig[off.u_tilde_start..off.u_tilde_start + 4 * lb]);
@@ -239,6 +241,7 @@ pub(crate) fn sign_with_randomness(
     let chall_2_len = 3 * lb + 8;
     h2_chall2.finalize_domain(DOMAIN_H2_2, &mut chall_2[..chall_2_len]);
 
+    // Prove the cipher constraints against the second challenge.
     let mut a0_tilde = [0u8; MAX_LAMBDA_BYTES];
     aes_prove(
         &mut a0_tilde[..lb],
@@ -255,8 +258,7 @@ pub(crate) fn sign_with_randomness(
     v_row.zeroize();
     u.zeroize();
 
-    // Grind counter in 8-way SIMD Keccak batches until chall_3 has w_grind trailing zero bits
-    // and BAVC opens within T_open.
+    // All counters share this prefix. Only the final SHAKE block varies.
     let mut prefix = [0u8; 10 * MAX_LAMBDA_BYTES + 8];
     let a1_len = (D_ZK - 1) * lb;
     prefix[..chall_2_len].copy_from_slice(&chall_2[..chall_2_len]);
@@ -265,6 +267,8 @@ pub(crate) fn sign_with_randomness(
         .copy_from_slice(&sig[off.a1toi_start..off.a1toi_start + a1_len]);
     let grind = GrindCtx::new(&prefix[..chall_2_len + lb + a1_len], lambda);
 
+    // Use the first counter that satisfies both the grinding bits and the opening size limit. The
+    // result must be independent of the number of lanes.
     let mut decoded = [0u16; MAX_TAU];
     let decom_len = params.com_size() * params.tau + params.t_open * lb;
     let mut ctr = 0u32;
@@ -297,6 +301,7 @@ pub(crate) fn verify(
     owf_output: &[u8],
     params: &Params,
 ) -> bool {
+    // Check the fixed layout and grinding bits before reconstructing the commitment.
     if sig.len() != params.sig_size {
         return false;
     }
@@ -312,6 +317,7 @@ pub(crate) fn verify(
         return false;
     }
 
+    // Recover the IV and the verifier correlations for the challenged opening.
     let mu = hash_mu(owf_input, owf_output, msg, lambda);
     let iv_pre: [u8; IV_SIZE] = sig[off.iv_pre_start..off.iv_pre_start + IV_SIZE]
         .try_into()
@@ -341,6 +347,7 @@ pub(crate) fn verify(
 
     transpose_matrix(&q_col, ell_bytes, q_row_main, lb, lambda, ell);
 
+    // Replay the first challenge using the reconstructed commitment.
     let mut chall_1 = [0u8; 8 * MAX_LAMBDA_BYTES + 8];
     let chall_1_len = 8 * lb + 8;
     {
@@ -353,6 +360,7 @@ pub(crate) fn verify(
         h2.finalize_domain(DOMAIN_H2_1, &mut chall_1[..chall_1_len]);
     }
 
+    // Recreate the second challenge from the corrected rows and masked witness.
     let sig_u_tilde = &sig[off.u_tilde_start..off.u_tilde_start + 4 * lb];
     let mut h2_chall2 = ShakeCtx::new(lambda);
     h2_chall2.update(&chall_1[..chall_1_len]);
@@ -377,6 +385,7 @@ pub(crate) fn verify(
     let chall_2_len = 3 * lb + 8;
     h2_chall2.finalize_domain(DOMAIN_H2_2, &mut chall_2[..chall_2_len]);
 
+    // Recover the missing constant term of the QuickSilver proof.
     let sig_a1toi = &sig[off.a1toi_start..off.a1toi_start + (D_ZK - 1) * lb];
     let mut a0_tilde = [0u8; MAX_LAMBDA_BYTES];
     aes_verify(
@@ -392,6 +401,7 @@ pub(crate) fn verify(
         params,
     );
 
+    // Bind the proof and the encoded counter to the third challenge.
     let mut recomputed_chall_3 = [0u8; MAX_LAMBDA_BYTES];
     {
         let mut h2 = ShakeCtx::new(lambda);

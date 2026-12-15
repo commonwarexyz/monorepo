@@ -1,8 +1,8 @@
-//! FAEST v3.0 (NIST Round 3) implementation of the [commonware_cryptography::Verifier] and
-//! [commonware_cryptography::Signer] traits.
+//! FAEST v3.0 implementations of [commonware_cryptography::Signer] and
+//! [commonware_cryptography::Verifier].
 //!
-//! Every type takes its parameter set as a [Variant], covering all 12 NIST Round 3 parameter sets
-//! across standard AES ([Faest128s]..[Faest256f]) and Even-Mansour ([FaestEm128s]..[FaestEm256f]):
+//! Choose a [Variant] from the AES family ([Faest128s] through [Faest256f]) or the Even-Mansour
+//! family ([FaestEm128s] through [FaestEm256f]). Sizes are in bytes.
 //!
 //! ```text
 //!   variant        NIST category   private key   public key   signature
@@ -21,31 +21,30 @@
 //!   FaestEm256f                5            64           64      18,084
 //! ```
 //!
-//! A private key encodes as `owf_input || owf_key` (subject to `(owf_key[0] & 0x03) != 0x03`) and
-//! expands its public key and extended witness once on decode. A public key encodes as
-//! `owf_input || owf_output`. Signatures are over [commonware_utils::union_unique] of the
-//! namespace and message, and verify under any standard FAEST v3.0 verifier.
+//! A FAEST v3.0 verifier must check the signature over [commonware_utils::union_unique] of the
+//! namespace and message. The encodings of `PrivateKey` and `PublicKey` depend on the variant.
 //!
-//! # Randomness
+//! # Key generation and signing
 //!
-//! Key generation requires a cryptographically secure and unpredictable RNG. A weak or
-//! predictable RNG may compromise security.
+//! Generate keys with an unpredictable, cryptographically secure random number generator. Signing
+//! is deterministic. Each variant supplies a distinct fixed, nonzero `lambda / 8`-byte tag `rho` to
+//! separate its seed derivation from other variants, including `s` and `f` variants that accept the
+//! same key bytes.
 //!
-//! # Determinism
+//! ```text
+//! H3(owf_key || mu || rho) -> root_key || iv_pre
+//! ```
 //!
-//! Signing draws no randomness. To derive `(root_key, iv_pre) = H3(owf_key || mu || rho)`, each
-//! variant passes a distinct, fixed, non-zero `lambda / 8`-byte `rho` tag so signatures remain
-//! deterministic while preventing seed-tree collisions if the same raw key bytes are ever
-//! imported under both the `s` and `f` variants of an OWF. Verification does not depend on `rho`.
+//! Verification needs no `rho` tag.
 //!
 //! # Warning
 //!
-//! In deterministic VOLE-in-the-Head signatures, producing two different challenges over the same
-//! BAVC seed tree for one key and message reveals the hidden VOLE mask and recovers the private
-//! key. Never reuse a raw FAEST private key across different parameter sets or across another
-//! implementation that signs the same message with a different challenge or seed-tree layout.
-//! Any change that alters signature output must not re-sign under existing keys with the same
-//! `rho` tag.
+//! Opening the same seed tree under two different challenges for one key and message can reveal the
+//! hidden VOLE mask and the private key.
+//!
+//! Never reuse a raw FAEST private key across parameter sets or with another implementation that
+//! can produce a different challenge or seed tree layout for the same message. If a change alters
+//! signature output, rotate the key or change the `rho` tag before signing again.
 //!
 //! # Example
 //! ```rust
@@ -64,15 +63,12 @@
 //!
 //! let mut rng = test_rng();
 //!
-//! // Generate a new private key
 //! let signer = PrivateKey::<FaestEm128f>::random(&mut rng);
 //!
-//! // Sign a message
 //! let namespace = b"demo";
 //! let msg = b"hello, world!";
 //! let signature = signer.sign(namespace, msg);
 //!
-//! // Verify the signature
 //! assert!(signer.public_key().verify(namespace, msg, &signature));
 //! # }
 //! ```
@@ -83,8 +79,7 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
-// Modules containing #[macro_export] macros must use verbose cfg.
-// See rust-lang/rust#52234: macro-expanded macro_export macros cannot be referenced by absolute paths.
+// Gate the module directly so its exported macro remains accessible by absolute path.
 #[cfg(not(any(
     commonware_stability_BETA,
     commonware_stability_GAMMA,

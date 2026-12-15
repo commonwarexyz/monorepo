@@ -22,15 +22,16 @@ pub const RCON: [u8; 30] = [
     0x5e, 0xbc, 0x63, 0xc6, 0x97, 0x35, 0x6a, 0xd4, 0xb3, 0x7d, 0xfa, 0xef, 0xc5, 0x91,
 ];
 
-/// Boyar-Peralta (2010) straight-line constant-time AES S-box over 32 parallel bitsliced bytes.
+/// The Boyar-Peralta (2010) S-box evaluates 32 bytes in parallel with XOR, AND and NOT. It uses no
+/// data-dependent branches or table lookups.
 ///
-/// Input `b[0]` holds bit 7 (MSB) of each byte and `b[7]` holds bit 0 (LSB). Output uses the
-/// same bit ordering. Uses only bitwise XOR, AND, and NOT with zero table lookups or branches.
+/// Each word holds one bit from every byte. Input and output both run from the high bit in `b[0]`
+/// to the low bit in `b[7]`.
 #[inline(always)]
 const fn sbox_bitsliced_u32(b: [u32; 8]) -> [u32; 8] {
     let [x0, x1, x2, x3, x4, x5, x6, x7] = b;
 
-    // Top linear transform
+    // Apply the linear map that feeds the inversion circuit.
     let y14 = x3 ^ x5;
     let y13 = x0 ^ x6;
     let y9 = x0 ^ x3;
@@ -55,7 +56,7 @@ const fn sbox_bitsliced_u32(b: [u32; 8]) -> [u32; 8] {
     let y21 = y13 ^ y16;
     let y18 = x0 ^ y16;
 
-    // Middle non-linear GF(2^8) inversion circuit
+    // Invert in GF(2^8).
     let t2 = y12 & y15;
     let t3 = y3 & y6;
     let t4 = t3 ^ t2;
@@ -119,7 +120,7 @@ const fn sbox_bitsliced_u32(b: [u32; 8]) -> [u32; 8] {
     let z16 = t45 & y14;
     let z17 = t41 & y8;
 
-    // Bottom linear transform and affine constant 0x63
+    // Apply the final linear map and the affine constant 0x63.
     let tc1 = z15 ^ z16;
     let tc2 = z10 ^ tc1;
     let tc3 = z9 ^ tc2;
@@ -296,7 +297,7 @@ pub(crate) fn encrypt_with_trace<const BW: usize, const RK: usize>(
     ciphertext: &mut [u8],
     even_states: &mut [u8],
 ) {
-    // FAEST records the state just before MixColumns in each even round.
+    // For each even round before the last, FAEST needs the state just before MixColumns.
     let mut state = load_words::<BW>(plaintext);
     add_round_key(&mut state, &round_keys[0]);
     for (i, rk) in round_keys[1..RK - 1].iter().enumerate() {
@@ -429,6 +430,7 @@ mod tests {
         t ^ t.rotate_left(1) ^ t.rotate_left(2) ^ t.rotate_left(3) ^ t.rotate_left(4) ^ 0x63
     }
 
+    /// The bitsliced S-box must match field inversion and the AES affine map on every byte.
     #[test]
     fn bitsliced_sbox_matches_algebraic_for_all_256_bytes() {
         for base in (0..256usize).step_by(4) {
@@ -447,7 +449,7 @@ mod tests {
             assert_eq!(sub_word(word), expected);
         }
 
-        // Verify sub_bytes across all three block widths (16, 24, 32 bytes).
+        // Check the state layout for blocks of 16, 24 and 32 bytes.
         let mut s4 = [0x0302_0100, 0x0706_0504, 0x0b0a_0908, 0x0f0e_0d0c];
         let mut s6 = [
             0x1312_1110,

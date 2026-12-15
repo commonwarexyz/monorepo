@@ -11,6 +11,7 @@ use alloc::vec;
 use commonware_simd::{Operation, Simd, dispatch};
 use zeroize::Zeroize;
 
+/// Sets the high bit of tree indices to separate VOLE expansion from seed tree expansion.
 const TWEAK_OFFSET: u32 = 0x8000_0000;
 
 /// Extracts `bits` bits (1..=16) starting at bit `offset` in `src`.
@@ -168,6 +169,7 @@ impl<S: Simd> Operation<S> for CrtTransformOp<'_> {
         let mut active = [0usize; 256];
         debug_assert!(self.rows <= active.len());
 
+        // For each output row, the public CRT matrix determines which input offsets to read.
         for out in 0..self.rows {
             let coeff_base = out * self.w_crt_words;
             let mut n_act = 0usize;
@@ -218,6 +220,8 @@ impl<S: Simd> Operation<S> for CrtTransformOp<'_> {
                 simd.u8_store(a2, &mut dst_row[last..]);
                 continue;
             }
+
+            // For longer rows, apply the selected offsets to consecutive groups of columns.
             let mut col = 0usize;
             while col + 4 * lanes <= row_bytes {
                 let mut a0 = simd.u8_splat(0);
@@ -286,8 +290,8 @@ impl<S: Simd> Operation<S> for VoleFoldOp<'_> {
             let depth_loop = self.num_instances >> (j + 1);
             let vj = &mut self.v[j * outlen..(j + 1) * outlen];
 
-            // Single-pass register-resident fold for rows up to 4 vectors wide (covers all
-            // 128-bit FAEST variants on AVX-512 without re-reading r across column passes).
+            // For rows just over three vectors long, the last load can overlap the third. Both
+            // copies of an overlapping byte accumulate the same XOR and write the same result.
             if outlen > 3 * lanes && outlen <= 4 * lanes {
                 let last = outlen - lanes;
                 let mut a0 = simd.u8_splat(0);
@@ -349,7 +353,7 @@ impl<S: Simd> Operation<S> for VoleFoldOp<'_> {
                 continue;
             }
 
-            // Stream each row of r once in sequential order while keeping the small vj row hot in L1.
+            // Fold the remaining row widths in input order, accumulating odd rows into `vj`.
             vj.fill(0);
             for idx in 0..depth_loop {
                 let even_off = (2 * idx) * outlen;
@@ -783,6 +787,7 @@ pub(crate) fn vole_commit(
     let lmw = lambda - w_grind;
     let lmw_bytes = lmw.div_ceil(8);
 
+    // Expand the committed leaf seeds into one set of correlations per tree.
     let bavc = bavc_commit(root_key, iv, params);
 
     let mut ui = vec![0u8; tau * ell_hat_bytes];
@@ -807,6 +812,7 @@ pub(crate) fn vole_commit(
     }
     scratch.zeroize();
 
+    // Separate the mask bits and express each tree relative to the first one.
     let mask_bits = ell_hat - ell;
     let mut v_columns = vec![0u8; mask_bits * lmw_bytes];
     transpose_matrix(
@@ -827,6 +833,7 @@ pub(crate) fn vole_commit(
         );
     }
 
+    // Derive the high mask bits separately. Grinding reserves these positions in the challenge.
     let u_hi_len = (N_MASK * w_grind).div_ceil(8);
     let mut u_hi_all = vec![0u8; u_hi_len];
     prg_batch(
@@ -846,6 +853,7 @@ pub(crate) fn vole_commit(
         insert_bit_slice(&mut u_hi[m * w_grind_bytes..], 0, bits, w_grind);
     }
 
+    // Combine the low residues with the high bits times the product of the tree moduli.
     let mut u_low = vec![0u8; N_MASK * lb];
     let mut r_tilde = vec![0u8; N_MASK * lmw_bytes];
     let max_depth0 = params.max_node_depth(0);
@@ -893,6 +901,7 @@ pub(crate) fn vole_commit(
         );
     }
 
+    // Map the masks to multiplication gates and derive the paired H5 corrections.
     debug_assert_eq!(n_mult % 8, 0);
     for m in 0..N_MASK {
         let cm = &mut c_mult[m * n_mult_bytes..(m + 1) * n_mult_bytes];
@@ -918,6 +927,7 @@ pub(crate) fn vole_commit(
         slot.zeroize();
     }
 
+    // Convert tree coordinates to field coordinates before releasing the rows.
     crt_transform_rows(
         v_dest,
         v_dest_stride,
@@ -929,6 +939,7 @@ pub(crate) fn vole_commit(
     );
     v.zeroize();
 
+    // Combine the tree and gate contributions for each mask.
     let mut gate_inputs = vec![0u8; N_MASK * n_mult_bytes];
     transpose_matrix(
         &c_mult_diff,
@@ -990,7 +1001,8 @@ pub(crate) fn vole_commit(
     bavc
 }
 
-/// Runs FAEST v3.0 `VOLE.Reconstruct`. Returns `Some(hcom)` on valid decommitment.
+/// Reconstructs the verifier correlations and commitment digest. The signature check binds the
+/// digest to the challenges.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn vole_reconstruct(
     q_dest: &mut [u8],
@@ -1016,6 +1028,7 @@ pub(crate) fn vole_reconstruct(
     let lmw = lambda - params.w_grind;
     let lmw_bytes = lmw.div_ceil(8);
 
+    // The challenge selects one hidden leaf per tree and determines the field element delta.
     let mut i_delta = [0u16; MAX_TAU];
     decode_all_chall_3(&mut i_delta, chall_3, params);
 
@@ -1028,6 +1041,7 @@ pub(crate) fn vole_reconstruct(
         params.tables.w_crt_words,
     );
 
+    // Rebuild the correlations from the remaining leaves and the corrections in the signature.
     let bavc_rec = bavc_reconstruct(decom_i, &i_delta[..tau], iv, params)?;
 
     let mut sd = vec![0u8; params.max_node_index(0) * lb];
@@ -1074,6 +1088,7 @@ pub(crate) fn vole_reconstruct(
         sd_off += (ni - 1) * lb;
     }
 
+    // Separate the mask columns and project their products into tree coordinates.
     let mask_bits = ell_hat - ell;
     let mut q_columns = vec![0u8; mask_bits * lmw_bytes];
     transpose_matrix(
@@ -1097,6 +1112,7 @@ pub(crate) fn vole_reconstruct(
         );
     }
 
+    // Reconstruct the gate masks from the transposed corrections and challenge bits.
     let mut c_mult_by_e = vec![0u8; n_mult * N_MASK_BYTES];
     let mut q_tilde = vec![0u8; n_mult * N_MASK_BYTES];
     transpose_matrix(
@@ -1147,6 +1163,7 @@ pub(crate) fn vole_reconstruct(
         params,
     );
 
+    // Map the tree and gate products back into field elements.
     let mut gate_inputs = vec![0u8; N_MASK * n_mult_bytes];
     transpose_matrix(
         &q_tilde,
@@ -1191,6 +1208,7 @@ mod tests {
     use super::*;
     use commonware_simd::check_consistent;
 
+    /// Compare the folded rows and intermediate buffer across backends and row widths.
     #[test]
     fn vole_fold_and_crt_consistent_across_profiles() {
         for outlen in [48usize, 200, 248, 320] {

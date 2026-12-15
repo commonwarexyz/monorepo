@@ -724,6 +724,7 @@ fn enc_constraints_prover<Bf: BinaryField, E: ClmulEngine>(
         n_st,
     );
 
+    // Advance through the odd round of each pair using the forward S-box.
     for r in 0..(rounds / 2) {
         sbox_eval_prover(&mut state_deg7, &state_bits, &state_bits_tag, n_st, eng);
         shiftrows_prover(&mut state_deg7_tmp, &state_deg7, n_st);
@@ -738,6 +739,8 @@ fn enc_constraints_prover<Bf: BinaryField, E: ClmulEngine>(
         );
         add_round_key_bytes_prover_deg7(&mut state_deg7_tmp, &state_deg7, &k_deg, n_st);
 
+        // Work back from the recorded even-round state. The last pair uses the output and final
+        // round key because the witness omits that state.
         if r == rounds / 2 - 1 {
             add_round_key_prover(
                 &mut s_tilde,
@@ -756,6 +759,7 @@ fn enc_constraints_prover<Bf: BinaryField, E: ClmulEngine>(
         inverse_shiftrows_prover(&mut s_dd, &mut s_dd_tag, &s_tilde, &s_tilde_tag, n_st);
         inverse_sbox_eval_prover(&mut state_deg7, &s_dd, &s_dd_tag, n_st, eng);
 
+        // The forward and backward states must agree byte by byte at the meeting point.
         for byte_i in 0..n_st_bytes {
             let mut z = [Bf::zero(); D_ZK];
             for m in 0..D_ZK {
@@ -764,6 +768,7 @@ fn enc_constraints_prover<Bf: BinaryField, E: ClmulEngine>(
             hasher.update(&z, eng);
         }
 
+        // Finish the even round only if another pair follows.
         if r != rounds / 2 - 1 {
             bitwise_mix_column_prover(&mut s_tmp, &mut s_tmp_tag, &s_tilde, &s_tilde_tag, n_st);
             add_round_key_prover(
@@ -823,6 +828,7 @@ fn enc_constraints_verifier<Bf: BinaryField, E: ClmulEngine>(
 
     add_round_key_verifier(&mut state_bits_key, owf_in_key, rkeys_key, n_st);
 
+    // Evaluate the forward side of each round pair at the challenge.
     for r in 0..(rounds / 2) {
         sbox_eval_verifier(&mut state_key, &state_bits_key, delta_i, n_st, eng);
         shiftrows_verifier(&mut state_key_tmp, &state_key, n_st);
@@ -843,6 +849,7 @@ fn enc_constraints_verifier<Bf: BinaryField, E: ClmulEngine>(
             eng,
         );
 
+        // Recover the backward side from the witness or the final output.
         if r == rounds / 2 - 1 {
             add_round_key_verifier(
                 &mut s_tilde_key,
@@ -857,10 +864,12 @@ fn enc_constraints_verifier<Bf: BinaryField, E: ClmulEngine>(
         inverse_shiftrows_verifier(&mut s_dd_key, &s_tilde_key, n_st);
         inverse_sbox_eval_verifier(&mut state_key, &s_dd_key, delta_i, n_st, eng);
 
+        // Hash the differences in the same byte order as the prover.
         for byte_i in 0..n_st_bytes {
             hasher.update(state_key[byte_i].add(state_key_tmp[byte_i]), eng);
         }
 
+        // Prepare the next pair with MixColumns and the even round key.
         if r != rounds / 2 - 1 {
             bitwise_mix_column_verifier(&mut s_tmp_key, &s_tilde_key, n_st);
             add_round_key_verifier(
@@ -890,19 +899,21 @@ fn aes_prover_generic<Bf: BinaryField, E: ClmulEngine>(
 ) {
     let ell = params.ell;
     let nb = Bf::NUM_BYTES;
+
+    // Associate each witness bit with its VOLE tag.
     let mut w_tag: Vec<Bf> = (0..ell)
         .map(|row| Bf::load(&v_row[row * nb..(row + 1) * nb]))
         .collect();
 
     let mut hasher = ZkHash7::<Bf>::new(chall_2);
 
-    // Witness booleanity constraints: w_i * (1 - w_i) == 0.
-    // Over GF(2), (v + wX)(v + (w + 1)X) has degree-1 term v*(1 + w) + v*w = v = w_tag[i].
+    // Enforce `w * (1 - w) = 0` for every witness bit. In characteristic two the linear coefficient
+    // of `(v + wX)(v + (w + 1)X)` is `v`, the bit tag.
     for tag in &w_tag {
         hasher.raise_and_update(tag.square(), *tag, eng);
     }
 
-    // Key-bit constraint: w[0] * w[1] == 0.
+    // The first two key bits cannot both be set.
     let v1 = w_tag[0]
         .mul_bit(get_bit(w, 1))
         .add(w_tag[1].mul_bit(get_bit(w, 0)));
@@ -922,6 +933,7 @@ fn aes_prover_generic<Bf: BinaryField, E: ClmulEngine>(
     let mut out_tag = vec![Bf::zero(); beta * block_bits];
     let mut rkeys_tag = vec![Bf::zero(); (r + 1) * block_bits];
 
+    // Even-Mansour expands a public key schedule. Standard AES must prove its secret key expansion.
     if params.is_em {
         expand_em_round_keys(owf_in, Bf::LAMBDA, &mut rkeys);
         inp.copy_from_slice(&w[..block_bytes]);
@@ -944,6 +956,7 @@ fn aes_prover_generic<Bf: BinaryField, E: ClmulEngine>(
         );
     }
 
+    // Check each encrypted block against its own witness segment.
     for b in 0..beta {
         if b == 1 {
             inp[0] ^= 0x01;
@@ -965,6 +978,7 @@ fn aes_prover_generic<Bf: BinaryField, E: ClmulEngine>(
         );
     }
 
+    // Mask the seven coefficient streams before deriving the proof.
     let mut x1_sum = [Bf::zero(); D_ZK];
     x1_sum[0] = Bf::load(&v_bar[..nb]);
     for j in 1..(D_ZK - 1) {
@@ -1007,6 +1021,7 @@ fn aes_verifier_generic<Bf: BinaryField, E: ClmulEngine>(
 
     let mut b_ctx = ZkHash::<Bf>::new(chall_2);
 
+    // Reuse the first seven powers of the challenge across constraints.
     let mut delta_i = [Bf::zero(); D_ZK];
     delta_i[0] = Bf::load(&delta[..nb]);
     delta_i[1] = delta_i[0].square();
@@ -1016,6 +1031,7 @@ fn aes_verifier_generic<Bf: BinaryField, E: ClmulEngine>(
     delta_i[5] = delta_i[2].square();
     delta_i[6] = delta_i[5].mul(delta_i[0], eng);
 
+    // Correct the VOLE keys with the masked witness, eight bits at a time.
     let full_bits = ell & !7;
     for i in (0..full_bits).step_by(8) {
         let bits = delta_i[0].mul_bit_8(d[i / 8]);
@@ -1027,13 +1043,13 @@ fn aes_verifier_generic<Bf: BinaryField, E: ClmulEngine>(
         dst.add_assign(delta_i[0].mul_bit(get_bit(d, full_bits + offset)));
     }
 
-    // Witness booleanity constraints.
+    // Evaluate the bit constraints at the challenge.
     for &qk in &q_key[..ell] {
         let u = qk.add(delta_i[0]).mul(qk, eng).mul(delta_i[4], eng);
         b_ctx.update(u, eng);
     }
 
-    // Key-bit constraint: w[0] * w[1] == 0.
+    // Check the product of the first two key bits at the same challenge.
     let v = q_key[0].mul(q_key[1], eng).mul(delta_i[4], eng);
     b_ctx.update(v, eng);
 
@@ -1047,6 +1063,7 @@ fn aes_verifier_generic<Bf: BinaryField, E: ClmulEngine>(
     let mut in_key = vec![Bf::zero(); block_bits];
     let mut out_key = vec![Bf::zero(); beta * block_bits];
 
+    // Build the public Even-Mansour schedule or evaluate the AES key constraints.
     if params.is_em {
         let mut rkeys = vec![0u8; (r + 1) * block_bytes];
         expand_em_round_keys(owf_in, Bf::LAMBDA, &mut rkeys);
@@ -1064,6 +1081,7 @@ fn aes_verifier_generic<Bf: BinaryField, E: ClmulEngine>(
         keyexp_constraints_verifier(&mut b_ctx, &mut rkeys_key, &q_key, &delta_i, params, eng);
     }
 
+    // Evaluate the encryption constraints in block order.
     for b in 0..beta {
         if b == 1 {
             in_key[0].add_assign(delta_i[0]);
@@ -1082,6 +1100,7 @@ fn aes_verifier_generic<Bf: BinaryField, E: ClmulEngine>(
         );
     }
 
+    // Combine the masked evaluation with the supplied coefficients to recover the constant term.
     let mut q_star = Bf::load(&q_bar[..nb]);
     for j in 1..(D_ZK - 1) {
         q_star.add_assign(Bf::load(&q_bar[j * nb..(j + 1) * nb]).mul(delta_i[j - 1], eng));

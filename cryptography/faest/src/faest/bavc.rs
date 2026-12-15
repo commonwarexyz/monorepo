@@ -57,13 +57,15 @@ fn compute_uhash(uhash: &mut [u8], iv: &[u8; IV_SIZE], lambda: usize) {
     ctx.finalize_domain(DOMAIN_H0, uhash);
 }
 
-/// Expands the complete binary seed tree level-by-level with 4-way batched VAES PRGs.
+/// Expands all parents at a level in one AES-CTR batch. Each parent supplies the keys for its two
+/// children.
 fn generate_seeds(root_seed: &[u8], iv: &[u8; IV_SIZE], params: &Params) -> Vec<u8> {
     let lb = params.lambda_bytes();
     let total_nodes = 2 * params.l - 1;
     let mut nodes = vec![0u8; total_nodes * lb];
     nodes[..lb].copy_from_slice(&root_seed[..lb]);
 
+    // Heap indices give each parent a distinct tweak and its children consecutive output slots.
     let limit = params.l - 1;
     let mut level_start = 0usize;
     let mut level_len = 1usize;
@@ -149,6 +151,8 @@ pub(crate) fn bavc_commit(root_key: &[u8], iv: &[u8; IV_SIZE], params: &Params) 
     let mut sd = vec![0u8; params.l * lb];
     let mut h1_com_ctx = ShakeCtx::new(lambda);
 
+    // Even-Mansour uses leaf seeds directly. The AES variants derive both seeds and commitments
+    // from the expanded leaves.
     if params.is_em {
         let mut offset = 0usize;
         for i in 0..params.tau {
@@ -215,7 +219,7 @@ pub(crate) fn bavc_commit(root_key: &[u8], iv: &[u8; IV_SIZE], params: &Params) 
         leaf_keys.zeroize();
     }
 
-    // Hash the tau leaf-commitment groups with 8-way SIMD Keccak, grouping equal-length trees.
+    // Group equal-depth trees so the inputs to each batch of H1 have the same length.
     let mut hi_all = [[0u8; MAX_LAMBDA_BYTES * 2]; super::params::MAX_TAU];
     let mut slices: [&[u8]; super::params::MAX_TAU] = [&[]; super::params::MAX_TAU];
     let mut offset = 0usize;
@@ -234,6 +238,8 @@ pub(crate) fn bavc_commit(root_key: &[u8], iv: &[u8; IV_SIZE], params: &Params) 
             &mut hi_all[params.tau1..params.tau],
         );
     }
+
+    // Bind the per-tree digests in tree order, independent of batch width.
     for hi in &hi_all[..params.tau] {
         h1_com_ctx.update(&hi[..2 * lb]);
     }
@@ -248,14 +254,15 @@ pub(crate) fn bavc_commit(root_key: &[u8], iv: &[u8; IV_SIZE], params: &Params) 
     }
 }
 
-/// Opens the BAVC commitment for all leaves except `i_delta`, returning `false` if the
-/// decommitment exceeds `T_open` internal seeds.
+/// Opens all but one leaf per tree. Returns `false` if the opening needs more than `t_open` sibling
+/// seeds.
 pub(crate) fn bavc_open(decom_i: &mut [u8], vc: &Bavc, i_delta: &[u16], params: &Params) -> bool {
     let l = params.l;
     let lb = params.lambda_bytes();
     let tau = params.tau;
     let com_size = params.com_size();
 
+    // Count each node on a hidden path once. Paths can share ancestors.
     let mut s = vec![0u8; (2 * l - 1).div_ceil(8)];
     let mut nh = 0usize;
 
@@ -270,10 +277,13 @@ pub(crate) fn bavc_open(decom_i: &mut [u8], vc: &Bavc, i_delta: &[u16], params: 
         }
     }
 
+    // The marked tree has tau leaves and tau - 1 branching nodes. Each remaining node has exactly
+    // one unmarked child whose seed must appear in the opening.
     if nh - 2 * tau + 1 > params.t_open {
         return false;
     }
 
+    // Write the hidden commitments first, then the sibling seeds in descending parent order.
     let mut pos = 0usize;
     let mut com_off = 0usize;
     for (i, &delta_i) in i_delta.iter().enumerate().take(tau) {
@@ -293,6 +303,7 @@ pub(crate) fn bavc_open(decom_i: &mut [u8], vc: &Bavc, i_delta: &[u16], params: 
         }
     }
 
+    // Pad the opening to its fixed encoded size.
     let total_len = com_size * tau + params.t_open * lb;
     decom_i[pos..total_len].fill(0);
     true
@@ -339,8 +350,8 @@ fn reconstruct_keys(
         return false;
     }
 
-    // Expand all revealed subtrees level-by-level with 4-way batched VAES PRGs.
-    // `revealed` is sorted descending by `alpha`, so popping from the end visits ascending order.
+    // Expand one level at a time. The revealed roots are in descending node order, so popping them
+    // gives the next level in ascending order.
     let mut nodes = vec![0u8; (2 * l - 1) * lb];
     let limit = l - 1;
     let mut level_start = 0usize;
@@ -376,12 +387,12 @@ fn reconstruct_keys(
         level_len <<= 1;
     }
 
-    // Place any revealed nodes that are directly leaves.
+    // Copy revealed leaves that needed no expansion.
     for (alpha, off) in revealed {
         nodes[alpha * lb..(alpha + 1) * lb].copy_from_slice(&decom_i[off..off + lb]);
     }
 
-    // Gather revealed leaves in (tree i, leaf j != hidden) order.
+    // Return leaves in tree order, skipping the hidden leaf in each tree.
     let mut out_idx = 0usize;
     for (i, &delta_i) in i_delta.iter().enumerate().take(tau) {
         let n_i = params.max_node_index(i);
@@ -410,6 +421,7 @@ pub(crate) fn bavc_reconstruct(
     let com_size = params.com_size();
     let mut leaves = vec![0u8; (params.l - params.tau) * lb];
 
+    // Reject malformed openings before deriving any leaf commitments.
     if !reconstruct_keys(&mut leaves, decom_i, i_delta, iv, params) {
         return None;
     }
@@ -417,6 +429,7 @@ pub(crate) fn bavc_reconstruct(
     let mut com_all = vec![0u8; params.l * com_size];
     let max_n = params.max_node_index(0);
 
+    // Insert the supplied commitment at each hidden index and recompute the other commitments.
     if params.is_em {
         let mut leaf_off = 0usize;
         let mut com_off = 0usize;
@@ -488,6 +501,7 @@ pub(crate) fn bavc_reconstruct(
         }
     }
 
+    // Hash each complete tree with the same grouping and order as the commitment.
     let mut hi_all = [[0u8; MAX_LAMBDA_BYTES * 2]; super::params::MAX_TAU];
     let mut slices: [&[u8]; super::params::MAX_TAU] = [&[]; super::params::MAX_TAU];
     let mut com_off = 0usize;

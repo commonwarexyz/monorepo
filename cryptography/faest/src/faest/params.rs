@@ -5,11 +5,22 @@ use super::tables::{
     TABLES_EM_192S, Tables,
 };
 
+/// Degree of the QuickSilver constraint polynomials.
 pub(crate) const D_ZK: usize = 7;
+
+/// Number of VOLE masks.
 pub(crate) const N_MASK: usize = 10;
+
+/// Bytes per packed group of mask bits.
 pub(crate) const N_MASK_BYTES: usize = N_MASK.div_ceil(8);
+
+/// Size of the seed expansion IV in bytes.
 pub(crate) const IV_SIZE: usize = 16;
+
+/// Largest field element in bytes across the parameter sets.
 pub(crate) const MAX_LAMBDA_BYTES: usize = 32;
+
+/// Maximum number of trees in a commitment.
 pub(crate) const MAX_TAU: usize = 33;
 
 /// Internal FAEST v3.0 parameter set descriptor.
@@ -62,6 +73,8 @@ impl Params {
         is_em: bool,
         tables: &'static Tables,
     ) -> Self {
+        // Distribute the challenge bits left after grinding across tau trees. The first tau1 trees
+        // get one extra bit of depth.
         let tau1 = (lambda - w_grind) % tau;
         let tau0 = tau - tau1;
         let k = ((lambda - w_grind) / tau) + 1;
@@ -142,6 +155,7 @@ impl Params {
     }
 }
 
+/// Parameters for FAEST-128s.
 pub(crate) const FAEST_128S: Params = Params::new(
     128,
     11,
@@ -163,6 +177,8 @@ pub(crate) const FAEST_128S: Params = Params::new(
     false,
     &TABLES_128S,
 );
+
+/// Parameters for FAEST-128f.
 pub(crate) const FAEST_128F: Params = Params::new(
     128,
     17,
@@ -184,6 +200,8 @@ pub(crate) const FAEST_128F: Params = Params::new(
     false,
     &TABLES_128F,
 );
+
+/// Parameters for FAEST-EM-128s.
 pub(crate) const FAEST_EM_128S: Params = Params::new(
     128,
     11,
@@ -205,6 +223,8 @@ pub(crate) const FAEST_EM_128S: Params = Params::new(
     true,
     &TABLES_128S,
 );
+
+/// Parameters for FAEST-EM-128f.
 pub(crate) const FAEST_EM_128F: Params = Params::new(
     128,
     17,
@@ -226,6 +246,8 @@ pub(crate) const FAEST_EM_128F: Params = Params::new(
     true,
     &TABLES_128F,
 );
+
+/// Parameters for FAEST-192s.
 pub(crate) const FAEST_192S: Params = Params::new(
     192,
     16,
@@ -247,6 +269,8 @@ pub(crate) const FAEST_192S: Params = Params::new(
     false,
     &TABLES_192S,
 );
+
+/// Parameters for FAEST-192f.
 pub(crate) const FAEST_192F: Params = Params::new(
     192,
     24,
@@ -268,6 +292,8 @@ pub(crate) const FAEST_192F: Params = Params::new(
     false,
     &TABLES_192F,
 );
+
+/// Parameters for FAEST-EM-192s.
 pub(crate) const FAEST_EM_192S: Params = Params::new(
     192,
     16,
@@ -289,6 +315,8 @@ pub(crate) const FAEST_EM_192S: Params = Params::new(
     true,
     &TABLES_EM_192S,
 );
+
+/// Parameters for FAEST-EM-192f.
 pub(crate) const FAEST_EM_192F: Params = Params::new(
     192,
     25,
@@ -310,6 +338,8 @@ pub(crate) const FAEST_EM_192F: Params = Params::new(
     true,
     &TABLES_EM_192F,
 );
+
+/// Parameters for FAEST-256s.
 pub(crate) const FAEST_256S: Params = Params::new(
     256,
     22,
@@ -331,6 +361,8 @@ pub(crate) const FAEST_256S: Params = Params::new(
     false,
     &TABLES_256S,
 );
+
+/// Parameters for FAEST-256f.
 pub(crate) const FAEST_256F: Params = Params::new(
     256,
     33,
@@ -352,6 +384,8 @@ pub(crate) const FAEST_256F: Params = Params::new(
     false,
     &TABLES_256F,
 );
+
+/// Parameters for FAEST-EM-256s.
 pub(crate) const FAEST_EM_256S: Params = Params::new(
     256,
     22,
@@ -373,6 +407,8 @@ pub(crate) const FAEST_EM_256S: Params = Params::new(
     true,
     &TABLES_256S,
 );
+
+/// Parameters for FAEST-EM-256f.
 pub(crate) const FAEST_EM_256F: Params = Params::new(
     256,
     33,

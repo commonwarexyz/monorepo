@@ -20,6 +20,7 @@ fn vole_hash_impl<Bf: BinaryField, E: ClmulEngine>(
     let nb = Bf::NUM_BYTES;
     let ell_prime = ell + D_ZK - 1;
 
+    // Derive four full-width evaluation points and a fifth from the short seed.
     let mut bf_s = [Bf::zero(); 5];
     for (i, s) in bf_s.iter_mut().enumerate().take(4) {
         *s = Bf::load(&sd[(4 + i) * nb..(5 + i) * nb]);
@@ -28,6 +29,7 @@ fn vole_hash_impl<Bf: BinaryField, E: ClmulEngine>(
     t_padded[..8].copy_from_slice(&sd[8 * nb..8 * nb + 8]);
     bf_s[4] = Bf::load(&t_padded[..nb]);
 
+    // Evaluate the same input polynomial at all five points.
     let first = Bf::load(&x[..nb]);
     let mut bf_y = [first; 5];
 
@@ -38,6 +40,7 @@ fn vole_hash_impl<Bf: BinaryField, E: ClmulEngine>(
         }
     }
 
+    // Combine the evaluations and include the consistency correction on the verifier side.
     for i in 0..4 {
         let mut h = Bf::load(&sd[i * nb..(i + 1) * nb]).mul(bf_y[0], eng);
         h.add_assign(bf_y[i + 1]);

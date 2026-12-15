@@ -10,7 +10,10 @@ use commonware_cryptography_keccak::{
 use commonware_simd::{ArmV9, Operation, Simd, dispatch};
 use zeroize::Zeroize;
 
+/// Maximum number of independent states in the permutation buffer.
 const STREAMS: usize = 8;
+
+/// SHAKE domain suffix including the first padding bit.
 const SHAKE_PAD: u8 = 0x1f;
 
 #[inline(always)]
@@ -21,7 +24,10 @@ const fn shake_rate(lambda: usize) -> usize {
 trait KeccakBackend: Copy {
     type Simd: Simd;
 
+    /// Number of states in one batch of independent hashes.
     const BATCH_STREAMS: usize;
+
+    /// Number of pairs of H5 inputs to process together for the prover.
     const H5_PROVER_PAIRS: usize;
 
     fn simd(self) -> Self::Simd;
@@ -79,6 +85,8 @@ impl<S: ArmV9> KeccakBackend for ArmV9Keccak<S> {
     #[inline(always)]
     fn permute_streams(self, states: &mut [[u64; STREAMS]; KECCAK_WORDS], count: usize) {
         let simd = self.0;
+
+        // Process triples as a vector pair and one independent scalar state.
         let mut first = 0usize;
         while first + 3 <= count {
             let mut a = [simd.u64_splat(0); KECCAK_WORDS];
@@ -94,6 +102,8 @@ impl<S: ArmV9> KeccakBackend for ArmV9Keccak<S> {
             }
             first += 3;
         }
+
+        // A remainder of two fills a vector. A single state uses the scalar permutation.
         if first + 2 <= count {
             let mut a = [simd.u64_splat(0); KECCAK_WORDS];
             for (aw, row) in a.iter_mut().zip(states.iter()) {
@@ -194,13 +204,28 @@ impl ShakeCtx {
     }
 }
 
+/// Domain for deriving the leaf hash key from the IV.
 pub(crate) const DOMAIN_H0: u8 = 0;
+
+/// Domain for tree commitments and their combined digest.
 pub(crate) const DOMAIN_H1: u8 = 1;
+
+/// Domain for the public key and message digest.
 pub(crate) const DOMAIN_H2_0: u8 = 8;
+
+/// Domain for the commitment challenge.
 pub(crate) const DOMAIN_H2_1: u8 = 9;
+
+/// Domain for the VOLE consistency challenge.
 pub(crate) const DOMAIN_H2_2: u8 = 10;
+
+/// Domain for the opening challenge and its grinding counter.
 pub(crate) const DOMAIN_H2_3: u8 = 11;
+
+/// Domain for deriving the seed expansion IV.
 pub(crate) const DOMAIN_H4: u8 = 4;
+
+/// Domain for the mask bits of a multiplication gate.
 pub(crate) const DOMAIN_H5: u8 = 5;
 
 #[inline]
@@ -213,7 +238,7 @@ pub(crate) fn h4(iv_pre: &[u8; IV_SIZE], mu: &[u8], lambda: usize) -> [u8; IV_SI
     iv
 }
 
-/// Evaluates `H1(input[k] || DOMAIN_H1)` for equal-length slices in SIMD batches.
+/// Hashes equal-length H1 inputs in batches, appending the H1 domain byte before SHAKE padding.
 pub(crate) fn shake_h1_batch(
     inputs: &[&[u8]],
     lambda: usize,
@@ -244,6 +269,8 @@ pub(crate) fn shake_h1_batch(
             let mut wbuf = [0u64; STREAMS];
             let mut tail_words = [[0u64; STREAMS]; SHAKE128 / 8];
 
+            // Absorb complete blocks together. A partially filled group must read only active
+            // inputs.
             let mut base = 0usize;
             while base < self.inputs.len() {
                 let count = (self.inputs.len() - base).min(lanes);
@@ -306,6 +333,8 @@ pub(crate) fn shake_h1_batch(
                     }
                 }
 
+                // Append the H1 domain byte. If it fills the block, SHAKE padding starts in the
+                // next block.
                 let tail_off = full_blocks * rate;
                 for slot in tail_words[..rate_words].iter_mut() {
                     slot.fill(0);
@@ -382,6 +411,7 @@ pub(crate) fn shake_h1_batch(
             let last_w = (rate - 1) >> 3;
             let last_bit = 0x80u64 << (((rate - 1) & 7) * 8);
 
+            // Keep the same two vector lanes and one scalar lane across all blocks of a triple.
             let mut base = 0usize;
             while base + 3 <= self.inputs.len() {
                 let in0 = self.inputs[base];
@@ -404,6 +434,7 @@ pub(crate) fn shake_h1_batch(
                     keccak::permute_hybrid(simd, &mut a, &mut s);
                 }
 
+                // Append the domain and padding at the same byte offsets in all three states.
                 let tail_off = full_blocks * rate;
                 for slot in tail_words[..rate_words].iter_mut() {
                     *slot = [0; 3];
@@ -456,6 +487,8 @@ pub(crate) fn shake_h1_batch(
                 }
                 base += 3;
             }
+
+            // Use the vector path for the last one or two inputs.
             if base < self.inputs.len() {
                 H1BatchOp {
                     inputs: &self.inputs[base..],
@@ -491,7 +524,9 @@ fn load_h5_lane(
     lb: usize,
     rate: usize,
 ) {
-    // Input is iv (16B) || e (4B) || l_e (lb B) || DOMAIN_H5 (1B), at most 53 bytes (< 136).
+    // Even the largest H5 input fits in a single SHAKE block (53 bytes before padding).
+    //
+    //     IV (16) | e (4, little-endian) | l_e (16, 24 or 32) | domain (1)
     states[0][lane] = iv_words[0];
     states[1][lane] = iv_words[1];
     let w2 = u64::from(e) | (u64::from(u32::from_le_bytes(l_e[0..4].try_into().unwrap())) << 32);
@@ -548,6 +583,8 @@ pub(crate) fn h5_batch_prover(
             let mut h1 = [0u8; N_MASK_BYTES];
 
             let mut e = 0usize;
+
+            // Keep the two hash inputs for each gate in adjacent lanes.
             while e < self.l0.len() {
                 let pairs = (self.l0.len() - e).min(max_pairs);
                 states.fill([0u64; STREAMS]);
@@ -575,6 +612,8 @@ pub(crate) fn h5_batch_prover(
                         rate,
                     );
                 }
+
+                // The first result supplies the mask. The XOR of the pair supplies its correction.
                 backend.permute_streams(&mut states, 2 * pairs);
                 for p in 0..pairs {
                     let idx = e + p;
@@ -671,6 +710,8 @@ pub(crate) fn h5_batch_verifier(
                         rate,
                     );
                 }
+
+                // Apply the correction for each gate under its challenge mask.
                 backend.permute_streams(&mut states, count);
                 for lane in 0..count {
                     let idx = e + lane;
@@ -722,8 +763,8 @@ pub(crate) struct GrindCtx {
 }
 
 impl GrindCtx {
-    /// Absorbs `prefix` (whose trailing partial block is 8-byte aligned with room for 4-byte
-    /// counter + domain + pad).
+    /// Absorbs the fixed prefix. It must end on a word boundary with room for the four-byte
+    /// counter, domain byte and SHAKE padding in the final block.
     pub(crate) fn new(prefix: &[u8], lambda: usize) -> Self {
         let rate = shake_rate(lambda);
         let rate_words = rate / 8;
@@ -731,6 +772,7 @@ impl GrindCtx {
         let rem = prefix.len() % rate;
         assert!(rem.is_multiple_of(8) && rem + 6 <= rate);
 
+        // Absorb all complete blocks once for the entire counter search.
         let mut base = [0u64; KECCAK_WORDS];
         for blk in 0..full_blocks {
             let off = blk * rate;
@@ -745,7 +787,9 @@ impl GrindCtx {
         for (idx, &b) in tail.iter().enumerate() {
             base[idx >> 3] ^= u64::from(b) << ((idx & 7) * 8);
         }
-        // Pre-absorb domain separator and SHAKE padding around the 4-byte counter slot at `rem`.
+
+        // Leave the counter word ready for the four-byte counter. The domain and padding are common
+        // to all candidates.
         let dom_pos = rem + 4;
         let pad_pos = rem + 5;
         base[dom_pos >> 3] ^= u64::from(DOMAIN_H2_3) << ((dom_pos & 7) * 8);
@@ -759,7 +803,8 @@ impl GrindCtx {
         }
     }
 
-    /// Finds the smallest `ctr >= start_ctr` whose `H2_3` output has `w_grind` trailing zero bits.
+    /// Finds the first counter at or above `start_ctr` whose challenge bits from `zero_start_bit`
+    /// onward are zero.
     pub(crate) fn find_next_candidate(
         &self,
         start_ctr: u32,
@@ -782,6 +827,7 @@ impl GrindCtx {
                 let mut ctr = self.start_ctr;
 
                 loop {
+                    // Limit the last batch to counters representable in u32.
                     let count = (u32::MAX - ctr).min((batch - 1) as u32) as usize + 1;
                     for w in 0..KECCAK_WORDS {
                         states[w] = [self.ctx.base_padded[w]; STREAMS];
@@ -790,6 +836,8 @@ impl GrindCtx {
                         *slot ^= u64::from(ctr + lane as u32);
                     }
                     backend.permute_streams(&mut states, count);
+
+                    // Check lanes in counter order so every backend chooses the same candidate.
                     for lane in 0..count {
                         extract_lane_bytes(&states, lane, &mut cand[..lb]);
                         if check_trailing_zero_bits(&cand, self.zero_start_bit, lb) {
@@ -833,6 +881,7 @@ mod tests {
     use super::*;
     use commonware_simd::check_consistent;
 
+    /// A partially filled final group must produce the same active states on every backend.
     #[test]
     fn keccak_streams_consistent_across_profiles() {
         let init: [[u64; STREAMS]; KECCAK_WORDS] = core::array::from_fn(|w| {

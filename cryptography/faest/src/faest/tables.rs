@@ -1,10 +1,18 @@
-//! Precomputed bilinear VOLE-multiplication and CRT tables for FAEST v3.0.
+//! Binary matrices and tree polynomials for FAEST v3.0.
 //!
-//! Each matrix row is a GF(2) bit-vector packed little-endian into 64-bit words
-//! (bit i sits in word i / 64 at bit position i % 64).
+//! Each output bit selects one packed column. Within a column, bit `i` is bit `i % 64` of word
+//! `i / 64`. Each `*_words` field gives the stride between columns.
+//!
+//! ```text
+//!     input bits  ->  F, G      ->  multiplication gates
+//!     tree terms  ->  W_TREE   -+
+//!                               +-> XOR -> field element
+//!     gate terms  ->  W_GATE   -+
+//!     residues    ->  W_CRT     ->  polynomial modulo M_TREE
+//! ```
 #![allow(clippy::large_const_arrays, clippy::unreadable_literal)]
 
-/// Precomputed GF(2) CRT and VOLE-multiplication tables for a FAEST parameter preset.
+/// Tables for a fixed field size, arrangement of trees and number of multiplication gates.
 #[derive(Clone, Copy)]
 pub(crate) struct Tables {
     pub f: &'static [u64],
@@ -645,6 +653,8 @@ const T_128S_TREE_MODULI: [u16; 11] = [
 const T_128S_M_TREE: [u64; 2] = [
     0x62c247a7a751124f, 0x021383f9101318ac,
 ];
+
+/// Tables for FAEST-128s and FAEST-EM-128s.
 pub(crate) const TABLES_128S: Tables = Tables {
     f: &T_128S_F,
     f_words: 2,
@@ -1285,6 +1295,8 @@ const T_128F_TREE_MODULI: [u16; 17] = [
 const T_128F_M_TREE: [u64; 2] = [
     0x5911f778fbea4d47, 0x0187bed9fc9b078d,
 ];
+
+/// Tables for FAEST-128f and FAEST-EM-128f.
 pub(crate) const TABLES_128F: Tables = Tables {
     f: &T_128F_F,
     f_words: 2,
@@ -2752,6 +2764,8 @@ const T_192S_TREE_MODULI: [u16; 16] = [
 const T_192S_M_TREE: [u64; 3] = [
     0xcdc51dc4753f9725, 0x5e78504fe1be1f5d, 0x0011a6c933284239,
 ];
+
+/// Tables for FAEST-192s.
 pub(crate) const TABLES_192S: Tables = Tables {
     f: &T_192S_F,
     f_words: 3,
@@ -4220,6 +4234,8 @@ const T_192F_TREE_MODULI: [u16; 24] = [
 const T_192F_M_TREE: [u64; 3] = [
     0xa9acb3027327849f, 0xc2044063b950dbf6, 0x013ec616b484050b,
 ];
+
+/// Tables for FAEST-192f.
 pub(crate) const TABLES_192F: Tables = Tables {
     f: &T_192F_F,
     f_words: 3,
@@ -5687,6 +5703,8 @@ const T_EM_192S_TREE_MODULI: [u16; 16] = [
 const T_EM_192S_M_TREE: [u64; 3] = [
     0x475c2f889ac26c9d, 0xb4148c325c9fbb40, 0x01052d04e201637b,
 ];
+
+/// Tables for FAEST-EM-192s.
 pub(crate) const TABLES_EM_192S: Tables = Tables {
     f: &T_EM_192S_F,
     f_words: 3,
@@ -7156,6 +7174,8 @@ const T_EM_192F_TREE_MODULI: [u16; 25] = [
 const T_EM_192F_M_TREE: [u64; 3] = [
     0x484f392db44b1de3, 0x6cec1321fcb01fd4, 0x01c45827b62b54b2,
 ];
+
+/// Tables for FAEST-EM-192f.
 pub(crate) const TABLES_EM_192F: Tables = Tables {
     f: &T_EM_192F_F,
     f_words: 3,
@@ -9804,6 +9824,8 @@ const T_256S_TREE_MODULI: [u16; 22] = [
 const T_256S_M_TREE: [u64; 4] = [
     0x6dd18700983bff85, 0x77695768ad61edea, 0x8590e584e63a1777, 0x0464e5fa88d138ad,
 ];
+
+/// Tables for FAEST-256s and FAEST-EM-256s.
 pub(crate) const TABLES_256S: Tables = Tables {
     f: &T_256S_F,
     f_words: 4,
@@ -12470,6 +12492,8 @@ const T_256F_TREE_MODULI: [u16; 33] = [
 const T_256F_M_TREE: [u64; 4] = [
     0x54c9c3b85334eaa3, 0x19bfc7a749758c0a, 0xdcd34ee400d0f033, 0x010f76c62bb7498f,
 ];
+
+/// Tables for FAEST-256f and FAEST-EM-256f.
 pub(crate) const TABLES_256F: Tables = Tables {
     f: &T_256F_F,
     f_words: 4,

@@ -11,63 +11,121 @@ use zeroize::Zeroize;
 /// Maximum bytes producible by a single AES-CTR stream with a 32-bit block counter (64 GiB).
 const MAX_CTR_BYTES: u64 = (1u64 << 32) * (BLOCK_SIZE as u64);
 
+/// Shifts each 128-bit lane by one word with zeros in the low bytes.
 const SHUF_SHL4: [u8; 64] = tile16([0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+
+/// Shifts each 128-bit lane by two words with zeros in the low bytes.
 const SHUF_SHL8: [u8; 64] = tile16([
     0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5, 6, 7,
 ]);
+
+/// Broadcasts the rotated last word in each AES lane before substitution.
 const SHUF_ROT_W3: [u8; 64] = tile16([
     13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12,
 ]);
+
+/// Broadcasts the unrotated last word for the extra AES-256 substitution.
 const SHUF_SUB_W3: [u8; 64] = tile16([
     12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15,
 ]);
+
+/// Rotates and broadcasts the second word of the AES-192 tail.
 const SHUF_ROT_W1: [u8; 64] = tile16([5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4]);
+
+/// Adds 1 to the low word of each of four independent counters.
 const CTR_INC1_U32: [u32; 16] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+
+/// Offsets for four consecutive blocks from the same stream.
 const CTR_INIT4_U32: [u32; 16] = [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0];
+
+/// Adds 4 to the low word of each of four independent counters.
 const CTR_INC4_U32: [u32; 16] = [4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0];
+
+/// Adds 8 to the low word of each of four independent counters.
 const CTR_INC8_U32: [u32; 16] = [8, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0];
+
+/// Adds 2 to the low word of each of four independent counters.
 const CTR_INC2_U32: [u32; 16] = [2, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0];
+
+/// Adds 3 to the low word of each of four independent counters.
 const CTR_INC3_U32: [u32; 16] = [3, 0, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0];
+
+/// Adds 12 to the low word of each of four independent counters.
 const CTR_INC12_U32: [u32; 16] = [12, 0, 0, 0, 12, 0, 0, 0, 12, 0, 0, 0, 12, 0, 0, 0];
+
+/// Adds 16 to the low word of one counter without carrying into the IV.
 const CTR_INC16_U32: [u32; 16] = [16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0];
 
+/// Moves each of the first three key words up one position and clears the low word.
 const NEON_SHL4: [u8; 16] = [0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+
+/// Moves the low half of the key to the high half and clears the low half.
 const NEON_SHL8: [u8; 16] = [
     0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5, 6, 7,
 ];
-// After AESE(k, 0) = SubBytes(ShiftRows(k)), w3 bytes (12,13,14,15) land at (12,9,6,3)
-// and w1 bytes (4,5,6,7) land at (4,1,14,11).
+
+/// Selects the rotated last word after `AESE(k, 0)` substitutes bytes and shifts rows.
+///
+/// ```text
+/// word     input bytes       after ShiftRows
+///   3      12 13 14 15   ->   12 9  6  3
+///   1       4  5  6  7   ->    4 1 14 11
+/// ```
 const NEON_ROT_W3: [u8; 16] = [9, 6, 3, 12, 9, 6, 3, 12, 9, 6, 3, 12, 9, 6, 3, 12];
+
+/// Collects the substituted last word in its original byte order for AES-256.
 const NEON_SUB_W3: [u8; 16] = [12, 9, 6, 3, 12, 9, 6, 3, 12, 9, 6, 3, 12, 9, 6, 3];
+
+/// Collects the rotated second word of the AES-192 tail after AESE.
 const NEON_ROT_W1: [u8; 16] = [1, 14, 11, 4, 1, 14, 11, 4, 1, 14, 11, 4, 1, 14, 11, 4];
+
+/// Broadcasts the last expanded word when extending the AES-192 tail.
 const NEON_W3_SPLAT: [u8; 16] = [
     12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15,
 ];
+
+/// Keeps the low two words and clears the high half for AES-192 packing.
 const NEON_LO_IN_LO: [u8; 16] = [
     0, 1, 2, 3, 4, 5, 6, 7, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
 ];
+
+/// Moves the high two words into the low half for AES-192 packing.
 const NEON_HI_IN_LO: [u8; 16] = [
     8, 9, 10, 11, 12, 13, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
 ];
+
+/// Adds 1 to the low word of one counter without carrying into the IV.
 const NEON_CTR_INC1: [u32; 4] = [1, 0, 0, 0];
+
+/// Adds 2 to the low word of one counter without carrying into the IV.
 const NEON_CTR_INC2: [u32; 4] = [2, 0, 0, 0];
+
+/// Adds 4 to the low word of one counter without carrying into the IV.
 const NEON_CTR_INC4: [u32; 4] = [4, 0, 0, 0];
+
+/// Adds 8 to the low word of one counter without carrying into the IV.
 const NEON_CTR_INC8: [u32; 4] = [8, 0, 0, 0];
 
 /// Parameters for a tweaked AES-CTR batch.
 ///
-/// For entry `i` (`0 <= i < count`), the initial 16-byte counter block is `iv` with
-/// `base_tweak.wrapping_add((i as u32).wrapping_mul(tweak_step))` added modulo `2^32` to the
-/// little-endian 32-bit word `iv[12..16]`. Subsequent blocks increment `iv[0..4]` modulo `2^32`.
+/// For entry `i` and block `j`, treat the first and last words of `iv` as little-endian integers.
+/// Both additions wrap modulo `2^32`.
 ///
-/// Independent streams require distinct (key, counter block) pairs across all entries
-/// and calls. The tweak can repeat after wrapping. A zero step is useful with distinct keys.
+/// ```text
+/// bytes     0..4           4..12          12..16
+///           iv[0..4] + j   unchanged      iv[12..16] + base_tweak + i * tweak_step
+/// ```
+///
+/// Each (key, counter block) pair must be unique across entries and calls. A tweak can repeat after
+/// wrapping. A zero step is useful with distinct keys.
 #[derive(Clone, Copy, Debug)]
 pub struct TweakedCtr {
     /// Base 16-byte initialization vector.
     pub iv: [u8; BLOCK_SIZE],
+
     /// Starting tweak added to `iv[12..16]` for entry 0.
     pub base_tweak: u32,
+
     /// Per-entry tweak increment added to `base_tweak`.
     pub tweak_step: u32,
 }
@@ -131,9 +189,8 @@ fn ctr_le32_single_portable<const RK: usize>(
     }
 }
 
-/// Each register holds four independent AES keys on x86 and one on Arm.
-/// The schedule passes each round key directly to the consumer. Two-block
-/// counter streams can finish both blocks without retaining a key schedule.
+/// One VAES register holds four keys. One Arm vector holds a single key. Passing round keys
+/// directly to both counter blocks lets a two-block stream skip storing the expanded schedule.
 trait Schedule<S: Simd> {
     fn shift4(simd: S, x: S::U8) -> S::U8;
     fn shift8(simd: S, x: S::U8) -> S::U8;
@@ -1296,8 +1353,8 @@ impl<S: Simd, const K: usize, const RK: usize> Operation<S> for TweakedBatchOp<'
     }
 }
 
-/// Evaluates `count` AES-128-CTR streams with per-entry tweaked IVs.
-/// See [TweakedCtr] for key reuse constraints.
+/// Evaluates `count` AES-128-CTR streams with per-entry tweaks. [TweakedCtr] specifies how to keep
+/// counter blocks distinct under each key.
 ///
 /// Entry `i` reads a 16-byte key at `keys[i * key_stride..i * key_stride + 16]` and writes
 /// `out_stride` bytes at `outs[i * out_stride..(i + 1) * out_stride]`.
@@ -1328,8 +1385,8 @@ pub fn ctr_le32_tweaked_batch_128(
     });
 }
 
-/// Evaluates `count` AES-192-CTR streams with per-entry tweaked IVs.
-/// See [TweakedCtr] for key reuse constraints.
+/// Evaluates `count` AES-192-CTR streams with per-entry tweaks. [TweakedCtr] specifies how to keep
+/// counter blocks distinct under each key.
 ///
 /// Entry `i` reads a 24-byte key at `keys[i * key_stride..i * key_stride + 24]` and writes
 /// `out_stride` bytes at `outs[i * out_stride..(i + 1) * out_stride]`.
@@ -1360,8 +1417,8 @@ pub fn ctr_le32_tweaked_batch_192(
     });
 }
 
-/// Evaluates `count` AES-256-CTR streams with per-entry tweaked IVs.
-/// See [TweakedCtr] for key reuse constraints.
+/// Evaluates `count` AES-256-CTR streams with per-entry tweaks. [TweakedCtr] specifies how to keep
+/// counter blocks distinct under each key.
 ///
 /// Entry `i` reads a 32-byte key at `keys[i * key_stride..i * key_stride + 32]` and writes
 /// `out_stride` bytes at `outs[i * out_stride..(i + 1) * out_stride]`.
@@ -1398,6 +1455,7 @@ mod tests {
     use crate::{Aes128, Aes192, Aes256};
     use commonware_simd::{check_consistent, test_dispatch};
 
+    /// All three AES key sizes must reproduce the FIPS 197 Appendix C ciphertexts.
     #[test]
     fn fips_197_appendix_c_vectors() {
         let pt: [u8; 16] = core::array::from_fn(|i| (i as u8) * 0x11);
@@ -1452,6 +1510,7 @@ mod tests {
         }
     }
 
+    /// Compare round keys, intermediate states and ciphertext across backends.
     #[test]
     fn schedules_and_complete_traces_match_across_profiles() {
         let block = core::array::from_fn(|i| (i as u8).wrapping_mul(29));
@@ -1466,7 +1525,8 @@ mod tests {
                 let expected = test_dispatch(&op);
                 assert_eq!(dispatch(&op), expected);
 
-                // The public trace must include every even round and finish the same encryption.
+                // Check the trace through the penultimate even round and compare the final
+                // ciphertext.
                 let cipher = <$cipher>::new(&key);
                 let mut trace = [0; $trace];
                 let ciphertext = cipher.trace_even_shift_rows(&block, &mut trace);
@@ -1522,9 +1582,10 @@ mod tests {
         }
     }
 
+    /// Compare block encryption and tweaked counter streams across backends and group sizes.
     #[test]
     fn production_ecb_ctr_and_batches_consistent_across_profiles() {
-        // Cover complete 16-block groups and each smaller ECB tail.
+        // Check complete 16-block groups, partial groups and empty input.
         let key = core::array::from_fn(|i| (i as u8).wrapping_mul(17).wrapping_add(1));
         let cipher = Aes128::new(&key);
         for n in [0usize, 1, 3, 4, 5, 8, 16, 17, 37] {
@@ -1593,8 +1654,9 @@ mod tests {
                         let start = i * key_stride;
                         let key = keys[start..start + width].try_into().unwrap();
                         let cipher = <$cipher>::new(key);
+
+                        // The IV and base tweak each contribute -2 modulo 2^32.
                         let mut block = ctr.iv;
-                        // The IV and base tweak both contribute -2 modulo 2^32.
                         let last = (3 * i as u32).wrapping_sub(4);
                         block[12..].copy_from_slice(&last.to_le_bytes());
                         for (j, bytes) in stream.chunks(BLOCK_SIZE).enumerate() {
@@ -1611,12 +1673,13 @@ mod tests {
         check_batch!(Aes256, ctr_le32_tweaked_batch_256);
     }
 
+    /// Counter and buffer limits must be checked before writing any output.
     #[test]
     fn ctr_bounds_and_zero_stride_preflight() {
         assert!(ctr_len_valid(1u64 << 36));
         assert!(!ctr_len_valid((1u64 << 36) + 1));
 
-        // Zero output stride with huge count and zero key stride returns immediately without work.
+        // Zero strides let one key cover any count without iterating over empty outputs.
         let key = [0x42u8; 16];
         let ctr = TweakedCtr {
             iv: [0u8; 16],

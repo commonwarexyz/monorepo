@@ -105,6 +105,8 @@ mod tests {
         cipher::{add_round_key, load_words, mix_columns, shift_rows, store_words, sub_bytes},
     };
 
+    /// Check the extended block sizes against known answers and resume encryption from each final
+    /// trace state.
     #[test]
     fn rijndael_192_and_256_known_answers_and_traces() {
         // Rijndael-256/256 all-zero test vector (Daemen & Rijmen).
@@ -119,8 +121,8 @@ mod tests {
             ]
         );
 
-        // Rijndael-192/192 and Rijndael-256/256 vectors from FAEST v3.0 EM KATs
-        // (OWF_EM(key, pt) = Rijndael(key, pt) ^ pt).
+        // Recover the expected ciphertext from the FAEST v3.0 Even-Mansour vectors by XORing the
+        // one-way function output with the plaintext.
         let r192 = Rijndael192::new(&[
             0xf1, 0x79, 0x59, 0xde, 0x6a, 0x99, 0xbb, 0xdc, 0x75, 0xb2, 0x04, 0x63, 0x6f, 0x1d,
             0xd2, 0x5f, 0x27, 0x0d, 0x32, 0x94, 0xa2, 0xa4, 0x5d, 0x1d,
@@ -157,7 +159,7 @@ mod tests {
             ]
         );
 
-        // Verify trace_even_shift_rows matches continuing encryption from the last recorded state.
+        // Resume AES at MixColumns in the last recorded round and compare with normal encryption.
         let check_trace = |rks: &[[u32; 4]], pt: &[u8; 16], trace: &[u8], expected_ct: [u8; 16]| {
             let last_even_offset = trace.len() - 16;
             let mut st = load_words::<4>(&trace[last_even_offset..]);
@@ -172,7 +174,10 @@ mod tests {
             add_round_key(&mut st, &rks[rks.len() - 1]);
             let mut got = [0u8; 16];
             store_words(&mut got, &st);
-            assert_eq!(got, expected_ct, "trace tail mismatch for pt={pt:?}");
+            assert_eq!(
+                got, expected_ct,
+                "resuming the trace must reproduce the ciphertext for {pt:?}"
+            );
         };
 
         let pt16 = [0x32u8; 16];
@@ -191,7 +196,7 @@ mod tests {
         a256.trace_even_shift_rows(&pt16, &mut t256);
         check_trace(a256.round_keys(), &pt16, &t256, a256.encrypt_block(&pt16));
 
-        // Same continuation check for Rijndael-192 and Rijndael-256.
+        // Repeat the check with six and eight columns per block.
         let mut tr192 = [0u8; 120];
         assert_eq!(r192.trace_even_shift_rows(&pt192, &mut tr192), ct192);
         let mut st6 = load_words::<6>(&tr192[96..120]);
