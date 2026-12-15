@@ -365,8 +365,9 @@ fn sub_scaled_words<S: Simd, const N: usize>(
             let j = l % N;
             let a = if j >= i { kneg } else { kpos };
             perm[i][l] = (l - j + (j + N - i) % N) as u32;
-            abs_a[i][l] = a.unsigned_abs();
-            let mask = if a < 0 { u64::MAX } else { 0 };
+            let sign_bit = a >> 31;
+            abs_a[i][l] = (a ^ sign_bit).wrapping_sub(sign_bit) as u32;
+            let mask = sign_bit as u64;
             let (sign, bias) = if l % 2 == 0 {
                 (&mut sign_e[i][l / 2], &mut bias_e[i][l / 2])
             } else {

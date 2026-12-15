@@ -188,7 +188,7 @@ impl<T: PRNG> Sampler<T> {
     // non-negative values are returned, but also an extra random sign
     // bit. 80 bits from the random source are used.
     fn gaussian0(&mut self) -> (i32, i32) {
-        // Get a random 72-bit value, into three 24-bit limbs v0..v2.
+        // Split the 79-bit sample into limbs of 24, 24 and 31 bits.
         let lo = self.rng.next_u64();
         let hi = self.rng.next_u16();
         let b = (lo as i32) & 1;
@@ -196,16 +196,16 @@ impl<T: PRNG> Sampler<T> {
         let v1 = ((lo >> 25) as u32) & 0x00FFFFFF;
         let v2 = ((lo >> 49) as u32) | ((hi as u32) << 15);
 
-        // Sampled value is z, such that v0..v2 is lower than the first
-        // z elements of the table.
-        let mut z = 0;
+        // Count the thresholds above the sample. Each borrow contributes
+        // at most one, so the sum fits in five bits.
+        let mut z = 0u32;
         for i in 0..GAUSS0.len() {
             let cc = v0.wrapping_sub(GAUSS0[i][2]) >> 31;
             let cc = v1.wrapping_sub(GAUSS0[i][1]).wrapping_sub(cc) >> 31;
             let cc = v2.wrapping_sub(GAUSS0[i][0]).wrapping_sub(cc) >> 31;
-            z += cc as i32;
+            z = z.wrapping_add(cc);
         }
-        (z, b)
+        (z as i32, b)
     }
 
     // Sample a bit with probability ccs*exp(-x) (with x >= 0), with ccs

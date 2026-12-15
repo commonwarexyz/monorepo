@@ -1,11 +1,11 @@
 //! Vectorized FFT and polynomial operations for FN-DSA signing over integer-only `FLR` lanes.
 //!
 //! Operates directly on `u64` slices holding IEEE-754 `binary64` bit patterns, using
-//! `simd::flr` so every output is bit-for-bit identical to `crate::fn_dsa::sign::poly`. On
-//! backends where [vector_flr] is false, every helper runs the same steps on scalar `FLR` values.
+//! `simd::flr` for bit-identical results to `crate::fn_dsa::sign::poly`. [UseVectorFlr]
+//! selects vector arithmetic on profiles with a 64-bit leading-zero count per lane.
 
 use super::flr::{
-    flc_mul, flr_add, flr_div, flr_half, flr_mul, flr_neg, flr_slice_div2e, flr_sub, vector_flr,
+    UseVectorFlr, flc_mul, flr_add, flr_div, flr_half, flr_mul, flr_neg, flr_slice_div2e, flr_sub,
 };
 use crate::fn_dsa::sign::{flr::FLR, poly::GM};
 use commonware_simd::Simd;
@@ -20,7 +20,7 @@ pub(crate) fn fft<S: Simd>(simd: S, logn: u32, f: &mut [u64]) {
     let n = 1usize << logn;
     let hn = n >> 1;
     let lanes = S::U64_LANES;
-    let vector = vector_flr::<S>();
+    let vector = simd.execute(UseVectorFlr);
     let mut t = hn;
     for lm in 1..logn {
         let m = 1usize << lm;
@@ -149,7 +149,7 @@ pub(crate) fn ifft<S: Simd>(simd: S, logn: u32, f: &mut [u64]) {
     let n = 1usize << logn;
     let hn = n >> 1;
     let lanes = S::U64_LANES;
-    let vector = vector_flr::<S>();
+    let vector = simd.execute(UseVectorFlr);
     let mut t = 1usize;
     for lm in 1..logn {
         let hm = 1usize << (logn - lm);
@@ -289,7 +289,7 @@ pub(crate) fn poly_set_small(logn: u32, d: &mut [u64], f: &[i8]) {
 pub(crate) fn poly_add<S: Simd>(simd: S, logn: u32, a: &mut [u64], b: &[u64]) {
     let n = 1usize << logn;
     let lanes = S::U64_LANES;
-    let vector = vector_flr::<S>();
+    let vector = simd.execute(UseVectorFlr);
     let mut i = 0;
     while vector && i + lanes <= n {
         let va = simd.u64_load(&a[i..]);
@@ -308,7 +308,7 @@ pub(crate) fn poly_add<S: Simd>(simd: S, logn: u32, a: &mut [u64], b: &[u64]) {
 pub(crate) fn poly_sub<S: Simd>(simd: S, logn: u32, a: &mut [u64], b: &[u64]) {
     let n = 1usize << logn;
     let lanes = S::U64_LANES;
-    let vector = vector_flr::<S>();
+    let vector = simd.execute(UseVectorFlr);
     let mut i = 0;
     while vector && i + lanes <= n {
         let va = simd.u64_load(&a[i..]);
@@ -344,7 +344,7 @@ pub(crate) fn poly_neg<S: Simd>(simd: S, logn: u32, a: &mut [u64]) {
 pub(crate) fn poly_mul_fft<S: Simd>(simd: S, logn: u32, a: &mut [u64], b: &[u64]) {
     let hn = 1usize << (logn - 1);
     let lanes = S::U64_LANES;
-    let vector = vector_flr::<S>();
+    let vector = simd.execute(UseVectorFlr);
     let mut i = 0;
     while vector && i + lanes <= hn {
         let a_re = simd.u64_load(&a[i..]);
@@ -370,7 +370,7 @@ pub(crate) fn poly_mul_fft<S: Simd>(simd: S, logn: u32, a: &mut [u64], b: &[u64]
 pub(crate) fn poly_add_mul_fft<S: Simd>(simd: S, logn: u32, d: &mut [u64], a: &[u64], b: &[u64]) {
     let hn = 1usize << (logn - 1);
     let lanes = S::U64_LANES;
-    let vector = vector_flr::<S>();
+    let vector = simd.execute(UseVectorFlr);
     let mut i = 0;
     while vector && i + lanes <= hn {
         let a_re = simd.u64_load(&a[i..]);
@@ -398,7 +398,7 @@ pub(crate) fn poly_add_mul_fft<S: Simd>(simd: S, logn: u32, d: &mut [u64], a: &[
 pub(crate) fn poly_muladj_fft<S: Simd>(simd: S, logn: u32, a: &mut [u64], b: &[u64]) {
     let hn = 1usize << (logn - 1);
     let lanes = S::U64_LANES;
-    let vector = vector_flr::<S>();
+    let vector = simd.execute(UseVectorFlr);
     let mut i = 0;
     while vector && i + lanes <= hn {
         let a_re = simd.u64_load(&a[i..]);
@@ -424,7 +424,7 @@ pub(crate) fn poly_muladj_fft<S: Simd>(simd: S, logn: u32, a: &mut [u64], b: &[u
 pub(crate) fn poly_mulownadj_fft<S: Simd>(simd: S, logn: u32, a: &mut [u64]) {
     let hn = 1usize << (logn - 1);
     let lanes = S::U64_LANES;
-    let vector = vector_flr::<S>();
+    let vector = simd.execute(UseVectorFlr);
     let zero = simd.u64_splat(0);
     let mut i = 0;
     while vector && i + lanes <= hn {
@@ -448,7 +448,7 @@ pub(crate) fn poly_mulconst<S: Simd>(simd: S, logn: u32, a: &mut [u64], x: u64) 
     let n = 1usize << logn;
     let vx = simd.u64_splat(x);
     let lanes = S::U64_LANES;
-    let vector = vector_flr::<S>();
+    let vector = simd.execute(UseVectorFlr);
     let mut i = 0;
     while vector && i + lanes <= n {
         let va = simd.u64_load(&a[i..]);
@@ -472,7 +472,7 @@ pub(crate) fn poly_ldl_fft<S: Simd>(
 ) {
     let hn = 1usize << (logn - 1);
     let lanes = S::U64_LANES;
-    let vector = vector_flr::<S>();
+    let vector = simd.execute(UseVectorFlr);
     let one = simd.u64_splat(FLR::ONE.0);
     let mut i = 0;
     while vector && i + lanes <= hn {
@@ -520,7 +520,7 @@ pub(crate) fn poly_split_fft<S: Simd>(
     let hn = 1usize << (logn - 1);
     let qn = hn >> 1;
     let lanes = S::U64_LANES;
-    let vector = vector_flr::<S>();
+    let vector = simd.execute(UseVectorFlr);
     let mut i = 0;
     if vector && qn >= lanes {
         const { assert!(S::U64_LANES <= MAX_U64_LANES) };
@@ -587,7 +587,7 @@ pub(crate) fn poly_split_selfadj_fft<S: Simd>(
     let hn = 1usize << (logn - 1);
     let qn = hn >> 1;
     let lanes = S::U64_LANES;
-    let vector = vector_flr::<S>();
+    let vector = simd.execute(UseVectorFlr);
     let zero = simd.u64_splat(0);
     let mut i = 0;
     if vector && qn >= lanes {
@@ -637,7 +637,7 @@ pub(crate) fn poly_merge_fft<S: Simd>(simd: S, logn: u32, f: &mut [u64], f0: &[u
     let hn = 1usize << (logn - 1);
     let qn = hn >> 1;
     let lanes = S::U64_LANES;
-    let vector = vector_flr::<S>();
+    let vector = simd.execute(UseVectorFlr);
     let mut i = 0;
     if vector && qn >= lanes {
         const { assert!(S::U64_LANES <= MAX_U64_LANES) };

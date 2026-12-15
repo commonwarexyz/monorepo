@@ -2185,6 +2185,7 @@ dependencies = [
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography",
+ "commonware-cryptography-keccak",
  "commonware-formatting",
  "commonware-macros",
  "commonware-math",

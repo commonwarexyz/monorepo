@@ -11,6 +11,7 @@
 //!   and replaced the re-exports of `fn-dsa-comm` items with imports. The `fn-dsa` crate
 //!   re-exports the other four, and its tests are in `tests.rs`.
 //! - Added the `LICENSE` file of the upstream repository.
+//! - SHA-3 and SHAKE use the shared `commonware-cryptography-keccak` permutation.
 //! - Signing always uses the integer backend for floating point (`sign/flr_emu.rs`). Removed the
 //!   hardware backend (`flr_native.rs`) with its `div_emu` and `sqrt_emu` features, and the SSE2
 //!   and NEON code paths of signing.

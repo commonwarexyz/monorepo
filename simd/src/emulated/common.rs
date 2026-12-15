@@ -524,12 +524,24 @@ macro_rules! impl_common {
 
             #[inline]
             fn u64_shl_var(self, value: Self::U64, shift: Self::U64) -> Self::U64 {
-                core::array::from_fn(|i| if shift[i] < 64 { value[i] << shift[i] } else { 0 })
+                core::array::from_fn(|i| {
+                    if shift[i] < 64 {
+                        value[i] << shift[i]
+                    } else {
+                        0
+                    }
+                })
             }
 
             #[inline]
             fn u64_shr_var(self, value: Self::U64, shift: Self::U64) -> Self::U64 {
-                core::array::from_fn(|i| if shift[i] < 64 { value[i] >> shift[i] } else { 0 })
+                core::array::from_fn(|i| {
+                    if shift[i] < 64 {
+                        value[i] >> shift[i]
+                    } else {
+                        0
+                    }
+                })
             }
 
             type U64 = [u64; $u64_lanes];

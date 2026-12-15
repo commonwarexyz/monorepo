@@ -12,14 +12,32 @@ const SIGN_BIT: u64 = 1u64 << 63;
 const BIT52: u64 = 1u64 << 52;
 const M25: u64 = 0x01FF_FFFF;
 
-/// Returns whether polynomial helpers run vector `FLR` arithmetic on `S`, rather than scalar.
-///
-/// A vector addition emulates IEEE-754 with branchless alignment and normalization searches,
-/// several times the instructions of a scalar `FLR` addition, which uses native leading-zero
-/// counts and variable shifts. Vectors of fewer than eight lanes do not recover that cost.
-#[inline(always)]
-pub(crate) const fn vector_flr<S: Simd>() -> bool {
-    S::U64_LANES >= 8
+/// Use vector arithmetic on profiles that count leading zeros in each 64-bit lane.
+pub(super) struct UseVectorFlr;
+
+impl<S: Simd> Operation<S> for UseVectorFlr {
+    type Output = bool;
+
+    #[inline(always)]
+    fn portable(self, _: S) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, _: S) -> bool
+    where
+        S: X86V4C,
+    {
+        true
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, _: S) -> bool
+    where
+        S: ArmV9,
+    {
+        true
+    }
 }
 
 /// Returns all-ones in each lane whose bit 63 is set, and zero otherwise.

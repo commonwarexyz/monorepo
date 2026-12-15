@@ -7,8 +7,8 @@
 //! the same order, so signatures stay bit-for-bit identical to the scalar reference.
 //!
 //! Every tree node runs inside a `commonware-simd` operation. Its helpers compute in scalar `FLR`
-//! when the node is narrower than a vector, or when the backend has too few lanes to beat scalar
-//! `FLR` (see `vector_flr`).
+//! when the node is narrower than a vector, or when the backend lacks vector leading-zero
+//! counts for 64-bit lanes.
 
 use super::sign_poly::{
     fft, ifft, poly_add, poly_add_mul_fft, poly_ldl_fft, poly_merge_fft, poly_mul_fft,
@@ -220,10 +220,24 @@ fn expand_tree<S: Simd>(
     let (right_00, right_01) = g11.split_at_mut(hn);
     let (left_11, right_11) = g01.split_at_mut(hn);
     expand_tree(
-        simd, root_logn, logn - 1, right_00, right_01, right_11, right, tmp,
+        simd,
+        root_logn,
+        logn - 1,
+        right_00,
+        right_01,
+        right_11,
+        right,
+        tmp,
     );
     expand_tree(
-        simd, root_logn, logn - 1, left_00, left_01, left_11, left, tmp,
+        simd,
+        root_logn,
+        logn - 1,
+        left_00,
+        left_01,
+        left_11,
+        left,
+        tmp,
     );
 }
 
@@ -752,4 +766,3 @@ mod tests {
         check_pipeline::<KeyPairGeneratorStandard>(9);
     }
 }
-

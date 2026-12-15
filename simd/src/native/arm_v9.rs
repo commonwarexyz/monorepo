@@ -128,11 +128,11 @@ impl NativeArmV9 {
         unsafe {
             asm!(
                 ".irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
-                ".ifc {out:v},v\n",
-                ".set .Lclz_d, \n",
+                ".ifc {out:v},v\\n",
+                ".set .Lclz_d, \\n",
                 ".endif",
-                ".ifc {src:v},v\n",
-                ".set .Lclz_n, \n",
+                ".ifc {src:v},v\\n",
+                ".set .Lclz_n, \\n",
                 ".endif",
                 ".endr",
                 ".inst {ptrue}",
@@ -852,8 +852,10 @@ const CLZ_P0_D_ENCODING: u32 = 0x04d9_a000;
 #[cfg(test)]
 mod tests {
     use super::{
-        BCAX_ENCODING, CLZ_P0_D_ENCODING, EOR3_ENCODING, PTRUE_P0_D_ENCODING, xar_encoding,
+        BCAX_ENCODING, CLZ_P0_D_ENCODING, EOR3_ENCODING, NativeArmV9, PTRUE_P0_D_ENCODING,
+        xar_encoding,
     };
+    use crate::{ArmV9, Simd};
 
     #[test]
     fn test_xar32_encoding() {
@@ -944,5 +946,20 @@ mod tests {
         assert_eq!(CLZ_P0_D_ENCODING + (17 << 5) + 5, 0x04d9_a225);
         // clz z31.d, p0/m, z30.d
         assert_eq!(CLZ_P0_D_ENCODING + (30 << 5) + 31, 0x04d9_a3df);
+    }
+
+    #[test]
+    fn test_clz64_lanes() {
+        let Some(simd) = NativeArmV9::new() else {
+            return;
+        };
+
+        // Exercise the register operands as well as the instruction encoding.
+        for lanes in [[0u64, 1], [1 << 63, 1 << 32], [1 << 7, u64::MAX]] {
+            let counts = simd.u64_leading_zeros(simd.u64_load(&lanes));
+            let mut actual = [0; 2];
+            simd.u64_store(counts, &mut actual);
+            assert_eq!(actual, lanes.map(|x| u64::from(x.leading_zeros())));
+        }
     }
 }
