@@ -30,19 +30,21 @@ fn n_items() -> &'static [usize] {
     }
 }
 
-/// 8-byte keys. With P=2 the first two bytes select the partition. `grinding` uses the big-endian
-/// index, whose top two bytes are zero, so every key lands in partition 0 with a distinct
-/// translated suffix; `uniform` hashes the index so keys spread across all 65,536 partitions.
+/// 8-byte keys. With P=2 the first two bytes select the partition. Both distributions hash the
+/// index so suffixes arrive in pseudo-random order (exercising mid-array shifts before spilling
+/// and random tree descents after spilling, rather than best-case sequential appends and scans).
+/// `grinding` zeroes the 2-byte partition prefix so every key lands in partition 0 with a
+/// distinct translated suffix; `uniform` leaves the prefix intact across all 65,536 partitions.
 fn keys(items: usize, grinding: bool) -> Vec<[u8; 8]> {
     (0..items as u64)
         .map(|i| {
+            let mut key: [u8; 8] = Sha256::hash(&[&i.to_be_bytes()]).as_ref()[..8]
+                .try_into()
+                .unwrap();
             if grinding {
-                i.to_be_bytes()
-            } else {
-                Sha256::hash(&[&i.to_be_bytes()]).as_ref()[..8]
-                    .try_into()
-                    .unwrap()
+                key[..2].fill(0);
             }
+            key
         })
         .collect()
 }
