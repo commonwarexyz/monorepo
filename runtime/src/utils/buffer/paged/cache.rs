@@ -17,7 +17,9 @@
 //!
 //! A warm ([CacheRef::warm]) joins and starts batches like a batched miss. It caches the pages
 //! its own batch reads as expected entries, and marks each page it joins expected as it arrives.
-//! Other readers join a warm's batch like any other, and take its error if it fails.
+//! A warm for a single read ([Expectation::Once]) leaves a page it joins as its source cached
+//! it, and caches it again as an expected entry only if it was evicted before the warm received
+//! it. Other readers join a warm's batch like any other, and take its error if it fails.
 //!
 //! A reader joins everything it needs before driving any of it, examining its misses over a few
 //! holds of the cache's write lock and registering its own batch only at the end of the last
@@ -1252,8 +1254,10 @@ impl CacheRef {
     ///
     /// Pages another reader is fetching, alone or in a batch, are joined rather than read again.
     /// The warm waits on each like any reader, so the read completes even if the reader that
-    /// started it cancels. Each joined page is marked the same way as it arrives. If it was
-    /// evicted after its source cached it, the warm caches it again from the bytes it received.
+    /// started it cancels. For a read soon, each joined page is marked the same way as it arrives.
+    /// For a single read it is not marked, since the read that supplied it either requested it or
+    /// was another warm's. If it was evicted after its source cached it, the warm caches it again
+    /// from the bytes it received.
     ///
     /// The remaining pages are read with one batch of this call's own. The batch is registered so
     /// other readers can join it, and it caches each valid page as it arrives, as `expectation`
@@ -1344,9 +1348,10 @@ impl CacheRef {
             })
         };
 
-        // Mark each joined page expected as its source supplies it, and drive this call's batch,
-        // which caches its own pages, until it ends. Pages that arrive together are marked under
-        // one hold of the write lock.
+        // Mark each joined page expected as its source supplies it, or for a single read cache it
+        // again only if it is no longer resident, and drive this call's batch, which caches its
+        // own pages, until it ends. Pages that arrive together are handled under one hold of the
+        // write lock.
         let joins = async {
             let fetches = fetches
                 .into_iter()
@@ -1362,7 +1367,11 @@ impl CacheRef {
                 for page in pages {
                     match page {
                         Ok((page_num, page)) => {
-                            if !cache.expect_as(blob_id, page_num, expectation) {
+                            let resident = match expectation {
+                                Expectation::Soon => cache.expect(blob_id, page_num),
+                                Expectation::Once => cache.cache.contains(&(blob_id, page_num)),
+                            };
+                            if !resident {
                                 expectation.insert()(&mut cache, blob_id, page.as_ref(), page_num);
                             }
                         }
@@ -1840,10 +1849,14 @@ impl Cache {
 
     /// Like [Self::cache_expected], for a page read ahead of a single request. A resident page is
     /// marked as [cache::Cache::expect_once] marks it, and a missing one is cached as a demand miss
-    /// would be ([Self::cache]).
+    /// would be ([Self::cache]) and then marked the same way.
     fn cache_expected_once(&mut self, blob_id: u64, page: &[u8], page_num: u64) {
-        if !self.cache.expect_once(&(blob_id, page_num)) {
+        let key = (blob_id, page_num);
+        if !self.cache.expect_once(&key) {
             self.cache(blob_id, page, page_num);
+
+            // A page admitted to Main does not count its first request as use either.
+            self.cache.expect_once(&key);
         }
     }
 
@@ -4580,7 +4593,8 @@ mod tests {
     fn test_warm_of_referenced_pages_takes_only_the_read_lock() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
-            // Warm 10 pages into Main, then read each once so it is referenced.
+            // Warm 10 pages into Main, then read each twice so it is referenced, since the first
+            // read of an expected page records no use.
             let blob = checksummed_blob(&context, 10).await;
             let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(50));
             let pages: Vec<u64> = (0..10).collect();
@@ -4592,6 +4606,8 @@ mod tests {
                 10
             );
             for &page in &pages {
+                assert!(is_cached(&cache_ref, 0, page), "page {page}");
+                assert!(!cache_ref.cache.read().cache.is_referenced(&(0, page)));
                 assert!(is_cached(&cache_ref, 0, page), "page {page}");
                 assert!(cache_ref.cache.read().cache.is_referenced(&(0, page)));
             }
@@ -4712,6 +4728,57 @@ mod tests {
             }
             assert!(is_cached(&cache_ref, 0, 0));
             assert_eq!(blob.reads.lock().len(), PAGES as usize);
+        });
+    }
+
+    #[test_traced]
+    fn test_warm_once_marks_a_page_it_admits_to_main_expected() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            // A one-page cache has no probation queue, so the warm admits page 0 to Main.
+            let blob = checksummed_blob(&context, 1).await;
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(1));
+            assert_eq!(
+                cache_ref
+                    .warm(&blob, 0, &[0], Expectation::Once)
+                    .await
+                    .unwrap(),
+                1
+            );
+
+            // The request the warm expected records no use, so only the next one references the
+            // page.
+            assert!(is_cached(&cache_ref, 0, 0));
+            assert!(!cache_ref.cache.read().cache.is_referenced(&(0, 0)));
+            assert!(is_cached(&cache_ref, 0, 0));
+            assert!(cache_ref.cache.read().cache.is_referenced(&(0, 0)));
+        });
+    }
+
+    #[test_traced]
+    fn test_warm_once_leaves_a_page_its_reader_requested_unmarked() {
+        let executor = deterministic::Runner::default();
+        executor.start(|_| async move {
+            let (blob, mut opens) = GatedBlob::new(1);
+
+            // A one-page cache has no probation queue, so every insert enters Main.
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(1));
+
+            // A read of page 0 blocks in its fetch while a warm for a single read joins it, and
+            // the fetch caches the page in Main.
+            let mut first = pin!(read_first_byte(&blob, &cache_ref, 0));
+            assert!(poll!(first.as_mut()).is_pending());
+            let mut warm = pin!(cache_ref.warm(&blob, 0, &[0], Expectation::Once));
+            assert!(poll!(warm.as_mut()).is_pending());
+            open(&mut opens);
+            assert_eq!(first.await.unwrap(), 0);
+            assert_eq!(warm.await.unwrap(), 0);
+
+            // The reader requested page 0, so the warm neither marked it expected nor recorded
+            // use, and its next request references it.
+            assert!(!cache_ref.cache.read().cache.is_referenced(&(0, 0)));
+            assert!(is_cached(&cache_ref, 0, 0));
+            assert!(cache_ref.cache.read().cache.is_referenced(&(0, 0)));
         });
     }
 

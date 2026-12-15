@@ -393,9 +393,10 @@ impl<K: Hash + Eq, V> Cache<K, V> {
     ///
     /// The entry is placed in Main without recording use, where Main's eviction sweep reaches it
     /// last. A missing key is admitted there, displacing only a Main resident not referenced since
-    /// the sweep last passed it, and a resident one is moved there (see [Self::expect]). A request
-    /// before the sweep arrives gives the entry the usual second chance, and an unrequested entry
-    /// is evicted when the sweep reaches it.
+    /// the sweep last passed it, and a resident one is moved there (see [Self::expect]). An
+    /// admitted key does not count its first request as use either, so a key requested once is
+    /// evicted when the sweep reaches it, while a later request before the sweep arrives gives it
+    /// the usual second chance.
     ///
     /// Expected entries never use Small, which stays available to demand misses. A set of them
     /// therefore survives until requested only while it fits in Main alongside Main's other
@@ -411,7 +412,8 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         // resident per Main eviction (caused by an expected entry, a Ghost hit, or a Small entry
         // promoted on eviction) and one per referenced resident it passes. Small admissions that
         // evict from Small do not move it. Main has no correlation window, so a request before
-        // the hand arrives sets the reference bit. In a full cache with Main capacity `M`
+        // the hand arrives sets the reference bit, except an admitted key's first request, which
+        // only clears its expected marker. In a full cache with Main capacity `M`
         // (`capacity - max(capacity / 10, 1)`), a run of `W` expected entries admitted together
         // therefore survives until requested as long as `W + A + R < M`, where `A` counts later
         // Main admissions and `R` the referenced residents the hand passes, both from the first
@@ -423,8 +425,11 @@ impl<K: Hash + Eq, V> Cache<K, V> {
                 slot
             }
             None => {
-                self.insert_as(key, hash, None, make, Some(Admission::Main), |_| ())
-                    .0
+                let slot = self
+                    .insert_as(key, hash, None, make, Some(Admission::Main), |_| ())
+                    .0;
+                self.slots[slot].state.mark_expected();
+                slot
             }
         };
         (slot, &mut self.slots[slot].value)
@@ -457,6 +462,7 @@ impl<K: Hash + Eq, V> Cache<K, V> {
             None => {
                 let (slot, prior) =
                     self.insert_as(key, hash, None, make, Some(Admission::Main), K::clone);
+                self.slots[slot].state.mark_expected();
                 (slot, prior, None)
             }
         };
@@ -471,7 +477,8 @@ impl<K: Hash + Eq, V> Cache<K, V> {
     /// Marks a resident `key` as expected to be requested soon, returning whether it is resident.
     ///
     /// The entry moves to where [Self::get_or_insert_mut_expected] admits a new key, immediately
-    /// before the Main CLOCK hand, without recording use. A Main resident keeps its reference bit.
+    /// before the Main CLOCK hand, without recording use. A Main resident keeps its replacement
+    /// state, so a key marked before each of its requests still earns the usual second chance.
     /// A Small resident moves to Main, evicting an unreferenced Main resident if Main is full, so
     /// its survival does not depend on Small's probation. An expected set thus shares one survival
     /// bound whether its keys were resident or not.
@@ -507,9 +514,11 @@ impl<K: Hash + Eq, V> Cache<K, V> {
     /// Like [Self::expect], for a resident `key` the caller expects to request once.
     ///
     /// Marking records no use and changes no slot's occupant. A Main resident moves immediately
-    /// before the Main CLOCK hand, as [Self::expect] moves it, and keeps its reference bit. A
-    /// Small resident keeps its place in Small. A missing key the caller expects to request once
-    /// needs no marking, since an insert admits it as a demand miss.
+    /// before the Main CLOCK hand, as [Self::expect] moves it, and keeps its reference bit. An
+    /// unreferenced one also does not count its next request as use, so a key requested once leaves
+    /// when the sweep reaches it, while a later request earns the usual second chance. A Small
+    /// resident keeps its place in Small. A missing key the caller expects to request once is
+    /// admitted by an insert, as a demand miss, and can be marked here once resident.
     pub fn expect_once(&mut self, key: &K) -> bool {
         let Some(slot) = self.find_slot(key) else {
             return false;
@@ -837,6 +846,13 @@ impl<K: Hash + Eq, V> Cache<K, V> {
             Location::Free => unreachable!("resident slot cannot be free"),
         };
         self.main.push(&mut self.topology, slot);
+
+        // A caller that expects a single request does not count it as use. One that expects a
+        // request soon may expect every request of a key it reads repeatedly, so a resident is left
+        // unmarked and still earns the usual second chance.
+        if expectation == Expectation::Once {
+            self.slots[slot].state.mark_expected();
+        }
         victim
     }
 
@@ -919,6 +935,8 @@ const LOCATION_SHIFT: u32 = usize::BITS - 2;
 const REFERENCED: u8 = 1 << 0;
 /// Slot-state bit set while a Small resident is in the correlation window.
 const CORRELATED: u8 = 1 << 1;
+/// Slot-state bit set while an unreferenced Main resident marked expected awaits its next request.
+const EXPECTED: u8 = 1 << 2;
 
 /// Converts the internal link sentinel into an optional slot.
 #[inline]
@@ -1040,8 +1058,8 @@ impl InsertionPlan {
 
 /// Replacement state stored inline with each cache slot.
 ///
-/// The correlation marker and reference bit share one atomic byte, so a shared
-/// hit needs no access to cache-owned queue topology. Relaxed ordering is
+/// The correlation marker, reference bit, and expected marker share one atomic
+/// byte, so a shared hit needs no access to cache-owned queue topology. Relaxed ordering is
 /// sufficient because these bits affect only replacement decisions and do not
 /// publish resident keys or values.
 #[repr(transparent)]
@@ -1061,13 +1079,26 @@ impl SlotState {
 
     /// Records a hit through a shared cache reference.
     ///
-    /// Hits inside the correlation window are ignored. The conditional store
-    /// also avoids dirtying the cache line again after the bit is already set.
+    /// Hits inside the correlation window are ignored. A hit that sees an expected
+    /// resident's marker clears it with `fetch_and`, which keeps any reference bit,
+    /// and only the hit whose `fetch_and` finds the marker set records no use, so a
+    /// concurrent hit that finds it already cleared counts as use. The conditional
+    /// store also avoids dirtying the cache line again after the bit is already set.
     #[inline]
     fn record_hit(&self) {
         let current = self.0.load(Ordering::Relaxed);
+
+        // An expected resident is never referenced or correlated, so a referenced or
+        // correlated one needs no further check.
         if current & (CORRELATED | REFERENCED) == 0 {
-            self.0.store(REFERENCED, Ordering::Relaxed);
+            let prior = if current & EXPECTED != 0 {
+                self.0.fetch_and(!EXPECTED, Ordering::Relaxed)
+            } else {
+                current
+            };
+            if prior & (EXPECTED | CORRELATED | REFERENCED) == 0 {
+                self.0.store(REFERENCED, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1076,7 +1107,20 @@ impl SlotState {
     fn record_hit_mut(&mut self) {
         let current = self.0.get_mut();
         if *current & (CORRELATED | REFERENCED) == 0 {
-            *current |= REFERENCED;
+            if *current & EXPECTED != 0 {
+                *current &= !EXPECTED;
+            } else {
+                *current |= REFERENCED;
+            }
+        }
+    }
+
+    /// Marks an unreferenced Main resident so its next request is not counted as use.
+    #[inline]
+    fn mark_expected(&mut self) {
+        let current = self.0.get_mut();
+        if *current & REFERENCED == 0 {
+            *current |= EXPECTED;
         }
     }
 
@@ -1568,6 +1612,89 @@ mod tests {
             cache.get_or_insert_mut(key, || 0);
         }
         assert!((1000..1040).filter(|key| cache.contains(key)).count() <= 10);
+    }
+
+    #[test]
+    fn test_main_resident_expected_once_skips_its_request() {
+        // Warm-up places keys 0 and 1 in Small and keys 2 to 19 in Main, whose hand reaches key 2
+        // first.
+        let mut cache = Cache::<u64, u64>::new(NZUsize!(20));
+        for key in 0..20 {
+            cache.put(key, key);
+        }
+
+        // Expecting keys 2 and 3 once moves them to where the hand reaches them last. Key 2 is
+        // then requested once, which records no use, and key 3 twice.
+        assert!(cache.expect_once(&2));
+        assert!(cache.expect_once(&3));
+        assert!(cache.get(&2).is_some());
+        assert!(cache.get(&3).is_some());
+        assert!(cache.get(&3).is_some());
+        assert!(!cache.is_referenced(&2));
+        assert!(cache.is_referenced(&3));
+
+        // Each fresh key passes through Small into Ghost, and its Ghost hit enters the full Main,
+        // evicting the resident the hand selects. The first 16 evict keys 4 to 19 and the next
+        // evicts key 2. The one after reaches key 3, whose reference spares it.
+        for key in (1000..).step_by(3).take(18) {
+            cache.put(key, key);
+            cache.put(key + 1, 0);
+            cache.put(key + 2, 0);
+            cache.put(key, key);
+        }
+        cache.check_invariants();
+        assert!((2..20).all(|key| cache.contains(&key) == (key == 3)));
+    }
+
+    #[test]
+    fn test_only_admitted_entries_expected_soon_skip_their_first_request() {
+        // Warm-up places keys 0 and 1 in Small and keys 2 to 19 in a full Main.
+        let mut cache = Cache::<u64, u64>::new(NZUsize!(20));
+        for key in 0..20 {
+            cache.put(key, key);
+        }
+
+        // Missing key 100 is admitted to Main, so its first request records no use. Small
+        // resident 0 moves to Main and Main resident 10 stays there, and each records use on its
+        // first request.
+        cache.get_or_insert_mut_expected(100, || 100);
+        assert!(cache.expect(&0));
+        assert!(cache.expect(&10));
+        assert!(cache.get(&100).is_some());
+        assert!(!cache.is_referenced(&100));
+        for key in [100, 0, 10] {
+            assert!(cache.get(&key).is_some(), "key {key}");
+            assert!(cache.is_referenced(&key), "key {key}");
+        }
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn test_key_expected_before_each_request_earns_its_reference() {
+        // Warm-up places key 0 in Small and keys 1 to 4 in Main, whose hand reaches key 1 first.
+        let mut cache = Cache::<u64, u64>::new(NZUsize!(5));
+        for key in 0..5 {
+            cache.put(key, key);
+        }
+
+        // Key 4 is expected before each of its requests, and keys 1 to 3 are requested again,
+        // so all four are referenced.
+        for _ in 0..3 {
+            assert!(cache.expect(&4));
+            assert!(cache.get(&4).is_some());
+        }
+        for key in 1..4 {
+            assert!(cache.get(&key).is_some());
+        }
+        assert!((1..5).all(|key| cache.is_referenced(&key)));
+
+        // Moving key 0 from Small to the full Main passes each of them once and evicts key 1,
+        // where the hand started.
+        let (resident, evicted) = cache.expect_returning_evicted(&0);
+        assert!(resident);
+        assert_eq!(evicted.map(|evicted| evicted.key), Some(1));
+        assert!(cache.contains(&4));
+        cache.check_invariants();
     }
 
     #[test]
