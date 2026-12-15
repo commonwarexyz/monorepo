@@ -1529,18 +1529,21 @@ impl Worker {
         Ok(output.expect("worker root ended without an output or failure"))
     }
 
-    /// Apply a bounded batch of messages, taking another mailbox batch when needed.
+    /// Apply a bounded batch of messages, taking another mailbox batch when
+    /// `inbox_empty`. The drive loop calls this only when the inbox holds
+    /// messages or the mailbox's mail flag is set, so a turn without messages
+    /// skips it.
     ///
     /// A take is due only while the mailbox's mail flag is set, which needs no
     /// lock, so pool claims and permit grants, which move the word without a
-    /// message, cost no take. The turn observed the word before this check, so
+    /// message, cost no take. The turn observed the word before that check, so
     /// a batch whose flag it cannot see yet moves the word after that
     /// observation. A batch is taken only into an empty scratch, so one that
     /// starts while an earlier batch is still being applied stays in the
     /// mailbox with its flag set, and the drive loop reads the flag again
     /// before it parks.
-    fn messages(&mut self, mailbox: &Arc<Mailbox>) {
-        if self.inbox.is_empty() && mailbox.has_mail() && mailbox.take(&mut self.inbox) {
+    fn messages(&mut self, mailbox: &Arc<Mailbox>, inbox_empty: bool) {
+        if inbox_empty && mailbox.take(&mut self.inbox) {
             // Reversing allows bounded FIFO processing without shifting the
             // remainder.
             self.inbox.reverse();
@@ -1790,7 +1793,11 @@ impl Worker {
             // a wait. Any tasks they make ready will be polled on the next turn.
             // Messages run no user code, so a held search count stays held
             // through them. The callback batch returns it before running.
-            self.messages(&mailbox);
+            let inbox_empty = self.inbox.is_empty();
+            if !inbox_empty || mailbox.has_mail() {
+                self.messages(&mailbox, inbox_empty);
+            }
+
             self.callbacks(searcher.as_mut());
             if self.panics.failed() {
                 return None;
