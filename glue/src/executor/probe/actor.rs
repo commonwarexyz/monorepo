@@ -363,7 +363,9 @@ where
                 }
             }
             wire::Message::Response(response) | wire::Message::ResponseAt(response) => {
-                if response.certificate.item.epoch != source.epoch() {
+                if response.certificate.item.epoch != source.epoch()
+                    || response.certificate.item.height < source.first()
+                {
                     self.replies_ignored.inc();
                     return;
                 }

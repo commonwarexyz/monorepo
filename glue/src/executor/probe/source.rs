@@ -24,6 +24,11 @@ pub trait Source: Clone + Send + Sync + 'static {
     /// Returns the trusted epoch for the checkpoint signing scheme.
     fn epoch(&self) -> Epoch;
 
+    /// Returns the first checkpoint index the current committee may certify.
+    fn first(&self) -> Height {
+        Height::zero()
+    }
+
     /// Returns the number of blocks per checkpoint: checkpoint `k` certifies the block at height
     /// `(k + 1) * interval - 1`.
     fn interval(&self) -> NonZeroU64;
@@ -79,6 +84,10 @@ where
 
     fn epoch(&self) -> Epoch {
         self.checkpoints.epoch()
+    }
+
+    fn first(&self) -> Height {
+        self.checkpoints.first()
     }
 
     fn interval(&self) -> NonZeroU64 {

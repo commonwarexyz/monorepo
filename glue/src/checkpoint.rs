@@ -40,7 +40,7 @@ use rand_core::CryptoRng;
 use std::{num::NonZeroU64, ops::RangeInclusive};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Trusted signing parameters from the selected epoch history.
 ///

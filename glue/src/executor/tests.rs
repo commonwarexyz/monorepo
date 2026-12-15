@@ -1,5 +1,6 @@
 //! Executor tests.
 
+mod rotation;
 use super::{mailbox::JoinProgress, *};
 use bytes::BufMut;
 use commonware_actor::{Feedback, mailbox::new as channel};
@@ -503,11 +504,19 @@ impl Parts {
         &self,
         context: &deterministic::Context,
     ) -> (Handle<Result<(), Halt>>, TestInbox, TestMailbox) {
+        self.start_in(context, Epoch::zero()).await
+    }
+
+    async fn start_in(
+        &self,
+        context: &deterministic::Context,
+        epoch: Epoch,
+    ) -> (Handle<Result<(), Halt>>, TestInbox, TestMailbox) {
         let config = Config {
             execute: self.adder.clone(),
             consumer: self.consumer.clone(),
             ack_window: NZUsize!(16),
-            epoch: Epoch::zero(),
+            epoch,
             start: if self.checkpoint {
                 Start::Checkpoint
             } else {

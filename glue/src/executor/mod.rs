@@ -66,6 +66,18 @@
 //! or more than `f` distinct signers disagree with the executed digest. Run one driver per
 //! executor and share its [`Checkpoints`] with the probe.
 //!
+//! # Multimmit committee changes
+//!
+//! Open a separate executor partition for the successor with [`Start::Checkpoint`].
+//! Use [`Checkpoints::successor`] with the selected epoch checkpoint on every
+//! restart. It keeps the global schedule and skips positions in the old segment.
+//!
+//! After marshal persists the selection, [`Pin::seed`](crate::checkpoint::Pin::seed)
+//! can start state sync from the retained prefix. Replay the remaining inputs
+//! in order, including any payment tail. Acknowledge the boundary after the
+//! consumer applies them. Keep serving the pin and replay data until the
+//! successor can meet the same recovery obligations despite faults.
+//!
 //! # State Sync
 //!
 //! An empty chain configured with [`Start::Checkpoint`] waits for a certified base.

@@ -533,6 +533,11 @@ impl<E: Context, D: Digest> Handoff<E, D> {
         Ok(link.get()?.cloned())
     }
 
+    /// Returns the verified selection persisted with this boundary.
+    pub const fn selected(&self) -> &Selected<D> {
+        &self.selected
+    }
+
     /// Return the first unacknowledged item, including after a crash.
     pub const fn pending(&self) -> Option<Delivery<D>> {
         self.next

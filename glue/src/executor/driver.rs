@@ -299,7 +299,7 @@ where
     /// Moves the window above the newest durable checkpoint and asks the chain for the digests of
     /// the checkpoints that entered it.
     async fn pin(&mut self, sender: &mut impl Sender<Name = S::Name>) -> Result<(), Stopped> {
-        let mut first = 0;
+        let mut first = self.checkpoints.first().get();
         if let Some(certificate) = self.checkpoints.latest() {
             let item = certificate.item.clone();
             let through = item.height;

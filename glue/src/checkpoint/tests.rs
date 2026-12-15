@@ -1,4 +1,4 @@
-mod committee;
+pub(crate) mod committee;
 
 use super::*;
 use crate::stateful::tests::mocks::TestBlock as Executed;

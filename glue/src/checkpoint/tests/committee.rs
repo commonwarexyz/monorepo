@@ -1,38 +1,51 @@
 use commonware_codec::{Decode, Encode};
 use commonware_consensus::{
+    Epochable,
     multimmit::{
         config::Protocol,
         epoch::{Candidate, Error, PriorParticipation, Selected},
         marshal::epochs::Epochs,
         mocks::{Committee, Ed25519, Fixture as _},
         types::{
-            BlockRef, CertificateId, ClosingReport, Extension, LeaderBlock, Lqc, Position,
-            TipRecord, VoteBody, genesis_history,
+            Anchor, BlockRef, CertificateId, ChainProposal, ClosingReport, DigestedLeader,
+            Extension, LeaderBlock, Lqc, PathLimits, Position, TipRecord, TransactionBlockHeader,
+            ViewMessage, VoteBody, genesis_history,
         },
     },
-    types::{Round, View},
+    types::{Height, Round, View},
 };
-use commonware_cryptography::{Sha256, sha256::Digest as D};
+use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as D};
 use commonware_parallel::Sequential;
 use commonware_utils::test_rng;
 use std::{num::NonZeroU64, sync::Arc};
 
-pub(super) struct Fixture {
-    pub(super) old: Committee<Ed25519>,
-    pub(super) next: Committee<Ed25519>,
-    pub(super) candidate: Arc<Candidate<D>>,
+pub(crate) struct Fixture {
+    pub(crate) old: Committee<Ed25519>,
+    pub(crate) next: Committee<Ed25519>,
+    pub(crate) candidate: Arc<Candidate<D>>,
 }
 
 impl Fixture {
-    pub(super) fn new() -> Self {
-        let old = committee(7);
-        let next = committee(8);
+    pub(crate) fn new() -> Self {
+        Self::with_prefix(0)
+    }
+
+    pub(crate) fn with_prefix(count: u64) -> Self {
+        let count = u32::try_from(count).unwrap();
+        let old = committee(7, count);
+        let next = committee(8, 0);
         assert!(
             old.identities
                 .iter()
                 .all(|key| !next.identities.contains(key))
         );
-        let candidate = candidate(&old, old.config.genesis().tips().to_vec());
+        let candidate = if count == 0 {
+            candidate(&old, old.config.genesis().tips().to_vec())
+        } else {
+            close_prefix(&old, count)
+        };
+        assert_eq!(candidate.through(), u64::from(count));
+        assert_eq!(candidate.tail_len(), 0);
         Self {
             old,
             next,
@@ -40,7 +53,7 @@ impl Fixture {
         }
     }
 
-    pub(super) fn registry(&self) -> Epochs<Sha256> {
+    pub(crate) fn registry(&self) -> Epochs<Sha256> {
         let mut epochs = Epochs::default();
         epochs
             .register(self.old.config.clone(), self.old.verifier.clone())
@@ -48,7 +61,7 @@ impl Fixture {
         epochs
     }
 
-    pub(super) fn open(
+    pub(crate) fn open(
         &self,
         holds: impl FnMut(&Candidate<D>) -> bool,
     ) -> Result<(Committee<Ed25519>, Selected<D>), Error> {
@@ -75,14 +88,18 @@ impl Fixture {
     }
 }
 
-pub(super) fn candidate(
+pub(crate) fn candidate(
     committee: &Committee<Ed25519>,
     tips: Vec<BlockRef<D>>,
 ) -> Arc<Candidate<D>> {
+    verify_candidate(committee, &closing(committee, None, tips))
+}
+
+fn verify_candidate(committee: &Committee<Ed25519>, proof: &Lqc<Ed25519, D>) -> Arc<Candidate<D>> {
     Candidate::verify::<Sha256, _>(
         &committee.config,
         &committee.verifier,
-        &closing(committee, None, tips),
+        proof,
         &mut test_rng(),
         &Sequential,
     )
@@ -91,14 +108,83 @@ pub(super) fn candidate(
     .unwrap()
 }
 
-fn committee(epoch: u64) -> Committee<Ed25519> {
-    let mut committee = Committee::builder(epoch, 6).build();
+fn close_prefix(committee: &Committee<Ed25519>, count: u32) -> Arc<Candidate<D>> {
+    let genesis = committee.config.genesis();
+    let codec = committee.codec();
+    let mut tips = genesis.tips().to_vec();
+    let initial = TipRecord::at_tips(genesis_history::<Sha256>(genesis), tips.clone()).unwrap();
+    let mut proposals = Vec::with_capacity(codec.chains());
+    for tip in &mut tips {
+        let anchor = *tip;
+        let mut payloads = Vec::new();
+        if anchor.chain().index() == 0 {
+            for height in 1..=u64::from(count) {
+                let payload = Sha256::hash(&[&height.to_be_bytes()]);
+                *tip = TransactionBlockHeader::new(
+                    genesis.epoch(),
+                    anchor.chain(),
+                    Height::new(height),
+                    tip.digest(),
+                    payload,
+                )
+                .unwrap()
+                .block_ref::<Sha256>();
+                payloads.push(payload);
+            }
+        }
+        proposals.push(
+            ChainProposal::new(
+                anchor.chain(),
+                Anchor::Tip(anchor),
+                payloads,
+                codec.pipeline_depth(),
+            )
+            .unwrap(),
+        );
+    }
+    let history = initial.commitment::<Sha256>();
+    let leader = LeaderBlock::new(
+        Round::new(genesis.epoch(), View::new(1)),
+        genesis.vqc(),
+        history,
+        proposals,
+        codec,
+    )
+    .unwrap();
+    let mut positions = vec![Position::new(0); codec.chains()];
+    positions[0] = Position::new(count);
+    let body = VoteBody::for_leader(
+        DigestedLeader::new::<Sha256>(&leader),
+        positions,
+        vec![Extension::empty(); codec.chains()],
+        codec,
+    )
+    .unwrap();
+    let messages = committee
+        .signers
+        .iter()
+        .take(codec.view_quorum())
+        .map(|signer| ViewMessage::Vote(signer.sign_vote(body.clone()).unwrap()))
+        .collect::<Vec<_>>();
+    let parent = committee
+        .verifier
+        .assemble_vqc::<_, Sha256, _>(&mut test_rng(), leader, &messages, &Sequential)
+        .unwrap();
+    let frozen = TipRecord::at_tips(history, tips).unwrap();
+    let proof = closing_at(committee, View::new(2), parent.id::<Sha256>(), None, frozen);
+    verify_candidate(committee, &proof)
+}
+
+fn committee(epoch: u64, count: u32) -> Committee<Ed25519> {
+    let mut committee = Committee::builder(epoch, 6)
+        .limits(PathLimits::new(count.max(2), 1))
+        .build();
     let parameters = committee
         .config
         .parameters()
         .as_ref()
         .clone()
-        .with_closing_view::<Ed25519, D>(NonZeroU64::MIN)
+        .with_closing_view::<Ed25519, D>(NonZeroU64::new(if count == 0 { 1 } else { 2 }).unwrap())
         .unwrap();
     committee.config =
         Protocol::from_parameters(Arc::new(parameters), committee.config.genesis().clone())
@@ -121,12 +207,28 @@ fn closing(
     tips: Vec<BlockRef<D>>,
 ) -> Lqc<Ed25519, D> {
     let genesis = committee.config.genesis();
-    let codec = committee.codec();
-    let leader = LeaderBlock::closing::<Sha256>(
-        Round::new(genesis.epoch(), View::new(1)),
+    closing_at(
+        committee,
+        View::new(1),
         genesis.vqc(),
         predecessor,
         TipRecord::at_tips(genesis_history::<Sha256>(genesis), tips).unwrap(),
+    )
+}
+
+fn closing_at(
+    committee: &Committee<Ed25519>,
+    view: View,
+    parent: CertificateId<D>,
+    predecessor: Option<CertificateId<D>>,
+    frozen: TipRecord<D>,
+) -> Lqc<Ed25519, D> {
+    let codec = committee.codec();
+    let leader = LeaderBlock::closing::<Sha256>(
+        Round::new(committee.config.epoch(), view),
+        parent,
+        predecessor,
+        frozen,
         codec,
     )
     .unwrap();

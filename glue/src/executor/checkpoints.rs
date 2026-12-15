@@ -2,22 +2,28 @@
 
 use super::{
     Mailbox, Stopped,
-    mailbox::{Certified, Subscriber},
+    mailbox::{Certified, JoinProgress, Subscriber},
 };
+use crate::checkpoint::Pin;
 use bytes::Bytes;
 use commonware_actor::Feedback;
-use commonware_codec::{Decode as _, Encode as _};
+use commonware_codec::{Codec, Decode as _, Encode as _};
 use commonware_consensus::{
     Block, Heightable as _,
     aggregation::{
         scheme,
         types::{Activity, Certificate},
     },
-    types::{Epoch, Height},
+    multimmit::{
+        epoch::{Candidate, Checkpoint},
+        marshal::handoff::Handoff,
+    },
+    types::{Epoch, Height, OutputIndex},
 };
 use commonware_cryptography::{Digested, Digestible, certificate::Scheme};
 use commonware_parallel::Strategy;
 use commonware_runtime::Supervisor;
+use commonware_storage::Context;
 use commonware_utils::{
     NZUsize,
     channel::{oneshot, ring},
@@ -68,6 +74,7 @@ pub(super) fn height(checkpoint: Height, interval: NonZeroU64) -> Option<Height>
 pub struct Checkpoints<S: Scheme, B: Block> {
     chain: Mailbox<B>,
     interval: NonZeroU64,
+    first: Height,
     latest: Arc<Mutex<Latest<S, B>>>,
 }
 
@@ -76,6 +83,7 @@ impl<S: Scheme, B: Block> Clone for Checkpoints<S, B> {
         Self {
             chain: self.chain.clone(),
             interval: self.interval,
+            first: self.first,
             latest: Arc::clone(&self.latest),
         }
     }
@@ -87,6 +95,7 @@ impl<S: Scheme, B: Block> Checkpoints<S, B> {
         Self {
             chain,
             interval,
+            first: Height::zero(),
             latest: Arc::new(Mutex::new(Latest {
                 matched: None,
                 driver: None,
@@ -94,9 +103,38 @@ impl<S: Scheme, B: Block> Checkpoints<S, B> {
         }
     }
 
-    /// Returns the height of the block checkpoint `checkpoint` certifies, or `None` if it exceeds
-    /// the height space.
+    /// Starts the successor committee at the first scheduled block after the
+    /// selected predecessor's last output. Keep the same interval across epochs.
+    ///
+    /// Use the authenticated epoch checkpoint from the selected history, including
+    /// on restart. Returns `None` for a root epoch, a different executor epoch or
+    /// an exhausted output index. Use [Pin::seed] to replay from an older base.
+    pub fn successor(
+        chain: Mailbox<B>,
+        interval: NonZeroU64,
+        opening: &Checkpoint<B::Digest>,
+    ) -> Option<Self> {
+        opening.predecessor()?;
+        if opening.epoch() != chain.epoch() {
+            return None;
+        }
+        let next = opening.start_index().checked_add(1)?;
+        let mut checkpoints = Self::new(chain, interval);
+        checkpoints.first = Height::new(next / interval.get());
+        Some(checkpoints)
+    }
+
+    /// Returns the first checkpoint index this committee may sign.
+    pub const fn first(&self) -> Height {
+        self.first
+    }
+
+    /// Returns the scheduled block height, or `None` for an earlier committee's
+    /// checkpoint or a position outside the height space.
     pub fn height(&self, checkpoint: Height) -> Option<Height> {
+        if checkpoint < self.first {
+            return None;
+        }
         height(checkpoint, self.interval)
     }
 
@@ -135,6 +173,7 @@ impl<S: Scheme, B: Block> Checkpoints<S, B> {
         let scheme = scheme.clone();
         let strategy = strategy.clone();
         let interval = self.interval;
+        let first = self.first;
         let epoch = self.epoch();
         let latest = Arc::clone(&self.latest);
         let recover = move |block: &Digested<B>, proof: Bytes| {
@@ -143,6 +182,7 @@ impl<S: Scheme, B: Block> Checkpoints<S, B> {
                     .expect("invalid stored checkpoint encoding");
             assert!(
                 certificate.item.epoch == epoch
+                    && certificate.item.height >= first
                     && height(certificate.item.height, interval) == Some(block.height())
                     && certificate.item.digest == block.digest()
                     && certificate.verify(&mut rng, &scheme, &strategy),
@@ -209,6 +249,41 @@ impl<S: Scheme, B: Block> Checkpoints<S, B> {
                 Some(height) if item.epoch == self.epoch() => self.chain.diverged(height),
                 _ => Feedback::Ok,
             },
+        }
+    }
+}
+
+impl<E: Context, B: Block + Codec> Pin<E, B> {
+    /// Offers the pinned block to the successor executor after marshal persists
+    /// the selected boundary. Call this before delivering the retained inputs.
+    ///
+    /// Recheck the same custody promises as [Pin::holds]. Serve the historical
+    /// certificate from the pin until replacement custody is durable. Only a
+    /// certificate from the new committee can enter its live checkpoint store.
+    ///
+    /// Returns whether the executor has recorded or applied at least this base.
+    pub async fn seed(
+        &self,
+        chain: &Mailbox<B>,
+        handoff: &Handoff<impl Context, B::Digest>,
+        retained: impl FnOnce(&B, &Candidate<B::Digest>) -> Option<OutputIndex>,
+    ) -> bool {
+        let selected = handoff.selected();
+        if selected.checkpoint().epoch() != chain.epoch()
+            || !self.holds(selected.candidate(), retained)
+        {
+            return false;
+        }
+        let (block, _) = self.get().expect("custody requires a pinned block");
+        let height = block.height();
+        chain
+            .sync_to(Digested::precomputed(block.clone(), block.digest()))
+            .await;
+        match chain.join_progress().await {
+            Some(JoinProgress::Syncing(index) | JoinProgress::Based(index)) => {
+                index.get() >= height.get()
+            }
+            Some(JoinProgress::Waiting) | None => false,
         }
     }
 }
