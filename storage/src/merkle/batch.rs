@@ -462,6 +462,8 @@ fn build_range<F: Family, D: Digest, Item: Write>(
 
     // Phase 1: encode and batch leaves into strided slots via `Hasher::leaf_digests`, recording
     // range-local internal nodes by height (bottom-up) and cross-boundary nodes in `unhashed`.
+    // Retains one `Position` per locally computed internal node (~8 bytes per leaf) so Phase 2
+    // can hash each level in wide groups.
     let mut local_levels: Vec<Vec<Position<F>>> = Vec::new();
     let mut leaves = LeafBuffer::new();
     let mut encoded = Vec::new();
@@ -485,33 +487,37 @@ fn build_range<F: Family, D: Digest, Item: Write>(
     let mut node_out = leaves.finish(hasher, nodes, first_pos);
 
     // Phase 2: hash internal nodes bottom-up by height, in groups via `Hasher::node_digest_many`
-    // when the hasher has a node layout and in pairs read straight from `nodes` otherwise. Every
-    // child of a node at `height` lies at `height - 1` and was already populated above.
+    // when the hasher has a node layout and enough nodes qualify, and in pairs read straight from
+    // `nodes` otherwise. Every child of a node at `height` lies at `height - 1` and was already
+    // populated above.
     let max_level_len = local_levels.iter().map(Vec::len).max().unwrap_or(0);
     if max_level_len == 0 {
         return unhashed;
     }
-    let Some(layout) = node_layout else {
+    let hash_nodes_in_pairs = |nodes: &mut [D], positions: &[Position<F>], height: u32| {
+        let (pairs, rem) = positions.as_chunks::<2>();
+        for &[a, b] in pairs {
+            let ((al, ar), (bl, br)) = (F::children(a, height), F::children(b, height));
+            let (da, db) = hasher.node_digest_pair([
+                (a, &nodes[index(al)], &nodes[index(ar)]),
+                (b, &nodes[index(bl)], &nodes[index(br)]),
+            ]);
+            nodes[index(a)] = da;
+            nodes[index(b)] = db;
+        }
+        if let [a] = rem {
+            let (l, r) = F::children(*a, height);
+            nodes[index(*a)] = hasher.node_digest(*a, &nodes[index(l)], &nodes[index(r)]);
+        }
+    };
+    let Some(layout) = node_layout.filter(|l| max_level_len >= l.min_width.get()) else {
         for (h, level) in local_levels.iter().enumerate() {
-            let height = h as u32;
-            let (pairs, rem) = level.as_chunks::<2>();
-            for &[a, b] in pairs {
-                let ((al, ar), (bl, br)) = (F::children(a, height), F::children(b, height));
-                let (da, db) = hasher.node_digest_pair([
-                    (a, &nodes[index(al)], &nodes[index(ar)]),
-                    (b, &nodes[index(bl)], &nodes[index(br)]),
-                ]);
-                nodes[index(a)] = da;
-                nodes[index(b)] = db;
-            }
-            if let [a] = rem {
-                let (l, r) = F::children(*a, height);
-                nodes[index(*a)] = hasher.node_digest(*a, &nodes[index(l)], &nodes[index(r)]);
-            }
+            hash_nodes_in_pairs(nodes, level, h as u32);
         }
         return unhashed;
     };
     let chunk_len = layout.width.get();
+    let min_width = layout.min_width.get();
     let scratch_len = chunk_len.min(max_level_len);
     let mut stack_req = [(Position::new(0), D::EMPTY, D::EMPTY); STACK_NODES];
     let mut heap_req;
@@ -531,6 +537,10 @@ fn build_range<F: Family, D: Digest, Item: Write>(
         let height = h as u32;
         for chunk in level.chunks(chunk_len) {
             let n = chunk.len();
+            if n < min_width {
+                hash_nodes_in_pairs(nodes, chunk, height);
+                continue;
+            }
             for (slot, &npos) in node_req[..n].iter_mut().zip(chunk) {
                 let (l, r) = child_digests(nodes, npos, height);
                 *slot = (npos, l, r);
@@ -2840,6 +2850,81 @@ mod tests {
                 "{case}"
             );
         }
+
+        // Cap boundary: a hasher that accepts messages past `8 + MAX_BATCH_LEAF_LEN` proves the
+        // 1,024-byte cap itself disables leaf batching (two leaves create at most one internal
+        // node, below `min_width = 2`, so internal nodes contribute 0 slots).
+        let high_limit: Standard<Hinted<4, 2, 1088, 1088>> = Standard::new(ForwardFold);
+        assert!(Hasher::<F>::leaf_layout(&high_limit, MAX_BATCH_LEAF_LEN + 1).is_some());
+        for (len, expected_slots) in [(MAX_BATCH_LEAF_LEN, 2), (MAX_BATCH_LEAF_LEN + 1, 0)] {
+            let items = [RawLeaf(vec![0x33; len]), RawLeaf(vec![0x44; len])];
+            let expected = empty
+                .new_batch()
+                .add_many(&unbatched, &items)
+                .merkleize(&empty, &unbatched);
+            HINTED_SLOTS.with(|s| s.set(0));
+            let actual = empty
+                .new_batch()
+                .add_many(&high_limit, &items)
+                .merkleize(&empty, &high_limit);
+            assert_eq!(
+                actual.root(&standard, 0).unwrap(),
+                expected.root(&standard, 0).unwrap(),
+                "cap_boundary len={len}"
+            );
+            assert_eq!(
+                HINTED_SLOTS.with(core::cell::Cell::get),
+                expected_slots,
+                "cap_boundary len={len}"
+            );
+        }
+
+        // Internal node batching isolation: 128-byte raw leaves become 136-byte prefixed messages
+        // (> Usable's 128-byte limit), so leaves contribute 0 slots and any strided slots must
+        // come from the 72-byte internal nodes.
+        assert!(Hasher::<F>::leaf_layout(&usable, 128).is_none());
+        assert!(Hasher::<F>::node_layout(&usable).is_some());
+        let node_only_items: Vec<RawLeaf> = (0..16u8).map(|i| RawLeaf(vec![i; 128])).collect();
+        let expected_node_only = empty
+            .new_batch()
+            .add_many(&unbatched, &node_only_items)
+            .merkleize(&empty, &unbatched);
+        HINTED_SLOTS.with(|s| s.set(0));
+        let actual_node_only = empty
+            .new_batch()
+            .add_many(&usable, &node_only_items)
+            .merkleize(&empty, &usable);
+        assert_eq!(
+            actual_node_only.root(&standard, 0).unwrap(),
+            expected_node_only.root(&standard, 0).unwrap(),
+            "internal_node_batching"
+        );
+        assert!(
+            HINTED_SLOTS.with(core::cell::Cell::get) > 0,
+            "expected strided slots from internal nodes"
+        );
+
+        // When leaves qualify for batching but no internal level reaches `node_layout.min_width`,
+        // Phase 2 hashes internal nodes directly in pairs rather than batching them.
+        let min4: Standard<Hinted<4, 4, 256, 128>> = Standard::new(ForwardFold);
+        let six: Vec<RawLeaf> = (0..6u8).map(|i| RawLeaf(vec![i; 32])).collect();
+        let expected_six = empty
+            .new_batch()
+            .add_many(&unbatched, &six)
+            .merkleize(&empty, &unbatched);
+        HINTED_SLOTS.with(|s| s.set(0));
+        crate::merkle::hasher::HINTED_PAIRS.with(|p| p.set(0));
+        let actual_six = empty
+            .new_batch()
+            .add_many(&min4, &six)
+            .merkleize(&empty, &min4);
+        assert_eq!(
+            actual_six.root(&standard, 0).unwrap(),
+            expected_six.root(&standard, 0).unwrap(),
+            "below_node_min_width"
+        );
+        assert_eq!(HINTED_SLOTS.with(core::cell::Cell::get), 4);
+        assert!(crate::merkle::hasher::HINTED_PAIRS.with(core::cell::Cell::get) > 0);
 
         // Mixed leaf lengths: small runs, a stray oversized leaf (> MAX_BATCH_LEAF_LEN) inside a
         // run, a medium leaf past `Usable`'s 128-byte limit, and a second small run.
