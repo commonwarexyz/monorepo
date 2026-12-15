@@ -583,9 +583,9 @@
 //!
 //! [commonware_cryptography_wots_c] signatures use epoch-registered sliding Merkle subtrees of
 //! WOTS+C one-time keys allocated from a monotonic slot counter. Signatures are attributable and
-//! cross-signature SIMD batchable, and certificates grow linearly with quorum size. Because keys
-//! are one-time, the voter persists the highest spent slot in `{partition}-metadata` alongside
-//! the journal before broadcasting each vote. A signer with no slots left cannot vote.
+//! cross-signature SIMD batchable, and certificates grow linearly with quorum size. The voter
+//! retains the journal section containing its highest spent slot and every later section.
+//! A signer with no slots left cannot vote.
 //! Timeouts can advance views indefinitely at one height. See [scheme::wots_c] for the
 //! signing budget and the consequences of exhaustion.
 //!
@@ -639,19 +639,31 @@
 //! Raw votes from peers are neither journaled nor rebroadcast, though they may be reported as
 //! unverified [`types::Activity`].
 //!
-//! The voter writes each view to section `view / views_per_section`. Each section holds one open
-//! file. Larger [sections](config::Config::views_per_section) reduce file creation and deletion,
-//! but pruning keeps the whole section containing the oldest active view. Startup can replay up
-//! to `views_per_section - 1` extra views. The journal keeps growing while finalization stalls.
+//! The voter uses `{partition}-journal` or the populated legacy `{partition}`. It writes each
+//! view to section `view / views_per_section` and syncs each iteration's appends together
+//! before broadcasting any vote or certificate.
 //!
-//! Before broadcasting a vote or certificate, the voter syncs the `Journal` appends (stored in
-//! `{partition}-journal`, or legacy `{partition}` when already populated) of that event loop
-//! iteration in a single sync and, for stateful signing schemes, concurrently syncs the
-//! monotonic slot watermark in `{partition}-metadata`, so a restart or journal prune cannot
-//! sign a conflicting vote or reuse a spent one-time slot. The proposal
-//! payload relay (see [`Plan::Propose`]), a staged handoff candidate (see [`Plan::Prepare`]), and
-//! a certificate handed to the resolver for serving do not wait for it, since none commits the
-//! node to anything a restart could contradict.
+//! Each section holds one open file. Larger [sections](config::Config::views_per_section)
+//! reduce file creation and deletion but can retain up to `views_per_section - 1` extra views
+//! in the first retained section. The journal grows while finalization stalls.
+//!
+//! Listeners and stateless signers keep sections from the activity floor onward. A stateful
+//! signer also keeps the section containing its highest spent slot and all later sections.
+//! The journal can grow without bound if peers keep finalizing without that signer. On restart
+//! the voter recovers slots from local votes even at or below the configured replay floor.
+//!
+//! ```text
+//! 4 views per section, activity floor 10, highest spent slot in view 5
+//!
+//! section          0       1       2       3
+//! views           1-3     4-7     8-11    12-15
+//! signer          drop    keep    keep    keep
+//! listener        drop    drop    keep    keep
+//! ```
+//!
+//! The proposal payload relay (see [`Plan::Propose`]), a staged handoff candidate (see
+//! [`Plan::Prepare`]), and a certificate handed to the resolver for serving do not wait for
+//! the sync, since none commits the node to anything a restart could contradict.
 //!
 //! ## Pending or Final Feedback
 //!

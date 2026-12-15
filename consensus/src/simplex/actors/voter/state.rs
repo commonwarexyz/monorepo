@@ -852,16 +852,9 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         self.scheme.is_stateful()
     }
 
-    /// Advances a stateful signing scheme past a persisted slot watermark.
-    pub fn recover_slot(&self, slot: u64) {
-        self.scheme.recover_slot(slot);
-    }
-
-    /// Feeds a locally produced vote artifact into a stateful signing scheme so its
-    /// slot counter advances past the signature, returning that inclusive slot watermark.
+    /// Recovers a stateful signer's slot from its own vote.
     ///
-    /// Certificates do not need scanning because a local vote cannot enter a certificate
-    /// until both the journal and signer metadata have synced.
+    /// Our vote is durable before anyone can include it in a certificate.
     pub fn recover_artifact(&self, artifact: &Artifact<S, D>) -> Option<u64> {
         let attestation = match artifact {
             Artifact::Notarize(n) => &n.attestation,
@@ -869,13 +862,25 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
             Artifact::Finalize(f) => &f.attestation,
             _ => return None,
         };
-        if !self.is_me(attestation.signer) {
+
+        // Even votes below the replay floor belong to the signer that owns this journal.
+        // A listener using that partition could otherwise prune the signer's last vote.
+        assert!(
+            self.is_me(attestation.signer),
+            "journal belongs to another signer"
+        );
+        if !self.is_stateful_signer() {
             return None;
         }
-        attestation
+        let signature = attestation
             .signature
             .get()
-            .and_then(|sig| self.scheme.recover_signature(sig))
+            .expect("invalid local signature");
+        Some(
+            self.scheme
+                .recover_signature(signature)
+                .expect("missing local signing slot"),
+        )
     }
 
     /// Replays a journaled artifact into the appropriate round during recovery.

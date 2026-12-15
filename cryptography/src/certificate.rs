@@ -497,18 +497,13 @@ pub trait Scheme: Roster {
     ///
     /// Clones of a stateful scheme must share the same underlying signing state so concurrent
     /// or cached clones never reuse a one-time slot. Wrappers around a potentially stateful
-    /// scheme must forward `is_stateful`, `recover_slot`, and `recover_signature`.
+    /// scheme must forward `is_stateful` and `recover_signature`.
     fn is_stateful(&self) -> bool {
         false
     }
 
-    /// Advances a stateful signer's monotonic state idempotently past a previously persisted
-    /// inclusive slot watermark during startup recovery.
-    fn recover_slot(&self, _slot: u64) {}
-
-    /// Notifies the scheme of a locally produced signature observed from durable storage or
-    /// local signing, advancing state idempotently past its slot and returning that inclusive
-    /// slot watermark if this scheme is stateful.
+    /// Returns the slot of a local signature and advances a stateful signer past it.
+    /// Signatures may arrive repeatedly or out of order. Stateless schemes return `None`.
     fn recover_signature(&self, _signature: &Self::Signature) -> Option<u64> {
         None
     }
@@ -2129,10 +2124,6 @@ mod tests {
 
         fn is_stateful(&self) -> bool {
             self.inner.is_stateful()
-        }
-
-        fn recover_slot(&self, slot: u64) {
-            self.inner.recover_slot(slot);
         }
 
         fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {

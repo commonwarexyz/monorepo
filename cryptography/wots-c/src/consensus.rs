@@ -27,7 +27,7 @@
 //! - **Monotonic and crash-safe**: Every `sign` call consumes a fresh monotonic slot. Callers
 //!   own retry idempotence by retaining and retransmitting the signed vote (as Simplex `Round`
 //!   does for nullify retries), and must map each epoch signing tree 1:1 to one durable partition
-//!   so startup recovery via `recover_slot` and `recover_signature` never reuses a spent slot.
+//!   and preserve the signature with the highest slot for recovery.
 //!
 //! # Light Clients
 //!
@@ -2686,6 +2686,11 @@ macro_rules! impl_certificate_wots_c {
                 self.generic.next_slot()
             }
 
+            /// Advances the signer past a previously spent slot without ever moving backwards.
+            pub fn recover_slot(&self, slot: u64) {
+                self.generic.recover_slot(slot);
+            }
+
             /// Pre-computes up to `max_leaves` leaves of the next Merkle subtree off the signing path.
             pub fn prepare_next_subtree(&self, max_leaves: usize) -> usize {
                 self.generic.prepare_next_subtree(max_leaves)
@@ -2865,10 +2870,6 @@ macro_rules! impl_certificate_wots_c {
 
             fn is_stateful(&self) -> bool {
                 self.generic.is_stateful()
-            }
-
-            fn recover_slot(&self, slot: u64) {
-                self.generic.recover_slot(slot);
             }
 
             fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {

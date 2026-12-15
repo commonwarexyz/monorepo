@@ -68,7 +68,7 @@ mod tests {
             quorum,
             scheme::{
                 Scheme, bls12381_multisig, bls12381_threshold::vrf as bls12381_threshold_vrf,
-                ed25519, secp256r1,
+                ed25519, secp256r1, wots_c,
             },
             types::{
                 Artifact, Certificate, Context, Finalization, Finalize, Notarization, Notarize,
@@ -87,6 +87,7 @@ mod tests {
         ed25519::PublicKey,
         sha256::Digest as Sha256Digest,
     };
+    use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
     use commonware_macros::{select, test_collect_traces, test_traced};
     use commonware_p2p::{
         Receiver as _, Recipients,
@@ -96,13 +97,13 @@ mod tests {
     use commonware_runtime::{
         Clock, Error, Handle, Metrics, Quota, ReadOptions, Runner, Spawner, Storage,
         Supervisor as _, deterministic,
-        mocks::{DelayedSyncContext, PendingSyncs, next_pending_sync},
+        mocks::{DelayedSyncContext, MutationFaultContext, PendingSyncs, next_pending_sync},
         reschedule,
         telemetry::traces::collector::{RecordedEvents, TraceStorage},
     };
     use commonware_storage::journal::segmented::variable::{Config as JConfig, Journal};
     use commonware_utils::{
-        NZDuration, NZU16, NZU32, NZU64, NZUsize,
+        NZDuration, NZU16, NZU32, NZU64, NZUsize, TestRng,
         channel::{mpsc, oneshot},
         non_empty, probability,
         sync::Mutex,
@@ -110,6 +111,7 @@ mod tests {
     };
     use futures::FutureExt;
     use rand_core::CryptoRng;
+    use rstest::rstest;
     use std::{
         collections::BTreeMap,
         num::{NonZeroU16, NonZeroU32},
@@ -683,6 +685,7 @@ mod tests {
             page_cache,
             scheme,
             finalization.view(),
+            NZU64!(1),
             vec![Artifact::Finalization(finalization)],
         )
         .await;
@@ -694,6 +697,7 @@ mod tests {
         page_cache: CacheRef,
         scheme: &S,
         view: View,
+        views_per_section: NonZeroU64,
         artifacts: Vec<Artifact<S, Sha256Digest>>,
     ) where
         S: Scheme<Sha256Digest>,
@@ -716,15 +720,16 @@ mod tests {
             artifact.expect("unable to replay voter journal");
         }
         let mut journal = replay.finish().expect("unable to replay voter journal");
+        let section = view.get() / views_per_section;
         for artifact in artifacts {
             assert_eq!(artifact.view(), view);
             (journal, _, _) = journal
-                .append(view.get(), &artifact)
+                .append(section, &artifact)
                 .await
                 .expect("unable to append voter journal artifact");
         }
         journal
-            .sync(view.get())
+            .sync(section)
             .await
             .expect("unable to sync voter journal");
     }
@@ -736,6 +741,7 @@ mod tests {
         partition: String,
         epoch: Epoch,
         floor: Floor<S, Sha256Digest>,
+        views_per_section: NonZeroU64,
         skip_budget: u64,
         page_cache: CacheRef,
         certifier: mocks::application::Certifier<Sha256Digest>,
@@ -764,6 +770,7 @@ mod tests {
             partition,
             epoch,
             floor,
+            views_per_section,
             skip_budget,
             page_cache,
             certifier,
@@ -805,7 +812,7 @@ mod tests {
             timeout_retry: Duration::from_mins(60),
             skip_budget,
             view_retention: ViewDelta::new(10),
-            views_per_section: VIEWS_PER_SECTION,
+            views_per_section,
             replay_buffer: NZUsize!(1024 * 1024),
             write_buffer: NZUsize!(1024 * 1024),
             page_cache,
@@ -919,6 +926,7 @@ mod tests {
                 CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 &schemes[0],
                 round.view(),
+                NZU64!(1),
                 vec![Artifact::Nullify(vote)],
             )
             .await;
@@ -1108,6 +1116,7 @@ mod tests {
                         partition: partition.clone(),
                         epoch,
                         floor: Floor::Finalized(floor_finalization),
+                        views_per_section: VIEWS_PER_SECTION,
                         skip_budget: u64::MAX,
                         page_cache,
                         certifier: mocks::application::Certifier::Always,
@@ -1205,6 +1214,7 @@ mod tests {
                     partition: "voter_restart_floor_not_resent".to_string(),
                     epoch,
                     floor: Floor::Finalized(floor_finalization.clone()),
+                    views_per_section: VIEWS_PER_SECTION,
                     skip_budget: u64::MAX,
                     page_cache,
                     certifier: mocks::application::Certifier::Always,
@@ -1319,6 +1329,7 @@ mod tests {
                         partition,
                         epoch,
                         floor: Floor::Finalized(floor_finalization),
+                        views_per_section: VIEWS_PER_SECTION,
                         skip_budget: u64::MAX,
                         page_cache,
                         certifier: mocks::application::Certifier::Always,
@@ -1391,6 +1402,7 @@ mod tests {
                 page_cache.clone(),
                 &schemes[0],
                 journal_view,
+                NZU64!(1),
                 vec![
                     Artifact::Finalization(journal_finalization),
                     Artifact::Finalize(finalize),
@@ -1409,6 +1421,7 @@ mod tests {
                         partition,
                         epoch,
                         floor: Floor::Finalized(floor_finalization),
+                        views_per_section: VIEWS_PER_SECTION,
                         skip_budget: u64::MAX,
                         page_cache,
                         certifier: mocks::application::Certifier::Always,
@@ -3135,6 +3148,7 @@ mod tests {
                     partition,
                     epoch,
                     floor: Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
+                    views_per_section: VIEWS_PER_SECTION,
                     skip_budget: u64::MAX,
                     page_cache: page_cache.clone(),
                     certifier: mocks::application::Certifier::Custom(Box::new(move |_, _| {
@@ -3530,6 +3544,7 @@ mod tests {
                 page_cache.clone(),
                 &schemes[0],
                 skipped_view,
+                NZU64!(1),
                 vec![
                     Artifact::Nullify(local_nullify),
                     Artifact::Nullification(nullification),
@@ -3548,6 +3563,7 @@ mod tests {
                         partition,
                         epoch,
                         floor: Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
+                        views_per_section: VIEWS_PER_SECTION,
                         skip_budget: 1,
                         page_cache,
                         certifier: mocks::application::Certifier::Always,
@@ -14693,6 +14709,7 @@ mod tests {
                     partition: partition.clone(),
                     epoch,
                     floor: Floor::Finalized(floor),
+                    views_per_section: VIEWS_PER_SECTION,
                     skip_budget: u64::MAX,
                     page_cache: page_cache.clone(),
                     certifier: mocks::application::Certifier::Always,
@@ -14724,6 +14741,7 @@ mod tests {
                     partition,
                     epoch,
                     floor: restart,
+                    views_per_section: VIEWS_PER_SECTION,
                     skip_budget: u64::MAX,
                     page_cache,
                     certifier: mocks::application::Certifier::Always,
@@ -14899,6 +14917,7 @@ mod tests {
                 page_cache.clone(),
                 &schemes[0],
                 voted_view,
+                NZU64!(1),
                 vec![Artifact::Notarize(notarize)],
             )
             .await;
@@ -14924,225 +14943,327 @@ mod tests {
         });
     }
 
-    /// Stateful OTS slot recovery survives `prune_views` via companion signer metadata
-    /// even when every journaled view containing this validator's signatures has been pruned.
-    #[test_traced("WARN")]
-    fn test_wots_c_slot_recovery_survives_prune_views() {
-        use crate::simplex::scheme::wots_c;
-        use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
-        use commonware_storage::metadata::{Config as MConfig, Metadata};
-        use commonware_utils::{TestRng, sequence::U64};
+    type Wots = wots_c::Scheme<PublicKey, WotsCBlake3W16, Epoch2p4Roots2>;
 
-        let runner = deterministic::Runner::timed(Duration::from_secs(20));
+    fn wots_fixture() -> Fixture<Wots> {
+        wots_c::fixture(&mut TestRng::new(42), b"wots_c_prune_recovery", 4)
+    }
+
+    async fn next_wots_vote(
+        batcher: &mut mailbox::Receiver<batcher::Message<Wots, Sha256Digest>>,
+    ) -> Vote<Wots, Sha256Digest> {
+        loop {
+            if let batcher::Message::Constructed(vote) = batcher.recv().await.unwrap() {
+                return vote;
+            }
+        }
+    }
+
+    /// A late certification can spend the highest slot in an earlier view.
+    #[rstest]
+    #[case::per_view(NZU64!(1), &[1, 2, 19, 20], &[19, 20, 21])]
+    #[case::separate_sections(NZU64!(2), &[0, 1, 9, 10], &[9, 10])]
+    #[case::shared_section(NZU64!(4), &[0, 4, 5], &[4, 5])]
+    #[test_traced("WARN")]
+    fn test_wots_c_slot_recovery_survives_prune_views(
+        #[case] views_per_section: NonZeroU64,
+        #[case] pinned: &[u64],
+        #[case] released: &[u64],
+    ) {
+        const PARTITION: &str = "wots_c_prune_recovery";
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
-            let n = 4;
+            // Recreate the same tree with a fresh signer on each start.
             let epoch = Epoch::new(333);
-            let namespace = b"wots_c_prune_recovery".to_vec();
-            let mut rng_before = TestRng::new(42);
-            let mut rng_after = TestRng::new(42);
+            let genesis = Floor::Genesis(mocks::application::genesis::<Sha256>(epoch));
+            let start = async |mut ctx: deterministic::Context, floor| {
+                let Fixture {
+                    participants,
+                    schemes,
+                    ..
+                } = wots_fixture();
+                assert_eq!(schemes[0].next_slot(), Some(0));
+                let oracle =
+                    start_test_network_with_peers(ctx.child("network"), participants.clone(), true)
+                        .await;
+                let voter = start_voter_with_floor(
+                    &mut ctx,
+                    &oracle,
+                    &participants,
+                    &schemes,
+                    RoundRobin::<Sha256>::default(),
+                    VoterFloorStart {
+                        partition: PARTITION.into(),
+                        epoch,
+                        floor,
+                        views_per_section,
+                        skip_budget: u64::MAX,
+                        page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+                        certifier: Certifier::Always,
+                    },
+                )
+                .await;
+                (schemes, voter)
+            };
+
+            // Peers notarize view 1 and time out. Deliver the nullification first.
+            let (schemes, (mut mailbox, mut batcher, _resolver, _, _, handle)) =
+                start(context.child("first"), genesis.clone()).await;
+            let others = peers(&schemes, 0);
+            let round = Round::new(epoch, View::new(1));
+            let proposal = Proposal::new(round, View::zero(), Sha256::hash(&[b"first"]));
+            let (_, notarization) = build_notarization(&others, &proposal, 3);
+            let (_, nullification) = build_nullification(&others, round, 3);
+            mailbox.recovered(Certificate::Nullification(nullification));
+            mailbox.timeout(
+                Round::new(epoch, View::new(2)),
+                TimeoutReason::LeaderNullify,
+            );
+            let Vote::Nullify(nullify) = next_wots_vote(&mut batcher).await else {
+                panic!("expected a timeout vote");
+            };
+            assert_eq!(nullify.view(), View::new(2));
+            assert_eq!(nullify.attestation.signature.get().unwrap().slot, 0);
+
+            // Certification still completes for view 1 after the voter signs in view 2.
+            mailbox.recovered(Certificate::Notarization(notarization));
+            let Vote::Finalize(finalize) = next_wots_vote(&mut batcher).await else {
+                panic!("expected a late finalize vote");
+            };
+            assert_eq!(finalize.view(), View::new(1));
+            assert_eq!(finalize.attestation.signature.get().unwrap().slot, 1);
+            handle.abort();
+            let _ = handle.await;
+
+            // Peers advance the floor without us. Whether the votes share a section
+            // or arrive in reverse slot order, the journal must retain the vote in view 1.
+            let (schemes, (mut mailbox, mut batcher, _resolver, _, reporter, handle)) =
+                start(context.child("catch_up"), genesis).await;
+            let floor_view = View::new(20);
+            let vote_view = floor_view.next();
+            for target in [floor_view, vote_view] {
+                advance_to_view(&mut mailbox, &mut batcher, &others, 3, target).await;
+            }
+            assert_eq!(schemes[0].next_slot(), Some(2));
+            let floor = reporter.finalizations.lock()[&floor_view].0.clone();
+            handle.abort();
+            let _ = handle.await;
+            assert_eq!(journal_sections(&context, PARTITION).await, pinned);
+            assert!(matches!(
+                context.scan(&format!("{PARTITION}-metadata")).await,
+                Err(Error::PartitionMissing(_))
+            ));
+
+            // A configured floor suppresses old activity but must still recover the signing slot.
+            let (schemes, (mut mailbox, mut batcher, mut resolver, _, reporter, handle)) =
+                start(context.child("restart"), Floor::Finalized(floor)).await;
+            expect_restarted_voter_at_floor(&mut context, &mut batcher, &mut resolver, floor_view)
+                .await;
+            assert!(reporter.finalizes.lock().is_empty());
+            assert_eq!(schemes[0].next_slot(), Some(2));
+            mailbox.timeout(Round::new(epoch, vote_view), TimeoutReason::LeaderNullify);
+            let Vote::Nullify(nullify) = next_wots_vote(&mut batcher).await else {
+                panic!("expected a timeout vote after restart");
+            };
+            assert_eq!(nullify.view(), vote_view);
+            assert_eq!(nullify.attestation.signature.get().unwrap().slot, 2);
+
+            // The next iteration releases the prefix even though the finalized view stays put.
+            let (_, certificate) = build_nullification(&others, nullify.round(), 3);
+            mailbox.recovered(Certificate::Nullification(certificate));
+            assert!(matches!(
+                batcher.recv().await.unwrap(),
+                batcher::Message::Update { current, finalized, .. }
+                    if current == vote_view.next() && finalized == floor_view
+            ));
+            handle.abort();
+            let _ = handle.await;
+            assert_eq!(schemes[0].next_slot(), Some(3));
+            assert_eq!(journal_sections(&context, PARTITION).await, released);
+        });
+    }
+
+    #[test_traced("WARN")]
+    #[should_panic(expected = "signer metadata found")]
+    fn test_wots_c_rejects_legacy_signer_metadata() {
+        deterministic::Runner::timed(Duration::from_secs(20)).start(|context| async move {
+            // A separate counter can outlive every local vote in the journal.
             let Fixture {
                 participants,
-                schemes: schemes_before,
+                schemes,
                 ..
-            } = wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(
-                &mut rng_before,
-                &namespace,
-                n,
-            );
-            let Fixture {
-                schemes: schemes_after,
-                ..
-            } = wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(&mut rng_after, &namespace, n);
-            let partition = "wots_c_prune_recovery".to_string();
-            let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+            } = wots_fixture();
+            let partition = format!("voter_test_{}-metadata", participants[0]);
+            drop(context.open(&partition, b"legacy").await.unwrap());
 
-            // Seed a locally signed notarize in view 2 (consumes slot 0 of validator 0).
-            let voted_view = View::new(2);
-            let voted_proposal = Proposal::new(
-                Round::new(epoch, voted_view),
-                View::new(1),
-                Sha256::hash(&[b"local-vote-before-prune"]),
-            );
-            let notarize = Notarize::sign(&schemes_before[0], voted_proposal).unwrap();
-            assert_eq!(schemes_before[0].next_slot(), Some(1));
-            seed_voter_journal_artifacts(
-                context.child("seed_vote"),
-                partition.clone(),
-                page_cache.clone(),
-                &schemes_before[0],
-                voted_view,
-                vec![Artifact::Notarize(notarize)],
-            )
-            .await;
-
-            // Start the first voter from genesis so it replays view 2, then deliver a
-            // finalization at view 20 signed ONLY by validators 1..=3 (omitting validator 0)
-            // so prune_views deletes section 2 (< min_active = 10).
-            let mut first = context.child("first");
+            // An empty journal cannot establish the next unused slot for this tree.
             let oracle =
-                start_test_network_with_peers(first.child("network"), participants.clone(), true)
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
-            let (mut mailbox, mut batcher_receiver, _resolver_receiver, _relay, reporter, handle) =
-                start_voter_with_floor(
-                    &mut first,
-                    &oracle,
-                    &participants,
-                    &schemes_before,
-                    RoundRobin::<Sha256>::default(),
-                    VoterFloorStart {
-                        partition: partition.clone(),
-                        epoch,
-                        floor: Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
-                        skip_budget: u64::MAX,
-                        page_cache: page_cache.clone(),
-                        certifier: mocks::application::Certifier::Always,
-                    },
-                )
-                .await;
-
-            let fin_view = View::new(20);
-            let fin_proposal = Proposal::new(
-                Round::new(epoch, fin_view),
-                View::new(19),
-                Sha256::hash(&[b"finalization-without-validator-0"]),
-            );
-            let other_votes: Vec<_> = schemes_before[1..4]
-                .iter()
-                .map(|s| Finalize::sign(s, fin_proposal.clone()).unwrap())
-                .collect();
-            let finalization = Finalization::from_finalizes(
-                &schemes_before[0],
-                non_empty![@&other_votes],
-                &Sequential,
-            )
-            .expect("quorum of 3 other validators forms valid finalization");
-            mailbox.recovered(Certificate::Finalization(finalization));
-
-            // Wait until view 20 is finalized and pruned past view 2.
-            loop {
-                if let Some(batcher::Message::Update { finalized, .. }) =
-                    batcher_receiver.recv().await
-                    && finalized >= fin_view
-                {
-                    break;
-                }
-            }
-            assert!(reporter.finalizations.lock().contains_key(&fin_view));
-            handle.abort();
-            let _ = handle.await;
-
-            // Confirm section 2 was pruned from the journal and slot 0 was persisted in the
-            // companion signer metadata partition.
-            let mut verify_replay = Journal::<
-                _,
-                Artifact<wots_c::Scheme<PublicKey, WotsCBlake3W16, Epoch2p4Roots2>, Sha256Digest>,
-            >::init(
-                context.child("verify_journal"),
-                JConfig {
-                    partition: format!("{partition}-journal"),
-                    compression: None,
-                    codec_config: schemes_after[0].certificate_codec_config(),
-                    page_cache: page_cache.clone(),
-                    write_buffer: NZUsize!(1024 * 1024),
-                    replay_buffer: NZUsize!(1024 * 1024),
-                },
-                ReadOptions::DONT_CACHE,
-            )
-            .await
-            .expect("unable to open journal");
-            let mut saw_view_2 = false;
-            while let Some(item) = verify_replay.next().await {
-                let (section, _, _, _) = item.expect("unable to replay");
-                if section == voted_view.get() {
-                    saw_view_2 = true;
-                }
-            }
-            verify_replay.finish().expect("unable to finish replay");
-            assert!(!saw_view_2, "view 2 must have been pruned");
-
-            let signer_partition = format!("{partition}-metadata");
-            let metadata = Metadata::<_, U64, u64>::init(
-                context.child("verify_signer_metadata_after_prune"),
-                MConfig {
-                    partition: signer_partition.clone(),
-                    codec_config: (),
-                },
-            )
-            .await
-            .expect("unable to open signer metadata");
-            assert_eq!(
-                metadata.get(&U64::new(0)),
-                Some(&0),
-                "signer metadata must persist slot 0 across prune_views"
-            );
-            drop(metadata);
-
-            // Restart over the same partition with a fresh signer starting at slot 0 and verify
-            // startup recovers next_slot past slot 0 from signer metadata.
-            assert_eq!(schemes_after[0].next_slot(), Some(0));
-            let mut restarted = context.child("restarted");
-            let oracle = start_test_network_with_peers(
-                restarted.child("network"),
-                participants.clone(),
-                true,
+            let (_mailbox, mut batcher, _resolver, _, _) = setup_voter(
+                &context,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions::default(),
             )
             .await;
-            let (_mailbox, mut batcher_receiver, mut resolver_receiver, _relay, _reporter, handle) =
-                start_voter_with_floor(
-                    &mut restarted,
-                    &oracle,
-                    &participants,
-                    &schemes_after,
-                    RoundRobin::<Sha256>::default(),
-                    VoterFloorStart {
-                        partition,
-                        epoch,
-                        floor: Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
-                        skip_budget: u64::MAX,
-                        page_cache,
-                        certifier: mocks::application::Certifier::Always,
-                    },
-                )
-                .await;
-            expect_restarted_voter_at_floor(
-                &mut context,
-                &mut batcher_receiver,
-                &mut resolver_receiver,
-                fin_view,
+            let _ = batcher.recv().await;
+        });
+    }
+
+    #[rstest]
+    #[case::per_view(NZU64!(1), &[1], &[20, 21])]
+    #[case::batched(NZU64!(4), &[0], &[5])]
+    #[test_traced("WARN")]
+    fn test_wots_c_listener_prunes_without_signing(
+        #[case] views_per_section: NonZeroU64,
+        #[case] initial: &[u64],
+        #[case] retained: &[u64],
+    ) {
+        deterministic::Runner::timed(Duration::from_secs(20)).start(|context| async move {
+            // The voter has the committee keys but no signing tree.
+            let Fixture {
+                participants,
+                schemes,
+                verifier,
+                ..
+            } = wots_fixture();
+            let partition = format!("voter_test_{}", participants[0]);
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            assert!(verifier.me().is_none());
+            let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
+                &context,
+                &oracle,
+                &participants,
+                &[verifier],
+                RoundRobin::<Sha256>::default(),
+                VoterOptions {
+                    views_per_section,
+                    ..Default::default()
+                },
             )
             .await;
-            assert!(
-                schemes_after[0].next_slot().unwrap() >= 1,
-                "restarted WOTS+C signer must not reuse slot 0 after prune_views"
-            );
 
-            // Let the restarted voter time out and broadcast a live nullify vote, verifying it
-            // signs with slot 1 and syncs the new watermark concurrently into signer metadata.
-            let live_slot = loop {
-                if let Some(batcher::Message::Constructed(Vote::Nullify(nullify))) =
-                    batcher_receiver.recv().await
-                {
-                    break nullify.attestation.signature.get().unwrap().slot;
-                }
+            // Wait through the leader timeout without producing a vote.
+            assert!(matches!(
+                batcher.recv().await.unwrap(),
+                batcher::Message::Update { .. }
+            ));
+            context.sleep(Duration::from_secs(1)).await;
+            assert!(batcher.try_recv().is_err());
+
+            // A peer certificate cannot hold back the listener's floor.
+            advance_to_view(&mut mailbox, &mut batcher, &schemes, 3, View::new(2)).await;
+            assert_eq!(journal_sections(&context, &partition).await, initial);
+            advance_to_view(&mut mailbox, &mut batcher, &schemes, 3, View::new(21)).await;
+            advance_to_view(&mut mailbox, &mut batcher, &schemes, 3, View::new(22)).await;
+            assert_eq!(journal_sections(&context, &partition).await, retained);
+        });
+    }
+
+    #[rstest]
+    #[case::per_view(NZU64!(1))]
+    #[case::batched(NZU64!(2))]
+    #[test_traced("WARN")]
+    fn test_wots_c_crash_during_prefix_prune(#[case] views_per_section: NonZeroU64) {
+        let runner = deterministic::Runner::timed(Duration::from_secs(20));
+        let (_, checkpoint) = runner.start_and_recover(|context| async move {
+            // Put peer finalizations in sections 1 and 2 and our vote in section 3.
+            // Finalizing view 20 moves the activity floor beyond all three.
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = wots_fixture();
+            let partition = format!("voter_test_{}", participants[0]);
+            let others = peers(&schemes, 0);
+            let cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+            let width = views_per_section.get();
+            for view in [width, 2 * width, 3 * width, 20].map(View::new) {
+                let round = Round::new(Epoch::new(333), view);
+                let artifact = if view == View::new(3 * width) {
+                    Artifact::Nullify(Nullify::sign::<Sha256Digest>(&schemes[0], round).unwrap())
+                } else {
+                    let proposal = Proposal::new(
+                        round,
+                        view.previous().unwrap(),
+                        Sha256::hash(&[&view.get().to_be_bytes()]),
+                    );
+                    Artifact::Finalization(build_finalization(&others, &proposal, 3).1)
+                };
+                seed_voter_journal_artifacts(
+                    context.child("seed").with_attribute("view", view),
+                    partition.clone(),
+                    cache.clone(),
+                    &schemes[0],
+                    view,
+                    views_per_section,
+                    vec![artifact],
+                )
+                .await;
+            }
+
+            // Interrupt pruning after the first removal, with the second still pending.
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let faulted = MutationFaultContext {
+                inner: context.child("pruning"),
+                faults: Default::default(),
             };
-            assert_eq!(live_slot, 1, "live vote after restart must use slot 1");
-            handle.abort();
-            let _ = handle.await;
-
-            let metadata = Metadata::<_, U64, u64>::init(
-                context.child("verify_signer_metadata_after_live_vote"),
-                MConfig {
-                    partition: signer_partition,
-                    codec_config: (),
+            faulted.faults.park_after(1);
+            let _voter = setup_voter(
+                &faulted,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions {
+                    views_per_section,
+                    ..Default::default()
                 },
             )
-            .await
-            .expect("unable to open signer metadata");
+            .await;
+            while !faulted.faults.parked() {
+                reschedule().await;
+            }
             assert_eq!(
-                metadata.get(&U64::new(0)),
-                Some(&1),
-                "live vote sync must advance persisted signer metadata to slot 1"
+                journal_sections(&context, &partition).await,
+                [2, 3, 20 / width]
             );
+        });
+
+        // A fresh signer must resume after slot 0 even if the interrupted prune is retried.
+        deterministic::Runner::from(checkpoint).start(|context| async move {
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = wots_fixture();
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let (_mailbox, mut batcher, _resolver, _, _) = setup_voter(
+                &context,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions {
+                    views_per_section,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let Vote::Nullify(vote) = next_wots_vote(&mut batcher).await else {
+                panic!("expected a timeout vote after the crash");
+            };
+            assert_eq!(vote.view(), View::new(21));
+            assert_eq!(vote.attestation.signature.get().unwrap().slot, 1);
         });
     }
 
@@ -15236,6 +15357,7 @@ mod tests {
                         partition: partition.clone(),
                         epoch,
                         floor: Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
+                        views_per_section: VIEWS_PER_SECTION,
                         skip_budget: u64::MAX,
                         page_cache,
                         certifier: mocks::application::Certifier::Always,

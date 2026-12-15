@@ -208,21 +208,18 @@ where
 
     /// Partition prefix for the consensus engine.
     ///
-    /// Must be unique per epoch and bound to a single signing key, since journal
-    /// artifacts from another epoch or signer are not valid state for this engine.
-    /// New journals are stored in `{partition}-journal`, while existing unsuffixed
-    /// `{partition}` journals continue in place. Writing to `{partition}-journal` is
-    /// one-way: rolling back to an older binary that reads bare `{partition}` will not
-    /// see `{partition}-journal`, and populating both panics on startup. Stateful
-    /// signing schemes also store their monotonic slot watermark in
-    /// `{partition}-metadata`.
+    /// Use a separate partition for each epoch and signer. A listener needs its own
+    /// partition so it cannot prune another node's signing history.
     ///
-    /// Both `{partition}-journal` and `{partition}-metadata` are reserved and must
-    /// not be used by any other store. New prefixes must be at most 247 bytes
-    /// (246 bytes for stateful schemes) to fit the 255-byte storage limit. Each
-    /// stateful epoch signing tree must map 1:1 to one engine partition, and a
-    /// partition written by a stateful signer must only be reopened with that same
-    /// signer with `{partition}-metadata` kept intact for the key's lifetime.
+    /// New journals use `{partition}-journal`. The prefix must fit the 255-byte
+    /// storage limit with the suffix (247 bytes maximum). Existing unsuffixed
+    /// journals continue in place. Older binaries that read only `{partition}`
+    /// cannot see a suffixed journal. Startup panics if both contain data.
+    ///
+    /// Each stateful signing tree needs exclusive use of one journal for its entire
+    /// lifetime. Keep it intact and reopen it only with that signer. If
+    /// `{partition}-metadata` contains blobs, the journal alone may lack the highest
+    /// spent slot. Startup refuses that tree. Use a fresh tree and partition.
     pub partition: String,
 
     /// Maximum number of messages held in the ready queue of each mailbox inside the
@@ -268,8 +265,9 @@ where
     pub timeout_retry: NonZeroDuration,
 
     /// Number of views behind the finalized tip to track for recent activity.
-    /// The [journal](crate::simplex#persistence) retains the whole section containing
-    /// the oldest active view.
+    /// The [journal](crate::simplex#persistence) keeps the section containing the oldest
+    /// active view and all later sections. For a stateful signer, pruning also stops
+    /// before the section containing its highest spent slot, even if that section is older.
     pub view_retention: ViewDelta,
 
     /// Policy governing whether `nullify(v)` may be broadcast before the normal round deadlines.

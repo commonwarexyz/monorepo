@@ -35,14 +35,10 @@ use commonware_runtime::{
         traces::TracedExt as _,
     },
 };
-use commonware_storage::{
-    journal::segmented::variable::{Config as JConfig, Journal},
-    metadata::{Config as MConfig, Metadata},
-};
+use commonware_storage::journal::segmented::variable::{Config as JConfig, Journal};
 use commonware_utils::{
     channel::oneshot,
     futures::{AbortablePool, rebind},
-    sequence::U64,
 };
 use core::{
     future::{Future, pending},
@@ -55,9 +51,6 @@ use std::{
     task::{self, Poll},
 };
 use tracing::{Instrument as _, Span, debug, info, info_span, trace, warn};
-
-/// Metadata key storing the highest locally signed slot for stateful signing schemes.
-const SIGNER_SLOT_KEY: U64 = U64::new(0);
 
 /// Maximum partition name length accepted by [Storage].
 const MAX_PARTITION_NAME_LEN: usize = 255;
@@ -209,10 +202,8 @@ pub struct Actor<
     page_cache: CacheRef,
     journal: Option<Journal<E, Artifact<S, D>>>,
     dirty_view: Option<View>,
-    // Monotonic slot watermark for stateful signing schemes, persisted in a dedicated
-    // metadata partition so journal pruning never drops slot recovery state.
-    signer_metadata: Option<Metadata<E, U64, u64>>,
-    dirty_signer_slot: bool,
+    // Highest local signing slot and the view of the vote that spent it.
+    last_signed: Option<(u64, View)>,
 
     mailbox_receiver: mailbox::Receiver<Message<S, D>>,
 
@@ -301,8 +292,7 @@ impl<
                 page_cache: cfg.page_cache,
                 journal: None,
                 dirty_view: None,
-                signer_metadata: None,
-                dirty_signer_slot: false,
+                last_signed: None,
 
                 mailbox_receiver,
 
@@ -336,7 +326,7 @@ impl<
         view.get() / self.views_per_section
     }
 
-    /// Drops inactive views and the journal sections entirely below the activity floor.
+    /// Drops inactive views, preserving the highest local signing slot for recovery.
     async fn prune_views(mut self) -> Self {
         for view in self.state.prune() {
             debug!(
@@ -346,17 +336,27 @@ impl<
             );
         }
 
-        // The floor can cross a section boundary without evicting a round if
-        // the voter skipped the last view of that section.
-        let min_active = self.state.min_active();
-        let section = self.journal_section(min_active);
+        // A quorum can advance without us. Keep the vote that proves which slot
+        // we spent last, even when its view is no longer active.
+        let mut min = self.state.min_active();
+        if let Some((_, view)) = self.last_signed {
+            min = min.min(view);
+        }
+
+        // A skipped view or a newly synced vote can release a section even
+        // when no in-memory round was evicted.
+        let section = self.journal_section(min);
         if let Some(oldest) = self.journal.as_ref().and_then(Journal::oldest_section)
             && oldest < section
         {
+            assert!(
+                self.dirty_view.is_none(),
+                "cannot prune before journal sync"
+            );
             let span = info_span!(
                 "simplex.voter.journal.prune",
                 epoch = self.state.epoch().traced(),
-                min = min_active.traced()
+                min = min.traced()
             );
             rebind(&mut self.journal, |journal| {
                 journal.prune(section).instrument(span)
@@ -367,21 +367,20 @@ impl<
         self
     }
 
-    /// Advances the stateful signer watermark for `artifact` and marks metadata dirty on increase.
+    /// A late vote can spend a higher slot in an earlier view. Recover the
+    /// highest slot regardless of the order in which the journal yields votes.
     ///
-    /// Returns immediately for stateless schemes (where `signer_metadata` is `None`) so replay
-    /// never decodes lazy signatures unnecessarily.
-    fn record_recovered_slot(&mut self, artifact: &Artifact<S, D>) {
-        let Some(metadata) = &mut self.signer_metadata else {
-            return;
-        };
+    /// ```text
+    /// signing order     nullify(2)    finalize(1)
+    /// slot                   0             1
+    /// per-view scan        second        first
+    /// same-section scan    first         second
+    /// ```
+    fn record_signed_slot(&mut self, artifact: &Artifact<S, D>) {
         if let Some(slot) = self.state.recover_artifact(artifact)
-            && metadata
-                .get(&SIGNER_SLOT_KEY)
-                .is_none_or(|&prev| slot > prev)
+            && self.last_signed.is_none_or(|(highest, _)| slot > highest)
         {
-            metadata.put(SIGNER_SLOT_KEY, slot);
-            self.dirty_signer_slot = true;
+            self.last_signed = Some((slot, artifact.view()));
         }
     }
 
@@ -395,7 +394,7 @@ impl<
     /// replay do not re-journal the artifacts they restore.
     async fn append_journal(mut self, artifact: Artifact<S, D>) -> Self {
         if self.journal.is_some() {
-            self.record_recovered_slot(&artifact);
+            self.record_signed_slot(&artifact);
             let view = artifact.view();
             let section = self.journal_section(view);
             rebind(&mut self.journal, |journal| {
@@ -414,50 +413,29 @@ impl<
         self
     }
 
-    /// Syncs the journal section and signer metadata written by this iteration, if any.
+    /// Syncs the journal section written by this iteration, if any.
     ///
     /// Called after construction and before publication so every appended artifact
-    /// and stateful signer watermark is durable by the end of the iteration. Journal
-    /// and signer metadata syncs run concurrently. Proposal builds may start before
+    /// is durable by the end of the iteration. Proposal builds may start before
     /// this sync, but the voter consumes their responses and dispatches child
     /// certification only in the next iteration, so a durable child certification
     /// implies its parent anchor is durable. A single sync coalesces all appends.
     async fn sync_journal(mut self) -> Self {
-        let pending = self
-            .dirty_view
-            .take()
-            .map(|view| (view, self.journal_section(view)));
-        let dirty_signer = core::mem::take(&mut self.dirty_signer_slot);
-        if pending.is_none() && !dirty_signer {
+        let Some(view) = self.dirty_view else {
             return self;
-        }
-
-        let epoch = self.state.epoch();
-        let journal = &mut self.journal;
-        let signer_metadata = &mut self.signer_metadata;
-        let journal_fut = async move {
-            let Some((view, section)) = pending else {
-                return;
-            };
-            let span = info_span!(
-                "simplex.voter.journal.sync",
-                epoch = epoch.traced(),
-                view = view.traced()
-            );
-            rebind(journal, |journal| journal.sync(section).instrument(span))
-                .await
-                .expect("unable to sync journal");
         };
-        let metadata_fut = async move {
-            if !dirty_signer {
-                return;
-            }
-            let span = info_span!("simplex.voter.metadata.sync", epoch = epoch.traced());
-            rebind(signer_metadata, |metadata| metadata.sync().instrument(span))
-                .await
-                .expect("unable to sync signer metadata");
-        };
-        futures::join!(journal_fut, metadata_fut);
+        let span = info_span!(
+            "simplex.voter.journal.sync",
+            epoch = self.state.epoch().traced(),
+            view = view.traced()
+        );
+        let section = self.journal_section(view);
+        rebind(&mut self.journal, |journal| {
+            journal.sync(section).instrument(span)
+        })
+        .await
+        .expect("unable to sync journal");
+        self.dirty_view = None;
         self
     }
 
@@ -1081,8 +1059,8 @@ impl<
         staged: Staged<S, D>,
     ) {
         assert!(
-            self.dirty_view.is_none() && !self.dirty_signer_slot,
-            "journal and signer metadata must be synced before broadcast"
+            self.dirty_view.is_none(),
+            "journal must be synced before broadcast"
         );
 
         if let Some((certified, notarization)) = staged.certification {
@@ -1224,9 +1202,19 @@ impl<
         let mut vote_sender = WrappedSender::new(vote_sender);
         let mut certificate_sender = WrappedSender::new(certificate_sender);
 
+        // A tree with a separate slot watermark may have no surviving vote for that slot.
+        let journal_ctx = self.context.child("journal");
+        if self.state.is_stateful_signer() {
+            let metadata = format!("{}-metadata", self.partition);
+            assert!(
+                metadata.len() > MAX_PARTITION_NAME_LEN
+                    || scan_partition(&journal_ctx, &metadata).await.is_empty(),
+                "signer metadata found in {metadata}, use a fresh signing tree and partition"
+            );
+        }
+
         // Open the journal (at `{partition}-journal`, or legacy `{partition}` if populated).
         // Replayed artifacts become in-memory state, so journal pages don't need OS page caching.
-        let journal_ctx = self.context.child("journal");
         let journal_partition = select_journal_partition(&journal_ctx, &self.partition).await;
         let mut replay = Journal::<_, Artifact<S, D>>::init(
             journal_ctx,
@@ -1243,26 +1231,7 @@ impl<
         .await
         .expect("unable to open journal");
 
-        // Open the companion metadata store for stateful signing schemes and restore any
-        // persisted slot watermark before replaying the journal.
-        if self.state.is_stateful_signer() {
-            let metadata = Metadata::<_, U64, u64>::init(
-                self.context.child("metadata"),
-                MConfig {
-                    partition: format!("{}-metadata", self.partition),
-                    codec_config: (),
-                },
-            )
-            .await
-            .expect("unable to open signer metadata");
-            if let Some(&slot) = metadata.get(&SIGNER_SLOT_KEY) {
-                self.state.recover_slot(slot);
-            }
-            self.signer_metadata = Some(metadata);
-        }
-
-        // Add initial view from the configured floor. Replay skips all
-        // artifacts at or below the floor's view.
+        // The floor limits consensus replay. Slot recovery scans every local vote.
         let floor = self.floor.take().expect("floor not initialized");
         let replay_floor = floor.view();
 
@@ -1319,10 +1288,8 @@ impl<
                     self.views_per_section
                 );
 
-                // Stateful one-time signature schemes must observe every journaled local vote
-                // (including entries at or below the floor) so any slot synced to the journal
-                // before a crash updates signer metadata before pruning can run.
-                self.record_recovered_slot(&artifact);
+                // A vote below the consensus replay floor may hold our highest signing slot.
+                self.record_signed_slot(&artifact);
 
                 // A journaled finalization at or above the floor already anchors later restarts
                 // there, so the configured floor need not be journaled.
@@ -1352,14 +1319,12 @@ impl<
         // Every recovered certificate has been forwarded, so the resolver can
         // start background repair above the recovered floor.
         resolver.replayed();
-        if floor_finalization.is_some() || self.dirty_signer_slot {
+        if let Some(finalization) = floor_finalization {
             self = async {
-                if let Some(finalization) = floor_finalization {
-                    self = self
-                        .append_journal(Artifact::Finalization(finalization))
-                        .await;
-                }
-                self.sync_journal().await
+                self.append_journal(Artifact::Finalization(finalization))
+                    .await
+                    .sync_journal()
+                    .await
             }
             .instrument(start_span)
             .await;
