@@ -397,13 +397,22 @@ impl Shutdown {
         ))
     }
 
-    pub(crate) fn close(&self) {
+    /// Close a running signal without dispatching multi-host observer callbacks.
+    /// A published stop owns its notifications, even during a reentrant crash.
+    pub(crate) fn interrupt(&self) -> bool {
         let signaler = match &mut *self.stopper.lock() {
             Stopper::Running { signaler, .. } => signaler.take(),
-            Stopper::Stopped { .. } => return,
+            Stopper::Stopped { .. } => return false,
         };
         drop(signaler);
-        self.notify();
+        true
+    }
+
+    /// Finish shutdown after releasing the host's tasks and storage owners.
+    pub(crate) fn close(&self) {
+        if self.interrupt() {
+            self.notify();
+        }
     }
 
     fn notify(&self) {

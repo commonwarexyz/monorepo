@@ -17,7 +17,7 @@ use futures::{
 use rand::RngExt as _;
 use std::{
     any::Any,
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     future::poll_fn,
     io::Error as IoError,
     sync::{
@@ -342,12 +342,6 @@ struct PendingSync {
     completion: Shared<Handle<()>>,
 }
 
-impl PendingSync {
-    fn completed_successfully(&self) -> bool {
-        matches!(self.completion.clone().now_or_never(), Some(Ok(())))
-    }
-}
-
 /// Retention choices belong to the issued write and are shared by fragments created by later
 /// durability barriers.
 struct PendingWriteRetention {
@@ -381,23 +375,23 @@ type PendingMutations<B> = Arc<Mutex<Vec<PendingMutation<B>>>>;
 /// Evidence detached from the fault model. Callers release namespace locks and the mutation guard
 /// before dropping it.
 pub(crate) struct Retired<B> {
-    _mutations: Vec<PendingMutation<B>>,
-    _accepted: Vec<Accepted>,
+    mutations: Vec<PendingMutation<B>>,
+    accepted: Vec<Accepted>,
 }
 
 impl<B> Default for Retired<B> {
     fn default() -> Self {
         Self {
-            _mutations: Vec::new(),
-            _accepted: Vec::new(),
+            mutations: Vec::new(),
+            accepted: Vec::new(),
         }
     }
 }
 
 impl<B> Retired<B> {
     fn extend(&mut self, mut other: Self) {
-        self._mutations.append(&mut other._mutations);
-        self._accepted.append(&mut other._accepted);
+        self.mutations.append(&mut other.mutations);
+        self.accepted.append(&mut other.accepted);
     }
 }
 
@@ -513,8 +507,8 @@ fn clear_pending<B>(
         })
         .collect();
     Retired {
-        _mutations: retired,
-        _accepted: Vec::new(),
+        mutations: retired,
+        accepted: Vec::new(),
     }
 }
 
@@ -545,12 +539,11 @@ fn resolve_pending_sync<B>(
 }
 
 impl Oracle {
-    /// Check for revocation under the settings lock. A later edit through an
-    /// old handle cannot change a fault decision still owed by admitted work.
     fn policy<T>(&self, read: impl FnOnce(&Config) -> T) -> T {
-        let live = self.config.read();
-        let frozen = self.revoked.as_deref().and_then(Revocation::settings);
-        read(frozen.unwrap_or(&live))
+        match &self.revoked {
+            Some(revoked) => revoked.with_settings(&self.config, read),
+            None => read(&self.config.read()),
+        }
     }
 
     /// Memory operations settle earlier mutations and sample faults in one transaction.
@@ -797,7 +790,7 @@ impl<S: crate::Storage> Storage<S> {
     ) -> Result<(), Error> {
         super::validate_names(partition, name)?;
         retired
-            ._accepted
+            .accepted
             .extend(settle(&mut self.accepted.lock(), &self.ctx, None));
         if self.ctx.should_fail(Op::Remove) {
             return Err(injected_io_error().into());
@@ -859,46 +852,23 @@ impl Storage<crate::storage::memory::Storage> {
         } else {
             Retired::default()
         };
-        retired._accepted = settled;
+        retired.accepted = settled;
         retired
     }
 
-    /// Detaches and closes every unapplied accepted mutation with [Error::Closed], returning
-    /// their owned work and buffers so the caller drops them after revocation is visible.
-    #[must_use]
-    pub(crate) fn detach_accepted(&self) -> Retired<memory::Blob> {
+    /// Settle memory in application order. Keep every byte owner alive until replay
+    /// finishes so a destructor cannot interrupt the remaining writes.
+    pub(crate) fn crash(&self) -> Result<Retired<memory::Blob>, Error> {
+        // Close unapplied work before any caller can observe the saved image.
         let accepted = std::mem::take(&mut *self.accepted.lock());
         for entry in &accepted {
             let _ = entry.result.set(Err(Error::Closed));
         }
-        Retired {
-            _accepted: accepted,
-            ..Retired::default()
-        }
-    }
 
-    /// Replay selected crash outcomes in application order. Mutations that have not taken effect
-    /// are discarded, as if the crash came first.
-    pub(crate) fn crash(&self) -> Result<(), Error> {
-        drop(self.detach_accepted());
-        let pending = std::mem::take(&mut *self.pending.lock());
-        let mut synced = HashSet::new();
-        let mut replay = Vec::with_capacity(pending.len());
-        for mutation in pending.into_iter().rev() {
-            match mutation {
-                PendingMutation::Sync { sync } => {
-                    if sync.completed_successfully() {
-                        synced.insert(Arc::as_ptr(&sync.generation));
-                    }
-                }
-                mutation => {
-                    if !synced.contains(&Arc::as_ptr(mutation.generation())) {
-                        replay.push(mutation);
-                    }
-                }
-            }
-        }
-        for mutation in replay.into_iter().rev() {
+        // Memory sync retires its writes at admission. Only asynchronous backends
+        // can leave a sync marker in the queue.
+        let mutations = std::mem::take(&mut *self.pending.lock());
+        for mutation in &mutations {
             match mutation {
                 PendingMutation::Write {
                     blob,
@@ -914,20 +884,23 @@ impl Storage<crate::storage::memory::Storage> {
                     let selection_end = selection_offset
                         .checked_add(bufs.remaining())
                         .expect("a pending-write fragment stays within its selection");
-                    let mut retained = selected[selection_offset..selection_end].iter().copied();
-                    blob.retain_crash_write(offset, bufs, || {
+                    let mut retained = selected[*selection_offset..selection_end].iter().copied();
+                    blob.retain_crash_write(*offset, bufs, || {
                         retained
                             .next()
                             .expect("the retention policy covers every submitted byte")
                     })?;
                 }
                 PendingMutation::Resize { blob, len, .. } => {
-                    blob.retain_crash_resize(len)?;
+                    blob.retain_crash_resize(*len)?;
                 }
-                PendingMutation::Sync { .. } => unreachable!("sync markers are not replayed"),
+                PendingMutation::Sync { .. } => unreachable!("memory sync completes at admission"),
             }
         }
-        Ok(())
+        Ok(Retired {
+            mutations,
+            accepted,
+        })
     }
 }
 
@@ -1514,9 +1487,9 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
     }
 
     async fn start_sync(&self) -> Handle<()> {
-        // A host's memory sync completes in one poll. Retire its evidence in the
-        // same transaction so a crash cannot race observation of the handle.
-        if self.ctx.revoked.is_some() {
+        // Memory sync completes in one poll. Retire its evidence in the same
+        // transaction so a crash cannot race observation of the handle.
+        if self.memory_blob().is_some() {
             return Handle::ready(self.sync().await);
         }
 
@@ -1568,6 +1541,7 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
     use rstest::rstest;
     use std::{
+        collections::HashSet,
         future::Future,
         pin::Pin,
         sync::atomic::AtomicBool,
@@ -1850,7 +1824,7 @@ mod tests {
                         (PartialWriteMode::Prefix, probability!(1.0))
                     );
                     blob.inner
-                        .retain_crash_write(offset, bufs, || true)
+                        .retain_crash_write(offset, &bufs, || true)
                         .unwrap();
                 }
                 PendingMutation::Sync { .. } => {}
@@ -1938,7 +1912,7 @@ mod tests {
                     (PartialWriteMode::Prefix, probability!(1.0))
                 );
                 blob.inner
-                    .retain_crash_write(offset, bufs, || true)
+                    .retain_crash_write(offset, &bufs, || true)
                     .unwrap();
             }
             let (durable, len) = h.inner.open("partition", b"late-record").await.unwrap();
@@ -2296,12 +2270,15 @@ mod tests {
                 };
                 sync.clone()
             };
-            assert!(!cut.completed_successfully());
+            assert!(cut.completion.clone().now_or_never().is_none());
 
             // Once the backing sync completes, the retained cut covers the write.
             release.notify_one();
             completed.notified().await;
-            assert!(cut.completed_successfully());
+            assert!(matches!(
+                cut.completion.clone().now_or_never(),
+                Some(Ok(()))
+            ));
             assert_eq!(pending.lock().len(), 2);
         });
     }

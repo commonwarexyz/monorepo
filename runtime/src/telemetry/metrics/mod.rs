@@ -515,6 +515,7 @@ impl Drop for RegistryGuard {
         let Some(registry) = self.registry.upgrade() else {
             return;
         };
+
         // A metric destructor may release another registration in this registry.
         let retired = registry.lock().release_registration(self.id);
         drop(retired);
@@ -619,7 +620,7 @@ type SampleEncoder = dyn Fn(&mut String) -> Result<(), std::fmt::Error> + Send +
 struct PendingMetricEntry {
     family_name: String,
     attributes: MetricAttributes,
-    encode_samples: Box<SampleEncoder>,
+    encode_samples: Arc<SampleEncoder>,
     metric_any: Arc<dyn Any + Send + Sync>,
 }
 
@@ -645,7 +646,7 @@ fn create_sample_encoder<M>(
     name: String,
     labels: MetricAttributes,
     metric: Arc<M>,
-) -> Box<SampleEncoder>
+) -> Arc<SampleEncoder>
 where
     M: Metric,
 {
@@ -655,7 +656,7 @@ where
     let mut registry = registry::Registry::with_labels(labels.into_iter());
     registry.register(name, "", SharedMetric(metric));
 
-    Box::new(move |samples| {
+    Arc::new(move |samples| {
         let mut encoded = String::new();
         encode(&mut encoded, &registry).expect("encoding temporary metric registry failed");
         for line in encoded.lines() {
@@ -687,7 +688,7 @@ fn normalize_help(help: String) -> String {
 struct MetricEntry {
     family_name: String,
     attributes: MetricAttributes,
-    encode_samples: Box<SampleEncoder>,
+    encode_samples: Arc<SampleEncoder>,
     metric_any: Arc<dyn Any + Send + Sync>,
     claims: usize,
     family_index: usize,
@@ -697,7 +698,7 @@ struct MetricEntry {
 struct MetricFamily {
     help: String,
     metric_type: MetricType,
-    descriptor: String,
+    descriptor: Arc<str>,
     metric_ids: Vec<usize>,
 }
 
@@ -804,7 +805,38 @@ impl Registry {
     }
 
     pub fn encode(&self) -> String {
-        self.inner.lock().encode()
+        // Take a snapshot of the registered families and their sample order. An encoder can release another metric
+        // while it runs, including by canceling the task that owns its handle.
+        let (families, encoders) = {
+            let inner = self.inner.lock();
+            let mut families = Vec::with_capacity(inner.families.len());
+            let mut encoders = Vec::with_capacity(inner.keys.len());
+            for family in inner.families.values() {
+                let start = encoders.len();
+                for &id in &family.metric_ids {
+                    encoders.push(inner.metric_ref(id).encode_samples.clone());
+                }
+                families.push((family.descriptor.clone(), start..encoders.len()));
+            }
+            (families, encoders)
+        };
+
+        // Suppress the descriptor for families with no samples, as prometheus-client does.
+        let mut output = String::new();
+        let mut samples = String::new();
+        for (descriptor, range) in families {
+            samples.clear();
+            for encode in &encoders[range] {
+                encode(&mut samples).expect("encoding live metric samples failed");
+            }
+            if !samples.is_empty() {
+                output.push_str(&descriptor);
+                output.push_str(&samples);
+            }
+        }
+
+        encode_eof(&mut output).expect("encoding EOF failed");
+        output
     }
 }
 
@@ -892,7 +924,7 @@ impl RegistryInner {
                 entry.insert(MetricFamily {
                     help,
                     metric_type,
-                    descriptor,
+                    descriptor: descriptor.into(),
                     metric_ids: Vec::new(),
                 })
             }
@@ -963,29 +995,6 @@ impl RegistryInner {
         }
         self.free_metric_ids.push(id);
         Some(metric_any)
-    }
-
-    pub fn encode(&self) -> String {
-        let mut output = String::new();
-        let mut samples = String::new();
-        for family in self.families.values() {
-            samples.clear();
-            for metric_id in &family.metric_ids {
-                let metric = self.metric_ref(*metric_id);
-                (metric.encode_samples)(&mut samples).expect("encoding live metric samples failed");
-            }
-            // Suppress the HELP/TYPE descriptor when the family produced no
-            // samples (e.g. a `Family<S, M>` with no child entries). Matches
-            // upstream prometheus-client's empty-metric filtering.
-            if samples.is_empty() {
-                continue;
-            }
-            output.push_str(&family.descriptor);
-            output.push_str(&samples);
-        }
-
-        encode_eof(&mut output).expect("encoding EOF failed");
-        output
     }
 }
 
@@ -1371,15 +1380,24 @@ latency_bucket{node=\"b\",le=\"+Inf\"} 1
     }
 
     #[test]
-    fn test_metric_destructors_run_outside_the_registry_lock() {
+    fn test_metric_callbacks_run_outside_the_registry_lock() {
         #[derive(Debug)]
         struct Probe {
             registry: Weak<Mutex<RegistryInner>>,
             unlocked: mpsc::Sender<bool>,
         }
 
+        impl Probe {
+            fn check_registry(&self) {
+                let registry = self.registry.upgrade().unwrap();
+                let unlocked = registry.try_lock().is_some();
+                self.unlocked.send(unlocked).unwrap();
+            }
+        }
+
         impl EncodeMetric for Probe {
             fn encode(&self, encoder: MetricEncoder<'_>) -> std::fmt::Result {
+                self.check_registry();
                 raw::Counter::<u64>::default().encode(encoder)
             }
 
@@ -1390,13 +1408,11 @@ latency_bucket{node=\"b\",le=\"+Inf\"} 1
 
         impl Drop for Probe {
             fn drop(&mut self) {
-                let registry = self.registry.upgrade().unwrap();
-                let unlocked = registry.try_lock().is_some();
-                self.unlocked.send(unlocked).unwrap();
+                self.check_registry();
             }
         }
 
-        // A metric destructor may release another registration in the same registry.
+        // A callback can crash a host and release a task's registration in this registry.
         let registry = Registry::new();
         let (tx, rx) = mpsc::channel();
         let register = || {
@@ -1407,14 +1423,18 @@ latency_bucket{node=\"b\",le=\"+Inf\"} 1
             registry.register("probe".into(), "Probe".into(), Vec::new(), Arc::new(metric))
         };
 
-        // Discard the duplicate input, then remove the shared metric on the last release.
+        // Each callback must be able to take the lock, including the encoder.
         let first = register();
         let second = register();
-        let duplicate = rx.try_recv();
+        assert_eq!(rx.try_recv(), Ok(true));
+        registry.encode();
+        assert_eq!(rx.try_recv(), Ok(true));
+
+        // Only the last claim releases the shared metric.
         drop(first);
         assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
         drop(second);
-        assert_eq!([duplicate, rx.try_recv()], [Ok(true), Ok(true)]);
+        assert_eq!(rx.try_recv(), Ok(true));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //!
 //! # Hosts
 //!
-//! [Runner::start_multi] runs a controller without an address. Create each participant
+//! [Runner::simulate] runs a controller without an address. Create each participant
 //! with [World::host] and give the application its [Host::context]. A crash revokes that
 //! incarnation's handles. [Host::restart] returns a fresh context with its durable state.
 //!
@@ -448,19 +448,64 @@ struct HostCheckpoint {
 /// Publishing the last fault settings revokes every handle in one step.
 /// An operation admitted before a crash can still need those settings.
 #[derive(Default)]
-pub(crate) struct Revocation(OnceLock<FaultConfig>);
+pub(crate) struct Revocation {
+    frozen: OnceLock<FaultConfig>,
+    /// Keep revocation from racing a reader about to wait on a live writer.
+    freeze: Mutex<()>,
+}
 
 impl Revocation {
     pub(crate) fn is_set(&self) -> bool {
-        self.0.get().is_some()
+        self.settings().is_some()
     }
 
-    pub(crate) fn set(&self, settings: &FaultConfig) {
-        self.0.get_or_init(|| settings.clone());
+    /// Only the caller that freezes the settings may save the host image.
+    pub(crate) fn claim<T>(
+        &self,
+        config: &RwLock<FaultConfig>,
+        acquire: impl FnOnce() -> T,
+    ) -> Option<T> {
+        // A writer can hold the retired settings until teardown cancels another
+        // host's tasks. A losing crash must skip that read.
+        let _freeze = self.freeze.lock();
+        if self.is_set() {
+            return None;
+        }
+
+        // Keep both guards through publication. A worker also keeps the task
+        // lock until it detaches this host's tasks.
+        #[cfg(test)]
+        tests::before_lock();
+        let settings = config.read();
+        let guard = acquire();
+        self.frozen
+            .set(settings.clone())
+            .expect("only the first crash publishes fault settings");
+        Some(guard)
     }
 
-    pub(crate) fn settings(&self) -> Option<&FaultConfig> {
-        self.0.get()
+    /// An admitted operation can still need a policy after revocation.
+    pub(crate) fn with_settings<T>(
+        &self,
+        config: &RwLock<FaultConfig>,
+        read: impl FnOnce(&FaultConfig) -> T,
+    ) -> T {
+        // Check for a frozen copy while holding the live settings steady.
+        if let Some(live) = config.try_read() {
+            return read(self.settings().unwrap_or(&live));
+        }
+
+        // A writer can hold retired settings until this operation finishes.
+        // Check and wait under the same lock that a crash uses to freeze them.
+        let _freeze = self.freeze.lock();
+        match self.settings() {
+            Some(frozen) => read(frozen),
+            None => read(&config.read()),
+        }
+    }
+
+    fn settings(&self) -> Option<&FaultConfig> {
+        self.frozen.get()
     }
 }
 
@@ -540,28 +585,23 @@ impl HostState {
         !self.revoked.is_set()
     }
 
-    /// Hold the read lock until every observer can see the frozen settings.
-    fn revoke(&self) {
-        let settings = self.storage.inner().inner().config();
-        self.revoked.set(&settings.read());
+    fn fault_config(&self) -> Arc<RwLock<FaultConfig>> {
+        self.storage.inner().inner().config()
     }
 
-    /// An admitted open or removal can still drive pending mutations. Let it
-    /// finish before taking the queue away from the revoked incarnation.
-    fn detach_storage(&self) -> Retired<MemBlob> {
+    /// Wait for admitted namespace operations, then settle all writes before
+    /// releasing any owners that could reenter the runtime.
+    fn settle_storage(&self) -> Retired<MemBlob> {
         self.opens.drain();
-        self.storage.inner().inner().detach_accepted()
-    }
-
-    /// Replay crash outcomes before publishing the saved host and closing its signals.
-    fn finish_crash(&self, executor: &Executor) {
-        // Replay may release byte owners that hold shutdown subscriptions or a controller.
         self.storage
             .inner()
             .inner()
             .crash()
-            .expect("retaining successful unsynced writes at crash should succeed");
+            .expect("retaining successful unsynced writes at crash should succeed")
+    }
 
+    /// Publish the saved image before waking observers that may restart the host.
+    fn finish_crash(&self, executor: &Executor) {
         // A controller can update DNS on either side of this transfer.
         {
             let mut hosts = executor.hosts.lock();
@@ -577,7 +617,7 @@ impl HostState {
             hosts.insert(self.ip, HostSlot::Crashed(checkpoint));
         }
 
-        // A shutdown waiter can inspect the saved host or restart it during a live run.
+        // Single-host signals wake directly, after all task and storage owners are gone.
         self.shutdown.close();
     }
 }
@@ -593,6 +633,8 @@ enum HostSlot {
 pub struct Executor {
     /// A single application owns the executor through the last cleanup callback.
     single: bool,
+    /// Only this thread polls tasks. A crash on another thread may wait for a poll to finish.
+    poller: std::thread::ThreadId,
     cycle: Duration,
     deadline: Option<SystemTime>,
     iterations: Arc<raw::Counter>,
@@ -610,17 +652,23 @@ pub struct Executor {
 }
 
 impl Executor {
+    /// Teardown closes admission before collecting the live hosts to freeze.
+    fn hosts_for_admission(&self) -> MutexGuard<'_, BTreeMap<IpAddr, HostSlot>> {
+        let hosts = self.hosts.lock();
+        if self.retiring.load(Ordering::Acquire) {
+            drop(hosts);
+            panic!("runtime is retiring");
+        }
+        hosts
+    }
+
     /// Activate a saved host once, or create a fresh incarnation at a new address.
     fn activate(&self, ip: IpAddr) -> Arc<HostState> {
-        let mut hosts = self.hosts.lock();
-        assert!(
-            !self.retiring.load(Ordering::Acquire),
-            "runtime is retiring"
-        );
-        assert!(
-            matches!(hosts.get(&ip), None | Some(HostSlot::Dormant(_))),
-            "host IP {ip} already registered"
-        );
+        let mut hosts = self.hosts_for_admission();
+        if !matches!(hosts.get(&ip), None | Some(HostSlot::Dormant(_))) {
+            drop(hosts);
+            panic!("host IP {ip} already registered");
+        }
         let cp = hosts.remove(&ip).map(|slot| {
             let HostSlot::Dormant(cp) = slot else {
                 unreachable!()
@@ -630,6 +678,28 @@ impl Executor {
         let state = HostState::new(self, ip, cp);
         hosts.insert(ip, HostSlot::Running(state.clone()));
         state
+    }
+
+    /// Publish a task only if both the runtime and its optional owner still admit work.
+    fn register_task(&self, label: Label, host: Option<Arc<HostState>>, mode: Mode) {
+        let id = self.tasks.increment();
+        let task = Arc::new(Task {
+            id,
+            label,
+            host,
+            mode,
+        });
+
+        // The factory can outlive a host crash or the single-host task sweep.
+        // Check under the table lock and release it before dropping a rejected future.
+        let mut running = self.tasks.running.lock();
+        if self.retiring.load(Ordering::Acquire)
+            || task.host.as_ref().is_some_and(|owner| !owner.is_alive())
+        {
+            return;
+        }
+        running.insert(id, task);
+        self.tasks.ready.lock().push(id);
     }
 
     /// Advance simulated time by [Config::cycle].
@@ -842,7 +912,7 @@ impl Runner {
     ///
     /// # Panics
     ///
-    /// Panics on a checkpoint with hosts other than loopback. Use [Self::start_multi_and_recover]
+    /// Panics on a checkpoint with hosts other than loopback. Use [Self::simulate_and_recover]
     /// to restore those hosts.
     pub fn start_and_recover<F, Fut>(self, f: F) -> (Fut::Output, Checkpoint)
     where
@@ -853,7 +923,7 @@ impl Runner {
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         assert!(
             self.checkpoint.hosts.keys().all(|addr| *addr == ip),
-            "use start_multi to recover a multi-host checkpoint"
+            "use simulate to recover a multi-host checkpoint"
         );
         let (executor, panicked) = self.into_executor(true);
         let host = executor.activate(ip);
@@ -875,7 +945,7 @@ impl Runner {
     /// use commonware_runtime::{Clock, deterministic::Runner};
     /// use std::{net::Ipv4Addr, time::Duration};
     ///
-    /// Runner::seeded(42).start_multi(|world| async move {
+    /// Runner::seeded(42).simulate(|world| async move {
     ///     let node = world.host(Ipv4Addr::LOCALHOST.into());
     ///     node.crash();
     ///     world.sleep(Duration::from_secs(1)).await;
@@ -883,17 +953,17 @@ impl Runner {
     ///     assert_eq!(context.ip(), Ipv4Addr::LOCALHOST);
     /// });
     /// ```
-    pub fn start_multi<F, Fut>(self, f: F) -> Fut::Output
+    pub fn simulate<F, Fut>(self, f: F) -> Fut::Output
     where
         F: FnOnce(World) -> Fut,
         Fut: Future,
     {
-        self.start_multi_and_recover(f).0
+        self.simulate_and_recover(f).0
     }
 
-    /// Like [Self::start_multi], with a checkpoint of every host and the network configuration.
+    /// Like [Self::simulate], with a checkpoint of every host and the network configuration.
     /// On recovery, [World::host] activates each saved host on demand.
-    pub fn start_multi_and_recover<F, Fut>(self, f: F) -> (Fut::Output, Checkpoint)
+    pub fn simulate_and_recover<F, Fut>(self, f: F) -> (Fut::Output, Checkpoint)
     where
         F: FnOnce(World) -> Fut,
         Fut: Future,
@@ -921,6 +991,7 @@ impl Runner {
             .collect();
         let executor = Executor {
             single,
+            poller: std::thread::current().id(),
             cycle: cp.cycle,
             deadline: cp.deadline,
             iterations: Arc::new(raw::Counter::default()),
@@ -1003,11 +1074,15 @@ impl Runner {
                         }
                     }
                     Mode::Work(future) => {
-                        // A crash can cancel a selected task before its poll starts.
+                        // A worker can revoke the selected host before cancellation reaches
+                        // this future. Only a poll already in progress may finish.
+                        #[cfg(test)]
+                        tests::before_lock();
                         let mut fut_opt = future.lock();
-                        let Some(fut) = fut_opt.as_mut() else {
+                        if task.host.as_ref().is_some_and(|host| !host.is_alive()) {
                             continue;
-                        };
+                        }
+                        let fut = fut_opt.as_mut().expect("a live task must have a future");
 
                         // Poll the task
                         if fut.as_mut().poll(&mut cx).is_ready() {
@@ -1050,7 +1125,7 @@ impl Runner {
         let mut root = None;
         let result = catch_unwind(AssertUnwindSafe(|| {
             let future = root.insert(Box::pin(panicked.interrupt(create())));
-            Tasks::register_root(&executor.tasks, host);
+            executor.register_task(Label::root(), host, Mode::Root);
 
             // A diagnostic panic hook can read the clock, inspect the fabric or wake a task.
             Self::drive(&executor, future.as_mut()).unwrap_or_else(|reason| panic!("{reason}"))
@@ -1060,7 +1135,7 @@ impl Runner {
         // every host so one destructor cannot alter another host's checkpoint.
         //
         //   single   cancel tasks -> revoke -> replay storage -> save audit
-        //   multi    revoke -> cancel tasks -> replay storage -> save audit
+        //   multi    revoke -> replay storage -> cancel tasks -> save audit
         executor.retiring.store(true, Ordering::Release);
         let cancel = || {
             let alarms = take(&mut *executor.sleeping.lock());
@@ -1070,23 +1145,25 @@ impl Runner {
         };
 
         let freeze = || {
-            // Revoke all incarnations before closing pending storage operations.
-            let running: Vec<_> = executor
+            // A worker editing fault settings can consult the host table. Release
+            // the table before reading settings. Retirement prevents new activations.
+            let mut running: Vec<_> = executor
                 .hosts
                 .lock()
                 .values()
-                .filter_map(|slot| {
-                    let HostSlot::Running(state) = slot else {
-                        return None;
-                    };
-                    state.revoke();
-                    Some(state.clone())
+                .filter_map(|slot| match slot {
+                    HostSlot::Running(state) => Some(state.clone()),
+                    _ => None,
                 })
                 .collect();
+
+            // Revoke every live host before settling any of them. A worker that
+            // already claimed an incarnation owns its tasks and its image.
+            running.retain(|state| state.revoked.claim(&state.fault_config(), || ()).is_some());
             let frozen: Vec<_> = running
                 .into_iter()
                 .map(|state| {
-                    let work = state.detach_storage();
+                    let work = state.settle_storage();
                     (state, work)
                 })
                 .collect();
@@ -1247,47 +1324,6 @@ impl Tasks {
         old
     }
 
-    /// Register the orchestration task under its optional single-host owner.
-    fn register_root(arc_self: &Arc<Self>, host: Option<Arc<HostState>>) {
-        let id = arc_self.increment();
-        let task = Arc::new(Task {
-            id,
-            label: Label::root(),
-            host,
-            mode: Mode::Root,
-        });
-        arc_self.register(id, task);
-    }
-
-    /// Register a non-root task to be executed.
-    fn register_work(
-        arc_self: &Arc<Self>,
-        label: Label,
-        host: Arc<HostState>,
-        future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
-    ) {
-        let id = arc_self.increment();
-        let task = Arc::new(Task {
-            id,
-            label,
-            host: Some(host),
-            mode: Mode::Work(Mutex::new(Some(future))),
-        });
-        arc_self.register(id, task);
-    }
-
-    /// Register a new task to be executed.
-    fn register(&self, id: u128, task: Arc<Task>) {
-        // A task factory can crash its own target. Check under the lock used by the
-        // crash sweep so a late registration cannot escape cancellation.
-        let mut running = self.running.lock();
-        if task.host.as_ref().is_some_and(|owner| !owner.is_alive()) {
-            return;
-        }
-        running.insert(id, task);
-        self.ready.lock().push(id);
-    }
-
     /// Drain all ready tasks.
     fn drain(&self) -> Vec<u128> {
         let mut queue = self.ready.lock();
@@ -1300,10 +1336,7 @@ impl Tasks {
         self.ready.lock().len()
     }
 
-    /// Lookup a task.
-    ///
-    /// We must return cloned here because we cannot hold the running lock while polling a task (will
-    /// deadlock if [Self::register_work] is called).
+    /// Clone before polling so the task can register more work without holding the table lock.
     fn get(&self, id: u128) -> Option<Arc<Task>> {
         let running = self.running.lock();
         running.get(&id).cloned()
@@ -1324,9 +1357,15 @@ impl Tasks {
         })
     }
 
-    /// Remove and return every running task owned by `host`.
-    fn remove_host(&self, host: &Arc<HostState>) -> Vec<Arc<Task>> {
-        let mut running = self.running.lock();
+    /// Claim the incarnation and its tasks together. Otherwise the teardown
+    /// sweep could take the tasks before the crash that owes their cancellation.
+    fn revoke_host(&self, host: &Arc<HostState>) -> Option<Vec<Arc<Task>>> {
+        // Acquire application settings before the task lock. Their owner can spawn.
+        let mut running = host
+            .revoked
+            .claim(&host.fault_config(), || self.running.lock())?;
+
+        // A racing registration must be in the sweep or observe the revocation.
         let removed = running
             .extract_if(.., |_, task| {
                 task.host
@@ -1338,13 +1377,12 @@ impl Tasks {
 
         // Remove wakeups queued before the host was revoked.
         self.ready.lock().retain(|id| running.contains_key(id));
-        removed
+        Some(removed)
     }
 
     /// Cancel every task with the task table unlocked.
     fn clear(&self) {
         let tasks = take(&mut *self.running.lock());
-        self.ready.lock().clear();
         for task in tasks.into_values() {
             task.cancel();
         }
@@ -1458,14 +1496,17 @@ impl Host {
     pub fn context(&self) -> Context {
         let state = {
             let executor = self.executor();
-            let hosts = executor.hosts.lock();
+            let hosts = executor.hosts_for_admission();
             match &hosts[&self.ip] {
-                HostSlot::Running(state) if state.is_alive() => state.clone(),
-                HostSlot::Running(_) => panic!("host {} is currently crashing", self.ip),
-                HostSlot::Crashed(_) => panic!("host {} is crashed, call restart() first", self.ip),
+                HostSlot::Running(state) => state.clone(),
+                HostSlot::Crashed(_) => {
+                    drop(hosts);
+                    panic!("host {} is crashed, call restart() first", self.ip);
+                }
                 HostSlot::Dormant(_) => unreachable!("a host handle requires activation"),
             }
         };
+        assert!(state.is_alive(), "host {} is currently crashing", self.ip);
         Context {
             name: String::new(),
             attributes: Vec::new(),
@@ -1480,7 +1521,8 @@ impl Host {
     ///
     /// Aborts all tasks owned by the host, closes all of its listeners and active network
     /// connections, and settles its storage per its configured [`FaultConfig`]. Calling
-    /// `crash` on an already-crashed host is a no-op.
+    /// `crash` on a crashing or already-crashed host is a no-op. A caller on another
+    /// thread waits for any active poll on this host to finish.
     ///
     /// # Panics
     ///
@@ -1505,28 +1547,35 @@ impl Host {
 
         // Reject self-crash before revocation. A caught panic must leave the host live.
         assert!(
-            !executor.tasks.polling_host(&state),
+            std::thread::current().id() != executor.poller || !executor.tasks.polling_host(&state),
             "cannot crash host from within its own task"
         );
 
-        // A destructor that calls crash again must already see a revoked host.
-        state.revoke();
+        // A racing crash or teardown may have claimed this incarnation since lookup.
+        let Some(tasks) = executor.tasks.revoke_host(&state) else {
+            return;
+        };
         executor.auditor.event(b"host_crash", |hasher| {
             hasher.update(self.ip.to_string().as_bytes());
         });
 
-        // Close pending operations before callbacks can poll retained handles.
-        let detached = state.detach_storage();
-        executor.fabric.revoke_host(self.ip);
-        drop(detached);
+        // A listener retrying a revoked accept must see shutdown in its active
+        // poll, before cancellation can take the future lock.
+        state.shutdown.interrupt();
+        let retired = state.settle_storage();
+        let cleanup = catch_unwind(AssertUnwindSafe(|| {
+            executor.fabric.revoke_host(self.ip);
+            for task in tasks {
+                task.cancel();
+            }
+            drop(retired);
+        }));
 
-        // Cancel the host's tasks after detaching them from the executor.
-        for task in executor.tasks.remove_host(&state) {
-            task.cancel();
-        }
-
-        // Publish the durable state before waking shutdown observers.
+        // A caught destructor panic must still leave a recoverable image.
         state.finish_crash(&executor);
+        if let Err(payload) = cleanup {
+            resume_unwind(payload);
+        }
     }
 
     /// Restarts this host from its durable storage snapshot, crashing it first if running.
@@ -1539,19 +1588,16 @@ impl Host {
     /// Panics from a task on this host, during its crash or during runtime teardown.
     pub fn restart(&self) -> Context {
         let executor = self.executor();
-        assert!(
-            !executor.retiring.load(Ordering::Acquire),
-            "cannot restart host {} during runtime teardown",
-            self.ip
-        );
 
         // A crash runs user destructors, so release the host table before entering it.
         self.crash();
-        let mut hosts = executor.hosts.lock();
+        let mut hosts = executor.hosts_for_admission();
         match &hosts[&self.ip] {
             HostSlot::Running(state) if !state.is_alive() => {
+                drop(hosts);
                 panic!("cannot restart host {} while it is crashing", self.ip)
             }
+
             // A woken shutdown waiter may already have restarted this host.
             HostSlot::Running(_) => {}
             HostSlot::Dormant(_) => unreachable!("a host handle requires activation"),
@@ -1602,11 +1648,11 @@ impl Host {
     /// Updates stop when the whole run begins teardown.
     pub fn resolver_register(&self, host: impl Into<String>, addrs: Option<Vec<IpAddr>>) {
         let executor = self.executor();
+        let host = host.into();
+        let mut hosts = executor.hosts.lock();
         if executor.retiring.load(Ordering::Acquire) {
             return;
         }
-        let host = host.into();
-        let mut hosts = executor.hosts.lock();
         match hosts.get_mut(&self.ip) {
             Some(HostSlot::Running(state)) => {
                 update_dns(&state.auditor, &mut state.dns.lock(), host, addrs);
@@ -1699,9 +1745,10 @@ impl Context {
     /// Changes to the returned [`FaultConfig`] take effect immediately for
     /// subsequent storage operations. This allows dynamically enabling or
     /// disabling fault injection during a test. Release write guards before
-    /// storage operations or host crashes, which read these settings.
+    /// storage operations or host crashes. A crash freezes the settings for any
+    /// fault decisions that admitted operations still need to make.
     pub fn storage_fault_config(&self) -> Arc<RwLock<FaultConfig>> {
-        self.host.storage.inner().inner().config()
+        self.host.fault_config()
     }
 
     // The controller can edit a revoked host's table until it moves into the
@@ -1772,7 +1819,7 @@ impl crate::Spawner for Context {
             executor.panicker.clone(),
             Arc::clone(&parent),
         );
-        Tasks::register_work(&executor.tasks, label, host, Box::pin(f));
+        executor.register_task(label, Some(host), Mode::Work(Mutex::new(Some(Box::pin(f)))));
 
         handle
     }
@@ -2277,7 +2324,11 @@ mod tests {
     use futures::StreamExt;
     #[cfg(not(feature = "external"))]
     use futures::stream::StreamExt as _;
-    use futures::{FutureExt as _, future::pending, stream::FuturesUnordered};
+    use futures::{
+        FutureExt as _,
+        future::{pending, ready},
+        stream::FuturesUnordered,
+    };
     use std::{
         cell::Cell,
         collections::HashSet,
@@ -2859,7 +2910,7 @@ mod tests {
 
     #[test]
     fn test_sleep_expires_during_waker_replacement() {
-        Runner::default().start_multi(|world| async move {
+        Runner::default().simulate(|world| async move {
             // Arm the alarm under the first task's waker.
             let mut sleep = world.sleep(Duration::from_millis(1)).boxed();
             assert!(futures::poll!(&mut sleep).is_pending());
@@ -4283,13 +4334,13 @@ mod tests {
         let peer = IpAddr::from([10, 0, 0, 1]);
 
         // A fresh world has no implicit host, even after checkpointing.
-        let ((), empty) = Runner::default().start_multi_and_recover(|world| async move {
+        let ((), empty) = Runner::default().simulate_and_recover(|world| async move {
             assert!(world.hosts().is_empty());
         });
         assert!(empty.hosts().is_empty());
 
         // Stop every participant while the controller advances time and changes topology.
-        let ((), saved) = Runner::from(empty).start_multi_and_recover(|world| async move {
+        let ((), saved) = Runner::from(empty).simulate_and_recover(|world| async move {
             let a = world.host(local);
             let b = world.host(peer);
             let ctx = a.context();
@@ -4317,7 +4368,7 @@ mod tests {
         assert_eq!(saved.hosts(), vec![peer, local]);
 
         // Activate loopback first after recovery and crash it again.
-        Runner::from(saved).start_multi(|world| async move {
+        Runner::from(saved).simulate(|world| async move {
             let a = world.host(local);
             assert_eq!(a.logical_blob("state", b"key").unwrap(), b"saved");
             a.crash();
@@ -4457,7 +4508,7 @@ mod tests {
 
     #[test]
     fn test_multihead_crash_excludes_queued_open() {
-        Runner::default().start_multi(|world| async move {
+        Runner::default().simulate(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let first = host.context();
             let second = host.context();
@@ -4510,27 +4561,42 @@ mod tests {
 
         // A worker can pass the open handle's check and pause just before
         // the fault layer receives its request. Keep that inner handle.
-        let (blob, checkpoint) = Runner::new(config).start_multi_and_recover(|world| async move {
-            let host = world.host(Ipv4Addr::LOCALHOST.into());
-            let ctx = host.context();
-            let (blob, _) = ctx
-                .host
-                .storage
-                .inner()
-                .inner()
-                .open("p", b"key")
-                .await
-                .unwrap();
-            host.crash();
-            blob
+        let ((blob, settings), checkpoint) =
+            Runner::new(config).simulate_and_recover(|world| async move {
+                let host = world.host(Ipv4Addr::LOCALHOST.into());
+                let ctx = host.context();
+                let (blob, _) = ctx
+                    .host
+                    .storage
+                    .inner()
+                    .inner()
+                    .open("p", b"key")
+                    .await
+                    .unwrap();
+                let settings = ctx.storage_fault_config();
+                host.crash();
+                (blob, settings)
+            });
+
+        // The worker must finish even if a writer keeps the retired settings
+        // locked until it sees the result. Release the writer on failure too.
+        let retired = settings.write();
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = blob.resize(1).now_or_never();
+            send.send(()).unwrap();
+            result
         });
+        let finished = receive.recv_timeout(Duration::from_secs(5));
+        drop(retired);
+        let result = worker.join().unwrap();
 
         // Neither admission nor reordering may consume the recovered RNG.
-        let result = blob.resize(1).now_or_never();
-        Runner::from(checkpoint).start_multi(|mut world| async move {
+        Runner::from(checkpoint).simulate(|mut world| async move {
             assert_eq!(world.next_u64(), 0);
         });
         assert!(matches!(result, Some(Err(Error::Closed))));
+        finished.expect("resize waited for retired fault settings");
     }
 
     #[test]
@@ -4555,7 +4621,7 @@ mod tests {
 
         // The span can revoke the blob before the fault model accepts the resize.
         let runner = Runner::new(Config::default().with_rng(ScriptedRng::new([0, 17])));
-        let (_, checkpoint) = runner.start_multi_and_recover(|world| async move {
+        let (_, checkpoint) = runner.simulate_and_recover(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let (blob, _) = host.context().open("partition", b"key").await.unwrap();
             let subscriber =
@@ -4566,7 +4632,7 @@ mod tests {
         });
 
         // A deferred resize on the dead host would have consumed the first draw.
-        Runner::from(checkpoint).start_multi(|mut world| async move {
+        Runner::from(checkpoint).simulate(|mut world| async move {
             assert_eq!(world.next_u64(), 0);
         });
     }
@@ -4585,7 +4651,7 @@ mod tests {
             mode: PartialWriteMode::Prefix,
         });
         let runner = Runner::new(Config::default().with_storage_fault_config(faults));
-        let (sync, saved) = runner.start_multi(|world| async move {
+        let (sync, saved) = runner.simulate(|world| async move {
             // Only the first write leaves evidence eligible for crash replay.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let ctx = host.context();
@@ -4611,29 +4677,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_multihead_shutdown_after_crash_without_budget() {
-        Runner::default().start_multi(|world| async move {
-            // Both observers belong to the same closed incarnation.
-            let host = world.host(Ipv4Addr::LOCALHOST.into());
-            let old = host.context();
-            let issued = old.stopped();
-            host.crash();
-
-            // The enclosing task cannot replenish its budget while the runner is active.
-            exhaust_budget().await;
-            assert!(issued.await.is_err());
-            assert!(old.stopped().await.is_err());
-        });
-    }
-
-    #[tokio::test]
     async fn test_multihead_shutdown_after_publication_without_budget() {
         // Finish notification before the listener has ever been polled.
-        let mut signal = Runner::default().start_multi(|world| async move {
+        let mut signal = Runner::default().simulate(|world| {
             let ctx = world.host(Ipv4Addr::LOCALHOST.into()).context();
             let signal = ctx.stopped();
             assert!(ctx.stop(7, None).now_or_never().is_none());
-            signal
+            ready(signal)
         });
 
         // A pending poll needs another wake even though no further stop can occur.
@@ -4664,7 +4714,7 @@ mod tests {
     #[test]
     fn test_multihead_restart_excludes_queued_draw() {
         let config = Config::default().with_rng(ScriptedRng::new([17, 29, 41]));
-        Runner::new(config).start_multi(|world| async move {
+        Runner::new(config).simulate(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let mut old = host.context();
 
@@ -4717,7 +4767,7 @@ mod tests {
             }
         }
 
-        Runner::default().start_multi(|world| async move {
+        Runner::default().simulate(|world| async move {
             // A listener can repeat the request or crash the host from its wake callback.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let observer = Arc::new(Observer {
@@ -4758,7 +4808,7 @@ mod tests {
 
     #[test]
     fn test_multihead_stop_observer_can_crash_host() {
-        Runner::default().start_multi(|world| async move {
+        Runner::default().simulate(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let ctx = host.context();
             let mut observer = ctx.stopped();
@@ -4788,7 +4838,7 @@ mod tests {
 
     #[test]
     fn test_multihead_last_signal_can_crash_host() {
-        Runner::default().start_multi(|world| async move {
+        Runner::default().simulate(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let last = host.context().stopped();
             let wake = waker(Arc::new(CrashOnWake(host.clone())));
@@ -4816,7 +4866,7 @@ mod tests {
 
     #[test]
     fn test_multihead_iteration_counter_is_read_only() {
-        Runner::default().start_multi(|world| async move {
+        Runner::default().simulate(|world| async move {
             let a = world.host(Ipv4Addr::LOCALHOST.into());
             let b = world.host(IpAddr::from([10, 0, 0, 1]));
             let before = b.context().encode();
@@ -4840,7 +4890,7 @@ mod tests {
     #[cfg(not(feature = "external"))]
     #[test]
     fn test_multihead_crash_ignores_wakes_from_task_destruction() {
-        Runner::default().start_multi(|world| async move {
+        Runner::default().simulate(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let (ready, parked) = oneshot::channel();
 
@@ -4868,7 +4918,7 @@ mod tests {
     fn test_multihead_fault_settings_freeze_at_revocation() {
         let a = IpAddr::from([10, 0, 0, 1]);
         let b = IpAddr::from([10, 0, 0, 2]);
-        let (worker, checkpoint) = Runner::default().start_multi_and_recover(|world| async move {
+        let (worker, checkpoint) = Runner::default().simulate_and_recover(|world| async move {
             // A removal on the first host must fail, leaving the synced file intact.
             let first = world.host(a).context();
             let second = world.host(b).context();
@@ -4911,7 +4961,7 @@ mod tests {
         let result = worker.join().unwrap();
 
         // Neither the admitted removal nor a new open may use the stale edits.
-        Runner::from(checkpoint).start_multi(|world| async move {
+        Runner::from(checkpoint).simulate(|world| async move {
             assert_eq!(
                 world.host(a).logical_blob("p", b"key").as_deref(),
                 Some(b"saved".as_slice())
@@ -4935,7 +4985,7 @@ mod tests {
             }
         }
 
-        Runner::default().start_multi(|world| async move {
+        Runner::default().simulate(|world| async move {
             // Install a controller callback between revocation and DNS transfer.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let stale = host.context();
@@ -4994,7 +5044,7 @@ mod tests {
     fn test_multihead_clock_dispatches_due_socket_wakes(#[case] millis: u64) {
         let timeout = Duration::from_millis(millis);
         let config = Config::default().with_connect_timeout(Some(NZDuration!(timeout)));
-        Runner::new(config).start_multi(|world| async move {
+        Runner::new(config).simulate(|world| async move {
             // Register a dial whose only source of progress is its deadline.
             let a = world.host(Ipv4Addr::LOCALHOST.into()).context();
             let target = IpAddr::from([10, 0, 0, 2]);
@@ -5033,7 +5083,7 @@ mod tests {
     #[case::woken(Duration::ZERO)]
     #[case::scheduled(Duration::from_millis(1))]
     fn test_multihead_idle_jump_respects_worker_send(#[case] latency: Duration) {
-        Runner::timed(Duration::from_millis(10)).start_multi(|world| async move {
+        Runner::timed(Duration::from_millis(10)).simulate(|world| async move {
             // The only scheduled event before the write is the reader's 60 s deadline.
             let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
             let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
@@ -5069,7 +5119,7 @@ mod tests {
 
     #[test]
     fn test_multihead_first_stop_survives_crash() {
-        Runner::default().start_multi(|world| async move {
+        Runner::default().simulate(|world| async move {
             // Publish a value and keep the first subscription alive.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let held = host.context().stopped();
@@ -5111,14 +5161,14 @@ mod tests {
         impl Drop for Queued {
             fn drop(&mut self) {
                 // A worker that checked its context before revocation reaches
-                // the publisher during cancellation, before the sender closes.
+                // the publisher during cancellation, before observers are notified.
                 let host = &self.0.host;
                 assert!(matches!(self.0.stopped().now_or_never(), Some(Err(_))));
                 assert!(host.shutdown.stop(7, &host.revoked).is_none());
             }
         }
 
-        Runner::default().start_multi(|world| async move {
+        Runner::default().simulate(|world| async move {
             // Cancellation drops the captured context before polling the task.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let queued = Queued(host.context());
@@ -5139,7 +5189,7 @@ mod tests {
 
     #[test]
     fn test_multihead_crash_closes_shutdown_waiters() {
-        Runner::default().start_multi(|world| async move {
+        Runner::default().simulate(|world| async move {
             let host = world.host(IpAddr::from([10, 0, 0, 1]));
             let old = host.context();
             let stopped = old.stopped();
@@ -5160,7 +5210,7 @@ mod tests {
 
     #[test]
     fn test_multihead_crash_during_spawn_releases_captures() {
-        Runner::default().start_multi(|world| async move {
+        Runner::default().simulate(|world| async move {
             let target = world.host(IpAddr::from([10, 0, 0, 1]));
             let peer = world.host(IpAddr::from([10, 0, 0, 2])).context();
             let addr = SocketAddr::new(peer.ip(), 8080);
@@ -5192,7 +5242,7 @@ mod tests {
             }
         }
 
-        Runner::default().start_multi(|world| async move {
+        Runner::default().simulate(|world| async move {
             let host = world.host(IpAddr::from([10, 0, 0, 1]));
             let (blob, _) = host.context().open("partition", b"key").await.unwrap();
 
@@ -5215,7 +5265,7 @@ mod tests {
         }
 
         let ip = IpAddr::from([10, 0, 0, 1]);
-        let ((), checkpoint) = Runner::default().start_multi_and_recover(|world| async move {
+        let ((), checkpoint) = Runner::default().simulate_and_recover(|world| async move {
             let host = world.host(ip);
             let config = SetFault(host.context().storage_fault_config());
 
@@ -5231,7 +5281,7 @@ mod tests {
         });
 
         // Recovery uses the configuration in effect at the crash.
-        Runner::from(checkpoint).start_multi(|world| async move {
+        Runner::from(checkpoint).simulate(|world| async move {
             world
                 .host(ip)
                 .context()
@@ -5246,7 +5296,7 @@ mod tests {
     fn test_multihead_crashed_alarm_does_not_advance_a_cycle() {
         let runner =
             Runner::new(Config::default().with_cycle(NZDuration!(Duration::from_millis(1))));
-        runner.start_multi(|world| async move {
+        runner.simulate(|world| async move {
             let host = world.host(IpAddr::from([10, 0, 0, 1]));
             let start = world.current();
             let (ready, registered) = oneshot::channel();
@@ -5264,10 +5314,21 @@ mod tests {
         });
     }
 
-    #[rstest::rstest]
-    #[case::dns(false)]
-    #[case::sleep(true)]
-    fn test_multihead_worker_finishes_during_teardown(#[case] sleep: bool) {
+    /// Drop this at the point where the worker must wait for task cancellation.
+    struct Pause {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl Drop for Pause {
+        fn drop(&mut self) {
+            self.entered.send(()).unwrap();
+            self.release.recv().unwrap();
+        }
+    }
+
+    /// Return once the worker is paused. Canceling the owner's task releases and joins it.
+    fn finish_during_teardown(owner: Context, work: impl FnOnce(Pause) + Send + 'static) {
         struct Finish {
             release: std::sync::mpsc::Sender<()>,
             worker: Option<std::thread::JoinHandle<()>>,
@@ -5280,25 +5341,359 @@ mod tests {
             }
         }
 
+        // Wait for the operation to reach the boundary under test.
+        let (entered, entering) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            work(Pause {
+                entered,
+                release: released,
+            })
+        });
+        entering.recv().unwrap();
+
+        // Finish the worker before the runner checks for escaped handles.
+        let finish = Finish {
+            release,
+            worker: Some(worker),
+        };
+        let _task = owner.spawn(move |_| async move {
+            let _finish = finish;
+            pending::<()>().await;
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::root(false)]
+    #[case::caught_task(true)]
+    fn test_crash_propagates_cleanup_panic(
+        #[case] caught: bool,
+        #[values(false, true)] replay: bool,
+    ) {
+        struct PanicOnDrop;
+
+        impl AsRef<[u8]> for PanicOnDrop {
+            fn as_ref(&self) -> &[u8] {
+                b"first"
+            }
+        }
+
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("host cleanup failed");
+            }
+        }
+
+        // Release the owner during task cancellation or after storage replay.
         let ip = IpAddr::from([10, 0, 0, 1]);
-        let (audit, checkpoint) = Runner::default().start_multi_and_recover(|world| async move {
+        let result = catch_unwind(|| {
+            let runner = Runner::new(Config::default().with_catch_panics(caught));
+            runner.simulate_and_recover(|world| async move {
+                let host = world.host(ip);
+                host.resolver_register("peer", Some(vec![ip]));
+                let guard = PanicOnDrop;
+                if replay {
+                    let ctx = host.context();
+                    *ctx.storage_fault_config().write() =
+                        FaultConfig::in_call_order().write(WriteConfig {
+                            failure_rate: probability!(0.0),
+                            retention_rate: probability!(1.0),
+                            mode: PartialWriteMode::Prefix,
+                        });
+                    let (blob, _) = ctx.open("p", b"key").await.unwrap();
+                    blob.write_at(0, Bytes::from_owner(guard), WriteOptions::default())
+                        .await
+                        .unwrap();
+                    blob.write_at(5, b"last", WriteOptions::default())
+                        .await
+                        .unwrap();
+                } else {
+                    let _task = host.context().spawn(move |_| async move {
+                        let _guard = guard;
+                        pending::<()>().await;
+                    });
+                }
+
+                // A task on another host can observe the panic through its handle.
+                if caught {
+                    let other = world.host(IpAddr::from([10, 0, 0, 2]));
+                    let crash = other.context().spawn(move |_| async move { host.crash() });
+                    assert!(matches!(crash.await, Err(Error::Exited)));
+                } else {
+                    host.crash();
+                }
+            })
+        });
+
+        // A caught task panic permits recovery. A root panic must retain its original payload.
+        if caught {
+            let ((), checkpoint) = result.unwrap();
+            Runner::from(checkpoint).simulate(|world| async move {
+                let saved = world.host(ip);
+                assert_eq!(saved.context().resolve("peer").await.unwrap(), vec![ip]);
+                if replay {
+                    assert_eq!(saved.logical_blob("p", b"key").unwrap(), b"firstlast");
+                }
+            });
+        } else {
+            let Err(payload) = result else {
+                panic!("root should have panicked");
+            };
+            assert_eq!(payload.downcast_ref::<&str>(), Some(&"host cleanup failed"));
+        }
+    }
+
+    #[test]
+    fn test_worker_crash_revokes_selected_task() {
+        Runner::default().simulate(|world| async move {
+            // Cancel the first task before the selected one, in registration order.
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            let (entered, entering) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let pause = Pause {
+                entered,
+                release: released,
+            };
+            let (parked, parking) = oneshot::channel();
+            let _first = host.context().spawn(move |_| async move {
+                let _pause = pause;
+                parked.send(()).unwrap();
+                pending::<()>().await;
+            });
+            parking.await.unwrap();
+
+            // Driver    select second -----------> lock its future -> poll?
+            // Worker             revoke -> drop first --------------------> drop second
+            let second = host.context().spawn(|_| async {});
+            let (send, receive) = oneshot::channel();
+            BEFORE_LOCK.set(Some(Box::new(move || {
+                let worker = std::thread::spawn(move || host.crash());
+                entering.recv().unwrap();
+                send.send(worker).unwrap();
+            })));
+
+            // The selected task must stay unpolled even though its future is still present.
+            let worker = receive.await.unwrap();
+            release.send(()).unwrap();
+            worker.join().unwrap();
+            assert!(matches!(second.await, Err(Error::Closed)));
+        });
+    }
+
+    #[test]
+    fn test_worker_crashes_host_during_poll() {
+        Runner::default().simulate(|world| async move {
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            let (send, receive) = oneshot::channel();
+
+            // Cancellation reaches the earlier task before waiting for the active poll.
+            let (held, canceled) = std::sync::mpsc::channel::<()>();
+            let _first = host.context().spawn(move |_| async move {
+                let _held = held;
+                pending::<()>().await;
+            });
+            let task = host.context().spawn(move |ctx| async move {
+                let stopped = ctx.stopped();
+                let mut listener = ctx.bind(SocketAddr::new(host.ip(), 8080)).await.unwrap();
+                let worker = std::thread::spawn(move || host.crash());
+                assert!(canceled.recv().is_err());
+
+                // A listener that retries accept errors must see shutdown in this poll.
+                let failed = matches!(
+                    listener.accept().now_or_never(),
+                    Some(Err(Error::ReadFailed))
+                );
+                let stopping = matches!(stopped.now_or_never(), Some(Err(_)));
+                send.send((worker, failed, stopping)).unwrap();
+                pending::<()>().await;
+            });
+
+            // Join outside the poll so the worker can finish canceling it.
+            let (worker, failed, stopping) = receive.await.unwrap();
+            worker.join().unwrap();
+            assert!(matches!(task.await, Err(Error::Closed)));
+            assert!(failed);
+            assert!(stopping);
+        });
+    }
+
+    #[test]
+    fn test_teardown_releases_host_table_before_reading_faults() {
+        let (send, receive) = std::sync::mpsc::channel();
+        Runner::default().simulate(|world| async move {
+            // A worker can inspect the host list while editing fault settings.
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            BEFORE_LOCK.set(Some(Box::new(move || {
+                assert!(world.executor().hosts.try_lock().is_some());
+
+                // The host is still live, but teardown has closed admission.
+                let rejected = catch_unwind(AssertUnwindSafe(|| host.context())).is_err();
+                send.send(rejected).unwrap();
+            })));
+        });
+        assert!(receive.try_recv().unwrap());
+    }
+
+    #[test]
+    fn test_teardown_skips_settings_after_worker_crash() {
+        let (finished, crashed) = std::sync::mpsc::channel();
+        Runner::default().simulate(|world| async move {
+            // Teardown collects both hosts before reading the first one's settings.
+            world.host(IpAddr::from([10, 0, 0, 1]));
+            let other = world.host(IpAddr::from([10, 0, 0, 2]));
+            BEFORE_LOCK.set(Some(Box::new(move || {
+                std::thread::spawn(move || other.crash()).join().unwrap();
+                finished.send(()).unwrap();
+
+                // A writer can now hold the retired settings until task cancellation.
+                BEFORE_LOCK.set(Some(Box::new(|| {
+                    panic!("teardown reread retired settings")
+                })));
+            })));
+        });
+
+        // The worker finished the second host, leaving no settings lock to acquire.
+        drop(BEFORE_LOCK.take());
+        crashed.try_recv().unwrap();
+    }
+
+    #[test]
+    fn test_worker_crash_owns_cancellation_during_teardown() {
+        let (observed, closed) = std::sync::mpsc::channel();
+        Runner::default().simulate(|world| async move {
+            // Hold an admitted open so crash waits between revocation and replay.
+            let owner = world.host(IpAddr::from([10, 0, 0, 1])).context();
+            let host = world.host(IpAddr::from([10, 0, 0, 2]));
+            let victim = host.context();
+            let revoked = victim.host.revoked.clone();
+            let opener = host.context();
+            let (send, receive) = std::sync::mpsc::channel::<Handle<()>>();
+            finish_during_teardown(owner, move |pause| {
+                let (entered, entering) = std::sync::mpsc::channel();
+                let (release, released) = std::sync::mpsc::channel();
+                opener.host.opens.pause_namespace(entered, released);
+                let open = std::thread::spawn(move || {
+                    opener.open("p", b"key").now_or_never().unwrap().unwrap();
+                });
+                entering.recv().unwrap();
+                let crash = std::thread::spawn(move || {
+                    let task = receive.recv().unwrap();
+                    host.crash();
+                    observed
+                        .send(matches!(task.now_or_never(), Some(Err(Error::Closed))))
+                        .unwrap();
+                });
+
+                // Teardown cancels the owner's task first. Finish the crash inside that drop.
+                drop(pause);
+                release.send(()).unwrap();
+                open.join().unwrap();
+                crash.join().unwrap();
+            });
+
+            // The worker must revoke the victim before the root returns.
+            send.send(victim.child("victim").spawn(|_| pending::<()>()))
+                .unwrap();
+            while !revoked.is_set() {
+                std::thread::yield_now();
+            }
+            assert!(matches!(victim.stopped().now_or_never(), Some(Err(_))));
+        });
+        assert!(closed.try_recv().unwrap());
+    }
+
+    #[rstest::rstest]
+    #[case::crash(false)]
+    #[case::restart(true)]
+    fn test_worker_crash_overlaps_teardown(#[case] restart: bool) {
+        let ip = IpAddr::from([10, 0, 0, 1]);
+        let ((), checkpoint) = Runner::default().simulate_and_recover(|world| async move {
+            // Both the worker and the runner see this incarnation before its image is saved.
+            let host = world.host(ip);
+            let (blob, _) = host.context().open("p", b"k").await.unwrap();
+            blob.write_at(0, b"saved", WriteOptions::SYNC)
+                .await
+                .unwrap();
+            let other = world.host(IpAddr::from([10, 0, 0, 2]));
+            finish_during_teardown(other.context(), move |pause| {
+                // Canceling this task pauses the crash before it publishes the image.
+                let _task = host.context().spawn(move |_| async move {
+                    let _pause = pause;
+                    pending::<()>().await;
+                });
+
+                // Teardown starts during cancellation and must bar a replacement.
+                if restart {
+                    assert!(catch_unwind(AssertUnwindSafe(|| host.restart())).is_err());
+                } else {
+                    host.crash();
+                }
+            });
+        });
+
+        // Taking a second snapshot would replace the synced blob with an empty image.
+        Runner::from(checkpoint).simulate(|world| async move {
+            assert_eq!(world.host(ip).logical_blob("p", b"k").unwrap(), b"saved");
+        });
+    }
+
+    #[test]
+    fn test_worker_spawn_overlaps_single_host_teardown() {
+        Runner::default().start(|ctx| async move {
+            // The task factory starts before teardown and returns after the task sweep.
+            finish_during_teardown(ctx.child("owner"), move |pause| {
+                let task = ctx.spawn(move |child| {
+                    drop(pause);
+                    async move { drop(child) }
+                });
+                assert!(matches!(task.now_or_never(), Some(Err(Error::Closed))));
+            });
+        });
+    }
+
+    #[test]
+    fn test_worker_dns_conversion_overlaps_teardown() {
+        struct Name(Pause);
+
+        impl From<Name> for String {
+            fn from(name: Name) -> Self {
+                drop(name.0);
+                "late".into()
+            }
+        }
+
+        // Conversion does not admit a write to the host's DNS table.
+        let ip = IpAddr::from([10, 0, 0, 1]);
+        let ((), checkpoint) = Runner::default().simulate_and_recover(|world| async move {
+            let host = world.host(ip);
+            finish_during_teardown(host.context(), move |pause| {
+                host.resolver_register(Name(pause), Some(vec![ip]));
+            });
+        });
+
+        // Only updates admitted before teardown belong to the recovered image.
+        Runner::from(checkpoint).simulate(|world| async move {
+            assert!(world.host(ip).context().resolve("late").await.is_err());
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::dns(false)]
+    #[case::sleep(true)]
+    fn test_multihead_worker_finishes_during_teardown(#[case] sleep: bool) {
+        let ip = IpAddr::from([10, 0, 0, 1]);
+        let (audit, checkpoint) = Runner::default().simulate_and_recover(|world| async move {
             // Pause an admitted DNS write or an alarm about to enter the heap.
             let host = world.host(ip);
             let owner = host.context();
             let context = host.context();
             let alarm = world.sleep(Duration::from_secs(1));
-            let (entered, entering) = std::sync::mpsc::channel();
-            let (release, released) = std::sync::mpsc::channel();
-            let worker = std::thread::spawn(move || {
-                let pause = move || {
-                    entered.send(()).unwrap();
-                    released.recv().unwrap();
-                };
+            finish_during_teardown(owner, move |pause| {
                 if sleep {
                     // Only the alarm could retain this host beyond the worker's lifetime.
                     let wake = waker(Arc::new(CrashOnWake(host)));
                     let mut alarm = Box::pin(alarm);
-                    BEFORE_LOCK.set(Some(Box::new(pause)));
+                    BEFORE_LOCK.set(Some(Box::new(move || drop(pause))));
                     assert!(
                         alarm
                             .as_mut()
@@ -5307,7 +5702,7 @@ mod tests {
                     );
                 } else {
                     let mut dns = context.dns().unwrap();
-                    pause();
+                    drop(pause);
                     update_dns(
                         &context.host.auditor,
                         &mut dns,
@@ -5316,24 +5711,13 @@ mod tests {
                     );
                 }
             });
-            entering.recv().unwrap();
-
-            // Canceling this task lets the worker finish before the runner checks for leaks.
-            let finish = Finish {
-                release,
-                worker: Some(worker),
-            };
-            let _task = owner.spawn(move |_| async move {
-                let _finish = finish;
-                pending::<()>().await;
-            });
             world.auditor()
         });
 
         // The saved DNS table and audit history must include the same admitted update.
         assert_eq!(checkpoint.auditor().state(), audit.state());
         if !sleep {
-            Runner::from(checkpoint).start_multi(|world| async move {
+            Runner::from(checkpoint).simulate(|world| async move {
                 assert_eq!(
                     world.host(ip).context().resolve("peer").await.unwrap(),
                     vec![ip]
@@ -5399,91 +5783,90 @@ mod tests {
     #[test]
     fn test_multihead_isolated_storage_metrics_dns_and_networking() {
         let run = || {
-            let (audit, checkpoint) =
-                Runner::seeded(42).start_multi_and_recover(|context| async move {
-                    let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-                    let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-                    let ip3 = IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 3));
-                    let h1 = context.host(ip1);
-                    let h2 = context.host(ip2);
-                    let h3 = context.host(ip3);
-
-                    let c1 = h1.context();
-                    let c2 = h2.context();
-                    let c3 = h3.context();
-                    assert_eq!(c1.ip(), ip1);
-                    assert_eq!(c2.ip(), ip2);
-                    assert_eq!(c3.ip(), ip3);
-
-                    // Storage is genuinely isolated across hosts for the same partition and blob.
-                    let (b1, _) = c1.open("state", b"key").await.unwrap();
-                    let (b2, _) = c2.open("state", b"key").await.unwrap();
-                    b1.write_at(0, b"host-one", WriteOptions::SYNC)
-                        .await
-                        .unwrap();
-                    b2.write_at(0, b"host-two", WriteOptions::SYNC)
-                        .await
-                        .unwrap();
-                    assert_eq!(
-                        b1.read_at(0, 8, ReadOptions::default())
-                            .await
-                            .unwrap()
-                            .coalesce(),
-                        b"host-one"
-                    );
-                    assert_eq!(
-                        b2.read_at(0, 8, ReadOptions::default())
-                            .await
-                            .unwrap()
-                            .coalesce(),
-                        b"host-two"
-                    );
-                    assert_ne!(h1.storage_audit(), h2.storage_audit());
-                    drop((b1, b2));
-
-                    // Metrics are isolated per host with no collision on identical metric names.
-                    let m1: Counter = c1.register("requests", "help", raw::Counter::default());
-                    let m2: Counter = c2.register("requests", "help", raw::Counter::default());
-                    m1.inc_by(7u64);
-                    m2.inc_by(19u64);
-                    assert!(c1.encode().contains("requests_total 7"));
-                    assert!(!c1.encode().contains("requests_total 19"));
-                    assert!(c2.encode().contains("requests_total 19"));
-                    assert!(!c3.encode().contains("requests_total"));
-                    drop((m1, m2));
-
-                    // DNS tables are isolated per host.
-                    h1.resolver_register("peer.local", Some(vec![ip2]));
-                    h2.resolver_register("peer.local", Some(vec![ip1]));
-                    assert_eq!(c1.resolve("peer.local").await.unwrap(), vec![ip2]);
-                    assert_eq!(c2.resolve("peer.local").await.unwrap(), vec![ip1]);
-                    assert!(c3.resolve("peer.local").await.is_err());
-
-                    // Hosts communicate over IPv4 and IPv6 on the shared fabric, including loopback.
-                    let mut l1 = c1.bind(SocketAddr::new(ip1, 8080)).await.unwrap();
-                    let mut l3 = c3.bind(SocketAddr::new(ip3, 8080)).await.unwrap();
-                    let (mut s2, _) = c2.dial(SocketAddr::new(ip1, 8080)).await.unwrap();
-                    let (peer_addr, _, mut r1) = l1.accept().await.unwrap();
-                    assert_eq!(peer_addr.ip(), ip2);
-                    s2.send(IoBuf::from(b"ping")).await.unwrap();
-                    assert_eq!(r1.recv(4).await.unwrap().coalesce(), b"ping");
-
-                    let local = context.host(IpAddr::V4(Ipv4Addr::LOCALHOST)).context();
-                    let (mut local_sink, _) = local.dial(SocketAddr::new(ip3, 8080)).await.unwrap();
-                    let (local_addr, _, mut r3) = l3.accept().await.unwrap();
-                    assert_eq!(local_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
-                    local_sink.send(IoBuf::from(b"v6")).await.unwrap();
-                    assert_eq!(r3.recv(2).await.unwrap().coalesce(), b"v6");
-
-                    context.auditor().state()
-                });
-
-            // Checkpoint preserves every host's durable storage and DNS across restart.
-            Runner::from(checkpoint).start_multi(|context| async move {
+            let (audit, checkpoint) = Runner::seeded(42).simulate_and_recover(|world| async move {
                 let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
                 let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-                let h1 = context.host(ip1);
-                let h2 = context.host(ip2);
+                let ip3 = IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 3));
+                let h1 = world.host(ip1);
+                let h2 = world.host(ip2);
+                let h3 = world.host(ip3);
+
+                let c1 = h1.context();
+                let c2 = h2.context();
+                let c3 = h3.context();
+                assert_eq!(c1.ip(), ip1);
+                assert_eq!(c2.ip(), ip2);
+                assert_eq!(c3.ip(), ip3);
+
+                // Storage is genuinely isolated across hosts for the same partition and blob.
+                let (b1, _) = c1.open("state", b"key").await.unwrap();
+                let (b2, _) = c2.open("state", b"key").await.unwrap();
+                b1.write_at(0, b"host-one", WriteOptions::SYNC)
+                    .await
+                    .unwrap();
+                b2.write_at(0, b"host-two", WriteOptions::SYNC)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    b1.read_at(0, 8, ReadOptions::default())
+                        .await
+                        .unwrap()
+                        .coalesce(),
+                    b"host-one"
+                );
+                assert_eq!(
+                    b2.read_at(0, 8, ReadOptions::default())
+                        .await
+                        .unwrap()
+                        .coalesce(),
+                    b"host-two"
+                );
+                assert_ne!(h1.storage_audit(), h2.storage_audit());
+                drop((b1, b2));
+
+                // Metrics are isolated per host with no collision on identical metric names.
+                let m1: Counter = c1.register("requests", "help", raw::Counter::default());
+                let m2: Counter = c2.register("requests", "help", raw::Counter::default());
+                m1.inc_by(7u64);
+                m2.inc_by(19u64);
+                assert!(c1.encode().contains("requests_total 7"));
+                assert!(!c1.encode().contains("requests_total 19"));
+                assert!(c2.encode().contains("requests_total 19"));
+                assert!(!c3.encode().contains("requests_total"));
+                drop((m1, m2));
+
+                // DNS tables are isolated per host.
+                h1.resolver_register("peer.local", Some(vec![ip2]));
+                h2.resolver_register("peer.local", Some(vec![ip1]));
+                assert_eq!(c1.resolve("peer.local").await.unwrap(), vec![ip2]);
+                assert_eq!(c2.resolve("peer.local").await.unwrap(), vec![ip1]);
+                assert!(c3.resolve("peer.local").await.is_err());
+
+                // Hosts communicate over IPv4 and IPv6 on the shared fabric, including loopback.
+                let mut l1 = c1.bind(SocketAddr::new(ip1, 8080)).await.unwrap();
+                let mut l3 = c3.bind(SocketAddr::new(ip3, 8080)).await.unwrap();
+                let (mut s2, _) = c2.dial(SocketAddr::new(ip1, 8080)).await.unwrap();
+                let (peer_addr, _, mut r1) = l1.accept().await.unwrap();
+                assert_eq!(peer_addr.ip(), ip2);
+                s2.send(IoBuf::from(b"ping")).await.unwrap();
+                assert_eq!(r1.recv(4).await.unwrap().coalesce(), b"ping");
+
+                let local = world.host(IpAddr::V4(Ipv4Addr::LOCALHOST)).context();
+                let (mut local_sink, _) = local.dial(SocketAddr::new(ip3, 8080)).await.unwrap();
+                let (local_addr, _, mut r3) = l3.accept().await.unwrap();
+                assert_eq!(local_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+                local_sink.send(IoBuf::from(b"v6")).await.unwrap();
+                assert_eq!(r3.recv(2).await.unwrap().coalesce(), b"v6");
+
+                world.auditor().state()
+            });
+
+            // Checkpoint preserves every host's durable storage and DNS across restart.
+            Runner::from(checkpoint).simulate(|world| async move {
+                let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+                let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+                let h1 = world.host(ip1);
+                let h2 = world.host(ip2);
                 let c1 = h1.context();
                 let c2 = h2.context();
                 let (b1, len1) = c1.open("state", b"key").await.unwrap();
@@ -5516,12 +5899,12 @@ mod tests {
 
     #[test]
     fn test_multihead_crash_restart_and_independent_stop() {
-        Runner::seeded(7).start_multi(|context| async move {
+        Runner::seeded(7).simulate(|world| async move {
             let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
             let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-            let h1 = context.host(ip1);
+            let h1 = world.host(ip1);
             *h1.context().storage_fault_config().write() = FaultConfig::in_call_order();
-            let h2 = context.host(ip2);
+            let h2 = world.host(ip2);
             let c1 = h1.context();
             let c2 = h2.context();
 
@@ -5605,10 +5988,10 @@ mod tests {
 
         // 1. Re-entrant crash() from Bytes::from_owner Drop must not overwrite durable snapshot,
         //    and a stale context cannot bind, dial or open storage after restart.
-        Runner::seeded(11).start_multi(|context| async move {
+        Runner::seeded(11).simulate(|world| async move {
             let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 2, 1));
             let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2));
-            let host_a = context.host(ip_a);
+            let host_a = world.host(ip_a);
             *host_a.context().storage_fault_config().write() = FaultConfig {
                 write_rate: Some(WriteConfig {
                     failure_rate: probability!(0.0),
@@ -5617,7 +6000,7 @@ mod tests {
                 }),
                 ..FaultConfig::in_call_order()
             };
-            let host_b = context.host(ip_b);
+            let host_b = world.host(ip_b);
             let old_a = host_a.context();
             let ctx_b = host_b.context();
 
@@ -5688,7 +6071,7 @@ mod tests {
 
         // A scan or a later write can settle a mutation whose buffer owner crashes the host.
         for scan in [false, true] {
-            Runner::seeded(17).start_multi(|world| async move {
+            Runner::seeded(17).simulate(|world| async move {
                 let host = world.host(IpAddr::from([10, 0, 2, 7]));
                 let ctx = host.context();
                 let (blob, _) = ctx.open("p", b"key").await.unwrap();
@@ -5719,9 +6102,9 @@ mod tests {
         }
 
         // 2. A pending reordered write held by the controller terminates with Error::Closed on host crash.
-        Runner::timed(Duration::from_secs(5)).start_multi(|context| async move {
+        Runner::timed(Duration::from_secs(5)).simulate(|world| async move {
             let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 2, 9));
-            let host_a = context.host(ip_a);
+            let host_a = world.host(ip_a);
             *host_a.context().storage_fault_config().write() = FaultConfig {
                 reorder_rate: probability!(0.99),
                 ..Default::default()
@@ -5739,36 +6122,36 @@ mod tests {
     fn test_multihead_audit_scope_and_checkpoint_default_fault_isolation() {
         // Identical operations on distinct hosts produce distinct audit digests.
         let run_on = |use_first: bool| {
-            Runner::seeded(5).start_multi(|context| async move {
+            Runner::seeded(5).simulate(|world| async move {
                 let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 3, 1));
                 let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 3, 2));
-                let a = context.host(ip_a);
-                let b = context.host(ip_b);
+                let a = world.host(ip_a);
+                let b = world.host(ip_b);
                 if use_first {
                     a.resolver_register("peer", Some(vec![ip_a]));
                 } else {
                     b.resolver_register("peer", Some(vec![ip_a]));
                 }
-                context.auditor().state()
+                world.auditor().state()
             })
         };
         assert_ne!(run_on(true), run_on(false));
 
         // Faults on one host leave defaults for other hosts intact across recovery.
-        let (_, checkpoint) = Runner::seeded(5).start_multi_and_recover(|context| async move {
-            context
+        let (_, checkpoint) = Runner::seeded(5).simulate_and_recover(|world| async move {
+            world
                 .host(IpAddr::V4(Ipv4Addr::LOCALHOST))
                 .context()
                 .storage_fault_config()
                 .write()
                 .open_rate = Some(probability!(1.0));
             let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 3, 10));
-            let a = context.host(ip_a);
+            let a = world.host(ip_a);
             a.context().open("p", b"ok").await.unwrap();
         });
-        Runner::from(checkpoint).start_multi(|context| async move {
+        Runner::from(checkpoint).simulate(|world| async move {
             let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 3, 11));
-            let b = context.host(ip_b);
+            let b = world.host(ip_b);
             b.context().open("p", b"ok").await.unwrap();
         });
     }
@@ -5799,15 +6182,15 @@ mod tests {
             }
         }
 
-        Runner::seeded(17).start_multi(|context| async move {
+        Runner::seeded(17).simulate(|world| async move {
             let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 4, 1));
             let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 4, 2));
-            let host_a = context.host(ip_a);
+            let host_a = world.host(ip_a);
             *host_a.context().storage_fault_config().write() = FaultConfig {
                 reorder_rate: probability!(0.99),
                 ..FaultConfig::in_call_order()
             };
-            let host_b = context.host(ip_b);
+            let host_b = world.host(ip_b);
             let ctx_a = host_a.context();
             let ctx_b = host_b.context();
 
@@ -5874,12 +6257,12 @@ mod tests {
                 self.host.crash();
             }
         }
-        Runner::seeded(19).start_multi(|context| async move {
+        Runner::seeded(19).simulate(|world| async move {
             let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 4, 10));
-            let host_a = context.host(ip_a);
+            let host_a = world.host(ip_a);
             let ctx_a = host_a.context();
             let mut listener = ctx_a.bind(SocketAddr::new(ip_a, 9200)).await.unwrap();
-            let (mut sink, _stream) = context
+            let (mut sink, _stream) = world
                 .host(IpAddr::V4(Ipv4Addr::LOCALHOST))
                 .context()
                 .dial(SocketAddr::new(ip_a, 9200))
@@ -5896,12 +6279,12 @@ mod tests {
             assert!(dropped.load(Ordering::SeqCst));
         });
 
-        // 3. Surviving handles after start_multi_and_recover cannot mutate checkpoint.auditor(), and
-        //    fork_storage() resets host fault config and DNS while preserving durable storage.
+        // 3. Stale handles cannot change the checkpoint audit. A storage fork keeps
+        //    durable bytes and resets the fault configuration and DNS.
         let ((stale_sink, stale_blob), checkpoint) =
-            Runner::seeded(23).start_multi_and_recover(|context| async move {
+            Runner::seeded(23).simulate_and_recover(|world| async move {
                 let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 4, 20));
-                let host_a = context.host(ip_a);
+                let host_a = world.host(ip_a);
                 *host_a.context().storage_fault_config().write() = FaultConfig {
                     open_rate: Some(probability!(0.0)),
                     ..FaultConfig::in_call_order()
@@ -5913,7 +6296,7 @@ mod tests {
                     .await
                     .unwrap();
                 let mut l = ctx_a.bind(SocketAddr::new(ip_a, 9300)).await.unwrap();
-                let (sink, _stream) = context
+                let (sink, _stream) = world
                     .host(IpAddr::V4(Ipv4Addr::LOCALHOST))
                     .context()
                     .dial(SocketAddr::new(ip_a, 9300))
@@ -5931,10 +6314,11 @@ mod tests {
             .now_or_never();
         assert_eq!(checkpoint.auditor().state(), digest_before);
 
-        checkpoint.fork_storage().start_multi(|context| async move {
+        checkpoint.fork_storage().simulate(|world| async move {
             let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 4, 20));
-            let host_a = context.host(ip_a);
+            let host_a = world.host(ip_a);
             let ctx_a = host_a.context();
+
             // Fault config was reset to default (open_rate is not 1.0) and DNS was cleared.
             let (blob, len) = ctx_a.open("p", b"k").await.unwrap();
             assert_eq!(len, 5);
@@ -5952,9 +6336,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "cannot crash host from within its own task")]
     fn test_multihead_self_crash_panics_cleanly_without_teardown_double_panic() {
-        Runner::seeded(31).start_multi(|context| async move {
+        Runner::seeded(31).simulate(|world| async move {
             let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 5, 1));
-            let host = context.host(ip);
+            let host = world.host(ip);
             let ctx = host.context();
             let handle = ctx.child("self_crash").spawn(move |_| async move {
                 host.crash();
@@ -5968,7 +6352,7 @@ mod tests {
         let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 5, 10));
         let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 5, 11));
 
-        // 1. A parked deferred SYNC write dropped during start_multi_and_recover must NOT commit.
+        // 1. Teardown must discard a deferred SYNC write that has yet to take effect.
         type DeferredWrite = Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>;
         struct TeardownProbe {
             deferred: Option<DeferredWrite>,
@@ -5984,15 +6368,15 @@ mod tests {
             }
         }
         let closed = Arc::new(AtomicBool::new(false));
-        let (_, cp) = Runner::seeded(37).start_multi_and_recover({
+        let (_, cp) = Runner::seeded(37).simulate_and_recover({
             let closed = closed.clone();
-            move |context| async move {
-                let host_a = context.host(ip_a);
+            move |world| async move {
+                let host_a = world.host(ip_a);
                 *host_a.context().storage_fault_config().write() = FaultConfig {
                     reorder_rate: probability!(0.99),
                     ..FaultConfig::in_call_order()
                 };
-                let host_b = context.host(ip_b);
+                let host_b = world.host(ip_b);
                 let ctx_a = host_a.context();
                 let (blob, _) = ctx_a.open("p", b"sync").await.unwrap();
                 let mut deferred: Pin<Box<dyn Future<Output = Result<(), Error>> + Send>> =
@@ -6018,8 +6402,7 @@ mod tests {
         assert!(closed.load(Ordering::SeqCst));
         assert_eq!(cp.hosts(), vec![ip_a, ip_b]);
 
-        // 2. A cancelled sleep's ArcWake::drop running during start_multi_and_recover teardown
-        //    cannot mutate the network checkpoint or register DNS on a crashed host.
+        // 2. Dropping the last alarm waker cannot change the saved network or DNS.
         struct SleepDropMutator {
             oracle: crate::network::deterministic::Oracle,
             host_a: Host,
@@ -6039,12 +6422,12 @@ mod tests {
             }
         }
         let sleep_drop_ran = Arc::new(AtomicBool::new(false));
-        let (_, cp_alarm) = Runner::seeded(39).start_multi_and_recover({
+        let (_, cp_alarm) = Runner::seeded(39).simulate_and_recover({
             let sleep_drop_ran = sleep_drop_ran.clone();
-            move |context| async move {
-                let host_a = context.host(ip_a);
-                let _host_b = context.host(ip_b);
-                let oracle = context.network();
+            move |world| async move {
+                let host_a = world.host(ip_a);
+                let _host_b = world.host(ip_b);
+                let oracle = world.network();
                 let w = futures::task::waker(Arc::new(SleepDropMutator {
                     oracle,
                     host_a,
@@ -6053,17 +6436,18 @@ mod tests {
                     ran: sleep_drop_ran,
                 }));
                 let mut cx = std::task::Context::from_waker(&w);
-                let mut sleep_fut = Box::pin(context.sleep(Duration::from_secs(60)));
+                let mut sleep_fut = Box::pin(world.sleep(Duration::from_secs(60)));
                 assert!(sleep_fut.as_mut().poll(&mut cx).is_pending());
+
                 // Drop both the sleep future and local waker so the alarm heap owns the last ref.
                 drop(sleep_fut);
                 drop(w);
             }
         });
         assert!(sleep_drop_ran.load(Ordering::SeqCst));
-        Runner::from(cp_alarm).start_multi(|context| async move {
-            let host_a = context.host(ip_a);
-            let host_b = context.host(ip_b);
+        Runner::from(cp_alarm).simulate(|world| async move {
+            let host_a = world.host(ip_a);
+            let host_b = world.host(ip_b);
             let mut lb = host_b
                 .context()
                 .bind(SocketAddr::new(ip_b, 9101))
@@ -6080,17 +6464,17 @@ mod tests {
         });
 
         // 3. Only the owner can bind its address, even before it reactivates.
-        Runner::from(cp).start_multi(|context| async move {
-            assert_eq!(context.hosts(), vec![ip_a, ip_b]);
+        Runner::from(cp).simulate(|world| async move {
+            assert_eq!(world.hosts(), vec![ip_a, ip_b]);
             assert!(matches!(
-                context
+                world
                     .host(ip_b)
                     .context()
                     .bind(SocketAddr::new(ip_a, 9000))
                     .await,
                 Err(Error::BindFailed)
             ));
-            let host_a = context.host(ip_a);
+            let host_a = world.host(ip_a);
             let (blob, len) = host_a.context().open("p", b"sync").await.unwrap();
             assert_eq!(len, 0);
             drop(blob);

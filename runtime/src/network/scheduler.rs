@@ -227,10 +227,10 @@ impl<P: Clone + Ord + Debug, M: Buf> Scheduler<P, M> {
         if active_matches {
             self.active_flows.remove(&key);
 
-            // Stage any waiting follower and rebalance all surviving flows in one pass.
+            // A socket follower carries bytes and shares the canceled transfer's
+            // caps. It cannot finish at the instant it starts.
             let _ = self.stage_next(origin.clone(), recipient.clone());
-            let completed = self.rebalance(now);
-            self.finish(completed, now, &mut Vec::new());
+            self.redistribute(now);
         }
     }
 
@@ -946,6 +946,7 @@ mod tests {
 
         // Cancel the active item and start its waiting follower.
         sched.cancel(t0, &1, &2, 1);
+
         // Disconnecting (1, 3) gives the follower on (1, 2) the full 100 B/s.
         sched.disconnect_where(t0, |o, r| *o == 1 && *r == 3);
         assert_eq!(sched.next_bandwidth_event, Some(t(1000)));

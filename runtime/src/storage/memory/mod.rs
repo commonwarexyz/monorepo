@@ -703,12 +703,11 @@ impl Blob {
     pub(crate) fn retain_crash_write(
         &self,
         offset: u64,
-        mut bufs: IoBufs,
+        bufs: &IoBufs,
         mut keep: impl FnMut() -> bool,
     ) -> Result<(), crate::Error> {
-        // Keep chunk owners alive until after the namespace locks drop, since advancing a
-        // multi-chunk buffer drops emptied chunks whose owners may drop another blob handle.
-        let _keep = bufs.clone();
+        // Borrow every chunk through the namespace transaction. Dropping an owner
+        // can release another blob and reenter the same locks.
         let len = bufs.remaining();
         let end = offset
             .checked_add(self.data_offset)
@@ -727,9 +726,10 @@ impl Blob {
             .and_then(|partition| partition.get_mut(&self.name))
             .expect("a current blob generation has durable content");
 
+        // Merge contiguous runs so each retained range needs only one copy.
         let mut position = 0usize;
-        while bufs.has_remaining() {
-            let chunk = bufs.chunk();
+        for chunk in bufs.iter() {
+            let chunk = chunk.as_ref();
             let chunk_len = chunk.len();
             let mut run_start = None;
 
@@ -756,7 +756,6 @@ impl Blob {
             }
 
             position += chunk_len;
-            bufs.advance(chunk_len);
         }
         Ok(())
     }
@@ -1206,7 +1205,7 @@ mod tests {
             .unwrap();
 
         let mut index = 0usize;
-        blob.retain_crash_write(0, IoBufs::from(&b"12345678"[..]), || {
+        blob.retain_crash_write(0, &IoBufs::from(&b"12345678"[..]), || {
             let keep = index % 2 == 1;
             index += 1;
             keep
@@ -1226,7 +1225,7 @@ mod tests {
         let (sparse, _) = storage.open("partition", b"sparse").await.unwrap();
         let mut index = 0usize;
         sparse
-            .retain_crash_write(4, IoBufs::from(&b"xyz"[..]), || {
+            .retain_crash_write(4, &IoBufs::from(&b"xyz"[..]), || {
                 let keep = index == 1;
                 index += 1;
                 keep
@@ -1251,7 +1250,7 @@ mod tests {
             .await
             .unwrap();
         removed
-            .retain_crash_write(0, IoBufs::from(&b"lost"[..]), || true)
+            .retain_crash_write(0, &IoBufs::from(&b"lost"[..]), || true)
             .unwrap();
         let (replacement, len) = storage.open("partition", b"removed").await.unwrap();
         assert_eq!(len, 4);
