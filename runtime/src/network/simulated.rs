@@ -274,6 +274,31 @@ mod tests {
     }
 
     #[test]
+    fn lost_message_uses_only_sender_bandwidth() {
+        let mut rng = TestRng::new(42);
+        let mut net = Network::new(UNIX_EPOCH);
+
+        // The sender can transmit one byte per second. The receiver has no bandwidth.
+        let link = Link {
+            success_rate: probability!(0.0),
+            ..reliable(Duration::ZERO)
+        };
+        assert!(net.add_link(1, 2, link));
+        net.limit_bandwidth(&1, Some(1), None);
+        net.limit_bandwidth(&2, None, Some(0));
+        net.send(&mut rng, 1, 2, 0, IoBuf::from(b"x"), false);
+
+        // Loss still costs a second of transmission and schedules no arrival.
+        let finish = UNIX_EPOCH + Duration::from_secs(1);
+        assert_eq!(net.next_event(), Some(finish));
+        assert!(matches!(
+            &net.advance(finish).collect::<Vec<_>>()[..],
+            [Event::Sent { tag: 0, .. }]
+        ));
+        assert_eq!(net.next_event(), None);
+    }
+
+    #[test]
     fn disconnect_keeps_due_messages_and_releases_bandwidth() {
         let mut rng = TestRng::new(42);
         let mut net = Network::new(UNIX_EPOCH);
