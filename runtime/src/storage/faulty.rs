@@ -305,7 +305,7 @@ impl Config {
 
     /// The reorder rate, if mutations are deferred at all. Panics on a rate of one, which would
     /// leave every mutation pending forever.
-    fn deferral(&self) -> Option<Probability> {
+    const fn deferral(&self) -> Option<Probability> {
         let rate = self.reorder_rate;
         if rate.is_zero() {
             return None;
