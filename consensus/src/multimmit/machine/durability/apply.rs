@@ -14,6 +14,7 @@ use crate::{
                 Change, DomainEvent, DurableEffect, EffectId, ProducedCarry, ProposalParent,
                 Publication, ReplayError, SignEffect, SignRequest, TransitionReason,
             },
+            da::released,
             job::{Generation, Issued},
             reducer::machine::{Lifecycle, Machine},
         },
@@ -548,10 +549,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     }
 
     /// Releases the local producer artifacts a new certificate for `block` makes obsolete.
+    ///
+    /// DA votes within one pipeline window below `block` stay: they are the record a restored
+    /// vote needs to endorse proposals anchored below the new certificate.
     fn release_obsolete_chain_artifacts(
         &mut self,
         block: BlockRef<H::Digest>,
     ) -> Result<(), ReplayError> {
+        let kept = released(block.height(), self.chain.pipeline_window(block.chain()));
         let obsolete = self
             .durable
             .state
@@ -564,8 +569,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                             && old.header().height() <= block.height()
                     }
                     Artifact::DaVote(vote) => {
-                        vote.header().chain() == block.chain()
-                            && vote.header().height() <= block.height()
+                        vote.header().chain() == block.chain() && vote.header().height() <= kept
                     }
                     Artifact::DaCertificate(old) => old.header().chain() == block.chain(),
                     _ => false,

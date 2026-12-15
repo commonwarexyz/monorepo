@@ -12,7 +12,10 @@ use crate::{
     Epochable, Viewable,
     multimmit::{
         config::{Profile, Role},
-        machine::view::{ViewSlotSnapshot, ViewStance, ViewTransition},
+        machine::{
+            da::released,
+            view::{ViewSlotSnapshot, ViewStance, ViewTransition},
+        },
         scheme::Scheme,
         types::{Artifact, ArtifactKind, BlockRef},
     },
@@ -286,6 +289,7 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
     ) -> Result<(), ReplayError> {
         let resources = profile.resources();
         let chains = profile.codec().chains();
+        let chain_limits = profile.protocol().chain_limits();
         for (id, artifact) in &self.state.local {
             let locally_constructible = match (profile.role(), artifact.as_ref()) {
                 (Role::Validator(_) | Role::Observer, Artifact::DaCertificate(certificate)) => self
@@ -318,6 +322,13 @@ impl<S: Scheme, D: Digest> Snapshot<S, D> {
                         .da_safety_heights
                         .get(vote.header().chain().index())
                         .is_none_or(|height| vote.header().height() > *height))
+                || matches!(artifact.as_ref(), Artifact::DaVote(vote)
+                    if self.state
+                        .certified_tips
+                        .get(vote.header().chain().index())
+                        .zip(chain_limits.get(vote.header().chain()))
+                        .is_none_or(|(tip, limits)| vote.header().height()
+                            <= released(tip.height(), u64::from(limits.pipeline_window()))))
             {
                 return Err(invalid(SnapshotReason::LocalArtifact));
             }

@@ -731,8 +731,10 @@ fn validator_da_safety_state_plateaus_across_restarts() {
             machine.live_snapshot_for_test().da_safety_heights()[1],
             Height::new(height)
         );
-        assert!(machine.inspect().cached_artifacts() <= 4);
-        assert!(machine.live_snapshot_for_test().local_artifacts().len() <= 1);
+        // The certificate and the DA votes one pipeline window below it stay retained.
+        let window = machine.profile().protocol().limits().pipeline_window() as usize;
+        assert!(machine.inspect().cached_artifacts() <= 4 + window);
+        assert!(machine.live_snapshot_for_test().local_artifacts().len() <= 1 + window);
         assert!(machine.live_snapshot_for_test().outbox().len() <= 1);
 
         if height % 10 == 0 {

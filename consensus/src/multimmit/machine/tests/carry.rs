@@ -420,10 +420,10 @@ fn finite_epoch_carry_retains_unsigned_reservations_and_retired_choices_across_c
         "payment chains must never enter the ordinary carry ledger"
     );
     assert!(
-        !cut.local_artifacts()
+        cut.local_artifacts()
             .values()
             .any(|a| matches!(a.as_ref(), Artifact::DaVote(_))),
-        "DA certificate must retire DaVote from local artifacts"
+        "a DA vote one pipeline window below its certificate stays in local artifacts"
     );
 
     // Restoring from checkpoint preserves both retired entries.

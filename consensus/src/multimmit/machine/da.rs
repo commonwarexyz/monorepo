@@ -37,7 +37,9 @@ pub(crate) struct DaChoice<D: Digest> {
 /// Returns the highest height of a chain whose blocks the engine never verifies again once a DA
 /// certificate retires the chain through `retired`.
 ///
-/// Retirement keeps the local DA votes above this height, which a restart verifies again.
+/// Retirement and the durable certificate advance keep the local DA votes above this height, so a
+/// vote can still endorse a proposal anchored at an older certificate. A restart restores them
+/// without verifying their blocks again.
 pub(crate) const fn released(retired: Height, pipeline_window: u64) -> Height {
     Height::new(retired.get().saturating_sub(pipeline_window))
 }
@@ -586,9 +588,8 @@ impl<S: Scheme, D: Digest> DaState<S, D> {
     ) -> Result<(), ChainError> {
         let chain = header.chain().index();
         let state = self.chains.get_mut(chain).ok_or(ChainError::Context)?;
-        if header.height() <= state.data_retired_through {
-            return Ok(());
-        }
+        // A recovered choice at or below the retired floor is one `retire` keeps for endorsing
+        // proposals anchored below it; durable state bounds these to one pipeline window.
         let safe = state.da_safe_through;
         if header.height() > safe {
             if safe.get().checked_add(1) != Some(header.height().get()) {

@@ -8,7 +8,7 @@
 
 use super::{
     capability::{Capabilities, Capability, ChainCommand, ObservedBlock, ValidatorCommand},
-    da::{DaChoice, DaState},
+    da::DaState,
     durability::SignRequest,
     producer::ProducerState,
     signing::{ReservationBook, ReservationError},
@@ -450,8 +450,14 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
                 self.da
                     .chains
                     .iter()
-                    .flat_map(|chain| chain.local_da_votes.values())
-                    .map(DaChoice::header),
+                    // Choices at or below the certified floor only endorse older proposals, so
+                    // their blocks need no verification again.
+                    .flat_map(|chain| {
+                        chain
+                            .local_da_votes
+                            .range((Bound::Excluded(chain.data_retired_through), Bound::Unbounded))
+                    })
+                    .map(|(_, choice)| choice.header()),
             )
             .cloned()
             .collect::<Vec<_>>();

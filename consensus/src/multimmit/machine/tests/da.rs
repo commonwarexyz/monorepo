@@ -116,7 +116,7 @@ fn da_choices_below_a_newer_certificate_still_endorse_proposed_positions() {
 }
 
 #[test]
-fn restart_drops_da_choices_below_a_newer_certificate() {
+fn restart_keeps_da_choices_below_a_newer_certificate() {
     let (mut machine, start) = Harness::validator(0).participants(6).start();
     machine.drain_persisting(start);
     let chain = ChainId::new(1);
@@ -174,15 +174,14 @@ fn restart_drops_da_choices_below_a_newer_certificate() {
     let body = machine.chain.vote_body::<Sha256>(&leader).unwrap();
     assert_eq!(body.positions()[chain.index()], Position::new(1));
 
-    // The retained choice is not durable, so a restart no longer endorses the payload. The
-    // restored machine should still endorse position 1.
+    // The retained choice is durable, so a restart still endorses the payload.
     let checkpoint = machine.checkpoint_cut().expect("transitions are acknowledged");
     let mut restored = TestMachine::restore(machine.profile().clone(), checkpoint).unwrap();
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
     restored.drain_persisting(recovery);
     assert_eq!(restored.certified_height(chain), header.height());
     let body = restored.chain.vote_body::<Sha256>(&leader).unwrap();
-    assert_eq!(body.positions()[chain.index()], Position::new(0));
+    assert_eq!(body.positions()[chain.index()], Position::new(1));
 }
 
 #[test]
