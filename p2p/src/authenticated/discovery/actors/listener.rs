@@ -249,8 +249,14 @@ mod tests {
         time::Duration,
     };
 
-    #[test_traced("DEBUG")]
-    fn blocks_private_ips() {
+    /// Dials the listener from loopback `dials` times, waits for the listener to drop each
+    /// connection, and returns the encoded metrics.
+    fn dial_listener(
+        allow_private_ips: bool,
+        allowed_handshake_rate_per_ip: Quota,
+        allowed_handshake_rate_per_subnet: Quota,
+        dials: usize,
+    ) -> String {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_001);
@@ -266,13 +272,13 @@ mod tests {
                     address,
                     stream: Arc::new(StreamConfig::new(
                         Timeout::new(handshake, NZDuration!(Duration::from_millis(5))),
-                        b"test-private-ips",
+                        b"test-listener",
                         1024,
                     )),
-                    allow_private_ips: false,
+                    allow_private_ips,
                     max_concurrent_handshakes: NZU32!(8),
-                    allowed_handshake_rate_per_ip: Quota::per_hour(NZU32!(100)),
-                    allowed_handshake_rate_per_subnet: Quota::per_hour(NZU32!(100)),
+                    allowed_handshake_rate_per_ip,
+                    allowed_handshake_rate_per_subnet,
                 },
             );
 
@@ -326,17 +332,47 @@ mod tests {
             let _ = stream.recv(1).await;
             drop((sink, stream));
 
-            // Check metrics - should be blocked because it's a private IP
+            // Connect again
+            for _ in 1..dials {
+                let (sink, mut stream) = context.dial(address).await.expect("dial");
+                let _ = stream.recv(1).await;
+                drop((sink, stream));
+            }
             let metrics = context.encode();
-            assert!(
-                metrics.contains("handshakes_blocked_total 1"),
-                "{}",
-                metrics
-            );
 
             listener_handle.abort();
             tracker_task.abort();
             supervisor_task.abort();
-        });
+            metrics
+        })
+    }
+
+    #[test_traced("DEBUG")]
+    fn blocks_private_ips() {
+        let metrics = dial_listener(
+            false,
+            Quota::per_hour(NZU32!(100)),
+            Quota::per_hour(NZU32!(100)),
+            1,
+        );
+        assert!(metrics.contains("handshakes_blocked_total 1"), "{metrics}");
+    }
+
+    #[test_traced("DEBUG")]
+    fn rate_limits_subnet() {
+        let metrics = dial_listener(
+            true,
+            Quota::per_hour(NZU32!(100)),
+            Quota::per_hour(NZU32!(1)),
+            2,
+        );
+        assert!(
+            metrics.contains("listener_handshakes_blocked_total 0"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("listener_handshake_subnet_rate_limited_total 1"),
+            "{metrics}"
+        );
     }
 }
