@@ -66,8 +66,8 @@ pub(crate) enum BlockValidity {
     Valid,
     /// The available payload is invalid.
     Invalid,
-    /// The application reached no verdict: the payload could not be fetched or the application
-    /// was unavailable. The block stays ready and its validation is scheduled again.
+    /// The application concluded the request without a verdict, for example because it shut
+    /// down. The block is not validated again in this process generation.
     Unavailable,
 }
 
@@ -104,6 +104,9 @@ pub(crate) enum ValidationState {
     Pending(ValidationId),
     /// The application confirmed the payload is available and valid.
     Valid,
+    /// The application concluded validation without a verdict. The block stays retained so a
+    /// repeated observation does not request validation again, but never becomes eligible.
+    Unavailable,
 }
 
 /// One producer-authenticated block retained for validation and DA-vote eligibility.
@@ -175,8 +178,9 @@ pub(crate) enum ValidationOutcome<D: Digest> {
     Stale,
     /// The payload is valid and the block is retained for eligibility.
     Retained,
-    /// The payload is unavailable; the block returns to the ready state and is rescheduled.
-    Deferred,
+    /// The application reached no verdict; the block is not validated again in this process
+    /// generation and never becomes eligible.
+    Unavailable,
     /// The payload is invalid; the block is discarded and the machine blocks nothing (a validated
     /// invalid payload is the producer's own fault and never enters a DA choice).
     Invalid(ArtifactId<D>),
@@ -354,8 +358,8 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
         }
         match completion.validity() {
             BlockValidity::Unavailable => {
-                record.state = ValidationState::Ready;
-                ValidationOutcome::Deferred
+                record.state = ValidationState::Unavailable;
+                ValidationOutcome::Unavailable
             }
             BlockValidity::Valid => {
                 record.state = ValidationState::Valid;
@@ -822,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unavailable_verdict_reschedules_the_block() {
+    fn an_unavailable_verdict_concludes_the_validation() {
         let a = anchor(1);
         let mut v = eligibility(a);
         let block = header(1, 1, a.digest(), b"unavailable body");
@@ -830,11 +834,14 @@ mod tests {
         let first = v.ready_validation().expect("the block enters validation");
         assert_eq!(
             complete(&mut v, &first, BlockValidity::Unavailable),
-            ValidationOutcome::Deferred
+            ValidationOutcome::Unavailable
         );
-        let retried = v.ready_validation().expect("the block is scheduled again");
-        assert_ne!(retried.issued().id(), first.issued().id());
-        assert_eq!(retried.block_arc().header(), first.block_arc().header());
+        observe(&mut v, 1, &block, false);
+        assert!(
+            v.ready_validation().is_none(),
+            "a concluded validation is not requested again"
+        );
+        assert!(v.eligible_run(4).run.is_empty());
         v.assert_invariants();
     }
 

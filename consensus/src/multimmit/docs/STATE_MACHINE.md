@@ -628,7 +628,8 @@ claims do not enter it.
    order, keyed by generation and `ValidationId`. Requests and completions may overlap once the
    parent path is present. `verify(true)` means the parent and candidate are durably reconstructible
    and the candidate is permanently valid. Temporary absence keeps the request pending; `false` is
-   permanent invalidity.
+   permanent invalidity. A closed channel concludes the request without a verdict: the plane keeps
+   the block but never validates it again in that generation, so it never becomes eligible.
 3. Using Core's certified anchor and read-copy of durable DA choices, the plane derives the next
    contiguous eligible run and offers it to Core as a `DaVotesOffer` tagged with the plane's
    generation. Core applies the offer at once rather than queueing it in a lane. The plane cannot

@@ -578,7 +578,7 @@ where
             ValidationOutcome::Invalid(_) => {
                 self.config.invalid.inc();
             }
-            ValidationOutcome::Deferred => {
+            ValidationOutcome::Unavailable => {
                 self.config.unavailable.inc();
             }
             ValidationOutcome::Retained | ValidationOutcome::Stale => {}
@@ -1032,11 +1032,8 @@ mod tests {
         (plane, commands)
     }
 
-    // A closed verification channel concludes the request (see `Automaton::verify`), so the
-    // plane should call verify once and leave the block without a verdict. It instead
-    // reschedules the block and calls verify again in the same poll.
     #[test]
-    fn a_closed_verification_channel_is_retried() {
+    fn a_closed_verification_channel_concludes_validation() {
         #[derive(Clone)]
         struct ClosedVerification(Arc<AtomicUsize>);
 
@@ -1071,7 +1068,7 @@ mod tests {
             );
             assert!(commands.enqueue(observe(1, 0, 0)).accepted());
             assert!(plane.run().now_or_never().is_none());
-            assert_eq!(calls.load(Ordering::Relaxed), 33);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
         });
     }
 
