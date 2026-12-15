@@ -455,6 +455,10 @@ where
     }
 
     /// Start the actor.
+    ///
+    /// Marshal issues each height-based block repair once. The resolver must retry unresolved
+    /// requests until completion or cancellation. Other callers must not cancel Marshal's
+    /// subscriptions.
     pub fn start<R, Buf>(
         self,
         application: impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
@@ -470,6 +474,8 @@ where
     }
 
     /// Start the actor without a broadcast buffer.
+    ///
+    /// The resolver requirements in [`Self::start`] also apply here.
     pub fn start_unbuffered<R>(
         self,
         application: impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
