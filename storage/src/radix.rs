@@ -97,6 +97,16 @@ impl<T> Map<T> {
 impl<T: Clone> Map<T> {
     /// Store `value` at `key` and return the previous value, if any.
     pub(crate) fn insert(&mut self, key: u64, value: T) -> Option<T> {
+        self.place(key).replace(value)
+    }
+
+    /// Return a mutable reference to the value at `key`, inserting `default()` if absent.
+    pub(crate) fn get_or_insert_with(&mut self, key: u64, default: impl FnOnce() -> T) -> &mut T {
+        self.place(key).get_or_insert_with(default)
+    }
+
+    /// Find the slot for `key`, creating missing nodes and copying shared nodes along its path.
+    fn place(&mut self, key: u64) -> &mut Option<T> {
         // Add levels above the root until it covers the key. An empty map starts over from
         // one level.
         if self.root.is_none() {
@@ -127,7 +137,7 @@ impl<T: Clone> Map<T> {
                     link = &mut children[Self::slot(key, level)];
                     level -= 1;
                 }
-                Node::Leaf(values) => return values[Self::slot(key, 0)].replace(value),
+                Node::Leaf(values) => return &mut values[Self::slot(key, 0)],
             }
         }
     }
@@ -219,6 +229,13 @@ mod tests {
             assert_eq!(map.get(key), Some(&!key));
         }
         assert!(map.get(33).is_none());
+
+        // A value is created once and changed in place afterwards, unseen by a clone.
+        let clone = map.clone();
+        *map.get_or_insert_with(33, || 1) += 1;
+        *map.get_or_insert_with(33, || 9) += 1;
+        assert_eq!(map.get(33), Some(&3));
+        assert!(clone.get(33).is_none());
     }
 
     #[test]

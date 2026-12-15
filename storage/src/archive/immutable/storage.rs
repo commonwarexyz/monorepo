@@ -1,9 +1,15 @@
 use crate::{
     Context,
-    archive::{Error, Identifier, immutable::Config},
+    archive::{
+        Error, Identifier,
+        immutable::Config,
+        view::{Latest, Publisher},
+    },
     freezer::{self, Checkpoint, Cursor, Freezer},
+    journal::segmented::glob,
     metadata::{self, Metadata},
     ordinal::{self, Ordinal},
+    radix::Map,
 };
 use commonware_codec::{Buf, CodecShared, EncodeSize, FixedSize, Read, ReadExt, Write};
 use commonware_runtime::{
@@ -12,7 +18,7 @@ use commonware_runtime::{
 };
 use commonware_utils::{Array, bitmap::BitMap, sequence::prefixed_u64::U64};
 use futures::{TryFutureExt as _, try_join};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 use tracing::{debug, warn};
 
 /// Prefix for [Freezer] records.
@@ -85,6 +91,61 @@ impl EncodeSize for Record {
     }
 }
 
+/// The slots of one ordinal section that hold a record.
+#[derive(Clone)]
+enum Slots {
+    /// Every slot. A full section never changes again.
+    Full,
+    /// The slots whose bit is set. Bit `slot % 64` of the word at `slot / 64` stands for
+    /// `slot`, and a word without a set bit is absent.
+    Partial(Map<u64>),
+}
+
+impl Slots {
+    /// Whether `slot` holds a record.
+    fn contains(&self, slot: u64) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Partial(bits) => bits
+                .get(slot / 64)
+                .is_some_and(|word| word & (1 << (slot % 64)) != 0),
+        }
+    }
+}
+
+/// Flushed state of the archive, as readers see it.
+///
+/// The view lists the indices it holds. A read of a listed index follows its record to its
+/// value. A read of any other index touches no blob.
+///
+/// ```text
+/// index --> present[section]: listed?
+///             | yes
+///             v
+///           cursors[section] --> cursor --> values[cursor section] --> value
+/// ```
+///
+/// A put can fill a hole below the flushed end of a section. Only the next sync lists that slot. A
+/// listed slot is immutable, so a reader never reads bytes the writer can overwrite.
+struct View<E: Context, V: CodecShared> {
+    /// The indices the view holds, by ordinal section.
+    present: Map<Slots>,
+    /// Flushed cursors of each ordinal section.
+    cursors: Map<ordinal::Reader<E::Blob, Cursor>>,
+    /// Flushed values of each freezer value section.
+    values: Map<Arc<glob::Reader<E::Blob, V>>>,
+}
+
+impl<E: Context, V: CodecShared> Clone for View<E, V> {
+    fn clone(&self) -> Self {
+        Self {
+            present: self.present.clone(),
+            cursors: self.cursors.clone(),
+            values: self.values.clone(),
+        }
+    }
+}
+
 /// The archive's state, boxed so the public [Archive] handle stays pointer-sized.
 struct Inner<E: Context, K: Array, V: CodecShared> {
     /// Number of items per section.
@@ -98,6 +159,9 @@ struct Inner<E: Context, K: Array, V: CodecShared> {
 
     /// Ordinal for the archive.
     ordinal: Ordinal<E, Cursor>,
+
+    /// Puts update the working view. Readers see it after sync publishes it.
+    publisher: Publisher<View<E, V>>,
 
     // Metrics
     gets: Counter,
@@ -193,6 +257,34 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         )
         .await?;
 
+        // Hand readers every committed section.
+        let publisher = {
+            let mut view = View {
+                present: Map::new(),
+                cursors: Map::new(),
+                values: Map::new(),
+            };
+            for key in metadata.keys().filter(|k| k.prefix() == ORDINAL_PREFIX) {
+                let committed = metadata.get(key).unwrap().ordinal();
+                let slots = committed.as_ref().map_or(Slots::Full, |committed| {
+                    let mut bits = Map::new();
+                    for slot in committed.ones_iter() {
+                        *bits.get_or_insert_with(slot / 64, || 0) |= 1 << (slot % 64);
+                    }
+                    Slots::Partial(bits)
+                });
+                view.present.insert(key.value(), slots);
+            }
+            Self::capture(
+                &mut view,
+                &ordinal,
+                &freezer,
+                ordinal.sections(),
+                freezer.sections(),
+            );
+            Publisher::new(view)
+        };
+
         // Initialize metrics
         let gets = context.counter("gets", "Number of gets performed");
         let has = context.counter("has", "Number of has performed");
@@ -203,10 +295,33 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
             metadata,
             freezer,
             ordinal,
+            publisher,
             gets,
             has,
             syncs,
         })
+    }
+
+    /// Capture the flushed ordinal and freezer sections in `view`.
+    fn capture(
+        view: &mut View<E, V>,
+        ordinal: &Ordinal<E, Cursor>,
+        freezer: &Freezer<E, K, V>,
+        cursors: impl IntoIterator<Item = u64>,
+        values: impl IntoIterator<Item = u64>,
+    ) {
+        for section in cursors {
+            let reader = ordinal
+                .capture(section)
+                .expect("a synced ordinal section must be flushed");
+            view.cursors.insert(section, reader);
+        }
+        for section in values {
+            let reader = freezer
+                .capture(section)
+                .expect("a synced value section must be flushed");
+            view.values.insert(section, Arc::new(reader));
+        }
     }
 
     /// Get the value for the given index.
@@ -279,6 +394,19 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         // Put section and offset in ordinal
         self.ordinal = self.ordinal.put(index, cursor).await?;
 
+        // List the index in the view the next sync publishes.
+        let slots = self
+            .publisher
+            .view()
+            .present
+            .get_or_insert_with(section, || Slots::Partial(Map::new()));
+        if done {
+            *slots = Slots::Full;
+        } else if let Slots::Partial(bits) = slots {
+            let slot = index % self.items_per_section;
+            *bits.get_or_insert_with(slot / 64, || 0) |= 1 << (slot % 64);
+        }
+
         Ok(self)
     }
 
@@ -306,6 +434,12 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
     async fn sync(mut self: Box<Self>) -> Result<Box<Self>, Error> {
         self.syncs.inc();
 
+        // Note the sections this sync flushes.
+        let flushed: (Vec<u64>, Vec<u64>) = (
+            self.ordinal.pending().collect(),
+            self.freezer.modified().collect(),
+        );
+
         // Sync journal and ordinal
         let ((freezer, checkpoint), ordinal) = try_join!(
             self.freezer.sync().map_err(Error::from),
@@ -321,6 +455,17 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
             .metadata
             .put_sync(freezer_key, Record::Freezer(checkpoint))
             .await?;
+
+        // Show readers what this sync flushed.
+        let (cursors, values) = flushed;
+        Self::capture(
+            self.publisher.view(),
+            &self.ordinal,
+            &self.freezer,
+            cursors,
+            values,
+        );
+        self.publisher.publish();
 
         Ok(self)
     }
@@ -387,6 +532,90 @@ impl<E: Context, K: Array, V: CodecShared> Archive<E, K, V> {
     /// Initialize a new [Archive] with the given [Config].
     pub async fn init(context: E, cfg: Config<V::Cfg>) -> Result<Self, Error> {
         Ok(Self(Box::new(Inner::init(context, cfg).await?)))
+    }
+
+    /// Returns a shareable handle for reads by index.
+    pub fn reader(&self) -> Reader<E, V>
+    where
+        V: 'static,
+    {
+        Reader {
+            latest: self.0.publisher.latest(),
+            items_per_section: self.0.items_per_section,
+        }
+    }
+}
+
+/// Reads an [Archive] by index while its owner keeps writing.
+///
+/// A reader sees the state published by the latest completed sync.
+///
+/// ```text
+/// archive:  put(7) ........ sync ........ put(8), sync in progress ........ drop
+/// reader:      get(7): miss    get(7): value    get(7): value, get(8): miss    get(7): miss
+/// ```
+///
+/// - A [sync](crate::archive::Archive::sync) or [start_sync](crate::archive::Archive::start_sync)
+///   publishes its writes by the time it returns. Earlier values stay readable throughout the sync.
+/// - A lookup of an unpublished index returns `None` without reading the blob. Decoding errors
+///   propagate as they do for [get](crate::archive::Archive::get).
+/// - Dropping the archive makes new reads miss. Reads in flight keep their view. Finish or cancel
+///   them before reopening the archive.
+///
+/// Clones share the latest view. Reads and writes can perform I/O concurrently.
+pub struct Reader<E: Context, V: CodecShared> {
+    latest: Latest<View<E, V>>,
+    items_per_section: u64,
+}
+
+impl<E: Context, V: CodecShared> Clone for Reader<E, V> {
+    fn clone(&self) -> Self {
+        Self {
+            latest: self.latest.clone(),
+            items_per_section: self.items_per_section,
+        }
+    }
+}
+
+impl<E: Context, V: CodecShared> Reader<E, V> {
+    /// Whether `view` lists `index`.
+    fn lists(&self, view: &View<E, V>, index: u64) -> bool {
+        view.present
+            .get(index / self.items_per_section)
+            .is_some_and(|slots| slots.contains(index % self.items_per_section))
+    }
+
+    /// Retrieve the value stored at `index`, or `None` if the reader does not see one.
+    pub async fn get(&self, index: u64) -> Result<Option<V>, Error> {
+        // Hold the loaded view until the read ends, so the record and its value are read
+        // through the same flush.
+        let Some(view) = self.latest.load() else {
+            return Ok(None);
+        };
+        if !self.lists(&view, index) {
+            return Ok(None);
+        }
+
+        // A listed index has a flushed record and a flushed value, so neither can be absent.
+        let cursor = view
+            .cursors
+            .get(index / self.items_per_section)
+            .expect("the section of a listed index must be captured")
+            .get(index % self.items_per_section)
+            .await?
+            .ok_or(ordinal::Error::InvalidRecord(index))?;
+        let values = view
+            .values
+            .get(cursor.section())
+            .ok_or(crate::journal::Error::SectionOutOfRange(cursor.section()))?;
+        Ok(Some(values.get(cursor.offset(), cursor.size()).await?))
+    }
+
+    /// Check whether the reader sees a value stored at `index`.
+    pub fn has(&self, index: u64) -> bool {
+        self.latest
+            .load()
+            .is_some_and(|view| self.lists(&view, index))
     }
 }
 

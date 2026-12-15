@@ -5,8 +5,8 @@ use commonware_codec::{Buf, CodecFixed, FixedSize, Read, ReadExt, Write as Codec
 use commonware_cryptography::{Crc32, crc32};
 use commonware_formatting::hex;
 use commonware_runtime::{
-    Blob, BufMut, Error as RError, IoBuf, WriteOptions,
-    buffer::{Read as ReadBuffer, Write},
+    Blob, BufMut, Error as RError, IoBuf, ReadOptions, WriteOptions,
+    buffer::{Read as ReadBuffer, Snapshot, Write},
     telemetry::metrics::{Counter, MetricsExt as _},
 };
 use commonware_utils::{Widen, bitmap::BitMap, futures::try_join_all};
@@ -80,6 +80,45 @@ where
     }
 }
 
+/// An owned read-only view of one section with a fixed extent.
+///
+/// The caller tracks which slots were occupied at capture and reads only those slots.
+/// Their records are immutable. Later puts may write other slots inside the captured
+/// extent. Pruning or dropping the store leaves the blob open until the last view drops.
+pub(crate) struct Reader<B: Blob, V> {
+    snapshot: Snapshot<B>,
+    _phantom: PhantomData<V>,
+}
+
+impl<B: Blob, V> Clone for Reader<B, V> {
+    fn clone(&self) -> Self {
+        Self {
+            snapshot: self.snapshot.clone(),
+            _phantom: PhantomData,
+        }
+    }
+}
+
+impl<B: Blob, V: CodecFixed<Cfg = ()>> Reader<B, V> {
+    /// Read the value recorded in `slot` of the section, which must have held a record when
+    /// the view was captured.
+    ///
+    /// Returns `None` for an invalid record or a slot whose byte offset overflows.
+    pub(crate) async fn get(&self, slot: u64) -> Result<Option<V>, Error> {
+        let size = Record::<V>::SIZE as u64;
+        let Some(offset) = slot.checked_mul(size) else {
+            return Ok(None);
+        };
+        let buf = self
+            .snapshot
+            .read_at(offset, Record::<V>::SIZE, ReadOptions::default())
+            .await?
+            .freeze()
+            .coalesce();
+        Ok(Record::<V>::decode_valid(buf))
+    }
+}
+
 /// The store's state, boxed so the public [Ordinal] handle stays pointer-sized.
 struct Inner<E: Context, V: CodecFixed<Cfg = ()>> {
     // Configuration and context
@@ -87,7 +126,7 @@ struct Inner<E: Context, V: CodecFixed<Cfg = ()>> {
     config: Config,
 
     // Index blobs for storing key records
-    blobs: BTreeMap<u64, Write<E::Blob>>,
+    blobs: BTreeMap<u64, Write<Arc<E::Blob>>>,
 
     // Reads and range queries share the live intervals. The floor also gates late writes.
     intervals: RMap,
@@ -292,10 +331,7 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
         // Wrap blobs in write buffers
         let blobs = blobs
             .into_iter()
-            .map(|(index, (blob, len))| {
-                let blob = Arc::into_inner(blob).expect("replay readers must be closed");
-                (index, Write::new(blob, len, config.write_buffer))
-            })
+            .map(|(index, (blob, len))| (index, Write::new(blob, len, config.write_buffer)))
             .collect();
 
         // Initialize metrics
@@ -351,7 +387,7 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
                     .open(&self.config.partition, &section.to_be_bytes())
                     .await?;
                 debug!(section, "created blob");
-                Some(Write::new(blob, len, self.config.write_buffer))
+                Some(Write::new(Arc::new(blob), len, self.config.write_buffer))
             }
         };
 
@@ -394,6 +430,14 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
         self.has.inc();
 
         self.intervals.get(index).is_some()
+    }
+
+    /// See [Ordinal::capture].
+    fn capture(&self, section: u64) -> Option<Reader<E::Blob, V>> {
+        Some(Reader {
+            snapshot: self.blobs.get(&section)?.try_snapshot()?,
+            _phantom: PhantomData,
+        })
     }
 
     /// See [Ordinal::next_gap].
@@ -547,6 +591,24 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Ordinal<E, V> {
     /// Check if an index exists.
     pub fn has(&self, index: u64) -> bool {
         self.0.has(index)
+    }
+
+    /// Capture an owned reader of the records currently stored in `section` without I/O.
+    ///
+    /// Returns `None` for a missing section or while the writer still buffers any of
+    /// the section's records. [Self::sync] flushes those records.
+    pub(crate) fn capture(&self, section: u64) -> Option<Reader<E::Blob, V>> {
+        self.0.capture(section)
+    }
+
+    /// Returns the sections that hold records.
+    pub(crate) fn sections(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.blobs.keys().copied()
+    }
+
+    /// Returns the sections with records that the next [Self::sync] flushes.
+    pub(crate) fn pending(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.pending.iter().copied()
     }
 
     /// Get the next gap information for backfill operations.

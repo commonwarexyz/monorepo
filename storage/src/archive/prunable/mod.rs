@@ -39,14 +39,20 @@
 //!
 //! ## Indexing
 //!
-//! Each retained `section` (selected by `section = index / items_per_section * items_per_section`
-//! to minimize the number of open blobs) holds the translated key of every record it stores, by
-//! journal position, and the first journal position of every live index, in a vector by
-//! offset from the section's start. The vector spans every offset up to the highest one stored,
-//! so a section costs `8` bytes per index from its start to its highest stored index whether or
-//! not the indices between are stored. Contiguous records cost `8` bytes each, while records
-//! spread sparsely across a large `items_per_section` cost up to `8 * items_per_section` bytes
-//! per section.
+//! Each section starts at `index / items_per_section * items_per_section`. It stores a translated
+//! key for each journal position and the first journal position for each live index. Positions are
+//! grouped by offset from the section start in chunks of `64`. Writing the first position in a
+//! chunk allocates the whole chunk.
+//!
+//! ```text
+//! offset:   0 ........ 63   64 ....... 127   128 ...... 191   192 ...... 255
+//! chunk:   [ 512 bytes   ] [ 512 bytes    ]   (none stored)  [ 512 bytes    ]
+//! ```
+//!
+//! A full chunk amortizes its `512` bytes over `64` records. Sparse indices can each need a
+//! chunk. Each section also keeps a writable tail, which can duplicate a parked chunk. A
+//! published view copies the tail and shares parked chunks until they change. A read keeps
+//! its section's chunks and blobs alive across a prune.
 //!
 //! Lookups by key go through a [commonware_utils::handles::Table] from the hash of a translated
 //! key to a handle naming the record's section and position. The table stores no keys, so a lookup
@@ -71,12 +77,13 @@
 //! ## Memory Overhead
 //!
 //! Each section stores one translated key per journal record and one `8`-byte position per
-//! index through its highest stored index, including gaps. A partial prune clears positions
-//! in place and keeps both vectors allocated.
+//! offset of every chunk it holds (see [Indexing](#indexing)). A partial prune clears
+//! positions and keeps the translated keys allocated.
 //!
 //! The key table holds one handle per live record and costs `12` bytes per allocated slot.
-//! With dense, unpruned, unique indices and `8`-byte translated keys, the total is about
+//! With dense, unpruned, unique indices and `8`-byte translated keys, the amortized cost is about
 //! `32` to `48` bytes per record when the table is three eighths to three quarters full.
+//! This estimate assumes full chunks and excludes section, view and allocation overhead.
 //! The table never shrinks, so occupancy can fall below that range after pruning.
 //!
 //! ### MultiArchive Overhead
@@ -114,6 +121,11 @@
 //! value location (offset and size), then read the value from the value blob. The index journal
 //! uses a page cache for caching, so hot entries are served from memory. Values are read directly
 //! from disk without caching to avoid polluting the page cache with large values.
+//!
+//! # Reading While Writing
+//!
+//! Use [Archive::reader] to read by index while the owner writes. The [Reader] sees flushed entries
+//! as soon as the archive publishes them. Reads of the same cold index page can share one fetch.
 //!
 //! # Compression
 //!
@@ -171,7 +183,7 @@ use commonware_runtime::buffer::paged::CacheRef;
 use std::num::{NonZeroU64, NonZeroUsize};
 
 mod storage;
-pub use storage::Archive;
+pub use storage::{Archive, Reader};
 
 /// Configuration for [Archive] storage.
 #[derive(Clone)]
@@ -203,12 +215,10 @@ pub struct Config<T: Translator, C> {
 
     /// The number of indices per section. Only complete sections are deleted.
     ///
-    /// Fixed for the life of the archive's data. Records live in the section their index
-    /// selects, and [Archive::init] fails with [crate::archive::Error::RecordCorrupted] when a
-    /// stored record's section no longer matches. Each retained section tracks its indices in a
-    /// vector spanning every offset up to its highest stored index (`8` bytes each), so sparse
-    /// indices in a large section cost up to `8 * items_per_section` bytes (see
-    /// [Indexing](self#indexing)).
+    /// Keep this value fixed for the life of the archive. [Archive::init] returns
+    /// [crate::archive::Error::RecordCorrupted] if a stored index maps to a different section.
+    /// Sparse indices can cost `512` bytes per occupied chunk of `64` offsets. See
+    /// [Indexing](self#indexing).
     pub items_per_section: NonZeroU64,
 
     /// The amount of bytes that can be buffered for the key journal before being written to a
@@ -232,7 +242,7 @@ mod tests {
         metadata::{self, Metadata},
         translator::{EightCap, FourCap, TwoCap},
     };
-    use commonware_codec::{Error as CodecError, FixedSize};
+    use commonware_codec::{CodecShared, Error as CodecError, FixedSize};
     use commonware_cryptography::Crc32;
     use commonware_macros::{test_group, test_traced};
     #[cfg(not(target_arch = "wasm32"))]
@@ -241,15 +251,17 @@ mod tests {
         Blob as _, Error as RError, Handle, Metrics as _, ReadOptions, Runner, Spawner as _,
         Storage as _, Supervisor as _, WriteOptions, deterministic,
         mocks::{
-            DelayedSyncContext, MutationFaultContext, MutationFaults, PendingSyncs,
-            drive_pending_syncs, fail_pending_syncs, release_next_pending_syncs,
+            DelayedReadContext, DelayedSyncContext, Gates, MutationFaultContext, MutationFaults,
+            PendingSyncs, drive_pending_syncs, fail_pending_syncs, release_next_pending_syncs,
             release_pending_syncs,
         },
         reschedule,
         telemetry::metrics::has_metric_value,
     };
     use commonware_utils::{
-        NZU16, NZU64, NZUsize, probability,
+        Array, NZU16, NZU64, NZUsize,
+        channel::oneshot,
+        probability,
         sequence::{FixedBytes, U64},
     };
     use rand::RngExt as _;
@@ -260,6 +272,7 @@ mod tests {
             Arc,
             atomic::{AtomicUsize, Ordering},
         },
+        time::Duration,
     };
 
     pub(super) fn test_key(key: &str) -> FixedBytes<64> {
@@ -1699,11 +1712,12 @@ mod tests {
             let starts = pending.starts();
 
             // Spend the last budget unit before the archive checks earlier writes.
-            let (_archive, receipt) = with_last_budget_unit(async {
+            let (archive, receipt) = with_last_budget_unit(async {
                 Handle::ready(Ok(())).await.unwrap();
                 archive.start_sync().await.unwrap()
             });
             assert_eq!(pending.starts(), starts);
+            assert!(!archive.reader().has(1));
             assert!(matches!(receipt.await, Err(RError::Closed)));
         });
     }
@@ -1938,6 +1952,11 @@ mod tests {
                 .expect("an ended batch must not fail the next start_sync");
             assert_eq!(pending.starts(), starts);
 
+            // Readers see what the first batch flushed and not the unflushed write.
+            let reader = archive.reader();
+            assert!(reader.has(0));
+            assert!(!reader.has(1));
+
             // A request with nothing new reports it too, and a blocking sync returns it.
             let (archive, third) = archive.start_sync().await.unwrap();
             assert_eq!(pending.starts(), starts);
@@ -1994,6 +2013,7 @@ mod tests {
                 .await
                 .expect("an ended marker must not fail the next start_sync");
             assert_eq!(pending.starts(), starts);
+            assert!(!archive.reader().has(2));
             assert!(futures::poll!(&mut third).is_pending());
             release_pending_syncs(&pending);
             assert!(matches!(
@@ -3562,6 +3582,337 @@ mod tests {
         });
     }
 
+    /// Store `index` as the value of each of `indices` and sync.
+    async fn fill<E: crate::Context>(
+        mut archive: Archive<FourCap, E, FixedBytes<64>, i32>,
+        indices: impl IntoIterator<Item = u64>,
+    ) -> Archive<FourCap, E, FixedBytes<64>, i32> {
+        for index in indices {
+            archive = archive
+                .put(index, test_key(&index.to_string()), &(index as i32))
+                .await
+                .expect("test write must succeed");
+        }
+        archive.sync().await.expect("test writes must sync")
+    }
+
+    #[test]
+    fn test_reader_is_shareable() {
+        fn assert_shareable<T: Clone + Send + Sync + 'static>(_: &T) {}
+        fn assert_send<T: Send>(_: T) {}
+
+        // The reader of every value type its constructor accepts can move to another task.
+        fn check<T: Translator, E: crate::Context, K: Array, V: CodecShared + 'static>(
+            archive: &Archive<T, E, K, V>,
+        ) {
+            let reader = archive.reader();
+            assert_shareable(&reader);
+            assert_send(reader.get(0));
+        }
+        let _ = check::<FourCap, deterministic::Context, FixedBytes<64>, i32>;
+    }
+
+    #[test_traced]
+    fn test_reader_sees_flushed_data_only() {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let context = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let cfg = test_config("reader", NZU64!(4), FourCap);
+            let mut archive = Archive::init(context.child("storage"), cfg)
+                .await
+                .expect("test archive must open");
+            let reader = archive.reader();
+            assert_eq!(reader.get(1).await.unwrap(), None);
+            assert!(!reader.has(1));
+
+            // A put is a miss until a sync request flushes it.
+            archive = archive.put(1, test_key("a"), &10).await.unwrap();
+            assert_eq!(reader.get(1).await.unwrap(), None);
+            assert!(!reader.has(1));
+
+            // The request makes it readable while its sync is still parked.
+            let handle;
+            (archive, handle) = archive.start_sync().await.unwrap();
+            assert!(!pending.lock().is_empty());
+            assert_eq!(reader.get(1).await.unwrap(), Some(10));
+            assert!(reader.has(1));
+
+            // Later puts to the same section and to new ones are misses, and what was flushed
+            // stays readable.
+            archive = archive.put(2, test_key("b"), &20).await.unwrap();
+            archive = archive.put(9, test_key("c"), &90).await.unwrap();
+            archive = archive.put_multi(1, test_key("d"), &11).await.unwrap();
+            for index in [2, 9] {
+                assert_eq!(reader.get(index).await.unwrap(), None);
+                assert!(!reader.has(index));
+            }
+            assert_eq!(reader.get(1).await.unwrap(), Some(10));
+
+            // A blocking sync shows them to every clone of the reader. An index with several
+            // values reads as its first.
+            let clone = reader.clone();
+            archive = drive_pending_syncs(&pending, archive.sync()).await.unwrap();
+            handle.await.unwrap();
+            for reader in [&reader, &clone, &archive.reader()] {
+                for (index, value) in [(1, 10), (2, 20), (9, 90)] {
+                    assert_eq!(reader.get(index).await.unwrap(), Some(value));
+                    assert!(reader.has(index));
+                }
+                assert_eq!(reader.get(3).await.unwrap(), None);
+                assert!(!reader.has(3));
+            }
+
+            // A request with nothing new leaves the view as it is.
+            let (archive, handle) = archive.start_sync().await.unwrap();
+            handle.await.unwrap();
+            assert_eq!(reader.get(9).await.unwrap(), Some(90));
+            drop(archive);
+        });
+    }
+
+    #[test_traced]
+    fn test_reader_concurrent_with_writes() {
+        const ITEMS: u64 = 200;
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = test_config("concurrent", NZU64!(16), FourCap);
+            let mut archive = Archive::init(context.child("storage"), cfg)
+                .await
+                .expect("test archive must open");
+
+            // Read every index over and over until all of them are present. Each value read
+            // must be the one stored at its index.
+            let reader = archive.reader();
+            let (started, first_pass) = oneshot::channel();
+            let task = context.child("reader").spawn(move |_| async move {
+                let mut started = Some(started);
+                loop {
+                    let mut present = 0;
+                    for index in 0..ITEMS {
+                        if let Some(value) = reader.get(index).await.unwrap() {
+                            assert_eq!(value, index as i32);
+                            assert!(reader.has(index));
+                            present += 1;
+                        }
+                    }
+                    if present == ITEMS {
+                        return;
+                    }
+                    if let Some(started) = started.take() {
+                        started.send(()).unwrap();
+                    }
+                    reschedule().await;
+                }
+            });
+            first_pass.await.unwrap();
+
+            // Write while the reader runs, flushing every few puts with either kind of sync.
+            for index in 0..ITEMS {
+                archive = archive
+                    .put(index, test_key(&index.to_string()), &(index as i32))
+                    .await
+                    .unwrap();
+                match index % 5 {
+                    1 => {
+                        let handle;
+                        (archive, handle) = archive.start_sync().await.unwrap();
+                        handle.await.unwrap();
+                    }
+                    3 => archive = archive.sync().await.unwrap(),
+                    _ => {}
+                }
+            }
+            archive = archive.sync().await.unwrap();
+            task.await.unwrap();
+            drop(archive);
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::value(NZU64!(4))]
+    #[case::cold_index(NZU64!(32))]
+    #[test_traced]
+    fn test_reader_prune_spares_loaded_view(#[case] items: NonZeroU64) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            let gates = Gates::default();
+            let context = DelayedReadContext {
+                inner: context,
+                pending: gates.clone(),
+            };
+            let cfg = test_config("prune", items, FourCap);
+            let cache = cfg.key_page_cache.clone();
+            let archive = Archive::init(context.child("storage"), cfg)
+                .await
+                .expect("test archive must open");
+            let retained = 2 * items.get();
+            let mut archive = fill(archive, 0..retained).await;
+            let reader = archive.reader();
+
+            // A partial index page lives in the snapshot, so the gate holds the
+            // value read. A full page misses the cache and stops at the index.
+            cache.clear();
+            let gated = gates.arm();
+            let held = context.child("held").spawn({
+                let reader = reader.clone();
+                move |_| async move { reader.get(1).await }
+            });
+            gated.blocked.await.unwrap();
+
+            // Publish a new section and prune the old ones while the read is parked.
+            let end = retained + items.get();
+            archive = fill(archive, retained..end).await;
+            archive = archive.prune(retained).await.expect("prune must succeed");
+
+            // Reads that start now miss the pruned indices and find the retained ones.
+            for index in 0..retained {
+                assert_eq!(reader.get(index).await.unwrap(), None);
+                assert!(!reader.has(index));
+            }
+            for index in retained..end {
+                assert_eq!(reader.get(index).await.unwrap(), Some(index as i32));
+                assert!(reader.has(index));
+            }
+
+            // The parked read loaded its view before the prune and still returns the value.
+            gated.release.send(()).unwrap();
+            assert_eq!(held.await.unwrap().unwrap(), Some(1));
+            drop(archive);
+        });
+    }
+
+    #[test_traced]
+    fn test_reader_misses_indices_below_prune() {
+        deterministic::Runner::default().start(|context| async move {
+            // One section holds every index.
+            let cfg = test_config("partial", NZU64!(8), FourCap);
+            let archive = Archive::init(context.child("storage"), cfg.clone())
+                .await
+                .expect("test archive must open");
+            let mut archive = fill(archive, 0..6).await;
+            let reader = archive.reader();
+
+            // A prune inside the section hides the indices below it from reads that start
+            // after it returned, without a sync.
+            archive = archive.prune(3).await.expect("prune must succeed");
+            for index in 0..6 {
+                let expected = (index >= 3).then_some(index as i32);
+                assert_eq!(reader.get(index).await.unwrap(), expected, "{index}");
+                assert_eq!(reader.has(index), expected.is_some(), "{index}");
+            }
+
+            // A later flush of the section keeps them hidden. The put below the boundary is
+            // ignored.
+            archive = fill(archive, [1, 6]).await;
+            assert_eq!(reader.get(1).await.unwrap(), None);
+            assert_eq!(reader.get(2).await.unwrap(), None);
+            assert_eq!(reader.get(6).await.unwrap(), Some(6));
+            drop(archive);
+
+            // The boundary is not stored. A reader of the reopened archive sees what the
+            // retained section holds, as the archive does.
+            let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("reopen"), cfg)
+                .await
+                .expect("test archive must reopen");
+            let reader = archive.reader();
+            assert_eq!(reader.get(1).await.unwrap(), Some(1));
+            assert_eq!(archive.get(Identifier::Index(1)).await.unwrap(), Some(1));
+        });
+    }
+
+    #[test_traced]
+    fn test_reader_closes_with_archive() {
+        deterministic::Runner::default().start(|context| async move {
+            let gates = Gates::default();
+            let context = DelayedReadContext {
+                inner: context,
+                pending: gates.clone(),
+            };
+            let cfg = test_config("close", NZU64!(4), FourCap);
+            let archive = Archive::init(context.child("storage"), cfg.clone())
+                .await
+                .expect("test archive must open");
+            let archive = fill(archive, 0..6).await;
+            let reader = archive.reader();
+
+            // Park a read of the first section at a blob read, after it loaded its view.
+            let gated = gates.arm();
+            let held = context.child("held").spawn({
+                let reader = reader.clone();
+                move |_| async move { reader.get(1).await }
+            });
+            gated.blocked.await.unwrap();
+
+            // Dropping the archive turns every new read into a miss.
+            drop(archive);
+            for index in 0..6 {
+                assert_eq!(reader.get(index).await.unwrap(), None);
+                assert!(!reader.has(index));
+            }
+
+            // The parked read has no use for the second section. Its blobs can reopen.
+            for partition in [&cfg.key_partition, &cfg.value_partition] {
+                let (_, size) = context.open(partition, &4u64.to_be_bytes()).await.unwrap();
+                assert!(size > 0);
+            }
+
+            // The parked read keeps its own section open, so the archive cannot reopen yet.
+            let reopened =
+                Archive::<_, _, FixedBytes<64>, i32>::init(context.child("early"), cfg.clone())
+                    .await;
+            assert!(matches!(
+                reopened,
+                Err(Error::Journal(JournalError::Runtime(
+                    RError::BlobAlreadyOpen(_, _)
+                )))
+            ));
+
+            // The parked read completes and releases the section.
+            gated.release.send(()).unwrap();
+            assert_eq!(held.await.unwrap().unwrap(), Some(1));
+
+            // The archive reopens. The old reader stays closed and a new one sees every index.
+            let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("late"), cfg)
+                .await
+                .expect("test archive must reopen");
+            assert_eq!(reader.get(1).await.unwrap(), None);
+            let reader = archive.reader();
+            for index in 0..6 {
+                assert_eq!(reader.get(index).await.unwrap(), Some(index as i32));
+            }
+        });
+    }
+
+    #[test_traced]
+    fn test_reader_after_restart() {
+        deterministic::Runner::default().start(|context| async move {
+            // Retain three sections, one of them with a gap and an index stored twice.
+            let cfg = test_config("restart", NZU64!(4), FourCap);
+            let archive = Archive::init(context.child("first"), cfg.clone())
+                .await
+                .expect("test archive must open");
+            let mut archive = fill(archive, (0..10).chain([13, 15])).await;
+            archive = archive
+                .put_multi(13, test_key("again"), &-13)
+                .await
+                .unwrap();
+            archive = archive.prune(4).await.expect("prune must succeed");
+            drop(archive.sync().await.unwrap());
+
+            // A reader of the reopened archive sees every retained index before any sync.
+            let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("second"), cfg)
+                .await
+                .expect("test archive must reopen");
+            let reader = archive.reader();
+            for index in 0..16u64 {
+                let expected = matches!(index, 4..=9 | 13 | 15).then_some(index as i32);
+                assert_eq!(reader.get(index).await.unwrap(), expected, "{index}");
+                assert_eq!(reader.has(index), expected.is_some(), "{index}");
+            }
+        });
+    }
+
     #[test_traced]
     fn test_positions_match_model() {
         let executor = deterministic::Runner::default();
@@ -3585,6 +3936,73 @@ mod tests {
                 assert_eq!(positions.len(), model.len() as u64);
                 for probe in [offset, offset + 1, rng.random_range(0..100_000)] {
                     assert_eq!(positions.get(probe), model.get(&probe).copied(), "{probe}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn test_positions_remove_spares_clones() {
+        // Make chunk 0 the tail again after it was parked, so its parked copy is stale.
+        let mut positions = storage::Positions::new();
+        for (offset, position) in [(0, 10), (64, 11), (65, 12), (1, 13)] {
+            assert!(positions.insert(offset, position));
+        }
+        let clone = positions.clone();
+
+        // Remove from the tail and from a parked chunk. The clone keeps both.
+        assert_eq!(positions.remove(0), 10);
+        assert_eq!(positions.remove(64), 11);
+        assert_eq!(positions.len(), 2);
+        for (offset, expected) in [(0, None), (64, None), (65, Some(12)), (1, Some(13))] {
+            assert_eq!(positions.get(offset), expected, "{offset}");
+        }
+
+        // Remove the rest, then store in the other chunk. No removed position comes back.
+        assert_eq!(positions.remove(65), 12);
+        assert_eq!(positions.remove(1), 13);
+        assert_eq!(positions.len(), 0);
+        assert!(positions.insert(66, 14));
+        for (offset, expected) in [(0, None), (1, None), (64, None), (65, None), (66, Some(14))] {
+            assert_eq!(positions.get(offset), expected, "{offset}");
+        }
+        assert_eq!(clone.len(), 4);
+        for (offset, position) in [(0, 10), (64, 11), (65, 12), (1, 13)] {
+            assert_eq!(clone.get(offset), Some(position), "{offset}");
+        }
+    }
+
+    #[test_traced]
+    fn test_positions_clone_is_frozen() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            // Clone after every few inserts, in order at first and then spread over many chunks.
+            let mut rng = context;
+            let mut positions = storage::Positions::new();
+            let mut model = BTreeMap::new();
+            let mut clones = Vec::new();
+            for step in 0..2_000u64 {
+                let offset = match step {
+                    0..=499 => step,
+                    _ => rng.random_range(0..10_000),
+                };
+                let first = *model.entry(offset).or_insert(step);
+                assert_eq!(positions.insert(offset, step), first == step);
+                if step % 7 == 0 {
+                    clones.push((positions.clone(), step, model.len()));
+                }
+            }
+
+            // A position is the step of its first insertion. An earlier clone
+            // must still report that offset as absent.
+            for (clone, step, len) in clones {
+                assert_eq!(clone.len(), len as u64);
+                for (&offset, &first) in &model {
+                    assert_eq!(
+                        clone.get(offset),
+                        (first <= step).then_some(first),
+                        "{offset}"
+                    );
                 }
             }
         });

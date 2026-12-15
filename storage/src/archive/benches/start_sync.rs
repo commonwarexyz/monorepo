@@ -1,9 +1,11 @@
-//! Per-call cost of a prunable archive's start_sync as the number of retained sections grows.
+//! Per-call cost of a prunable archive's start_sync as retained sections, section size, and the
+//! number of section views that readers still hold grow.
 
-use super::utils::{Key, Val, prunable_config};
+use super::utils::{Key, PREFIX, Val, prunable_config, report_calls, typical_total};
 use commonware_bench::Inputs;
 use commonware_runtime::{
     Runner as _, Supervisor as _,
+    mocks::{DelayedReadContext, Gated, Gates},
     tokio::{Config, Context, Runner},
 };
 use commonware_storage::{
@@ -11,25 +13,18 @@ use commonware_storage::{
     translator::TwoCap,
 };
 use commonware_utils::{
-    NZU64, TestRng,
+    TestRng,
     channel::{mpsc, oneshot},
     test_rng,
 };
 use criterion::{Criterion, criterion_group};
-use futures::executor::block_on;
+use futures::{executor::block_on, future::BoxFuture};
 use rand::Rng;
 use std::{
     num::NonZeroU64,
     thread,
     time::{Duration, Instant},
 };
-
-/// Items per section.
-///
-/// Setup writes one item per retained section, so its cost does not depend on this value. The
-/// timed puts append to the newest section and roll over to a new one every
-/// `ITEMS_PER_SECTION` puts.
-const ITEMS_PER_SECTION: NonZeroU64 = NZU64!(1024);
 
 /// Size of each value in bytes.
 const VALUE_SIZE: usize = 1024;
@@ -42,6 +37,25 @@ fn n_sections() -> &'static [u64] {
         // Each retained section keeps two blobs open, so 2048 sections need a descriptor
         // limit above the common default of 1024 (`ulimit -n`).
         Inputs::Full => &[16, 256, 2048],
+    }
+}
+
+/// Items per section.
+///
+/// Setup writes one item per retained section and fills half of the newest one, so the timed
+/// puts land in a section whose index already spans thousands of items at the larger size.
+fn n_items() -> &'static [u64] {
+    match Inputs::current() {
+        Inputs::Smoke | Inputs::Standard => &[1024],
+        Inputs::Full => &[1024, 65536],
+    }
+}
+
+/// Views of the newest section that unfinished reads keep alive after the archive replaced them.
+fn n_views() -> &'static [usize] {
+    match Inputs::current() {
+        Inputs::Smoke | Inputs::Standard => &[0],
+        Inputs::Full => &[0, 64],
     }
 }
 
@@ -68,12 +82,13 @@ impl Case {
     }
 }
 
-type Archive = prunable::Archive<TwoCap, Context, Key, Val>;
+/// The archive reads its blobs through gates, which let setup park a read for good.
+type Archive = prunable::Archive<TwoCap, DelayedReadContext<Context>, Key, Val>;
 
 /// A request to run `iters` iterations of a case and reply with the measured time.
 type Request = (Case, u64, oneshot::Sender<Duration>);
 
-/// Owns one archive on its own runtime thread for every sample of a section count.
+/// Owns one archive on its own runtime thread for every sample of a configuration.
 ///
 /// The criterion tokio executor starts a new runtime for each sample, which would rebuild the
 /// archive and reset the sync state that start_sync accumulates across calls.
@@ -84,19 +99,20 @@ struct Driver {
 
 impl Driver {
     /// Start the runtime thread and return once setup is done, so no sample includes it.
-    fn new(sections: u64) -> Self {
+    fn new(sections: u64, items: NonZeroU64, views: usize) -> Self {
         let (requests, mut pending) = mpsc::unbounded_channel::<Request>();
         let (ready, initialized) = oneshot::channel();
         let thread = thread::spawn(move || {
             Runner::new(Config::default()).start(|ctx| async move {
                 let (mut archive, mut workload) =
-                    Workload::init(ctx.child("archive"), sections).await;
+                    Workload::init(ctx.child("archive"), sections, items, views).await;
                 ready.send(()).unwrap();
                 while let Some((case, iters, reply)) = pending.recv().await {
                     let elapsed;
                     (archive, elapsed) = workload.run(archive, case, iters).await;
                     reply.send(elapsed).unwrap();
                 }
+                drop(workload);
                 archive.destroy().await.unwrap();
             });
         });
@@ -119,38 +135,77 @@ impl Driver {
 /// Write position and inputs for the timed puts.
 struct Workload {
     sections: u64,
+    items: u64,
     next: u64,
     rng: TestRng,
     value: Val,
+    calls: Vec<Duration>,
+
+    /// Each parked read holds one section view until its gate opens.
+    held: Vec<(BoxFuture<'static, Option<Val>>, Gated)>,
 }
 
 impl Workload {
-    /// Fill `sections` sections, requesting a sync after each write as marshal does per block.
-    async fn init(ctx: Context, sections: u64) -> (Archive, Self) {
+    /// Fill `sections` sections, requesting a sync after each write as marshal does per block,
+    /// then fill half of the newest section and leave `views` reads of it unfinished.
+    async fn init(ctx: Context, sections: u64, items: NonZeroU64, views: usize) -> (Archive, Self) {
         let mut rng = test_rng();
         let mut value = vec![0u8; VALUE_SIZE];
         rng.fill_bytes(&mut value);
         let mut workload = Self {
             sections,
+            items: items.get(),
             next: 0,
             rng,
             value,
+            calls: Vec::new(),
+            held: Vec::with_capacity(views),
         };
 
-        let mut archive = Archive::init(ctx, prunable_config(ITEMS_PER_SECTION, None))
+        // Retain one item in every section.
+        let gates = Gates::default();
+        let ctx = DelayedReadContext {
+            inner: ctx,
+            pending: gates.clone(),
+        };
+        let mut archive = Archive::init(ctx, prunable_config(PREFIX, items, None))
             .await
             .unwrap();
         for section in 0..sections {
-            let index = section * ITEMS_PER_SECTION.get();
             archive = archive
-                .put(index, workload.key(), &workload.value)
+                .put(section * items.get(), workload.key(), &workload.value)
                 .await
                 .unwrap();
             let handle;
             (archive, handle) = archive.start_sync().await.unwrap();
             handle.await.unwrap();
         }
-        workload.next = (sections - 1) * ITEMS_PER_SECTION.get() + 1;
+
+        // Fill half of the newest section.
+        workload.next = (sections - 1) * items.get() + 1;
+        for _ in 1..items.get() / 2 {
+            archive = workload.put(archive).await;
+        }
+        archive = archive.sync().await.unwrap();
+
+        // Each flush publishes a new version of the same section. Park a read of each
+        // version at its first blob read to keep that version alive.
+        for _ in 0..views {
+            let index = workload.next;
+            archive = workload.put(archive).await;
+            let handle;
+            (archive, handle) = archive.start_sync().await.unwrap();
+            handle.await.unwrap();
+            let reader = archive.reader();
+            let gated = gates.arm();
+            let mut read: BoxFuture<'static, Option<Val>> =
+                Box::pin(async move { reader.get(index).await.unwrap() });
+            assert!(
+                futures::poll!(&mut read).is_pending(),
+                "read must wait at the gate"
+            );
+            workload.held.push((read, gated));
+        }
         (archive, workload)
     }
 
@@ -162,10 +217,9 @@ impl Workload {
 
     /// Append one item to the newest section, keeping `sections` sections retained.
     async fn put(&mut self, mut archive: Archive) -> Archive {
-        let ips = ITEMS_PER_SECTION.get();
-        if self.next.is_multiple_of(ips) {
+        if self.next.is_multiple_of(self.items) {
             archive = archive
-                .prune(self.next - (self.sections - 1) * ips)
+                .prune(self.next - (self.sections - 1) * self.items)
                 .await
                 .unwrap();
         }
@@ -177,9 +231,9 @@ impl Workload {
         archive
     }
 
-    /// Run `iters` iterations of `case` and return the time spent in the measured calls.
+    /// Run `iters` iterations of `case` and return the time of a typical call scaled to `iters`.
     async fn run(&mut self, mut archive: Archive, case: Case, iters: u64) -> (Archive, Duration) {
-        let mut total = Duration::ZERO;
+        self.calls.clear();
         for _ in 0..iters {
             if !matches!(case, Case::Clean) {
                 archive = self.put(archive).await;
@@ -190,35 +244,40 @@ impl Workload {
             (archive, handle) = archive.start_sync().await.unwrap();
             if matches!(case, Case::PutDurable) {
                 handle.await.unwrap();
-                total += start.elapsed();
+                self.calls.push(start.elapsed());
             } else {
-                total += start.elapsed();
+                self.calls.push(start.elapsed());
                 handle.await.unwrap();
             }
         }
-        (archive, total)
+        (archive, typical_total(&mut self.calls))
     }
 }
 
 fn bench_start_sync(c: &mut Criterion) {
     for &sections in n_sections() {
-        // Build the archive only once a benchmark of this section count runs.
-        let mut driver = None;
-        for case in Case::ALL {
-            c.bench_function(
-                &format!(
-                    "{}/variant=prunable sections={sections} {}",
-                    module_path!(),
-                    case.params()
-                ),
-                |b| {
-                    let driver = driver.get_or_insert_with(|| Driver::new(sections));
-                    b.iter_custom(|iters| driver.measure(case, iters));
-                },
-            );
-        }
-        if let Some(driver) = driver {
-            driver.finish();
+        for &items in n_items() {
+            for &views in n_views() {
+                // Build the archive only once a benchmark of this configuration runs.
+                let mut driver = None;
+                for case in Case::ALL {
+                    let id = format!(
+                        "{}/variant=prunable sections={sections} items={items} views={views} {}",
+                        module_path!(),
+                        case.params()
+                    );
+                    c.bench_function(&id, |b| {
+                        let driver = driver.get_or_insert_with(|| {
+                            Driver::new(sections, NonZeroU64::new(items).unwrap(), views)
+                        });
+                        b.iter_custom(|iters| driver.measure(case, iters));
+                    });
+                    report_calls(&id);
+                }
+                if let Some(driver) = driver {
+                    driver.finish();
+                }
+            }
         }
     }
 }
