@@ -744,9 +744,8 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
 /// Returns the height the own chain's pipeline window starts from: the newest locally held
 /// certificate, or a higher finalized height.
 ///
-/// Finality orders only certified blocks, but a leader anchors an already ordered tip without
-/// carrying its certificate again. A producer that lost its own certificates before they became
-/// durable would otherwise never regain them, and its window would stay full.
+/// An ordered tip can advance without carrying a new DA certificate. It opens production
+/// credit independently of the certified anchor used for DA voting.
 fn window_base(certified: Height, finalized: &[Height], chain: ChainId) -> Height {
     finalized
         .get(chain.index())
