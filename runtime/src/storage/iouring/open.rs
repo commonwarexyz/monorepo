@@ -303,6 +303,8 @@ impl Shared {
                 let ready = admitted.is_ok() && shared.open_direct().is_some();
                 let wait = shared.opening.lock().take();
                 drop(wait);
+                // Release the job's file reference before waking any reader.
+                drop(shared);
                 let _ = send.send(ready);
             });
         }
