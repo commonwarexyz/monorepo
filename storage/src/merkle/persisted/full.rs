@@ -44,11 +44,9 @@ use tracing::warn;
 
 /// Append-only wrapper around [`batch::UnmerkleizedBatch`].
 ///
-/// The full Merkle structure's [`Merkle::sync`] only persists *appended* nodes
-/// (positions in `[journal_size, state.size())`). Overwrites to existing positions are stored in
-/// the in-memory layer but never flushed, so they would be silently lost on crash recovery. This
-/// wrapper prevents that by exposing only append and merkleize operations, hiding `update_leaf*`
-/// at compile time.
+/// [`Merkle::sync`] only persists appended nodes. This wrapper exposes only appends, but
+/// [`Self::merkleize`] returns a generic batch whose children can overwrite nodes.
+/// [`Merkle::apply_batch`] therefore checks the entire unapplied chain for overwrites.
 pub struct UnmerkleizedBatch<F: Family, D: Digest, S: Strategy> {
     inner: batch::UnmerkleizedBatch<F, D, S>,
 }
@@ -208,6 +206,10 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Recovery<F, E, D, S> {
         // Publish the selected journal prefix. The append path owns rollover synchronization for
         // any reconstructed nodes.
         let journal = (*self.journal).finish(*self.retained_size).await?;
+
+        // Hide nodes below the recorded boundary in the oldest blob. Rounding the journal
+        // start up to a leaf can cross a blob that still holds the only copy of a pin.
+        let (journal, _) = journal.prune(*self.metadata_prune_pos).await?;
         Merkle {
             mem: Box::new(self.mem),
             pruned_to_pos: self.effective_prune_pos,
@@ -463,7 +465,7 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
     ///
     /// 2. **Reuse**: range.start < existing_size <= range.end
     ///    - Keeps existing journal data
-    ///    - Prunes the journal toward `range.start` (section-aligned)
+    ///    - Hides nodes before `range.start` and removes whole blobs below it
     ///
     /// 3. **Ahead**: retained data covers range.start but ends after range.end
     ///    - Truncates the journal to `range.end` during initialization
@@ -582,6 +584,9 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
         (journal, _) = journal.prune(*prune_pos).await?;
         let journal = (*journal).finish(*journal_size).await?;
 
+        // Recovery prunes whole blobs. Hide the nodes before the boundary in the oldest blob too.
+        let (journal, _) = journal.prune(*prune_pos).await?;
+
         Ok(Self {
             mem: Box::new(mem),
             pruned_to_pos: prune_pos,
@@ -645,8 +650,8 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::ElementPruned`] for the first of `positions` that falls below the
-    /// journal's pruning boundary.
+    /// Returns [`Error::ElementPruned`] for the first position below the journal's pruning
+    /// boundary that memory cannot serve.
     pub async fn get_nodes(&self, positions: &[Position<F>]) -> Result<Vec<D>, Error<F>> {
         assert!(
             positions.is_sorted_by(|a, b| a < b),
@@ -900,17 +905,17 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
         Ok(())
     }
 
-    /// Apply a merkleized batch to the structure.
+    /// Apply a batch of appends, skipping already applied ancestors.
     ///
-    /// A batch is valid if the structure has not been modified since the batch
-    /// chain was created, or if only ancestors of this batch have been applied.
-    /// Already-committed ancestors are skipped automatically.
-    /// Applying a batch from a different fork returns [`Error::StaleBatch`].
+    /// # Errors
+    ///
+    /// Returns the errors of [`Mem::apply_batch`], and [`Error::DataCorrupted`] if this batch
+    /// or any ancestor to be applied overwrites a node.
     pub fn apply_batch(
         mut self,
         batch: &batch::MerkleizedBatch<F, D, S>,
     ) -> Result<Self, Error<F>> {
-        self.mem.apply_batch(batch)?;
+        self.mem.apply_appends(batch)?;
         Ok(self)
     }
 
@@ -1080,7 +1085,10 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> crate::merkle::storage::Stor
 mod tests {
     use super::*;
     use crate::{
-        journal::contiguous::fixed::{Config as JConfig, Journal},
+        journal::contiguous::{
+            Mutable as _,
+            fixed::{Config as JConfig, Journal},
+        },
         merkle::{
             Bagging::ForwardFold, Location, LocationRangeExt as _, Position, Proof,
             hasher::Standard, mmb, mmr,
@@ -3354,9 +3362,14 @@ mod tests {
                     assert!(merkle.metadata.keys().next().is_none());
                 }
 
-                // Pruning to 10 falls inside blob 0 and removes no blob, so both cases still
-                // store every node, in blobs 0 through 2.
-                assert_eq!(merkle.journal.bounds(), 0..*end_pos);
+                // Pruning to 10 falls inside blob 0 and removes no blob, so both cases still store
+                // every node, in blobs 0 through 2. The pruned journal reads from `pruned_to_pos`.
+                let start = if boundary_leaves == 11 {
+                    *merkle.pruned_to_pos
+                } else {
+                    0
+                };
+                assert_eq!(merkle.journal.bounds(), start..*end_pos);
                 assert_eq!(node_blob_names(&context, &cfg).await, vec![0, 1, 2]);
                 drop(merkle);
 
@@ -3658,13 +3671,18 @@ mod tests {
         let boundary = Location::<F>::new(11);
 
         // Pruning to 10 stores the pins of 10 in metadata. Pick one that is also a pin of the sync
-        // boundary at 11.
+        // boundary at 11. Recovery can read the retained digest even though the live journal
+        // hides it.
         let merkle = seed_recovery_tree::<F>(&context, cfg.clone(), 22).await;
         let mut merkle = merkle.prune(Location::new(10)).await.unwrap();
         let pos = F::nodes_to_pin(boundary)
             .find(|pos| merkle.metadata.get(&U64::new(NODE_PREFIX, **pos)).is_some())
             .unwrap();
-        assert!(merkle.journal.read(*pos).await.is_ok());
+        assert!(merkle.journal.prune_target(0) <= *pos);
+        assert!(matches!(
+            merkle.journal.read(*pos).await,
+            Err(JError::ItemPruned(p)) if p == *pos
+        ));
 
         // A present metadata pin remains authoritative even when the journal has its digest.
         merkle.metadata.put(U64::new(NODE_PREFIX, *pos), Vec::new());
@@ -3753,6 +3771,62 @@ mod tests {
     #[test]
     fn test_init_sync_rejects_missing_pin_mmb() {
         deterministic::Runner::default().start(init_sync_rejects_missing_pin_inner::<mmb::Family>);
+    }
+
+    #[test]
+    fn recovered_boundary_keeps_its_pins_after_an_append() {
+        deterministic::Runner::default().start(|context| async move {
+            let hasher = Standard::<Sha256>::new(ForwardFold);
+            let cfg = Config {
+                items_per_blob: NZU64!(2),
+                ..test_config()
+            };
+            let merkle = seed_recovery_tree::<mmr::Family>(&context, cfg.clone(), 16).await;
+
+            // Interrupt a prune to leaf 12 just before removing the blob at positions 20 and 21.
+            let (mut merkle, _) = merkle.update_metadata(Position::new(22)).await.unwrap();
+            (merkle.journal, _) = merkle.journal.prune(20).await.unwrap();
+
+            // A sync from leaf 8 records its pins, then stops before resetting the journal.
+            //
+            //              first node    pins
+            // metadata          15       14
+            // journal           20
+            // next leaf         22       14, 21
+            merkle.metadata.remove(&U64::new(NODE_PREFIX, 21));
+            merkle.metadata = merkle
+                .metadata
+                .put_sync(U64::new(PRUNED_TO_PREFIX, 0), 8u64.to_be_bytes().to_vec())
+                .await
+                .unwrap();
+            drop(merkle);
+
+            // A successful open must leave the recovered tree safe to extend and reopen.
+            let merkle = Merkle::<mmr::Family, _, Digest, Sequential>::init(
+                context.child("recover"),
+                &hasher,
+                cfg.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(merkle.bounds().start, Location::new(12));
+            let batch = merkle.new_batch().add(&hasher, &test_digest(16));
+            let batch = batch.merkleize(merkle.mem(), &hasher);
+            let merkle = merkle.apply_batch(&batch).unwrap().sync().await.unwrap();
+            let root = merkle.root(&hasher, 0).unwrap();
+            drop(merkle);
+
+            let reopened = Merkle::<mmr::Family, _, Digest, Sequential>::init(
+                context.child("reopen"),
+                &hasher,
+                cfg,
+            )
+            .await
+            .unwrap();
+            assert_eq!(reopened.bounds(), Location::new(12)..Location::new(17));
+            assert_eq!(reopened.root(&hasher, 0).unwrap(), root);
+            reopened.proof(&hasher, Location::new(12), 0).await.unwrap();
+        });
     }
 
     fn init_recovery_prune_crash_inner<F: Family>() {
@@ -5278,6 +5352,76 @@ mod tests {
         executor.start(full_historical_proof_pruned_elements_inner::<mmb::Family>);
     }
 
+    /// Assert that `mmr`, opened as `label`, holds `size` nodes with `root` and proves leaves from
+    /// `start` but not before it.
+    async fn assert_pruned_at<F: Family>(
+        label: &str,
+        mmr: &Merkle<F, deterministic::Context, Digest, Sequential>,
+        hasher: &Standard<Sha256>,
+        size: Position<F>,
+        root: Digest,
+        start: Location<F>,
+    ) {
+        assert_eq!(mmr.size(), size, "{label}");
+        assert_eq!(mmr.root(hasher, 0).unwrap(), root, "{label}");
+        assert_eq!(mmr.bounds().start, start, "{label}");
+        let below = mmr.proof(hasher, Location::new(0), 0).await;
+        assert!(
+            matches!(below, Err(Error::ElementPruned(_))),
+            "{label}: {below:?}"
+        );
+        mmr.proof(hasher, start, 0).await.unwrap();
+    }
+
+    /// A prune inside a blob hides the leaves before it. Reopening through [Merkle::init] or
+    /// [Merkle::init_sync] keeps them hidden, though the journal still stores their nodes.
+    async fn full_reopen_keeps_prune_inside_blob_inner<F: Family>(context: deterministic::Context) {
+        let hasher = Standard::<Sha256>::new(ForwardFold);
+        let cfg = Config {
+            items_per_blob: NZU64!(512),
+            ..test_config()
+        };
+        let mmr = seed_recovery_tree::<F>(&context, cfg.clone(), 64).await;
+
+        // Every node lies in the first blob, so the prune removes nothing from storage.
+        let prune_loc = Location::<F>::new(10);
+        let mmr = mmr.prune(prune_loc).await.unwrap();
+        let size = mmr.size();
+        let root = mmr.root(&hasher, 0).unwrap();
+        assert_pruned_at("pruned", &mmr, &hasher, size, root, prune_loc).await;
+        drop(mmr);
+
+        let mmr =
+            Merkle::<F, _, Digest, Sequential>::init(context.child("reopen"), &hasher, cfg.clone())
+                .await
+                .unwrap();
+        assert_pruned_at("reopened", &mmr, &hasher, size, root, prune_loc).await;
+        drop(mmr);
+
+        let sync_cfg = SyncConfig::<F, sha256::Digest, Sequential> {
+            config: cfg,
+            range: non_empty_range!(prune_loc, Location::<F>::new(64)),
+            pinned_nodes: None,
+        };
+        let mmr = Merkle::<F, _, Digest, Sequential>::init_sync(context.child("sync"), sync_cfg)
+            .await
+            .unwrap();
+        assert_pruned_at("synced", &mmr, &hasher, size, root, prune_loc).await;
+        mmr.destroy().await.unwrap();
+    }
+
+    #[test_traced]
+    fn test_full_reopen_keeps_prune_inside_blob_mmr() {
+        let executor = deterministic::Runner::default();
+        executor.start(full_reopen_keeps_prune_inside_blob_inner::<mmr::Family>);
+    }
+
+    #[test_traced]
+    fn test_full_reopen_keeps_prune_inside_blob_mmb() {
+        let executor = deterministic::Runner::default();
+        executor.start(full_reopen_keeps_prune_inside_blob_inner::<mmb::Family>);
+    }
+
     async fn full_append_while_historical_proof_is_available_inner<F: Family>(
         context: deterministic::Context,
     ) {
@@ -5818,6 +5962,69 @@ mod tests {
     fn test_stale_batch_mmb() {
         let executor = deterministic::Runner::default();
         executor.start(full_stale_batch_inner::<mmb::Family>);
+    }
+
+    /// An append-only child must be rejected if replaying a dropped ancestor would overwrite
+    /// a peak that the full tree has already synced.
+    async fn reject_inherited_overwrite<F: Family>(context: deterministic::Context) {
+        let hasher = Standard::<Sha256>::new(ForwardFold);
+        let tree = Merkle::<F, _, Digest, Sequential>::init(
+            context.child("storage"),
+            &hasher,
+            test_config(),
+        )
+        .await
+        .unwrap();
+        let mut seed = tree.new_batch();
+        for i in 0..5 {
+            seed = seed.add(&hasher, &test_digest(i));
+        }
+        let seed = seed.merkleize(tree.mem(), &hasher);
+        let tree = tree.apply_batch(&seed).unwrap();
+        let overwrite = seed
+            .new_batch()
+            .update_leaf(&hasher, Location::new(0), b"replacement")
+            .unwrap()
+            .merkleize(tree.mem(), &hasher);
+        let parent = overwrite
+            .new_batch()
+            .add(&hasher, b"parent")
+            .merkleize(tree.mem(), &hasher);
+        drop(overwrite);
+        let child = parent
+            .new_batch()
+            .add(&hasher, b"child")
+            .merkleize(tree.mem(), &hasher);
+
+        // At both five and seven leaves, the first four leaves share a peak in MMR and MMB.
+        // Sync writes that peak once. Replaying the overwrite would change it only in memory.
+        let tree = tree.sync().await.unwrap();
+        assert!(matches!(
+            tree.apply_batch(&child),
+            Err(Error::DataCorrupted(_))
+        ));
+
+        let reopened = Merkle::<F, _, Digest, Sequential>::init(
+            context.child("reopen"),
+            &hasher,
+            test_config(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reopened.root(&hasher, 0).unwrap(),
+            seed.root(&hasher, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_reject_inherited_overwrite_mmr() {
+        deterministic::Runner::default().start(reject_inherited_overwrite::<mmr::Family>);
+    }
+
+    #[test]
+    fn test_reject_inherited_overwrite_mmb() {
+        deterministic::Runner::default().start(reject_inherited_overwrite::<mmb::Family>);
     }
 
     /// Regression: `new_batch` must return the append-only full wrapper.

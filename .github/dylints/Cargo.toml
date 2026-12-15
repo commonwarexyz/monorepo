@@ -1,0 +1,11 @@
+[workspace]
+members = [
+    "benchmark_allocator",
+    "borrowed_child_context",
+    "child_attribute_name_conflict",
+    "implied_bounds",
+    "owned_span_parent",
+    "span_name_style",
+    "tracing_int_fields",
+]
+resolver = "2"

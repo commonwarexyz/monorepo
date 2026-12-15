@@ -19,14 +19,11 @@ use std::{
     time::Duration,
 };
 
-/// Type-erased accessor returning the oldest operation location still retained
-/// by a validator's database set (the minimum across all databases).
-///
-/// Used by pruning properties to observe that QMDB actually discarded
-/// historical operations through the live actor.
-pub(crate) type OldestRetained =
+/// First readable operation in the validator's full QMDB.
+pub(crate) type PruningBoundary =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = u64> + Send>> + Send + Sync>;
 
+pub(super) const LOG_ITEMS_PER_BLOB: NonZeroU64 = NZU64!(7);
 pub(super) const EPOCH_LENGTH: NonZeroU64 = NZU64!(u64::MAX);
 pub(super) const NAMESPACE: &[u8] = b"stateful_e2e_test";
 pub(super) const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
@@ -102,7 +99,7 @@ pub(crate) struct MockValidatorState<V: Variant, S: Roster = MockScheme<ed25519:
     pub(super) marshal: marshal::core::Mailbox<S, V>,
     pub(super) state_sync_resumed: bool,
     pub(super) state_sync_height: Option<u64>,
-    pub(super) oldest_retained: OldestRetained,
+    pub(super) pruning_boundary: PruningBoundary,
 }
 
 impl<V: Variant, S: Roster> PartialEq for MockValidatorState<V, S> {
@@ -133,7 +130,9 @@ where
     }
 
     pub(crate) async fn oldest_retained(&self) -> u64 {
-        (self.oldest_retained)().await
+        // The pruning test starts at genesis. Infer the first retained blob from the live boundary.
+        let boundary = (self.pruning_boundary)().await;
+        boundary - boundary % LOG_ITEMS_PER_BLOB
     }
 }
 

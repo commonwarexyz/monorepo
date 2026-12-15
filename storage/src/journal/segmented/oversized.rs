@@ -860,11 +860,12 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         Ok(journal)
     }
 
-    /// Prune both journals. Returns true if any sections were pruned.
+    /// Remove sections below `min` from both journals and reject access to them until restart.
+    /// The floor never decreases, even if no sections exist. Returns true only on removal.
     ///
-    /// Prunes index first, then glob. This order ensures crash safety:
-    /// - If crash after index prune but before glob: orphan data in glob (acceptable)
-    /// - If crash before index prune: no change, retry works
+    /// Tracked journals retire durable validation markers before deleting their sections.
+    /// Removing each index before its values keeps the prune from stranding a reference
+    /// to deleted bytes. Recovery discards any orphaned values.
     pub async fn prune(mut self, min: u64) -> Result<(Self, bool), Error> {
         // Remove and durably sync tracked floors before their section names can be deleted and
         // later reused.
@@ -883,11 +884,17 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
             self.tracking = Some(tracking);
         }
 
+        // Remove references before releasing the bytes they name.
         let index_pruned;
         (self.index, index_pruned) = self.index.prune(min).await?;
         let value_pruned;
         (self.values, value_pruned) = self.values.prune(min).await?;
         Ok((self, index_pruned || value_pruned))
+    }
+
+    /// Evict complete index pages before `position`. Values live in an uncached glob.
+    pub(crate) fn prune_prefix(&self, section: u64, position: u64) -> Result<(), Error> {
+        self.index.prune_prefix(section, position)
     }
 
     /// Get index size for checkpoint.
@@ -1047,27 +1054,20 @@ impl<E: Context, I: Record, V: CodecShared> Recovery<E, I, V> {
         if self.in_progress || self.interrupted || self.validation.failed {
             return Err(Error::ReplayFailed);
         }
-        let mut journal = Pending {
-            index: self.index.finish().await?,
-            values: self.values,
-        };
 
-        // Apply each section's first invalid position to the index only after replay releases the
-        // index journal. Each truncation is durable before the alignment truncates the values past
-        // it, and the exact retained lengths are then published as the next marker generation.
-        let chunk_size = FixedJournal::<E, I>::CHUNK_SIZE as u64;
-        for (section, items) in self.validation.truncations {
-            let index_size = items.checked_mul(chunk_size).ok_or(Error::OffsetOverflow)?;
-            journal.index = journal
+        // Durably trim each index at its first invalid value before releasing value bytes.
+        // Stage the next markers only once both journals agree on the retained lengths.
+        Pending {
+            index: self
                 .index
-                .truncate_pending_section(section, index_size)
-                .await?;
+                .finish_with_truncations(self.validation.truncations)
+                .await?,
+            values: self.values,
         }
-        journal
-            .align_values_to_index()
-            .await?
-            .reconcile_markers(self.tracking)
-            .await
+        .align_values_to_index()
+        .await?
+        .reconcile_markers(self.tracking)
+        .await
     }
 }
 
