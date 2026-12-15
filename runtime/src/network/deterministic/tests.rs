@@ -6,8 +6,8 @@ use crate::{
     network::{deterministic as DeterministicNetwork, tests},
 };
 use bytes::Bytes;
-use commonware_macros::test_group;
-use commonware_utils::{NZDuration, SystemTimeExt as _};
+use commonware_macros::{select, test_group};
+use commonware_utils::{NZDuration, SystemTimeExt as _, channel::oneshot};
 use futures::{
     FutureExt as _,
     future::join,
@@ -486,19 +486,22 @@ fn test_blackholed_dials_do_not_multiply_wakeups_or_leak() {
                 .await
             });
 
-        // An unrelated link update must not wake either parked dial.
+        // Park both dials, then refresh the dial table on every unrelated change.
         oracle.add_link(ip_a, ip_c, Link::ZERO).unwrap();
-        for i in 1..=20u64 {
-            world.sleep(Duration::from_millis(10)).await;
+        world.sleep(Duration::from_millis(10)).await;
+        for behavior in [Behavior::Blackhole, Behavior::Deliver]
+            .into_iter()
+            .cycle()
+            .take(20)
+        {
             oracle
-                .update_link(ip_a, ip_c, Link::new(Duration::from_millis(i)))
+                .update_link(ip_a, ip_c, Link::ZERO.with_behavior(behavior))
                 .unwrap();
+            world.sleep(Duration::from_millis(10)).await;
         }
-        assert!(
-            polls.load(Ordering::Relaxed) < 100,
-            "blackholed dials multiplied wakeups: {}",
-            polls.load(Ordering::Relaxed)
-        );
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
+
+        // Canceling both parked dials releases their timers and registrations.
         dialer.abort();
         let _ = dialer.await;
         let inner = oracle.fabric.inner.lock();
@@ -819,7 +822,7 @@ fn test_fail_behavior_jitter_ingress_cap_backpressure_and_set_online() {
         oracle.limit_bandwidth(ip_b, None, Some(64 * 1024));
         let (mut s3, _) = c_a.dial(SocketAddr::new(ip_b, 8010)).await.unwrap();
         let (_, _, mut r3) = l.accept().await.unwrap();
-        let payload = vec![0xABu8; super::DEFAULT_BUFFER_SIZE * 2];
+        let payload = vec![0xABu8; 128 * 1024];
         let t0 = world.current();
         let send_task = h_a.context().child("sender").spawn({
             let payload = payload.clone();
@@ -829,8 +832,9 @@ fn test_fail_behavior_jitter_ingress_cap_backpressure_and_set_online() {
         send_task.await.unwrap();
         assert_eq!(received.as_ref(), payload.as_slice());
 
-        // 128 KiB at 64 KiB/s ingress takes at least 2 seconds + 10ms propagation.
-        assert!(world.current().duration_since(t0).unwrap() >= Duration::from_millis(2010));
+        // The reader must pull the first window before the second can start.
+        // Each 64 KiB window takes 1 s to transmit and 10 ms to propagate.
+        assert!(world.current().duration_since(t0).unwrap() >= Duration::from_millis(2020));
     });
 }
 
@@ -1734,19 +1738,21 @@ fn test_writer_deadline_after_pipe_removal(#[case] crash: bool) {
 }
 
 #[rstest]
-#[case::arrival(true, false)]
-#[case::deadline(false, false)]
-#[case::eof(false, true)]
-fn test_sibling_wakes_during_cancel(#[case] second_byte: bool, #[case] close: bool) {
+#[case::only_byte(1, false, false)]
+#[case::arrival(2, true, false)]
+#[case::deadline(2, false, false)]
+#[case::eof(2, false, true)]
+fn test_sibling_wakes_during_cancel(
+    #[case] len: usize,
+    #[case] second_byte: bool,
+    #[case] close: bool,
+) {
     let ms = Duration::from_millis;
     let config = DeterministicConfig::default()
-        .with_read_write_timeout((!close).then(|| NZDuration!(ms(2))));
+        .with_timeout(Some(ms(15)))
+        .with_read_write_timeout((len == 2 && !close).then(|| NZDuration!(ms(4))));
     DeterministicRunner::new(config).simulate(|world| async move {
-        // A full window on X delays Y's bytes on the same link.
-        //
-        //              0 ms            1 ms          2 ms          20 ms
-        //   X          cancel ------------------------------------- due
-        //   Y          first byte      second byte   read deadline
+        // Park Y in its own task so the controller cannot poll the read to completion.
         let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
         let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
         let addr = SocketAddr::new(b.ip(), 8080);
@@ -1755,6 +1761,19 @@ fn test_sibling_wakes_during_cancel(#[case] second_byte: bool, #[case] close: bo
         let (_, _, first_rx) = listener.accept().await.unwrap();
         let (mut other, _) = a.dial(addr).await.unwrap();
         let (_, _, mut receiver) = listener.accept().await.unwrap();
+        let (parked, waiting) = oneshot::channel();
+        let reader = b.child("reader").spawn(move |_| async move {
+            let mut read = Box::pin(receiver.recv(len));
+            assert!(futures::poll!(&mut read).is_pending());
+            parked.send(()).unwrap();
+            read.await
+        });
+        waiting.await.unwrap();
+
+        // X fills its window. Y's first byte is due but cannot pass X on the same link.
+        //
+        //   worker     cancel X -> deliver Y -> pause in X's wake
+        //   executor                              |-> run Y before releasing X
         let net = world.network();
         net.add_link(a.ip(), b.ip(), Link::new(ms(20))).unwrap();
         let (entered, entering) = std::sync::mpsc::channel();
@@ -1766,39 +1785,36 @@ fn test_sibling_wakes_during_cancel(#[case] second_byte: bool, #[case] close: bo
                 .is_pending()
         );
 
-        // Park Y before cancellation releases its first byte.
+        // Only the two-byte reads need another arrival, a deadline or EOF.
         net.update_link(a.ip(), b.ip(), Link::ZERO).unwrap();
         other.send(b"a").await.unwrap();
         if second_byte {
             net.update_link(a.ip(), b.ip(), Link::new(ms(1))).unwrap();
             other.send(b"b").await.unwrap();
         }
-        let count = Arc::new(WakeCount(AtomicUsize::new(0)));
-        let mut read = Box::pin(receiver.recv(2));
-        assert!(
-            read.as_mut()
-                .poll(&mut TaskContext::from_waker(&waker(count.clone())))
-                .is_pending()
-        );
-
-        // The last byte, deadline or EOF can finish Y while the worker is notifying X.
+        // The watchdog releases the worker even if no socket event wakes Y.
         let worker = std::thread::spawn(move || drop(first_rx));
         entering.recv().unwrap();
         if close {
             drop(other);
-        } else {
-            world.sleep(ms(if second_byte { 1 } else { 2 })).await;
         }
-        let wakes = count.0.load(Ordering::Relaxed);
+        let result = select! {
+            result = reader => Some(result.unwrap()),
+            _ = world.sleep(ms(10)) => None,
+        };
         pause.1.wait();
         worker.join().unwrap();
-        assert!(wakes > 0);
-        if second_byte {
-            assert_eq!(read.await.unwrap().coalesce(), b"ab");
+
+        // The single byte must suffice without a second send, EOF or I/O timer.
+        let result = result.expect("reader did not progress while the worker was paused");
+        if len == 1 {
+            assert_eq!(result.unwrap().coalesce(), b"a");
+        } else if second_byte {
+            assert_eq!(result.unwrap().coalesce(), b"ab");
         } else if close {
-            assert!(matches!(read.await, Err(Error::RecvFailed)));
+            assert!(matches!(result, Err(Error::RecvFailed)));
         } else {
-            assert!(matches!(read.await, Err(Error::Timeout)));
+            assert!(matches!(result, Err(Error::Timeout)));
         }
     });
 }

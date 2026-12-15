@@ -285,9 +285,11 @@ pub struct Config {
     /// its own manager counts itself. The simulator panics if a set goes over the limit.
     pub max_peers_per_set: NonZeroUsize,
 
-    /// True if peers should disconnect upon being blocked. While production networking would
-    /// typically disconnect, for testing purposes it may be useful to keep peers connected,
-    /// allowing byzantine actors the ability to continue sending messages.
+    /// When enabled, a block discards messages still in flight in both directions after
+    /// delivering those already due. New messages are dropped while either peer blocks
+    /// the other. Link settings survive the block.
+    ///
+    /// Disable this to record blocks while allowing Byzantine peers to keep sending.
     pub disconnect_on_block: bool,
 
     /// The maximum number of peer sets each peer tracks (`tracked_peer_sets`). When a peer tracks
