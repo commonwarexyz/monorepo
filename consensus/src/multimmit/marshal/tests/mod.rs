@@ -1,5 +1,7 @@
 //! Shared deterministic Marshal scenarios.
 
+#[cfg(test)]
+mod boundary;
 pub(crate) mod delivery;
 #[cfg(test)]
 mod engine;

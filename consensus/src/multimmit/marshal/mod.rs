@@ -36,7 +36,9 @@
 //! for historical lookups. [`handoff::Handoff`] persists the selected proof pair,
 //! delivers any remaining payments in old chain order and acknowledges the epoch
 //! boundary before the next segment opens. Keep the old segment available until
-//! all transfer and application custody obligations are released.
+//! all transfer and application custody obligations are released. A returning
+//! node can [pull the selected proof pair by epoch](boundary) and recover
+//! the old segment even if it missed every live notification.
 //!
 //! # Structure
 //!
@@ -61,6 +63,7 @@
 //!
 //! A storage failure stops marshal; no store is used after a failed mutation.
 
+pub mod boundary;
 mod config;
 pub mod epochs;
 pub mod handoff;

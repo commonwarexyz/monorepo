@@ -30,7 +30,7 @@ const fn default_limits() -> SealLimits {
     SealLimits::new(NZUsize!(16), NZUsize!(64), NZUsize!(64 * 1024))
 }
 
-fn seal_config<'a, S: Fixture>(
+pub(super) fn seal_config<'a, S: Fixture>(
     prefix: &'a str,
     protocol: &'a Protocol<D>,
     scheme: &'a Generic<S>,
@@ -119,7 +119,7 @@ fn adopt_successor_with_prior<S: Fixture>(
     (opening, active)
 }
 
-async fn write_journal_changes<S: Fixture>(
+pub(super) async fn write_journal_changes<S: Fixture>(
     context: &deterministic::Context,
     prefix: &str,
     committee: &Committee<S>,
@@ -287,10 +287,21 @@ fn crash_restart_after_import_hydrates_without_predecessor_access() {
         )
         .await
         .unwrap();
-        let seal1 = seal::<_, Sha256, _>(
+        assert!(matches!(
+            seal_for(
+                context.child("wrong_slot"),
+                seal_config("old1", &old.config, &old.verifier),
+                &ending,
+                Participant::new(0),
+            )
+            .await,
+            Err(OpenError::InvalidArtifact)
+        ));
+        let seal1 = seal_for(
             context.child("s1"),
-            seal_config("old1", &old.config, &old.signers[1]),
+            seal_config("old1", &old.config, &old.verifier),
             &ending,
+            Participant::new(1),
         )
         .await
         .unwrap();
@@ -570,6 +581,16 @@ fn two_phase_fencing_precedes_lost_signature_and_recovers_from_fenced_crash() {
             }],
         )
         .await;
+        assert!(matches!(
+            seal_for(
+                context.child("missing_signer"),
+                seal_config("lost_a", &old.config, &old.verifier),
+                &ending,
+                Participant::new(0),
+            )
+            .await,
+            Err(OpenError::SignerRequired)
+        ));
         let (rec_ctx, recordings) = RecordingContext::new(context.child("seal_a"));
         let sealed_a = seal::<_, Sha256, _>(
             rec_ctx,

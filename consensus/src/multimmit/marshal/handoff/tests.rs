@@ -25,7 +25,11 @@ use std::collections::BTreeMap;
 type S = Bls<MinPk, Aggregate>;
 type Headers = BTreeMap<BlockRef<D>, TransactionBlockHeader<D>>;
 
-fn make_quorum(c: &Committee<S>, view: u64, reports: &[Bytes]) -> Lqc<S, D> {
+pub(in crate::multimmit::marshal) fn make_quorum(
+    c: &Committee<S>,
+    view: u64,
+    reports: &[Bytes],
+) -> Lqc<S, D> {
     let genesis = c.config.genesis();
     let pred = c.codec().successor.then_some(genesis.vqc());
     let leader = if c.codec().closing(View::new(view)) {
@@ -106,7 +110,7 @@ fn payment_chain(
         .collect()
 }
 
-fn build_selected(
+pub(in crate::multimmit::marshal) fn build_selected(
     old: &Committee<S>,
     per_chain: &[Vec<TransactionBlockHeader<D>>],
     cert_suffix: usize,

@@ -83,14 +83,19 @@ fn a_progress_subscription_waits_for_progress() {
         assert_ne!(progress, initial);
         assert!(progress.proven > initial.proven || progress.delivered > initial.delivered);
 
-        // A subscription from a stale progress answers at once with the current one.
-        let current = mailbox.subscribe_progress(initial).await.unwrap();
-        assert_eq!(current, mailbox.progress().await.unwrap());
-
-        // Only an acknowledgement advances the acknowledged output.
+        // The empty opening can close between two reads without a block ack.
+        // Wait for that last change before comparing the stale subscription.
         let expected = harness.script.ordered();
         harness.wait_delivered(0, expected.len()).await;
-        let mut progress = mailbox.progress().await.unwrap();
+        let history = harness.script.views[0].history.commitment::<Sha256>();
+        let current = harness
+            .wait_progress(0, |p| p.closed_history == Some(history))
+            .await;
+        assert_ne!(current.closed_history, initial.closed_history);
+        assert_eq!(mailbox.subscribe_progress(initial).await.unwrap(), current);
+
+        // Only an acknowledgement advances the acknowledged output.
+        let mut progress = current;
         assert_eq!(progress.acknowledged.get(), 0);
         harness.applications[0].acknowledge_next();
         while progress.acknowledged.get() == 0 {
