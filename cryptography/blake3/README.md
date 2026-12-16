@@ -1,14 +1,9 @@
 # commonware-cryptography-blake3
 
-BLAKE3 cryptographic hash function built on `commonware-simd`.
+[![Crates.io](https://img.shields.io/crates/v/commonware-cryptography-blake3.svg)](https://crates.io/crates/commonware-cryptography-blake3)
+[![Docs.rs](https://docs.rs/commonware-cryptography-blake3/badge.svg)](https://docs.rs/commonware-cryptography-blake3)
 
-Supports standard hashing, keyed hashing, key derivation, arbitrary-length XOF output,
-Merkle subtree `hazmat` primitives, and SIMD-batched `hash_many`, `hash_pairs`, and
-`hash_chains` across AVX-512, AVX2, Armv9 SVE2 (`XAR`), NEON, and scalar targets.
-
-`KeyedBlocks` hashes batches of 64-byte messages with one key per SIMD lane.
-Supply the trailing words that vary between calls. Leading zeros count toward
-the 64 bytes. Each lane returns the first 64 bytes of keyed BLAKE3 output.
+Compute keyed and unkeyed BLAKE3 hashes, derive keys, and read variable-length output.
 
 ## Status
 

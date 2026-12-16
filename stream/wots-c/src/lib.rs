@@ -74,14 +74,31 @@
 //! +--------------------+------------+-----------+--------------------+--------------+
 //! ```
 //!
-//! Each connection signs its own record body. Both [`commonware_stream::Sender::send`] and
-//! [`commonware_stream::Sender::send_many`] pass the original payload buffers to the sink.
-//! This lets P2P share one message across peers even when their record boundaries differ.
+//! Both [`commonware_stream::Sender::send`] and [`commonware_stream::Sender::send_many`] pass the
+//! original payload buffers to the sink. Each connection signs its own record body.
 //!
 //! [`commonware_stream::Sender::send_many`] packs consecutive messages without splitting them or
 //! waiting for more. A packed body may occupy as many bytes as one length-prefixed message at the
 //! smaller of the two limits. Each message is checked against the local limit before signing. A
 //! message that exceeds only the peer's limit travels alone and the peer rejects it.
+//!
+//! ## Sharing payloads across connections
+//!
+//! Suppose two connections pass the same buffers, `cat` and `fish`, to `send_many`. Each length
+//! prefix takes one byte. A message limit of 8 bytes allows 9 body bytes per record. A limit of 4
+//! bytes allows 5. Each bracketed record omits its outer frame length.
+//!
+//! ```text
+//!                      +--> budget 9   [sig A | 3 | cat | 4 | fish]
+//! shared cat and fish -+
+//!                      +--> budget 5   [sig B | 3 | cat] [sig C | 4 | fish]
+//! ```
+//!
+//! Each sender hashes the length prefixes and borrowed payload chunks in wire order. It writes the
+//! signature into reserved header space and passes the framing and original chunks to the sink
+//! together. The first connection spends one key and the second spends two, each on its own chain.
+//!
+//! ## Validation and errors
 //!
 //! The receiver checks the frame length before reading the body. Its limit is the signature size
 //! plus the encoded size of one maximum-length message, including the length prefix. It

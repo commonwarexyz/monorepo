@@ -1,4 +1,36 @@
-//! Core FIPS 205 SLH-DSA algorithms parameterized over a [HashSuite] and [ParamSpec].
+//! The [HashSuite] and [ParamSpec] select a FIPS 205 SLH-DSA or BLAKE3-based SLH-DSA-B variant.
+//!
+//! # Filling hash lanes across leaves
+//!
+//! Each leaf of an XMSS tree is a WOTS+ public key. For a 16-byte node, a key has 35 chains, one
+//! per message or checksum digit. Computing four leaves together gives the hash kernel 140
+//! independent chains. Each carries its own leaf and chain address through all 15 steps.
+//!
+//! ```text
+//! leaf index         0             1             2             3
+//! chain starts   [0..=34]      [0..=34]      [0..=34]      [0..=34]
+//!                    |             |             |             |
+//!              15 steps per chain, batched across all four leaves
+//!                    |             |             |             |
+//! compress ends    leaf 0        leaf 1        leaf 2        leaf 3
+//!                    +------+------+             +------+------+
+//!                           |                           |
+//!                        parent 0                    parent 1
+//!                           +-------------+-------------+
+//!                                         |
+//!                                    next parent
+//! ```
+//!
+//! Each leaf combines only its own chain ends, in chain order. At each Merkle level, the signer
+//! saves the sibling for the authentication path before replacing the children with their parents.
+//!
+//! # Refilling lanes within a signature
+//!
+//! A WOTS+ digit `d` selects the node after `d` steps. Signing stops there and verification
+//! performs the remaining `15 - d` steps. For mixed lengths, the scheduler starts the longest
+//! public chains first and fills each freed lane with another chain. A zero-step chain already has
+//! its result. Saving by the original chain index preserves the order of the signature and the
+//! reconstructed public key.
 
 mod blake3_simd;
 pub(crate) mod hashes;

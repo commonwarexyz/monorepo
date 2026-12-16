@@ -16,6 +16,23 @@
 //! assert_eq!(out, [hash(b"abc"), hash(b"xyz")]);
 //! ```
 //!
+//! # Batching SHA3-256 messages of different lengths
+//!
+//! `hash_many` advances a group together while every message has a full 136-byte block. Longer
+//! messages then absorb any extra full blocks on their own. All messages need one last permutation,
+//! even when the input ends exactly on a block boundary.
+//!
+//! ```text
+//!                   together          alone           together
+//! A  136 bytes    [   136   ] --------------------> [ pad only ] --> digest A
+//! B  200 bytes    [   136   ] --------------------> [ 64 | pad ] --> digest B
+//! C  280 bytes    [   136   ] ---> [   136   ] ---> [  8 | pad ] --> digest C
+//! ```
+//!
+//! Each row has its own state. Only C needs the middle permutation. Padding each tail separately
+//! lets all three share the final permutation and keeps the digests in input order. SHA3-256 uses
+//! the FIPS 202 suffix `0x06`. Ethereum's Keccak-256 uses a different suffix.
+//!
 //! # Permutation
 //!
 //! Word `x + 5 * y` holds lane `(x, y)` in little-endian byte order. In a batch,
@@ -28,6 +45,26 @@
 //!     ...            ...           ...
 //! vectors[24]    state 0[24]   state 1[24]
 //! ```
+//!
+//! ## Three states on Armv9
+//!
+//! The Armv9 backend packs two independent states into 25 vectors. A third state can advance in
+//! integer registers while the vector pipeline works on the first two. Corresponding words stay
+//! together through all 24 rounds.
+//!
+//! ```text
+//!                      word i, for i = 0 to 24     24 rounds
+//! states A and B --->  [ A[i] | B[i] ]  ---------> vector ----> A', B'
+//! state C ---------->    C[i]           ---------> scalar ----> C'
+//! ```
+//!
+//! `permute_three` loads three adjacent columns from one array. `permute_hybrid` takes a vector
+//! pair and a separate scalar state. Both return the three results in the original layout.
+//!
+//! Most vector words use the XAR instruction to combine the column correction with a rotation. For
+//! one destination row, a separate XOR and shifts let other pipelines share the work. On AArch64
+//! the scalar words stay rotated between rounds so XOR and bit-clear instructions can absorb
+//! rotations of their operands.
 
 #![doc(
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",

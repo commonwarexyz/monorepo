@@ -1,4 +1,52 @@
-//! Core FAEST v3.0 signing, verification, and key-expansion implementation.
+//! FAEST v3.0 key expansion, signing and verification.
+//!
+//! # Expanding the seed tree
+//!
+//! Each parent seed serves as an AES key. Its node index tweaks the counter stream that produces
+//! both child seeds. Parents at the same depth are independent, so one batch can fill the next
+//! level directly in heap order. With 16-byte seeds, each parent needs two AES blocks.
+//!
+//! ```text
+//!                            seed 0
+//!                      +-------+-------+
+//!                      |               |
+//! batch inputs       seed 1          seed 2
+//!                   tweak 1         tweak 2
+//!                  +---+---+       +---+---+
+//!                  |       |       |       |
+//! next level    [seed 3|seed 4] [seed 5|seed 6]
+//! ```
+//!
+//! The commitment groups the leaves into trees. Trees of equal depth have the same number of leaf
+//! commitments, so their hashes can share a SHAKE batch. The final hash absorbs one digest per tree
+//! in tree order, independent of the batch width.
+//!
+//! # Searching for an opening
+//!
+//! The last challenge determines which leaves stay hidden. The signer tries consecutive counters
+//! until the challenge has the required trailing zero bits and the opening fits the signature. For
+//! FAEST-128, the fixed input fills one 168-byte SHAKE128 block exactly.
+//!
+//! ```text
+//! [56-byte second challenge | 7 proof values of 16 bytes]
+//!                           |
+//!                      permute once
+//!                           |
+//!              [add domain and padding]
+//!                           |
+//!             +-------------+-------------+
+//!             |             |             |
+//!          XOR 0         XOR 1         XOR 2       ...
+//!             |             |             |
+//!          permute       permute       permute
+//!             |             |             |
+//!        candidate 0   candidate 1   candidate 2
+//! ```
+//!
+//! Each lane XORs a four-byte counter into its copy of the padded state. The signer checks
+//! candidates in counter order. It tries to open the tree only after the bit check passes. If an
+//! opening needs too many sibling seeds, the signer can try the next candidate without repeating
+//! the batch.
 
 pub(crate) mod bavc;
 pub(crate) mod fields;

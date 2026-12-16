@@ -2,6 +2,30 @@
 //!
 //! The SIMD kernels process multiple chunks or independent messages on one thread. Callers can
 //! split work across threads with the `hazmat` subtree API.
+//!
+//! # From chunks to parents
+//!
+//! The sixteen 64-byte blocks of a 1 KiB chunk must run in sequence. Different chunks can advance
+//! together. For a 32 KiB message, the AVX-512 kernel runs two groups of sixteen lanes. Each lane
+//! has its own chunk counter and produces an eight-word chaining value (CV).
+//!
+//! ```text
+//!                group A                       group B
+//! chunks      0     1     2     3   ...     16    17    18    19   ...
+//!             |     |     |     |            |     |     |     |
+//!            CV0   CV1   CV2   CV3          CV16  CV17  CV18  CV19
+//!             +--+--+     +--+--+            +--+--+     +--+--+
+//!                v           v                  v           v
+//! parent         0           1                  8           9
+//! packed lane    0           1                  2           3
+//! ```
+//!
+//! Each parent block holds the left child's eight words followed by the right child's eight. A
+//! shuffle takes two sibling pairs from each group, putting parents 0, 1, 8 and 9 in the first four
+//! lanes. The next compression reads this layout directly, saving a transpose back to chunk order.
+//!
+//! The same pairing reduces each level of the tree. Only the last parent of the whole message sets
+//! the root flag. A subtree that feeds another parent returns a CV without that flag.
 #![doc(
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",
     html_favicon_url = "https://commonware.xyz/favicon.ico"

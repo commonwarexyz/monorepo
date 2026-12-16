@@ -18,6 +18,37 @@
 //! assert_eq!(out, [hash(b"abc"), hash(b"xyz")]);
 //! ```
 //!
+//! # Packing Merkle nodes and positioned updates
+//!
+//! `hash_parts` builds compression blocks directly from borrowed fields for binary Merkle tree
+//! (BMT) and Merkle mountain range (MMR) parents. The same technique works for QMDB updates. Each
+//! row shows one message. Brackets give field sizes in bytes. The last eight bytes encode the total
+//! length in bits.
+//!
+//! ```text
+//!                   block 0 (64 bytes)                 block 1 (64 bytes)
+//!              +--------------------------------+---------------------------+
+//! BMT parent   | left[32] | right[32]           | pad              | 512    |
+//! MMR parent   | pos[8] | left[32] | right[24]  | right[8]  | pad  | 576    |
+//! QMDB update  | pos[8] | operation[56]         | rest[9]   | pad  | 584    |
+//!   + next key | pos[8] | operation[56]         | rest[41]  | pad  | 840    |
+//!              +--------------------------------+---------------------------+
+//! ```
+//!
+//! A 32-byte digest and a four- or eight-byte position form a 36- or 40-byte leaf. Both fit in a
+//! single padded block. A BMT parent fills the first block exactly, so every BMT parent shares the
+//! same padding block and the hardware SHA kernels can reuse its message schedule. An MMR position
+//! pushes the last eight bytes of the right child into the second block.
+//!
+//! The QMDB examples use a one-byte tag, a 32-byte key and a 32-byte value. The ordered update
+//! appends a 32-byte next key. Knowing the suffix length lets the kernel pack the last block
+//! without joining the slices.
+//!
+//! `hash_pair_parts` interleaves two parents with the same layout. For `hash_many`, adjacent
+//! messages of equal length can share the round loop. NEON processes groups of four, then pairs and
+//! singles. On x86v4c, short groups use SHA-NI pairs or a single stream. For larger groups, the
+//! kernel transposes up to sixteen messages into AVX-512 lanes.
+//!
 //! # Block compression
 //!
 //! Each call advances every state by one 64-byte block. Supply message words in big-endian

@@ -27,6 +27,52 @@
 //! - [consensus] and [impl_certificate_wots_c!] authenticate vote keys with epoch Merkle trees.
 //! - [commonware-stream-wots-c](https://docs.rs/commonware-stream-wots-c) authenticates ordered
 //!   records with chained signatures.
+//!
+//! # Preparing a signature
+//!
+//! The message digest and salt determine one digit per chain for a given key. The signer searches
+//! for a salt that satisfies the profile's digit constraints. A prepared key stores every chain
+//! position, so after the search the signer can gather the selected nodes directly. A stateless
+//! signer computes each chain only as far as its digit.
+//!
+//! For `W16`, each chain has 16 positions. A digit of 5 divides the work between the signer and
+//! verifier.
+//!
+//! ```text
+//! position      0 -----------> 5 ---------------------> 15
+//!               |    5 steps   |       10 steps          |
+//!            secret        signed node                  tip
+//!                              |                         |
+//!                          signature              public key input
+//! ```
+//!
+//! The 32 digits sum to 240. Verification therefore needs `32 * 15 - 240 = 240` chain steps in
+//! total. `verify_batch` checks the digits first, pools chains across signatures that pass this
+//! check, then compares each recovered key with the expected key at the original input index.
+//!
+//! # Searching several salts per compression
+//!
+//! The salt counter is separate from the counter that identifies the one-time key. For BLAKE3
+//! profiles with 16-byte nodes, each keyed output block supplies four candidate digests. The high
+//! counter bits select the block number and the low two bits select the digest.
+//!
+//! ```text
+//! input    [48 zero bytes | 12-byte salt prefix | block number 1]
+//!                                   |
+//!                             keyed BLAKE3
+//!                                   |
+//! output        [  0..16  | 16..32  | 32..48  | 48..64  ]   bytes
+//! counter           4         5         6         7
+//!                                       |
+//!                          salt = prefix || LE32(6)
+//! ```
+//!
+//! The signer derives the salt prefix from secret key material and the message digest. Both parties
+//! derive the BLAKE3 key from the label, one-time key counter and message digest.
+//!
+//! SIMD lanes test consecutive blocks together. If counter 6 is the first match, the signer appends
+//! 6 to the prefix as a little-endian 32-bit integer. The verifier goes directly to bytes 32
+//! through 47 of block 1.
 
 #![doc(
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",
