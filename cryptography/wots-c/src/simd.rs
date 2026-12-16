@@ -1308,7 +1308,6 @@ impl Grind<'_> {
 
 pub(crate) struct Blake3GrindOp<'a>(pub(crate) Grind<'a>);
 
-// With a zero salt prefix, only the last word can be nonzero.
 macro_rules! blake3_grind {
     ($op:expr, $simd:expr, $compress:ident) => {{
         let op = $op;
@@ -1317,12 +1316,6 @@ macro_rules! blake3_grind {
                 $simd,
                 #[inline(always)]
                 |r, k, m| $compress::<S, 8>($simd, r, k, m),
-            )
-        } else if op.salt_prefix[..12] == [0; 12] {
-            op.blake3::<S, 4>(
-                $simd,
-                #[inline(always)]
-                |r, k, m| $compress::<S, 15>($simd, r, k, m),
             )
         } else {
             op.blake3::<S, 4>(
@@ -3133,8 +3126,7 @@ mod tests {
                 with_table: true,
             });
 
-            // Check both the derived salt prefix and the all-zero prefix used by chained
-            // signatures.
+            // A valid prefix may also consist entirely of zeros.
             for prefix in [&salt_prefix, &[0u8; MAX_N]] {
                 RunGrind {
                     base_key: &base_key,

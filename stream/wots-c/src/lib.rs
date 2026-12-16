@@ -10,7 +10,7 @@
 //! authenticated starting point and every frame in order. Start a fresh chain after a restart.
 //!
 //! The defaults are `WotsCBlake3W256Balanced` for streams and `WotsCBlake3W256` for broadcast.
-//! Both add 276 signature bytes per record. `WotsCBlake3W16` uses smaller key tables.
+//! Both add 288 signature bytes per record. `WotsCBlake3W16` uses smaller key tables.
 //!
 //! # Handshake
 //!

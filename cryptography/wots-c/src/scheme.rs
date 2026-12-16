@@ -45,7 +45,7 @@ const DOMAIN_BASE_KEY: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_BASE_KEY";
 /// Derives a secret salt key for one counter.
 const DOMAIN_SALT_KEY: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_SALT_KEY";
 
-/// Derives the message-specific prefix of a standalone salt.
+/// Derives the message-specific prefix of a signature salt.
 const DOMAIN_SALT_PREFIX: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_SALT_PREFIX";
 
 /// Commits the chain tips to a public key.
@@ -99,7 +99,7 @@ pub trait Parameters:
     /// Encoded one-time signature (`(L + 1) * N` bytes).
     type Signature: Array;
 
-    /// Encoded chained signature of `(L + 1) * N + 4` bytes.
+    /// Encoded next public key and signature (`(L + 2) * N` bytes).
     type ChainedSignature: Array;
 }
 
@@ -415,7 +415,7 @@ impl Parameters for W512 {
     const TARGET_SUM: u32 = 4900;
     type PublicKey = FixedBytes<16>;
     type Signature = FixedBytes<240>;
-    type ChainedSignature = FixedBytes<244>;
+    type ChainedSignature = FixedBytes<{ Self::N + Self::Signature::SIZE }>;
 }
 
 /// Sixteen chains with 16-byte nodes give a 272-byte signature. The target sum of 2,585 leaves
@@ -431,7 +431,7 @@ impl Parameters for W256 {
     const TARGET_SUM: u32 = 2585;
     type PublicKey = FixedBytes<16>;
     type Signature = FixedBytes<272>;
-    type ChainedSignature = FixedBytes<276>;
+    type ChainedSignature = FixedBytes<{ Self::N + Self::Signature::SIZE }>;
 }
 
 /// Sixteen chains with 16-byte nodes and a midpoint sum of 2,040. The signature occupies 272 bytes.
@@ -446,7 +446,7 @@ impl Parameters for W256Balanced {
     const TARGET_SUM: u32 = 2040;
     type PublicKey = FixedBytes<16>;
     type Signature = FixedBytes<272>;
-    type ChainedSignature = FixedBytes<276>;
+    type ChainedSignature = FixedBytes<{ Self::N + Self::Signature::SIZE }>;
 }
 
 /// Thirty-two chains of at most 15 steps each. The 528-byte signature uses 16-byte nodes and a
@@ -462,7 +462,7 @@ impl Parameters for W16 {
     const TARGET_SUM: u32 = 240;
     type PublicKey = FixedBytes<16>;
     type Signature = FixedBytes<528>;
-    type ChainedSignature = FixedBytes<532>;
+    type ChainedSignature = FixedBytes<{ Self::N + Self::Signature::SIZE }>;
 }
 
 /// Twenty-four chains with 24-byte nodes and a target sum of 3,060. The signature occupies 600
@@ -478,7 +478,7 @@ impl Parameters for W256_192 {
     const TARGET_SUM: u32 = 3060;
     type PublicKey = FixedBytes<24>;
     type Signature = FixedBytes<600>;
-    type ChainedSignature = FixedBytes<604>;
+    type ChainedSignature = FixedBytes<{ Self::N + Self::Signature::SIZE }>;
 }
 
 /// Thirty-two chains with 32-byte nodes and a target sum of 4,080. The signature occupies 1,056
@@ -494,7 +494,7 @@ impl Parameters for W256_256 {
     const TARGET_SUM: u32 = 4080;
     type PublicKey = FixedBytes<32>;
     type Signature = FixedBytes<1056>;
-    type ChainedSignature = FixedBytes<1060>;
+    type ChainedSignature = FixedBytes<{ Self::N + Self::Signature::SIZE }>;
 }
 
 /// Generic WOTS+C variant parameterized over hash family `H` and profile `P`.
@@ -572,23 +572,6 @@ pub(crate) fn derive_key_tweak<S: private::HashSuite>(label: &Label, counter: u6
     S::hash_32(&[DOMAIN_CHAIN_KEY, label, &counter.to_le_bytes()])
 }
 
-/// All signing modes use the same search and digit order. Only the salt prefix differs.
-fn grind_salt<V: Variant>(base_key: &[u8; 32], salt_prefix: &[u8]) -> (u32, [u16; MAX_L]) {
-    let (counter, digest) = <V::Suite as private::HashSuite>::grind_salt(simd::Grind {
-        base_key,
-        salt_prefix,
-        n: V::N,
-        w: V::W,
-        target_sum: V::TARGET_SUM,
-    });
-
-    // Extract digits only for the winning counter.
-    let mut digits = [0u16; MAX_L];
-    let sum = extract_digits(&digest, V::N, V::W, &mut digits[..V::L]);
-    debug_assert_eq!(sum, Some(V::TARGET_SUM));
-    (counter, digits)
-}
-
 /// Encodes `(chain_idx, pos)` into a unique 32-bit step tweak (`chain_idx < 32`, `pos < W <= 512`).
 #[inline(always)]
 const fn chain_tweak(chain: usize, pos: u32) -> u32 {
@@ -624,27 +607,47 @@ fn compute_salt_key<S: private::HashSuite>(
     S::hash_secret_32(&[DOMAIN_SALT_KEY, seed, label, &counter.to_le_bytes()])
 }
 
-/// Derives the salt prefix from a secret key and the message digest. Standalone and consensus
-/// signatures reveal the prefix alongside the winning counter.
-#[inline]
-fn compute_secret_salt_prefix<S: private::HashSuite>(
+/// Writes the message-specific salt and returns the chain positions it selects.
+///
+/// ```text
+///   secret-derived prefix  |  first valid counter (LE)
+///         N - 4 bytes      |          4 bytes
+/// ```
+fn grind_salt<V: Variant>(
     salt_key: &[u8; 32],
     label: &Label,
     counter: u64,
     msg_digest: &[u8; 32],
-    n: usize,
-) -> [u8; MAX_N] {
-    let mut full = S::hash_secret_32(&[
+    salt: &mut [u8],
+) -> [u16; MAX_L] {
+    // The secret salt key prevents precomputing chain positions for chosen messages.
+    let (prefix, suffix) = salt.split_at_mut(V::N - 4);
+    let mut full = <V::Suite as private::HashSuite>::hash_secret_32(&[
         DOMAIN_SALT_PREFIX,
         salt_key,
         label,
         &counter.to_le_bytes(),
         msg_digest,
     ]);
-    let mut out = [0u8; MAX_N];
-    out[..n].copy_from_slice(&full[..n]);
+    prefix.copy_from_slice(&full[..prefix.len()]);
     full.zeroize();
-    out
+
+    // Find the first counter that satisfies the digit constraints.
+    let base_key = compute_base_key::<V::Suite>(label, counter, msg_digest);
+    let (ctr, digest) = <V::Suite as private::HashSuite>::grind_salt(simd::Grind {
+        base_key: &base_key,
+        salt_prefix: prefix,
+        n: V::N,
+        w: V::W,
+        target_sum: V::TARGET_SUM,
+    });
+    suffix.copy_from_slice(&ctr.to_le_bytes());
+
+    // Extract digits only for the winning counter.
+    let mut digits = [0u16; MAX_L];
+    let sum = extract_digits(&digest, V::N, V::W, &mut digits[..V::L]);
+    debug_assert_eq!(sum, Some(V::TARGET_SUM));
+    digits
 }
 
 #[inline]
@@ -779,9 +782,7 @@ impl<V: Variant> Signature<V> {
         counter: u64,
         msg_digest: &[u8; 32],
     ) -> Option<PublicKey<V>> {
-        let n = V::N;
-        let raw = self.raw.as_ref();
-        recover_public_key_with_salt::<V>(label, counter, msg_digest, &raw[..n], &raw[n..])
+        recover_public_key_from_bytes::<V>(label, counter, msg_digest, self.as_ref())
     }
 }
 
@@ -841,14 +842,14 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for Signature<V> {
     }
 }
 
-fn recover_public_key_with_salt<V: Variant>(
+fn recover_public_key_from_bytes<V: Variant>(
     label: Label,
     counter: u64,
     msg_digest: &[u8; 32],
-    salt: &[u8],
-    nodes: &[u8],
+    signature: &[u8],
 ) -> Option<PublicKey<V>> {
     let n = V::N;
+    let (salt, nodes) = signature.split_at(n);
     let l = V::L;
     let w = V::W;
 
@@ -889,12 +890,11 @@ fn recover_public_key_with_salt<V: Variant>(
     Some(hash_pk_from_tips::<V>(&label, counter, &tips[..l]))
 }
 
-/// A chained signature authenticates the message and the next public key. The next key supplies
-/// the randomness described in [ChainSigner], so the first `N - 4` salt bytes are zero and omitted.
+/// A chained signature authenticates the message and the next public key together.
 ///
 /// ```text
-///   next public key  |  salt counter (LE)  |  chain nodes
-///       N bytes      |       4 bytes       |  L * N bytes
+///   next public key  |  salt     |  chain nodes
+///       N bytes      |  N bytes  |  L * N bytes
 /// ```
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ChainedSignature<V: Variant> {
@@ -910,17 +910,15 @@ impl<V: Variant> ChainedSignature<V> {
 
     /// Returns the 4-byte little-endian salt grind counter.
     pub fn salt_counter(&self) -> u32 {
-        let raw = self.raw.as_ref();
         u32::from_le_bytes(
-            raw[V::N..V::N + 4]
+            self.signature()[V::N - 4..V::N]
                 .try_into()
-                .expect("the four-byte counter must follow the next key"),
+                .expect("the salt ends with a four-byte counter"),
         )
     }
 
-    #[inline]
-    fn nodes(&self) -> &[u8] {
-        &self.raw.as_ref()[V::N + 4..]
+    fn signature(&self) -> &[u8] {
+        &self.raw.as_ref()[V::N..]
     }
 }
 
@@ -997,7 +995,7 @@ pub struct PreparedKey<V: Variant> {
     /// Commitment to all chain tips.
     #[zeroize(skip)]
     public_key: PublicKey<V>,
-    /// Secret salt derivation key. Chained signatures use a zero prefix and leave this field zero.
+    /// Secret salt derivation key for this counter.
     salt_key: [u8; 32],
     /// Each row holds one word from the same position in all chains.
     ///
@@ -1012,7 +1010,7 @@ impl<V: Variant> PreparedKey<V> {
     /// Generates a precomputed key table and its `PublicKey<V>` for `(seed, label, counter)`.
     pub fn generate(seed: &[u8; SEED_LEN], label: Label, counter: u64) -> Self {
         let table = vec![0u32; V::W * (V::N / 4) * V::L];
-        Self::generate_with_table(seed, label, counter, table, true)
+        Self::generate_with_table(seed, label, counter, table)
     }
 
     fn generate_with_table(
@@ -1020,7 +1018,6 @@ impl<V: Variant> PreparedKey<V> {
         label: Label,
         counter: u64,
         mut table: Vec<u32>,
-        with_salt_key: bool,
     ) -> Self {
         // Reused storage must hold every word of every chain position.
         let n = V::N;
@@ -1062,23 +1059,18 @@ impl<V: Variant> PreparedKey<V> {
         starts.zeroize();
         <V::Suite as private::HashSuite>::run_chains(&mut jobs[..l], n, Some((&mut table, l)));
 
-        // Only standalone keys need a secret salt prefix.
+        // Commit the tips and derive the salt key for the same counter.
         let mut tips = [[0u8; MAX_N]; MAX_L];
         for i in 0..l {
             tips[i] = jobs[i].val;
         }
         let public_key = hash_pk_from_tips::<V>(&label, counter, &tips[..l]);
-        let salt_key = if with_salt_key {
-            compute_salt_key::<V::Suite>(seed, &label, counter)
-        } else {
-            [0u8; 32]
-        };
 
         Self {
             label,
             counter,
             public_key,
-            salt_key,
+            salt_key: compute_salt_key::<V::Suite>(seed, &label, counter),
             table,
         }
     }
@@ -1172,14 +1164,14 @@ impl<V: Variant> PreparedKey<V> {
                 label,
                 counter: c0,
                 public_key: pk0,
-                salt_key: [0u8; 32],
+                salt_key: compute_salt_key::<V::Suite>(seed, &label, c0),
                 table: tbl0,
             },
             Self {
                 label,
                 counter: c1,
                 public_key: pk1,
-                salt_key: [0u8; 32],
+                salt_key: compute_salt_key::<V::Suite>(seed, &label, c1),
                 table: tbl1,
             },
         )
@@ -1307,34 +1299,19 @@ impl<V: Variant> PreparedKey<V> {
     /// ```
     pub fn sign(self, namespace: &[u8], msg: &[u8]) -> Signature<V> {
         // Bind the namespace and message before deriving the salt.
-        let msg_digest = &hash_message_digest::<V::Suite>(namespace, msg);
-        let n = V::N;
-        let l = V::L;
-
-        // Find the first valid counter for this message and secret salt prefix.
-        let base_key = compute_base_key::<V::Suite>(&self.label, self.counter, msg_digest);
-        let salt_prefix = compute_secret_salt_prefix::<V::Suite>(
-            &self.salt_key,
-            &self.label,
-            self.counter,
-            msg_digest,
-            n,
-        );
-        let (ctr, digits) = grind_salt::<V>(&base_key, &salt_prefix);
-
-        // The public digits select one precomputed node per chain.
-        let mut sig_bytes = [0u8; (MAX_L + 1) * MAX_N];
-        let sig_len = V::Signature::SIZE;
-        sig_bytes[..n - 4].copy_from_slice(&salt_prefix[..n - 4]);
-        sig_bytes[n - 4..n].copy_from_slice(&ctr.to_le_bytes());
-        self.write_nodes(&digits[..l], &mut sig_bytes[n..sig_len]);
-
-        Signature::decode(Copying(&sig_bytes[..sig_len]))
+        let digest = hash_message_digest::<V::Suite>(namespace, msg);
+        let mut buf = [0u8; (MAX_L + 1) * MAX_N];
+        let signature = &mut buf[..V::Signature::SIZE];
+        self.write_signature(&digest, signature);
+        Signature::decode(Copying(signature))
             .expect("constructed signature must match variant size")
     }
 
-    fn write_nodes(&self, digits: &[u16], dst: &mut [u8]) {
+    fn write_signature(&self, msg_digest: &[u8; 32], dst: &mut [u8]) {
+        // Standalone and chained signatures use the same salt and node layout.
         let n = V::N;
+        let (salt, nodes) = dst.split_at_mut(n);
+        let digits = grind_salt::<V>(&self.salt_key, &self.label, self.counter, msg_digest, salt);
         let l = V::L;
         let val_words = n / 4;
 
@@ -1344,39 +1321,10 @@ impl<V: Variant> PreparedKey<V> {
             let off = i * n;
             for word_idx in 0..val_words {
                 let word = self.table[(pos * val_words + word_idx) * l + i];
-                dst[off + word_idx * 4..off + word_idx * 4 + 4]
+                nodes[off + word_idx * 4..off + word_idx * 4 + 4]
                     .copy_from_slice(&word.to_le_bytes());
             }
         }
-    }
-
-    /// The next key supplies the unpredictable input to the chained digest. Only the counter
-    /// suffix of the salt travels with the signature.
-    fn sign_chained_digest(
-        &self,
-        next_public_key: &PublicKey<V>,
-        msg_digest: &[u8; 32],
-    ) -> ChainedSignature<V> {
-        const {
-            assert!(V::ChainedSignature::SIZE == (V::L + 1) * V::N + 4);
-        }
-        let n = V::N;
-        let l = V::L;
-
-        // Chained signatures use an implicit zero prefix for the salt.
-        let base_key = compute_base_key::<V::Suite>(&self.label, self.counter, msg_digest);
-        let zero_prefix = [0u8; MAX_N];
-        let (ctr, digits) = grind_salt::<V>(&base_key, &zero_prefix);
-
-        // The next public key takes the place of a full salt on the wire.
-        let mut buf = [0u8; (MAX_L + 1) * MAX_N + 4];
-        let total_len = V::ChainedSignature::SIZE;
-        buf[..n].copy_from_slice(next_public_key.as_ref());
-        buf[n..n + 4].copy_from_slice(&ctr.to_le_bytes());
-        self.write_nodes(&digits[..l], &mut buf[n + 4..total_len]);
-
-        ChainedSignature::decode(Copying(&buf[..total_len]))
-            .expect("constructed chained signature must match variant size")
     }
 
     /// Signs directly from `(seed, label, counter)`. Use this tuple for only one message and
@@ -1402,11 +1350,10 @@ impl<V: Variant> PreparedKey<V> {
         let l = V::L;
 
         // Use the same salt search as a prepared key.
-        let base_key = compute_base_key::<V::Suite>(&label, counter, msg_digest);
+        let mut sig_bytes = [0u8; (MAX_L + 1) * MAX_N];
+        let signature = &mut sig_bytes[..V::Signature::SIZE];
         let salt_key = Zeroizing::new(compute_salt_key::<V::Suite>(seed, &label, counter));
-        let salt_prefix =
-            compute_secret_salt_prefix::<V::Suite>(&salt_key, &label, counter, msg_digest, n);
-        let (ctr, digits) = grind_salt::<V>(&base_key, &salt_prefix);
+        let digits = grind_salt::<V>(&salt_key, &label, counter, msg_digest, &mut signature[..n]);
 
         // Advance each chain only as far as its selected digit.
         let key = derive_key_tweak::<V::Suite>(&label, counter);
@@ -1437,16 +1384,12 @@ impl<V: Variant> PreparedKey<V> {
         starts.zeroize();
         <V::Suite as private::HashSuite>::run_chains(&mut jobs[..l], n, None);
 
-        // Encode the salt and the selected nodes in chain order.
-        let mut sig_bytes = [0u8; (MAX_L + 1) * MAX_N];
-        let sig_len = V::Signature::SIZE;
-        sig_bytes[..n - 4].copy_from_slice(&salt_prefix[..n - 4]);
-        sig_bytes[n - 4..n].copy_from_slice(&ctr.to_le_bytes());
+        // Append the selected nodes in chain order.
         for i in 0..l {
-            sig_bytes[(i + 1) * n..(i + 2) * n].copy_from_slice(&jobs[i].val[..n]);
+            signature[(i + 1) * n..(i + 2) * n].copy_from_slice(&jobs[i].val[..n]);
         }
 
-        Signature::decode(Copying(&sig_bytes[..sig_len]))
+        Signature::decode(Copying(signature))
             .expect("constructed signature must match variant size")
     }
 }
@@ -1570,13 +1513,11 @@ fn chained_digest_parts<V: Variant>(
 
 /// Signs an ordered sequence of messages. Each signature commits to the next public key.
 ///
-/// The next key must remain unpredictable until the current message is fixed. It replaces
-/// the secret salt prefix used for standalone signatures. Revealing it early lets an attacker
-/// search for two messages with the same chain positions before requesting a signature.
+/// The signer derives the salt from the current secret key and the record digest.
+/// Knowing the next public key alone does not reveal the salt.
 ///
 /// ```text
-///   current public key    message fixed    revealed in signature
-///   K[i]              -> message[i]     -> K[i+1], salt counter, nodes
+///   K[i] verifies (message[i], K[i+1]) -> K[i+1] verifies the next record
 /// ```
 ///
 /// [Self::sign] prepares the next key before returning if a counter remains. [Self::sign_deferred]
@@ -1599,7 +1540,6 @@ impl<V: Variant> Drop for ChainSigner<V> {
 
 impl<V: Variant> ChainSigner<V> {
     /// Prepares keys 0 and 1. Use a fresh secret seed for each chain, including after a restart.
-    /// Keep future public keys private until the signature that introduces them.
     pub fn new(seed: [u8; SEED_LEN], label: Label) -> Self {
         // The first signature needs both the current key and the next public key.
         let needed = V::W * (V::N / 4) * V::L;
@@ -1614,8 +1554,8 @@ impl<V: Variant> ChainSigner<V> {
             )
         } else {
             (
-                PreparedKey::generate_with_table(&seed, label, 0, vec![0u32; needed], false),
-                PreparedKey::generate_with_table(&seed, label, 1, vec![0u32; needed], false),
+                PreparedKey::generate(&seed, label, 0),
+                PreparedKey::generate(&seed, label, 1),
             )
         };
         Self {
@@ -1677,7 +1617,7 @@ impl<V: Variant> ChainSigner<V> {
             let buf = core::mem::take(&mut self.spare0);
             self.next = Some(
                 self.seed
-                    .expose(|s| PreparedKey::generate_with_table(s, label, c1, buf, false)),
+                    .expose(|s| PreparedKey::generate_with_table(s, label, c1, buf)),
             );
         }
     }
@@ -1704,7 +1644,14 @@ impl<V: Variant> ChainSigner<V> {
         let next = self.next.take().ok_or(Error::CounterExhausted)?;
         let next_public_key = next.public_key();
         let digest = chained_digest_parts::<V>(&next_public_key, namespace, parts);
-        let sig = self.current.sign_chained_digest(&next_public_key, &digest);
+
+        // Prefix the salted signature with the next key it authenticates.
+        let mut buf = [0u8; (MAX_L + 2) * MAX_N];
+        let record = &mut buf[..V::ChainedSignature::SIZE];
+        record[..V::N].copy_from_slice(next_public_key.as_ref());
+        self.current.write_signature(&digest, &mut record[V::N..]);
+        let sig = ChainedSignature::decode(Copying(record))
+            .expect("constructed chained signature must match variant size");
 
         // Keep up to two consumed tables for the next refill. The signer wipes spare storage on
         // drop.
@@ -1774,20 +1721,12 @@ impl<V: Variant> ChainVerifier<V> {
             return false;
         };
 
-        // Reconstruct the omitted salt prefix and authenticate the next key with the message.
-        let n = V::N;
+        // Authenticate the next key with the message under the current key.
         let next_public_key = sig.next_public_key();
         let digest = chained_digest_parts::<V>(&next_public_key, namespace, &[msg]);
-        let mut salt = [0u8; MAX_N];
-        salt[n - 4..n].copy_from_slice(&sig.salt_counter().to_le_bytes());
-        let ok = recover_public_key_with_salt::<V>(
-            self.label,
-            self.counter,
-            &digest,
-            &salt[..n],
-            sig.nodes(),
-        )
-        .is_some_and(|pk| pk == self.expected_pk);
+        let ok =
+            recover_public_key_from_bytes::<V>(self.label, self.counter, &digest, sig.signature())
+                .is_some_and(|pk| pk == self.expected_pk);
 
         // A failed verification leaves both the expected key and counter unchanged.
         if ok {
@@ -1989,18 +1928,27 @@ mod tests {
     }
 
     #[rstest]
-    #[case::blake3_w16(PhantomData::<WotsCBlake3W16>)]
+    #[case::blake3_w512(PhantomData::<WotsCBlake3W512>)]
     #[case::blake3_w256(PhantomData::<WotsCBlake3W256>)]
+    #[case::blake3_w256_bal(PhantomData::<WotsCBlake3W256Balanced>)]
+    #[case::blake3_w16(PhantomData::<WotsCBlake3W16>)]
     #[case::sha256_w16(PhantomData::<WotsCSha256W16>)]
+    #[case::sha256_192(PhantomData::<WotsCSha256_192>)]
     #[case::sha3_w16(PhantomData::<WotsCSha3W16>)]
+    #[case::sha3_256(PhantomData::<WotsCSha3_256>)]
     fn chained_signer_verifier_roundtrip<V: Variant>(#[case] _v: PhantomData<V>) {
         let mut signer = ChainSigner::<V>::new(SEED, LABEL);
         let mut verifier = ChainVerifier::<V>::new(LABEL, signer.public_key());
 
         for i in 0..5u64 {
-            // Both signing modes reveal the next key when they sign the current message.
+            // Derive the next key before choosing a message. The current key supplies the salt.
             let current = signer.public_key();
+            let next = PreparedKey::<V>::public_key_only(&SEED, LABEL, i + 1);
             let msg = format!("frame-{i}").into_bytes();
+            let digest = chained_digest_parts::<V>(&next, NS, &[&msg]);
+            let expected = PreparedKey::<V>::sign_stateless_digest(&SEED, LABEL, i, &digest);
+
+            // Exercise paired and single key refills with both signing modes.
             let sig = if i % 2 == 0 {
                 signer.sign(NS, &msg).unwrap()
             } else {
@@ -2010,16 +1958,25 @@ mod tests {
                 sig
             };
             assert_eq!(signer.counter(), i + 1);
-            assert_eq!(sig.next_public_key(), signer.public_key());
+            assert_eq!(signer.public_key(), next);
 
-            // Changing just the next key must leave the verifier at the current key.
-            let mut raw = sig.encode().to_vec();
-            assert_eq!(raw.len(), ChainedSignature::<V>::SIZE);
-            raw[0] ^= 1;
-            let altered = ChainedSignature::<V>::decode(Copying(raw.as_slice())).unwrap();
-            assert!(!verifier.verify(NS, &msg, &altered));
-            assert_eq!(verifier.expected_public_key(), &current);
-            assert_eq!(verifier.counter(), i);
+            // The signature after the next key must match stateless signing byte for byte.
+            let n = V::N;
+            let raw = sig.encode();
+            assert_eq!(raw.len(), (V::L + 2) * n);
+            assert_eq!(&raw[..n], next.as_ref());
+            assert_eq!(&raw[n..], expected.as_ref());
+            assert_eq!(sig.salt_counter().to_le_bytes(), expected[n - 4..n]);
+
+            // Changing the next key, salt prefix, counter or a node must leave the chain intact.
+            for offset in [0, n, 2 * n - 1, 2 * n] {
+                let mut altered = raw.to_vec();
+                altered[offset] ^= 1;
+                let altered = ChainedSignature::<V>::decode(Copying(&altered)).unwrap();
+                assert!(!verifier.verify(NS, &msg, &altered));
+                assert_eq!(verifier.expected_public_key(), &current);
+                assert_eq!(verifier.counter(), i);
+            }
 
             // Wrong message fails without advancing verifier state.
             assert!(!verifier.verify(NS, b"tampered", &sig));
