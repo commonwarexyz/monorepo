@@ -296,15 +296,19 @@ mod tests {
                 inputs: self.0,
                 out: &mut out,
             });
-            for (inputs, expected) in self.0.chunks_exact(2).zip(out.chunks_exact(2)) {
-                let (a, b) = inputs[0].split_at(inputs[0].len() / 3);
+
+            // Compare each complete pair with its two batch digests.
+            let (pairs, _) = self.0.as_chunks::<2>();
+            let (digests, _) = out.as_chunks::<2>();
+            for (&[left, right], expected) in pairs.iter().zip(digests) {
+                let (a, b) = left.split_at(left.len() / 3);
                 let mut pair = [[0; 32]; 2];
                 simd.execute(Pair {
                     left: &[a, &[], b],
-                    right: &[inputs[1]],
+                    right: &[right],
                     out: &mut pair,
                 });
-                assert_eq!(pair, expected);
+                assert_eq!(&pair, expected);
             }
             out
         }
