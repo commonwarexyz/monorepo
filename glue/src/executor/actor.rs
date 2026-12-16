@@ -398,8 +398,8 @@ where
         spawn_cell!(self.context, self.run())
     }
 
-    /// Starts replay before the successor marshal can open. After the executor
-    /// acknowledges the last boundary input, activate the successor and pass its
+    /// Starts replay before the successor marshal can open. After the application
+    /// acknowledges the boundary, activate the successor and pass its
     /// marshal to the returned function before delivering live inputs.
     /// Repeat any prune request made before attachment.
     ///

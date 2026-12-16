@@ -90,12 +90,16 @@
 //! replay of inputs it applied in the previous epoch.
 //!
 //! After marshal persists the selection, call [`Executor::start_replay`] and
-//! [`Pin::seed`](crate::checkpoint::Pin::seed) before any input, including
-//! after a crash during handoff. Replay the remaining inputs
-//! in order, including any payment tail. Wait for the executor to acknowledge
-//! those inputs before acknowledging the boundary. Activate the successor,
-//! open its marshal and attach it to the executor. Keep serving the pin and
-//! replay data until the successor can meet the same obligations despite faults.
+//! [`Pin::seed`](crate::checkpoint::Pin::seed). Repeat both calls after a crash
+//! during handoff. Until activation, use only the selected pin as a sync target
+//! for this partition. Seeding must succeed before the first replayed input and
+//! before acknowledging the boundary, even if no inputs remain.
+//!
+//! Replay the remaining inputs in order, including any payment tail. Wait for
+//! the executor to acknowledge them. Record the boundary durably in application
+//! state before acknowledging `Delivery::End`. Activate the successor, open its
+//! marshal and attach it to the executor. Keep serving the pin and replay data
+//! until the successor can meet the same obligations despite faults.
 //!
 //! # State Sync
 //!
