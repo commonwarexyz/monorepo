@@ -21,10 +21,15 @@ use super::{
     BatchContext, InitError, ManagedDb, Merkleized as MerkleizedTrait, Shared, StateSyncDb,
     SyncEngineConfig, Unmerkleized as UnmerkleizedTrait, validate_initialization,
 };
+use commonware_cryptography::Digest;
 use commonware_runtime::Handle;
-use commonware_storage::qmdb::{
-    Error,
-    sync::{self, MerkleizedBatch as _},
+use commonware_storage::{
+    merkle::{Family, Location},
+    qmdb::{
+        Error,
+        chain::Bounds,
+        sync::{self, MerkleizedBatch as _},
+    },
 };
 use commonware_utils::channel::{mpsc, ring};
 use std::{future::Future, ops::Deref, sync::Arc};
@@ -61,6 +66,34 @@ pub trait Qmdb: sync::Database<Config: Send> + Sync {
     fn start_sync(
         self,
     ) -> impl Future<Output = Result<(Self, Handle<()>), Error<Self::Family>>> + Send;
+
+    /// Warm what a child of `batch` reads to raise the inactivity floor (see
+    /// [`ManagedDb::prefetch_floor`]). The default implementation reads nothing.
+    fn prefetch_floor(
+        &self,
+        _batch: &Arc<Self::MerkleizedBatch>,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        async {}
+    }
+}
+
+/// Returns how many operations that a database holding `size` operations counts as active the
+/// floor raise of a child of the batch with `bounds` may pass, starting from the batch's floor.
+///
+/// A floor raise appends an operation at the tip for every operation it decides, and every other
+/// operation it passes that the database counts as active was superseded by a write of the raising
+/// batch or of an ancestor the database has not applied. The count is therefore the operations
+/// appended between the database and `bounds`'s tip, plus those of a child that appends no more
+/// operations than the batch.
+pub(super) fn floor_candidates<F: Family, D: Digest>(
+    bounds: &Bounds<F, D>,
+    size: Location<F>,
+) -> usize {
+    let tip = *bounds.tip.size;
+    let pending = tip.saturating_sub(*size);
+    let appended = tip - *bounds.base.size;
+    let candidates = pending.saturating_add(appended);
+    usize::try_from(candidates).unwrap_or(usize::MAX)
 }
 
 /// A [`Qmdb`] batch before merkleization, reading through to its database's applied state.
@@ -185,6 +218,10 @@ impl<D: Qmdb> ManagedDb<D::Context> for D {
 
     async fn prune(self, target: &Self::SyncTarget) -> Result<Self, Error<D::Family>> {
         sync::Database::prune_to_target(self, target).await
+    }
+
+    fn prefetch_floor(&self, batch: &Merkleized<D>) -> impl Future<Output = ()> + Send + 'static {
+        Qmdb::prefetch_floor(self, &batch.inner)
     }
 
     fn sync_target(&self) -> Self::SyncTarget {

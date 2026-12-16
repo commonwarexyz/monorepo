@@ -124,11 +124,16 @@ pub trait DbAny: BatchableDb<Key: Key, Value: CodecShared + Clone> + Send + Sync
         keys: &[Q],
     ) -> impl Future<Output = ()> + Send + 'static;
 
-    /// Return a future that reads the first `candidates` active operations at or above the
-    /// inactivity floor into the page cache, so a later batch can raise the floor without storage
-    /// I/O. The future does not borrow the database, so it can run alongside any database
-    /// operation. The same reopen restriction as [Self::prefetch] applies. Failures are logged.
-    fn prefetch_floor(&self, candidates: usize) -> impl Future<Output = ()> + Send + 'static;
+    /// Return a future that reads the first `candidates` operations at or above `floor` that the
+    /// store counts as active into the page cache, so a later batch building on a state whose
+    /// inactivity floor is `floor` can raise it without storage I/O. The future does not borrow
+    /// the database, so it can run alongside any database operation. The same reopen restriction
+    /// as [Self::prefetch] applies. Failures are logged.
+    fn prefetch_floor(
+        &self,
+        floor: Location<Self::Family>,
+        candidates: usize,
+    ) -> impl Future<Output = ()> + Send + 'static;
 
     /// Returns the root digest of the authenticated store.
     fn root(&self) -> Self::Digest;

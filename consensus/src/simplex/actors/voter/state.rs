@@ -533,15 +533,12 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         Some(deadline)
     }
 
-    /// Constructs a nullify vote for the current view, if eligible.
+    /// Returns `(is_retry, nullify)` for the current view. A different view, a finalize decision or
+    /// an inability to sign yields `None`.
     ///
-    /// `reason` labels why the view timed out (as returned by
-    /// [`Self::next_timeout`]) and is only used for metrics. Retries are not
-    /// counted because the timeout metric tracks timed-out views, not rebroadcasts.
-    ///
-    /// Returns `Some((is_retry, nullify))` where `is_retry` is true when this is not the first
-    /// nullify emission for `view`. Returns `None` if `view` is not the current view or if we
-    /// have already broadcast a finalize vote for this view.
+    /// When the leader is known, the first signed nullify vote increments the timeout counter for
+    /// that leader and the `reason` from [`Self::next_timeout`]. Retries leave the counter
+    /// unchanged.
     pub fn construct_nullify(
         &mut self,
         view: View,
@@ -550,11 +547,11 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         if view != self.view {
             return None;
         }
-        let (is_retry, leader) = {
+        let (is_retry, nullify, leader) = {
             let round = self.create_round(view);
-            (round.construct_nullify()?, round.leader().cloned())
+            let (is_retry, nullify) = round.construct_nullify()?;
+            (is_retry, nullify, round.leader().cloned())
         };
-        let nullify = Nullify::sign::<D>(&self.scheme, Rnd::new(self.epoch, view))?;
         self.nullify_views.insert(view);
         if !is_retry && let Some(leader) = leader {
             self.timeouts
@@ -749,8 +746,8 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
             .and_then(|round| round.construct_notarize().cloned())?;
         self.prepare_optimistic_successor(view);
 
-        // Signing can only fail if we are a verifier, so we don't need to worry about
-        // unwinding our broadcast toggle.
+        // The round has reserved this vote. A verifier or exhausted signer cannot issue it on a
+        // later attempt either.
         Notarize::sign(&self.scheme, candidate)
     }
 
@@ -798,8 +795,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         }
         let candidate = self.views.get_mut(&view)?.construct_finalize()?.clone();
 
-        // Signing can only fail if we are a verifier, so we don't need to worry about
-        // unwinding our broadcast toggle.
+        // The finalize decision stands even if a verifier or exhausted signer cannot sign.
         Finalize::sign(&self.scheme, candidate)
     }
 
@@ -845,6 +841,39 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         self.views
             .get_mut(&view)
             .and_then(|round| round.broadcast_finalization())
+    }
+
+    /// Recovers the slot spent by a local vote. Certificates need no separate recovery because the
+    /// voter syncs its own vote before publishing it.
+    pub fn recover_artifact(&self, artifact: &Artifact<S, D>) -> Option<u64> {
+        let attestation = match artifact {
+            Artifact::Notarize(n) => &n.attestation,
+            Artifact::Nullify(n) => &n.attestation,
+            Artifact::Finalize(f) => &f.attestation,
+            _ => return None,
+        };
+
+        // Check ownership even below the replay floor. A listener that opens a signer's partition
+        // could otherwise prune the vote needed for recovery.
+        assert!(
+            self.is_me(attestation.signer),
+            "journaled votes must belong to the local signer"
+        );
+        if !self.scheme.is_stateful() {
+            // Stateless schemes can leave the journaled signature undecoded.
+            return None;
+        }
+
+        // A missing slot would let the signer reuse a one-time key.
+        let signature = attestation
+            .signature
+            .get()
+            .expect("the journaled signature must decode");
+        Some(
+            self.scheme
+                .recover_signature(signature)
+                .expect("a stateful signer must recover the slot from its own signature"),
+        )
     }
 
     /// Replays a journaled artifact into the appropriate round during recovery.
@@ -1940,7 +1969,7 @@ mod tests {
         simplex::{
             elector::{Config as _, Dynamic, RoundRobin, RoundRobinElector, Terms},
             mocks,
-            scheme::ed25519,
+            scheme::{ed25519, wots_c},
             types::{
                 Finalization, Finalize, Notarization, Notarize, Nullification, Nullify, Proposal,
             },
@@ -1953,11 +1982,14 @@ mod tests {
         ed25519::PublicKey,
         sha256::{Digest as Sha256Digest, Sha256},
     };
+    use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
     use commonware_macros::test_traced;
     use commonware_p2p::Recipients;
     use commonware_parallel::Sequential;
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
-    use commonware_utils::{NZDuration, NZU32, NonZeroDuration, futures::AbortablePool, non_empty};
+    use commonware_utils::{
+        NZDuration, NZU32, NonZeroDuration, TestRng, futures::AbortablePool, non_empty,
+    };
     use std::{marker::PhantomData, sync::Arc, time::Duration};
 
     fn round_robin<S: certificate::Scheme>(scheme: &S) -> RoundRobinElector<S> {
@@ -10241,6 +10273,119 @@ mod tests {
             // Leader of view 4 may differ since it's a new term (depends on election).
             // Just verify the leader is set.
             assert!(state.leader_index(View::new(4)).is_some());
+        });
+    }
+
+    #[test]
+    fn post_restart_nullify_retry_reuses_replayed_signature_without_burning_slot() {
+        let runtime = deterministic::Runner::default();
+        runtime.start(|context| async move {
+            // Give each validator a fresh signing tree.
+            let namespace = b"ns".to_vec();
+            let mut rng_before = TestRng::new(42);
+            let Fixture {
+                schemes: schemes_before,
+                ..
+            } = wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(
+                &mut rng_before,
+                &namespace,
+                4,
+            );
+
+            // Recreate the same validator keys with the signing slot reset to zero.
+            let mut rng_after = TestRng::new(42);
+            let Fixture {
+                schemes: schemes_after,
+                ..
+            } = wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(&mut rng_after, &namespace, 4);
+
+            // Keep the epoch and timeout schedule fixed across the restart.
+            let make_cfg = |scheme: wots_c::Scheme<_, WotsCBlake3W16, Epoch2p4Roots2>| Config {
+                elector: round_robin(&scheme),
+                skip_budget: scheme.participants().len() as u64,
+                scheme,
+                epoch: Epoch::new(1),
+                view_retention: ViewDelta::new(20),
+                leader_timeout: Duration::from_secs(1),
+                certification_timeout: Duration::from_secs(2),
+                timeout_retry: Duration::from_secs(3),
+            };
+
+            // Start validator 0 at genesis so the same view can be replayed.
+            let mut before = State::<_, _, _, Sha256Digest>::new(
+                context.child("before"),
+                make_cfg(schemes_before[0].clone()),
+            );
+            before.set_genesis(test_genesis());
+
+            // The first timeout spends slot 0.
+            let view = before.current_view();
+            let (is_retry, first_nullify) = before
+                .construct_nullify(view, TimeoutReason::LeaderTimeout)
+                .expect("the first timeout must produce a nullify vote");
+            assert!(!is_retry);
+            assert_eq!(schemes_before[0].next_slot(), Some(1));
+
+            // Restore both the next signing slot and the signed vote from the same artifact.
+            let mut after = State::<_, _, _, Sha256Digest>::new(
+                context.child("after"),
+                make_cfg(schemes_after[0].clone()),
+            );
+            after.set_genesis(test_genesis());
+            let artifact = Artifact::Nullify(first_nullify.clone());
+            assert_eq!(after.recover_artifact(&artifact), Some(0));
+            after.replay(&artifact);
+            assert_eq!(schemes_after[0].next_slot(), Some(1));
+
+            // The first retry after replay must reuse the vote without spending slot 1.
+            let (is_retry_after, retry_nullify) = after
+                .construct_nullify(view, TimeoutReason::Retry)
+                .expect("the retry must return the replayed nullify vote");
+            assert!(is_retry_after);
+            assert_eq!(retry_nullify, first_nullify);
+            assert_eq!(schemes_after[0].next_slot(), Some(1));
+        });
+    }
+
+    #[test]
+    fn verifier_timeout_advances_to_retry_deadline() {
+        let runtime = deterministic::Runner::default();
+        runtime.start(|context| async move {
+            // A verifier knows the committee roots but has no signing key.
+            let namespace = b"ns".to_vec();
+            let mut rng = TestRng::new(43);
+            let Fixture { verifier, .. } =
+                wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(&mut rng, &namespace, 4);
+
+            // Give the leader timeout and retry interval distinct lengths.
+            let mut state = State::<_, _, _, Sha256Digest>::new(
+                context.child("verifier"),
+                Config {
+                    elector: round_robin(&verifier),
+                    skip_budget: verifier.participants().len() as u64,
+                    scheme: verifier,
+                    epoch: Epoch::new(1),
+                    view_retention: ViewDelta::new(20),
+                    leader_timeout: Duration::from_secs(1),
+                    certification_timeout: Duration::from_secs(2),
+                    timeout_retry: Duration::from_secs(3),
+                },
+            );
+            state.set_genesis(test_genesis());
+
+            // Use the leader deadline as the reference for the retry delay.
+            let view = state.current_view();
+            let (first_deadline, first_reason) = state.next_timeout();
+            assert_eq!(first_reason, TimeoutReason::LeaderTimeout);
+
+            // At the deadline the verifier has no nullify vote to send.
+            context.sleep(Duration::from_secs(1)).await;
+            assert!(state.construct_nullify(view, first_reason).is_none());
+
+            // Even without a signature, the next poll must wait a full retry interval.
+            let (retry_deadline, retry_reason) = state.next_timeout();
+            assert_eq!(retry_reason, TimeoutReason::Retry);
+            assert_eq!(retry_deadline, first_deadline + Duration::from_secs(3));
         });
     }
 }

@@ -39,7 +39,7 @@ use commonware_storage::{
         keyless::variable::{Config as KeylessConfig, Db as Keyless},
         store::{Config as StoreConfig, partitioned::Db as StorePart, unpartitioned::Db as Store},
     },
-    translator::EightCap,
+    translator::{EightCap, FourCap, Translator},
 };
 use commonware_utils::{NZU64, NZUsize, TestRng};
 use rand::{Rng, distr::Distribution};
@@ -66,10 +66,11 @@ pub type AnyOFixDb<F> = OFixed<F, Context, Digest, Digest, Sha256, EightCap, Ray
 /// Ordered "any" DB with a partitioned key index (256 partitions, P=1). Exercises the
 /// partitioned ordered index's cursor (get_mut/find/update) on apply.
 pub type AnyOFixP256Db<F> = OFixP256<F, Context, Digest, Digest, Sha256, EightCap, Rayon>;
-/// Ordered "any" DB with a partitioned key index (~16.8M partitions, P=3). The inline-SoA config
-/// for very large key sets (P=2 spills past ~33M entries), used by the `init_scale` bench.
+/// Ordered "any" DB with a partitioned key index (~16.8M partitions, P=3) and [FourCap]
+/// (3 + 4 = 7 prefix bytes, saving 4 bytes per entry over [EightCap]). The inline-SoA config
+/// for very large key sets (P=2 spills past ~33M entries), used by the `scale` bench.
 #[allow(dead_code)]
-pub type AnyOFixP3Db<F> = OFixPart<F, Context, Digest, Digest, Sha256, EightCap, 3, Rayon>;
+pub type AnyOFixP3Db<F> = OFixPart<F, Context, Digest, Digest, Sha256, FourCap, 3, Rayon>;
 /// Unordered "any" DB with a partitioned key index (65,536 partitions, P=2), used by the
 /// `init_scale` bench to exercise the unordered index's parallel index build.
 #[allow(dead_code)]
@@ -171,17 +172,17 @@ pub fn any_fix_cfg_with(
 }
 
 /// Shared fixed-value config construction.
-pub fn any_fix_cfg_full(
+pub fn any_fix_cfg_full<T: Translator + Default>(
     ctx: &impl Strategizer,
     items_per_blob: NonZeroU64,
     page_cache_size: NonZeroUsize,
     init_concurrency: NonZeroUsize,
-) -> AnyConfig<EightCap, FConfig, Rayon> {
+) -> AnyConfig<T, FConfig, Rayon> {
     let page_cache = CacheRef::new(PAGE_SIZE, page_cache_size);
     AnyConfig {
         merkle: merkle_cfg(PARTITION_FIX, ctx),
         log: fix_log_cfg(PARTITION_FIX, page_cache, items_per_blob),
-        translator: EightCap,
+        translator: T::default(),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency,
     }

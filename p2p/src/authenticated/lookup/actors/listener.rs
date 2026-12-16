@@ -1,7 +1,7 @@
 //! Listener
 
 use crate::authenticated::{
-    Mailbox as SpawnerMailbox, Suite,
+    Mailbox as SpawnerMailbox, Suite, connection,
     lookup::actors::{spawner, tracker},
     stream::Config as StreamConfig,
 };
@@ -242,11 +242,10 @@ where
         );
 
         // Start listening for incoming connections
-        let mut listener = self
-            .context
-            .bind(self.address)
-            .await
-            .expect("failed to bind listener");
+        let Some(mut listener) = connection::bind(self.context.as_present(), self.address).await
+        else {
+            return;
+        };
 
         // Loop over incoming connections
         let mut accepted = 0;

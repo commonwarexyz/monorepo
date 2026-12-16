@@ -1,6 +1,9 @@
 //! Exclusive logical opens for the memory backend.
 
-use crate::{BlobVersion, Error, Handle, IoBufs, IoBufsMut, ReadOptions, WriteOptions};
+use crate::{
+    BlobVersion, Error, Handle, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
+    deterministic::Revocation,
+};
 use commonware_formatting::hex;
 use commonware_utils::sync::{Mutex, MutexGuard};
 use futures::{Future, FutureExt as _};
@@ -17,11 +20,22 @@ type Key = (String, Vec<u8>);
 #[derive(Default)]
 pub(crate) struct Opens {
     live: Mutex<BTreeMap<Key, Weak<Live>>>,
+    revoked: Arc<Revocation>,
     #[cfg(test)]
     test: tests::Hooks,
 }
 
 impl Opens {
+    /// Creates an open registry bound to a host incarnation's shared revocation flag.
+    pub(crate) fn with_revoked(revoked: Arc<Revocation>) -> Self {
+        Self {
+            live: Mutex::default(),
+            revoked,
+            #[cfg(test)]
+            test: tests::Hooks::default(),
+        }
+    }
+
     /// Registers an exclusive open atomically with opening the underlying blob.
     ///
     /// When no handle of an earlier open is alive, `settle` runs first, under the namespace lock,
@@ -34,7 +48,7 @@ impl Opens {
         settle: impl FnOnce(),
         open: impl Future<Output = Result<(B, u64, BlobVersion), Error>> + Send,
     ) -> Result<Opened<'_, B>, Error> {
-        let mut opens = self.enter();
+        let mut opens = self.enter()?;
         let key = (partition.to_owned(), name.to_vec());
 
         // Observing liveness once under the registry lock prevents a concurrent drop from
@@ -81,7 +95,7 @@ impl Opens {
         name: Option<&[u8]>,
         replace: impl FnOnce() -> Result<R, Error>,
     ) -> Result<R, Error> {
-        let mut opens = self.enter();
+        let mut opens = self.enter()?;
         let replaced = replace()?;
         opens.retain(|(stored_partition, stored_name), _| {
             stored_partition != partition || name.is_some_and(|name| stored_name != name)
@@ -89,11 +103,20 @@ impl Opens {
         Ok(replaced)
     }
 
-    /// Lock the registry.
-    fn enter(&self) -> MutexGuard<'_, BTreeMap<Key, Weak<Live>>> {
+    /// A crash waits for the current transaction. A queued caller must check
+    /// revocation after acquiring the lock before touching the old namespace.
+    fn enter(&self) -> Result<MutexGuard<'_, BTreeMap<Key, Weak<Live>>>, Error> {
         #[cfg(test)]
         self.test.registry_entry(self.live.is_locked());
-        self.live.lock()
+        let live = self.live.lock();
+        self.revoked.check()?;
+        Ok(live)
+    }
+
+    /// Wait for the last admitted namespace transaction after revocation.
+    pub(crate) fn drain(&self) {
+        debug_assert!(self.revoked.is_set());
+        drop(self.live.lock());
     }
 
     /// Complete namespace work that must finish in one poll.
@@ -152,6 +175,9 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         bufs: impl Into<IoBufsMut> + Send,
         options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
+        // Converting user buffers can run code that revokes this host.
+        let bufs = bufs.into();
+        self._live.opens.revoked.check()?;
         self.inner.read_at_buf(offset, len, bufs, options).await
     }
 
@@ -161,6 +187,7 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         len: usize,
         options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
+        self._live.opens.revoked.check()?;
         self.inner.read_at(offset, len, options).await
     }
 
@@ -170,18 +197,26 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         bufs: impl Into<IoBufs> + Send,
         options: WriteOptions,
     ) -> Result<(), Error> {
+        // Converting user buffers can run code that revokes this host.
+        let bufs = bufs.into();
+        self._live.opens.revoked.check()?;
         self.inner.write_at(offset, bufs, options).await
     }
 
     async fn resize(&self, len: u64) -> Result<(), Error> {
+        self._live.opens.revoked.check()?;
         self.inner.resize(len).await
     }
 
     async fn sync(&self) -> Result<(), Error> {
+        self._live.opens.revoked.check()?;
         self.inner.sync().await
     }
 
     async fn start_sync(&self) -> Handle<()> {
+        if let Err(err) = self._live.opens.revoked.check() {
+            return Handle::ready(Err(err));
+        }
         self.inner.start_sync().await
     }
 }
@@ -210,6 +245,10 @@ pub(crate) mod tests {
         /// Resume when `released` receives a message or its sender drops.
         pub(crate) fn pause_namespace(&self, entered: Sender<()>, released: Receiver<()>) {
             *self.test.namespace_handoff.lock() = Some((entered, released));
+        }
+
+        pub(crate) fn registry_locked(&self) -> bool {
+            self.live.is_locked()
         }
 
         /// Report the lock state when the next namespace operation attempts entry.

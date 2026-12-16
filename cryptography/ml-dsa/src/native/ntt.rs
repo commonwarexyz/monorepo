@@ -41,7 +41,7 @@ use super::{
     field::{self, NEG_Q_INV, Q, mul_shoup, reduce_once},
     poly::{MAX_LANES, N, Poly},
 };
-use commonware_simd::Simd;
+use commonware_simd::{Neon, Operation, Simd};
 
 /// A primitive 512th root of unity modulo `q` (FIPS 204, Section 2.5).
 const ZETA: u32 = 1753;
@@ -358,33 +358,84 @@ pub fn inverse<S: Simd>(simd: S, polys: &mut [Poly]) {
 /// Panics if `a` and `b` differ in length.
 pub fn dot<S: Simd>(simd: S, a: &[Poly], b: &[Poly], output: &mut Poly) {
     assert_eq!(a.len(), b.len());
-    simd.execute(
-        #[inline(always)]
-        |simd: S| {
-            let lanes = S::U32_LANES;
-            for (index, output) in output.0.chunks_exact_mut(lanes).enumerate() {
-                // Sum the 64-bit products of the even and of the odd lanes. The bound on the inputs
-                // keeps each sum below `2^32 * q`.
-                let mut even = simd.u64_splat(0);
-                let mut odd = simd.u64_splat(0);
-                for (a, b) in a.iter().zip(b) {
-                    let x = simd.u32_load(&a.0[index * lanes..]);
-                    let y = simd.u32_load(&b.0[index * lanes..]);
-                    even = simd.u64_add(even, simd.u32_mul_even(x, y));
-                    odd = simd.u64_add(odd, simd.u32_mul_odd(x, y));
-                }
-                // Montgomery reduction clears the low word of each sum and leaves its result in the
-                // high word. The shift moves the result of an even lane down to that lane. The
-                // result of an odd lane already sits in that lane, above a zero word, so an OR
-                // joins the two.
-                let reduced = simd.u64_or(
-                    simd.u64_shr::<32>(montgomery(simd, even)),
-                    montgomery(simd, odd),
-                );
-                simd.u32_store(reduce_once(simd, simd.u64_as_u32(reduced)), output);
+    simd.execute(Dot { a, b, output })
+}
+
+struct Dot<'a> {
+    a: &'a [Poly],
+    b: &'a [Poly],
+    output: &'a mut Poly,
+}
+
+impl<S: Simd> Operation<S> for Dot<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        let Self { a, b, output } = self;
+        let lanes = S::U32_LANES;
+        for (index, output) in output.0.chunks_exact_mut(lanes).enumerate() {
+            // Sum the 64-bit products of the even and of the odd lanes. The bound on the inputs
+            // keeps each sum below `2^32 * q`.
+            let mut even = simd.u64_splat(0);
+            let mut odd = simd.u64_splat(0);
+            for (a, b) in a.iter().zip(b) {
+                let x = simd.u32_load(&a.0[index * lanes..]);
+                let y = simd.u32_load(&b.0[index * lanes..]);
+                even = simd.u64_add(even, simd.u32_mul_even(x, y));
+                odd = simd.u64_add(odd, simd.u32_mul_odd(x, y));
             }
-        },
-    )
+
+            // Montgomery reduction puts each result above a zero low word. Shift the even results
+            // down before combining them with the odd results.
+            //
+            //   even >> 32    [e0  0 e2  0]
+            //   odd           [ 0 o1  0 o3]
+            //   OR            [e0 o1 e2 o3]
+            let reduced = simd.u64_or(
+                simd.u64_shr::<32>(montgomery(simd, even)),
+                montgomery(simd, odd),
+            );
+            simd.u32_store(reduce_once(simd, simd.u64_as_u32(reduced)), output);
+        }
+    }
+
+    #[inline(always)]
+    fn neon(self, simd: S)
+    where
+        S: Neon,
+    {
+        const { assert!(S::U32_LANES == 4) };
+        let Self { a, b, output } = self;
+        let low_words = simd.u32_load(&[0, 2, 4, 6]);
+        let high_words = simd.u32_load(&[1, 3, 5, 7]);
+        let q = simd.u32_splat(Q);
+        let inverse = simd.u32_splat(NEG_Q_INV);
+
+        for (index, out) in output.0.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            // UMLAL and UMLAL2 accumulate contiguous halves of each vector.
+            let mut lo = simd.u64_splat(0);
+            let mut hi = simd.u64_splat(0);
+            for (a, b) in a.iter().zip(b) {
+                let x = simd.u32_load(&a.0[index * 4..]);
+                let y = simd.u32_load(&b.0[index * 4..]);
+                lo = simd.u32_widen_madd_lo(lo, x, y);
+                hi = simd.u32_widen_madd_hi(hi, x, y);
+            }
+
+            // Use the low words to cancel the low halves of all four sums. The reduced values then
+            // occupy the high words.
+            //
+            //   lo   = [L0 H0 L1 H1]    hi   = [L2 H2 L3 H3]
+            //   UZP1 = [L0 L1 L2 L3]    UZP2 = [H0 H1 H2 H3]
+            let low = simd.u32_permute2(simd.u64_as_u32(lo), simd.u64_as_u32(hi), low_words);
+            let multiple = simd.u32_mul(low, inverse);
+            lo = simd.u32_widen_madd_lo(lo, multiple, q);
+            hi = simd.u32_widen_madd_hi(hi, multiple, q);
+            let high = simd.u32_permute2(simd.u64_as_u32(lo), simd.u64_as_u32(hi), high_words);
+            simd.u32_store(reduce_once(simd, high), out);
+        }
+    }
 }
 
 /// Adds to each lane of `sum` the multiple of `q` that clears its low word (Montgomery reduction).

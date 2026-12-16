@@ -2684,10 +2684,23 @@ pub(crate) mod test {
         drop(merkleize(&db, batch(&db), &mut Proportional).await.unwrap());
         assert!(misses() > before, "the walk must read cold candidates");
 
+        // Prefetching from a floor past the window leaves the window to be read from storage.
+        cache.clear();
+        db.prefetch(&keys).await;
+        db.prefetch_floor(db.bounds().end, entries + keys.len())
+            .await;
+        let before = misses();
+        drop(merkleize(&db, batch(&db), &mut Proportional).await.unwrap());
+        assert!(
+            misses() > before,
+            "the walk must read candidates below the floor"
+        );
+
         // With the floor window prefetched too, merkleizing reads nothing from storage.
         cache.clear();
         db.prefetch(&keys).await;
-        db.prefetch_floor(entries + keys.len()).await;
+        db.prefetch_floor(db.inactivity_floor(), entries + keys.len())
+            .await;
         let before = misses();
         drop(merkleize(&db, batch(&db), &mut Proportional).await.unwrap());
         assert_eq!(misses(), before, "a prefetched batch must not miss");

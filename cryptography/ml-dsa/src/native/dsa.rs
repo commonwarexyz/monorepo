@@ -76,10 +76,13 @@ pub struct SigningKey<const K: usize, const L: usize> {
     #[zeroize(skip)]
     a: Box<[[Poly; L]]>,
 
-    /// The transforms of the private vectors `s1`, `s2`, and `t0`, as [ntt::forward] returns them.
-    s1: [Poly; L],
-    s2: [Poly; K],
-    t0: [Poly; K],
+    /// Private NTT vectors in signing order. Keep them in place as the key moves.
+    ///
+    /// ```text
+    /// [ s1 | s2 | t0 ]
+    ///   L    K    K    polynomials
+    /// ```
+    vectors: Box<[Poly]>,
 }
 
 /// Returns SHAKE256 of the concatenation of `parts`, the function `H` of FIPS 204.
@@ -173,22 +176,24 @@ pub fn generate<S: Simd, P: Parameters, const K: usize, const L: usize>(
             .expect("the hash of the seed must hold 128 bytes"),
         tr: [0; 64],
         a: matrix::<K, L>(),
-        s1: [Poly::ZERO; L],
-        s2: [Poly::ZERO; K],
-        t0: [Poly::ZERO; K],
+        vectors: vec![Poly::ZERO; L + 2 * K].into_boxed_slice(),
     };
-    sample::expand_a(simd, rho, &mut key.a);
-    sample::expand_s::<S, P>(simd, rho_prime, &mut key.s1, &mut key.s2);
+
+    // Expand both private vectors in one sequence of streams.
+    sample::expand_a(simd, rho, &mut key.a, None);
+    let (s, t0) = key.vectors.split_at_mut(L + K);
+    sample::expand_s::<S, P>(simd, rho_prime, s);
+    let (s1, s2) = s.split_at_mut(L);
 
     // t = A * s1 + s2. The public key holds its high bits t1 and the private key its low bits t0.
-    ntt::forward(simd, &mut key.s1);
-    for (row, t) in key.a.iter().zip(key.t0.iter_mut()) {
-        ntt::dot(simd, row, &key.s1, t);
+    ntt::forward(simd, s1);
+    for (row, t) in key.a.iter().zip(t0.iter_mut()) {
+        ntt::dot(simd, row, s1, t);
     }
-    ntt::inverse(simd, &mut key.t0);
-    poly::add(simd, &mut key.t0, &key.s2);
+    ntt::inverse(simd, t0);
+    poly::add(simd, t0, s2);
     let mut t1 = [Poly::ZERO; K];
-    round::power2round(simd, &mut key.t0, &mut t1);
+    round::power2round(simd, t0, &mut t1);
     let mut public_key = vec![0; P::PUBLIC_KEY];
     let (public_rho, encoded) = public_key.split_at_mut(32);
     public_rho.copy_from_slice(rho);
@@ -198,8 +203,7 @@ pub fn generate<S: Simd, P: Parameters, const K: usize, const L: usize>(
     key.tr = h(simd, &[&public_key]);
 
     // Signing multiplies the private vectors in the domain of the NTT.
-    ntt::forward(simd, &mut key.s2);
-    ntt::forward(simd, &mut key.t0);
+    ntt::forward(simd, &mut key.vectors[L..]);
     (key, public_key)
 }
 
@@ -222,7 +226,14 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
     message: &[u8],
 ) -> Vec<u8> {
     const { assert!(K == P::K && L == P::L) };
+
+    // Borrow the three transforms without copying the expanded key.
+    let (s1, rest) = key.vectors.split_at(L);
+    let (s2, t0) = rest.split_at(K);
+
+    // Bind the message and context to this public key.
     let mu = representative(simd, &key.tr, context, message);
+
     // The seed `rho''` of FIPS 204, which every mask of this signature expands from.
     let mask_seed = Zeroizing::new(h::<S, 64>(simd, &[&key.key, &RND, &mu]));
 
@@ -260,14 +271,14 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
         ntt::forward(simd, core::slice::from_mut(&mut *c));
 
         // z = y + c * s1 must hide s1.
-        multiply(simd, &c, &key.s1, &mut z);
+        multiply(simd, &c, s1, &mut z);
         poly::add(simd, &mut z, &*y);
         if poly::norm(simd, &z) >= P::GAMMA1 - P::BETA {
             continue;
         }
 
         // Subtracting c * s2 must not change the high bits of w.
-        multiply(simd, &c, &key.s2, &mut *r);
+        multiply(simd, &c, s2, &mut *r);
         poly::sub_from(simd, &*w, &mut *r);
         round::low_bits::<S, P>(simd, &*r, &mut *scratch);
         if poly::norm(simd, &*scratch) >= P::GAMMA2 - P::BETA {
@@ -276,7 +287,7 @@ pub fn sign<S: Simd, P: Parameters, const K: usize, const L: usize>(
 
         // The hint lets a verifier, who lacks t0, recover those high bits.
         let ct0 = &mut *scratch;
-        multiply(simd, &c, &key.t0, ct0);
+        multiply(simd, &c, t0, ct0);
         if poly::norm(simd, ct0) >= P::GAMMA2 {
             continue;
         }
@@ -348,8 +359,16 @@ pub fn verify<S: Simd, P: Parameters, const K: usize, const L: usize>(
             *coefficient <<= D;
         }
     }
+
+    // On Armv9 the public key hash can share permutations with matrix expansion. Finish any
+    // remaining input on every backend.
     let mut a = matrix::<K, L>();
-    sample::expand_a(simd, rho, &mut a);
+    let mut hash = Shake::<SHAKE256>::new();
+    let mut unhashed = public_key;
+    sample::expand_a(simd, rho, &mut a, Some((&mut hash, &mut unhashed)));
+    hash.absorb(simd, unhashed);
+    let mut tr = [0; 64];
+    hash.finish().squeeze(simd, &mut tr);
 
     // Recover w1 from w' = A * z - c * t1 * 2^d and the hint.
     let mut c = Poly::ZERO;
@@ -379,7 +398,6 @@ pub fn verify<S: Simd, P: Parameters, const K: usize, const L: usize>(
     round::use_hint::<S, P>(simd, &hint, &mut w);
 
     // The signature is valid if the signer committed to the same w1.
-    let tr = h::<S, 64>(simd, &[public_key]);
     let mu = representative(simd, &tr, context, message);
     let mut expected = [0; CHALLENGE];
     let expected = &mut expected[..P::CHALLENGE];
@@ -400,6 +418,7 @@ impl<const K: usize, const L: usize> SigningKey<K, L> {
 
     /// Decodes the private key `sk` of FIPS 204 (Algorithm 25).
     pub fn decode<S: Simd, P: Parameters>(simd: S, bytes: &[u8]) -> Self {
+        // Separate the seeds, the public key hash and the packed polynomials.
         let (rho, bytes) = bytes.split_first_chunk::<32>().unwrap();
         let (key, bytes) = bytes.split_first_chunk::<32>().unwrap();
         let (tr, bytes) = bytes.split_first_chunk::<64>().unwrap();
@@ -407,34 +426,29 @@ impl<const K: usize, const L: usize> SigningKey<K, L> {
             N * Self::eta_bits::<P>() as usize / 8,
             N * Self::T0_BITS as usize / 8,
         );
-        let (s1_bytes, bytes) = bytes.split_at(L * eta_bytes);
-        let (s2_bytes, bytes) = bytes.split_at(K * eta_bytes);
+        let (s_bytes, bytes) = bytes.split_at((L + K) * eta_bytes);
         assert_eq!(bytes.len(), K * t0_bytes);
-        let mut s1 = [Poly::ZERO; L];
-        for (s1, encoded) in s1.iter_mut().zip(s1_bytes.chunks_exact(eta_bytes)) {
-            encode::unpack_signed(encoded, P::ETA, Self::eta_bits::<P>(), s1);
+
+        // Decode both short vectors before the low bits of the product.
+        let mut vectors = vec![Poly::ZERO; L + 2 * K].into_boxed_slice();
+        let (s, t0) = vectors.split_at_mut(L + K);
+        for (poly, encoded) in s.iter_mut().zip(s_bytes.chunks_exact(eta_bytes)) {
+            encode::unpack_signed(encoded, P::ETA, Self::eta_bits::<P>(), poly);
         }
-        let mut s2 = [Poly::ZERO; K];
-        for (s2, encoded) in s2.iter_mut().zip(s2_bytes.chunks_exact(eta_bytes)) {
-            encode::unpack_signed(encoded, P::ETA, Self::eta_bits::<P>(), s2);
+        for (poly, encoded) in t0.iter_mut().zip(bytes.chunks_exact(t0_bytes)) {
+            encode::unpack_signed(encoded, 1 << (D - 1), Self::T0_BITS, poly);
         }
-        let mut t0 = [Poly::ZERO; K];
-        for (t0, encoded) in t0.iter_mut().zip(bytes.chunks_exact(t0_bytes)) {
-            encode::unpack_signed(encoded, 1 << (D - 1), Self::T0_BITS, t0);
-        }
+
+        // Restore the matrix and transforms used by signing.
         let mut a = matrix::<K, L>();
-        sample::expand_a(simd, rho, &mut a);
-        ntt::forward(simd, &mut s1);
-        ntt::forward(simd, &mut s2);
-        ntt::forward(simd, &mut t0);
+        sample::expand_a(simd, rho, &mut a, None);
+        ntt::forward(simd, &mut vectors);
         Self {
             rho: *rho,
             key: *key,
             tr: *tr,
             a,
-            s1,
-            s2,
-            t0,
+            vectors,
         }
     }
 
@@ -447,7 +461,10 @@ impl<const K: usize, const L: usize> SigningKey<K, L> {
             Poly(coefficients)
         };
         let mut bytes = [&self.rho[..], &self.key, &self.tr].concat();
-        for poly in self.s1.iter().chain(&self.s2) {
+
+        // Pack both short vectors before the low bits of the product.
+        let (s, t0) = self.vectors.split_at(L + K);
+        for poly in s {
             let mut encoded = vec![0; N * Self::eta_bits::<P>() as usize / 8];
             encode::pack_signed(
                 &coefficients(poly),
@@ -457,7 +474,7 @@ impl<const K: usize, const L: usize> SigningKey<K, L> {
             );
             bytes.extend(encoded);
         }
-        for poly in &self.t0 {
+        for poly in t0 {
             let mut encoded = vec![0; N * Self::T0_BITS as usize / 8];
             encode::pack_signed(
                 &coefficients(poly),
@@ -663,7 +680,7 @@ pub mod fuzz {
             let message = b"message";
             let mu = representative(simd, &h(simd, &[&public_key]), &[], message);
             let mut a = matrix::<K, L>();
-            sample::expand_a(simd, &[0; 32], &mut a);
+            sample::expand_a(simd, &[0; 32], &mut a, None);
             let bound = P::GAMMA1 - P::BETA;
             for (coefficient, valid) in [
                 (bound - 1, true),

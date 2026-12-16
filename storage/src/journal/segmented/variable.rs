@@ -1986,13 +1986,13 @@ mod tests {
             let mut replay = Journal::init(context.child("second"), cfg, ReadOptions::default())
                 .await
                 .expect("Failed to re-initialize journal");
-            *context.storage_fault_config().write() = deterministic::FaultConfig {
+            context.storage().set_config(deterministic::FaultConfig {
                 resize_rate: Some(deterministic::ResizeConfig {
                     failure_rate: probability!(1.0),
                     partial_rate: probability!(0.0),
                 }),
                 ..Default::default()
-            };
+            });
 
             let first = replay
                 .next()
@@ -2051,13 +2051,13 @@ mod tests {
             )
             .await
             .expect("Failed to re-initialize journal");
-            *context.storage_fault_config().write() = deterministic::FaultConfig {
+            context.storage().set_config(deterministic::FaultConfig {
                 resize_rate: Some(deterministic::ResizeConfig {
                     failure_rate: probability!(1.0),
                     partial_rate: probability!(0.0),
                 }),
                 ..Default::default()
-            };
+            });
 
             let _ = replay
                 .next()
@@ -2412,13 +2412,13 @@ mod tests {
                 "segmented-variable-failed-interior-repair",
             )
             .await;
-            *context.storage_fault_config().write() = deterministic::FaultConfig {
+            context.storage().set_config(deterministic::FaultConfig {
                 resize_rate: Some(deterministic::ResizeConfig {
                     failure_rate: probability!(1.0),
                     partial_rate: probability!(0.0),
                 }),
                 ..Default::default()
-            };
+            });
 
             // Section 0 delays validation of the torn section until iteration. Section 2 proves a
             // fatal repair error cannot be treated like an ordinary per-section decode error.
@@ -2443,16 +2443,18 @@ mod tests {
                 assert_eq!((section, offset, value), (1, expected * 9, expected));
             }
 
-            *context.storage_fault_config().write() = deterministic::FaultConfig {
+            context.storage().set_config(deterministic::FaultConfig {
                 write_rate: Some(deterministic::WriteConfig {
                     failure_rate: probability!(1.0),
                     retention_rate: probability!(1.0),
                     mode: deterministic::PartialWriteMode::Prefix,
                 }),
                 ..Default::default()
-            };
+            });
             assert!(matches!(replay.next().await, Some(Err(Error::Runtime(_)))));
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
 
             assert!(replay.next().await.is_none());
             assert!(matches!(replay.finish(), Err(Error::ReplayFailed)));
