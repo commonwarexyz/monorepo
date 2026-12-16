@@ -2205,6 +2205,7 @@ dependencies = [
  "commonware-simd",
  "commonware-utils",
  "rand_core 0.10.1",
+ "rstest",
  "zeroize",
 ]
 
