@@ -576,8 +576,15 @@ mod tests {
         let lower = Some(&lower);
 
         // An unconditional floor owns dispatch even at a lower round.
-        assert!(!Installed::replace(None, round(2), higher, round(4)));
-        assert!(Installed::replace(higher, round(4), None, round(2)));
+        let (response, _reply) = oneshot::channel();
+        let unconditional = Installed {
+            response,
+            guard: None,
+        };
+        for request in [None, Some(&unconditional)] {
+            assert!(!Installed::replace(request, round(2), higher, round(4)));
+            assert!(Installed::replace(higher, round(4), request, round(2)));
+        }
 
         // A lower checkpoint can replace a canceled request before the actor clears it.
         assert!(!Installed::replace(higher, round(4), lower, round(2)));
