@@ -504,7 +504,7 @@ SF-R17), and the trigger of RF-2 is a named coverage exception (SF-X5).
 | Term | Meaning |
 |---|---|
 | Session | One start of a `deterministic::Runner`. The first session starts from a `deterministic::Config`, every later one from the checkpoint of the session before it |
-| Crash | The end of a session that another session follows. The root task returns with every handle dropped, `start_and_recover` returns the checkpoint, and the next session starts with `deterministic::Runner::from(checkpoint)`. The runtime decides at this point what happens to every unsynced mutation (`runtime/src/deterministic.rs`, `Runner::run`, the storage `crash()` call at the end of a session) |
+| Crash | The end of a session that another session follows. The root task returns with every handle dropped, `start_and_recover` returns the checkpoint, and the next session starts with `deterministic::Runner::from(checkpoint)`. The runtime decides at this point what happens to every unsynced mutation (`runtime/src/deterministic.rs`, `HostState::settle_storage`, which calls `replay` at the end of a session, followed by `HostState::finish_crash`) |
 | Baseline operation | One of the four fixed operations every run starts with (SF-R3) |
 | Input operation | An operation decoded from the fuzz input |
 | Verification operation | An open, read or scan that the oracle issues by itself, to learn the state. It is never decoded from the input |
@@ -538,8 +538,8 @@ SF-R17), and the trigger of RF-2 is a named coverage exception (SF-X5).
 - **SF-R2.** Session 0 MUST start from
   `deterministic::Config::new().with_rng(FuzzRng::from(entropy))` with
   `with_storage_fault_config(FaultConfig::default())`, where `entropy` comes from the shared
-  decoder. Faults MUST be armed through `Context::storage_fault_config()`
-  (`runtime/src/deterministic.rs`, `Context::storage_fault_config`) and MUST NOT be set in the
+  decoder. Faults MUST be armed through `Context::storage()`
+  (`runtime/src/deterministic.rs`, `Context::storage`) and MUST NOT be set in the
   start configuration.
 - **SF-R3.** A run MUST be, in this order:
   1. The four baseline operations, unarmed: `Open` slot 0 on partition `p0`, name `a`, versions
@@ -636,9 +636,9 @@ The bounds follow from the 50 ms target. They are derived, and how they are chec
 ### Faults
 
 - **SF-R6.** A fault is one of the values below. Just before an armed input operation the harness
-  MUST write the fault into the configuration returned by `Context::storage_fault_config()`.
-  When the operation has returned, the harness MUST write `FaultConfig::default()` back. No other
-  code MAY change the configuration [9].
+  MUST install the fault via `Oracle::set_config` on `Context::storage()`.
+  When the operation has returned, the harness MUST install `FaultConfig::default()` back via
+  `Oracle::set_config`. No other code MAY change the configuration [9].
 
   | Fault | Configuration | Carried by |
   |---|---|---|
@@ -654,10 +654,10 @@ The bounds follow from the 50 ms target. They are derived, and how they are chec
 - **SF-R7.** The harness MUST treat a write fault with `failure_rate` 0 as the crash policy of a
   write that succeeds, not as a failure. The backend keeps bytes of an unsynced write at a crash
   only when the write was issued under a `WriteConfig` with a retention rate above zero
-  (`runtime/src/storage/faulty.rs`, `Oracle::check_write_fault` and the pending-write selection
+  (`runtime/src/storage/faulty.rs`, `Injector::check_write_fault` and the pending-write selection
   in `Blob::write_at`), so this fault lets the write be torn at a later crash. The same holds for
   the resize fault at 50 percent: the resize may succeed, and a success may be kept at a later
-  crash (`faulty.rs`, `Oracle::check_resize_fault`).
+  crash (`faulty.rs`, `Injector::check_resize_fault`).
 - **SF-R8.** Decoding MUST keep the success path common: an operation that may carry a fault MUST
   carry one in 1 draw of 4, and a `Write` that carries a write fault MUST have `failure_rate` 1
   in 1 draw of 2. The two draws MUST be made by two public samplers of the library module
@@ -689,7 +689,7 @@ The bounds follow from the 50 ms target. They are derived, and how they are chec
 - **SF-R9.** Every verification operation MUST run while the configuration equals
   `FaultConfig::default()`. The configuration MUST also equal the default at every crash, so
   every session starts without faults (the checkpoint carries the configuration,
-  `runtime/src/deterministic.rs`, `Runner::run`, where `storage_fault_cfg` is read at the crash)
+  `runtime/src/deterministic.rs`, `HostState::finish_crash`, where `storage_fault_cfg` is read from `self.fault_config()` at the crash)
   [9].
 - **SF-R10.** Recovery verification. At the start of every session after a crash, before any
   input operation, the oracle MUST:
@@ -1002,9 +1002,9 @@ breaks one of the invariants above. Three things look like findings and are not:
 
 If the target finds something, the most intricate code is the most likely place, though nothing
 there is suspected: the bookkeeping of durable ranges over pending writes and resizes
-(`faulty.rs`, `Blob::record_durable_range`), the crash replay order (`faulty.rs`, `Storage::crash`),
-and the retirement of pending outcomes at remove and reopen (`faulty.rs`, `Storage::retire_names`,
-`Storage::remove_retired` and `Storage::admit`).
+(`faulty.rs`, `Blob::record_durable_range`), the crash replay order (`faulty.rs`, `Storage::replay`,
+called from `HostState::settle_storage`), and the retirement of pending outcomes at remove and
+reopen (`faulty.rs`, `Storage::retire_names`, `Storage::remove_retired` and `Storage::admit`).
 
 ### API coverage and its exceptions
 
@@ -1023,7 +1023,7 @@ both `PartialWriteMode` values and both fields of `ResizeConfig`.
 | SF-X4 | Dropping the future of an operation before it completes (`Storage` "Cancellation") | A crash inside an operation is out of scope [7]. Dropped `start_sync` and `start_read_many` handles are covered: they are handles, not operation futures |
 | SF-X5 | An empty `write_at` without `SYNC` that starts past the end of the blob. Such a write is issued only at offsets inside the blob | A named coverage exception [17]. The call triggers RF-2 (#5752, open) on the deterministic backend alone, and with no allowlist every campaign would stop on it within seconds. `storage_differential` keeps covering it under its RF-2 entry |
 | SF-X6 | `write_at` and `resize` past `MAX_SIZE`, overflow-edge offsets included | The memory backend allocates up to `offset + len` before any check, so the process would abort (Future work 7 and 8) |
-| SF-X7 | A crash in the middle of an accepted `start_sync` | Not reachable: the memory backend finishes the sync before `start_sync` returns its handle (`runtime/src/storage/memory/mod.rs`, `Blob::start_sync`). A recorded limit [6] |
+| SF-X7 | A crash in the middle of an accepted `start_sync` | Not reachable: over the memory backend, the fault layer finishes a memory blob's sync before `start_sync` returns its handle (`runtime/src/storage/faulty.rs`, `Blob::start_sync`). A recorded limit [6] |
 | SF-X8 | The results of mutations through a handle of a removed blob | The calls are issued, for SF-I17. Their results are unspecified by the contract (`runtime/src/lib.rs`, `Storage::remove`: "Mutating a removed blob [...] is unspecified") |
 | SF-X9 | `Context::logical_blob` and the raw-image accessors of the memory storage | Test utilities, not part of `Storage` or `Blob`. The oracle must see only what a caller of the public contract sees |
 
@@ -1039,7 +1039,7 @@ faults, crashes it, and checks the consumer's own recovery guarantees.
 Reused from them:
 
 - the crash recipe: `start_and_recover`, then `deterministic::Runner::from(checkpoint)`;
-- arming at run time through `Context::storage_fault_config()`, and resetting it to
+- arming at run time through `Context::storage()`, and resetting it to
   `FaultConfig::default()` before every crash and before every check
   (`storage/fuzz/src/lib.rs`, `faulted_recovery`);
 - a bounded chain of crash and recovery cycles (their chain is 1 to 4; ours is 1 to 4 crashes);
@@ -1432,8 +1432,8 @@ Choices the intents file leaves open, each stated as it is.
 
 | Id | Choice | Reason | What it costs |
 |---|---|---|---|
-| SF-C1 | Failure rates are 0 or 1, except the resize fault at 50 percent. Retention rates are 0, 25, 50, 75, 100 | The input, not the RNG, decides which operation fails, so the fuzzer steers failures directly. The resize needs 50 percent, because the backend keeps a successful resize at a crash only by the same rate (`faulty.rs`, `Oracle::check_resize_fault`) | Whether a resize armed at 50 percent fails is decided by the runtime RNG, which the input also sets |
-| SF-C2 | An unarmed `start_sync` whose handle is dropped counts as a completed sync | The memory backend finishes the sync before it returns the handle (`memory/mod.rs`, `Blob::start_sync`; `faulty.rs`, the test `test_dropped_completed_start_sync_clears_the_crash_epoch`). This asserts implementation behaviour: the contract only says the sync continues | On a backend with a delayed sync this rule would have to wait for the completion |
+| SF-C1 | Failure rates are 0 or 1, except the resize fault at 50 percent. Retention rates are 0, 25, 50, 75, 100 | The input, not the RNG, decides which operation fails, so the fuzzer steers failures directly. The resize needs 50 percent, because the backend keeps a successful resize at a crash only by the same rate (`faulty.rs`, `Injector::check_resize_fault`) | Whether a resize armed at 50 percent fails is decided by the runtime RNG, which the input also sets |
+| SF-C2 | An unarmed `start_sync` whose handle is dropped counts as a completed sync | Over the memory backend, the fault layer finishes a memory blob's sync before it returns the handle (`faulty.rs`, `Blob::start_sync`, and the test `test_dropped_completed_start_sync_clears_the_crash_epoch`). This asserts implementation behaviour: the contract only says the sync continues | On a backend with a delayed sync this rule would have to wait for the completion |
 | SF-C3 | An injected failure of an open, a read, a scan or a sync changes nothing | The injector fails these before it touches the storage (`faulty.rs`: the `should_fail` checks at the start of `Storage::open_versioned`, `Storage::scan`, `Blob::read_at` and `Blob::sync`). Intent [16] says it for remove; this extends it | A future injector that fails after a partial effect would be reported, and this spec would then change first |
 | SF-C4 | A reopen may drop the intermediate length of a failed resize; a crash may not | The backend replays it only at a crash (`faulty.rs`, `Blob::resize` and `Storage::admit`). Intent [14] speaks of the crash only | None for a crash. A reopen that loses it is accepted |
 | SF-C5 | The image a reopen shows must be in `Reach_reopen` | The contract lets a drop discard unsynced changes and promises nothing else (`runtime/src/lib.rs`, `Blob`: "When a blob is dropped, any unsynced changes may be discarded"). The intents fix what a reopen makes durable [12], not what it may show | None |
@@ -3347,7 +3347,7 @@ Each choice below narrows coverage or scope. The table records why it was made a
 | 22 | No sweep of leftover tokio directories | A timeout, out-of-memory kill or backend panic leaves a `commonware_runtime_fuzz_<pid>_<n>` directory that later processes never remove, because their pid differs | Remove stale `commonware_runtime_fuzz_*` directories of dead processes at startup |
 | 23 | Linux-only tokio paths checked by reading only | Native AIO `read_many`, O_DIRECT reads, `RWF_DONTCACHE` and the startup `syncfs` have not been executed under the harness; all smoke runs were on macOS | Run a short Docker-Linux smoke run of `storage_differential` before the first fuzzcorp deployment |
 | 24 | `storage_faults`: a crash only between two sequential operations (SF-R4, SF-X4) | A crash inside a write, resize or sync, a dropped operation future, and faults under concurrent operations are not explored | Park an operation and crash while it is pending, as `DelayedSyncContext` and `poll_interrupted` do in `storage/fuzz`; then add concurrency as in row 4 |
-| 25 | `storage_faults`: no crash inside an accepted `start_sync` (SF-X7) | The pending-sync marker path of the fault injection (`runtime/src/storage/faulty.rs`, `PendingMutation::Sync`, `PendingSync`, and the `PendingMutation::Sync` arm of `Storage::crash`) never sees a sync that is still running at the crash | A backend whose `start_sync` returns before the sync completes: with the parked-sync adapter of row 24, or on tokio with row 6 |
+| 25 | `storage_faults`: no crash inside an accepted `start_sync` (SF-X7) | On the memory backend the fault layer finishes a memory blob's sync inside `Blob::start_sync` and queues no sync marker, so the marker path (`runtime/src/storage/faulty.rs`, `PendingMutation::Sync`, `PendingSync`) runs only over a non-memory backend, where no crash replay exists; the `PendingMutation::Sync` arm of `Storage::replay` (called from `HostState::settle_storage`) is unreachable | A crash replay over a backend whose `start_sync` returns before the sync completes; the runtime does not offer one |
 | 26 | `storage_faults`: small sizes (blobs up to 2304 bytes, writes up to 256 bytes) and a small name pool | Large blobs, long logs and unusual names under faults are not explored | Raise `MAX_SIZE` and `MAX_WRITE` once the 50 ms measurement shows the room; names as in row 12 |
 | 27 | `storage_faults`: the trigger of RF-2 is not issued (SF-X5) | An empty write past the end is never combined with faults or crashes | Remove the clamp when #5752 is fixed, together with the RF-2 entry of `storage_differential` |
 | 28 | `storage_faults`: the oracle accepts any subset of an unsynced write and ignores the armed retention rate and mode (SF-R12) | An injector that keeps bytes outside its own policy, for example a non-prefix under `Prefix`, is not reported | Add a strict injector check behind a feature that also holds each write to its armed mode and to the 0 and 100 percent endpoints |

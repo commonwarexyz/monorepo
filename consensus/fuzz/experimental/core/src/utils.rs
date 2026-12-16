@@ -1,6 +1,6 @@
 use crate::{clog, slow};
 use commonware_consensus::types::View;
-use commonware_p2p::simulated::{Link, Oracle, Receiver, Sender};
+use commonware_p2p::simulated::{Error, Link, Oracle, Receiver, Sender};
 use commonware_runtime::{Clock, Quota};
 use commonware_utils::{Array, NZU32};
 use std::collections::HashMap;
@@ -118,6 +118,23 @@ impl Partition {
     }
 }
 
+/// Updates an existing directed link in place so in-flight traffic is preserved,
+/// adding the link when the pair currently has none.
+pub async fn set_link<P: Array, E: Clock>(
+    oracle: &Oracle<P, E>,
+    sender: P,
+    receiver: P,
+    link: Link,
+) -> Result<(), Error> {
+    match oracle
+        .update_link(sender.clone(), receiver.clone(), link.clone())
+        .await
+    {
+        Err(Error::LinkMissing) => oracle.add_link(sender, receiver, link).await,
+        other => other,
+    }
+}
+
 pub async fn link_peers<P: Array, E: Clock>(
     oracle: &mut Oracle<P, E>,
     validators: &[P],
@@ -135,19 +152,20 @@ pub async fn link_peers<P: Array, E: Clock>(
                 continue;
             }
             match action {
-                Action::Update(_) | Action::Unlink => {
-                    oracle.remove_link(v1.clone(), v2.clone()).await.ok();
-                }
-                _ => {}
-            }
-            match action {
-                Action::Link(ref link) | Action::Update(ref link) => {
+                Action::Link(ref link) => {
                     oracle
                         .add_link(v1.clone(), v2.clone(), slow::link(i1, i2, link))
                         .await
                         .unwrap();
                 }
-                _ => {}
+                Action::Update(ref link) => {
+                    set_link(oracle, v1.clone(), v2.clone(), slow::link(i1, i2, link))
+                        .await
+                        .unwrap();
+                }
+                Action::Unlink => {
+                    oracle.remove_link(v1.clone(), v2.clone()).await.ok();
+                }
             }
         }
     }
@@ -156,7 +174,8 @@ pub async fn link_peers<P: Array, E: Clock>(
 /// Apply a set partition as the full network state.
 ///
 /// For every ordered pair (i, j), i != j: ensure a link exists if `partition`
-/// permits it, and ensure the link is removed otherwise. Used by the
+/// permits it (updating an existing link in place so in-flight traffic is
+/// preserved), and ensure the link is removed otherwise. Used by the
 /// round-indexed network fault scheduler to toggle topology mid-run.
 /// Each link goes through [`slow::link`].
 pub async fn apply_partition<P: Array, E: Clock>(
@@ -171,12 +190,12 @@ pub async fn apply_partition<P: Array, E: Clock>(
                 continue;
             }
             let want = partition.is_none_or(|p| p.connected(i1, i2));
-            oracle.remove_link(v1.clone(), v2.clone()).await.ok();
             if want {
-                oracle
-                    .add_link(v1.clone(), v2.clone(), slow::link(i1, i2, link))
+                set_link(oracle, v1.clone(), v2.clone(), slow::link(i1, i2, link))
                     .await
                     .unwrap();
+            } else {
+                oracle.remove_link(v1.clone(), v2.clone()).await.ok();
             }
         }
     }

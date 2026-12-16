@@ -51,11 +51,11 @@ use commonware_consensus::{
     types::View,
 };
 use commonware_consensus_fuzz_core::{
-    NetworkChannels,
+    NetworkChannels, VIEWS_PER_SECTION,
     progress::{self, HealMode, Phase, TargetPolicy},
     simplex::Simplex,
     state_bounds,
-    utils::apply_partition,
+    utils::{apply_partition, set_link},
 };
 use commonware_cryptography::{
     Digestible, Sha256, certificate::Verifier as _, sha256::Digest as Sha256Digest,
@@ -120,14 +120,10 @@ async fn apply_degraded_network<P: Simplex>(
         .iter()
         .take(participants.len().saturating_sub(1))
     {
-        oracle.remove_link(victim.clone(), peer.clone()).await.ok();
-        oracle.remove_link(peer.clone(), victim.clone()).await.ok();
-        oracle
-            .add_link(victim.clone(), peer.clone(), degraded.clone())
+        set_link(oracle, victim.clone(), peer.clone(), degraded.clone())
             .await
             .unwrap();
-        oracle
-            .add_link(peer.clone(), victim.clone(), degraded.clone())
+        set_link(oracle, peer.clone(), victim.clone(), degraded.clone())
             .await
             .unwrap();
     }
@@ -321,13 +317,14 @@ where
                     .expect("failed to replay seeded voter journal");
                 for notarization in &handoff.engine_journal {
                     let view = notarization.round().view();
+                    let section = view.get() / VIEWS_PER_SECTION;
                     let artifact = Artifact::Notarization(notarization.clone());
                     (journal, _, _) = journal
-                        .append(view.get(), &artifact)
+                        .append(section, &artifact)
                         .await
                         .expect("failed to append seeded voter artifact");
                     journal = journal
-                        .sync(view.get())
+                        .sync(section)
                         .await
                         .expect("failed to sync seeded voter journal");
                 }

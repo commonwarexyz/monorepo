@@ -20,15 +20,13 @@
 //! not use [`Slowed`] runs as before.
 //!
 //! The plan also holds slow spells: for a few milliseconds a pair's class link
-//! gets an extra latency of up to 5 s. [`spells`] starts a task that swaps the
-//! pair's link for the slower one and back, with the simulator's
-//! `remove_link` and `add_link`. Messages already sent keep their arrival
-//! times, and the pair keeps its order on every channel. The simulator has no
-//! call that replaces a link at once: a message sent between the two calls is
-//! dropped. So a spell is a delay plus a short loss at its start and at its
-//! end, never a delay alone. [`SlowPlan::loss_only`] makes the same swaps with
-//! the class link, the loss without the delay, as a control. [`gst`] stops the
-//! task before the heal: no spell starts after GST.
+//! gets an extra latency of up to 5 s. [`spells`] starts a task that updates
+//! the pair's link to the slower one and back in place with the simulator's
+//! `update_link`. Messages already sent keep their arrival times, no in-flight
+//! message is dropped, and the pair keeps its order on every channel.
+//! [`SlowPlan::loss_only`] makes the same updates with the class link (without
+//! the extra latency) as a control. [`gst`] stops the task before the heal: no
+//! spell starts after GST.
 
 use crate::{FAULT_PHASE, clog::PLAN_TAIL_BYTES};
 use arbitrary::{Arbitrary, Unstructured};
@@ -141,7 +139,8 @@ pub enum Churn {
     /// The class link with the spell's extra latency.
     #[default]
     Slow,
-    /// The class link itself: the loss of the swaps without their delay.
+    /// The class link itself: a no-delay control that runs the same link updates
+    /// at the same times.
     LossOnly,
 }
 
@@ -212,8 +211,9 @@ impl SlowPlan {
         self
     }
 
-    /// The plan with the same classes and spells, whose spells install the
-    /// class link at their start instead of a slower one ([`Churn::LossOnly`]).
+    /// The plan with the same classes and spells, used as a no-delay control:
+    /// each spell runs the same `update_link` calls at the same times with the
+    /// class link itself ([`Churn::LossOnly`]).
     pub fn loss_only(mut self) -> Self {
         self.churn = Churn::LossOnly;
         self
@@ -595,16 +595,12 @@ async fn run_spells<P: Array>(
             _ => class,
         };
         if oracle
-            .remove_link(sender.clone(), receiver.clone())
+            .update_link(sender.clone(), receiver.clone(), link.clone())
             .await
             .is_err()
         {
             continue;
         }
-        oracle
-            .add_link(sender.clone(), receiver.clone(), link.clone())
-            .await
-            .expect("no other link change before GST");
         on[index] = start;
         let elapsed = context.current().duration_since(origin).unwrap_or_default();
         record(spell.sender, spell.receiver, &link, false, Some(elapsed));

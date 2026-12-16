@@ -372,6 +372,7 @@ fn spawn_twin_pair<P: Simplex>(
                 timeout: Duration::from_secs(11),
                 budget: SkipBudget::Participants,
             },
+            views_per_section: commonware_consensus_fuzz_core::VIEWS_PER_SECTION,
             replay_buffer: NZUsize!(1024 * 1024),
             write_buffer: NZUsize!(1024 * 1024),
             page_cache: CacheRef::new(
@@ -440,6 +441,7 @@ fn spawn_twin_pair<P: Simplex>(
                 timeout: Duration::from_secs(11),
                 budget: SkipBudget::Participants,
             },
+            views_per_section: commonware_consensus_fuzz_core::VIEWS_PER_SECTION,
             replay_buffer: NZUsize!(1024 * 1024),
             write_buffer: NZUsize!(1024 * 1024),
             page_cache: CacheRef::new(

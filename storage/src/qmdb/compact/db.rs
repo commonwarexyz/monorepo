@@ -2735,17 +2735,17 @@ pub(crate) mod tests {
                             retention_rate: Probability::new(percent, 100).unwrap(),
                             mode: deterministic::PartialWriteMode::Prefix,
                         });
-                        *context.storage_fault_config().write() = deterministic::FaultConfig {
+                        context.storage().set_config(deterministic::FaultConfig {
                             write_rate,
                             ..Default::default()
-                        };
+                        });
                         let (db, tip) = apply_seed::<O>(db, 3).await;
                         applied = Some(tip);
-                        *context.storage_fault_config().write() = deterministic::FaultConfig {
+                        context.storage().set_config(deterministic::FaultConfig {
                             sync_rate: Some(probability!(1.0)),
                             write_rate,
                             ..Default::default()
-                        };
+                        });
                         assert!(db.commit().await.is_err());
                     }
                     ImportCrash::AfterDurability => drop(db.commit().await.unwrap()),
@@ -2754,7 +2754,9 @@ pub(crate) mod tests {
             });
 
         deterministic::Runner::from(checkpoint).start(|context| async move {
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
             let reopened = match TestDb::<O>::init(
                 context.child("reopen"),
                 Config {

@@ -135,7 +135,7 @@ use commonware_consensus_fuzz_core::{
     simplex::Simplex,
     slow, start_disrupter_with_epoch, state_bounds,
     strategy::StrategyChoice,
-    utils::{Partition, SetPartition, apply_partition},
+    utils::{Partition, SetPartition, apply_partition, set_link},
     yielding_sync,
 };
 use commonware_cryptography::{
@@ -265,24 +265,22 @@ async fn apply_degraded_network<P: Simplex>(
     let victim_idx = participants.len() - 1;
     let degraded = degraded_link();
     for (peer_idx, peer) in participants.iter().enumerate().take(victim_idx) {
-        oracle.remove_link(victim.clone(), peer.clone()).await.ok();
-        oracle.remove_link(peer.clone(), victim.clone()).await.ok();
-        oracle
-            .add_link(
-                victim.clone(),
-                peer.clone(),
-                slow::link(victim_idx, peer_idx, &degraded),
-            )
-            .await
-            .unwrap();
-        oracle
-            .add_link(
-                peer.clone(),
-                victim.clone(),
-                slow::link(peer_idx, victim_idx, &degraded),
-            )
-            .await
-            .unwrap();
+        set_link(
+            oracle,
+            victim.clone(),
+            peer.clone(),
+            slow::link(victim_idx, peer_idx, &degraded),
+        )
+        .await
+        .unwrap();
+        set_link(
+            oracle,
+            peer.clone(),
+            victim.clone(),
+            slow::link(peer_idx, victim_idx, &degraded),
+        )
+        .await
+        .unwrap();
     }
 }
 

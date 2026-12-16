@@ -290,8 +290,9 @@ produces, and on whether a block verifies.
   - clogs, which hold what one node sends or receives for a while and then deliver it in arrival
     order;
   - slow links, which give every directed pair a speed class for the whole run, with short spells
-    of extra latency on some pairs. Spells swap a pair's link out and back in, and a message sent
-    during a swap is dropped. So a spell is a delay plus a short loss at its start and at its end.
+    of extra latency on some pairs. Spells update a pair's link in place via `update_link` without
+    dropping in-flight messages, adding extra latency for the duration of the spell and then
+    restoring the pair's class link.
 
   These are the only faults that change delivery by time rather than by the view a message names.
   No other target arms them: the Twins targets and the rollback target keep their view-derived
@@ -451,9 +452,9 @@ Crash and restart of correct identities is an environment fault, not adversarial
 specified in §7. So is the rollback partition (§7.6): it drops some messages that `L` sends
 and, when the plan confines `P`, some votes that `P` sends. It never alters a message, and never
 sends one to an identity the engine did not address. So are the clogs and slow links of the
-clogged database-adapter target (§7.7). They delay messages, and a spell's swap drops the
-messages sent during it. They never alter a message, and never send one to an identity the
-engine did not address.
+clogged database-adapter target (§7.7). They delay messages; a spell updates a pair's link in
+place via `update_link`, and no in-flight message is lost. They never alter a message, and never
+send one to an identity the engine did not address.
 
 ## 7. Run structures
 

@@ -39,8 +39,8 @@ use commonware_consensus_fuzz_core::{
     FUZZ_RUNTIME_TIMEOUT_PER_CONTAINER, MAX_SLEEP_DURATION, MAX_TERM_LENGTH, Mode, N4F0C4, N4F1C3,
     NetworkChannels, PAGE_CACHE_SIZE, PAGE_SIZE, PublicKeyOf, ReporterWiring, TWINS_MAX_ROUNDS,
     TwinsBackend, TwinsCase, TwinsDisrupter, TwinsElector, TwinsReporter, TwinsSetup,
-    TwinsTopology, block_relay, bounded_fuzz_runtime_config, clog, continuation, default_link,
-    fault_budget, fault_log, fuzz_runtime_timeout, gray_failure,
+    TwinsTopology, VIEWS_PER_SECTION, block_relay, bounded_fuzz_runtime_config, clog, continuation,
+    default_link, fault_budget, fault_log, fuzz_runtime_timeout, gray_failure,
     network::{
         FinalizationOmissionChannel, FinalizationOmissionReceiver, NotarizeOmissionReceiver,
     },
@@ -2605,6 +2605,7 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
                 fetch_retry_delay: settings.fetch_retry_delay,
                 view_retention: settings.view_retention,
                 skip: settings.skip,
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -2721,6 +2722,7 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
                         timeout: Duration::from_secs(11),
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -5870,7 +5872,12 @@ mod tests {
         )
         .expect("happens-before summary");
         assert_eq!(summary.node_count(), 3, "only honest validators tracked");
-        assert!(!summary.tokens().is_empty());
+        let toks = summary.tokens();
+        assert!(!toks.is_empty());
+        assert!(
+            toks.iter().any(|t| t.contains("proc_")),
+            "expected tracing certificate-processing tokens for honest validators"
+        );
     }
 
     #[test]
@@ -6008,7 +6015,11 @@ mod tests {
         // Both signals coexist: the per-node subscribers captured happens-before
         // events while the shadowed collector still received the identical
         // trace-event stream (spans included) through the tee.
-        assert!(audit.happens_before.is_some());
+        let summary = audit.happens_before.as_ref().expect("hb capture requested");
+        assert!(
+            summary.tokens().iter().any(|t| t.contains("proc_")),
+            "expected per-node tracing events while teeing"
+        );
         assert!(!plain.is_empty(), "expected collected trace events");
         assert_eq!(plain, teed);
     }

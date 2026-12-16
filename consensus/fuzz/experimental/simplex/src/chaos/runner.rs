@@ -103,9 +103,8 @@ type ChaosSummary<P> =
 pub(crate) type ChaosValidator<P> = ManagedValidator<P, ChaosReporter<P>>;
 
 /// Surgical connectivity controller: touches only the edges adjacent to the
-/// node whose state changes. A full-topology reset (`apply_partition`) would
-/// drop in-flight traffic between healthy quorum members, which is only
-/// repaired by the engines' 10s retry.
+/// node whose state changes, rather than re-applying the full topology with
+/// `apply_partition`.
 struct Connectivity<P: Array> {
     oracle: Oracle<P, deterministic::Context>,
     participants: Vec<P>,

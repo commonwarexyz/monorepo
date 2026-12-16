@@ -25,7 +25,7 @@
 use crate::{
     CertifyChoice, Configuration, FAULT_PHASE, FuzzInput, HarnessReporter, N4F0C4, N4F1C3,
     NetworkChannels, PublicKeyOf, ReporterWiring, block_relay, simplex::Simplex,
-    start_validator_engine, utils,
+    start_validator_engine, subscriber_context::SubscriberContext, utils,
 };
 use bytes::Bytes;
 use commonware_actor::Feedback;
@@ -1921,8 +1921,10 @@ where
             certify_latency: (10.0, 5.0),
             should_certify: self.certify.into_certifier(index),
         };
-        let (mut actor, application) =
-            block_relay::Application::new(self.context.child("application"), app_cfg);
+        let (mut actor, application) = block_relay::Application::new(
+            SubscriberContext::new(self.context.child("application")),
+            app_cfg,
+        );
         actor.set_handoff(self.handoff);
         let app = actor.start();
         let tap = Some(tap);
@@ -2423,17 +2425,15 @@ impl<P: Simplex> Runner<P> {
             else {
                 continue;
             };
-            self.shared
-                .oracle
-                .remove_link(sender.clone(), receiver.clone())
-                .await
-                .ok();
-            if let Some(link) = (self.base_link)(from, to) {
-                self.shared
-                    .oracle
-                    .add_link(sender, receiver, link)
-                    .await
-                    .ok();
+            match (self.base_link)(from, to) {
+                Some(link) => {
+                    crate::utils::set_link(&self.shared.oracle, sender, receiver, link)
+                        .await
+                        .ok();
+                }
+                None => {
+                    self.shared.oracle.remove_link(sender, receiver).await.ok();
+                }
             }
             release.links.push((from, to));
         }
@@ -3123,19 +3123,14 @@ impl<P: Simplex> PrefixContext<P> {
             return false;
         };
         self.shared.links.lock().insert((from, to));
-        self.shared
-            .oracle
-            .remove_link(sender.clone(), receiver.clone())
-            .await
-            .ok();
         match link {
-            Some(link) => self
-                .shared
-                .oracle
-                .add_link(sender, receiver, link)
+            Some(link) => crate::utils::set_link(&self.shared.oracle, sender, receiver, link)
                 .await
                 .is_ok(),
-            None => true,
+            None => {
+                self.shared.oracle.remove_link(sender, receiver).await.ok();
+                true
+            }
         }
     }
 

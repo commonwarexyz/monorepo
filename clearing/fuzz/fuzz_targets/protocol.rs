@@ -3956,7 +3956,7 @@ impl Harness {
     /// durable.
     async fn apply(&mut self, proposal: TestProposal, digest: &Digest, crash: Option<u8>) -> bool {
         let Store { balances, log } = self.store.take().expect("open");
-        let faults = self.runtime().storage_fault_config();
+        let faults = self.runtime().storage();
         let failing = FaultConfig {
             sync_rate: Some(Probability::new(1, 1).expect("a probability")),
             ..Default::default()
@@ -3975,9 +3975,9 @@ impl Harness {
             Some(0) => {
                 // The payout log cannot be made durable, so apply fails before it writes to the
                 // balances.
-                *faults.write() = failing;
+                faults.set_config(failing);
                 let applied = proposal.apply(balances, log, digest).await;
-                *faults.write() = FaultConfig::default();
+                faults.set_config(FaultConfig::default());
                 assert!(matches!(applied, Err(ApplyError::Log(_))));
             }
             Some(1) => {
@@ -3997,9 +3997,9 @@ impl Harness {
                     .apply(balances, log, digest)
                     .await
                     .expect("the posted close applies");
-                *faults.write() = failing;
+                faults.set_config(failing);
                 let committed = balances.commit().await;
-                *faults.write() = FaultConfig::default();
+                faults.set_config(FaultConfig::default());
                 assert!(committed.is_err());
                 drop(log);
             }

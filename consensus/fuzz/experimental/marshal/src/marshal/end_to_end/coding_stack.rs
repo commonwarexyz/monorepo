@@ -47,7 +47,7 @@ use commonware_consensus::{
     },
 };
 use commonware_consensus_fuzz_core::{
-    clog,
+    VIEWS_PER_SECTION, clog,
     continuation::{MarshalChannel, ReplicaTap, marshal_gate, tap_blocker},
     simplex::Simplex,
     yielding_sync::{self, YieldingSyncContext},
@@ -1106,6 +1106,7 @@ where
                 timeout: Duration::from_secs(11),
                 budget: SkipBudget::Participants,
             },
+            views_per_section: VIEWS_PER_SECTION,
             replay_buffer: NZUsize!(1024 * 1024),
             write_buffer: NZUsize!(1024 * 1024),
             page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),

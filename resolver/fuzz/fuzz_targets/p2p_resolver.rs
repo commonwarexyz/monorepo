@@ -449,17 +449,16 @@ async fn set_link(
     to: PublicKey,
     link: Link,
 ) {
-    loop {
-        match oracle
-            .add_link(from.clone(), to.clone(), link.clone())
+    match oracle
+        .update_link(from.clone(), to.clone(), link.clone())
+        .await
+    {
+        Ok(()) => {}
+        Err(NetworkError::LinkMissing) => oracle
+            .add_link(from, to, link)
             .await
-        {
-            Ok(()) => return,
-            Err(NetworkError::LinkExists) => {
-                let _ = oracle.remove_link(from.clone(), to.clone()).await;
-            }
-            Err(err) => panic!("failed to add link: {err}"),
-        }
+            .expect("failed to add link"),
+        Err(err) => panic!("failed to update link: {err}"),
     }
 }
 

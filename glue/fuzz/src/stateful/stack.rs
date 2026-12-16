@@ -82,6 +82,7 @@ const RESOLVER_TIMEOUT: Duration = Duration::from_millis(500);
 const RESOLVER_RETRY: Duration = Duration::from_millis(100);
 const PROBE_RETRY: Duration = Duration::from_millis(500);
 const VIEW_RETENTION: ViewDelta = ViewDelta::new(10);
+const VIEWS_PER_SECTION: NonZeroU64 = NZU64!(16);
 
 /// Finalized blocks marshal may hold unacknowledged. Pruning retains this
 /// many blocks plus one behind the newest finalized height before any
@@ -475,6 +476,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
             mailbox_size: MAILBOX_SIZE,
             epoch: Epoch::zero(),
             floor: simplex::config::Floor::Genesis(M::genesis_payload(&genesis)),
+            views_per_section: VIEWS_PER_SECTION,
             replay_buffer: IO_BUFFER_SIZE,
             write_buffer: IO_BUFFER_SIZE,
             page_cache,

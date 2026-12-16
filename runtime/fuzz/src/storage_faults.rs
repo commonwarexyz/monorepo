@@ -28,7 +28,7 @@ use commonware_runtime::{
     Storage, WriteOptions,
     deterministic::{self, FaultConfig, PartialWriteMode, ResizeConfig, WriteConfig},
 };
-use commonware_utils::{Entropy, FuzzRng, Probability, sync::RwLock};
+use commonware_utils::{Entropy, FuzzRng, Probability};
 use futures::StreamExt as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1594,20 +1594,20 @@ fn buf_layout(buf: &IoBufsMut, chunks: &[usize], starts: &[usize], len: usize) -
 struct Session<'a, S: Storage> {
     h: &'a mut Harness,
     storage: &'a S,
-    faults: &'a Arc<RwLock<FaultConfig>>,
+    faults: &'a deterministic::storage::Oracle,
     slots: [Option<Arc<S::Blob>>; SLOTS],
 }
 
 impl<S: Storage> Session<'_, S> {
     fn arm(&self, fault: Fault) {
         if fault.armed() {
-            *self.faults.write() = fault.config();
+            self.faults.set_config(fault.config());
         }
     }
 
     fn disarm(&self, fault: Fault) {
         if fault.armed() {
-            *self.faults.write() = FaultConfig::default();
+            self.faults.set_config(FaultConfig::default());
         }
     }
 
@@ -3209,7 +3209,7 @@ where
         let recovery = session.checked_sub(1).map(|i| crashes[i]);
         let (h_ref, seam_ref) = (&mut h, &seam);
         let ((), checkpoint) = runner.start_and_recover(|context| async move {
-            let faults = context.storage_fault_config();
+            let faults = context.storage();
             let storage = seam_ref(context);
             let mut s = Session {
                 h: h_ref,

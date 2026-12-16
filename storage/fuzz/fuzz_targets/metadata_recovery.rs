@@ -95,7 +95,7 @@ fn run(input: &FuzzInput, mode: PartialWriteMode) {
     let cfg = deterministic::Config::default().with_rng(input.entropy.clone());
     let runner = deterministic::Runner::new(cfg);
     let ((baseline, candidate), checkpoint) = runner.start_and_recover(move |context| {
-        let fault_config = context.storage_fault_config();
+        let oracle = context.storage();
         let pending = PendingSyncs::default();
         let context = DelayedSyncContext {
             inner: context,
@@ -144,14 +144,14 @@ fn run(input: &FuzzInput, mode: PartialWriteMode) {
                 CrashKind::UnsyncedWrite | CrashKind::AckedSync => Probability::new(0, 1).unwrap(),
             };
             let retention = Probability::new(u64::from(phase_input.retention % 101), 100).unwrap();
-            *fault_config.write() = deterministic::FaultConfig {
+            oracle.set_config(deterministic::FaultConfig {
                 write_rate: Some(WriteConfig {
                     failure_rate,
                     retention_rate: retention,
                     mode,
                 }),
                 ..Default::default()
-            };
+            });
 
             match phase_input.crash {
                 CrashKind::FailedWrite => {
@@ -196,7 +196,9 @@ fn run(input: &FuzzInput, mode: PartialWriteMode) {
     });
 
     deterministic::Runner::from(checkpoint).start(move |context| async move {
-        *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+        context
+            .storage()
+            .set_config(deterministic::FaultConfig::default());
 
         // The checksum makes each alternating copy authoritative as a whole. Recovery may select
         // the last durable copy or a complete attempted copy, but never a mixture of the two.

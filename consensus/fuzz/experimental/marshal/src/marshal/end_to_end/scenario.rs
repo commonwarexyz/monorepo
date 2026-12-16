@@ -66,7 +66,7 @@ use commonware_consensus_fuzz_core::{
         WedgeEvent, WedgeNode, WedgePhase, WedgeReceiver, WedgeRequest, WedgeRole,
     },
     simplex::Simplex,
-    utils::apply_partition,
+    utils::{apply_partition, set_link},
 };
 use commonware_cryptography::{
     Digestible as _, certificate::ConstantProvider, sha256::Digest as Sha256Digest,
@@ -344,16 +344,14 @@ impl<K: Array> Topology<K> {
         if from == to {
             return;
         }
-        self.remove(from, to).await;
-        if self
-            .oracle
-            .add_link(
-                self.participants[from].clone(),
-                self.participants[to].clone(),
-                link,
-            )
-            .await
-            .is_ok()
+        if set_link(
+            &self.oracle,
+            self.participants[from].clone(),
+            self.participants[to].clone(),
+            link,
+        )
+        .await
+        .is_ok()
         {
             self.up.insert((from, to));
         }

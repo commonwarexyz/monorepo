@@ -35,7 +35,7 @@ use commonware_consensus::{
     types::{Delta, Epoch, FixedEpocher, Height, Round, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    NetworkChannels, clog,
+    NetworkChannels, VIEWS_PER_SECTION, clog,
     continuation::{MAX_MESSAGE, MarshalChannel, ReplicaTap, marshal_gate, tap_blocker},
     gray_failure,
     network::{WedgeChannel, WedgeNode, WedgeReceiver},
@@ -924,6 +924,7 @@ where
                 timeout: Duration::from_secs(11),
                 budget: SkipBudget::Participants,
             },
+            views_per_section: VIEWS_PER_SECTION,
             replay_buffer: NZUsize!(1024 * 1024),
             write_buffer: NZUsize!(1024 * 1024),
             page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
