@@ -143,7 +143,7 @@ impl Positions {
 
     fn remove(&mut self, offset: u64) -> u64 {
         let position = std::mem::replace(&mut self.positions[offset as usize], NONE);
-        assert_ne!(position, NONE, "every live index has a position");
+        assert_ne!(position, NONE, "each live index must have a position");
         self.present -= 1;
         position
     }
@@ -832,9 +832,8 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
 /// storing (see [Pruning](super#pruning)).
 ///
 /// [sync](crate::archive::Archive::sync) and [start_sync](crate::archive::Archive::start_sync)
-/// surface an earlier sync failure before submitting more work. If the runtime closed or
-/// aborted a sync, later `start_sync` calls leave pending writes buffered and return handles
-/// that report shutdown.
+/// check earlier syncs before submitting more work. If a worker closed or aborted a sync,
+/// `start_sync` leaves pending writes buffered and reports the interruption through its handle.
 pub struct Archive<T: Translator, E: Context, K: Array, V: CodecShared>(Box<Inner<T, E, K, V>>);
 
 impl<T: Translator, E: Context, K: Array, V: CodecShared> std::fmt::Debug for Archive<T, E, K, V> {

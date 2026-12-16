@@ -73,8 +73,8 @@ struct ResolverDelivery<V: Variant> {
     response: oneshot::Sender<Outcome>,
 }
 
-/// The actor needs both completion order while running and access to each
-/// individual observer when a storage worker stops.
+/// Process reports in completion order. If a worker stops, the actor must be able to check each
+/// remaining report directly.
 type SyncPool = FuturesUnordered<BoxFuture<'static, PooledSync>>;
 
 /// Completion marker for entries in the actor's durability sync pool.
@@ -91,9 +91,8 @@ enum PooledSync {
 }
 
 impl PooledSync {
-    /// Check each remaining report once after the actor releases its stores.
-    /// A shared write can wake several observers. The first to report shutdown
-    /// need not be the one that holds the failed companion write.
+    /// Check every remaining report once after the stores drop. Reports can share a write, so the
+    /// first interruption can leave a failure ready on another report.
     async fn finish(syncs: SyncPool) {
         // Poll each observer directly. The stream can yield with ready entries
         // still queued. Leave unrelated pending reports alone.
@@ -911,8 +910,8 @@ where
                 (self.cache, notarization_sync) = self.cache.start_sync_notarizations(round).await;
                 let handle = Handle::from_future(async move {
                     let (notarization, block) = join(notarization_sync, block_sync).await;
-                    // A stopped marker is not a storage failure. A real error
-                    // on either side must still reach the certifier.
+
+                    // Report a failed write even if the other storage worker stopped.
                     match notarization {
                         Err(RuntimeError::Closed | RuntimeError::Aborted) => {
                             block.and(notarization)
@@ -1126,9 +1125,8 @@ where
                 let mut actor = self;
                 let block = actor.find_block_by_commitment(buffer, commitment).await;
 
-                // A local hit can precede the floor's buffer notification.
-                // Answer the subscription immediately, then install the floor
-                // before the syncer can ask for its durable anchor.
+                // A local lookup can find the anchor before the buffer notifies us. Reply
+                // immediately, then install the floor before answering the next anchor query.
                 let anchor = block
                     .as_ref()
                     .filter(|_| {
@@ -1327,11 +1325,9 @@ where
         }
     }
 
-    /// Handle a local subscription request for a block. `block` is the result of looking the
-    /// requested block up locally.
+    /// Answer a subscription from the local lookup or register it for a later block.
     ///
-    /// This does not wait, so the caller holds `response` across the lookup and decides
-    /// whether the actor or `response` is dropped first when the lookup is cancelled.
+    /// The caller keeps `response` across the lookup so cancellation drops the stores first.
     #[allow(clippy::too_many_arguments)]
     fn handle_subscribe<Buf: Buffer<V>>(
         &mut self,
@@ -1541,11 +1537,8 @@ where
     /// shutdown, however, a subscriber may hold a block that marshal never
     /// durably stored.
     ///
-    /// Subscriptions make no durability promise. [`Self::try_dispatch_blocks`]
-    /// provides durable height-ordered delivery and only sends a block once
-    /// that block's finalized-archive writes are durable.
-    ///
-    /// Returns true if the block was consumed as the floor anchor.
+    /// The flag indicates whether the block matched the pending floor. An interrupted sync returns
+    /// `None`.
     async fn ingest<Buf: Buffer<V>>(
         mut self: Box<Self>,
         block: V::Block,
@@ -2191,15 +2184,8 @@ where
         self
     }
 
-    /// Sync both finalization archives to durable storage, blocking the actor
-    /// until they are durable.
-    ///
-    /// Must be called within the same `select_loop!` arm as any preceding
-    /// [`Self::store_finalization`] / [`Self::try_repair_gaps`] writes, before yielding back
-    /// to the loop. This is the durability barrier for application delivery:
-    /// [`Self::try_dispatch_blocks`] must run only after this sync completes.
-    /// It also ensures archives are durable before the ack handler advances
-    /// the processed floor height. See [`Self::try_dispatch_blocks`] for details.
+    /// Wait for both archives before advancing the processed floor or releasing delivery. An
+    /// interrupted sync returns `None`.
     ///
     /// Blocking the actor stalls every mailbox caller behind the sync.
     /// Prefer [`Self::start_finalized_sync`] unless work later in the same
@@ -2218,7 +2204,7 @@ where
             return None;
         }
 
-        // Everything accepted before this sync is now durable.
+        // Both archives cover every write accepted before this sync.
         actor.dispatch_gate.clear();
         Some(actor)
     }
@@ -2263,8 +2249,8 @@ where
         actor
     }
 
-    /// Submit both archives. A submission error is fatal. Only the returned
-    /// handles can report an interruption.
+    /// Submit both syncs. Submission errors are fatal. The handles distinguish a worker shutdown
+    /// from a failed write.
     async fn flush_finalized(mut self: Box<Self>) -> (Box<Self>, Handle<()>, Handle<()>) {
         let (blocks, finalizations);
         (
@@ -2297,7 +2283,7 @@ where
             .unwrap_or_else(|e| panic!("failed to store finalization: {e}"))
             .start_sync()
             .await
-            .unwrap_or_else(|e| panic!("failed to start finalization sync: {e}"));
+            .unwrap_or_else(|e| panic!("finalization sync must start: {e}"));
         sync.durable(finalization.round(), "finalization")
             .await
             .then_some(self)

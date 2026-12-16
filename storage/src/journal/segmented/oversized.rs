@@ -740,7 +740,10 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
     /// Surface a completed marker failure when a data error prevents submission.
     /// If shutdown interrupted the marker, report the data error.
     pub(crate) fn check_marker_on_data_error(&mut self) -> Result<(), Error> {
-        let tracking = self.tracking.as_mut().expect("tracking mode is preserved");
+        let tracking = self
+            .tracking
+            .as_mut()
+            .expect("journal must retain its tracking state");
         match tracking.observe_marker_sync() {
             Ok(_)
             | Err(Error::Metadata(MetadataError::Runtime(RError::Closed | RError::Aborted))) => {
@@ -798,8 +801,8 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
             Some(completion)
         };
 
-        // Do not mutate Metadata while its prior generation is in flight. Completed barriers stay
-        // as debt and are published by a later sync that omits their section, or by an empty flush.
+        // Defer marker updates while a metadata sync is in flight. A later sync can publish
+        // completed boundaries for sections it omits. An empty flush can publish all of them.
         if !marker_pending {
             let publish = tracking
                 .barriers
@@ -827,7 +830,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         let marker = self
             .tracking
             .as_ref()
-            .expect("tracked journal")
+            .expect("journal must track recovery markers")
             .marker_sync_pending
             .clone();
         Handle::from_future(async move {
@@ -851,7 +854,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         if check_marker_after(&result) {
             self.tracking
                 .as_mut()
-                .expect("tracking mode is preserved")
+                .expect("journal must retain its tracking state")
                 .observe_marker_sync()?;
         }
         result?;
@@ -1974,7 +1977,7 @@ mod tests {
             assert!(
                 matches!(&error, Error::Metadata(MetadataError::Runtime(err))
                     if std::mem::discriminant(err) == std::mem::discriminant(&ended)),
-                "expected marker shutdown, got {error:?}"
+                "capture must report the marker interruption: {error:?}"
             );
             assert_eq!(pending.starts(), starts);
         });

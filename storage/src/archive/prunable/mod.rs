@@ -1810,7 +1810,7 @@ mod tests {
                         RError::WriteFailed
                     )))
                 ),
-                "lost the failed marker: {result:?}"
+                "sync must report the marker failure: {result:?}"
             );
             assert_eq!(pending.starts(), starts);
         });
@@ -1894,13 +1894,14 @@ mod tests {
                 archive.put_start_sync(1, U64::new(1), &20).await,
                 Err(Error::Journal(JournalError::Runtime(RError::Io(_))))
             ));
+
             // The put ran first, but the call started no new sync.
             assert_eq!(pending.starts(), starts);
         });
     }
 
-    /// A batch the runtime ended stays outstanding when the next write lands in its section.
-    /// The request submits nothing and its handle reports the batch.
+    /// After a batch stops, a write to the same section stays buffered. The next sync handle
+    /// reports the interruption without submitting another batch.
     #[rstest::rstest]
     #[case::closed(RError::Closed)]
     #[case::aborted(RError::Aborted)]
@@ -1949,8 +1950,8 @@ mod tests {
         });
     }
 
-    /// A recovery marker the runtime ended does not fail the next request. The request leaves
-    /// the markers alone and its handle reports the marker. A blocking sync returns it.
+    /// An interrupted marker leaves later writes buffered. `start_sync` reports the interruption
+    /// through its handle and a blocking sync returns it directly.
     #[rstest::rstest]
     #[case::closed(RError::Closed)]
     #[case::aborted(RError::Aborted)]

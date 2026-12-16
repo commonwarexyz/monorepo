@@ -1,14 +1,8 @@
-//! Durability helpers for marshal's deferred syncs: the fatal policy for
-//! awaiting durable syncs, and the gate that defers application dispatch
-//! until finalized-archive writes are durable.
+//! Marshal defers block delivery until both finalized stores report durability.
 //!
-//! A marshal write starts its fsync eagerly: the archive spawns the sync and returns a
-//! [`Handle`] that only observes completion. The storage layer already makes those handles
-//! safe to share and drop: every observer of a sync sees the same result, later operations
-//! on the same store wait for (and re-surface the failure of) an in-flight sync, and a
-//! duplicate put returns a handle that still covers the original write. What remains for
-//! marshal is the failure policy: a sync failure is fatal to local storage state and must
-//! never become a recoverable verdict.
+//! Each sync covers earlier writes, even if the caller dropped their handles. A [`Handle`] observes
+//! the result of work already submitted. An interrupted sync leaves delivery blocked. A storage
+//! failure is fatal because consensus cannot treat lost local state as a rejection.
 
 use crate::types::{Height, Round};
 use commonware_runtime::{Error, Handle};
@@ -54,7 +48,7 @@ pub(super) fn wait(
                 false
             }
             Err(e) => round.map_or_else(
-                || panic!("failed to sync {name}: {e}"),
+                || panic!("{name} sync must succeed: {e}"),
                 |round| panic!("failed to sync {name} at {round}: {e}"),
             ),
         })

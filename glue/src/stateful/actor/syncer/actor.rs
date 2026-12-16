@@ -579,7 +579,7 @@ mod tests {
                 third.abort().await;
                 assert!(
                     lookup.await.is_none(),
-                    "lost the reply for the selected successor"
+                    "a missing successor reply must interrupt resolution"
                 );
                 return;
             };

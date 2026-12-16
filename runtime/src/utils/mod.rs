@@ -45,8 +45,8 @@ impl Default for Execution {
     }
 }
 
-/// Poll once and return the output if ready. On native targets this check
-/// bypasses Tokio's cooperative budget.
+/// Poll once and return the output if ready. On native targets an exhausted cooperative scheduling
+/// budget cannot by itself defer the result.
 ///
 /// Use only for bounded completion checks. A pending future is dropped, so
 /// pass a mutable reference or a shared observer to keep waiting elsewhere.

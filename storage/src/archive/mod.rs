@@ -139,8 +139,7 @@ pub trait Archive: Send + Sized {
 
     /// Sync all pending writes.
     ///
-    /// Returns the error of an earlier sync that failed, including one started by
-    /// [Archive::start_sync].
+    /// Reports any earlier sync failure, including one from [Archive::start_sync].
     fn sync(self) -> impl Future<Output = Result<Self, Error>> + Send;
 
     /// Request that all pending writes are synced.
@@ -149,12 +148,9 @@ pub trait Archive: Send + Sized {
     /// including writes covered by a sync that is still in flight. Implementations without a
     /// non-blocking sync path may complete the sync before returning an already-finished handle.
     ///
-    /// The error of an earlier sync that failed is returned by this call before it starts a
-    /// new sync, or reported by the returned handle. Puts and prunes need not report a failed
-    /// earlier sync.
-    ///
-    /// An error reported by the returned [Handle] is fatal to the archive: the caller must
-    /// stop using the returned archive.
+    /// Report an earlier sync failure before submitting new work or through the returned [Handle].
+    /// A put or prune can succeed despite that failure. Stop using the archive if the handle
+    /// returns an error.
     fn start_sync(self) -> impl Future<Output = Result<(Self, Handle<()>), Error>> + Send {
         async move {
             let archive = self.sync().await?;

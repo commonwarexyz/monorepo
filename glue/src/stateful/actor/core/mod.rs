@@ -269,7 +269,7 @@ where
         let (result, _) = join!(syncer.start(), syncing.run());
         assert!(
             !matches!(result, Err(RuntimeError::Exited)),
-            "state sync task panicked"
+            "state sync task must exit without panicking"
         );
     }
 

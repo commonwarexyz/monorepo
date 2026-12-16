@@ -36,7 +36,7 @@ pub trait Certificates: Send + Sync + Sized + 'static {
 
     /// Buffer a finalization certificate for storage, keyed by height and block digest.
     ///
-    /// The write is not durable until [sync](Self::sync) is called.
+    /// For durability, await [sync](Self::sync) or the handle from [start_sync](Self::start_sync).
     ///
     /// Implementations must ignore overwrites for an existing finalization at the same
     /// height or commitment.
@@ -59,8 +59,7 @@ pub trait Certificates: Send + Sync + Sized + 'static {
 
     /// Flush all buffered writes to durable storage.
     ///
-    /// Returns the error of an earlier sync that failed, including one started by
-    /// [start_sync](Self::start_sync).
+    /// Reports any earlier sync failure, including one from [start_sync](Self::start_sync).
     fn sync(self) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 
     /// Request that all buffered writes are flushed to durable storage.
@@ -69,12 +68,9 @@ pub trait Certificates: Send + Sync + Sized + 'static {
     /// including writes covered by a sync that is still in flight. Implementations without a
     /// non-blocking sync path may complete the sync before returning an already-finished handle.
     ///
-    /// The error of an earlier sync that failed is returned by this call before it starts a
-    /// new sync, or reported by the returned handle. [put](Self::put) and [prune](Self::prune)
-    /// need not report a failed earlier sync.
-    ///
-    /// An error reported by the returned [Handle] is fatal to the store: the caller must
-    /// stop using the returned store.
+    /// Report an earlier sync failure before submitting new work or through the returned [Handle].
+    /// A [put](Self::put) or [prune](Self::prune) can succeed despite that failure. Stop using the
+    /// store if the handle returns an error.
     fn start_sync(self) -> impl Future<Output = Result<(Self, Handle<()>), Self::Error>> + Send {
         async move {
             let store = self.sync().await?;
@@ -145,7 +141,7 @@ pub trait Blocks: Send + Sync + Sized + 'static {
     /// Buffer a finalized block for storage, keyed by height and `digest`, which must be the
     /// digest of `block`.
     ///
-    /// The write is not durable until [sync](Self::sync) is called.
+    /// For durability, await [sync](Self::sync) or the handle from [start_sync](Self::start_sync).
     ///
     /// Implementations must ignore overwrites for an existing block at the same
     /// height or commitment.
@@ -157,8 +153,7 @@ pub trait Blocks: Send + Sync + Sized + 'static {
 
     /// Flush all buffered writes to durable storage.
     ///
-    /// Returns the error of an earlier sync that failed, including one started by
-    /// [start_sync](Self::start_sync).
+    /// Reports any earlier sync failure, including one from [start_sync](Self::start_sync).
     fn sync(self) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 
     /// Request that all buffered writes are flushed to durable storage.
@@ -167,12 +162,9 @@ pub trait Blocks: Send + Sync + Sized + 'static {
     /// including writes covered by a sync that is still in flight. Implementations without a
     /// non-blocking sync path may complete the sync before returning an already-finished handle.
     ///
-    /// The error of an earlier sync that failed is returned by this call before it starts a
-    /// new sync, or reported by the returned handle. [put](Self::put) and [prune](Self::prune)
-    /// need not report a failed earlier sync.
-    ///
-    /// An error reported by the returned [Handle] is fatal to the store: the caller must
-    /// stop using the returned store.
+    /// Report an earlier sync failure before submitting new work or through the returned [Handle].
+    /// A [put](Self::put) or [prune](Self::prune) can succeed despite that failure. Stop using the
+    /// store if the handle returns an error.
     fn start_sync(self) -> impl Future<Output = Result<(Self, Handle<()>), Self::Error>> + Send {
         async move {
             let store = self.sync().await?;

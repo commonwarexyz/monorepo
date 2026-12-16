@@ -12041,7 +12041,7 @@ mod tests {
             if failed {
                 assert!(
                     matches!(result, Err(commonware_runtime::Error::Exited)),
-                    "lost the block error on a duplicate report"
+                    "a duplicate report must surface its block write failure"
                 );
             } else {
                 result.expect("interrupted certificate must stop cleanly");
@@ -12089,7 +12089,7 @@ mod tests {
             select! {
                 result = actor => assert!(matches!(result, Err(commonware_runtime::Error::Exited))),
                 _ = context.sleep(Duration::from_secs(1)) => {
-                    panic!("the stalled certificate hid the second report's failure")
+                    panic!("the second failure must surface while the first write is pending")
                 },
             }
         });
@@ -12139,7 +12139,7 @@ mod tests {
             if failed {
                 assert!(
                     matches!(result, Err(commonware_runtime::Error::Exited)),
-                    "lost the notarization error on floor interruption"
+                    "floor interruption must preserve the notarization error"
                 );
             } else {
                 result.expect("interrupted floor must stop cleanly");

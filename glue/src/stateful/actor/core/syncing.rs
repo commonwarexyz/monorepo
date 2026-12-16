@@ -197,10 +197,11 @@ where
     /// Retains `block` with its acknowledgement and advances the sync target once marshal's
     /// pending acknowledgement window is full.
     ///
-    /// A full window records its newest block as the sync target and then acknowledges every
-    /// retained block. Returns the converged [`Artifact`] with the classified handoffs if state
-    /// sync finished first, and no handoff otherwise (including when the actor stops while
-    /// retargeting). The caller must stop if the window remains full.
+    /// When the window fills, record its newest block as the sync target before acknowledging the
+    /// window. If sync finishes first, return the [`Artifact`] and the remaining blocks for
+    /// handoff.
+    ///
+    /// A full window on return means retargeting was interrupted. The caller must stop.
     async fn finalized(
         mut self,
         block: Digested<A::Block>,
@@ -224,7 +225,7 @@ where
         assert_eq!(
             self.pending_finalizations.len(),
             max_pending_acks,
-            "retained more finalizations than the acknowledgement window",
+            "retained finalizations must fit the acknowledgement window",
         );
         let newest = self
             .pending_finalizations
