@@ -1977,13 +1977,20 @@ fn a_burst_of_final_inputs_does_not_delay_execution() {
         // Even finished preparations keep a handle until ordered delivery. A second burst
         // must not accumulate more handles or prevent ordered work from starting.
         until(&context, || parts.adder.prepared.lock().len() >= 16).await;
+        let full = parts.adder.clones.count();
         report_final(&mut inbox, &[(1_100, 1)]);
+        context.sleep(Duration::from_millis(10)).await;
+        assert_eq!(parts.adder.clones.count(), full);
+        assert_eq!(
+            sorted(&parts.adder.prepared),
+            (100..116).collect::<Vec<_>>()
+        );
+
+        // The executor clones the adder for both executions and to prepare input 3.
+        // Execution can finish before the preparation task gets its first poll.
         report(&mut inbox, &[(2, 1), (3, 1)]);
         until(&context, || parts.consumer.heights() == vec![1, 2, 3]).await;
-        context.sleep(Duration::from_millis(10)).await;
-        let mut expected: Vec<_> = (100..116).collect();
-        expected.insert(0, 3);
-        assert_eq!(sorted(&parts.adder.prepared), expected);
+        assert_eq!(parts.adder.clones.count() - full, 3);
     });
 }
 
@@ -2060,7 +2067,8 @@ fn floor_jumps_after_the_base_skip_early_reports_even_after_restart() {
         let _ = executor.await;
 
         // Ordered deliveries overtake queued hints from both sides of the first jump.
-        let (_executor, mut inbox, _) = parts.start(&context.child("restarted")).await;
+        let restarted = context.child("restarted");
+        let (_executor, mut inbox, _) = parts.start(&restarted).await;
         let mut other = inbox.clone();
         report_final(&mut other, &[(10, 1)]);
         let mut jumps = report(&mut inbox, &[(40, 1)]);
