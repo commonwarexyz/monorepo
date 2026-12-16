@@ -28,7 +28,7 @@
 
 #[commonware_macros::stability(ALPHA)]
 use super::manager::stored_names;
-use super::manager::{Config as ManagerConfig, Manager, WriteFactory};
+use super::manager::{Config as ManagerConfig, Manager, SectionSyncs, WriteFactory};
 use crate::{
     Context,
     journal::{Error, frame},
@@ -47,7 +47,10 @@ use commonware_runtime::Storage;
 #[cfg(any(test, feature = "test-utils"))]
 use commonware_runtime::WriteOptions;
 use commonware_runtime::{Blob, BufMut, Error as RError, Handle, ReadOptions, buffer::Snapshot};
-use std::{collections::BTreeMap, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 #[commonware_macros::stability(ALPHA)]
 use std::{iter, ops::Range, sync::Arc};
 
@@ -613,6 +616,16 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
         let (inner, handle) = self.0.start_sync(sections).await?;
         self.0 = inner;
         Ok((self, handle))
+    }
+
+    /// Keep the section identities for pairing index and value receipts.
+    pub(super) async fn start_syncs(
+        mut self,
+        sections: &BTreeSet<u64>,
+    ) -> Result<(Self, SectionSyncs), Error> {
+        let writes;
+        (self.0.manager, writes) = self.0.manager.start_syncs(sections).await?;
+        Ok((self, writes))
     }
 
     /// Sync all sections to disk.

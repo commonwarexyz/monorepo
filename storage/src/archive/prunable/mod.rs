@@ -255,8 +255,8 @@ mod tests {
         Storage as _, Supervisor as _, WriteOptions, deterministic,
         mocks::{
             DelayedReadContext, DelayedSyncContext, Gates, MutationFaultContext, MutationFaults,
-            PendingSyncs, drive_pending_syncs, fail_pending_syncs, release_next_pending_syncs,
-            release_pending_syncs,
+            PendingSyncs, drive_pending_syncs, fail_pending_syncs, next_pending_sync,
+            release_next_pending_syncs, release_pending_syncs,
         },
         reschedule,
         telemetry::metrics::has_metric_value,
@@ -1700,6 +1700,65 @@ mod tests {
         (archive, pending, first)
     }
 
+    #[test]
+    fn checking_an_interrupted_flush_preserves_its_other_write() {
+        deterministic::Runner::default().start(|context| async move {
+            // An empty submission sees one worker stop while its sibling is pending.
+            let (archive, pending, original) = pending_section(context).await;
+            drop(next_pending_sync(&pending).release);
+            let (archive, skipped) = archive.start_sync().await.unwrap();
+            drop(skipped);
+
+            // Both the first caller and the archive still cover the failed write.
+            next_pending_sync(&pending)
+                .release
+                .send(Err(RError::WriteFailed))
+                .unwrap();
+            assert!(matches!(original.await, Err(RError::WriteFailed)));
+            assert!(matches!(
+                archive.sync().await,
+                Err(Error::Journal(JournalError::Runtime(RError::WriteFailed)))
+            ));
+        });
+    }
+
+    #[test]
+    fn overlapping_flush_waits_only_for_writers_it_reuses() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Both sections share one request. Keep section zero's writers parked.
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let mut archive = Archive::init(
+                delayed.child("archive"),
+                test_config("overlap", NZU64!(2), FourCap),
+            )
+            .await
+            .unwrap();
+            for i in [0, 2] {
+                archive = archive.put(i, U64::new(i), &10).await.unwrap();
+            }
+            let (archive, first) = archive.start_sync().await.unwrap();
+            drop(first);
+            let index = next_pending_sync(&pending);
+            release_next_pending_syncs(&pending, 1);
+            let value = next_pending_sync(&pending);
+            release_next_pending_syncs(&pending, 1);
+
+            // Section one can flush again, but its receipt still covers section zero.
+            let (archive, mut covering) =
+                archive.put_start_sync(3, U64::new(3), &30).await.unwrap();
+            release_pending_syncs(&pending);
+            assert!(archive.reader().has(3));
+            assert!(futures::poll!(&mut covering).is_pending());
+            index.release.send(Ok(())).unwrap();
+            value.release.send(Ok(())).unwrap();
+            covering.await.unwrap();
+        });
+    }
+
     /// A stopped batch prevents a new section from being flushed or published.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -1969,6 +2028,62 @@ mod tests {
             ));
             assert!(second.await.is_err_and(|err| reports(&err)));
             assert!(third.await.is_err_and(|err| reports(&err)));
+        });
+    }
+
+    /// The previous write ends while the next flush waits for the same section.
+    #[rstest::rstest]
+    #[case::stopped(RError::Closed)]
+    #[case::failed(RError::WriteFailed)]
+    #[test_traced]
+    fn overlapping_flush_observes_both_writers(#[case] value: RError) {
+        deterministic::Runner::default().start(|context| async move {
+            // Leave the index and value syncs in flight.
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let archive = Archive::init(
+                delayed.child("archive"),
+                test_config("overlap", NZU64!(2), FourCap),
+            )
+            .await
+            .unwrap();
+            let (archive, first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+            drop(first);
+
+            // The second put fits in memory. Its flush must wait for both writers.
+            let archive = archive.put(1, U64::new(1), &20).await.unwrap();
+            let reader = archive.reader();
+            let mut next = std::pin::pin!(archive.start_sync());
+            assert!(futures::poll!(&mut next).is_pending());
+            let index = next_pending_sync(&pending);
+            let data = next_pending_sync(&pending);
+            index.release.send(Err(RError::Closed)).unwrap();
+            data.release.send(Err(value.clone())).unwrap();
+
+            // A stopped flush publishes nothing and reports shutdown through its handle.
+            match next.await {
+                Ok((_archive, handle)) => {
+                    assert!(reader.has(0));
+                    assert!(!reader.has(1));
+                    assert_eq!(pending.starts(), 2);
+                    assert!(matches!(
+                        (value, handle.await),
+                        (RError::Closed, Err(RError::Closed))
+                            | (RError::WriteFailed, Err(RError::WriteFailed))
+                    ));
+                }
+                Err(err) => assert!(
+                    matches!(value, RError::WriteFailed)
+                        && matches!(
+                            err,
+                            Error::Journal(JournalError::Runtime(RError::WriteFailed))
+                        ),
+                    "unexpected submission error: {err:?}"
+                ),
+            }
         });
     }
 

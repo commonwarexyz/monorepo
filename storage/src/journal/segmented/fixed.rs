@@ -21,7 +21,8 @@
 //! (and their corresponding blobs) independently.
 
 use super::manager::{
-    Config as ManagerConfig, LiveFactory, Manager, RecoveryFactory, section_from_name, stored_names,
+    Config as ManagerConfig, LiveFactory, Manager, RecoveryFactory, SectionSyncs,
+    section_from_name, stored_names,
 };
 use crate::journal::{Error, decode_sync};
 use commonware_codec::{CodecFixed, CodecFixedShared, Copying, DecodeExt as _, ReadExt as _};
@@ -31,7 +32,7 @@ use commonware_runtime::{
 };
 use commonware_utils::NZUsize;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     marker::PhantomData,
     num::{NonZeroU16, NonZeroUsize},
 };
@@ -685,6 +686,16 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
         let (inner, handle) = self.0.start_sync(sections).await?;
         self.0 = inner;
         Ok((self, handle))
+    }
+
+    /// Keep the section identities for pairing index and value receipts.
+    pub(super) async fn start_syncs(
+        mut self,
+        sections: &BTreeSet<u64>,
+    ) -> Result<(Self, SectionSyncs), Error> {
+        let writes;
+        (self.0.manager, writes) = self.0.manager.start_syncs(sections).await?;
+        Ok((self, writes))
     }
 
     /// Sync all sections to storage.
