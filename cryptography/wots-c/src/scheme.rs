@@ -896,8 +896,8 @@ fn recover_public_key_with_salt<V: Variant>(
     Some(hash_pk_from_tips::<V>(&label, counter, &tips[..l]))
 }
 
-/// A chained signature authenticates the message and the next public key. The message digest binds
-/// that fresh key, so the leading `N - 4` salt bytes are fixed to zero and omitted.
+/// A chained signature authenticates the message and the next public key. The next key supplies
+/// the randomness described in [ChainSigner], so the first `N - 4` salt bytes are zero and omitted.
 ///
 /// ```text
 ///   next public key  |  salt counter (LE)  |  chain nodes
@@ -1302,13 +1302,19 @@ impl<V: Variant> PreparedKey<V> {
         self.counter
     }
 
-    /// Deterministically signs `(namespace, msg)`. Never sign another message with this key.
-    pub fn sign(&self, namespace: &[u8], msg: &[u8]) -> Signature<V> {
-        let msg_digest = hash_message_digest::<V::Suite>(namespace, msg);
-        self.sign_digest(&msg_digest)
-    }
-
-    pub(crate) fn sign_digest(&self, msg_digest: &[u8; 32]) -> Signature<V> {
+    /// Deterministically signs one message and consumes the prepared key. Save the signature for
+    /// retries. Recreating the key from the same seed, label and counter bypasses this protection.
+    ///
+    /// ```compile_fail,E0382
+    /// use commonware_cryptography_wots_c::{PreparedKey, WotsCBlake3W256};
+    ///
+    /// let key = PreparedKey::<WotsCBlake3W256>::generate(&[1; 32], [2; 16], 0);
+    /// key.sign(b"example", b"first");
+    /// key.sign(b"example", b"second");
+    /// ```
+    pub fn sign(self, namespace: &[u8], msg: &[u8]) -> Signature<V> {
+        // Bind the namespace and message before deriving the salt.
+        let msg_digest = &hash_message_digest::<V::Suite>(namespace, msg);
         let n = V::N;
         let l = V::L;
         let w = V::W;
@@ -1362,8 +1368,8 @@ impl<V: Variant> PreparedKey<V> {
         }
     }
 
-    /// The chained digest already binds the next key, so only the counter suffix of the salt
-    /// travels with the signature.
+    /// The next key supplies the unpredictable input to the chained digest. Only the counter
+    /// suffix of the salt travels with the signature.
     fn sign_chained_digest(
         &self,
         next_public_key: &PublicKey<V>,
@@ -1604,6 +1610,15 @@ fn chained_digest_parts<V: Variant>(
 
 /// Signs an ordered sequence of messages. Each signature commits to the next public key.
 ///
+/// The next key must remain unpredictable until the current message is fixed. It replaces
+/// the secret salt prefix used for standalone signatures. Revealing it early lets an attacker
+/// search for two messages with the same chain positions before requesting a signature.
+///
+/// ```text
+///   current public key    message fixed    revealed in signature
+///   K[i]              -> message[i]     -> K[i+1], salt counter, nodes
+/// ```
+///
 /// [Self::sign] prepares the next key before returning if a counter remains. [Self::sign_deferred]
 /// lets the sender transmit a signature before calling [Self::prepare_next] to replenish the cache.
 pub struct ChainSigner<V: Variant> {
@@ -1623,8 +1638,8 @@ impl<V: Variant> Drop for ChainSigner<V> {
 }
 
 impl<V: Variant> ChainSigner<V> {
-    /// Prepares the first two keys at counters 0 and 1. Supply a fresh secret seed for each chain,
-    /// including after a restart.
+    /// Prepares keys 0 and 1. Use a fresh secret seed for each chain, including after a restart.
+    /// Keep future public keys private until the signature that introduces them.
     pub fn new(seed: [u8; SEED_LEN], label: Label) -> Self {
         // The first signature needs both the current key and the next public key.
         let needed = V::W * (V::N / 4) * V::L;
@@ -1653,7 +1668,7 @@ impl<V: Variant> ChainSigner<V> {
         }
     }
 
-    /// Returns the public key at the current chain counter.
+    /// Returns the current verification key. Preparing future keys does not expose them.
     pub fn public_key(&self) -> PublicKey<V> {
         self.current.public_key()
     }
@@ -2023,23 +2038,37 @@ mod tests {
         let mut verifier = ChainVerifier::<V>::new(LABEL, signer.public_key());
 
         for i in 0..5u64 {
+            // Both signing modes reveal the next key when they sign the current message.
+            let current = signer.public_key();
             let msg = format!("frame-{i}").into_bytes();
             let sig = if i % 2 == 0 {
                 signer.sign(NS, &msg).unwrap()
             } else {
-                let s = signer.sign_deferred(NS, &msg).unwrap();
+                let sig = signer.sign_deferred(NS, &msg).unwrap();
+                assert_eq!(sig.next_public_key(), signer.public_key());
                 signer.prepare_next();
-                s
+                sig
             };
-            assert_eq!(sig.encode().len(), ChainedSignature::<V>::SIZE);
+            assert_eq!(signer.counter(), i + 1);
+            assert_eq!(sig.next_public_key(), signer.public_key());
+
+            // Changing just the next key must leave the verifier at the current key.
+            let mut raw = sig.encode().to_vec();
+            assert_eq!(raw.len(), ChainedSignature::<V>::SIZE);
+            raw[0] ^= 1;
+            let altered = ChainedSignature::<V>::decode(Copying(raw.as_slice())).unwrap();
+            assert!(!verifier.verify(NS, &msg, &altered));
+            assert_eq!(verifier.expected_public_key(), &current);
+            assert_eq!(verifier.counter(), i);
 
             // Wrong message fails without advancing verifier state.
             assert!(!verifier.verify(NS, b"tampered", &sig));
             assert_eq!(verifier.counter(), i);
 
-            // Correct message verifies and advances.
+            // Only the authentic frame advances the verifier to the advertised key.
             assert!(verifier.verify(NS, &msg, &sig));
             assert_eq!(verifier.counter(), i + 1);
+            assert_eq!(verifier.expected_public_key(), &signer.public_key());
 
             // Replay of the same signature fails at the new counter.
             assert!(!verifier.verify(NS, &msg, &sig));
