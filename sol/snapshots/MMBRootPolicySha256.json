@@ -1,10 +1,12 @@
 {
-  "backward-inactive-range-calldata": "123449",
-  "backward-inactive-range-memory": "130527",
-  "backward-inactive-sparse-calldata": "84546",
-  "backward-inactive-sparse-memory": "93057",
-  "forward-inactive-range-calldata": "121106",
-  "forward-inactive-range-memory": "128743",
-  "forward-inactive-sparse-calldata": "84530",
-  "forward-inactive-sparse-memory": "93041"
+  "backward-inactive-range-calldata": "118143",
+  "backward-inactive-range-memory": "125220",
+  "backward-inactive-sparse-calldata": "57230",
+  "backward-inactive-sparse-memory": "63774",
+  "forward-inactive-range-calldata": "119093",
+  "forward-inactive-range-memory": "126732",
+  "forward-inactive-sparse-calldata": "57214",
+  "forward-inactive-sparse-memory": "63758",
+  "sparse-first-deep-calldata": "217518",
+  "sparse-first-deep-extra-witness-calldata": "323098"
 }

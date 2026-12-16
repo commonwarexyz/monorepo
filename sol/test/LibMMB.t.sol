@@ -4,7 +4,10 @@ pragma solidity ^0.8.15;
 import { LibMerkle } from "../src/merkle/LibMerkle.sol";
 import { LibMMB } from "../src/merkle/LibMMB.sol";
 import {
+    GenerationMode,
+    InputLocation,
     MerkleTestCommon,
+    RootPolicyCase,
     Keccak256RootPolicyHarness,
     Sha256RootPolicyHarness,
     IMerkleGasHarness,
@@ -219,6 +222,31 @@ abstract contract LibMMBTest is MerkleTestCommon {
 
     function test_DifferentialRootPolicyGas() public {
         checkRootPolicyGas(LibMerkle.Family.MMB);
+    }
+
+    function test_DifferentialShiftedWitnessGas() public {
+        // The witnesses for the first leaf of this tree are visited in physical order.
+        RootPolicyCase memory c;
+        c.family = LibMerkle.Family.MMB;
+        c.bagging = LibMerkle.Bagging.BackwardFold;
+        c.leaves = (uint256(1) << 62) - 1;
+        c.indices = new uint256[](1);
+        c = generateMulti(c, 7, GenerationMode.Synthetic);
+        assertTrue(harness.verify(c, InputLocation.Calldata, false));
+        vm.snapshotGasLastFrame(_group("MMBRootPolicy"), "sparse-first-deep-calldata");
+
+        // An extra witness at position zero keeps the proof sorted but shifts every lookup.
+        uint256[] memory positions = c.positions;
+        bytes32[] memory proof = c.proof;
+        assertGt(positions[0], 0);
+        c.positions = new uint256[](positions.length + 1);
+        c.proof = new bytes32[](proof.length + 1);
+        for (uint256 i; i < positions.length; ++i) {
+            c.positions[i + 1] = positions[i];
+            c.proof[i + 1] = proof[i];
+        }
+        assertFalse(harness.verify(c, InputLocation.Calldata, false));
+        vm.snapshotGasLastFrame(_group("MMBRootPolicy"), "sparse-first-deep-extra-witness-calldata");
     }
 
     function test_DifferentialRootPolicySparseExactUnion() public {
