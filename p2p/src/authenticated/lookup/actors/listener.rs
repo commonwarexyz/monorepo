@@ -407,8 +407,8 @@ mod tests {
         });
     }
 
-    /// Dials the listener twice with an IP quota of one. Both dials must pass the IP checks of
-    /// the listener, so none is blocked and the second is IP rate limited.
+    /// Dials the listener twice with an IP quota of one. Both dials pass the listener's IP checks,
+    /// so neither is blocked and the second is IP rate-limited.
     fn check_allowed(bypass_ip_check: bool, registered_ips: HashSet<IpAddr>) {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
