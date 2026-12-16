@@ -94,6 +94,16 @@ impl Neon for EmulatedNeon {
         })
     }
 
+    #[inline]
+    fn u32_eq(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+        core::array::from_fn(|i| u32::from(a[i] == b[i]).wrapping_neg())
+    }
+
+    #[inline]
+    fn u64_eq(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        core::array::from_fn(|i| u64::from(a[i] == b[i]).wrapping_neg())
+    }
+
     type U32Half = [u32; 2];
     #[inline]
     fn u64_narrow(self, value: Self::U64) -> Self::U32Half {
@@ -135,7 +145,47 @@ impl Neon for EmulatedNeon {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::test_utils, EmulatedNeon};
+    use super::{super::test_utils, EmulatedNeon, Neon};
+    use crate::emulated::EmulatedArmV9;
+
+    fn equality_cases<S: Neon>(simd: S) {
+        // A one-bit difference must clear the entire lane.
+        let words = [0, 1 << 31, u32::MAX, u32::MAX - 1];
+        for key in words {
+            let mask = simd.u32_eq(simd.u32_load(&words), simd.u32_splat(key));
+            let mut actual = [0; 4];
+            simd.u32_store(mask, &mut actual);
+            assert_eq!(actual, words.map(|x| if x == key { u32::MAX } else { 0 }));
+        }
+
+        // Exercise both halves of a 64-bit comparison independently.
+        for longs in [[0, 1 << 63], [u64::MAX, u64::MAX - 1]] {
+            for key in longs {
+                let mask = simd.u64_eq(simd.u64_load(&longs), simd.u64_splat(key));
+                let mut actual = [0; 2];
+                simd.u64_store(mask, &mut actual);
+                assert_eq!(actual, longs.map(|x| if x == key { u64::MAX } else { 0 }));
+            }
+        }
+    }
+
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn equality_lanes() {
+        equality_cases(EmulatedNeon);
+        equality_cases(EmulatedArmV9);
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    #[test]
+    fn native_equality_lanes() {
+        if let Some(simd) = crate::native::NativeNeon::new() {
+            equality_cases(simd);
+        }
+        if let Some(simd) = crate::native::NativeArmV9::new() {
+            equality_cases(simd);
+        }
+    }
 
     #[test]
     fn common_contracts() {

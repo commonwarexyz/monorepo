@@ -5,16 +5,16 @@ use crate::{ClMul, Neon, Operation, Simd};
 use core::arch::aarch64::{
     __crc32cb, __crc32cd, __crc32ch, __crc32cw, uint8x16_t, uint8x16x2_t, uint16x8_t, uint32x2_t,
     uint32x4_t, uint64x2_t, vadd_u32, vaddq_u8, vaddq_u16, vaddq_u32, vaddq_u64, vaddv_u8,
-    vandq_u8, vandq_u16, vandq_u32, vandq_u64, vbicq_u64, vbslq_u32, vbslq_u64, vceqq_u8, vcgtq_u8,
-    vcombine_u8, vcombine_u64, vcreate_u64, vdup_n_s32, vdup_n_u8, vdup_n_u32, vdupq_n_s8,
-    vdupq_n_s16, vdupq_n_s32, vdupq_n_s64, vdupq_n_u8, vdupq_n_u16, vdupq_n_u32, vdupq_n_u64,
-    veorq_u8, veorq_u16, veorq_u32, veorq_u64, vextq_u8, vextq_u32, vget_high_u8, vget_low_s16,
-    vget_low_u8, vget_low_u16, vgetq_lane_u8, vgetq_lane_u64, vld1_u8, vld1q_s8, vld1q_u8,
-    vld1q_u16, vld1q_u32, vld1q_u64, vmaxq_u8, vmaxq_u32, vmaxvq_u8, vminq_u8, vminq_u16,
-    vminq_u32, vminvq_u8, vmlal_u32, vmovn_u16, vmovn_u64, vmull_high_s16, vmull_high_u16,
-    vmull_p8, vmull_p64, vmull_s16, vmull_u16, vmull_u32, vmulq_u16, vmulq_u32, vorrq_u8,
-    vorrq_u32, vorrq_u64, vpaddq_s32, vqaddq_u8, vqdmulhq_s16, vqdmulhq_s32, vqsubq_u8, vqtbl1q_u8,
-    vqtbl2q_u8, vreinterpret_p8_u8, vreinterpretq_s16_u16, vreinterpretq_s32_u32,
+    vandq_u8, vandq_u16, vandq_u32, vandq_u64, vbicq_u64, vbslq_u32, vbslq_u64, vceqq_u8,
+    vceqq_u32, vceqq_u64, vcgtq_u8, vcombine_u8, vcombine_u64, vcreate_u64, vdup_n_s32, vdup_n_u8,
+    vdup_n_u32, vdupq_n_s8, vdupq_n_s16, vdupq_n_s32, vdupq_n_s64, vdupq_n_u8, vdupq_n_u16,
+    vdupq_n_u32, vdupq_n_u64, veorq_u8, veorq_u16, veorq_u32, veorq_u64, vextq_u8, vextq_u32,
+    vget_high_u8, vget_low_s16, vget_low_u8, vget_low_u16, vgetq_lane_u8, vgetq_lane_u64, vld1_u8,
+    vld1q_s8, vld1q_u8, vld1q_u16, vld1q_u32, vld1q_u64, vmaxq_u8, vmaxq_u32, vmaxvq_u8, vminq_u8,
+    vminq_u16, vminq_u32, vminvq_u8, vmlal_u32, vmovn_u16, vmovn_u64, vmull_high_s16,
+    vmull_high_u16, vmull_p8, vmull_p64, vmull_s16, vmull_u16, vmull_u32, vmulq_u16, vmulq_u32,
+    vorrq_u8, vorrq_u32, vorrq_u64, vpaddq_s32, vqaddq_u8, vqdmulhq_s16, vqdmulhq_s32, vqsubq_u8,
+    vqtbl1q_u8, vqtbl2q_u8, vreinterpret_p8_u8, vreinterpretq_s16_u16, vreinterpretq_s32_u32,
     vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u16_p16,
     vreinterpretq_u16_s16, vreinterpretq_u16_u8, vreinterpretq_u16_u32, vreinterpretq_u32_s32,
     vreinterpretq_u32_u8, vreinterpretq_u32_u16, vreinterpretq_u32_u64, vreinterpretq_u64_u8,
@@ -959,6 +959,18 @@ impl Neon for NativeNeon {
     fn sha256_su1(self, a: Self::U32x4, b: Self::U32x4, c: Self::U32x4) -> Self::U32x4 {
         // SAFETY: Construction of this token established NEON and SHA2 support.
         unsafe { vsha256su1q_u32(a, b, c) }
+    }
+
+    #[inline]
+    fn u32_eq(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vceqq_u32(a, b) }
+    }
+
+    #[inline]
+    fn u64_eq(self, a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vceqq_u64(a, b) }
     }
 
     type U32Half = uint32x2_t;
