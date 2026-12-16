@@ -1908,7 +1908,8 @@ mod tests {
             cfg.mailbox_size = NZUsize!(16);
             cfg.send_batch_size = NZUsize!(2);
             let sent_messages = cfg.sent_messages.clone();
-            let (actor, mailbox, relay) = Actor::new(context.child("actor"), cfg);
+            let peer_context = context.child("peer");
+            let (actor, mailbox, relay) = Actor::new(peer_context.child("actor"), cfg);
             let (tracker_tx, _tracker_rx) = mailbox::new::<tracker::Message<PublicKey, Suite>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(10),
@@ -1921,7 +1922,7 @@ mod tests {
             let (sender, mut batches, release) = GatedSender::new();
             let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
             let local_greeting = types::Signed::Keyed(record(&context, local.public_key(), &local));
-            let handle = context.child("peer").spawn({
+            let handle = peer_context.spawn({
                 let remote_pk = remote_pk.clone();
                 move |_| {
                     actor.run(
@@ -2008,7 +2009,8 @@ mod tests {
             cfg.send_batch_size = NZUsize!(4);
             cfg.gossip_bit_vec_frequency = Duration::from_millis(50);
             let sent = cfg.sent_messages.clone();
-            let (actor, mailbox, relay) = Actor::new(context.child("actor"), cfg);
+            let peer_context = context.child("peer");
+            let (actor, mailbox, relay) = Actor::new(peer_context.child("actor"), cfg);
             let (tracker_tx, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, Suite>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(10),
@@ -2020,7 +2022,7 @@ mod tests {
             let (sender, mut started_rx, release_tx) = GatedSender::new();
             let (_inbound_tx, inbound_rx) = mpsc::unbounded_channel();
             let local_greeting = types::Signed::Keyed(record(&context, local.public_key(), &local));
-            let handle = context.child("peer").spawn({
+            let handle = peer_context.spawn({
                 let remote_pk = remote_pk.clone();
                 move |_| {
                     actor.run(
@@ -2110,7 +2112,8 @@ mod tests {
             // cleanly on release without waiting for additional traffic.
             let mut cfg1 = default_peer_config(context.child("config1"), local.clone(), 10);
             cfg1.send_batch_size = NZUsize!(1);
-            let (actor1, mailbox1, _relay1) = Actor::new(context.child("actor1"), cfg1);
+            let peer_context = context.child("peer1");
+            let (actor1, mailbox1, _relay1) = Actor::new(peer_context.child("actor"), cfg1);
             let (tracker_tx1, _tracker_rx1) = mailbox::new::<tracker::Message<PublicKey, Suite>>(
                 context.child("tracker_mailbox1"),
                 NZUsize!(10),
@@ -2121,7 +2124,7 @@ mod tests {
             let (sender1, mut started_rx1, release_tx1) = GatedSender::new();
             let (_inbound_tx1, inbound_rx1) = mpsc::unbounded_channel();
             let greeting1 = types::Signed::Keyed(record(&context, local.public_key(), &local));
-            let handle1 = context.child("peer1").spawn({
+            let handle1 = peer_context.spawn({
                 let remote_pk = remote_pk.clone();
                 move |_| {
                     actor1.run(
