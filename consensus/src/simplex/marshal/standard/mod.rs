@@ -11949,7 +11949,9 @@ mod tests {
         });
     }
 
-    /// Starts an actor with one cache section per view and independently gated cache writes.
+    const BLOCK_PACE: Duration = Duration::from_secs(1);
+
+    /// Start an actor with independently gated cache and certificate writes and a paced block store.
     async fn delayed_cache(
         context: &mut deterministic::Context,
         buffer: RecordingBuffer,
@@ -11970,6 +11972,11 @@ mod tests {
         };
         let (certificates, blocks) =
             with_certificate_storage(context, prefix, certificates, NZU64!(10)).await;
+        let blocks = PacedStore {
+            inner: blocks,
+            context: context.child("blocks"),
+            pace: BLOCK_PACE,
+        };
         let mut config = test_config(
             prefix,
             ConstantProvider::new(schemes[0].clone()),
@@ -12133,6 +12140,7 @@ mod tests {
             }
             cache.unblock();
             buffer.insert(block.inner().clone());
+            let earliest_block_sync = context.current() + BLOCK_PACE;
             StandardHarness::report_notarization(&mut mailbox, report).await;
             while finalized.starts() < 2 {
                 reschedule().await;
@@ -12148,8 +12156,13 @@ mod tests {
                     matches!(result, Err(commonware_runtime::Error::Exited)),
                     "floor interruption must preserve the notarization error"
                 );
+                assert!(
+                    context.current() < earliest_block_sync,
+                    "a stalled floor block must not delay a ready notarization failure"
+                );
             } else {
                 result.expect("interrupted floor must stop cleanly");
+                assert!(context.current() >= earliest_block_sync);
             }
         });
     }
