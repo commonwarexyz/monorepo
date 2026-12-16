@@ -2322,6 +2322,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonware-cryptography-sha256"
+version = "2026.11.0"
+dependencies = [
+ "commonware-macros",
+ "commonware-simd",
+ "sha2 0.11.0",
+]
+
+[[package]]
 name = "commonware-cryptography-slh-dsa"
 version = "2026.11.0"
 dependencies = [
@@ -2332,6 +2341,7 @@ dependencies = [
  "commonware-cryptography",
  "commonware-cryptography-blake3",
  "commonware-cryptography-keccak",
+ "commonware-cryptography-sha256",
  "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",
@@ -2357,6 +2367,7 @@ dependencies = [
  "commonware-cryptography",
  "commonware-cryptography-blake3",
  "commonware-cryptography-keccak",
+ "commonware-cryptography-sha256",
  "commonware-cryptography-slh-dsa",
  "commonware-formatting",
  "commonware-invariants",

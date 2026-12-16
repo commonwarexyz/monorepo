@@ -26,6 +26,7 @@ members = [
     "cryptography/keccak",
     "cryptography/ml-dsa",
     "cryptography/ml-kem",
+    "cryptography/sha256",
     "cryptography/slh-dsa",
     "cryptography/wots-c",
     "deployer",
@@ -164,6 +165,7 @@ commonware-cryptography-fn-dsa = { version = "2026.11.0", path = "cryptography/f
 commonware-cryptography-keccak = { version = "2026.11.0", path = "cryptography/keccak", default-features = false }
 commonware-cryptography-ml-dsa = { version = "2026.11.0", path = "cryptography/ml-dsa", default-features = false }
 commonware-cryptography-ml-kem = { version = "2026.11.0", path = "cryptography/ml-kem", default-features = false }
+commonware-cryptography-sha256 = { version = "2026.11.0", path = "cryptography/sha256", default-features = false }
 commonware-cryptography-slh-dsa = { version = "2026.11.0", path = "cryptography/slh-dsa", default-features = false }
 commonware-cryptography-wots-c = { version = "2026.11.0", path = "cryptography/wots-c", default-features = false }
 commonware-deployer = { version = "2026.11.0", path = "deployer", default-features = false }
@@ -360,6 +362,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.commonware-cryptography-ml-kem]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-sha256]
 opt-level = 3
 
 [profile.test.package.commonware-cryptography-slh-dsa]

@@ -139,7 +139,7 @@ pub trait Variant:
 
 pub(crate) mod private {
     use super::ChainJob;
-    use crate::simd::MAX_N;
+    use crate::simd::{Grind, MAX_N};
 
     pub trait HashSuite: Copy + Send + Sync + 'static {
         /// Hashes concatenated parts into a 32-byte digest.
@@ -163,13 +163,7 @@ pub(crate) mod private {
         fn salt_hash(base_key: &[u8; 32], salt: &[u8], n: usize) -> [u8; MAX_N];
 
         /// Finds the first four-byte counter suffix that satisfies the digit constraints.
-        fn grind_salt(
-            base_key: &[u8; 32],
-            salt_prefix: &[u8],
-            n: usize,
-            w: usize,
-            target_sum: u32,
-        ) -> (u32, [u8; MAX_N]);
+        fn grind_salt(input: Grind<'_>) -> (u32, [u8; MAX_N]);
 
         /// Derives `l` secret starting nodes of `n` bytes each from the key material.
         fn derive_chain_starts(
@@ -240,14 +234,8 @@ impl private::HashSuite for Blake3 {
         out
     }
 
-    fn grind_salt(
-        base_key: &[u8; 32],
-        salt_prefix: &[u8],
-        n: usize,
-        w: usize,
-        target_sum: u32,
-    ) -> (u32, [u8; MAX_N]) {
-        simd::blake3_grind_salt(base_key, salt_prefix, n, w, target_sum)
+    fn grind_salt(input: simd::Grind<'_>) -> (u32, [u8; MAX_N]) {
+        commonware_simd::dispatch(simd::Blake3GrindOp(input))
     }
 
     fn derive_chain_starts(
@@ -303,14 +291,8 @@ impl private::HashSuite for Sha256 {
         out
     }
 
-    fn grind_salt(
-        base_key: &[u8; 32],
-        salt_prefix: &[u8],
-        n: usize,
-        w: usize,
-        target_sum: u32,
-    ) -> (u32, [u8; MAX_N]) {
-        simd::sha256_grind_salt(base_key, salt_prefix, n, w, target_sum)
+    fn grind_salt(input: simd::Grind<'_>) -> (u32, [u8; MAX_N]) {
+        commonware_simd::dispatch(simd::Sha256GrindOp(input))
     }
 
     fn derive_chain_starts(
@@ -380,14 +362,8 @@ impl private::HashSuite for Sha3 {
         out
     }
 
-    fn grind_salt(
-        base_key: &[u8; 32],
-        salt_prefix: &[u8],
-        n: usize,
-        w: usize,
-        target_sum: u32,
-    ) -> (u32, [u8; MAX_N]) {
-        simd::sha3_grind_salt(base_key, salt_prefix, n, w, target_sum)
+    fn grind_salt(input: simd::Grind<'_>) -> (u32, [u8; MAX_N]) {
+        commonware_simd::dispatch(simd::Sha3GrindOp(input))
     }
 
     fn derive_chain_starts(
@@ -594,6 +570,23 @@ pub type WotsCSha3_256 = WotsC<Sha3, W256_256>;
 #[inline]
 pub(crate) fn derive_key_tweak<S: private::HashSuite>(label: &Label, counter: u64) -> [u8; 32] {
     S::hash_32(&[DOMAIN_CHAIN_KEY, label, &counter.to_le_bytes()])
+}
+
+/// All signing modes use the same search and digit order. Only the salt prefix differs.
+fn grind_salt<V: Variant>(base_key: &[u8; 32], salt_prefix: &[u8]) -> (u32, [u16; MAX_L]) {
+    let (counter, digest) = <V::Suite as private::HashSuite>::grind_salt(simd::Grind {
+        base_key,
+        salt_prefix,
+        n: V::N,
+        w: V::W,
+        target_sum: V::TARGET_SUM,
+    });
+
+    // Extract digits only for the winning counter.
+    let mut digits = [0u16; MAX_L];
+    let sum = extract_digits(&digest, V::N, V::W, &mut digits[..V::L]);
+    debug_assert_eq!(sum, Some(V::TARGET_SUM));
+    (counter, digits)
 }
 
 /// Encodes `(chain_idx, pos)` into a unique 32-bit step tweak (`chain_idx < 32`, `pos < W <= 512`).
@@ -1317,7 +1310,6 @@ impl<V: Variant> PreparedKey<V> {
         let msg_digest = &hash_message_digest::<V::Suite>(namespace, msg);
         let n = V::N;
         let l = V::L;
-        let w = V::W;
 
         // Find the first valid counter for this message and secret salt prefix.
         let base_key = compute_base_key::<V::Suite>(&self.label, self.counter, msg_digest);
@@ -1328,19 +1320,9 @@ impl<V: Variant> PreparedKey<V> {
             msg_digest,
             n,
         );
-        let (ctr, digest) = <V::Suite as private::HashSuite>::grind_salt(
-            &base_key,
-            &salt_prefix,
-            n,
-            w,
-            V::TARGET_SUM,
-        );
+        let (ctr, digits) = grind_salt::<V>(&base_key, &salt_prefix);
 
         // The public digits select one precomputed node per chain.
-        let mut digits = [0u16; MAX_L];
-        let sum = extract_digits(&digest, n, w, &mut digits[..l]);
-        debug_assert_eq!(sum, Some(V::TARGET_SUM));
-
         let mut sig_bytes = [0u8; (MAX_L + 1) * MAX_N];
         let sig_len = V::Signature::SIZE;
         sig_bytes[..n - 4].copy_from_slice(&salt_prefix[..n - 4]);
@@ -1380,22 +1362,11 @@ impl<V: Variant> PreparedKey<V> {
         }
         let n = V::N;
         let l = V::L;
-        let w = V::W;
 
         // Chained signatures use an implicit zero prefix for the salt.
         let base_key = compute_base_key::<V::Suite>(&self.label, self.counter, msg_digest);
         let zero_prefix = [0u8; MAX_N];
-        let (ctr, digest) = <V::Suite as private::HashSuite>::grind_salt(
-            &base_key,
-            &zero_prefix,
-            n,
-            w,
-            V::TARGET_SUM,
-        );
-
-        let mut digits = [0u16; MAX_L];
-        let sum = extract_digits(&digest, n, w, &mut digits[..l]);
-        debug_assert_eq!(sum, Some(V::TARGET_SUM));
+        let (ctr, digits) = grind_salt::<V>(&base_key, &zero_prefix);
 
         // The next public key takes the place of a full salt on the wire.
         let mut buf = [0u8; (MAX_L + 1) * MAX_N + 4];
@@ -1429,24 +1400,13 @@ impl<V: Variant> PreparedKey<V> {
     ) -> Signature<V> {
         let n = V::N;
         let l = V::L;
-        let w = V::W;
 
         // Use the same salt search as a prepared key.
         let base_key = compute_base_key::<V::Suite>(&label, counter, msg_digest);
         let salt_key = Zeroizing::new(compute_salt_key::<V::Suite>(seed, &label, counter));
         let salt_prefix =
             compute_secret_salt_prefix::<V::Suite>(&salt_key, &label, counter, msg_digest, n);
-        let (ctr, digest) = <V::Suite as private::HashSuite>::grind_salt(
-            &base_key,
-            &salt_prefix,
-            n,
-            w,
-            V::TARGET_SUM,
-        );
-
-        let mut digits = [0u16; MAX_L];
-        let sum = extract_digits(&digest, n, w, &mut digits[..l]);
-        debug_assert_eq!(sum, Some(V::TARGET_SUM));
+        let (ctr, digits) = grind_salt::<V>(&base_key, &salt_prefix);
 
         // Advance each chain only as far as its selected digit.
         let key = derive_key_tweak::<V::Suite>(&label, counter);

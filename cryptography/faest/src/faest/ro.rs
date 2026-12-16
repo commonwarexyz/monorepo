@@ -4,6 +4,7 @@
 //! the shared `Keccak-f[1600]` permutation. Armv9 overlaps two vector lanes with a scalar state.
 
 use super::params::{IV_SIZE, MAX_LAMBDA_BYTES, N_MASK, N_MASK_BYTES};
+use commonware_cryptography::hash::find_counter;
 use commonware_cryptography_keccak::{
     self as keccak, SHAKE128, SHAKE256, Shake, WORDS as KECCAK_WORDS,
 };
@@ -803,55 +804,51 @@ impl GrindCtx {
         }
     }
 
-    /// Finds the first counter at or above `start_ctr` whose challenge bits from `zero_start_bit`
-    /// onward are zero.
-    pub(crate) fn find_next_candidate(
+    /// Returns the first challenge with the required zero bits whose opening fits.
+    pub(crate) fn find_opening(
         &self,
-        start_ctr: u32,
         zero_start_bit: usize,
+        open: impl FnMut(&[u8]) -> bool,
     ) -> (u32, [u8; MAX_LAMBDA_BYTES]) {
-        struct GrindSearchOp<'a> {
+        struct GrindSearchOp<'a, F> {
             ctx: &'a GrindCtx,
-            start_ctr: u32,
             zero_start_bit: usize,
+            open: F,
         }
 
-        impl GrindSearchOp<'_> {
+        impl<F: FnMut(&[u8]) -> bool> GrindSearchOp<'_, F> {
             #[inline(always)]
-            fn run<B: KeccakBackend>(self, backend: B) -> (u32, [u8; MAX_LAMBDA_BYTES]) {
+            fn run<B: KeccakBackend>(mut self, backend: B) -> (u32, [u8; MAX_LAMBDA_BYTES]) {
                 let lb = self.ctx.lambda / 8;
-                let w_ctr = self.ctx.ctr_word;
-                let batch = B::BATCH_STREAMS;
-                let mut states = [[0u64; STREAMS]; KECCAK_WORDS];
-                let mut cand = [0u8; MAX_LAMBDA_BYTES];
-                let mut ctr = self.start_ctr;
-
-                loop {
-                    // Limit the last batch to counters representable in u32.
-                    let count = (u32::MAX - ctr).min((batch - 1) as u32) as usize + 1;
-                    for w in 0..KECCAK_WORDS {
-                        states[w] = [self.ctx.base_padded[w]; STREAMS];
-                    }
-                    for (lane, slot) in states[w_ctr].iter_mut().enumerate().take(count) {
-                        *slot ^= u64::from(ctr + lane as u32);
-                    }
-                    backend.permute_streams(&mut states, count);
-
-                    // Check lanes in counter order so every backend chooses the same candidate.
-                    for lane in 0..count {
-                        extract_lane_bytes(&states, lane, &mut cand[..lb]);
-                        if check_trailing_zero_bits(&cand, self.zero_start_bit, lb) {
-                            return (ctr + lane as u32, cand);
+                find_counter(
+                    0..=u32::MAX,
+                    B::BATCH_STREAMS,
+                    #[inline(always)]
+                    |first, count| {
+                        // All states share the padded prefix up to the counter.
+                        let mut states = self.ctx.base_padded.map(|w| [w; STREAMS]);
+                        let counters = &mut states[self.ctx.ctr_word][..count];
+                        for (lane, slot) in counters.iter_mut().enumerate() {
+                            *slot ^= u64::from(first + lane as u32);
                         }
-                    }
-                    ctr = ctr
-                        .checked_add(count as u32)
-                        .expect("FAEST grinding counter must not overflow");
-                }
+                        backend.permute_streams(&mut states, count);
+                        Some(states)
+                    },
+                    #[inline(always)]
+                    |states, lane| {
+                        // A rejected opening leaves the other lanes available.
+                        let mut challenge = [0; MAX_LAMBDA_BYTES];
+                        extract_lane_bytes(states, lane, &mut challenge[..lb]);
+                        (check_trailing_zero_bits(&challenge, self.zero_start_bit, lb)
+                            && (self.open)(&challenge[..lb]))
+                        .then_some(challenge)
+                    },
+                )
+                .expect("FAEST grinding counter must not overflow")
             }
         }
 
-        impl<S: Simd> Operation<S> for GrindSearchOp<'_> {
+        impl<S: Simd, F: FnMut(&[u8]) -> bool> Operation<S> for GrindSearchOp<'_, F> {
             type Output = (u32, [u8; MAX_LAMBDA_BYTES]);
 
             #[inline(always)]
@@ -870,8 +867,8 @@ impl GrindCtx {
 
         dispatch(GrindSearchOp {
             ctx: self,
-            start_ctr,
             zero_start_bit,
+            open,
         })
     }
 }
@@ -880,6 +877,27 @@ impl GrindCtx {
 mod tests {
     use super::*;
     use commonware_simd::check_consistent;
+
+    #[test]
+    fn rejected_opening_preserves_counter_order() {
+        // With no grinding bits every counter reaches the opening check.
+        let prefix = [0x37; 192];
+        for lambda in [128, 192, 256] {
+            let grind = GrindCtx::new(&prefix, lambda);
+            let mut next = 0u32;
+            let (counter, _) = grind.find_opening(lambda, |candidate| {
+                let mut hash = ShakeCtx::new(lambda);
+                hash.update(&prefix);
+                hash.update(&next.to_le_bytes());
+                let mut expected = [0; MAX_LAMBDA_BYTES];
+                hash.finalize_domain(DOMAIN_H2_3, &mut expected[..lambda / 8]);
+                assert_eq!(candidate, &expected[..lambda / 8]);
+                next += 1;
+                next == 11
+            });
+            assert_eq!(counter, 10);
+        }
+    }
 
     /// A partially filled final group must produce the same active states on every backend.
     #[test]

@@ -3,8 +3,9 @@
 
 use super::{
     ADRS_LEN, Adrs, MAX_N, clear_rows,
-    lanes::{self, LaneKernel, chunks},
+    lanes::{self, chunks},
 };
+use commonware_cryptography::hash::LaneKernel;
 
 /// Largest staged input in bytes, including the public seed and address.
 pub(super) const MAX_SIMD_INPUT: usize = 128;
@@ -138,6 +139,7 @@ pub(super) fn chains(pk_seed: &[u8], adrs: &[Adrs], steps: &[u8], vals: &mut [[u
         let mut kernel = Blake3Lanes {
             pk_seed,
             adrs: &adrs[jobs.clone()],
+            steps: &steps[jobs.clone()],
             vals: &mut vals[jobs.clone()],
             inputs: [[0; MAX_SIMD_INPUT]; 16],
             out: [[0; 32]; 16],
@@ -152,6 +154,7 @@ pub(super) fn chains(pk_seed: &[u8], adrs: &[Adrs], steps: &[u8], vals: &mut [[u
 struct Blake3Lanes<'a> {
     pk_seed: &'a [u8],
     adrs: &'a [Adrs],
+    steps: &'a [u8],
     vals: &'a mut [[u8; MAX_N]],
     inputs: [[u8; MAX_SIMD_INPUT]; 16],
     out: [[u8; 32]; 16],
@@ -162,12 +165,13 @@ impl LaneKernel for Blake3Lanes<'_> {
         16
     }
 
-    fn load(&mut self, lane: usize, job: usize) {
+    fn load(&mut self, lane: usize, job: usize) -> u32 {
         let n = self.pk_seed.len();
         let input = &mut self.inputs[lane];
         input[..n].copy_from_slice(self.pk_seed);
         input[n..n + ADRS_LEN].copy_from_slice(self.adrs[job].as_bytes());
         input[n + ADRS_LEN..2 * n + ADRS_LEN].copy_from_slice(&self.vals[job][..n]);
+        u32::from(self.steps[job])
     }
 
     fn save(&mut self, lane: usize, job: usize) {
@@ -175,7 +179,7 @@ impl LaneKernel for Blake3Lanes<'_> {
         self.vals[job][..n].copy_from_slice(&self.out[lane][..n]);
     }
 
-    fn advance(&mut self, lane: usize) {
+    fn advance(&mut self, lane: usize, _: usize) {
         let n = self.pk_seed.len();
         let input = &mut self.inputs[lane];
         input[n + ADRS_LEN..2 * n + ADRS_LEN].copy_from_slice(&self.out[lane][..n]);

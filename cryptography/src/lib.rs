@@ -63,6 +63,8 @@ commonware_macros::stability_scope!(ALPHA {
     #[cfg(any(test, feature = "fuzz"))]
     pub mod fuzz;
 
+    pub mod hash;
+
     pub mod keccak256;
     pub use crate::keccak256::{CoreKeccak256, Keccak256};
 
