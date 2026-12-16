@@ -393,6 +393,7 @@ impl Local {
 
     /// Whether task polling or callbacks prevent the worker from parking. A
     /// pool worker also has the pool's global queue to take from.
+    #[inline]
     pub fn is_ready(&self) -> bool {
         let seat = self.seat.as_ref();
         seat.is_some_and(|seat| !seat.ready.is_empty())
