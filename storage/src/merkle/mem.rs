@@ -437,35 +437,30 @@ impl<F: Family, D: Digest> Mem<F, D> {
 
     /// Return how many of `batch`'s oldest retained ancestors the structure has applied.
     ///
-    /// Returns `None` unless the structure's size and peaks match the state before the oldest
-    /// retained ancestor (before the batch itself when none is retained) or the state after a
-    /// retained ancestor.
+    /// Returns `None` unless the structure's size and peaks match the pre-state of a retained
+    /// ancestor or of `batch` itself (each record's pre-state is the previous record's tip).
+    /// When multiple states match, returns the earliest.
     pub(crate) fn applied_ancestors<S: Strategy>(
         &self,
         batch: &batch::MerkleizedBatch<F, D, S>,
     ) -> Option<usize> {
-        let oldest = batch.ancestors.first().unwrap_or(&batch.data);
-        if self.is_at(oldest.parent_size, &oldest.parent_peaks) {
-            return Some(0);
-        }
         batch
             .ancestors
             .iter()
-            .rposition(|ancestor| self.is_at(ancestor.size(), &ancestor.tip_peaks))
-            .map(|i| i + 1)
+            .chain(iter::once(&batch.data))
+            .position(|record| self.is_at(record.parent_size, &record.parent_peaks))
     }
 
     /// Check that `batch` can be applied and return the index of the first retained ancestor to
     /// replay.
     ///
-    /// The structure must be at one of the states [`Self::applied_ancestors`] matches. A batch
-    /// applies once: a structure already at its tip is stale.
+    /// The structure must be at one of the states [`Self::applied_ancestors`] matches.
     ///
     /// # Errors
     ///
     /// Returns [`Error::AncestorDropped`] if no state matches and the structure's size is at least
-    /// the chain's fork size but less than the size before the oldest retained ancestor, and
-    /// [`Error::StaleBatch`] if no state matches otherwise.
+    /// the chain's fork size but less than the size before the oldest retained ancestor (or before
+    /// `batch` itself when none are retained), and [`Error::StaleBatch`] otherwise.
     pub(crate) fn validate_batch<S: Strategy>(
         &self,
         batch: &batch::MerkleizedBatch<F, D, S>,
@@ -487,7 +482,8 @@ impl<F: Family, D: Digest> Mem<F, D> {
         })
     }
 
-    /// Apply a merkleized batch. Already-committed ancestors are skipped automatically.
+    /// Apply a merkleized batch, replaying from the earliest matching state of the chain.
+    /// See the [batch module](crate::merkle::batch) for the cost when overwrites repeat a state.
     ///
     /// Pruning this structure after the batch was merkleized does not invalidate the batch: prune
     /// and apply commute.
@@ -1184,30 +1180,6 @@ mod tests {
         assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
     }
 
-    /// A descendant merkleized after a committed ancestor was dropped does not retain that
-    /// ancestor's record. Applying it to a structure that lacks the ancestor must be detected,
-    /// not silently corrupt data.
-    fn apply_batch_detects_dropped_ancestor<F: Family>() {
-        let hasher: H = Standard::new(ForwardFold);
-        let mut mem = Mem::<F, D>::new();
-
-        let a = mem.new_batch().add(&hasher, b"a").merkleize(&mem, &hasher);
-        let b = a.new_batch().add(&hasher, b"b").merkleize(&mem, &hasher);
-        mem.apply_batch(&a).unwrap();
-        drop(a);
-        let c = b.new_batch().add(&hasher, b"c").merkleize(&mem, &hasher);
-
-        let mut fork = Mem::<F, D>::new();
-        let result = fork.apply_batch(&c);
-        assert!(
-            matches!(
-                result,
-                Err(Error::AncestorDropped { expected, .. }) if expected == c.size()
-            ),
-            "expected AncestorDropped, got {result:?}"
-        );
-    }
-
     /// A descendant merkleized after an uncommitted ancestor was dropped must retain that
     /// ancestor's record, which its parent still holds, and apply from the chain's fork state.
     fn apply_batch_after_uncommitted_ancestor_dropped<F: Family>() {
@@ -1311,7 +1283,7 @@ mod tests {
                 .new_batch()
                 .add(&hasher, &i.to_be_bytes())
                 .merkleize(&mem, &hasher);
-            assert_eq!(child.ancestors.len(), 1);
+            assert!(child.ancestors.is_empty());
             tip = child;
         }
         mem.apply_batch(&tip).unwrap();
@@ -1334,9 +1306,10 @@ mod tests {
         assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
     }
 
-    /// A descendant merkleized while a committed ancestor's batch is still reachable must keep
-    /// that ancestor's record, so it also applies to a structure at the chain's fork state.
-    fn apply_batch_retains_reachable_committed_ancestor<F: Family>() {
+    /// A descendant merkleized after its base committed an ancestor must leave out that
+    /// ancestor's record even while the ancestor's batch is alive. It applies to the base, and a
+    /// structure missing the omitted ancestor rejects it.
+    fn merkleize_leaves_out_live_committed_ancestor<F: Family>() {
         let hasher: H = Standard::new(ForwardFold);
         let mut mem = Mem::<F, D>::new();
 
@@ -1344,12 +1317,97 @@ mod tests {
         let b = a.new_batch().add(&hasher, b"b").merkleize(&mem, &hasher);
         mem.apply_batch(&a).unwrap();
         let c = b.new_batch().add(&hasher, b"c").merkleize(&mem, &hasher);
-        assert_eq!(c.ancestors.len(), 2);
+        assert_eq!(c.ancestors.len(), 1);
+        assert_eq!(c.ancestors[0].parent_size, mem.size());
+        drop(a);
 
         let mut fork = Mem::<F, D>::new();
-        fork.apply_batch(&c).unwrap();
+        let result = fork.apply_batch(&c);
+        assert!(
+            matches!(
+                result,
+                Err(Error::AncestorDropped { expected, .. }) if expected == c.size()
+            ),
+            "expected AncestorDropped, got {result:?}"
+        );
+
+        let mut at_b = mem.clone();
+        at_b.apply_batch(&b).unwrap();
         mem.apply_batch(&c).unwrap();
-        assert_eq!(plain_root(&fork, &hasher), plain_root(&mem, &hasher));
+
+        // A child merkleized after its direct parent is applied leaves out the parent too, so
+        // applying it at B's tip (missing only C) fails with AncestorDropped.
+        let d = c.new_batch().add(&hasher, b"d").merkleize(&mem, &hasher);
+        assert!(d.ancestors.is_empty());
+        assert!(matches!(
+            at_b.apply_batch(&d),
+            Err(Error::AncestorDropped { expected, .. }) if expected == d.size()
+        ));
+        mem.apply_batch(&d).unwrap();
+
+        let mut reference = Mem::<F, D>::new();
+        let expected = reference
+            .new_batch()
+            .add(&hasher, b"a")
+            .add(&hasher, b"b")
+            .add(&hasher, b"c")
+            .add(&hasher, b"d")
+            .merkleize(&reference, &hasher);
+        reference.apply_batch(&expected).unwrap();
+        assert_eq!(plain_root(&mem, &hasher), plain_root(&reference, &hasher));
+    }
+
+    /// A chain whose overwrites return it to its fork state must keep the records between the two
+    /// occurrences of that state while its base is at it. The tip must then apply, and prove
+    /// against its root, after any prefix of the chain is applied.
+    fn apply_batch_after_chain_returns_to_fork_state<F: Family>() {
+        let hasher: H = Standard::new(ForwardFold);
+        let base = build_raw::<F>(&hasher, 10);
+        let a = base
+            .new_batch()
+            .update_leaf(&hasher, Location::new(0), b"a")
+            .unwrap()
+            .merkleize(&base, &hasher);
+
+        // B restores leaf 0, so its tip has the size and peaks of the fork state.
+        let b = a
+            .new_batch()
+            .update_leaf(&hasher, Location::new(0), &0u64.to_be_bytes())
+            .unwrap()
+            .merkleize(&base, &hasher);
+        assert!(base.is_at(b.size(), &b.tip_peaks));
+        let c = b.new_batch().add(&hasher, b"c").merkleize(&base, &hasher);
+        let d = c.new_batch().add(&hasher, b"d").merkleize(&base, &hasher);
+        let chain = [a, b, c, d];
+        let tip = chain.last().unwrap();
+        let root = tip.root(&hasher, 0).unwrap();
+        let mut expected = base.clone();
+        for batch in &chain {
+            expected.apply_batch(batch).unwrap();
+        }
+
+        for applied in 0..chain.len() {
+            let mut actual = base.clone();
+            for batch in &chain[..applied] {
+                actual.apply_batch(batch).unwrap();
+            }
+            let context = format!("applied={applied}");
+
+            // Leaf 0 is the sibling of leaf 1, so this proof reads the digest that A and B
+            // overwrite.
+            let proof = tip.proof(&actual, &hasher, Location::new(1), 0).unwrap();
+            assert!(
+                proof.verify_element_inclusion(
+                    &hasher,
+                    Location::new(1),
+                    &1u64.to_be_bytes(),
+                    &root
+                ),
+                "{context}"
+            );
+            actual.apply_batch(tip).unwrap();
+            assert_same_state(&hasher, &actual, &expected, root, &context);
+        }
     }
 
     /// Dropping a committed ancestor before merkleizing a descendant must not
@@ -1924,10 +1982,6 @@ mod tests {
         apply_batch_skips_only_committed_ancestors::<crate::mmr::Family>();
     }
     #[test]
-    fn mmr_apply_batch_detects_dropped_ancestor() {
-        apply_batch_detects_dropped_ancestor::<crate::mmr::Family>();
-    }
-    #[test]
     fn mmr_apply_batch_after_uncommitted_ancestor_dropped() {
         apply_batch_after_uncommitted_ancestor_dropped::<crate::mmr::Family>();
     }
@@ -1944,8 +1998,13 @@ mod tests {
         retained_ancestors_stay_bounded::<crate::mmr::Family>();
     }
     #[test]
-    fn mmr_apply_batch_retains_reachable_committed_ancestor() {
-        apply_batch_retains_reachable_committed_ancestor::<crate::mmr::Family>();
+    fn mmr_merkleize_leaves_out_live_committed_ancestor() {
+        merkleize_leaves_out_live_committed_ancestor::<crate::mmr::Family>();
+    }
+
+    #[test]
+    fn mmr_apply_batch_after_chain_returns_to_fork_state() {
+        apply_batch_after_chain_returns_to_fork_state::<crate::mmr::Family>();
     }
     #[test]
     fn mmr_apply_batch_from_each_chain_state() {
@@ -2073,10 +2132,6 @@ mod tests {
         apply_batch_skips_only_committed_ancestors::<crate::mmb::Family>();
     }
     #[test]
-    fn mmb_apply_batch_detects_dropped_ancestor() {
-        apply_batch_detects_dropped_ancestor::<crate::mmb::Family>();
-    }
-    #[test]
     fn mmb_apply_batch_after_uncommitted_ancestor_dropped() {
         apply_batch_after_uncommitted_ancestor_dropped::<crate::mmb::Family>();
     }
@@ -2093,8 +2148,13 @@ mod tests {
         retained_ancestors_stay_bounded::<crate::mmb::Family>();
     }
     #[test]
-    fn mmb_apply_batch_retains_reachable_committed_ancestor() {
-        apply_batch_retains_reachable_committed_ancestor::<crate::mmb::Family>();
+    fn mmb_merkleize_leaves_out_live_committed_ancestor() {
+        merkleize_leaves_out_live_committed_ancestor::<crate::mmb::Family>();
+    }
+
+    #[test]
+    fn mmb_apply_batch_after_chain_returns_to_fork_state() {
+        apply_batch_after_chain_returns_to_fork_state::<crate::mmb::Family>();
     }
     #[test]
     fn mmb_apply_batch_after_committed_ancestor_dropped() {
