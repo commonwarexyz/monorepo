@@ -2071,6 +2071,7 @@ dependencies = [
  "commonware-conformance",
  "commonware-cryptography-blake3",
  "commonware-cryptography-crc",
+ "commonware-cryptography-sha256",
  "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",
@@ -2328,6 +2329,7 @@ dependencies = [
  "commonware-macros",
  "commonware-simd",
  "sha2 0.11.0",
+ "zeroize",
 ]
 
 [[package]]

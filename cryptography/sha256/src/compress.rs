@@ -147,15 +147,16 @@ fn rounds<S: Simd>(
                 );
                 w[$r] = simd.u32_add(simd.u32_add(w[$r], s0), simd.u32_add(w[($r + 9) & 15], s1));
             }
+            let partial = simd.u32_add(
+                simd.u32_add(h, w[$r]),
+                simd.u32_splat(SHA256_K[16 * $q + $r]),
+            );
             let s1 = xor3(
                 simd.u32_rotate_right::<6>(e),
                 simd.u32_rotate_right::<11>(e),
                 simd.u32_rotate_right::<25>(e),
             );
-            let t1 = simd.u32_add(
-                simd.u32_add(simd.u32_add(h, s1), choose(e, f, g)),
-                simd.u32_add(simd.u32_splat(SHA256_K[16 * $q + $r]), w[$r]),
-            );
+            let t1 = simd.u32_add(partial, simd.u32_add(s1, choose(e, f, g)));
             let s0 = xor3(
                 simd.u32_rotate_right::<2>(a),
                 simd.u32_rotate_right::<13>(a),
@@ -173,24 +174,31 @@ fn rounds<S: Simd>(
         }};
     }
 
-    // Unroll one schedule window so every word has a fixed index.
-    for q in 0..4 {
-        round!(q, 0);
-        round!(q, 1);
-        round!(q, 2);
-        round!(q, 3);
-        round!(q, 4);
-        round!(q, 5);
-        round!(q, 6);
-        round!(q, 7);
-        round!(q, 8);
-        round!(q, 9);
-        round!(q, 10);
-        round!(q, 11);
-        round!(q, 12);
-        round!(q, 13);
-        round!(q, 14);
-        round!(q, 15);
+    // The first window consumes the input words. Splitting it out lets the
+    // remaining windows expand the schedule unconditionally.
+    macro_rules! window {
+        ($q:expr) => {{
+            round!($q, 0);
+            round!($q, 1);
+            round!($q, 2);
+            round!($q, 3);
+            round!($q, 4);
+            round!($q, 5);
+            round!($q, 6);
+            round!($q, 7);
+            round!($q, 8);
+            round!($q, 9);
+            round!($q, 10);
+            round!($q, 11);
+            round!($q, 12);
+            round!($q, 13);
+            round!($q, 14);
+            round!($q, 15);
+        }};
+    }
+    window!(0);
+    for q in 1..4 {
+        window!(q);
     }
 
     // Add the incoming chaining words to the working state.
@@ -206,10 +214,48 @@ fn rounds<S: Simd>(
     ]
 }
 
+/// Schedule plus round constants for the padding block after a 64-byte message.
+/// Every unprefixed Merkle parent has this same second block.
+const FINAL_64: [u32; 64] = {
+    let mut w = [0u32; 64];
+    w[0] = 0x8000_0000;
+    w[15] = 512;
+
+    // Expand all 64 words before folding the round constants into them.
+    let mut i = 16;
+    while i < 64 {
+        let x = w[i - 15];
+        let y = w[i - 2];
+        let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+        let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+        i += 1;
+    }
+
+    i = 0;
+    while i < 64 {
+        w[i] = w[i].wrapping_add(SHA256_K[i]);
+        i += 1;
+    }
+    w
+};
+
 /// Compresses one block per independent SHA-256 stream using Arm SHA2 instructions. Interleaving
 /// four-round groups lets one stream advance while another waits for its state.
 #[inline(always)]
 pub fn compress_neon<S: Neon, const L: usize>(
+    simd: S,
+    state: &[[S::U32x4; 2]; L],
+    w: [[S::U32x4; 4]; L],
+) -> [[S::U32x4; 2]; L] {
+    arm_rounds::<_, L, false>(simd, state, w)
+}
+
+#[inline(always)]
+pub(super) fn arm_rounds<S: Neon, const L: usize, const FIXED: bool>(
     simd: S,
     state: &[[S::U32x4; 2]; L],
     mut w: [[S::U32x4; 4]; L],
@@ -217,19 +263,32 @@ pub fn compress_neon<S: Neon, const L: usize>(
     let mut abcd: [S::U32x4; L] = array::from_fn(|s| state[s][0]);
     let mut efgh: [S::U32x4; L] = array::from_fn(|s| state[s][1]);
 
-    // Interleave streams within each group of four rounds. Each new group
-    // replaces the four oldest words in the circular message schedule.
+    // SHA256H overwrites ABCD and SHA256H2 still needs the original. For short
+    // groups, hide the zero from LLVM so it copies the input for SHA256H2
+    // instead of putting a move between dependent SHA256H instructions.
+    //
+    //     ABCD ---------> SHA256H  -> next ABCD
+    //        +-> copy --> SHA256H2 -> next EFGH
+    let zero = simd.u32x4_load(&[0; 4]);
+    let zero = if L <= 2 {
+        core::hint::black_box(zero)
+    } else {
+        zero
+    };
+    let schedule = if FIXED { &FINAL_64 } else { &SHA256_K };
+
+    // Interleave streams within each group of four rounds.
     for q in 0..4 {
         for r in 0..4 {
-            let k = simd.u32x4_load(&SHA256_K[16 * q + 4 * r..]);
+            let k = simd.u32x4_load(&schedule[16 * q + 4 * r..]);
             for ((w, abcd), efgh) in w.iter_mut().zip(&mut abcd).zip(&mut efgh) {
-                if q > 0 {
+                if !FIXED && q > 0 {
                     let s0 = simd.sha256_su0(w[r], w[(r + 1) % 4]);
                     w[r] = simd.sha256_su1(s0, w[(r + 2) % 4], w[(r + 3) % 4]);
                 }
-                let wk = simd.u32x4_add(w[r], k);
-                let prev = *abcd;
-                *abcd = simd.sha256_h(prev, *efgh, wk);
+                let wk = if FIXED { k } else { simd.u32x4_add(w[r], k) };
+                let prev = simd.u32x4_add(*abcd, zero);
+                *abcd = simd.sha256_h(*abcd, *efgh, wk);
                 *efgh = simd.sha256_h2(*efgh, prev, wk);
             }
         }
@@ -254,41 +313,87 @@ pub fn compress_neon<S: Neon, const L: usize>(
 pub fn compress_sha_ni<S: X86V4C, const L: usize>(
     simd: S,
     state: &[[S::U32x4; 2]; L],
+    w: [[S::U32x4; 4]; L],
+) -> [[S::U32x4; 2]; L] {
+    // Convert at the block boundary for callers that store words in digest order.
+    let initial = state.map(|words| sha_ni_load(simd, words));
+    intel_rounds::<_, L, false>(simd, &initial, w).map(|words| sha_ni_store(simd, words))
+}
+
+/// Keep ABEF and CDGH in instruction order between consecutive blocks.
+#[inline(always)]
+pub(super) fn sha_ni_load<S: X86V4C>(simd: S, state: [S::U32x4; 2]) -> [S::U32x4; 2] {
+    let abcd = simd.u32x4_shuffle::<0x1b>(state[0]);
+    let efgh = simd.u32x4_shuffle::<0x1b>(state[1]);
+    [
+        simd.u32x4_zip64_hi(efgh, abcd),
+        simd.u32x4_zip64_lo(efgh, abcd),
+    ]
+}
+
+#[inline(always)]
+pub(super) fn sha_ni_store<S: X86V4C>(simd: S, state: [S::U32x4; 2]) -> [S::U32x4; 2] {
+    let x = simd.u32x4_shuffle::<0x1b>(state[0]);
+    let y = simd.u32x4_shuffle::<0x1b>(state[1]);
+    [simd.u32x4_zip64_lo(x, y), simd.u32x4_zip64_hi(x, y)]
+}
+
+#[inline(always)]
+pub(super) fn intel_rounds<S: X86V4C, const L: usize, const FIXED: bool>(
+    simd: S,
+    initial: &[[S::U32x4; 2]; L],
     mut w: [[S::U32x4; 4]; L],
 ) -> [[S::U32x4; 2]; L] {
-    // SHA256RNDS2 takes ABEF and CDGH in descending register order.
-    let initial: [[S::U32x4; 2]; L] = array::from_fn(|s| {
-        let abcd = simd.u32x4_shuffle::<0x1b>(state[s][0]);
-        let efgh = simd.u32x4_shuffle::<0x1b>(state[s][1]);
-        [
-            simd.u32x4_zip64_hi(efgh, abcd),
-            simd.u32x4_zip64_lo(efgh, abcd),
-        ]
-    });
     let mut abef: [S::U32x4; L] = array::from_fn(|s| initial[s][0]);
     let mut cdgh: [S::U32x4; L] = array::from_fn(|s| initial[s][1]);
 
-    // Advance four rounds and replace the consumed words with their successors.
-    for g in 0..16 {
-        let k = simd.u32x4_load(&SHA256_K[4 * g..]);
-        for s in 0..L {
-            let wk = simd.u32x4_add(w[s][g % 4], k);
-            if g < 12 {
-                let first = simd.sha256_msg1(w[s][g % 4], w[s][(g + 1) % 4]);
-                let last = w[s][(g + 3) % 4];
-                let middle = simd.u32x4_align::<1>(w[s][(g + 2) % 4], last);
-                w[s][g % 4] = simd.sha256_msg2(simd.u32x4_add(first, middle), last);
+    // Constant schedule indices keep the four words of each group in registers.
+    // Interleave the first two rounds of every stream before the next two.
+    macro_rules! group {
+        ($g:expr) => {{
+            let schedule = if FIXED { &FINAL_64 } else { &SHA256_K };
+            let k = simd.u32x4_load(&schedule[4 * $g..]);
+            let mut work = [k; L];
+            for s in 0..L {
+                if !FIXED && $g >= 4 {
+                    let first = simd.sha256_msg1(w[s][$g % 4], w[s][($g + 1) % 4]);
+                    let last = w[s][($g + 3) % 4];
+                    let middle = simd.u32x4_align::<1>(w[s][($g + 2) % 4], last);
+                    w[s][$g % 4] = simd.sha256_msg2(simd.u32x4_add(first, middle), last);
+                }
+                let wk = if FIXED {
+                    k
+                } else {
+                    simd.u32x4_add(w[s][$g % 4], k)
+                };
+                work[s] = wk;
+                cdgh[s] = simd.sha256_rounds2(cdgh[s], abef[s], wk);
             }
-            cdgh[s] = simd.sha256_rounds2(cdgh[s], abef[s], wk);
-            abef[s] = simd.sha256_rounds2(abef[s], cdgh[s], simd.u32x4_shuffle::<0xee>(wk));
-        }
+            for s in 0..L {
+                abef[s] =
+                    simd.sha256_rounds2(abef[s], cdgh[s], simd.u32x4_shuffle::<0x0e>(work[s]));
+            }
+        }};
     }
 
-    // Add the initial state before restoring the digest word order.
+    // Only groups after the first four need to expand the schedule.
+    group!(0);
+    group!(1);
+    group!(2);
+    group!(3);
+    for q in 1..4 {
+        group!(q * 4);
+        group!(q * 4 + 1);
+        group!(q * 4 + 2);
+        group!(q * 4 + 3);
+    }
+
+    // Feed the working words back into the corresponding chaining words.
     array::from_fn(|s| {
-        let x = simd.u32x4_shuffle::<0x1b>(simd.u32x4_add(abef[s], initial[s][0]));
-        let y = simd.u32x4_shuffle::<0x1b>(simd.u32x4_add(cdgh[s], initial[s][1]));
-        [simd.u32x4_zip64_lo(x, y), simd.u32x4_zip64_hi(x, y)]
+        [
+            simd.u32x4_add(abef[s], initial[s][0]),
+            simd.u32x4_add(cdgh[s], initial[s][1]),
+        ]
     })
 }
 

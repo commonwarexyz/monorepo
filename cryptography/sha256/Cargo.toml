@@ -5,7 +5,7 @@ rust-version.workspace = true
 publish = true
 version.workspace = true
 license.workspace = true
-description = "Batched SHA-256 block compression with commonware-simd."
+description = "SHA-256 hashing and batched block compression with commonware-simd."
 readme = "README.md"
 homepage.workspace = true
 repository = "https://github.com/commonwarexyz/monorepo/tree/main/cryptography/sha256"
@@ -17,6 +17,7 @@ workspace = true
 [dependencies]
 commonware-macros.workspace = true
 commonware-simd.workspace = true
+zeroize = { workspace = true, features = ["zeroize_derive"] }
 
 [dev-dependencies]
 sha2.workspace = true
@@ -26,4 +27,4 @@ bench = false
 
 [features]
 default = [ "std" ]
-std = [ "commonware-macros/std", "commonware-simd/std" ]
+std = [ "commonware-macros/std", "commonware-simd/std", "zeroize/std" ]
