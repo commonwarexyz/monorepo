@@ -941,21 +941,26 @@ where
             if terms.len() != aggregate.len() || !distinct_terms(participants, terms) {
                 return false;
             }
-            terms.iter().zip(aggregate.iter()).all(|(term, listed)| {
-                let Some(listed) = listed.get() else {
+            for (term, listed) in terms.iter().zip(*aggregate) {
+                let Some(signature) = listed.get() else {
                     return false;
                 };
-                let Some(known) = term.known else {
-                    return stage(term.signer, &term.subject, listed);
-                };
-                if known.signer != term.signer {
+                if let Some(known) = term.known {
+                    if known.signer != term.signer {
+                        return false;
+                    }
+                    let Some(known) = known.signature.get() else {
+                        return false;
+                    };
+                    if known == signature {
+                        continue;
+                    }
+                }
+                if !stage(term.signer, &term.subject, signature) {
                     return false;
                 }
-                let Some(known) = known.signature.get() else {
-                    return false;
-                };
-                known == listed || stage(term.signer, &term.subject, listed)
-            })
+            }
+            true
         }
     }
 }
