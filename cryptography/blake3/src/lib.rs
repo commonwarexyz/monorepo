@@ -1454,5 +1454,22 @@ commonware_macros::stability_scope!(ALPHA {
             assert_eq!(error.kind(), ErrorKind::InvalidInput);
             assert_eq!(reader.stream_position().unwrap(), u64::MAX);
         }
+
+        #[test]
+        fn hash_eq_detects_single_bit_difference() {
+            let digest = hash(b"hash equality");
+            assert_eq!(digest, Hash::from_bytes(*digest.as_bytes()));
+
+            // Flip every bit in each byte separately and compare Hash values directly.
+            for byte in 0..OUT_LEN {
+                for bit in 0..8u8 {
+                    let mut bytes = *digest.as_bytes();
+                    bytes[byte] ^= 1 << bit;
+                    let flipped = Hash::from_bytes(bytes);
+                    assert_ne!(digest, flipped, "mismatch undetected at byte {byte}, bit {bit}");
+                    assert_ne!(flipped, digest, "mismatch undetected at byte {byte}, bit {bit}");
+                }
+            }
+        }
     }
 });
