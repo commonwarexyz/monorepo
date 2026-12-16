@@ -748,8 +748,11 @@ pub(crate) mod test {
             let (staged, values) = parent.new_batch().stage(&[&target], &db).await.unwrap();
             assert_eq!(values, vec![Some(to_bytes(1_000))]);
 
-            // Check ancestor ownership after prefetch releases the caller's handles.
+            // Check ancestor ownership after prefetch releases the caller's handles. The prepared
+            // batch holds its parent, which retains the grandparent's writes, so the grandparent
+            // itself is freed.
             let weak_grandparent = Arc::downgrade(&grandparent);
+            let weak_parent = Arc::downgrade(&parent);
             let mut caller_ancestors = Some((grandparent, parent));
             let (prepared, updates) = staged
                 .resolve_updates_prefetched(
@@ -766,7 +769,8 @@ pub(crate) mod test {
                 .await
                 .unwrap();
             assert!(caller_ancestors.is_none());
-            assert!(weak_grandparent.upgrade().is_some());
+            assert!(weak_parent.upgrade().is_some());
+            assert!(weak_grandparent.upgrade().is_none());
 
             // The finished batch must retain inherited values without retaining ancestor handles.
             let batch = prepared
@@ -774,7 +778,7 @@ pub(crate) mod test {
                 .await
                 .unwrap();
             assert_eq!(batch.root(), expected_root);
-            assert!(weak_grandparent.upgrade().is_none());
+            assert!(weak_parent.upgrade().is_none());
             assert_eq!(
                 batch.get(&key(100), &db).await.unwrap(),
                 Some(to_bytes(1_001))
@@ -1593,7 +1597,7 @@ pub(crate) mod test {
                 .await
                 .unwrap();
 
-            // Commit a and drop it. b's Weak<a> fails to upgrade.
+            // Commit a and drop it.
             let db = db.apply_batch(a).await.unwrap().commit().await.unwrap();
 
             // Build c from b. This must not panic despite a being dropped.
@@ -1667,7 +1671,7 @@ pub(crate) mod test {
                 .await
                 .unwrap();
 
-            // Drop a and b without applying them. Their Weak refs in c are now dead.
+            // Drop a and b without applying them.
             drop(a);
             drop(b);
 

@@ -22,7 +22,7 @@ use commonware_macros::boxed;
 use commonware_parallel::Strategy;
 use commonware_runtime::{Error as RError, Handle};
 use futures::FutureExt as _;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 type MerkleizedParent<F, H, O, S> = Arc<MerkleizedBatch<F, H, O, S>>;
 
@@ -404,7 +404,6 @@ where
         Arc::new(MerkleizedBatch {
             merkle_batch: self.merkle.to_batch(),
             operations: Arc::new(Vec::new()),
-            parent: None,
             bounds: Bounds::from_db(self.commitment(), self.inactivity_floor()),
         })
     }
@@ -754,8 +753,7 @@ where
     ///
     /// # Errors
     ///
-    /// - Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
-    ///   unapplied ancestor was dropped.
+    /// - Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain.
     /// - Returns [`Error::FloorRegressed`] if `inactivity_floor` is below the floor this batch
     ///   builds on, and [`Error::FloorBeyondCommit`] if it is past the commit location.
     #[tracing::instrument(
@@ -771,14 +769,12 @@ where
         let metadata = self.metadata.take();
         let inactivity_floor = self.inactivity_floor;
         let boundary = db.commitment();
-        let (db, unapplied) = chain::merkleizable(
+        let (db, ancestors) = chain::merkleizable(
             db,
             boundary,
             self.base,
-            self.parent.as_ref().map(|parent| (parent, &parent.bounds)),
-            |parent| parent.ancestors(),
+            self.parent.as_ref().map(|parent| &parent.bounds),
         )?;
-        let ancestors: Vec<_> = unapplied.iter().map(|batch| batch.commitment()).collect();
 
         let mutations = self.mutations.into_iter().map(O::mutation);
         let mut ops = Vec::with_capacity(mutations.len() + 1);
@@ -804,13 +800,9 @@ where
         )
         .await?;
 
-        // Hold ancestor batches until their operations and nodes have been captured.
-        drop(unapplied);
-
         Ok(Arc::new(MerkleizedBatch {
             merkle_batch: merkle,
             operations,
-            parent: self.parent.as_ref().map(Arc::downgrade),
             bounds: Bounds {
                 base: self.base,
                 db: boundary,
@@ -829,7 +821,6 @@ where
 pub struct MerkleizedBatch<F: Family, H: Hasher, O: Operation<F>, S: Strategy> {
     merkle_batch: Arc<batch::MerkleizedBatch<F, H::Digest, S>>,
     operations: Arc<Vec<O>>,
-    parent: Option<Weak<Self>>,
     bounds: Bounds<F, H::Digest>,
 }
 
@@ -838,17 +829,12 @@ impl<F: Family, H: Hasher, O: Operation<F>, S: Strategy> Clone for MerkleizedBat
         Self {
             merkle_batch: Arc::clone(&self.merkle_batch),
             operations: Arc::clone(&self.operations),
-            parent: self.parent.clone(),
             bounds: self.bounds.clone(),
         }
     }
 }
 
 impl<F: Family, H: Hasher, O: Operation<F>, S: Strategy> MerkleizedBatch<F, H, O, S> {
-    fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, H, O, S> {
-        chain::ancestors(self.parent.as_ref(), |batch| batch.parent.as_ref())
-    }
-
     /// The [`Commitment`] this batch commits to.
     const fn commitment(&self) -> Commitment<F, H::Digest> {
         self.bounds.tip
@@ -927,9 +913,6 @@ impl<F: Family, H: Hasher, O: Operation<F>, S: Strategy> MerkleizedBatch<F, H, O
     }
 
     /// Create a new speculative batch with this one as its parent.
-    ///
-    /// Every unapplied ancestor in the chain must be held until the child (or any descendant) is
-    /// merkleized. Otherwise, `merkleize` returns [`Error::StaleBatch`].
     pub fn new_batch(self: &Arc<Self>) -> UnmerkleizedBatch<F, H, O, S> {
         UnmerkleizedBatch {
             merkle_batch: compact_merkle::UnmerkleizedBatch::wrap(self.merkle_batch.new_batch()),
@@ -3151,6 +3134,34 @@ pub(crate) mod tests {
         });
     }
 
+    /// A child merkleizes after the handle of an unapplied ancestor is dropped, to the root it
+    /// reaches while the ancestor is held, and applying it applies the whole chain.
+    pub(crate) fn test_compact_merkleize_after_unapplied_ancestor_dropped<O: TestOperation>() {
+        deterministic::Runner::default().start(|context| async move {
+            let db = open_db::<O>(context.child("db"), "compact-merkleize-ancestor-dropped").await;
+
+            let grandparent = db.new_batch().mutate(1).merkleize(&db).await.unwrap();
+            let parent = grandparent
+                .new_batch()
+                .mutate(2)
+                .merkleize(&db)
+                .await
+                .unwrap();
+            let held = parent.new_batch().mutate(3).merkleize(&db).await.unwrap();
+
+            drop(grandparent);
+            let child = parent.new_batch().mutate(3).merkleize(&db).await.unwrap();
+            assert_eq!(child.root(), held.root());
+            drop(parent);
+            drop(held);
+
+            let expected_root = child.root();
+            let db = db.apply_batch(child).await.unwrap();
+            assert_eq!(db.root(), expected_root);
+            db.destroy().await.unwrap();
+        });
+    }
+
     /// Witness config holding one witness per section, so every commit occupies its own blobs.
     fn sectioned_witness_config<O: TestOperation>(partition: &str) -> JournalConfig<O::Cfg> {
         let mut cfg = witness_config::<O>(partition);
@@ -4387,6 +4398,7 @@ pub(crate) mod tests {
                 test_compact_merkleize_foreign_db,
                 test_compact_merkleize_stale_sibling,
                 test_compact_merkleize_ancestor_states,
+                test_compact_merkleize_after_unapplied_ancestor_dropped,
                 test_compact_bounded_initialization_ignores_discarded_witness_sections,
                 test_compact_bounded_initialization_repairs_retained_witness_section,
                 test_compact_bounded_initialization_after_genesis_import,

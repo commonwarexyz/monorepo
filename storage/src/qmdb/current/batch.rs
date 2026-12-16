@@ -449,8 +449,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
-    /// unapplied ancestor was dropped.
+    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain.
     ///
     /// # Panics
     ///
@@ -536,8 +535,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
-    /// unapplied ancestor was dropped.
+    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain.
     ///
     /// # Panics
     ///
@@ -610,8 +608,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
-    /// unapplied ancestor was dropped.
+    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain.
     pub async fn merkleize<E, C, I>(
         self,
         db: &super::db::Db<F, E, C, I, H, update::Unordered<K, V>, N, S>,
@@ -673,8 +670,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain or an
-    /// unapplied ancestor was dropped.
+    /// Returns [`Error::StaleBatch`] if `db` is not at a state of this batch's chain.
     pub async fn merkleize<E, C, I>(
         self,
         db: &super::db::Db<F, E, C, I, H, update::Ordered<K, V>, N, S>,
@@ -1154,9 +1150,6 @@ where
     Operation<F, U>: Codec,
 {
     /// Create a new speculative batch of operations with this batch as its parent.
-    ///
-    /// Every unapplied ancestor in the chain must be held until the child (or any descendant) is
-    /// merkleized. Otherwise, `merkleize` returns [`Error::StaleBatch`].
     ///
     /// A child can be created from a stale parent. While the database is at none of the chain's
     /// states, the child's reads return [`Error::StaleRead`], and merkleizing it returns
