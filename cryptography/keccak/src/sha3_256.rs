@@ -1,0 +1,347 @@
+//! SHA3-256 with the FIPS 202 domain suffix.
+
+use crate::{
+    Permute, SHAKE256, Sha3, Shake, WORDS, hash_parts, permute_hybrid, permute_many,
+    sponge::{SHA3_SUFFIX, copy_bytes},
+};
+use commonware_simd::{ArmV9, Operation, Simd, dispatch};
+use core::fmt;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+// SHA3-256 and SHAKE256 absorb 136 bytes per permutation. Their suffixes differ.
+const RATE: usize = SHAKE256;
+
+/// Incremental SHA3-256. The state is cleared on drop.
+#[derive(Clone, Default)]
+pub struct Hasher(Shake<RATE>);
+
+impl fmt::Debug for Hasher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hasher").finish_non_exhaustive()
+    }
+}
+
+impl Zeroize for Hasher {
+    fn zeroize(&mut self) {
+        self.reset();
+    }
+}
+
+impl ZeroizeOnDrop for Hasher {}
+
+impl Hasher {
+    /// Starts an empty message.
+    pub const fn new() -> Self {
+        Self(Shake::new())
+    }
+
+    /// Clears the current message and starts an empty one.
+    pub fn reset(&mut self) -> &mut Self {
+        *self = Self::new();
+        self
+    }
+
+    /// Appends bytes to the current message.
+    pub fn update(&mut self, bytes: &[u8]) -> &mut Self {
+        self.0.update(bytes);
+        self
+    }
+
+    /// Returns a digest without consuming or changing the current state.
+    pub fn finalize(&self) -> [u8; 32] {
+        let mut out = [0; 32];
+        self.0.clone().digest(&mut out, |a| dispatch(Permute(a)));
+        out
+    }
+}
+
+/// Computes SHA3-256 over one byte slice.
+pub fn hash(input: &[u8]) -> [u8; 32] {
+    hash_parts(&[input])
+}
+
+/// Hashes two independent multipart messages in order.
+pub fn hash_pair_parts(left: &[&[u8]], right: &[&[u8]]) -> ([u8; 32], [u8; 32]) {
+    let mut out = [[0; 32]; 2];
+    dispatch(Pair {
+        left,
+        right,
+        out: &mut out,
+    });
+    (out[0], out[1])
+}
+
+/// Hashes independent messages in order. Messages may overlap or have different lengths.
+///
+/// # Panics
+///
+/// Panics if the input and output counts differ.
+pub fn hash_many<M: AsRef<[u8]>>(inputs: &[M], out: &mut [[u8; 32]]) {
+    assert_eq!(inputs.len(), out.len(), "each message requires one digest");
+    dispatch(Many { inputs, out });
+}
+
+// One independent message per 64-bit lane of the widest backend.
+const LANES: usize = 8;
+
+struct Pair<'a> {
+    left: &'a [&'a [u8]],
+    right: &'a [&'a [u8]],
+    out: &'a mut [[u8; 32]; 2],
+}
+
+impl<S: Simd> Operation<S> for Pair<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        // Each message has its own part boundaries and buffered byte count.
+        let mut states = [const { Shake::<RATE>::new() }; 2];
+        for (state, parts) in states.iter_mut().zip([self.left, self.right]) {
+            for part in parts {
+                state.absorb(simd, part);
+            }
+        }
+
+        // Short messages need only this permutation.
+        finish(
+            &mut states,
+            self.out,
+            #[inline(always)]
+            |group| {
+                for chunk in group.chunks_mut(S::U64_LANES) {
+                    permute_group(simd, chunk);
+                }
+            },
+        );
+    }
+}
+
+struct Many<'a, M> {
+    inputs: &'a [M],
+    out: &'a mut [[u8; 32]],
+}
+
+impl<S: Simd, M: AsRef<[u8]>> Operation<S> for Many<'_, M> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        // Keep the gather and scatter in the backend's target-feature scope.
+        self.run::<S, LANES>(
+            simd,
+            S::U64_LANES,
+            #[inline(always)]
+            |states| permute_group(simd, states),
+        );
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, simd: S)
+    where
+        S: ArmV9,
+    {
+        const { assert!(S::U64_LANES == 2) };
+
+        // Run a third message on the integer pipeline alongside the vector pair.
+        self.run::<S, 3>(
+            simd,
+            3,
+            #[inline(always)]
+            |states| {
+                let [a, b, c] = states else {
+                    return permute_group(simd, states);
+                };
+                let mut pair = core::array::from_fn(|i| simd.u64_load(&[a.state[i], b.state[i]]));
+                permute_hybrid(simd, &mut pair, &mut c.state);
+                for (i, vector) in pair.into_iter().enumerate() {
+                    a.state[i] = simd.u64_extract::<0>(vector);
+                    b.state[i] = simd.u64_extract::<1>(vector);
+                }
+            },
+        );
+    }
+}
+
+impl<M: AsRef<[u8]>> Many<'_, M> {
+    #[inline(always)]
+    fn run<S: Simd, const N: usize>(
+        self,
+        simd: S,
+        width: usize,
+        permute: impl Fn(&mut [Shake<RATE>]),
+    ) {
+        for (inputs, out) in self.inputs.chunks(width).zip(self.out.chunks_mut(width)) {
+            // Use the single-state backend for a lone message.
+            if let [input] = inputs {
+                simd.execute(Sha3 {
+                    parts: &[input.as_ref()],
+                    output: &mut out[0],
+                });
+                continue;
+            }
+
+            // Absorb complete blocks together while every message has one.
+            let mut sources: [&[u8]; N] = [&[]; N];
+            let mut states = [const { Shake::<RATE>::new() }; N];
+            let sources = &mut sources[..inputs.len()];
+            let states = &mut states[..inputs.len()];
+            for (source, input) in sources.iter_mut().zip(inputs) {
+                *source = input.as_ref();
+            }
+            while sources.iter().all(|input| input.len() >= RATE) {
+                for (state, input) in states.iter_mut().zip(sources.iter_mut()) {
+                    state
+                        .absorb_block(input)
+                        .expect("each input has a full block");
+                }
+                permute(states);
+            }
+
+            // Finish longer messages individually before sharing the padded permutation.
+            for (state, input) in states.iter_mut().zip(sources) {
+                state.absorb(simd, input);
+            }
+            finish(states, out, &permute);
+        }
+    }
+}
+
+#[inline(always)]
+fn finish(
+    states: &mut [Shake<RATE>],
+    out: &mut [[u8; 32]],
+    permute: impl FnOnce(&mut [Shake<RATE>]),
+) {
+    // Every message needs one final permutation, including an exact multiple of the rate.
+    for state in states.iter_mut() {
+        state.pad_block(SHA3_SUFFIX);
+    }
+    permute(states);
+
+    // The digest occupies the first four words in little-endian order.
+    for (state, dst) in states.iter().zip(out) {
+        copy_bytes(&state.state, 0, dst);
+    }
+}
+
+/// Each vector holds one word from every message. Ignore the unused lanes of the last group.
+#[inline(always)]
+fn permute_group<S: Simd>(simd: S, states: &mut [Shake<RATE>]) {
+    const { assert!(S::U64_LANES <= LANES) };
+
+    // Gather the same word from each state.
+    let mut row = [0; LANES];
+    let mut vectors = core::array::from_fn::<_, WORDS, _>(|i| {
+        for (word, state) in row.iter_mut().zip(states.iter()) {
+            *word = state.state[i];
+        }
+        simd.u64_load(&row)
+    });
+    permute_many(simd, &mut vectors);
+
+    // Restore each state for the next block or digest extraction.
+    for (i, vector) in vectors.into_iter().enumerate() {
+        simd.u64_store(vector, &mut row);
+        for (state, word) in states.iter_mut().zip(row) {
+            state.state[i] = word;
+        }
+    }
+    row.zeroize();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_simd::{check_consistent, test_dispatch};
+    use sha3::{Digest as _, Sha3_256};
+
+    fn reference(input: &[u8]) -> [u8; 32] {
+        Sha3_256::digest(input).into()
+    }
+
+    #[test]
+    fn snapshots_and_reset_at_rate_boundaries() {
+        let input: [u8; 3 * RATE + 1] = core::array::from_fn(|i| i as u8);
+
+        // A suffix in the last byte shares that byte with the final padding bit.
+        for len in [0, 1, 7, 8, 9, 135, 136, 137, 271, 272, 273, 409] {
+            let bytes = &input[..len];
+            let expected = reference(bytes);
+            assert_eq!(hash(bytes), expected);
+
+            // A snapshot leaves the prefix open for both continuations.
+            for split in 0..=len {
+                let (left, right) = bytes.split_at(split);
+                let mut h = Hasher::new();
+                h.update(left);
+                let mut prefix = h.clone();
+                assert_eq!(h.finalize(), reference(left));
+                assert_eq!(h.update(&[]).update(right).finalize(), expected);
+                assert_eq!(prefix.update(right).finalize(), expected);
+                assert_eq!(h.reset().finalize(), reference(&[]));
+            }
+        }
+    }
+
+    struct Check<'a>(&'a [&'a [u8]]);
+
+    impl<S: Simd> Operation<S> for Check<'_> {
+        type Output = Vec<[u8; 32]>;
+
+        fn portable(self, simd: S) -> Self::Output {
+            // Keep the chosen backend for both the batch and the multipart pair.
+            let mut out = vec![[0xa5; 32]; self.0.len()];
+            simd.execute(Many {
+                inputs: self.0,
+                out: &mut out,
+            });
+            for (inputs, expected) in self.0.chunks_exact(2).zip(out.chunks_exact(2)) {
+                let (a, b) = inputs[0].split_at(inputs[0].len() / 3);
+                let mut pair = [[0; 32]; 2];
+                simd.execute(Pair {
+                    left: &[a, &[], b],
+                    right: &[inputs[1]],
+                    out: &mut pair,
+                });
+                assert_eq!(pair, expected);
+            }
+            out
+        }
+    }
+
+    fn compare(messages: &[&[u8]]) {
+        // Compare the scalar result with the reference, then check every backend against it.
+        let expected: Vec<_> = messages.iter().map(|m| reference(m)).collect();
+        assert_eq!(test_dispatch(Check(messages)), expected);
+        check_consistent(|| Check(messages));
+
+        // Check the selected hardware profile and the public output order.
+        let mut out = vec![[0xa5; 32]; messages.len()];
+        hash_many(messages, &mut out);
+        assert_eq!(out, expected);
+        assert_eq!(dispatch(Check(messages)), expected);
+    }
+
+    #[test]
+    fn independent_messages_and_partial_groups() {
+        // Overlapping inputs exercise unaligned loads on either side of the rate boundary.
+        let data: [u8; 640] = core::array::from_fn(|i| (i % 251) as u8);
+        for len in [0, 1, 32, 135, 136, 137, 272, 511] {
+            let messages: [&[u8]; 17] = core::array::from_fn(|i| &data[i..i + len]);
+            for count in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17] {
+                compare(&messages[..count]);
+            }
+        }
+
+        // Some lanes finish early, others have more full blocks after the shared prefix.
+        let lengths = [136, 137, 271, 272, 409, 511, 138, 543, 1, 0, 8, 136, 272];
+        compare(&lengths.map(|n| &data[..n]));
+    }
+
+    #[test]
+    #[should_panic(expected = "each message requires one digest")]
+    fn output_count_must_match() {
+        hash_many(&[b"abc"], &mut []);
+    }
+}

@@ -10,6 +10,9 @@ pub const SHAKE128: usize = 168;
 /// SHAKE256 rate in bytes.
 pub const SHAKE256: usize = 136;
 
+/// The two SHA-3 suffix bits followed by the first padding bit.
+pub(super) const SHA3_SUFFIX: u8 = 0x06;
+
 /// Permutes a single state using the caller's SIMD profile.
 ///
 /// `simd.execute(Permute(&mut state))` keeps the backend of an enclosing operation.
@@ -102,7 +105,8 @@ fn copy_few_bytes(state: &[u64; WORDS], offset: usize, bytes: &mut [u8]) {
 }
 
 /// Copies state bytes starting at `offset` into `bytes`.
-fn copy_bytes(state: &[u64; WORDS], offset: usize, bytes: &mut [u8]) {
+#[inline]
+pub(super) fn copy_bytes(state: &[u64; WORDS], offset: usize, bytes: &mut [u8]) {
     // Split off the bytes that complete the word at `offset`, then copy whole words.
     let (head, bytes) = bytes.split_at_mut(bytes.len().min(offset.wrapping_neg() % 8));
     let (words, tail) = bytes.as_chunks_mut::<8>();
@@ -115,9 +119,10 @@ fn copy_bytes(state: &[u64; WORDS], offset: usize, bytes: &mut [u8]) {
 }
 
 /// Absorbs a message at rate [SHAKE128] or [SHAKE256] and clears the state on drop.
+#[derive(Clone)]
 pub struct Shake<const RATE: usize> {
     /// Keccak state after XORing the buffered input into the rate portion.
-    state: [u64; WORDS],
+    pub(super) state: [u64; WORDS],
 
     /// Number of bytes absorbed since the last permutation, below `RATE`.
     absorbed: usize,
@@ -198,20 +203,33 @@ impl<const RATE: usize> Shake<RATE> {
 
     /// Ends the input and returns the state that squeezes the output.
     #[inline]
-    pub fn finish(self) -> Squeeze<RATE> {
-        self.pad(0x1f)
-    }
-
-    fn pad(mut self, suffix: u8) -> Squeeze<RATE> {
-        // The suffix includes the first padding bit. The final bit can share its byte.
-        add_few_bytes(&mut self.state, self.absorbed, &[suffix]);
-        add_few_bytes(&mut self.state, RATE - 1, &[0x80]);
-
+    pub fn finish(mut self) -> Squeeze<RATE> {
         // Defer the permutation until the first read.
+        self.pad_block(0x1f);
         Squeeze {
             state: self.state,
             squeezed: RATE,
         }
+    }
+
+    /// The final padding bit can share a byte with the suffix.
+    pub(super) fn pad_block(&mut self, suffix: u8) {
+        add_few_bytes(&mut self.state, self.absorbed, &[suffix]);
+        add_few_bytes(&mut self.state, RATE - 1, &[0x80]);
+    }
+
+    /// SHA-3 reserves twice the digest length as capacity (FIPS 202, Section 6.1).
+    /// The digest fits in the first output block.
+    #[inline(always)]
+    pub(super) fn digest<const N: usize>(
+        mut self,
+        out: &mut [u8; N],
+        permute: impl FnOnce(&mut [u64; WORDS]),
+    ) {
+        const { assert!(RATE + 2 * N == 8 * WORDS && N <= RATE) };
+        self.pad_block(SHA3_SUFFIX);
+        permute(&mut self.state);
+        copy_bytes(&self.state, 0, out);
     }
 }
 
@@ -287,15 +305,11 @@ pub struct Sha3<'a, const N: usize> {
 impl<const N: usize> Sha3<'_, N> {
     #[inline(always)]
     fn hash<S: Simd, const RATE: usize>(self, simd: S) {
-        // SHA-3 reserves twice the digest length as capacity (FIPS 202, Section 6.1).
-        const { assert!(RATE + 2 * N == 8 * WORDS) };
         let mut state = Shake::<RATE>::empty();
         for part in self.parts {
             state.absorb(simd, part);
         }
-
-        // The suffix 01 and the first padding bit occupy the three low bits.
-        state.pad(0x06).squeeze(simd, self.output);
+        state.digest(self.output, |a| simd.execute(Permute(a)));
     }
 }
 
