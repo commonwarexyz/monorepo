@@ -1421,12 +1421,17 @@ where
         &self,
         commitment: V::Commitment,
     ) -> Lookup<impl Future<Output = Result<Option<V::Block>, BoxedError>> + Send + 'static> {
+        // A store without pinned digest reads needs the live lookup. Skip the cache scan
+        // in that case, since the live lookup will search it first.
         let digest = V::commitment_to_inner(commitment);
-        let cached = self.cache.pin_block(digest);
         let finalized = self.finalized_blocks.pin_digest(digest);
+        if matches!(finalized, Lookup::Fallback) {
+            return Lookup::Fallback;
+        }
+        let cached = self.cache.pin_block(digest);
         match (&cached, &finalized) {
             (Lookup::Missing, Lookup::Missing) => return Lookup::Missing,
-            (Lookup::Fallback, _) | (_, Lookup::Fallback) => return Lookup::Fallback,
+            (Lookup::Fallback, _) => return Lookup::Fallback,
             _ => {}
         }
 
