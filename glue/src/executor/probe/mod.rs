@@ -44,21 +44,26 @@
 //! If peers pruned intervening inputs during state sync, the joiner keeps looking for
 //! a compatible floor until marshal catches up to the base.
 //!
+//! Once the executor has a base, the joiner asks validators only for floors.
+//! It can use a single reply without waiting for a checkpoint sample. Public
+//! samples continue independently. Marshal still checks each floor against the
+//! first applied height the joiner observed.
+//!
 //! # Serving
 //!
 //! The probe builds replies from the newest checkpoint in its [`Source`]. [`Local`] pairs the block
 //! and proof from [`Checkpoints`](super::Checkpoints) with a floor from marshal. A node
-//! without a certified checkpoint stays silent.
+//! without a certified checkpoint can still answer floor requests.
 //!
 //! The probe caches an encoded reply for ordinary requests and refreshes it in the
-//! background. For a request with a resume bound, it looks up a floor at or below both
-//! the bound and the block height. It runs one lookup at a time and queues at most one
+//! background. A bounded checkpoint request limits the floor to both the bound
+//! and the block height. A floor-only request uses the bound alone.
+//! The probe runs one lookup at a time and queues at most one
 //! request per peer. Each validator has a place in the queue. The channel quota limits
 //! how often each peer can ask.
 //!
-//! # Rollout
-//!
-//! Upgrade serving validators first. Older probes block peers that send bounded requests.
+//! Upgrade serving validators before using bounded or floor-only requests.
+//! A probe that does not recognize the request tag blocks the sender.
 
 mod actor;
 pub use actor::{Config, Probe};

@@ -64,7 +64,7 @@ hash = "89d51bef0703a3cc6ac96ae71daa453113fd55e70febcd765d0791cc7d8c612c"
 
 ["commonware_glue::executor::probe::tests::conformance::CodecConformance<wire::Message<ed25519::Scheme,Executed,Floor>>"]
 n_cases = 128
-hash = "d534debf0a7a00f52653563574e1f2ccc7c3a0ba8d431c90899acb1ad35e2c2e"
+hash = "3551b43ff241dc20bbf781e3b584c96c5e997905d3930b74dfaf3569fe954677"
 
 ["commonware_glue::probe::wire::conformance::CodecConformance<Tag>"]
 n_cases = 65536

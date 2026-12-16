@@ -12,6 +12,11 @@ where
     S: Scheme<B::Digest>,
     B: Block,
 {
+    /// Requests only floors for an installed base.
+    Floors {
+        at_most: OutputIndex,
+        response: oneshot::Sender<Vec<F>>,
+    },
     /// Samples the validators' newest checkpoints.
     Sample {
         at_most: Option<OutputIndex>,
@@ -29,8 +34,11 @@ where
     type Overflow = VecDeque<Self>;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) {
-        let Self::Sample { response, .. } = &message;
-        if !response.is_closed() {
+        let closed = match &message {
+            Self::Sample { response, .. } => response.is_closed(),
+            Self::Floors { response, .. } => response.is_closed(),
+        };
+        if !closed {
             overflow.push_back(message);
         }
     }
@@ -77,6 +85,13 @@ where
     /// to an earlier request may count too.
     pub async fn sample(&self) -> Option<Sampled<S, B, F>> {
         self.sample_at(None).await
+    }
+
+    /// Returns available floors, waiting for one reply if none have arrived yet.
+    pub(super) async fn floors(&self, at_most: OutputIndex) -> Option<Vec<F>> {
+        let (response, receiver) = oneshot::channel();
+        let _ = self.sender.enqueue(Message::Floors { at_most, response });
+        receiver.await.ok()
     }
 
     /// Ask for the newest checkpoint with a floor through at most the given input index.

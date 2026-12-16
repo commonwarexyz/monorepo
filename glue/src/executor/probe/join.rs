@@ -27,7 +27,8 @@ use tracing::{debug, warn};
 /// It can skip inputs only through the height the application is certain to reach.
 /// Once the chain has a base, the joiner repairs delivery through that fixed height.
 ///
-/// Floor repair also needs verified checkpoint replies from `f + 1` validators.
+/// Choosing a target requires verified checkpoint replies from `f + 1` validators.
+/// Once the chain has a base, one peer can supply a floor without a checkpoint.
 /// An ordinary sample can return a cached checkpoint of unbounded age. Once sync
 /// installs a base, peers must retain a compatible floor and the inputs after it
 /// until marshal catches up. A checkpoint at the floor needs no later input.
@@ -86,7 +87,7 @@ pub(super) async fn drive<E, S, B, M, C>(
     let mut base = None;
     let mut round = None;
     let mut wait = resample.get();
-    loop {
+    'join: loop {
         let at_most = match chain.join_progress().await {
             Some(JoinProgress::Waiting) => None,
             Some(JoinProgress::Syncing(recorded)) => Some(recorded),
@@ -100,40 +101,51 @@ pub(super) async fn drive<E, S, B, M, C>(
             }
             None => return,
         };
-        // Acknowledgements can close the last gap without another peer replying.
-        let mut sample = pin!(probe.sample_at(at_most));
-        let sampled = loop {
-            select! {
-                result = &mut sample => break result,
-                _ = context.sleep(resample.get()) => {
-                    let Some(progress) = chain.join_progress().await else {
-                        return;
-                    };
-                    if let JoinProgress::Based(applied) = progress
-                        && covered(&marshal, *base.get_or_insert(applied)).await
-                    {
-                        return;
-                    }
-                },
-            }
-        };
-        let Some(sampled) = sampled else {
-            warn!("probe stopped before marshal caught up");
-            return;
-        };
-
-        if base.is_none() {
+        let (bound, floors) = if let Some(through) = base {
+            // Marshal can catch up even if no peer replies. Check progress on each retry.
+            let floors = select! {
+                result = probe.floors(through) => result,
+                _ = context.sleep(resample.get()) => continue,
+            };
+            let Some(floors) = floors else {
+                warn!("probe stopped before marshal caught up");
+                return;
+            };
+            (Some(through), floors)
+        } else {
+            let mut sample = pin!(probe.sample_at(at_most));
+            let sampled = loop {
+                select! {
+                    result = &mut sample => break result,
+                    _ = context.sleep(resample.get()) => {
+                        match chain.join_progress().await {
+                            Some(JoinProgress::Based(applied)) => {
+                                // Leave this sample even if too few validators can answer it.
+                                base = Some(applied);
+                                continue 'join;
+                            }
+                            Some(_) => {}
+                            None => return,
+                        }
+                    },
+                }
+            };
+            let Some(sampled) = sampled else {
+                warn!("probe stopped before marshal caught up");
+                return;
+            };
             // Persist even a privately assembled proof before marshal can skip any inputs.
             // The application may finish at an earlier offer while we send this one.
             chain
                 .sync_to(sampled.block, sampled.certificate.encode())
                 .await;
-        }
-        let bound = match chain.join_progress().await {
-            Some(JoinProgress::Syncing(recorded)) => Some(recorded),
-            Some(JoinProgress::Based(applied)) => Some(*base.get_or_insert(applied)),
-            Some(JoinProgress::Waiting) => None,
-            None => return,
+            let bound = match chain.join_progress().await {
+                Some(JoinProgress::Syncing(recorded)) => Some(recorded),
+                Some(JoinProgress::Based(applied)) => Some(*base.insert(applied)),
+                Some(JoinProgress::Waiting) => None,
+                None => return,
+            };
+            (bound, sampled.floors)
         };
         if let Some(bound) = bound
             && !covered(&marshal, bound).await
@@ -142,7 +154,7 @@ pub(super) async fn drive<E, S, B, M, C>(
             if let Some(new_round) = install(
                 &context,
                 &marshal,
-                sampled.floors,
+                floors,
                 round,
                 bound,
                 wait,

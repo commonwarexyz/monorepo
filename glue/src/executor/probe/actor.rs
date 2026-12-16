@@ -65,6 +65,20 @@ where
     pub mailbox_size: NonZeroUsize,
 }
 
+/// A checkpoint sample and floor repair can compete for the same peer's quota.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Request {
+    Sample,
+    Floors(OutputIndex),
+}
+
+/// A bounded lookup occupies one queue slot until its reply is ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lookup {
+    Checkpoint(OutputIndex),
+    Floor(OutputIndex),
+}
+
 /// The response this node serves, for the checkpoint it names.
 struct Served {
     /// Height of the checkpoint.
@@ -102,6 +116,10 @@ where
     /// One outstanding floor request or unverified floor per validator. A slow validator
     /// may be the only one that still has a usable floor when the sample completes.
     repair: BTreeMap<S::PublicKey, Option<F>>,
+    /// Give a refused request the next send to that validator.
+    deferred: BTreeMap<S::PublicKey, Request>,
+    /// The joiner waiting for a floor after the executor installed its base.
+    floor_waiter: Option<oneshot::Sender<Vec<F>>>,
     /// Certificate checks owned by the sample in progress. Cancellation drops their task guards.
     verifications: Verifications<S::PublicKey, Checkpoint<S, B, F>>,
     /// The response this node serves, once it has a certified checkpoint.
@@ -109,7 +127,7 @@ where
     /// Builds the response for a newer checkpoint, if one is being built.
     refresh: Option<Handle<Option<Served>>>,
     /// Bounded requests use one source lookup at a time. The active peer stays at the front.
-    lookups: VecDeque<(S::PublicKey, OutputIndex)>,
+    lookups: VecDeque<(S::PublicKey, Lookup)>,
     pending: BTreeSet<S::PublicKey>,
 
     samples_started: Counter,
@@ -151,13 +169,12 @@ where
         let peers_blocked = config
             .context
             .counter("peers_blocked", "Number of peer blocking decisions");
-        let requests_served = config.context.counter(
-            "requests_served",
-            "Number of requests answered with a checkpoint",
-        );
+        let requests_served = config
+            .context
+            .counter("requests_served", "Number of probe requests answered");
         let responses_too_large = config.context.counter(
             "responses_too_large",
-            "Number of checkpoint responses exceeding the serving limit",
+            "Number of probe responses exceeding the serving limit",
         );
         (
             Self {
@@ -173,6 +190,8 @@ where
                 at_most: None,
                 sample: Sample::new(),
                 repair: BTreeMap::new(),
+                deferred: BTreeMap::new(),
+                floor_waiter: None,
                 verifications: Pool::default(),
                 served: None,
                 refresh: None,
@@ -223,9 +242,9 @@ where
             self.context,
             on_start => {
                 if lookup.is_none()
-                    && let Some((_, bound)) = self.lookups.front()
+                    && let Some((_, request)) = self.lookups.front()
                 {
-                    lookup = Some(self.build(&source, Some(*bound)));
+                    lookup = Some(self.lookup(&source, *request));
                 }
                 self.subscribers.retain(|subscriber| !subscriber.is_closed());
                 let retry = if self.subscribers.is_empty() {
@@ -255,7 +274,7 @@ where
                 lookup = None;
                 let (peer, _) = self.lookups.pop_front().expect("lookup has a requester");
                 self.pending.remove(&peer);
-                if let Ok(Some(Served { response: Some(response), .. })) = served {
+                if let Ok(Some(response)) = served {
                     sender.send(Recipients::One(peer), response, false);
                     self.requests_served.inc();
                 }
@@ -268,10 +287,23 @@ where
             },
             _ = retry => {
                 debug!("too few validators replied, asking the rest again");
-                self.request(&mut sender);
+                self.request(&mut sender, Request::Sample);
                 deadline = self.context.current() + self.retry_timeout.get();
             },
             message = next_message(&mut self.mailbox) => match message {
+                Some(Message::Floors { at_most, response }) => {
+                    if response.is_closed() {
+                        continue;
+                    }
+                    // Keep late replies from slower validators between attempts.
+                    let floors = self.take_floors();
+                    if floors.is_empty() {
+                        self.floor_waiter = Some(response);
+                    } else {
+                        response.send_lossy(floors);
+                    }
+                    self.request(&mut sender, Request::Floors(at_most));
+                }
                 Some(Message::Sample { at_most, response }) => {
                     let sampling = self.subscribers.iter().any(|subscriber| !subscriber.is_closed());
                     self.subscribers.push(response);
@@ -282,7 +314,7 @@ where
                         self.verifications.cancel_all();
                         self.sample.reset();
                         self.samples_started.inc();
-                        self.request(&mut sender);
+                        self.request(&mut sender, Request::Sample);
                         deadline = self.context.current() + self.retry_timeout.get();
                     }
                 }
@@ -295,25 +327,53 @@ where
         }
     }
 
-    /// Asks validators whose replies are neither recorded nor under verification for their
-    /// newest checkpoint.
-    fn request(&mut self, sender: &mut impl Sender<PublicKey = S::PublicKey>) {
-        let validators: Vec<_> = self
-            .scheme
-            .participants()
-            .iter()
-            .filter(|validator| self.sample.awaits(validator))
-            .cloned()
-            .collect();
-        if self.at_most.is_some() {
-            for peer in &validators {
-                self.repair.entry(peer.clone()).or_default();
-            }
-        }
-        let request = self
+    /// Retry the request that missed a turn first. The two timers can otherwise
+    /// spend every token on the same request, even on a reliable link.
+    fn request(&mut self, sender: &mut impl Sender<PublicKey = S::PublicKey>, request: Request) {
+        let sample = self
             .at_most
             .map_or(wire::Message::<S, B, F>::Request, wire::Message::RequestAt);
-        sender.send(Recipients::Some(validators), request.encode(), false);
+        let mut peers = Vec::new();
+        for peer in self.scheme.participants().iter() {
+            let sampling = !self.subscribers.is_empty() && self.sample.awaits(peer);
+            if request == Request::Sample && !sampling {
+                continue;
+            }
+            let turn = match self.deferred.remove(peer) {
+                Some(Request::Sample) if sampling => Request::Sample,
+                Some(Request::Floors(bound)) if request == Request::Sample => {
+                    Request::Floors(bound)
+                }
+                _ => request,
+            };
+            if turn != Request::Sample || self.at_most.is_some() {
+                self.repair.entry(peer.clone()).or_default();
+            }
+            if turn == request {
+                peers.push(peer.clone());
+                continue;
+            }
+            let message = match turn {
+                Request::Sample => sample.encode(),
+                Request::Floors(bound) => wire::Message::<S, B, F>::RequestFloor(bound).encode(),
+            };
+            let sent = sender.send(Recipients::One(peer.clone()), message, false);
+            self.deferred
+                .insert(peer.clone(), if sent.is_empty() { turn } else { request });
+        }
+        if peers.is_empty() {
+            return;
+        }
+        let message = match request {
+            Request::Sample => sample,
+            Request::Floors(bound) => wire::Message::RequestFloor(bound),
+        };
+        for peer in &peers {
+            self.deferred.insert(peer.clone(), request);
+        }
+        for peer in sender.send(Recipients::Some(peers), message.encode(), false) {
+            self.deferred.remove(&peer);
+        }
     }
 
     /// Serves a request, or records a reply to the sample in progress.
@@ -329,7 +389,8 @@ where
     {
         // A late reply may still carry a requested floor. Only an active sample
         // needs the block digest and certificate checks.
-        let bounded = message.chunk().first() == Some(&wire::RESPONSE_AT);
+        let floor_only = message.chunk().first() == Some(&wire::FLOOR);
+        let bounded = floor_only || message.chunk().first() == Some(&wire::RESPONSE_AT);
         let tag = wire::Tag::read(&mut Copying(message.chunk()));
         let sampling = !self.subscribers.is_empty() && self.sample.awaits(&peer);
         let requested_floor = bounded && matches!(self.repair.get(&peer), Some(None));
@@ -337,7 +398,7 @@ where
             if requested_floor {
                 self.repair.remove(&peer);
             }
-            if !sampling && !requested_floor {
+            if !requested_floor && (floor_only || !sampling) {
                 self.replies_ignored.inc();
                 return;
             }
@@ -358,14 +419,15 @@ where
         };
         match message {
             wire::Message::Request => self.serve(peer, sender, source),
-            wire::Message::RequestAt(index) => {
-                // Reserve room for every validator even if outsiders fill the queue.
-                let validators = self.scheme.participants();
-                if self.pending.len() >= validators.len() && validators.position(&peer).is_none() {
-                    return;
-                }
-                if self.pending.insert(peer.clone()) {
-                    self.lookups.push_back((peer, index));
+            wire::Message::RequestAt(index) => self.enqueue(peer, Lookup::Checkpoint(index)),
+            wire::Message::RequestFloor(index) => self.enqueue(peer, Lookup::Floor(index)),
+            wire::Message::Floor(floor) => {
+                if let Some(waiter) = self.floor_waiter.take()
+                    && !waiter.is_closed()
+                {
+                    waiter.send_lossy(vec![floor]);
+                } else {
+                    self.repair.insert(peer, Some(floor));
                 }
             }
             wire::Message::Response(response) | wire::Message::ResponseAt(response) => {
@@ -438,42 +500,71 @@ where
         {
             return;
         }
-        self.refresh = Some(self.build(source, None));
+        let source = source.clone();
+        let limit = self.max_response_size.get();
+        let oversized = self.responses_too_large.clone();
+        self.refresh = Some(self.context.child("refresh").spawn(move |_| async move {
+            let checkpoint = source.newest(None).await?;
+            let height = checkpoint.certificate.item.height;
+            let message = wire::Message::Response(wire::Response::new(checkpoint));
+            Some(Served {
+                checkpoint: height,
+                response: Self::encode(message, limit, &oversized),
+            })
+        }));
     }
 
-    /// Build the same response for both paths. Only unbounded responses enter the cache.
-    fn build<R>(&self, source: &R, at_most: Option<OutputIndex>) -> Handle<Option<Served>>
+    fn enqueue(&mut self, peer: S::PublicKey, request: Lookup) {
+        // Reserve room for every validator even if outsiders fill the queue.
+        let validators = self.scheme.participants();
+        if self.pending.len() >= validators.len() && validators.position(&peer).is_none() {
+            return;
+        }
+        if self.pending.insert(peer.clone()) {
+            self.lookups.push_back((peer, request));
+        }
+    }
+
+    fn lookup<R>(&self, source: &R, request: Lookup) -> Handle<Option<Bytes>>
     where
         R: Source<Scheme = S, Block = B, Floor = F>,
     {
         let source = source.clone();
-        let max_response_size = self.max_response_size.get();
-        let responses_too_large = self.responses_too_large.clone();
-        self.context.child("refresh").spawn(move |_| async move {
-            let checkpoint = source.newest(at_most).await?;
-            let height = checkpoint.certificate.item.height;
-            let response = wire::Response::new(checkpoint);
-            let response = if at_most.is_some() {
-                wire::Message::ResponseAt(response)
-            } else {
-                wire::Message::Response(response)
-            }
-            .encode();
-            let response = if response.len() <= max_response_size {
-                Some(response)
-            } else {
-                responses_too_large.inc();
-                warn!(
-                    size = response.len(),
-                    max_response_size, "checkpoint response is too large to serve"
-                );
-                None
+        let limit = self.max_response_size.get();
+        let oversized = self.responses_too_large.clone();
+        self.context.child("lookup").spawn(move |_| async move {
+            let message = match request {
+                Lookup::Checkpoint(bound) => {
+                    let checkpoint = source.newest(Some(bound)).await?;
+                    wire::Message::ResponseAt(wire::Response::new(checkpoint))
+                }
+                Lookup::Floor(bound) => wire::Message::Floor(source.floor_at(bound).await?),
             };
-            Some(Served {
-                checkpoint: height,
-                response,
-            })
+            Self::encode(message, limit, &oversized)
         })
+    }
+
+    fn encode(message: wire::Message<S, B, F>, limit: usize, oversized: &Counter) -> Option<Bytes> {
+        let response = message.encode();
+        if response.len() > limit {
+            oversized.inc();
+            warn!(
+                size = response.len(),
+                limit, "probe response is too large to serve"
+            );
+            return None;
+        }
+        Some(response)
+    }
+
+    fn take_floors(&mut self) -> Vec<F> {
+        let mut floors: Vec<_> = self
+            .repair
+            .extract_if(.., |_, floor| floor.is_some())
+            .filter_map(|(_, floor)| floor)
+            .collect();
+        floors.sort_by_key(|floor| Reverse(floor.round()));
+        floors
     }
 
     /// Checks the checkpoint's height and block, computing the block's digest, before scheduling
@@ -515,18 +606,17 @@ where
         ) else {
             return;
         };
-        let mut floors: Vec<_> = if self.at_most.is_some() {
-            self.repair
-                .extract_if(.., |_, floor| floor.is_some())
-                .filter_map(|(_, floor)| floor)
-                .collect()
+        let floors = if self.at_most.is_some() {
+            self.take_floors()
         } else {
-            self.sample
+            let mut floors: Vec<_> = self
+                .sample
                 .replies()
                 .filter_map(|checkpoint| checkpoint.floor.clone())
-                .collect()
+                .collect();
+            floors.sort_by_key(|floor| Reverse(floor.round()));
+            floors
         };
-        floors.sort_by_key(|floor| Reverse(floor.round()));
         let sampled = Sampled {
             certificate: newest.certificate,
             block: newest.block,
@@ -550,9 +640,9 @@ async fn next_message<M: Policy>(mailbox: &mut Option<MailboxReceiver<M>>) -> Op
 }
 
 /// Waits for the response being built, if any.
-async fn next_refresh(
-    refresh: &mut Option<Handle<Option<Served>>>,
-) -> Result<Option<Served>, RuntimeError> {
+async fn next_refresh<T: Send + 'static>(
+    refresh: &mut Option<Handle<Option<T>>>,
+) -> Result<Option<T>, RuntimeError> {
     match refresh {
         Some(refresh) => refresh.await,
         None => future::pending().await,
@@ -708,7 +798,10 @@ mod tests {
             }
             assert!(probe.pending.contains(&member));
             assert_eq!(probe.lookups.len(), validators.participants.len() + 1);
-            assert_eq!(probe.lookups.back(), Some(&(member, OutputIndex::new(5))));
+            assert_eq!(
+                probe.lookups.back(),
+                Some(&(member, Lookup::Checkpoint(OutputIndex::new(5))))
+            );
         });
     }
 }
