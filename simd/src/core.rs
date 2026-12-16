@@ -1049,11 +1049,12 @@ pub trait Neon: ClMul {
 /// implement `FnOnce` are excluded. Use `simd.execute(#[inline(always)] |simd: S| ...)`
 /// to enter a whole kernel: a substantial SIMD computation that keeps intermediates in
 /// registers. Ordinary generic functions can compose leaves and return results directly.
-/// The closure body and hot shared SIMD helpers must inline
-/// into the kernel's target-feature scope, so annotate both with `#[inline(always)]`.
-/// Inlining the closure adapter alone does not force the body to inline. Passing a token to an
-/// ordinary function alone does not establish that scope. Scalar helpers and other
-/// independently scoped kernels may remain calls.
+/// Hot shared SIMD helpers, child `Operation` methods, and closures passed to
+/// `core::array::from_fn`, `[T; N]::map`, or iterators inside a kernel must inline
+/// into the kernel's target-feature scope, so use explicit loops or annotate them with
+/// `#[inline(always)]`. Inlining the closure adapter alone does not force the body to
+/// inline. Passing a token to an ordinary function alone does not establish that scope.
+/// Scalar helpers and other independently scoped kernels may remain calls.
 ///
 /// # Examples
 ///
@@ -1068,10 +1069,12 @@ pub trait Neon: ClMul {
 ///     impl<S: Simd> Operation<S> for Foo<S> {
 ///         type Output = S::U32;
 ///
+///         #[inline(always)]
 ///         fn portable(self, simd: S) -> S::U32 {
 ///             simd.u32_xor(self.0, simd.u32_splat(1))
 ///         }
 ///
+///         #[inline(always)]
 ///         fn x86_v4c(self, simd: S) -> S::U32
 ///         where
 ///             S: X86V4C,
