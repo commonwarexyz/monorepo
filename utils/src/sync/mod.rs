@@ -23,17 +23,15 @@
 //! Async lock guards may span `.await` when needed, but keep those critical sections as small as
 //! possible because long-held guards increase contention and deadlock risk.
 
-use commonware_macros::stability;
 use core::ops::{Deref, DerefMut};
 pub use parking_lot::{
     Condvar, MappedMutexGuard, Mutex, MutexGuard, Once, RwLock, RwLockReadGuard, RwLockWriteGuard,
 };
-#[stability(ALPHA)]
-pub use tokio::sync::OwnedRwLockReadGuard as OwnedAsyncRwLockReadGuard;
 pub use tokio::sync::{
     Barrier, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, Notify,
-    OwnedMutexGuard as OwnedAsyncMutexGuard, RwLock as AsyncRwLock,
-    RwLockReadGuard as AsyncRwLockReadGuard, RwLockWriteGuard as AsyncRwLockWriteGuard,
+    OwnedMutexGuard as OwnedAsyncMutexGuard, OwnedRwLockReadGuard as OwnedAsyncRwLockReadGuard,
+    RwLock as AsyncRwLock, RwLockReadGuard as AsyncRwLockReadGuard,
+    RwLockWriteGuard as AsyncRwLockWriteGuard,
 };
 
 mod exclusive;
