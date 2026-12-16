@@ -740,7 +740,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         let mut offsets_warm = super::blobs::Warm::new(self.offsets.prefetch_metrics());
         while let Some(&first) = rest.first() {
             let blob = position_to_blob(first, items_per_blob);
-            let blob_end = (blob + 1).saturating_mul(items_per_blob);
+            let blob_end = super::blob_end_position(blob, items_per_blob, self.bounds.end);
             let (run, tail) = rest.split_at(rest.partition_point(|&pos| pos < blob_end));
             rest = tail;
             let Some(view) = self.data.immutable(blob) else {
@@ -749,7 +749,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
 
             // The span ends where the frame after its last item starts, or at the end of the blob.
             let next = run[run.len() - 1] + 1;
-            let ends_blob = next.is_multiple_of(items_per_blob) || next == self.bounds.end;
+            let ends_blob = next == blob_end;
             let bounds = [first, next];
             let lookups = if ends_blob { &bounds[..1] } else { &bounds[..] };
             let (found, _) = self.offsets.probe_uncounted(lookups);
