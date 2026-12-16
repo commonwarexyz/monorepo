@@ -5,17 +5,16 @@
 //! one marshal holds at or below an index; [`Ledger::install_floor`] jumps to one from another
 //! node; [`Ledger::prune`] drops what the newest one at or below an index makes obsolete.
 //!
-//! An install is verified before any state changes: the certificate, its record, and the
-//! boundary blocks, each of which must be the ancestor at its height of the tip the L-QC (or its
-//! record) authenticates. It is then fenced: dispatch stops, the progress write in flight
+//! Marshal verifies the certificate, history record and boundary blocks before it advances
+//! the floor. Each boundary block must be the ancestor at its height of the tip the L-QC or
+//! its record authenticates. Marshal then stops dispatch. The progress write in flight
 //! completes, and freshness is checked again against the durable acknowledgement. The install
 //! then commits: the floor's parts and the new progress record are written. Nothing older is
 //! deleted until that record is durable.
 //!
-//! Until it commits, an install changes nothing and its caller can cancel it, by dropping the
-//! request or closing its [`Fence`]. A cancelled install is dropped with the block requests it
-//! made, and the next install replaces it at once. Only a committed install makes the next one
-//! wait.
+//! Before commit, the caller can cancel the install by dropping the request or closing
+//! its [`Fence`]. Marshal can keep fetched blocks but does not install the cancelled floor.
+//! A replacement can queue while the previous verification finishes.
 
 use super::{Error, Ledger, PartKey, Want, failed, order::Order};
 use crate::{
@@ -205,7 +204,7 @@ where
     /// Starts installing `floor`, replacing an install its caller cancelled.
     ///
     /// The floor's index is checked against the fence here. The index is the sum of the boundary
-    /// heights, which the certificate authenticates before the install changes any state.
+    /// heights, which the certificate authenticates before the install advances the floor.
     pub(super) fn install_floor(
         &mut self,
         floor: Floor<S, H::Digest>,
@@ -328,7 +327,7 @@ where
         install.proof = Some((proof, fact));
     }
 
-    /// Fails the install in progress, leaving state unchanged, and stops fetching its boundary.
+    /// Rejects the floor and stops fetching its boundary.
     pub(super) fn reject(&mut self, reason: &'static str) {
         let Some(install) = self.install.take() else {
             return;
@@ -342,7 +341,7 @@ where
         let _ = install.reply.send(Err(Error::Rejected(reason)));
     }
 
-    /// Drops the install its caller cancelled, leaving state unchanged.
+    /// Cancels the install without advancing the floor.
     fn cancel(&mut self) {
         if self
             .install
@@ -447,7 +446,7 @@ where
                 }
                 let id = install.id;
                 // Every check passed and every block is held: from here the install completes.
-                // A caller that already closed its fence gave up, so nothing is stored.
+                // A closed fence prevents marshal from recording the floor.
                 if let Some(fence) = self
                     .install
                     .as_mut()

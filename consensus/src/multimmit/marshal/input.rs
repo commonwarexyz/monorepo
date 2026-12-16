@@ -44,7 +44,7 @@ pub(crate) type FloorReply<S, D> = Reply<Option<(OutputIndex, Floor<S, D>)>>;
 pub(crate) struct Fence {
     /// The highest index the floor may resume after.
     pub(crate) at_most: OutputIndex,
-    /// Sent once before the install stores anything. A closed receiver cancels the install.
+    /// Sent before marshal records the floor. A closed receiver cancels the install.
     pub(crate) commit: oneshot::Sender<()>,
 }
 

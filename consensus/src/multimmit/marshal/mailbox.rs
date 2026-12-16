@@ -206,9 +206,9 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
 
     /// Verifies and installs a newer floor, resuming delivery after it.
     ///
-    /// Fails with [`Error::Rejected`], leaving marshal unchanged, when the floor does not verify,
-    /// is not newer than the installed one, or is behind the acknowledged output. Dropping the
-    /// future cancels an install that has not started storing the floor.
+    /// Marshal rejects a floor that fails verification, does not advance the installed floor
+    /// or falls behind the acknowledged output. Rejection leaves the resume index in place.
+    /// Dropping the future cancels an install that has not started storing the floor.
     pub async fn install_floor(&self, floor: Floor<S, H::Digest>) -> Result<(), Error> {
         self.request(|reply| Message::Install {
             floor,
@@ -221,9 +221,9 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
     /// Verifies and installs a newer floor whose index is at most `at_most`, as
     /// [`Mailbox::install_floor`] does.
     ///
-    /// Marshal sends on `commit` once the floor is verified, fresh and its boundary blocks are
-    /// held, before it stores anything. Closing the receiver before that cancels the install,
-    /// which then fails with [`Error::Rejected`] and leaves marshal unchanged. After the send, the
+    /// Marshal can store boundary blocks while it verifies the floor. It sends on `commit`
+    /// before recording the floor or advancing the resume index. If the receiver closes
+    /// first, marshal rejects the install with [`Error::Rejected`]. After the send, the
     /// install completes unless marshal stops.
     pub async fn install_floor_within(
         &self,

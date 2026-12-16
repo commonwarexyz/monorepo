@@ -1249,6 +1249,53 @@ fn join_requests_an_older_floor_when_all_peers_advertise_newer_checkpoints() {
     });
 }
 
+#[test]
+fn join_finishes_at_the_first_applied_height_while_a_sample_is_outstanding() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let (sender, mut requests) = actor_mailbox::new(context.child("chain"), NZUsize!(16));
+        let chain = ChainMailbox::<Executed>::new(sender, NZUsize!(1), Epoch::zero());
+        let (sender, mut samples) = actor_mailbox::new(context.child("probe"), NZUsize!(16));
+        let marshal = Marshal::default();
+        *marshal.installed.lock() = Some(OutputIndex::new(8));
+        let joined = context.child("join").spawn({
+            let marshal = marshal.clone();
+            move |context| {
+                super::join(
+                    context,
+                    TestMailbox::new(sender),
+                    marshal,
+                    chain,
+                    NZDuration!(Duration::from_millis(10)),
+                )
+            }
+        });
+
+        // The chain has a base at 95 and marshal is behind it.
+        let Some(ChainMessage::JoinProgress { response }) = requests.recv().await else {
+            panic!("join asks the executor for its progress");
+        };
+        response.send_lossy(JoinProgress::Based(OutputIndex::new(95)));
+
+        // No validator answers the bounded sample. Hold the reply so the sample stays open.
+        let Some(Message::Sample {
+            at_most,
+            response: _unanswered,
+        }) = samples.recv().await
+        else {
+            panic!("join asks the probe for a sample");
+        };
+        assert_eq!(at_most, Some(OutputIndex::new(95)));
+
+        // The consumer moves ahead while marshal reaches the first applied height.
+        *marshal.installed.lock() = Some(OutputIndex::new(95));
+        let Some(ChainMessage::JoinProgress { response }) = requests.recv().await else {
+            panic!("join asks the executor for its progress again");
+        };
+        response.send_lossy(JoinProgress::Based(OutputIndex::new(103)));
+        joined.await.unwrap();
+    });
+}
+
 #[cfg(feature = "arbitrary")]
 mod conformance {
     use super::{super::wire, *};
