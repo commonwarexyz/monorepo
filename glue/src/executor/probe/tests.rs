@@ -1607,14 +1607,22 @@ fn join_repairs_from_one_peer_without_a_checkpoint_while_a_public_sample_waits()
 }
 
 #[test]
-fn a_rejected_floor_does_not_displace_a_late_repair_reply() {
+fn a_bounded_sample_cannot_consume_late_repair_replies() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
         let validators = Validators::start(&mut context, 4).await;
+        // A public subscriber keeps the bounded sample alive after sync.
+        let mut sample = pin!(validators.sampler.sample());
+        {
+            let mut bounded = pin!(validators.sampler.sample_at(Some(OutputIndex::new(5))));
+            assert!(futures::poll!(&mut bounded).is_pending());
+            assert!(futures::poll!(&mut sample).is_pending());
+            context.sleep(Duration::from_millis(30)).await;
+        }
         *validators.sources[1].retained.lock() = Some(Floor(6));
         let marshal = Marshal::default();
-        marshal.accepts.lock().insert(7, 7);
+        marshal.accepts.lock().insert(7, 8);
         let chain = TestChain {
-            base: Some(OutputIndex::new(7)),
+            base: Some(OutputIndex::new(8)),
             ..TestChain::default()
         };
         let mut join = pin!(drive(
@@ -1630,12 +1638,21 @@ fn a_rejected_floor_does_not_displace_a_late_repair_reply() {
             _ = context.sleep(Duration::from_millis(60)) => {},
         }
         assert_eq!(*marshal.installs.lock(), vec![6]);
-        let mut slow = validators.senders[2].clone();
+        // Peer 2 answers the sample first. Peer 3 answers the floor request first.
+        // Neither sends its floor again.
+        type Reply = wire::Message<TestScheme, Executed, Floor>;
+        let empty = Reply::ResponseAt(wire::Response::new(validators.checkpoint(5, 50, None)));
         let peer = Recipients::One(validators.participants[0].clone());
-        let late = wire::Message::<TestScheme, Executed, Floor>::Floor(Floor(7));
-        slow.send(peer, late.encode(), false);
+        let mut second = validators.senders[2].clone();
+        let mut third = validators.senders[3].clone();
+        second.send(peer.clone(), empty.encode(), false);
+        third.send(peer.clone(), Reply::Floor(Floor(8)).encode(), false);
+        context.sleep(Duration::from_millis(30)).await;
+        second.send(peer.clone(), Reply::Floor(Floor(7)).encode(), false);
+        third.send(peer, empty.encode(), false);
+        assert!(sample.await.unwrap().floors.is_empty());
         join.await;
-        assert_eq!(*marshal.installs.lock(), vec![6, 7]);
+        assert_eq!(*marshal.installs.lock(), vec![6, 8, 7]);
     });
 }
 
