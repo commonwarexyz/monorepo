@@ -410,6 +410,6 @@ fn offers_outside_the_closing_epoch_or_frozen_prefix_cannot_pin() {
         assert!(pins.holds(candidate, |_, _| Some(OutputIndex::zero())));
         // The pin does not cover a shorter frozen prefix or another epoch's candidate.
         assert!(!pins.holds(&fixture.candidate, |_, _| unreachable!()));
-        assert!(!pins.holds(foreign, |_, _| unreachable!()));
+        assert!(!control.holds(foreign, |_, _| unreachable!()));
     });
 }

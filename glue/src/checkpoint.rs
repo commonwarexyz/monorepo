@@ -63,6 +63,9 @@ pub struct Authority<V> {
 /// payment tail. The base height counts ordered outputs and cannot exceed it.
 /// Candidate-specific suffixes and payment data stay in the application's
 /// custody. Check each one separately with [Self::holds].
+///
+/// A rejected offer leaves the pin unchanged. Call [Self::get] to check
+/// whether a base is pinned and [Self::holds] to check custody.
 pub struct Pin<E: Context, B: Block + Codec> {
     epoch: Epoch,
     entries: Metadata<E, U64, (B, Option<Bytes>)>,
@@ -71,7 +74,7 @@ pub struct Pin<E: Context, B: Block + Codec> {
 }
 
 impl<E: Context, B: Block + Codec> Pin<E, B> {
-    /// Reopens the same local partition after a crash. Keep its codec limits
+    /// Reopens the same local partition after a crash. Keep the epoch, codec limits
     /// and chain configuration stable for the lifetime of the partition.
     pub async fn open(
         context: E,
