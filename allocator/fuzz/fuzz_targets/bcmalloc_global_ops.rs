@@ -46,12 +46,7 @@
 //! A `Bcmalloc` keeps its region and its thread key for the life of the process, so the
 //! allocators are statics that all inputs of a process share. Every input starts and ends with
 //! the same check: no block is live, no heap is claimed and every region is whole. An input
-//! leaves no thread behind, and trims every allocator at its end.
-//!
-//! The check at the end is weaker than "whole after one trim". A trim flushes the idle heaps in
-//! order, and a heap that it flushes later can hand a block back to a heap that it has passed,
-//! whose slab then stays until the next trim. An input therefore trims up to [`SETTLE_TRIMS`]
-//! times, and fails if a region is not whole then.
+//! leaves no thread behind, and trims every allocator once at its end.
 //!
 //! What an earlier input still leaves is where it stopped the clocks of the allocator. A crash
 //! input that is replayed alone in a new process can therefore differ in these points:
@@ -107,9 +102,6 @@ const MAX_LIVE: usize = 1 << 12;
 
 /// Most blocks that one burst allocates or frees.
 const MAX_BURST: usize = 1 << 10;
-
-/// Most trims of every allocator at the end of an input, after which every region must be whole.
-const SETTLE_TRIMS: usize = 8;
 
 /// Largest block of a slab of one chunk. The allocator rounds a request up to a block, and to a
 /// power of two that is at least its alignment where it asks for more than [`C_ALIGN`].
@@ -1207,20 +1199,8 @@ impl Scenario {
         for worker in self.workers.iter_mut().filter_map(Option::take) {
             worker.exit();
         }
-        // A heap that a trim has passed can get a block back from one that it flushes later, so
-        // the next trim takes in what the one before it moved.
-        for _ in 0..SETTLE_TRIMS {
-            for allocator in &ALLOCATORS {
-                allocator.trim();
-            }
-            let whole = |allocator: &Bcmalloc| {
-                allocator
-                    .stats()
-                    .is_none_or(|stats| stats.free == stats.capacity)
-            };
-            if ALLOCATORS.iter().all(whole) {
-                break;
-            }
+        for allocator in &ALLOCATORS {
+            allocator.trim();
         }
         check_idle();
     }
