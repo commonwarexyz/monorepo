@@ -26,6 +26,24 @@
 //! Each request is sent with a unique ID, and each response includes the ID of the request it
 //! responds to.
 //!
+//! The resolver ignores decoded responses unless both the sender and the ID match an
+//! outstanding request.
+//!
+//! # Upgrading Request Keys
+//!
+//! If the resolver cannot decode a message, it asks [`Config::blocker`] to block the sender.
+//! To change the key encoding on the same channel, first deploy code that can decode and
+//! serve requests in both formats.
+//!
+//! For example, if all peers must upgrade by epoch 10, wait until that epoch begins to send
+//! the new format. Older requests may still be in flight.
+//!
+//! ```text
+//! Upgraded peer      Before epoch 10    From epoch 10
+//! Accepts            old and new        old and new
+//! Sends              old                new
+//! ```
+//!
 //! # Targeting
 //!
 //! Callers can restrict fetches to specific target peers using
@@ -256,18 +274,21 @@ pub trait Producer: Clone + Send + 'static {
 #[cfg(test)]
 mod tests {
     use super::{
-        Config, Engine, Mailbox,
+        Config, Engine, Mailbox, REQUEST_OVERHEAD,
         mocks::{Consumer, Key, Producer},
+        wire::{Message, Payload},
     };
     use crate::{Delivery, Fetch, Outcome, Resolution, Resolver, TargetedResolver};
     use bytes::Bytes;
+    use commonware_codec::Encode;
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_macros::{select, test_traced};
     use commonware_p2p::{
-        Address, AddressableManager as _, Blocker, Manager as _, Provider, TrackedPeers,
+        Address, AddressableManager as _, Blocker, Manager as _, Provider, Receiver as _,
+        Recipients, Sender as _, TrackedPeers,
         authenticated::lookup,
         simulated::{Link, Network, Oracle, Receiver, Sender},
         utils::mocks::NoopBlocker,
@@ -279,7 +300,7 @@ mod tests {
     use commonware_stream::{
         Entry as _, SakeCupsSuite,
         cups::{self, Cups},
-        sake::{self, Sake},
+        sake::{self, Identity, Sake},
     };
     use commonware_utils::{
         NZDuration, NZU32, NZUsize,
@@ -2235,6 +2256,63 @@ mod tests {
                 _ = cons_out1.recv() => panic!("unexpected event"),
                 _ = context.sleep(Duration::from_millis(100)) => {},
             };
+        });
+    }
+
+    /// A malformed request or response blocks its sender even with no fetch in progress.
+    #[test_traced]
+    fn test_undecodable_message_blocks_sender() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // Only peer 0 runs the resolver.
+            let (mut oracle, mut schemes, peers, mut connections) =
+                setup_network_and_peers(&context, &[0, 1, 2, 3, 4]).await;
+            for peer in 1..peers.len() {
+                add_link(&mut oracle, LINK.clone(), &peers, 0, peer).await;
+            }
+            let key = Key(1);
+            let value = Bytes::from_static(b"value");
+            let mut producer = Producer::default();
+            producer.insert(key.clone(), value.clone());
+            let _mailbox = setup_and_spawn_actor(
+                &context,
+                oracle.manager(),
+                oracle.control(peers[0].clone()),
+                schemes.remove(0),
+                connections.remove(0),
+                dummy_consumer(),
+                producer,
+            );
+
+            // Three peers send a truncated request, a truncated response and an unknown tag.
+            let id = 7;
+            let request = Message {
+                id,
+                payload: Payload::Request(key),
+            }
+            .encode();
+            let response = Message::<Key> {
+                id,
+                payload: Payload::Response(value),
+            }
+            .encode();
+            let recipient = Recipients::One(peers[0].clone());
+            for (peer, bytes) in [
+                (1, request.slice(..request.len() - 1)),
+                (2, response.slice(..response.len() - 1)),
+                (3, Bytes::from_static(&[u8::MAX; REQUEST_OVERHEAD])),
+            ] {
+                let (mut sender, _) = connections.remove(0);
+                sender.send(recipient.clone(), bytes, false);
+                wait_for_blocked(&context, &oracle, &peers[0], &peers[peer]).await;
+            }
+
+            // The remaining peer can still fetch the same value.
+            let (mut sender, mut receiver) = connections.remove(0);
+            sender.send(recipient, request, false);
+            let (from, bytes) = receiver.recv().await.unwrap();
+            assert_eq!(from, peers[0]);
+            assert_eq!(bytes.as_ref(), response.as_ref());
+            assert_eq!(oracle.blocked().await.unwrap().len(), 3);
         });
     }
 
@@ -5083,14 +5161,11 @@ mod tests {
     {
         let context = context.child(label);
         let public_key = signer.public_key();
-        let upgrader = Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                signer.public_key(),
-                Duration::from_secs(5),
-                Duration::from_secs(10),
-            )
-            .with(signer, sake::X25519),
-        );
+        let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+            Identity::new(signer.public_key()).with(signer, sake::X25519),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        ));
         let legacy: Legacy = upgrader.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
         let (mut network, mut oracle) = lookup::Network::new(
             context.child("network"),

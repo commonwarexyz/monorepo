@@ -356,6 +356,23 @@ mod tests {
     }
 
     #[test]
+    fn signed_word_conversion_is_exact() {
+        // Use the wider conversion as a reference at both signed limits.
+        let check = |x: i32| assert_eq!(FLR::from_i32(x).0, FLR::from_i64(i64::from(x)).0);
+        check(i32::MIN);
+        check(i32::MAX);
+
+        // Check both signs where a power of two changes the exponent.
+        for i in 0..31 {
+            let x = 1 << i;
+            for value in [x - 1, x, x + 1] {
+                check(value);
+                check(-value);
+            }
+        }
+    }
+
+    #[test]
     fn test_spec() {
         let mut sh = SHAKE256::new();
         sh.inject(&FLR::ZERO.encode());

@@ -378,7 +378,7 @@ mod tests {
     use commonware_cryptography::{Hasher as _, Sha256, Signer as _, ed25519, sha256};
     use commonware_macros::select;
     use commonware_p2p::{
-        Provider, TrackedPeers,
+        Manager as _, Provider, TrackedPeers,
         simulated::{Link, Network, Oracle},
         utils::mocks::NoopBlocker,
     };
@@ -1996,6 +1996,8 @@ mod tests {
             let bad = peers[0].clone();
             let good = peers[1].clone();
             let client = peers[2].clone();
+
+            // Only the invalid peer can answer the first fetch.
             let (network, oracle) = Network::new_with_peers(
                 test_context.child("network"),
                 commonware_p2p::simulated::Config {
@@ -2004,7 +2006,7 @@ mod tests {
                     disconnect_on_block: true,
                     tracked_peer_sets: NZUsize!(1),
                 },
-                peers,
+                [bad.clone(), client.clone()],
             )
             .await;
             network.start();
@@ -2037,7 +2039,7 @@ mod tests {
                 }
             };
 
-            let manager = oracle.manager();
+            let mut manager = oracle.manager();
             let mut handles = Vec::new();
             for (label, peer, database) in [
                 ("actor_0", bad.clone(), bad_db),
@@ -2067,7 +2069,8 @@ mod tests {
                 handles.push(actor.start(net));
             }
 
-            let control = oracle.control(client.clone());
+            let mut control = oracle.control(client.clone());
+            let mut blocked = control.blocked();
             let net = control
                 .register(0, Quota::per_second(NZU32!(1_000)))
                 .await
@@ -2075,7 +2078,7 @@ mod tests {
             let (actor, mailbox) = Actor::<_, _, _, _, mmr::Family, TestDb>::new(
                 test_context.child("actor_2"),
                 Config {
-                    peer_provider: manager,
+                    peer_provider: manager.clone(),
                     blocker: control,
                     database: None,
                     operation_codec_config: (),
@@ -2091,19 +2094,27 @@ mod tests {
             let metrics = actor.metrics.clone();
             handles.push(actor.start(net));
 
+            // Admit the good peer only after the client rejects the bad proof.
+            let admit_good = async {
+                while blocked.recv().await.unwrap().position(&bad).is_none() {}
+                assert_eq!(manager.track(1, Set::from_iter_dedup(peers)), Feedback::Ok);
+            };
+            let sync = sync::sync(sync::Config {
+                context: test_context.child("destination"),
+                source: mailbox,
+                target: target.clone(),
+                max_outstanding_requests: NZUsize!(1),
+                fetch_batch_size: NZU64!(16),
+                apply_batch_size: NZU64!(16),
+                db_config: db_config("f7-destination"),
+                update_rx: None,
+                finish_rx: None,
+                reached_target_tx: None,
+            });
+
+            // A retry must reuse the pending request before its original timeout.
             let synced: TestDb = select! {
-                result = sync::sync(sync::Config {
-                    context: test_context.child("destination"),
-                    source: mailbox,
-                    target: target.clone(),
-                    max_outstanding_requests: NZUsize!(1),
-                    fetch_batch_size: NZU64!(16),
-                    apply_batch_size: NZU64!(16),
-                    db_config: db_config("f7-destination"),
-                    update_rx: None,
-                    finish_rx: None,
-                    reached_target_tx: None,
-                }) => result.unwrap(),
+                (result, ()) = future::join(sync, admit_good) => result.unwrap(),
                 _ = context.sleep(Duration::from_secs(1)) => {
                     panic!("sync waited for the rejected peer's full request timeout");
                 },

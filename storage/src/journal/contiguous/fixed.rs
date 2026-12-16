@@ -43,7 +43,7 @@
 //!   tail fills, it is sealed and an fsync of it begins. `Writable` tracks that in-flight sync,
 //!   and its tail writer tracks any started sync of the new tail.
 //!
-//! - `Checkpoint` owns the durable recovery hints (mid-blob pruning boundary, recovery
+//! - `Checkpoint` owns the durable recovery hints (mid-blob origin of the oldest blob, recovery
 //!   watermark, staged clear target) consulted before trusting blob state on startup.
 //!
 //! # Open Blobs
@@ -56,8 +56,9 @@
 //! Blobs are stored in the legacy partition (`cfg.partition`) if it already contains data;
 //! otherwise they are stored in `{cfg.partition}-blobs`.
 //!
-//! The checkpoint (the durable recovery record: pruning boundary, recovery watermark, and any
-//! in-progress clear intent) is stored in `{cfg.partition}-metadata`.
+//! The checkpoint (the durable recovery record: mid-blob origin, recovery watermark, and any
+//! in-progress clear intent) is stored in `{cfg.partition}-metadata`. It does not record the
+//! pruning boundary, so a prune within a blob moves the boundary without persisting it.
 //!
 //! # Recovery
 //!
@@ -88,8 +89,8 @@
 //! The recovered size is the logical end of this contiguous prefix. If the persisted watermark
 //! exceeds the recovered size, an unbounded open returns a corruption error. A bounded open
 //! (`init_at_most`) compares the watermark clamped to its cap, since blobs at or above the cap
-//! are discarded, and publication persists the retained end as the watermark. Both the pruning
-//! boundary and watermark are persisted before `init` returns.
+//! are discarded, and publication persists the retained end as the watermark. Both the recovered
+//! origin and watermark are persisted before `init` returns.
 //!
 //! The recovery watermark is therefore an external recovery checkpoint, not a complete record of
 //! every item that may have become durable through `commit` or storage behavior.
@@ -121,8 +122,9 @@
 //!
 //! # Pruning
 //!
-//! The `prune` method allows the `Journal` to prune blobs consisting entirely of items prior to a
-//! given point in history.
+//! The `prune` method removes blobs consisting entirely of items prior to a given point in history
+//! and makes every earlier item unreadable. Earlier items in a retained blob stay in storage but
+//! read as pruned until the journal is reopened.
 //!
 //! # Clearing / reset
 //!
@@ -160,7 +162,7 @@ use commonware_runtime::{
     Blob as RBlob, Buf, Handle, IoBuf, ReadOptions,
     buffer::paged::{CacheRef, Recovery as PagedRecovery, Sealed},
 };
-use commonware_utils::{Cached, futures::try_join_all};
+use commonware_utils::{Cached, Widen, futures::try_join_all};
 use futures::{FutureExt as _, Stream};
 use std::{
     borrow::Borrow,
@@ -187,12 +189,12 @@ pub struct PreparedAppend<A> {
 
 /// Return the first retained logical position in `blob`.
 #[inline]
-fn first_in_blob(pruning_boundary: u64, blob: u64, items_per_blob: u64) -> Result<u64, Error> {
+fn first_in_blob(retained_start: u64, blob: u64, items_per_blob: u64) -> Result<u64, Error> {
     let start = super::blob_first_position(blob, items_per_blob)?;
-    Ok(pruning_boundary.max(start))
+    Ok(retained_start.max(start))
 }
 
-/// Build a replay batch stream over the retained blob range.
+/// Build a replay batch stream over the retained blob range, rejecting a start below `boundary`.
 ///
 /// The stream is split into one state per blob so replay can start at a mid-blob pruning boundary,
 /// stop at the journal's logical end, and avoid reading across blob files. Each state reads no
@@ -200,20 +202,21 @@ fn first_in_blob(pruning_boundary: u64, blob: u64, items_per_blob: u64) -> Resul
 /// byte budget for each blob replay, not an item count.
 fn replay_stream<'a, B: RBlob, A: CodecFixedShared>(
     blobs: &Blobs<'a, B>,
-    bounds: Range<u64>,
+    retained: Range<u64>,
+    boundary: u64,
     items_per_blob: NonZeroU64,
     range: Range<u64>,
     buffer: NonZeroUsize,
     read_options: ReadOptions,
 ) -> Result<impl Stream<Item = Result<Batch<A>, Error>> + Send + use<'a, B, A>, Error> {
-    if range.start > range.end || range.end > bounds.end {
+    if range.start > range.end || range.end > retained.end {
         return Err(Error::ItemOutOfRange(if range.start > range.end {
             range.start
         } else {
             range.end
         }));
     }
-    if range.start < bounds.start {
+    if range.start < boundary {
         return Err(Error::ItemPruned(range.start));
     }
 
@@ -226,9 +229,9 @@ fn replay_stream<'a, B: RBlob, A: CodecFixedShared>(
         let items_per_batch = (buffer.get() / A::SIZE).max(1);
 
         for blob in start_blob..=end_blob {
-            // The oldest retained blob may begin after its natural blob boundary when pruning
-            // kept only a suffix.
-            let blob_first = first_in_blob(bounds.start, blob, items_per_blob)?;
+            // The oldest retained blob may begin after its natural blob boundary when the
+            // journal was initialized at, or cleared to, a mid-blob size.
+            let blob_first = first_in_blob(retained.start, blob, items_per_blob)?;
             let first_pos = if blob == start_blob {
                 start_pos
             } else {
@@ -393,8 +396,14 @@ pub(super) struct Inner<E: Context, A> {
     /// The durable recovery checkpoint.
     checkpoint: Checkpoint<E>,
 
-    /// The readable positions; `bounds.end` is the next append position.
-    bounds: Range<u64>,
+    /// The retained positions, from the first item still stored. `retained.end` is the next append
+    /// position.
+    retained: Range<u64>,
+
+    /// The first readable position, at least `retained.start`. A prune raises it to the requested
+    /// position even when blob alignment retains earlier items, so reads below it fail as pruned.
+    /// Reopening starts it at `retained.start`.
+    boundary: u64,
 
     /// The maximum number of items per blob.
     items_per_blob: NonZeroU64,
@@ -981,7 +990,7 @@ impl<E: Context, A: CodecFixedShared> Recovery<E, A> {
                 .await?;
         }
         let metrics = Metrics::new(self.context);
-        metrics.update(size, self.bounds.start, items_per_blob);
+        metrics.update(size, self.bounds.start, self.bounds.start, items_per_blob);
         Ok(Inner::from_blobs(
             blobs,
             self.checkpoint,
@@ -1014,7 +1023,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
     fn from_blobs(
         blobs: Writable<E>,
         checkpoint: Checkpoint<E>,
-        bounds: Range<u64>,
+        retained: Range<u64>,
         items_per_blob: NonZeroU64,
         metrics: Metrics<E>,
     ) -> Self {
@@ -1026,7 +1035,8 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
                     .expect("recovery watermark must exist after init"),
             ),
             checkpoint,
-            bounds,
+            boundary: retained.start,
+            retained,
             items_per_blob,
             metrics: Arc::new(metrics),
             _phantom: PhantomData,
@@ -1234,7 +1244,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         let (blobs, handle) = self.blobs.start_sync().await?;
         self.blobs = blobs;
         let completion: SyncCompletion = handle.boxed().shared();
-        self.barrier.record(self.bounds.end, completion.clone());
+        self.barrier.record(self.retained.end, completion.clone());
         Ok((self, Handle::from_future(completion)))
     }
 
@@ -1270,7 +1280,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
     pub(crate) async fn commit(mut self: Box<Self>) -> Result<Box<Self>, Error> {
         let _timer = self.metrics.commit_timer();
         self.metrics.commit_calls.inc();
-        let size = self.bounds.end;
+        let size = self.retained.end;
         let (blobs, handle) = self.blobs.start_sync().await?;
         self.blobs = blobs;
         handle.await?;
@@ -1284,7 +1294,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         self.metrics.sync_calls.inc();
 
         // Complete data durability before advancing the checkpoint that acknowledges it.
-        let size = self.bounds.end;
+        let size = self.retained.end;
         let (blobs, handle) = self.blobs.start_sync().await?;
         self.blobs = blobs;
         handle.await?;
@@ -1293,7 +1303,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         // Publish the durable prefix as the recovery watermark.
         self.checkpoint = self
             .checkpoint
-            .persist(self.items_per_blob.get(), self.bounds.start, size)
+            .persist(self.items_per_blob.get(), self.retained.start, size)
             .await?;
         Ok(self)
     }
@@ -1306,7 +1316,8 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         self.blobs = blobs;
         let reader = Reader {
             blobs: snapshot,
-            bounds: self.bounds.clone(),
+            retained: self.retained.clone(),
+            boundary: self.boundary,
             items_per_blob: self.items_per_blob,
             metrics: self.metrics.clone(),
             _phantom: PhantomData,
@@ -1318,7 +1329,8 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
     pub(super) fn reader(&self) -> Reader<'_, E, A> {
         Reader {
             blobs: self.blobs.reader(),
-            bounds: self.bounds.clone(),
+            retained: self.retained.clone(),
+            boundary: self.boundary,
             items_per_blob: self.items_per_blob,
             metrics: self.metrics.clone(),
             _phantom: PhantomData,
@@ -1328,14 +1340,18 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
     /// Return the total number of items in the journal, irrespective of pruning. The next value
     /// appended to the journal will be at this position.
     pub const fn size(&self) -> u64 {
-        self.bounds.end
+        self.retained.end
     }
 
     /// See [Journal::append].
     pub(crate) async fn append(mut self: Box<Self>, item: &A) -> Result<(Box<Self>, u64), Error> {
         let _timer = self.metrics.append_timer();
         self.metrics.append_calls.inc();
-        let new_size = self.bounds.end.checked_add(1).ok_or(Error::SizeOverflow)?;
+        let new_size = self
+            .retained
+            .end
+            .checked_add(1)
+            .ok_or(Error::SizeOverflow)?;
         if self.blobs.try_append_value(item).is_none() {
             return self
                 .append_many_inner(Many::Flat(std::slice::from_ref(item)))
@@ -1414,7 +1430,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
 
         // Reject the append before writing anything if it would push the size past `u64::MAX`.
         // This keeps the in-loop size arithmetic safe.
-        self.bounds
+        self.retained
             .end
             .checked_add(items_count as u64)
             .ok_or(Error::SizeOverflow)?;
@@ -1423,13 +1439,13 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         let mut written = 0;
         while written < items_count {
             let batch_count = super::batch_count_to_blob_boundary(
-                self.bounds.end,
+                self.retained.end,
                 items_count - written,
                 self.items_per_blob.get(),
             );
             let start = written * A::SIZE;
             let end = start + batch_count * A::SIZE;
-            let new_size = self.bounds.end + batch_count as u64;
+            let new_size = self.retained.end + Widen::widen(batch_count);
 
             // Buffer a batch in place when it fits. Otherwise own the writer across the flush.
             if self
@@ -1449,7 +1465,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
 
     // Advance appended bounds and rotate a full tail. Both append paths use the same ordering.
     async fn advance_tail(mut self: Box<Self>, new_size: u64) -> Result<Box<Self>, Error> {
-        self.bounds.end = new_size;
+        self.retained.end = new_size;
         if new_size.is_multiple_of(self.items_per_blob.get()) {
             self.blobs = self.blobs.seal_tail().await?;
         }
@@ -1459,16 +1475,22 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
     // Record state metrics once after a successful append, including multi-blob batches.
     fn finish_append(&self) -> u64 {
         self.metrics.update(
-            self.bounds.end,
-            self.bounds.start,
+            self.retained.end,
+            self.boundary,
+            self.retained.start,
             self.items_per_blob.get(),
         );
-        self.bounds.end - 1
+        self.retained.end - 1
     }
 
-    /// Return the location before which all items have been pruned.
+    /// Return the pruning boundary. Items before it read as pruned.
     pub const fn pruning_boundary(&self) -> u64 {
-        self.bounds.start
+        self.boundary
+    }
+
+    /// Return the position of the first item still stored, at most the pruning boundary.
+    pub(super) const fn retained_start(&self) -> u64 {
+        self.retained.start
     }
 
     /// See [Journal::prune].
@@ -1476,35 +1498,46 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         mut self: Box<Self>,
         min_item_pos: u64,
     ) -> Result<(Box<Self>, bool), Error> {
-        let Some((min_blob, new_boundary)) = self
-            .blobs
-            .prune_target(min_item_pos, self.items_per_blob.get())
-        else {
+        // The boundary is in the oldest blob. An unchanged boundary cannot release a blob.
+        let boundary = min_item_pos.clamp(self.boundary, self.retained.end);
+        if boundary == self.boundary {
             return Ok((self, false));
-        };
+        }
 
-        // Make all data durable before removing any: the prune target may be justified by an
-        // appended-but-unflushed item (e.g. a consumer's commit record), and removals are
-        // durable, so pruning without this sync could leave a recovered journal whose
-        // surviving items no longer justify its boundary. The sync also covers unsynced
-        // survivors above the boundary: removal may be interrupted, and recovery truncates at
-        // the first torn item, so an unsynced survivor could discard every synced blob
-        // behind it.
-        let (blobs, sync) = self.blobs.start_sync().await?;
-        self.blobs = blobs;
-        sync.await?;
-        self.barrier.mark_durable(self.bounds.end);
+        // Only a whole-blob removal needs a durability barrier.
+        let target = self.blobs.prune_target(boundary, self.items_per_blob.get());
+        if let Some((min_blob, new_boundary)) = target {
+            // Make all data durable before removing any. The prune target may be justified by an
+            // appended-but-unflushed item (e.g. a consumer's commit record), and removals are
+            // durable, so pruning without this sync could leave a recovered journal whose
+            // surviving items no longer justify its boundary. The sync also covers unsynced
+            // survivors above the boundary. Removal may be interrupted, and recovery truncates at
+            // the first torn item, so an unsynced survivor could discard every synced blob behind
+            // it.
+            let (blobs, sync) = self.blobs.start_sync().await?;
+            self.blobs = blobs;
+            sync.await?;
+            self.barrier.mark_durable(self.retained.end);
 
-        self.blobs = self.blobs.prune(min_blob).await?;
-        self.bounds.start = new_boundary;
+            self.blobs = self.blobs.prune(min_blob).await?;
+            self.retained.start = new_boundary;
+        }
 
+        // Items below the prune position read as pruned, even those blob alignment retains.
+        self.boundary = boundary;
+
+        // The boundary lies in the oldest retained blob, which stores every item from the retained
+        // start up to it. Their byte length is at most that blob's size, so it cannot overflow.
+        // The pages holding only those items leave the cache.
+        let offset = (self.boundary - self.retained.start) * Self::CHUNK_SIZE_U64;
+        self.blobs.prune_below(offset);
         self.metrics.update(
-            self.bounds.end,
-            self.bounds.start,
+            self.retained.end,
+            self.boundary,
+            self.retained.start,
             self.items_per_blob.get(),
         );
-
-        Ok((self, true))
+        Ok((self, target.is_some()))
     }
 
     /// Wait for every started sync of the data and the checkpoint to complete, surfacing a
@@ -1556,7 +1589,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         new_size: u64,
     ) -> Result<Box<Self>, Error> {
         // Live reset advances the append position. Prefix selection belongs to initialization.
-        if new_size < self.bounds.end {
+        if new_size < self.retained.end {
             return Err(Error::ItemOutOfRange(new_size));
         }
 
@@ -1573,7 +1606,8 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
             .blobs
             .clear(super::position_to_blob(new_size, self.items_per_blob.get()))
             .await?;
-        self.bounds = new_size..new_size;
+        self.retained = new_size..new_size;
+        self.boundary = new_size;
         self.barrier = Barrier::new(new_size);
 
         // Complete the clear in the checkpoint.
@@ -1583,8 +1617,9 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
             .await?;
 
         self.metrics.update(
-            self.bounds.end,
-            self.bounds.start,
+            self.retained.end,
+            self.boundary,
+            self.retained.start,
             self.items_per_blob.get(),
         );
         Ok(self)
@@ -1604,7 +1639,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         if new_size == u64::MAX {
             return Err(Error::SizeOverflow);
         }
-        if new_size < self.bounds.end {
+        if new_size < self.retained.end {
             return Err(Error::ItemOutOfRange(new_size));
         }
         self.checkpoint = self.checkpoint.stage_clear(new_size).await?;
@@ -1664,9 +1699,9 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
         Ok(Self(Box::new(recovery.publish(max_size).await?)))
     }
 
-    /// Initialize a `Journal` in a fully-pruned state at `size`: existing data is cleared and the
-    /// journal behaves as if `size` items were appended then pruned. It is empty (`bounds` is
-    /// `size..size`) and the next `append` writes at position `size`. Used for state sync.
+    /// Initialize an empty `Journal` at `size`: existing data is cleared, `bounds` is
+    /// `size..size`, and the next `append` writes at position `size`. The start is durable, so a
+    /// reopened journal also starts at `size`. Used for state sync.
     ///
     /// # Crash Safety
     /// In the event of a crash during this call, upon restart recovery will ensure the journal is
@@ -1796,14 +1831,14 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
         Ok((self, position))
     }
 
-    /// Return the location before which all items have been pruned.
+    /// Return the pruning boundary. Items before it read as pruned.
     pub fn pruning_boundary(&self) -> u64 {
         self.0.pruning_boundary()
     }
 
-    /// Allow the journal to prune items older than `min_item_pos`. The journal may not prune all
-    /// such items in order to preserve blob boundaries, but the amount of such items will always be
-    /// less than the configured number of items per blob. Returns true if any items were pruned.
+    /// Prune items older than `min_item_pos`. The pruning boundary rises to `min_item_pos`, at
+    /// most [Self::size], and never falls. Blob alignment can keep fewer than one blob's worth of
+    /// pruned items in storage, but they read as pruned. Returns true if any blobs were removed.
     ///
     /// Readers holding earlier snapshots keep reading pruned blobs through their own handles;
     /// later snapshots observe [Error::ItemPruned].
@@ -1831,22 +1866,23 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
 /// A reader over a fixed journal.
 pub struct Reader<'a, E: Context, A> {
     blobs: Blobs<'a, E::Blob>,
-    bounds: Range<u64>,
+    retained: Range<u64>,
+    boundary: u64,
     items_per_blob: NonZeroU64,
     metrics: Arc<Metrics<E>>,
     _phantom: PhantomData<A>,
 }
 
 impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
-    /// Split `positions` (strictly increasing and within `bounds`) into maximal runs stored in
-    /// one blob, yielding each run's index range in `positions`, its blob, and the position
-    /// stored at the blob's first byte.
+    /// Split `positions` (strictly increasing and within the readable range) into maximal runs
+    /// stored in one blob, yielding each run's index range in `positions`, its blob, and the
+    /// position stored at the blob's first byte.
     fn blob_runs<'p, P: Borrow<u64>>(
         &self,
         positions: &'p [P],
     ) -> impl Iterator<Item = Result<(Range<usize>, u64, u64), Error>> + 'p {
         let items_per_blob = self.items_per_blob.get();
-        let pruning_boundary = self.bounds.start;
+        let retained_start = self.retained.start;
         let mut start = 0;
         core::iter::from_fn(move || {
             let first_pos = *positions.get(start)?.borrow();
@@ -1870,21 +1906,20 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
             let run = start..end;
             start = end;
             Some(
-                first_in_blob(pruning_boundary, blob, items_per_blob)
-                    .map(|first| (run, blob, first)),
+                first_in_blob(retained_start, blob, items_per_blob).map(|first| (run, blob, first)),
             )
         })
     }
 
     /// Split `positions` (strictly increasing) into runs of items stored in one immutable blob
     /// view (see [Blobs::immutable]), returning each run's index range in `positions`, the
-    /// view, and the position stored at the blob's first byte. Positions outside `bounds` are
+    /// view, and the position stored at the blob's first byte. Positions outside `bounds()` are
     /// omitted. A writable tail's view may end before its last positions, which are buffered.
     pub(super) fn immutable_runs(
         &self,
         positions: &[u64],
     ) -> Vec<(Range<usize>, Sealed<E::Blob>, u64)> {
-        let valid = super::within(positions, &self.bounds);
+        let valid = super::within(positions, &(self.boundary..self.retained.end));
         let offset = valid.start;
         self.blob_runs(&positions[valid])
             .filter_map(|run| {
@@ -1918,12 +1953,12 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         warm.run()
     }
 
-    /// Validate a position to be read: must lie within `bounds`.
+    /// Validate a position to be read. It must lie within the readable range.
     const fn validate_readable(&self, pos: u64) -> Result<(), Error> {
-        if pos >= self.bounds.end {
+        if pos >= self.retained.end {
             return Err(Error::ItemOutOfRange(pos));
         }
-        if pos < self.bounds.start {
+        if pos < self.boundary {
             return Err(Error::ItemPruned(pos));
         }
         Ok(())
@@ -1978,38 +2013,48 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
             self.validate_readable(*pos.borrow())?;
         }
 
-        // Read all positions grouped by blob. Positions are sorted, so they split into maximal
-        // runs that share one blob. Each group goes through the blob's batched read,
-        // which serves page-cache and tip-buffer hits under a single lock acquisition and reads only
-        // true misses from the blob (concurrently).
+        // Sorted positions split into maximal runs that share one blob.
         let mut result: Vec<A> = Vec::with_capacity(positions.len());
         let mut buf = vec![0u8; positions.len() * A::SIZE];
 
         // The buffer is pre-sized for every position, so each group can own a disjoint slice and
-        // all groups can read concurrently.
+        // the groups that need the batched read can run concurrently.
+        let mut hits = 0u64;
         let mut reads = Vec::new();
         let mut remaining_buf = buf.as_mut_slice();
         for run in self.blob_runs(positions) {
             let (run, blob_num, first) = run?;
             let group = &positions[run];
-            let mut blob_offsets = Vec::with_capacity(group.len());
-            Self::byte_offsets(group, first, &mut blob_offsets)?;
             let blob = self
                 .blobs
                 .get(blob_num)
                 .expect("positions in bounds map to a retained blob");
             let (group_buf, rest) = remaining_buf.split_at_mut(group.len() * A::SIZE);
             remaining_buf = rest;
+
+            // A consecutive group can be copied from resident pages in one read.
+            let start = *group[0].borrow();
+            if group.len() > 1
+                && *group[group.len() - 1].borrow() - start == (group.len() - 1) as u64
+            {
+                let offset = Inner::<E, A>::items_to_bytes(start - first)?;
+                if blob.try_read_sync_into(group_buf, offset) {
+                    hits += group.len() as u64;
+                    continue;
+                }
+            }
             reads.push(async move {
+                let mut blob_offsets = Vec::with_capacity(group.len());
+                Self::byte_offsets(group, first, &mut blob_offsets)?;
                 blob.read_many_into(group_buf, &blob_offsets, Inner::<E, A>::CHUNK_SIZE)
                     .await
             });
         }
-        let hits: u64 = try_join_all(reads)
+        hits += try_join_all(reads)
             .await?
             .into_iter()
             .map(|group_hits| group_hits as u64)
-            .sum();
+            .sum::<u64>();
 
         let bytes = Bytes::from(buf);
         let mut items = Viewing::new(&bytes);
@@ -2030,7 +2075,7 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         self.validate_readable(pos)?;
         let items_per_blob = self.items_per_blob.get();
         let blob = super::position_to_blob(pos, items_per_blob);
-        let pos_in_blob = pos - first_in_blob(self.bounds.start, blob, items_per_blob)?;
+        let pos_in_blob = pos - first_in_blob(self.retained.start, blob, items_per_blob)?;
         let offset = Inner::<E, A>::items_to_bytes(pos_in_blob)?;
         let blob = self
             .blobs
@@ -2071,7 +2116,7 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         // Sorted positions put pruned ones in a prefix and out-of-range ones in a suffix, so
         // validation trims the batch instead of poisoning a blob group that also holds valid
         // positions.
-        let valid = super::within(positions, &self.bounds);
+        let valid = super::within(positions, &(self.boundary..self.retained.end));
         let start = valid.start;
         let valid = &positions[valid];
         if valid.is_empty() {
@@ -2145,7 +2190,7 @@ impl<'a, E: Context, A: CodecFixedShared> super::Contiguous for Reader<'a, E, A>
     }
 
     fn bounds(&self) -> Range<u64> {
-        self.bounds.clone()
+        self.boundary..self.retained.end
     }
 
     async fn read(&self, pos: u64) -> Result<A, Error> {
@@ -2189,7 +2234,8 @@ impl<'a, E: Context, A: CodecFixedShared> super::Contiguous for Reader<'a, E, A>
     ) -> Result<impl Stream<Item = Result<Batch<A>, Error>> + Send, Error> {
         replay_stream(
             &self.blobs,
-            self.bounds.clone(),
+            self.retained.clone(),
+            self.boundary,
             self.items_per_blob,
             range,
             buffer,
@@ -2202,7 +2248,7 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Journal<E, A> {
     type Item = A;
 
     fn bounds(&self) -> Range<u64> {
-        self.0.bounds.clone()
+        self.0.boundary..self.0.retained.end
     }
 
     async fn read(&self, pos: u64) -> Result<A, Error> {
@@ -2234,7 +2280,8 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Journal<E, A> {
         let blobs = self.0.blobs.reader();
         replay_stream(
             &blobs,
-            self.0.bounds.clone(),
+            self.0.retained.clone(),
+            self.0.boundary,
             self.0.items_per_blob,
             range,
             buffer,
@@ -2260,7 +2307,7 @@ impl<E: Context, A: CodecFixedShared> Mutable for Journal<E, A> {
         self.0
             .blobs
             .prune_target(min_position, self.0.items_per_blob.get())
-            .map_or(self.0.bounds.start, |(_, start)| start)
+            .map_or(self.0.retained.start, |(_, start)| start)
     }
 
     async fn start_sync(self) -> Result<(Self, Handle<()>), Error> {
@@ -3105,7 +3152,7 @@ mod tests {
                             }
                             _ = journal.sync().await.unwrap();
                             let rate = commonware_utils::Probability::new(numerator, 10).unwrap();
-                            *context.storage_fault_config().write() = deterministic::FaultConfig {
+                            context.storage().set_config(deterministic::FaultConfig {
                                 sync_rate: (kind == 0).then_some(rate),
                                 remove_rate: (kind == 1).then_some(rate),
                                 resize_rate: (kind == 2).then_some(deterministic::ResizeConfig {
@@ -3113,7 +3160,7 @@ mod tests {
                                     partial_rate: rate,
                                 }),
                                 ..Default::default()
-                            };
+                            });
 
                             // The failed initializer is consumed. Inspect only freshly opened
                             // storage.
@@ -3122,8 +3169,9 @@ mod tests {
                                 .is_ok()
                         });
                     deterministic::Runner::from(checkpoint).start(|context| async move {
-                        *context.storage_fault_config().write() =
-                            deterministic::FaultConfig::default();
+                        context
+                            .storage()
+                            .set_config(deterministic::FaultConfig::default());
                         let cfg = test_cfg(NZU64!(5));
                         if succeeded {
                             let journal =
@@ -3322,7 +3370,7 @@ mod tests {
             drop(journal);
             let journal = make(pending.clone()).await.unwrap();
             assert_eq!(journal.recovery_watermark(), 4);
-            assert_eq!(journal.bounds, 0..4);
+            assert_eq!(journal.retained, 0..4);
             journal.destroy().await.unwrap();
         });
     }
@@ -3416,7 +3464,7 @@ mod tests {
             drop(journal);
             let journal = make(pending.clone()).await.unwrap();
             assert_eq!(journal.recovery_watermark(), 2);
-            assert_eq!(journal.bounds, 0..2);
+            assert_eq!(journal.retained, 0..2);
             journal.destroy().await.unwrap();
         });
     }
@@ -3455,7 +3503,7 @@ mod tests {
             // The failed advance never compromised the data: a reopen recovers it all and a
             // fresh sync succeeds.
             let journal = Box::new(make(faults).await.unwrap());
-            assert_eq!(journal.bounds, 0..4);
+            assert_eq!(journal.retained, 0..4);
             let journal = journal.sync().await.unwrap();
             assert_eq!(journal.recovery_watermark(), 4);
             journal.destroy().await.unwrap();
@@ -3643,7 +3691,7 @@ mod tests {
 
             let journal = make(faults).await.unwrap();
             assert_eq!(journal.recovery_watermark(), 4);
-            assert_eq!(journal.bounds, 0..4);
+            assert_eq!(journal.retained, 0..4);
             journal.destroy().await.unwrap();
         });
     }
@@ -3700,14 +3748,14 @@ mod tests {
             (journal, _) = journal.append(&0).await.unwrap();
 
             // The flush inside start_sync fails.
-            *context.storage_fault_config().write() = deterministic::FaultConfig {
+            context.storage().set_config(deterministic::FaultConfig {
                 write_rate: Some(deterministic::WriteConfig {
                     failure_rate: probability!(1.0),
                     retention_rate: probability!(0.0),
                     mode: deterministic::PartialWriteMode::Prefix,
                 }),
                 ..Default::default()
-            };
+            });
             assert!(matches!(journal.start_sync().await, Err(Error::Runtime(_))));
         });
     }
@@ -3744,10 +3792,10 @@ mod tests {
                     .unwrap(),
             );
             let fail_syncs = |rate| {
-                *context.storage_fault_config().write() = deterministic::FaultConfig {
+                context.storage().set_config(deterministic::FaultConfig {
                     sync_rate: Some(rate),
                     ..Default::default()
-                };
+                });
             };
 
             // Fail a sync without observing it: either the tail's started sync, whose handle is
@@ -3808,13 +3856,15 @@ mod tests {
             (journal, _) = journal.append(&0).await.unwrap();
             journal = journal.sync().await.unwrap();
             (journal, _) = journal.append_many(Many::Flat(&[1, 2, 3])).await.unwrap();
-            *context.storage_fault_config().write() = deterministic::FaultConfig {
+            context.storage().set_config(deterministic::FaultConfig {
                 sync_rate: Some(probability!(1.0)),
                 ..Default::default()
-            };
+            });
             let (journal, handle) = journal.start_sync().await.unwrap();
             drop(handle);
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
 
             // The flush must observe the failed sync before reusing a checksum slot that still
             // protects the durable prefix.
@@ -3986,7 +4036,7 @@ mod tests {
             // Sync the journal
             journal = journal.sync().await.expect("failed to sync journal");
 
-            // Pruning to 1 should be a no-op because there's no blob with only older items.
+            // Pruning to 1 hides the first item but keeps its blob.
             (journal, _) = journal.prune(1).await.expect("failed to prune journal 1");
 
             // Pruning to 2 should allow the first blob to be pruned.
@@ -4913,7 +4963,7 @@ mod tests {
         });
     }
 
-    /// `prune_target` predicts where each prune leaves the start, across blob boundaries.
+    /// `prune_target` predicts the retained start across blob boundaries.
     #[test_traced]
     fn test_fixed_journal_prune_target() {
         let executor = deterministic::Runner::default();
@@ -5075,11 +5125,11 @@ mod tests {
 
                 // Fail a sample of syncs and removals so destroy stops at varying depths, from the
                 // staged clear through the checkpoint's own blobs.
-                context.storage_fault_config().write().sync_rate = Some(probability!(0.3));
-                context.storage_fault_config().write().remove_rate = Some(probability!(0.1));
+                context.storage().set_sync_rate(Some(probability!(0.3)));
+                context.storage().set_remove_rate(Some(probability!(0.1)));
                 let result = journal.destroy().await;
-                context.storage_fault_config().write().sync_rate = None;
-                context.storage_fault_config().write().remove_rate = None;
+                context.storage().set_sync_rate(None);
+                context.storage().set_remove_rate(None);
                 if result.is_ok() {
                     return 0;
                 }
@@ -6016,7 +6066,7 @@ mod tests {
             drop(journal);
 
             // Keep unsynced writes and drop unsynced resizes at the crash.
-            *context.storage_fault_config().write() = deterministic::FaultConfig {
+            context.storage().set_config(deterministic::FaultConfig {
                 write_rate: Some(deterministic::WriteConfig {
                     failure_rate: probability!(0.0),
                     retention_rate: probability!(1.0),
@@ -6027,7 +6077,7 @@ mod tests {
                     partial_rate: probability!(0.0),
                 }),
                 ..Default::default()
-            };
+            });
             let journal = Journal::<_, Digest>::init_at_most(context.child("cap"), cfg(), BOUND)
                 .await
                 .unwrap();
@@ -6038,7 +6088,9 @@ mod tests {
         });
 
         deterministic::Runner::from(checkpoint).start(|context| async move {
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
             let journal = Journal::<_, Digest>::init(context.child("recover"), cfg())
                 .await
                 .unwrap();
@@ -6113,7 +6165,7 @@ mod tests {
 
                 // Keep unsynced writes and drop unsynced resizes at the crash. The default
                 // drops both.
-                *context.storage_fault_config().write() = if retained {
+                context.storage().set_config(if retained {
                     deterministic::FaultConfig {
                         write_rate: Some(deterministic::WriteConfig {
                             failure_rate: probability!(0.0),
@@ -6128,7 +6180,7 @@ mod tests {
                     }
                 } else {
                     deterministic::FaultConfig::default()
-                };
+                });
                 let journal = Journal::<_, Digest>::init(context.child("repair"), cfg)
                     .await
                     .unwrap();
@@ -6139,7 +6191,9 @@ mod tests {
             });
 
             deterministic::Runner::from(checkpoint).start(|context| async move {
-                *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+                context
+                    .storage()
+                    .set_config(deterministic::FaultConfig::default());
                 let journal = Journal::<_, Digest>::init(context.child("recover"), cfg())
                     .await
                     .unwrap();
@@ -8036,8 +8090,212 @@ mod tests {
                 (journal, _) = journal.append(&test_digest(i)).await.unwrap();
             }
             // Prune to position 5 (blob 1 start) should NOT move boundary back from 7 to 5
-            let (journal, _) = journal.prune(5).await.unwrap();
+            (journal, _) = journal.prune(5).await.unwrap();
             assert_eq!(journal.bounds().start, 7);
+
+            // Pruning within the same blob moves the boundary to the position.
+            (journal, _) = journal.prune(8).await.unwrap();
+            assert_eq!(journal.bounds().start, 8);
+            assert!(matches!(journal.read(7).await, Err(Error::ItemPruned(7))));
+            assert_eq!(journal.read(8).await.unwrap(), test_digest(1));
+
+            // Pruning below the boundary, or to it, leaves it in place.
+            for position in [0, 7, 8] {
+                let pruned;
+                (journal, pruned) = journal.prune(position).await.unwrap();
+                assert!(!pruned);
+                assert_eq!(journal.bounds().start, 8);
+                assert!(matches!(journal.read(7).await, Err(Error::ItemPruned(7))));
+                assert_eq!(journal.read(8).await.unwrap(), test_digest(1));
+            }
+
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_prune_drops_cached_pages_below_position() {
+        // Pruning makes every position below the requested one unreadable and drops the retained
+        // blob's cached pages holding only such positions, even when no blob is removed. Every
+        // read path rejects a position below the boundary whose page stays cached. A snapshot
+        // taken before the prune keeps the removed blobs' pages and still reads every position.
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = Config {
+                partition: "prune-evicts".into(),
+                items_per_blob: NZU64!(5),
+                page_cache: CacheRef::new(PAGE_SIZE, NZUsize!(64)),
+                write_buffer: NZUsize!(2048),
+                replay_buffer: NZUsize!(2048),
+            };
+            let mut journal = Journal::<_, Digest>::init(context.child("j"), cfg)
+                .await
+                .unwrap();
+            for i in 0..17u64 {
+                (journal, _) = journal.append(&test_digest(i)).await.unwrap();
+            }
+            journal = journal.sync().await.unwrap();
+
+            // Warm the cache through a snapshot that outlives the prune.
+            let snapshot;
+            (journal, snapshot) = journal.snapshot().await.unwrap();
+            let positions: Vec<u64> = (0..17).collect();
+            snapshot.read_many(&positions).await.unwrap();
+            assert!(
+                positions
+                    .iter()
+                    .all(|&p| snapshot.try_read_sync(p).is_some())
+            );
+
+            // Position 12 is the third item of blob 2, so pruning to it removes blobs 0 and 1
+            // and drops the page holding only items 10 and 11, while item 12 keeps its pages.
+            // The journal rejects every position below 12 and still serves the rest.
+            let mut pruned;
+            (journal, pruned) = journal.prune(12).await.unwrap();
+            assert!(pruned);
+            assert_eq!(journal.bounds(), 12..17);
+            assert!(matches!(journal.read(11).await, Err(Error::ItemPruned(11))));
+            assert!(journal.try_read_sync(11).is_none());
+            for position in 0..10 {
+                assert_eq!(
+                    snapshot.try_read_sync(position),
+                    Some(test_digest(position))
+                );
+            }
+            for position in 10..12 {
+                assert!(snapshot.try_read_sync(position).is_none());
+            }
+            for position in 12..17 {
+                assert_eq!(
+                    snapshot.try_read_sync(position),
+                    Some(test_digest(position))
+                );
+                assert_eq!(journal.try_read_sync(position), Some(test_digest(position)));
+            }
+
+            // Pruning to 13 removes no blob. It rejects item 12 and drops the page holding only
+            // items 11 and 12.
+            (journal, pruned) = journal.prune(13).await.unwrap();
+            assert!(!pruned);
+            assert_eq!(journal.bounds(), 13..17);
+            assert!(matches!(journal.read(12).await, Err(Error::ItemPruned(12))));
+            assert!(snapshot.try_read_sync(12).is_none());
+            assert_eq!(snapshot.try_read_sync(13), Some(test_digest(13)));
+            assert_eq!(journal.try_read_sync(13), Some(test_digest(13)));
+
+            // The snapshot still reads every position, including those in the removed blobs, and
+            // the pages the prunes dropped stay out of the cache.
+            for position in 0..13 {
+                assert_eq!(
+                    snapshot.read(position).await.unwrap(),
+                    test_digest(position)
+                );
+            }
+            for position in 10..13 {
+                assert!(snapshot.try_read_sync(position).is_none());
+            }
+
+            // Pruning to 14 removes no blob and keeps the page holding item 13 cached, because
+            // item 14 starts in it. The snapshot still serves item 13 from the cache, while
+            // every read path of the journal rejects it.
+            (journal, pruned) = journal.prune(14).await.unwrap();
+            assert!(!pruned);
+            assert_eq!(journal.bounds(), 14..17);
+            assert_eq!(snapshot.try_read_sync(13), Some(test_digest(13)));
+            assert!(matches!(journal.read(13).await, Err(Error::ItemPruned(13))));
+            assert!(journal.try_read_sync(13).is_none());
+            assert!(matches!(
+                journal.read_many(&[13, 14]).await,
+                Err(Error::ItemPruned(13))
+            ));
+            assert_eq!(
+                journal.try_read_many_sync(&[13, 14]),
+                vec![None, Some(test_digest(14))]
+            );
+            assert!(matches!(
+                journal
+                    .replay(13..17, NZUsize!(2048), ReadOptions::default())
+                    .await,
+                Err(Error::ItemPruned(13))
+            ));
+
+            // Pruning to the end removes blob 2. The tail, blob 3, becomes the oldest retained
+            // blob with every item below the boundary, so its full page, holding item 15 and the
+            // start of item 16, is dropped. The snapshot still reads items 13 through 16,
+            // including those in the removed blob.
+            (journal, pruned) = journal.prune(17).await.unwrap();
+            assert!(pruned);
+            assert_eq!(journal.bounds(), 17..17);
+            assert!(matches!(journal.read(16).await, Err(Error::ItemPruned(16))));
+            assert!(journal.try_read_sync(16).is_none());
+            assert!(snapshot.try_read_sync(15).is_none());
+            assert!(snapshot.try_read_sync(16).is_none());
+            for position in 13..17 {
+                assert_eq!(
+                    snapshot.read(position).await.unwrap(),
+                    test_digest(position)
+                );
+            }
+            assert!(snapshot.try_read_sync(15).is_none());
+            assert!(snapshot.try_read_sync(16).is_none());
+
+            drop(snapshot);
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_prune_evicts_from_origin_blob_offset() {
+        // A journal opened at a mid-blob origin stores the origin's item at offset zero of its
+        // first blob, so pruning measures its byte offset from the origin. A snapshot taken before
+        // the prunes keeps the old boundary, so it reports residency independently of the live
+        // boundary.
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = Config {
+                partition: "prune-evicts-origin".into(),
+                items_per_blob: NZU64!(5),
+                page_cache: CacheRef::new(PAGE_SIZE, NZUsize!(64)),
+                write_buffer: NZUsize!(2048),
+                replay_buffer: NZUsize!(2048),
+            };
+            let mut journal = Journal::<_, Digest>::init_at_size(context.child("j"), cfg, 7)
+                .await
+                .unwrap();
+            for i in 7..10u64 {
+                (journal, _) = journal.append(&test_digest(i)).await.unwrap();
+            }
+            journal = journal.sync().await.unwrap();
+            let snapshot;
+            (journal, snapshot) = journal.snapshot().await.unwrap();
+            let positions: Vec<u64> = (7..10).collect();
+            snapshot.read_many(&positions).await.unwrap();
+            assert!(
+                positions
+                    .iter()
+                    .all(|&p| snapshot.try_read_sync(p).is_some())
+            );
+
+            // Item 7 occupies bytes 0..32 of blob 1 and item 8 bytes 32..64. Pruning to 8 prunes
+            // the blob below byte 32 and drops no 44-byte page, so every item stays cached.
+            let mut pruned;
+            (journal, pruned) = journal.prune(8).await.unwrap();
+            assert!(!pruned);
+            assert_eq!(journal.bounds(), 8..10);
+            assert!(matches!(journal.read(7).await, Err(Error::ItemPruned(7))));
+            assert_eq!(snapshot.try_read_sync(7), Some(test_digest(7)));
+            assert_eq!(journal.try_read_sync(8), Some(test_digest(8)));
+
+            // Pruning to 9 prunes the blob below byte 64, dropping the first page. Items 7 and 8
+            // lose bytes while item 9, at 64..96, keeps its page and the retained tip.
+            (journal, pruned) = journal.prune(9).await.unwrap();
+            assert!(!pruned);
+            assert!(snapshot.try_read_sync(7).is_none());
+            assert!(snapshot.try_read_sync(8).is_none());
+            assert_eq!(snapshot.try_read_sync(9), Some(test_digest(9)));
+            assert_eq!(journal.try_read_sync(9), Some(test_digest(9)));
+
+            drop(snapshot);
             journal.destroy().await.unwrap();
         });
     }
@@ -8962,6 +9220,32 @@ mod tests {
                 assert!(buffer.contains(expected), "{expected}\n{buffer}");
             }
 
+            // A prune inside the oldest retained blob removes no blob. It moves the pruning
+            // boundary, while the retained count still runs from the retained start and grows with
+            // later appends.
+            let (journal, pruned) = journal.prune(3).await.unwrap();
+            assert!(!pruned);
+            let after_prune = context.encode();
+            let (journal, _) = journal.append(&test_digest(6)).await.unwrap();
+            let after_append = context.encode();
+
+            // Pruning to the end removes every blob before the tail, and the tail keeps item 6.
+            let (journal, pruned) = journal.prune(7).await.unwrap();
+            assert!(pruned);
+            let after_tail_prune = context.encode();
+            for (buffer, expected) in [
+                (&after_prune, "fixed_metrics_pruning_boundary 3"),
+                (&after_prune, "fixed_metrics_retained 4"),
+                (&after_append, "fixed_metrics_pruning_boundary 3"),
+                (&after_append, "fixed_metrics_retained 5"),
+                (&after_append, "fixed_metrics_tail_items 1"),
+                (&after_tail_prune, "fixed_metrics_pruning_boundary 7"),
+                (&after_tail_prune, "fixed_metrics_retained 1"),
+                (&after_tail_prune, "fixed_metrics_tail_items 1"),
+            ] {
+                assert!(buffer.contains(expected), "{expected}\n{buffer}");
+            }
+
             journal.destroy().await.unwrap();
         });
     }
@@ -9036,7 +9320,7 @@ mod tests {
 
             let fresh;
             (journal, fresh) = journal.snapshot().await.unwrap();
-            assert_eq!(fresh.bounds(), 10..17);
+            assert_eq!(fresh.bounds(), 12..17);
             assert!(matches!(fresh.read(3).await, Err(Error::ItemPruned(3))));
 
             drop(snapshot);
@@ -9260,6 +9544,83 @@ mod tests {
             assert_eq!(
                 counter(&after, "second_cache_hits") - counter(&before, "second_cache_hits"),
                 positions.len() as u64
+            );
+            for (i, &pos) in positions.iter().enumerate() {
+                assert_eq!(batch[i], test_digest(pos), "position {pos}");
+            }
+            drop(reader);
+
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_read_many_consecutive_group_hit_accounting() {
+        // A consecutive group is first tried as one cached read. Check its hit and miss counts
+        // when every page is cached, and when only its first pages are, which makes the batched
+        // fallback overwrite the cached prefix that the first attempt already copied.
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let mut cfg = test_cfg(NZU64!(8));
+            cfg.page_cache = CacheRef::new(PAGE_SIZE, NZUsize!(32));
+            let mut journal = Journal::<_, Digest>::init(context.child("first"), cfg.clone())
+                .await
+                .unwrap();
+            for i in 0..16u64 {
+                (journal, _) = journal.append(&test_digest(i)).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+            drop(journal);
+
+            // Reopen with a fresh page cache so every full page is cold. Positions 1..=4 cover
+            // bytes 32..160 of the first blob, which is pages 0 through 3 and none of the blob's
+            // trailing bytes that a sealed blob keeps in memory.
+            cfg.page_cache = CacheRef::new(PAGE_SIZE, NZUsize!(32));
+            let mut journal = Journal::<_, Digest>::init(context.child("second"), cfg)
+                .await
+                .unwrap();
+            let reader;
+            (journal, reader) = journal.snapshot().await.unwrap();
+            let positions = [1, 2, 3, 4];
+
+            // Cache only pages 0 and 1, so position 1 is cached and the rest still need page 2
+            // or 3. `try_read_sync` probes do not populate the cache.
+            assert_eq!(reader.read(1).await.unwrap(), test_digest(1));
+            let cached: Vec<u64> = positions
+                .into_iter()
+                .filter(|&pos| reader.try_read_sync(pos).is_some())
+                .collect();
+            assert_eq!(cached, [1]);
+
+            // The one-read attempt misses on page 2, so the group falls back to the batched read,
+            // which counts only position 1 as a hit.
+            let before = context.encode();
+            let batch = reader.read_many(&positions).await.unwrap();
+            let after = context.encode();
+            assert_eq!(
+                counter(&after, "second_cache_hits") - counter(&before, "second_cache_hits"),
+                1
+            );
+            assert_eq!(
+                counter(&after, "second_cache_misses") - counter(&before, "second_cache_misses"),
+                3
+            );
+            for (i, &pos) in positions.iter().enumerate() {
+                assert_eq!(batch[i], test_digest(pos), "position {pos}");
+            }
+
+            // The fallback cached the pages it faulted, so the whole group is now served by the
+            // one-read path and counts every position as a hit.
+            let before = context.encode();
+            let batch = reader.read_many(&positions).await.unwrap();
+            let after = context.encode();
+            assert_eq!(
+                counter(&after, "second_cache_hits") - counter(&before, "second_cache_hits"),
+                positions.len() as u64
+            );
+            assert_eq!(
+                counter(&after, "second_cache_misses"),
+                counter(&before, "second_cache_misses")
             );
             for (i, &pos) in positions.iter().enumerate() {
                 assert_eq!(batch[i], test_digest(pos), "position {pos}");

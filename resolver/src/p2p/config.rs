@@ -18,8 +18,8 @@ pub struct Config<
     /// Peer selection for outbound fetches is documented in the [`p2p`](crate::p2p) module.
     pub peer_provider: D,
 
-    /// Blocks peers that send invalid responses and reports which peers are
-    /// currently blocked.
+    /// Blocks peers that send undecodable messages or invalid response data
+    /// and reports which peers are currently blocked.
     pub blocker: B,
 
     /// The consumer that gets notified when data is available

@@ -3,11 +3,12 @@ use super::{
     sample::Sample,
 };
 use commonware_actor::mailbox::Receiver as ActorReceiver;
+use commonware_codec::Read;
 use commonware_consensus::{
     simplex::{marshal::core::Variant, scheme::CertificateVerifier},
     types::Epoch,
 };
-use commonware_cryptography::certificate::{Provider, Roster};
+use commonware_cryptography::certificate::{Provider, Roster, ScopeCfg};
 use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell};
@@ -72,7 +73,8 @@ where
 impl<E, S, D, V, T, N, B> Probe<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: CertificateVerifier<V::Commitment> + Roster<Name = N>,
+    S: CertificateVerifier<V::Commitment, Certificate: Read<Cfg: ScopeCfg<Epoch>>>
+        + Roster<Name = N>,
     D: Provider<Scope = Epoch, Verifier = S>,
     V: Variant,
     T: Strategy,

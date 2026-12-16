@@ -30,7 +30,7 @@ use commonware_actor::mailbox;
 use commonware_codec::{Decode, Encode, Read};
 use commonware_cryptography::{
     Digested, Digestible,
-    certificate::{Provider, Roster, Scoped, Verifier},
+    certificate::{Provider, Roster, ScopeCfg, Scoped, Verifier},
 };
 use commonware_macros::{boxed, select_loop};
 use commonware_p2p::Recipients;
@@ -99,7 +99,10 @@ pub struct Actor<E, V, P, FC, FB, ES, T, A = Exact, N = <<P as Provider>::Verifi
 where
     E: CryptoRng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    P: Provider<Scope = Epoch, Verifier: CertificateVerifier<V::Commitment>>,
+    P: Provider<
+            Scope = Epoch,
+            Verifier: CertificateVerifier<V::Commitment, Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+        >,
     FC: Certificates<
             BlockDigest = <V::Block as Digestible>::Digest,
             Commitment = V::Commitment,
@@ -165,7 +168,10 @@ impl<E, V, P, FC, FB, ES, T, A, N> Actor<E, V, P, FC, FB, ES, T, A, N>
 where
     E: CryptoRng + Spawner + Metrics + Clock + Storage,
     V: CheckPayload<P::Verifier>,
-    P: Provider<Scope = Epoch, Verifier: CertificateVerifier<V::Commitment>>,
+    P: Provider<
+            Scope = Epoch,
+            Verifier: CertificateVerifier<V::Commitment, Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+        >,
     FC: Certificates<
             BlockDigest = <V::Block as Digestible>::Digest,
             Commitment = V::Commitment,
@@ -1719,10 +1725,12 @@ where
                 });
             }
             Key::Notarized { round } => {
-                // The payload check below reads the epoch's own verifier, so a
-                // verify-only scope counts as unavailable and the key is
+                // Standard can use a verify-only scope. Coding also needs the
+                // epoch's roster. If the required state is missing, the key is
                 // retired without crediting or blaming its source.
-                let Some(verifier) = self.provider.verifier(round.epoch()) else {
+                let Some((scoped, payload_config)) =
+                    V::payload_config(&self.provider, round.epoch())
+                else {
                     debug!(
                         ?round,
                         floor = %self.floor.processed_height(),
@@ -1731,7 +1739,7 @@ where
                     response.send_lossy(Outcome::Ignored);
                     return self;
                 };
-                let certificate_codec_config = verifier.certificate_codec_config();
+                let certificate_codec_config = scoped.certificate_codec_config();
                 let Ok(notarization) =
                     Notarization::read_cfg(&mut value, &certificate_codec_config)
                 else {
@@ -1747,12 +1755,12 @@ where
                 }
 
                 // The payload must be valid under the epoch's verifier.
-                if !V::check_payload(verifier.as_ref(), notarization.proposal.payload) {
+                if !V::check_payload(payload_config, notarization.proposal.payload) {
                     response.send_lossy(Outcome::Invalid);
                     return self;
                 }
                 delivers.push(PendingVerification::Notarized {
-                    scoped: Scoped::full(verifier),
+                    scoped,
                     notarization,
                     block: value,
                     response,

@@ -328,8 +328,8 @@ where
 }
 
 /// Certificate represents aggregated votes ([Notarization], [Nullification], [Finalization]).
-#[derive(Clone, Debug, PartialEq)]
-pub enum Certificate<S: Scheme, D: Digest> {
+#[derive(Clone, Debug)]
+pub enum Certificate<S: Verifier, D: Digest> {
     /// A recovered certificate for a notarization.
     Notarization(Notarization<S, D>),
     /// A recovered certificate for a nullification.
@@ -359,7 +359,7 @@ impl std::fmt::Display for Kind {
     }
 }
 
-impl<S: Scheme, D: Digest> Certificate<S, D> {
+impl<S: Verifier, D: Digest> Certificate<S, D> {
     /// Returns an upper bound on the encoded size of any certificate for a committee of at most
     /// `participants`.
     pub fn max_encode_size(participants: u32) -> usize {
@@ -399,7 +399,18 @@ impl<S: Scheme, D: Digest> Certificate<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Write for Certificate<S, D> {
+impl<S: Verifier, D: Digest> PartialEq for Certificate<S, D> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Notarization(a), Self::Notarization(b)) => a == b,
+            (Self::Nullification(a), Self::Nullification(b)) => a == b,
+            (Self::Finalization(a), Self::Finalization(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl<S: Verifier, D: Digest> Write for Certificate<S, D> {
     fn write(&self, writer: &mut impl BufMut) {
         match self {
             Self::Notarization(v) => {
@@ -418,7 +429,7 @@ impl<S: Scheme, D: Digest> Write for Certificate<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> EncodeSize for Certificate<S, D> {
+impl<S: Verifier, D: Digest> EncodeSize for Certificate<S, D> {
     fn encode_size(&self) -> usize {
         1 + match self {
             Self::Notarization(v) => v.encode_size(),
@@ -428,7 +439,7 @@ impl<S: Scheme, D: Digest> EncodeSize for Certificate<S, D> {
     }
 }
 
-impl<S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Certificate<S, D> {
+impl<S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Certificate<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
@@ -454,7 +465,7 @@ impl<S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Cer
     }
 }
 
-impl<S: Scheme, D: Digest> Epochable for Certificate<S, D> {
+impl<S: Verifier, D: Digest> Epochable for Certificate<S, D> {
     fn epoch(&self) -> Epoch {
         match self {
             Self::Notarization(v) => v.epoch(),
@@ -464,7 +475,7 @@ impl<S: Scheme, D: Digest> Epochable for Certificate<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Viewable for Certificate<S, D> {
+impl<S: Verifier, D: Digest> Viewable for Certificate<S, D> {
     fn view(&self) -> View {
         match self {
             Self::Notarization(v) => v.view(),
@@ -475,7 +486,7 @@ impl<S: Scheme, D: Digest> Viewable for Certificate<S, D> {
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Scheme, D: Digest> arbitrary::Arbitrary<'_> for Certificate<S, D>
+impl<S: Verifier, D: Digest> arbitrary::Arbitrary<'_> for Certificate<S, D>
 where
     S::Certificate: for<'a> arbitrary::Arbitrary<'a>,
     D: for<'a> arbitrary::Arbitrary<'a>,
@@ -2439,7 +2450,7 @@ mod tests {
             bls12381_threshold::{
                 standard as bls12381_threshold_std, vrf as bls12381_threshold_vrf,
             },
-            ed25519, fn_dsa, ml_dsa, secp256r1,
+            ed25519, faest, fn_dsa, ml_dsa, secp256r1, slh_dsa, wots_c,
         },
     };
     use commonware_codec::{Decode, DecodeExt, Encode};
@@ -2449,8 +2460,11 @@ mod tests {
         ed25519::PublicKey,
         sha256::Digest as Sha256,
     };
+    use commonware_cryptography_faest::FaestEm128f;
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
+    use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
+    use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
     use commonware_parallel::Sequential;
     use commonware_utils::{Faults, N3f1, TestRng, test_rng};
 
@@ -2575,6 +2589,9 @@ mod tests {
         notarize_encode_decode(secp256r1::fixture);
         notarize_encode_decode(ml_dsa::fixture::<MlDsa65, _>);
         notarize_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
+        notarize_encode_decode(faest::fixture::<FaestEm128f, _>);
+        notarize_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
+        notarize_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
         notarize_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         notarize_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         notarize_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2616,6 +2633,9 @@ mod tests {
         notarization_encode_decode(secp256r1::fixture);
         notarization_encode_decode(ml_dsa::fixture::<MlDsa65, _>);
         notarization_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
+        notarization_encode_decode(faest::fixture::<FaestEm128f, _>);
+        notarization_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
+        notarization_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
         notarization_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         notarization_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         notarization_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2645,6 +2665,9 @@ mod tests {
         nullify_encode_decode(secp256r1::fixture);
         nullify_encode_decode(ml_dsa::fixture::<MlDsa65, _>);
         nullify_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
+        nullify_encode_decode(faest::fixture::<FaestEm128f, _>);
+        nullify_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
+        nullify_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
         nullify_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         nullify_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         nullify_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2685,6 +2708,9 @@ mod tests {
         nullification_encode_decode(secp256r1::fixture);
         nullification_encode_decode(ml_dsa::fixture::<MlDsa65, _>);
         nullification_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
+        nullification_encode_decode(faest::fixture::<FaestEm128f, _>);
+        nullification_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
+        nullification_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
         nullification_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         nullification_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         nullification_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2715,6 +2741,9 @@ mod tests {
         finalize_encode_decode(secp256r1::fixture);
         finalize_encode_decode(ml_dsa::fixture::<MlDsa65, _>);
         finalize_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
+        finalize_encode_decode(faest::fixture::<FaestEm128f, _>);
+        finalize_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
+        finalize_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
         finalize_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         finalize_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         finalize_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2753,6 +2782,9 @@ mod tests {
         finalization_encode_decode(secp256r1::fixture);
         finalization_encode_decode(ml_dsa::fixture::<MlDsa65, _>);
         finalization_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
+        finalization_encode_decode(faest::fixture::<FaestEm128f, _>);
+        finalization_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
+        finalization_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
         finalization_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         finalization_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         finalization_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2795,6 +2827,9 @@ mod tests {
         conflicting_notarize_encode_decode(secp256r1::fixture);
         conflicting_notarize_encode_decode(ml_dsa::fixture::<MlDsa65, _>);
         conflicting_notarize_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
+        conflicting_notarize_encode_decode(faest::fixture::<FaestEm128f, _>);
+        conflicting_notarize_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
+        conflicting_notarize_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
         conflicting_notarize_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         conflicting_notarize_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         conflicting_notarize_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2837,6 +2872,9 @@ mod tests {
         conflicting_finalize_encode_decode(secp256r1::fixture);
         conflicting_finalize_encode_decode(ml_dsa::fixture::<MlDsa65, _>);
         conflicting_finalize_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
+        conflicting_finalize_encode_decode(faest::fixture::<FaestEm128f, _>);
+        conflicting_finalize_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
+        conflicting_finalize_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
         conflicting_finalize_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         conflicting_finalize_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         conflicting_finalize_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2871,6 +2909,9 @@ mod tests {
         nullify_finalize_encode_decode(secp256r1::fixture);
         nullify_finalize_encode_decode(ml_dsa::fixture::<MlDsa65, _>);
         nullify_finalize_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
+        nullify_finalize_encode_decode(faest::fixture::<FaestEm128f, _>);
+        nullify_finalize_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
+        nullify_finalize_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
         nullify_finalize_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         nullify_finalize_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         nullify_finalize_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2902,6 +2943,9 @@ mod tests {
         notarize_verify_wrong_namespace(secp256r1::fixture);
         notarize_verify_wrong_namespace(ml_dsa::fixture::<MlDsa65, _>);
         notarize_verify_wrong_namespace(fn_dsa::fixture::<FnDsa512, _>);
+        notarize_verify_wrong_namespace(faest::fixture::<FaestEm128f, _>);
+        notarize_verify_wrong_namespace(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
+        notarize_verify_wrong_namespace(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
         notarize_verify_wrong_namespace(bls12381_multisig::fixture::<MinPk, _>);
         notarize_verify_wrong_namespace(bls12381_multisig::fixture::<MinSig, _>);
         notarize_verify_wrong_namespace(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2932,6 +2976,9 @@ mod tests {
         notarize_verify_wrong_scheme(secp256r1::fixture);
         notarize_verify_wrong_scheme(ml_dsa::fixture::<MlDsa65, _>);
         notarize_verify_wrong_scheme(fn_dsa::fixture::<FnDsa512, _>);
+        notarize_verify_wrong_scheme(faest::fixture::<FaestEm128f, _>);
+        notarize_verify_wrong_scheme(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
+        notarize_verify_wrong_scheme(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
         notarize_verify_wrong_scheme(bls12381_multisig::fixture::<MinPk, _>);
         notarize_verify_wrong_scheme(bls12381_multisig::fixture::<MinSig, _>);
         notarize_verify_wrong_scheme(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2971,6 +3018,9 @@ mod tests {
         notarization_verify_wrong_scheme(secp256r1::fixture);
         notarization_verify_wrong_scheme(ml_dsa::fixture::<MlDsa65, _>);
         notarization_verify_wrong_scheme(fn_dsa::fixture::<FnDsa512, _>);
+        notarization_verify_wrong_scheme(faest::fixture::<FaestEm128f, _>);
+        notarization_verify_wrong_scheme(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
+        notarization_verify_wrong_scheme(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
         notarization_verify_wrong_scheme(bls12381_multisig::fixture::<MinPk, _>);
         notarization_verify_wrong_scheme(bls12381_multisig::fixture::<MinSig, _>);
         notarization_verify_wrong_scheme(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -3012,6 +3062,9 @@ mod tests {
         notarization_verify_wrong_namespace(secp256r1::fixture);
         notarization_verify_wrong_namespace(ml_dsa::fixture::<MlDsa65, _>);
         notarization_verify_wrong_namespace(fn_dsa::fixture::<FnDsa512, _>);
+        notarization_verify_wrong_namespace(faest::fixture::<FaestEm128f, _>);
+        notarization_verify_wrong_namespace(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
+        notarization_verify_wrong_namespace(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
         notarization_verify_wrong_namespace(bls12381_multisig::fixture::<MinPk, _>);
         notarization_verify_wrong_namespace(bls12381_multisig::fixture::<MinSig, _>);
         notarization_verify_wrong_namespace(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -3057,6 +3110,11 @@ mod tests {
         notarization_recover_insufficient_signatures(secp256r1::fixture);
         notarization_recover_insufficient_signatures(ml_dsa::fixture::<MlDsa65, _>);
         notarization_recover_insufficient_signatures(fn_dsa::fixture::<FnDsa512, _>);
+        notarization_recover_insufficient_signatures(faest::fixture::<FaestEm128f, _>);
+        notarization_recover_insufficient_signatures(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
+        notarization_recover_insufficient_signatures(
+            wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>,
+        );
         notarization_recover_insufficient_signatures(bls12381_multisig::fixture::<MinPk, _>);
         notarization_recover_insufficient_signatures(bls12381_multisig::fixture::<MinSig, _>);
         notarization_recover_insufficient_signatures(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -3094,6 +3152,9 @@ mod tests {
         conflicting_notarize_detection(secp256r1::fixture);
         conflicting_notarize_detection(ml_dsa::fixture::<MlDsa65, _>);
         conflicting_notarize_detection(fn_dsa::fixture::<FnDsa512, _>);
+        conflicting_notarize_detection(faest::fixture::<FaestEm128f, _>);
+        conflicting_notarize_detection(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
+        conflicting_notarize_detection(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
         conflicting_notarize_detection(bls12381_multisig::fixture::<MinPk, _>);
         conflicting_notarize_detection(bls12381_multisig::fixture::<MinSig, _>);
         conflicting_notarize_detection(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -3130,6 +3191,9 @@ mod tests {
         nullify_finalize_detection(secp256r1::fixture);
         nullify_finalize_detection(ml_dsa::fixture::<MlDsa65, _>);
         nullify_finalize_detection(fn_dsa::fixture::<FnDsa512, _>);
+        nullify_finalize_detection(faest::fixture::<FaestEm128f, _>);
+        nullify_finalize_detection(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
+        nullify_finalize_detection(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
         nullify_finalize_detection(bls12381_multisig::fixture::<MinPk, _>);
         nullify_finalize_detection(bls12381_multisig::fixture::<MinSig, _>);
         nullify_finalize_detection(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -3169,6 +3233,9 @@ mod tests {
         finalization_verify_wrong_scheme(secp256r1::fixture);
         finalization_verify_wrong_scheme(ml_dsa::fixture::<MlDsa65, _>);
         finalization_verify_wrong_scheme(fn_dsa::fixture::<FnDsa512, _>);
+        finalization_verify_wrong_scheme(faest::fixture::<FaestEm128f, _>);
+        finalization_verify_wrong_scheme(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
+        finalization_verify_wrong_scheme(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
         finalization_verify_wrong_scheme(bls12381_multisig::fixture::<MinPk, _>);
         finalization_verify_wrong_scheme(bls12381_multisig::fixture::<MinSig, _>);
         finalization_verify_wrong_scheme(bls12381_threshold_vrf::fixture::<MinPk, _>);

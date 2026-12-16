@@ -18,8 +18,18 @@
 //!
 //! [`Config`] and [`Network`] are generic over [`commonware_stream::Upgrader`], which
 //! authenticates peers and supplies their message streams. [`Network`] also requires this
-//! module's [`Upgrader`], which adds [`Records`] to sign and verify discovery address records
-//! under the keys the handshake authenticates peers with.
+//! module's [`Upgrader`]. Its [identity](HasIdentity) signs and verifies address records
+//! with the same keys used to authenticate connections.
+//!
+//! The identity selects the key. The network uses [`Config::namespace`] as the prefix below.
+//! The transport binds the stream namespace to each authenticated connection.
+//!
+//! ```text
+//!   Identity               Namespace
+//!      +-- Handshake       <prefix>_STREAM
+//!      +-- Discovery       <prefix>_TRACKER_IP for legacy records
+//!                          <prefix>_TRACKER_IP_NAMED for named records
+//! ```
 //!
 //! Each peer set registers a [`Suite`](commonware_stream::Upgrader::Suite) for every peer
 //! through [`Manager::track`](crate::Manager::track), so two peers agree on how to connect without
@@ -32,9 +42,8 @@
 //! Links work as in [lookup](crate::authenticated::lookup#keys-and-links), whose documentation
 //! draws the link and the order of dials:
 //!
-//! - A node holds every key it will use when it starts, and may hold several keys of one entry.
-//!   A key serves every entry of its key type and KEM. A set may give a peer a new key under the
-//!   same scheme byte. A node starts using a key when a tracked set names it, without a restart.
+//! - A node can start with several keys for one entry. A later set can select a different
+//!   key under the same entry without restarting the node.
 //! - A link is identified by its pair of suites: the own suite the local node authenticates
 //!   under and the suite of the peer.
 //! - A node dials a peer under its candidate pairs in order. The preferred pair is the peer's
@@ -45,9 +54,9 @@
 //!   return the next dial to the preferred pair, and sets that leave them unchanged keep its
 //!   place. Each try is an ordinary dial, paced by `dial_frequency` and
 //!   `peer_connection_cooldown`.
-//! - A listener admits, before the handshake, exactly the pairs ahead of its link, or any suite
-//!   it accepts the peer under, with any key it holds, when it has no link. It refuses any other
-//!   dial before the handshake, so a refused dial never costs the link.
+//! - Before answering a dial, a listener with a link admits only pairs ahead of that link.
+//!   Without a link, it admits any accepted peer suite with any compatible key it holds.
+//!   Refusing a dial leaves the link intact.
 //! - A node that no tracked set names under the entry of a peer's suite, as a bootstrapper,
 //!   prefers no own key for that suite. With a link, it admits each such suite ahead of the
 //!   link's peer suite under any key it holds, so a validator that has not learned the newest
@@ -70,14 +79,14 @@
 //!     dial (a0, b0)  --------------------------->           the next pair, not (a1, b1) again
 //! ```
 //!
-//! A node learns that the peer is dialing from the first frame of a connection, which only
-//! carries a name and proves nothing. If that frame could hold the dial order in place, anyone
-//! who sends it could stop a node from falling back, and the node would not reach a peer that is
-//! behind. So two nodes that dial each other at the same moment may connect under an older pair
+//! The transport may report a dialer's claimed name before authenticating it. If that claim
+//! could hold the dial order in place, anyone claiming the peer's name could prevent fallback.
+//! Two nodes that dial each other at the same time may therefore connect under an older pair
 //! first and then move to the preferred one.
 //!
-//! While a link is live, a node dials only the pairs ranked ahead of the link's pair, to replace
-//! it. It never connects again under the pair it has or under an older one:
+//! A replacement must rank ahead of the live link when chosen. If no tracked set names
+//! a compatible local key, the link ranks at the newest set naming its peer suite.
+//! Older shared sets become available again if the link closes.
 //!
 //! ```text
 //!   candidates       (a2, b2)   (a1, b1)   (a0, b0)
@@ -109,9 +118,9 @@
 //!
 //! ### A Claim Writes No Tracker State
 //!
-//! The first frame of a dialer claims a name and is not authenticated, so the tracker answers it
-//! without writing anything. The decision travels with the handshake, and the listener hands it
-//! back when it reserves the connection:
+//! The tracker treats the dialer's claimed name as unverified. It returns the pairs it would
+//! admit without changing any state. The listener keeps that decision until it reserves the
+//! authenticated connection.
 //!
 //! ```text
 //!   listener                               tracker
@@ -148,7 +157,7 @@
 //! When a replacement takes over, this end's router has installed it before the tracker asks the
 //! old connection to close, and the tracker asks only if the replacement is still pending then. A
 //! replacement that the tracker refused or withdrew before then, or that the listener refused
-//! before the handshake, leaves the old connection open. This does not cover a replacement that
+//! before answering, leaves the old connection open. This does not cover a replacement that
 //! ends on its own once installed, the far end closing the old connection first, or a block or a
 //! peer suite no tracked set registers any more, which close a connection at once. Through a
 //! replacement, an end's router keeps a connection to the peer as long as the replacement stays
@@ -196,20 +205,18 @@
 //!   gossip for tracked set i            the key set i gives the node, skipped if not held
 //! ```
 //!
-//! It signs once per own suite, on first use, and keeps the signature. A record made
-//! under a suite with no scheme byte ([`Records::scheme`] returns `None`, such as keyed SAKE V0
-//! or V1) is a legacy `Info` that verifies under the key the name itself is. A network using
-//! legacy records must keep the type of its names while nodes on older software remain, as that
-//! type is what reads and verifies their records.
+//! The node signs once per own suite, on first use, and keeps the signature.
+//! [`Records::scheme`] selects the record format. With `None`, the node signs a legacy
+//! `Info` and the receiver uses the peer's name as the verification key. While older
+//! nodes remain, keep the same name type so peers can read and verify their records.
 //!
-//! A record made under a suite with a scheme byte (a named SAKE V2 suite) is a named record
-//! (`NamedInfo`) carrying the suite's scheme byte ([`Records::scheme`]) and a length-prefixed
-//! signature over the peer name, address, timestamp, and scheme byte in a domain-separated
-//! namespace. The scheme byte names the registry entry (key type, KEM, and record protocol) the
-//! record was signed under, and the signature binds it. It does not identify a key: a later peer
-//! set may register a peer under the same byte with a new key. A greeting must match the
-//! connection's suite (legacy `Greeting` when the suite has no scheme byte, or `NamedGreeting`
-//! with the connection suite's scheme byte). For gossip, the self-delimited wire encoding lets a
+//! With `Some(scheme)`, the node signs a `NamedInfo` carrying the scheme byte and a
+//! length-prefixed signature over the peer name, address, timestamp, and scheme byte in a
+//! separate namespace. The byte identifies the registry entry. A later peer set may give
+//! the peer a new key under the same byte.
+//!
+//! A greeting must match the connection's suite. A legacy suite uses `Greeting`. A named
+//! suite uses `NamedGreeting` with its scheme byte. The self-delimited gossip encoding lets a
 //! receiver decode named entries without consulting peer sets. A `NamedPeers` message carries the
 //! index of the peer set it answers and named records only, and the receiver verifies each one
 //! under the suite that set registers for the record's peer. A message for a set the receiver does
@@ -240,10 +247,9 @@
 //!   registers for the peer (or needs none, for itself). A peer whose `Info` is held only under
 //!   another suite is marked '0', so each tracked set gathers `Info` under its own suite.
 //!
-//! Even if a peer has some knowledge of the address of a peer in the set, if they fail to dial that
-//! peer a (configurable) number of times, they will assume that information is stale and mark it as
-//! '0' (unknown) in the bit vector. This is done to prevent peers from being "stuck" with outdated
-//! information about other peers.
+//! After `dial_fail_limit` failed dials to a disconnected peer, the node clears that peer's
+//! bit to ask other peers for an updated address. Failed attempts to replace a live link
+//! do not count toward this limit.
 //!
 //! _Warning: If peers are not synchronized on the peer set composition at a given index,
 //! discovery messages can be misinterpreted. A peer might associate a bit vector index with the
@@ -260,8 +266,8 @@
 //! `index`. This is useful, for instance, during transitions like distributed key generation
 //! (DKG) where connections to both old and new peer sets are needed simultaneously.
 //! Secondary peers remain visible in [`PeerSetUpdate`](crate::PeerSetUpdate) notifications and can
-//! use established transport connections, including discovery gossip once connected, but outbound
-//! dialing and the gossip bit-vector namespace are restricted to primary peers.
+//! use established connections, including discovery gossip. Nodes dial primary peers and
+//! configured bootstrappers, but only primary peers have a bit in a set's `BitVec`.
 //!
 //! Upon receiving a `BitVec` message, a peer compares it against its own knowledge for the same
 //! index. If the receiving peer knows addresses that the sender marked as '0' (unknown), it
@@ -286,10 +292,11 @@
 //!   relay -> lagging peer   X at 300 in a reply for the old set
 //! ```
 //!
-//! In a `BitVec` sent to P, the relay clears P's bit if the record for that set is older than
+//! In the `BitVec` sent to P, the relay clears P's bit if the record for that set is older than
 //! the newest record it holds for P under any accepted suite. Only P receives this request.
 //! P can answer while it tracks the set and holds the key. The relay keeps sharing the record
-//! it has until a newer one arrives.
+//! it has until a newer one arrives. A bootstrapper's greeting can also
+//! [prompt a refresh](#refreshing-a-bootstrapper-address).
 //!
 //! Each legacy `Info` contains:
 //! - `ingress`: The [`Ingress`](crate::Ingress) of the peer, a socket address or a DNS name.
@@ -322,20 +329,19 @@
 //!   records, nothing else. The whole message is skipped if the receiver does not track set `i`.
 //!   Otherwise each record must be covered by set `i`: that set registers a suite with a scheme
 //!   byte for its peer, the record carries that byte, and it verifies under that suite. Any other
-//!   record closes the connection. So does the message itself, with or without records, if set
-//!   `i` is tracked and has a legacy entry.
+//!   record closes the connection. If set `i` registers a legacy suite, even a message with
+//!   zero records closes the connection.
 //!
 //! A network that registers no suites with a scheme byte answers with `Payload::Peers` alone and
 //! exchanges the bytes it always has.
 //!
-//! If a peer receives a `Info` message (either directly or through gossip) whose timestamp is
-//! strictly newer than that of the `Info` it holds for the peer under the same suite, it updates
-//! its local `Record`. This updated `Info` is also used in future gossip messages for sets that
-//! register that suite. A peer is dialed at the `Info` with the highest timestamp held for it
-//! under a suite it is still accepted under, under its candidate pairs
-//! ([Keys and Links](#keys-and-links)). Failed dials count against that address until the peer is
-//! dialed at another address or a newer `Info` arrives. Evicting a suite drops the `Info` held
-//! under it, so a record verified under an evicted suite has no say in where the peer is dialed:
+//! A node replaces a signed address record only when it receives a strictly newer one under
+//! the same suite, either in a greeting or through gossip. It shares that record for sets
+//! that register the suite. For dialing, it chooses the newest record across accepted suites
+//! and tries the [candidate pairs](#keys-and-links) at that address. The failed dial count
+//! resets when the chosen address changes or its timestamp increases. When a suite retires,
+//! the node drops its record and chooses again. If no records remain, the last address stays
+//! until a record under an accepted suite arrives.
 //!
 //! ```text
 //!   records held for P        P is dialed at
@@ -373,24 +379,47 @@
 //! A dialer that is ahead falls back to the pair of an older set the listener tracks
 //! ([Keys and Links](#keys-and-links))._
 //!
+//! ### Refreshing a Bootstrapper Address
+//!
+//! Node A can stay connected to bootstrapper B at Y yet keep dialing B's old address X.
+//! B restarted at Y with keys `k0` and `k1`. Both nodes track set 42, which lists B as a
+//! primary peer under `k1`. On A, tracking set 42 evicts the last set naming B under `k0`.
+//!
+//! ```text
+//!   A                                                      B at Y
+//!   |<-- k0 greeting, Y at 200 ---------------------------------|
+//!   |    A retires k0 but keeps the link                        |
+//!   |    A relay forwards B's old k1 record, X at 100           |
+//!   |    A dials X under k1 and fails                           |
+//!   |--- over k0, BitVec for set 42 with B's bit clear -------->|
+//!   |<-- over k0, Y at 200 signed with k1 ----------------------|
+//!   |--- connect to Y under k1 -------------------------------->|
+//! ```
+//!
+//! A drops the `k0` record, so X is the only address signed under an accepted key. A still
+//! has a live link to B, so failed replacement dials do not trigger rediscovery.
+//!
+//! The record for X predates the startup time in B's verified greeting (`100 < 200`).
+//! A clears B's bit only in the copy sent to B over that link. Once A verifies Y at 200
+//! under `k1`, the times match and A stops asking. Forwarded records cannot set the
+//! greeting time, and it expires with the link.
+//!
 //! ## Known Limits
 //!
-//! - The limits of [lookup](crate::authenticated::lookup#known-limits) on legacy entries a
-//!   listener cannot tell apart, on the size of the first frame, and on a cooldown that does
-//!   not exceed the replenish interval of the peers' handshake quotas apply here too.
-//! - A legacy entry whose key type is not the type of the names is a wrong registration that
-//!   is not detected. Handshakes complete and every connection is then dropped, because the
-//!   node cannot sign its legacy record.
-//! - With only legacy suites registered, a peer that sends a `NamedPeers` message is not
-//!   disconnected for its message type. The message is checked like any other. It is skipped
-//!   for a set the receiver does not track, and it closes the connection for a tracked set,
-//!   with or without records, as a set of a legacy entry answers with `Peers`.
+//! - The [lookup limits](crate::authenticated::lookup#known-limits) on handshake quotas
+//!   apply here too. With SAKE, so do its limits on legacy entries and the first frame.
+//! - With SAKE, a legacy entry must use the peer name type as its public key type.
+//!   Otherwise the handshake can succeed but the node cannot sign its legacy greeting,
+//!   so discovery drops the connection.
+//! - A `NamedPeers` message for an untracked set is skipped. A tracked set with no members
+//!   registers no suites, so it accepts only an empty reply. A nonempty legacy set rejects
+//!   every `NamedPeers` reply.
 //! - A gossip record verified just before its set is evicted is dropped if its suite is no
 //!   longer accepted when the tracker applies it.
-//! - A record of a peer that arrives while no tracked set names the peer is refused, also a
-//!   newer one, as the peer is accepted under no suite then. The records held before are kept
-//!   while a connection or a reservation keeps the peer, and the newer record is taken once a
-//!   set names the peer again and it arrives again.
+//! - While no tracked set names an ordinary peer, the node refuses new records for it. A
+//!   connection or reservation can keep the peer and its existing records through this gap.
+//!   A newer record must arrive again once a set names the peer. A bootstrapper keeps the
+//!   suite of the last set that named it and can still update its record under that suite.
 //! - A link to a bootstrapper under a suite it no longer has, whether a set replaced its
 //!   configured suite or the set of that suite was evicted, has no time bound. It stays for as
 //!   long as the bootstrapper cannot answer under its current suite.
@@ -473,7 +502,7 @@
 //! use commonware_p2p::{authenticated::discovery::{self, Network}, Ingress, Manager, Sender, Recipients};
 //! use commonware_cryptography::{ed25519, ChaCha20Poly1305, Signer, PrivateKey as _, PublicKey as _, };
 //! use commonware_runtime::{deterministic, IoBuf, Metrics, Quota, Runner, Spawner, Supervisor};
-//! use commonware_stream::{Entry as _, cups::{self, Cups}, sake::{self, Sake}};
+//! use commonware_stream::{Entry as _, cups::{self, Cups}, sake::{self, Identity, Sake}};
 //! use commonware_utils::{ordered::{Map, Set}, NZU32, NZUsize};
 //! use std::{net::{IpAddr, Ipv4Addr, SocketAddr}, time::Duration};
 //!
@@ -501,11 +530,10 @@
 //! // holds no key for panics.
 //! let handshake = Cups::<_, ChaCha20Poly1305>::new(
 //!     Sake::new(
-//!         signer.public_key(),
+//!         Identity::new(signer.public_key()).with(signer.clone(), sake::X25519),
 //!         Duration::from_secs(5),
 //!         Duration::from_secs(10),
-//!     )
-//!     .with(signer.clone(), sake::X25519),
+//!     ),
 //! );
 //! let legacy = handshake.keyed::<ed25519::PublicKey, _>(
 //!     sake::X25519,
@@ -573,14 +601,13 @@
 //! });
 //! ```
 
-use commonware_cryptography::Cipher;
 use commonware_runtime::IoBuf;
 use commonware_stream::{
-    Handshake as StreamHandshake, Upgrader as StreamUpgrader,
-    cups::{self, Cups},
-    sake::{self, Sake},
+    SakeCupsSuite, Upgrader as StreamUpgrader,
+    cups::Cups,
+    sake::{Identity, Sake},
 };
-use commonware_utils::Array;
+use commonware_utils::{Array, NonEmptyBytes};
 
 mod actors;
 mod config;
@@ -598,6 +625,9 @@ pub use config::{Bootstrapper, Config};
 pub use network::Network;
 
 /// Signs and verifies discovery address records under the key a suite `S` gives a peer `N`.
+///
+/// Discovery uses nonempty namespaces. Implementations must keep record signatures separate
+/// from any signatures used to authenticate connections.
 pub trait Records<N: Array, S>: Send + Sync + 'static {
     /// Returns an upper bound on the encoded size of a signature under any suite.
     fn max_signature_size(&self) -> usize;
@@ -608,7 +638,7 @@ pub trait Records<N: Array, S>: Send + Sync + 'static {
     /// `own` is a suite that peers hold for the local node: the one a peer set registers for
     /// it, or the one a connection authenticated it under. Returns `None` if the local node
     /// does not hold that key.
-    fn sign(&self, own: &S, namespace: &[u8], message: &[u8]) -> Option<IoBuf>;
+    fn sign(&self, own: &S, namespace: NonEmptyBytes<'_>, message: &[u8]) -> Option<IoBuf>;
 
     /// Returns whether `signature` verifies `message` in `namespace` under the key `suite`
     /// gives the peer named `name`.
@@ -618,7 +648,7 @@ pub trait Records<N: Array, S>: Send + Sync + 'static {
         &self,
         name: &N,
         suite: &S,
-        namespace: &[u8],
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool;
@@ -636,92 +666,96 @@ pub trait Records<N: Array, S>: Send + Sync + 'static {
     /// itself is.
     ///
     /// Returns `false` when peer names are not signing keys or `name` does not decode as one.
-    fn verify_keyed(&self, name: &N, namespace: &[u8], message: &[u8], signature: &[u8]) -> bool;
+    fn verify_keyed(
+        &self,
+        name: &N,
+        namespace: NonEmptyBytes<'_>,
+        message: &[u8],
+        signature: &[u8],
+    ) -> bool;
 }
 
-/// An upgrader that authenticates connections and signs and verifies discovery address records
-/// under the same suites.
-pub trait Upgrader: StreamUpgrader<Name: Array> + Records<Self::Name, Self::Suite> {}
+/// Provides the identity that authenticates this node's connections.
+///
+/// Discovery uses this identity for both the greeting and relayed records. It must
+/// select the same key as the handshake for each local suite.
+pub trait HasIdentity {
+    /// The local name and its registered keys.
+    type Identity: Clone;
 
-impl<U> Upgrader for U where U: StreamUpgrader<Name: Array> + Records<U::Name, U::Suite> {}
+    /// Returns the identity configured for this transport.
+    fn identity(&self) -> &Self::Identity;
+}
 
-/// Signs with the signer whose key an own suite names, and verifies under the configuration a
-/// suite selects alone.
-impl<N: Array> Records<N, sake::Suite> for Sake<N> {
+/// A transport whose identity also signs and verifies discovery records.
+pub trait Upgrader:
+    StreamUpgrader<Name: Array> + HasIdentity<Identity: Records<Self::Name, Self::Suite>>
+{
+}
+
+impl<U> Upgrader for U where
+    U: StreamUpgrader<Name: Array> + HasIdentity<Identity: Records<U::Name, U::Suite>>
+{
+}
+
+impl<N: Clone> HasIdentity for Sake<N> {
+    type Identity = Identity<N>;
+
+    fn identity(&self) -> &Self::Identity {
+        Self::identity(self)
+    }
+}
+
+impl<H: HasIdentity, C> HasIdentity for Cups<H, C> {
+    type Identity = H::Identity;
+
+    fn identity(&self) -> &Self::Identity {
+        self.handshake.identity()
+    }
+}
+
+/// CUPS selects record framing. The handshake suite selects the identity key.
+impl<N: Array> Records<N, SakeCupsSuite> for Identity<N> {
     fn max_signature_size(&self) -> usize {
-        Self::max_signature_size(self)
+        self.max_signature_size()
     }
 
-    fn sign(&self, own: &sake::Suite, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
-        Self::sign(self, own, namespace, message)
+    fn sign(
+        &self,
+        own: &SakeCupsSuite,
+        namespace: NonEmptyBytes<'_>,
+        message: &[u8],
+    ) -> Option<IoBuf> {
+        self.sign(own.handshake(), namespace, message)
     }
 
     fn verify(
         &self,
         name: &N,
-        suite: &sake::Suite,
-        namespace: &[u8],
+        suite: &SakeCupsSuite,
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
-        Self::verify(self, name, suite, namespace, message, signature)
+        self.verify(name, suite.handshake(), namespace, message, signature)
     }
 
-    fn scheme(&self, suite: &sake::Suite) -> Option<u8> {
-        suite.scheme()
-    }
-
-    fn keyed_signature_size(&self) -> Option<usize> {
-        Self::keyed_signature_size(self)
-    }
-
-    fn verify_keyed(&self, name: &N, namespace: &[u8], message: &[u8], signature: &[u8]) -> bool {
-        Self::verify_keyed(self, name, namespace, message, signature)
-    }
-}
-
-/// Signs and verifies with the handshake, under the handshake's part of each suite.
-impl<H, C: Cipher> Records<H::Name, cups::Suite<H::Suite>> for Cups<H, C>
-where
-    H: StreamHandshake<Name: Array> + Records<H::Name, H::Suite>,
-{
-    fn max_signature_size(&self) -> usize {
-        self.handshake.max_signature_size()
-    }
-
-    fn sign(&self, own: &cups::Suite<H::Suite>, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
-        self.handshake.sign(own.handshake(), namespace, message)
-    }
-
-    fn verify(
-        &self,
-        name: &H::Name,
-        suite: &cups::Suite<H::Suite>,
-        namespace: &[u8],
-        message: &[u8],
-        signature: &[u8],
-    ) -> bool {
-        self.handshake
-            .verify(name, suite.handshake(), namespace, message, signature)
-    }
-
-    fn scheme(&self, suite: &cups::Suite<H::Suite>) -> Option<u8> {
-        self.handshake.scheme(suite.handshake())
+    fn scheme(&self, suite: &SakeCupsSuite) -> Option<u8> {
+        suite.handshake().scheme()
     }
 
     fn keyed_signature_size(&self) -> Option<usize> {
-        self.handshake.keyed_signature_size()
+        self.keyed_signature_size()
     }
 
     fn verify_keyed(
         &self,
-        name: &H::Name,
-        namespace: &[u8],
+        name: &N,
+        namespace: NonEmptyBytes<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
-        self.handshake
-            .verify_keyed(name, namespace, message, signature)
+        self.verify_keyed(name, namespace, message, signature)
     }
 }
 
@@ -729,34 +763,50 @@ where
 mod tests {
     use super::*;
     use crate::{
-        Ingress, Manager, PeerSet, Provider, Receiver, Recipients, SendError, Sender, TrackedPeers,
+        Blocker as _, Ingress, Manager, PeerSet, Provider, Receiver, Recipients, SendError, Sender,
+        TrackedPeers,
         authenticated::{
             MAX_PAYLOAD_OVERHEAD, channels,
+            data::Data,
             relay::Relay,
             router::{Actor as RouterActor, Config as RouterConfig, Messenger as RouterMessenger},
+            utils::{
+                Attacks, arm_slow_reader, assert_attacks, assert_closed_without_peer_payload,
+                assert_mesh, assert_mesh_metrics, confirm_live_peer, dial_as, listen_as,
+                slow_handshakes, spawn_probe_reader, stall_handshakes, stall_writer, wait_closed,
+            },
         },
     };
     use commonware_actor::{Feedback, Unreliable};
     use commonware_codec::{Decode as _, DecodeExt as _, Encode as _, FixedSize as _};
-    use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519, secp256r1::standard};
+    use commonware_cryptography::{
+        ChaCha20Poly1305, Signer, ed25519,
+        secp256r1::standard,
+        transcript::{Transcript, Version as Framing},
+    };
     use commonware_macros::{select, select_loop, test_group, test_traced};
     use commonware_runtime::{
-        Clock, Handle, IoBuf, Metrics, Network as RNetwork, Quota, Resolver, Runner, Spawner,
-        Supervisor as _, deterministic,
+        Clock, Handle, IoBuf, Metrics, Network as RNetwork, Quota, Resolver, Runner, Sink as _,
+        Spawner, Supervisor as _, deterministic,
+        deterministic::network::{Behavior as NetBehavior, Link as NetLink},
         telemetry::metrics::{count_running_tasks, metric_samples},
         tokio,
     };
-    use commonware_stream::{Entry as _, Peers, SakeCups, SakeCupsSuite};
+    use commonware_stream::{Entry as _, Peers, SakeCups, cups, sake};
     use commonware_utils::{
         NZDuration, NZU32, NZUsize, SystemTimeExt as _, TryCollect, Widen,
+        bitmap::BitMap,
         channel::mpsc,
         hostname,
         ordered::{Map, Set},
         sequence::FixedBytes,
+        sync::Mutex,
+        union,
     };
     use rand_core::{CryptoRng, Rng};
     use std::{
         collections::HashSet,
+        future::pending,
         net::{IpAddr, Ipv4Addr, SocketAddr},
         num::NonZeroUsize,
         sync::{
@@ -773,7 +823,7 @@ mod tests {
         One,
     }
 
-    const MAX_MESSAGE_SIZE: u32 = 1_024 * 1_024; // 1MB
+    const MAX_MESSAGE_SIZE: u32 = 1_024 * 1_024;
 
     /// Ensure no message rate limiting occurred.
     ///
@@ -3167,35 +3217,35 @@ mod tests {
         });
     }
 
-    const GOSSIP_NAMESPACE: &[u8] = b"gossip";
+    const GOSSIP_NAMESPACE: NonEmptyBytes<'_> = NonEmptyBytes!(b"gossip");
     const GOSSIP_MESSAGE: &[u8] = b"message";
 
-    /// Checks that [Sake] signs with the signer of the configuration a suite selects and verifies
-    /// under the key a suite gives a name: the name itself under a keyed suite, the suite's key
-    /// under a named one, and nothing under a keyed suite whose name is not a key.
+    /// A keyed suite verifies under the name itself. A named suite verifies under the key
+    /// it assigns to that name.
     #[test]
-    fn test_sake_verifies_under_the_suite_key() {
+    fn test_identity_verifies_under_the_suite_key() {
+        // Give one public key both a legacy suite and a named suite.
         let signer = ed25519::PrivateKey::from_seed(0);
         let key = signer.public_key();
-        let keyed = sake::Suite::keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1);
-        let labeled = sake::Suite::named(key.clone(), sake::X25519, 0);
-        let other = sake::Suite::named(
+        let keyed = SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+            sake::X25519,
+            sake::Legacy::V1,
+            cups::Version::V1,
+        );
+        let labeled = SakeCupsSuite::named(key.clone(), sake::X25519, 0, cups::Version::V1);
+        let other = SakeCupsSuite::named(
             ed25519::PrivateKey::from_seed(1).public_key(),
             sake::X25519,
             0,
+            cups::Version::V1,
         );
-        fn sake<N>(name: N, signer: ed25519::PrivateKey) -> Sake<N> {
-            Sake::new(name, Duration::from_secs(5), Duration::from_secs(10))
-                .with(signer, sake::X25519)
-        }
 
         // A peer named by its key verifies under a keyed suite.
-        let handshake = sake(key.clone(), signer.clone());
-        let signature = handshake
-            .sign(&keyed, GOSSIP_NAMESPACE, GOSSIP_MESSAGE)
-            .unwrap();
+        let identity = Identity::new(key.clone()).with(signer.clone(), sake::X25519);
+        let signature = Records::sign(&identity, &keyed, GOSSIP_NAMESPACE, GOSSIP_MESSAGE).unwrap();
         let verify = |name, suite| {
-            handshake.verify(
+            Records::verify(
+                &identity,
                 name,
                 suite,
                 GOSSIP_NAMESPACE,
@@ -3212,14 +3262,37 @@ mod tests {
         assert!(verify(&label, &labeled));
         assert!(!verify(&label, &other));
 
+        // A handshake signature cannot verify as an address record signature.
+        let summary = Transcript::new(GOSSIP_NAMESPACE.get(), Framing::V1).summarize();
+        let signature = summary.sign(&signer);
+        assert!(summary.verify(&key, &signature));
+        let signature = signature.encode();
+        for suite in [&keyed, &labeled] {
+            assert!(!Records::verify(
+                &identity,
+                &key,
+                suite,
+                GOSSIP_NAMESPACE,
+                summary.as_ref(),
+                &signature
+            ));
+        }
+        assert!(!Records::verify_keyed(
+            &identity,
+            &key,
+            GOSSIP_NAMESPACE,
+            summary.as_ref(),
+            &signature
+        ));
+
         // A secp256r1 name is not the encoding of an Ed25519 key.
         let name = standard::PrivateKey::from_seed(0).public_key();
-        let handshake = sake(name.clone(), signer);
-        let signature = handshake
-            .sign(&labeled, GOSSIP_NAMESPACE, GOSSIP_MESSAGE)
-            .unwrap();
+        let identity = Identity::new(name.clone()).with(signer, sake::X25519);
+        let signature =
+            Records::sign(&identity, &labeled, GOSSIP_NAMESPACE, GOSSIP_MESSAGE).unwrap();
         let verify = |suite| {
-            handshake.verify(
+            Records::verify(
+                &identity,
                 &name,
                 suite,
                 GOSSIP_NAMESPACE,
@@ -3319,11 +3392,10 @@ mod tests {
             for (i, key) in keys.iter().enumerate() {
                 let context = context.child("peer").with_attribute("index", i);
                 let handshake = Sake::new(
-                    names[i].clone(),
+                    Identity::new(names[i].clone()).with(key.clone(), sake::X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
-                )
-                .with(key.clone(), sake::X25519);
+                );
                 let upgrader = Cups::<_, ChaCha20Poly1305>::new(handshake);
                 let entry =
                     upgrader.named::<ed25519::PublicKey, _>(sake::X25519, 0, cups::Version::V1);
@@ -3412,16 +3484,12 @@ mod tests {
         /// Returns the handshake of peer `i` with its Ed25519 configuration, and its secp256r1
         /// configuration if `secp256r1` is set.
         fn handshake(&self, i: usize, secp256r1: bool) -> Sake<ed25519::PublicKey> {
-            let handshake = Sake::new(
-                self.ed25519[i].public_key(),
-                Duration::from_secs(5),
-                Duration::from_secs(10),
-            )
-            .with(self.ed25519[i].clone(), sake::X25519);
-            if !secp256r1 {
-                return handshake;
+            let mut identity = Identity::new(self.ed25519[i].public_key())
+                .with(self.ed25519[i].clone(), sake::X25519);
+            if secp256r1 {
+                identity = identity.with(self.secp256r1[i].clone(), sake::X25519);
             }
-            handshake.with(self.secp256r1[i].clone(), sake::X25519)
+            Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10))
         }
 
         /// Starts peer `i` with both configurations, as [Self::start_with] does.
@@ -3624,30 +3692,28 @@ mod tests {
         });
     }
 
-    /// Checks that a record a multi-configuration [Sake] signs under an Ed25519 configuration is
-    /// the record a single-configuration [Sake] with that signer signs, byte for byte, and that
+    /// Checks that identities with one or several configurations sign the same Ed25519 record
+    /// when they hold the same Ed25519 key, and that
     /// each reads and verifies the other's (including raw [ed25519::Signature] decoding).
     #[test]
     fn test_sake_and_multi_records_match() {
         let signer = ed25519::PrivateKey::from_seed(0);
         let name = signer.public_key();
         let stock = Config::test(signer.clone(), local_address(0), Vec::new(), 0).handshake;
-        let multi = Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                name.clone(),
-                Duration::from_secs(5),
-                Duration::from_secs(10),
-            )
-            .with(signer, sake::X25519)
-            .with(Secp256r1::from_seed(0), sake::X25519),
-        );
+        let multi = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+            Identity::new(name.clone())
+                .with(signer, sake::X25519)
+                .with(Secp256r1::from_seed(0), sake::X25519),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        ));
         let suite = keyed_suite();
         let types::Signed::Keyed(stock_record) = types::Myself {
             name: name.clone(),
             ingress: local_address(3000).into(),
             timestamp: 1_234,
-            namespace: GOSSIP_NAMESPACE.to_vec(),
-            keys: Arc::new(stock.clone()),
+            namespace: GOSSIP_NAMESPACE.get().to_vec(),
+            keys: Arc::new(stock.identity().clone()),
         }
         .sign(&suite)
         .unwrap() else {
@@ -3657,8 +3723,8 @@ mod tests {
             name,
             ingress: local_address(3000).into(),
             timestamp: 1_234,
-            namespace: GOSSIP_NAMESPACE.to_vec(),
-            keys: Arc::new(multi.clone()),
+            namespace: GOSSIP_NAMESPACE.get().to_vec(),
+            keys: Arc::new(multi.identity().clone()),
         }
         .sign(&suite)
         .unwrap() else {
@@ -3672,7 +3738,7 @@ mod tests {
                         info: &types::Info<ed25519::PublicKey>| {
             let message = (info.ingress.clone(), info.timestamp).encode();
             Records::verify(
-                handshake,
+                handshake.identity(),
                 &info.name,
                 &suite,
                 GOSSIP_NAMESPACE,
@@ -3680,7 +3746,7 @@ mod tests {
                 info.signature.0.as_ref(),
             )
         };
-        let width = Records::keyed_signature_size(&multi).unwrap();
+        let width = Records::keyed_signature_size(multi.identity()).unwrap();
         let read_by_multi =
             types::Info::<ed25519::PublicKey>::decode_cfg(stock_record.encode(), &width).unwrap();
         assert!(verifies(&multi, &read_by_multi));
@@ -3764,11 +3830,10 @@ mod tests {
             for (i, key) in keys.iter().enumerate() {
                 let context = context.child("peer").with_attribute("index", i);
                 let handshake = Sake::new(
-                    names[i].clone(),
+                    Identity::new(names[i].clone()).with(key.clone(), sake::X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
-                )
-                .with(key.clone(), sake::X25519);
+                );
                 let upgrader = Cups::<_, ChaCha20Poly1305>::new(handshake);
                 let entry =
                     upgrader.named::<ed25519::PublicKey, _>(sake::X25519, 0, cups::Version::V1);
@@ -3801,6 +3866,1419 @@ mod tests {
             // Every peer discovers and hears from every other.
             for (i, receiver) in receivers.iter_mut().enumerate() {
                 hear_from(receiver, &others(&names, i), 0).await;
+            }
+        });
+    }
+
+    /// Runs real authenticated discovery peers on distinct deterministic hosts (same port, unique
+    /// IPs) over the runtime's simulated network with link latency and bandwidth caps.
+    #[test_traced]
+    fn test_multihead_simulated_network() {
+        deterministic::Runner::timed(Duration::from_secs(60)).orchestrate(|world| async move {
+            let ips = [
+                IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 1, 3)),
+            ];
+            let addrs: Vec<SocketAddr> = ips.iter().map(|&ip| SocketAddr::new(ip, 9000)).collect();
+            let hosts: Vec<_> = ips.iter().map(|&ip| world.host(ip)).collect();
+
+            // Configure full-mesh links with 15ms latency and a 200 KB/s cap on host 0.
+            let oracle = world.network();
+            let link = deterministic::network::Link::new(Duration::from_millis(15));
+            for &from in &ips {
+                for &to in &ips {
+                    if from != to {
+                        oracle.add_link(from, to, link).unwrap();
+                    }
+                }
+            }
+            oracle.limit_bandwidth(ips[0], Some(200_000), Some(200_000));
+
+            let signers: Vec<_> = (0..3)
+                .map(|i| ed25519::PrivateKey::from_seed(200 + i))
+                .collect();
+            let names: Vec<_> = signers.iter().map(|s| s.public_key()).collect();
+            let peer_set = Set::try_from(names.clone()).unwrap();
+
+            let mut receivers = Vec::new();
+            for (i, (host, signer)) in hosts.iter().zip(signers.iter()).enumerate() {
+                let bootstrappers = if i == 0 {
+                    Vec::new()
+                } else {
+                    vec![(names[0].clone(), addrs[0].into())]
+                };
+                let config =
+                    Config::test(signer.clone(), addrs[i], bootstrappers, MAX_MESSAGE_SIZE);
+                let host_ctx = host.context();
+                let (network, mut peer_oracle) = Network::new(host_ctx.child("network"), config);
+                peer_oracle.track(0, keyed_peers(peer_set.clone()));
+                receivers.push(broadcast(&host_ctx, network, Arc::default()));
+            }
+
+            // Every peer discovers every other peer through the bootstrapper and exchanges messages.
+            for (i, receiver) in receivers.iter_mut().enumerate() {
+                hear_from(receiver, &others(&names, i), 0).await;
+            }
+
+            // Check socket activity and per-host visibility on the connected mesh.
+            assert_mesh_metrics(&hosts, &names);
+
+            assert!(oracle.statistics().deliveries > 0);
+        });
+    }
+
+    fn sign_info(
+        ns: &[u8],
+        signer: &ed25519::PrivateKey,
+        name: ed25519::PublicKey,
+        addr: SocketAddr,
+        ts: u64,
+    ) -> types::Info<ed25519::PublicKey> {
+        types::Info::sign(name, ns, addr, ts, |namespace, bytes| {
+            signer.sign(namespace, bytes)
+        })
+    }
+
+    /// Runs a 5-host discovery mesh through asymmetric link failures, blackholes, partitions,
+    /// offline flaps, jitter/bandwidth throttling, and live crashes/restarts of both the
+    /// bootstrapper and a regular peer, verifying full-mesh discovery and determinism.
+    #[test_traced]
+    fn test_multihead_chaos_shaky_network_and_bootstrapper_crash() {
+        const N: usize = 5;
+        const CH: u64 = 0;
+        const PROBE_TAG: u8 = 0xCC;
+
+        let run_chaos = |seed: u64| {
+            let cfg = deterministic::Config::default()
+                .with_seed(seed)
+                .with_timeout(Some(Duration::from_secs(240)));
+            deterministic::Runner::new(cfg).orchestrate(|mut world| async move {
+                let ips: Vec<IpAddr> = (1..=N)
+                    .map(|i| IpAddr::V4(Ipv4Addr::new(10, 3, 0, i as u8)))
+                    .collect();
+                let addrs: Vec<SocketAddr> =
+                    ips.iter().map(|&ip| SocketAddr::new(ip, 9000)).collect();
+                let hosts: Vec<_> = ips.iter().map(|&ip| world.host(ip)).collect();
+                let signers: Vec<_> = (0..N)
+                    .map(|i| ed25519::PrivateKey::from_seed(3_000 + seed * 16 + i as u64))
+                    .collect();
+                let names: Vec<_> = signers.iter().map(|s| s.public_key()).collect();
+                let full_set = Set::try_from(names.clone()).unwrap();
+
+                let net = world.network();
+                net.set_default_link(None);
+                let base_link =
+                    NetLink::new(Duration::from_millis(20)).with_jitter(Duration::from_millis(12));
+                for &from in &ips {
+                    for &to in &ips {
+                        if from != to {
+                            net.add_link(from, to, base_link).unwrap();
+                        }
+                    }
+                }
+                for (i, &ip) in ips.iter().enumerate() {
+                    let cap = 32_000 + (i * 16_000);
+                    net.limit_bandwidth(ip, Some(cap), Some(cap));
+                }
+
+                // A restarted host records probes under the same authenticated identity.
+                let seen_probes: Vec<Arc<Mutex<HashSet<usize>>>> = (0..N)
+                    .map(|_| Arc::new(Mutex::new(HashSet::new())))
+                    .collect();
+
+                let start_node = |host_ctx: deterministic::Context,
+                                  i: usize,
+                                  set_idx: u64,
+                                  peers: Set<ed25519::PublicKey>| {
+                    let bootstrappers = if i == 0 {
+                        Vec::new()
+                    } else {
+                        vec![(names[0].clone(), addrs[0].into())]
+                    };
+                    let mut cfg = Config::test(
+                        signers[i].clone(),
+                        addrs[i],
+                        bootstrappers,
+                        MAX_MESSAGE_SIZE,
+                    );
+                    cfg.handshake_timeout = NZDuration!(Duration::from_secs(1));
+                    cfg.dial_timeout = NZDuration!(Duration::from_secs(2));
+                    cfg.peer_connection_cooldown = Duration::from_millis(100);
+                    cfg.dial_frequency = NZDuration!(Duration::from_millis(100));
+                    cfg.gossip_bit_vec_frequency = NZDuration!(Duration::from_millis(400));
+                    let (mut network, mut oracle) = Network::new(host_ctx.child("network"), cfg);
+                    let (sender, receiver) = network.register(CH, Quota::per_second(NZU32!(200)));
+                    oracle.track(set_idx, keyed_peers(peers));
+                    network.start();
+                    spawn_probe_reader(
+                        host_ctx,
+                        receiver,
+                        names.clone(),
+                        PROBE_TAG,
+                        seen_probes[i].clone(),
+                    );
+                    (oracle, sender)
+                };
+
+                let mut oracles = Vec::new();
+                let mut senders = Vec::new();
+                for (i, host) in hosts.iter().enumerate() {
+                    let (oracle, sender) = start_node(host.context(), i, 0, full_set.clone());
+                    oracles.push(oracle);
+                    senders.push(sender);
+                }
+
+                // Change links and peer sets while hosts crash and recover.
+                let mut set_idx = 0u64;
+                let mut active_partitions: Vec<(usize, usize)> = Vec::new();
+                let mut offline_hosts: Vec<usize> = Vec::new();
+                for round in 0..14u64 {
+                    for (i, sender) in senders.iter_mut().enumerate() {
+                        let mut bulk = vec![0x01, i as u8, round as u8];
+                        bulk.resize(2_048, (round as u8) ^ (i as u8));
+                        let _ = sender.send(Recipients::All, bulk, round % 2 == 0);
+                    }
+
+                    let a = (world.next_u32() as usize) % N;
+                    let b = (a + 1 + ((world.next_u32() as usize) % (N - 1))) % N;
+                    match world.next_u32() % 6 {
+                        0 => {
+                            let _ = net.update_link(
+                                ips[a],
+                                ips[b],
+                                NetLink::ZERO.with_behavior(NetBehavior::Fail),
+                            );
+                        }
+                        1 => {
+                            let _ = net.update_link(
+                                ips[a],
+                                ips[b],
+                                NetLink::ZERO.with_behavior(NetBehavior::Blackhole),
+                            );
+                        }
+                        2 => {
+                            net.partition(ips[a], ips[b]);
+                            active_partitions.push((a, b));
+                        }
+                        3 => {
+                            net.set_online(ips[a], false);
+                            offline_hosts.push(a);
+                        }
+                        4 => {
+                            let _ = net.update_link(
+                                ips[a],
+                                ips[b],
+                                NetLink::new(Duration::from_millis(200))
+                                    .with_jitter(Duration::from_millis(100)),
+                            );
+                            net.limit_bandwidth(ips[a], Some(2_048), Some(2_048));
+                        }
+                        _ => {
+                            for (x, y) in active_partitions.drain(..) {
+                                net.heal(ips[x], ips[y]);
+                            }
+                            for h in offline_hosts.drain(..) {
+                                net.set_online(ips[h], true);
+                            }
+                            let _ = net.update_link(ips[a], ips[b], base_link);
+                            net.limit_bandwidth(ips[a], Some(64_000), Some(64_000));
+                        }
+                    }
+
+                    if round == 5 || round == 10 {
+                        // Crash and restart bootstrapper (0) at round 5 and peer (3) at round 10.
+                        let victim = if round == 5 { 0 } else { 3 };
+                        hosts[victim].crash();
+                        world.sleep(Duration::from_millis(200)).await;
+                        let restarted_ctx = hosts[victim].restart();
+                        set_idx += 1;
+                        (oracles[victim], senders[victim]) =
+                            start_node(restarted_ctx, victim, set_idx, full_set.clone());
+                        for (j, oracle) in oracles.iter_mut().enumerate() {
+                            if j != victim {
+                                oracle.track(set_idx, keyed_peers(full_set.clone()));
+                            }
+                        }
+                    }
+
+                    world.sleep(Duration::from_millis(300)).await;
+                }
+
+                // Heal network and track final peer set on all hosts.
+                for (x, y) in active_partitions.drain(..) {
+                    net.heal(ips[x], ips[y]);
+                }
+                for h in offline_hosts.drain(..) {
+                    net.set_online(ips[h], true);
+                }
+                for &from in &ips {
+                    net.limit_bandwidth(from, Some(128_000), Some(128_000));
+                    for &to in &ips {
+                        if from != to {
+                            net.update_link(from, to, base_link).unwrap();
+                        }
+                    }
+                }
+                set_idx += 1;
+                for oracle in &mut oracles {
+                    oracle.track(set_idx, keyed_peers(full_set.clone()));
+                }
+
+                // Every honest peer must discover and receive a fresh probe from every other peer.
+                assert_mesh(
+                    &world,
+                    &mut senders,
+                    &seen_probes,
+                    (PROBE_TAG, Recipients::All),
+                    Duration::from_millis(250),
+                    Duration::from_secs(45),
+                    &format!("discovery chaos (seed {seed})"),
+                )
+                .await;
+
+                world.auditor().state()
+            })
+        };
+
+        let digest_7 = run_chaos(7);
+        assert_eq!(
+            digest_7,
+            run_chaos(7),
+            "discovery chaos run must be deterministic"
+        );
+        let _ = run_chaos(8);
+    }
+
+    /// Attacks a 4-host discovery mesh with Slowloris handshakes, raw wire garbage, an
+    /// authenticated Byzantine peer sending duplicate/mismatched greetings, future-timestamped
+    /// PeerInfo, BitVec floods, and invalid frames, plus an authenticated slow-reader peer.
+    #[test_traced]
+    fn test_multihead_byzantine_gossip_flood_and_slow_peers() {
+        const HONEST: usize = 4;
+        const CH: u64 = 0;
+        const DURING: u8 = 0xDA;
+        const AFTER: u8 = 0xBB;
+
+        let cfg = deterministic::Config::default()
+            .with_seed(91)
+            .with_timeout(Some(Duration::from_secs(120)));
+        deterministic::Runner::new(cfg).orchestrate(|world| async move {
+            let honest_ips: Vec<IpAddr> = (1..=HONEST)
+                .map(|i| IpAddr::V4(Ipv4Addr::new(10, 4, 0, i as u8)))
+                .collect();
+            let honest_addrs: Vec<SocketAddr> = honest_ips
+                .iter()
+                .map(|&ip| SocketAddr::new(ip, 9000))
+                .collect();
+            let honest_hosts: Vec<_> = honest_ips.iter().map(|&ip| world.host(ip)).collect();
+
+            let slowloris_host = world.host(IpAddr::V4(Ipv4Addr::new(10, 4, 0, 10)));
+            let garbage_host = world.host(IpAddr::V4(Ipv4Addr::new(10, 4, 0, 11)));
+            let byz_ip = IpAddr::V4(Ipv4Addr::new(10, 4, 0, 12));
+            let slow_ip = IpAddr::V4(Ipv4Addr::new(10, 4, 0, 13));
+            let byz_host = world.host(byz_ip);
+            let slow_host = world.host(slow_ip);
+
+            let net = world.network();
+            let base_link =
+                NetLink::new(Duration::from_millis(20)).with_jitter(Duration::from_millis(10));
+            net.set_default_link(Some(base_link));
+            net.limit_bandwidth(slow_ip, Some(2_048), Some(2_048));
+
+            let honest_signers: Vec<_> = (0..HONEST)
+                .map(|i| ed25519::PrivateKey::from_seed(4_000 + i as u64))
+                .collect();
+            let byz_signer = ed25519::PrivateKey::from_seed(4_099);
+            let slow_signer = ed25519::PrivateKey::from_seed(4_098);
+            let rogue_signer = ed25519::PrivateKey::from_seed(4_097);
+            let honest_names: Vec<_> = honest_signers.iter().map(|s| s.public_key()).collect();
+            let byz_pk = byz_signer.public_key();
+            let slow_pk = slow_signer.public_key();
+
+            let mut all_names = honest_names.clone();
+            all_names.push(byz_pk.clone());
+            all_names.push(slow_pk.clone());
+            let peer_set = Set::try_from(all_names).unwrap();
+
+            let mut senders = Vec::new();
+            let during: [Arc<Mutex<HashSet<usize>>>; HONEST] = Default::default();
+            let after: [Arc<Mutex<HashSet<usize>>>; HONEST] = Default::default();
+
+            for i in 0..HONEST {
+                let bootstrappers = if i == 0 {
+                    Vec::new()
+                } else {
+                    vec![(honest_names[0].clone(), honest_addrs[0].into())]
+                };
+                let mut cfg = Config::test(
+                    honest_signers[i].clone(),
+                    honest_addrs[i],
+                    bootstrappers,
+                    MAX_MESSAGE_SIZE,
+                );
+                cfg.handshake_timeout = NZDuration!(Duration::from_millis(500));
+                cfg.dial_timeout = NZDuration!(Duration::from_secs(1));
+                cfg.peer_connection_cooldown = Duration::from_millis(100);
+                cfg.max_concurrent_handshakes = NZU32!(16);
+                cfg.dial_frequency = NZDuration!(Duration::from_millis(100));
+                cfg.gossip_bit_vec_frequency = NZDuration!(Duration::from_millis(400));
+                let host_ctx = honest_hosts[i].context();
+                let (mut network, mut oracle) = Network::new(host_ctx.child("network"), cfg);
+                let (sender, mut receiver) = network.register(CH, Quota::per_second(NZU32!(200)));
+                oracle.track(0, keyed_peers(peer_set.clone()));
+                network.start();
+                senders.push(sender);
+
+                let honest_names_c = honest_names.clone();
+                let byz_pk_c = byz_pk.clone();
+                let slow_pk_c = slow_pk.clone();
+                let during = during[i].clone();
+                let after = after[i].clone();
+                host_ctx.child("reader").spawn(move |_| async move {
+                    while let Ok((from, payload)) = receiver.recv().await {
+                        if from == byz_pk_c || from == slow_pk_c {
+                            continue;
+                        }
+                        let idx = honest_names_c
+                            .iter()
+                            .position(|pk| pk == &from)
+                            .expect("untracked attacker delivered an application message");
+                        let bytes = payload.as_ref();
+                        assert!(bytes.len() >= 2 && bytes[1] as usize == idx);
+                        match bytes[0] {
+                            DURING => {
+                                during.lock().insert(idx);
+                            }
+                            AFTER => {
+                                after.lock().insert(idx);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+
+            let ip_ns = Arc::new(union(&union(b"test_namespace", b"_TRACKER"), b"_IP"));
+
+            // Keep incomplete handshakes open while other clients send malformed frames.
+            let attacks = Attacks::default();
+            let sl_handle = slow_handshakes(&slowloris_host, honest_addrs.clone(), &attacks);
+
+            // Mix malformed length prefixes with arbitrary wire data.
+            let gb_targets = honest_addrs.clone();
+            let gb_rounds = attacks.rounds(10);
+            let gb_handle = garbage_host
+                .context()
+                .child("garbage")
+                .spawn(move |ctx| async move {
+                    for round in gb_rounds {
+                        for &target in &gb_targets {
+                            if let Ok((mut sink, _stream)) = ctx.dial(target).await {
+                                let bytes = if round % 2 == 0 {
+                                    vec![0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x02, 0x03, 0x04]
+                                } else {
+                                    vec![0xCC; 48]
+                                };
+                                let _ = sink.send(IoBuf::from(bytes)).await;
+                            }
+                        }
+                        ctx.sleep(Duration::from_millis(120)).await;
+                    }
+                });
+
+            // Alternate malformed frames with control floods on authenticated connections.
+            let byz_targets = honest_addrs.clone();
+            let byz_names = honest_names.clone();
+            let byz_ip_ns = ip_ns.clone();
+            let attacker = byz_pk.clone();
+            let byz_rounds = attacks.rounds(10);
+            let byz_handle = byz_host
+                .context()
+                .child("byzantine")
+                .spawn(move |ctx| async move {
+                    for round in byz_rounds {
+                        // Keep each receive half alive until replies to this round can arrive.
+                        let mut readers = Vec::new();
+                        for (i, &target) in byz_targets.iter().enumerate() {
+                            let Some((mut tx, rx)) = dial_as(
+                                ctx.child("dial"),
+                                byz_signer.clone(),
+                                target,
+                                byz_names[i].clone(),
+                                MAX_MESSAGE_SIZE + MAX_PAYLOAD_OVERHEAD,
+                            )
+                            .await
+                            else {
+                                continue;
+                            };
+                            readers.push(rx);
+                            let now_ms = ctx.current().epoch_millis();
+                            let byz_addr = SocketAddr::new(byz_ip, 9000);
+                            match (round + i) % 5 {
+                                0 => {
+                                    // Duplicate greeting.
+                                    let g = sign_info(
+                                        &byz_ip_ns,
+                                        &byz_signer,
+                                        attacker.clone(),
+                                        byz_addr,
+                                        now_ms,
+                                    );
+                                    let _ =
+                                        tx.send(types::Payload::Greeting(g.clone()).encode()).await;
+                                    let _ = tx.send(types::Payload::Greeting(g).encode()).await;
+                                }
+                                1 => {
+                                    // Mismatched-name greeting (claims rogue key's name).
+                                    let bad_g = sign_info(
+                                        &byz_ip_ns,
+                                        &rogue_signer,
+                                        rogue_signer.public_key(),
+                                        byz_addr,
+                                        now_ms,
+                                    );
+                                    let _ = tx.send(types::Payload::Greeting(bad_g).encode()).await;
+                                }
+                                2 => {
+                                    // Future timestamp beyond synchrony_bound (+1 hour).
+                                    let future_g = sign_info(
+                                        &byz_ip_ns,
+                                        &byz_signer,
+                                        attacker.clone(),
+                                        byz_addr,
+                                        now_ms + 3_600_000,
+                                    );
+                                    let _ =
+                                        tx.send(types::Payload::Greeting(future_g).encode()).await;
+                                }
+                                3 => {
+                                    // Valid greeting followed by BitVec flood + unregistered Data.
+                                    let g = sign_info(
+                                        &byz_ip_ns,
+                                        &byz_signer,
+                                        attacker.clone(),
+                                        byz_addr,
+                                        now_ms,
+                                    );
+                                    let _ = tx.send(types::Payload::Greeting(g).encode()).await;
+                                    let bv = types::BitVec {
+                                        index: 0,
+                                        bits: BitMap::<1>::zeroes(6),
+                                    };
+                                    for _ in 0..8 {
+                                        let _ = tx
+                                            .send(
+                                                types::Payload::<ed25519::PublicKey>::BitVec(
+                                                    bv.clone(),
+                                                )
+                                                .encode(),
+                                            )
+                                            .await;
+                                    }
+                                    let bad_data =
+                                        types::Payload::<ed25519::PublicKey>::Data(Data {
+                                            channel: 777,
+                                            message: IoBuf::from(b"unregistered".as_slice()),
+                                        });
+                                    let _ = tx.send(bad_data.encode()).await;
+                                }
+                                _ => {
+                                    // Invalid discovery payload discriminant.
+                                    let _ = tx.send(IoBuf::from(vec![0xFE, 0xFF, 0x01])).await;
+                                }
+                            }
+                        }
+                        ctx.sleep(Duration::from_millis(200)).await;
+                    }
+                });
+
+            // Complete the greeting and stop reading to fill the send windows.
+            let slow_targets = honest_addrs.clone();
+            let slow_names = honest_names.clone();
+            let slow_ip_ns = ip_ns;
+            let reader = slow_pk.clone();
+            let _slow_handle =
+                slow_host
+                    .context()
+                    .child("slow_reader")
+                    .spawn(move |ctx| async move {
+                        let mut parked = Vec::new();
+                        for (i, &target) in slow_targets.iter().enumerate() {
+                            if let Some((mut tx, rx)) = dial_as(
+                                ctx.child("dial"),
+                                slow_signer.clone(),
+                                target,
+                                slow_names[i].clone(),
+                                MAX_MESSAGE_SIZE + MAX_PAYLOAD_OVERHEAD,
+                            )
+                            .await
+                            {
+                                let g = sign_info(
+                                    &slow_ip_ns,
+                                    &slow_signer,
+                                    reader.clone(),
+                                    SocketAddr::new(slow_ip, 9000),
+                                    ctx.current().epoch_millis(),
+                                );
+                                let _ = tx.send(types::Payload::Greeting(g).encode()).await;
+                                parked.push((tx, rx));
+                            }
+                        }
+                        pending::<()>().await;
+                    });
+
+            // Fill the slow reader's pipe while the other attacks run.
+            for round in 0..10u8 {
+                for (i, sender) in senders.iter_mut().enumerate() {
+                    let mut bulk = vec![0x01, i as u8, round];
+                    bulk.resize(8_192, round ^ (i as u8));
+                    let _ = sender.send(Recipients::All, bulk, false);
+                }
+
+                if round == 4 {
+                    // Require fresh delivery in every honest direction while all attackers run.
+                    assert_mesh(
+                        &world,
+                        &mut senders,
+                        &during,
+                        (DURING, Recipients::Some(honest_names.clone())),
+                        Duration::from_millis(200),
+                        Duration::from_secs(10),
+                        "discovery under attack",
+                    )
+                    .await;
+                }
+                world.sleep(Duration::from_millis(250)).await;
+            }
+
+            // A delayed probe from the attack cannot satisfy the recovery round.
+            attacks.finish_probes();
+            sl_handle.await.unwrap();
+            gb_handle.await.unwrap();
+            byz_handle.await.unwrap();
+            assert_attacks(&honest_hosts, &byz_pk, "bit_vec", &slow_pk);
+
+            // Every honest peer must discover every other honest peer and exchange fresh probes.
+            assert_mesh(
+                &world,
+                &mut senders,
+                &after,
+                (AFTER, Recipients::Some(honest_names)),
+                Duration::from_millis(200),
+                Duration::from_secs(30),
+                "discovery after attacks",
+            )
+            .await;
+        });
+    }
+
+    /// Blocking a slow reader interrupts a pending write and releases its reservation.
+    /// The old connection must stop delivering application frames by the time it is released.
+    #[test_traced]
+    fn test_multihead_block_kills_stalled_slow_reader() {
+        let cfg = deterministic::Config::default()
+            .with_seed(102)
+            .with_timeout(Some(Duration::from_secs(30)));
+        deterministic::Runner::new(cfg).orchestrate(|world| async move {
+            let ip_a = IpAddr::V4(Ipv4Addr::new(10, 6, 0, 1));
+            let ip_b = IpAddr::V4(Ipv4Addr::new(10, 6, 0, 2));
+            let addr_a = SocketAddr::new(ip_a, 9000);
+            let addr_b = SocketAddr::new(ip_b, 9000);
+            let host_a = world.host(ip_a);
+            let host_b = world.host(ip_b);
+            let net = world.network();
+
+            let signer_a = ed25519::PrivateKey::from_seed(6001);
+            let signer_b = ed25519::PrivateKey::from_seed(6002);
+            let pk_a = signer_a.public_key();
+            let pk_b = signer_b.public_key();
+            let peer_set = Set::try_from([pk_a.clone(), pk_b.clone()]).unwrap();
+
+            // Bind B synchronously before starting A so A dials bootstrapper B with zero sleeps.
+            let ctx_b = host_b.context();
+            let mut listener_b = ctx_b.bind(addr_b).await.unwrap();
+
+            let mut cfg_a = Config::test(
+                signer_a,
+                addr_a,
+                vec![(pk_b.clone(), addr_b.into())],
+                MAX_MESSAGE_SIZE,
+            );
+            let block_duration = Duration::from_millis(500);
+            cfg_a.block_duration = block_duration;
+            cfg_a.peer_connection_cooldown = Duration::from_millis(50);
+            cfg_a.dial_frequency = NZDuration!(Duration::from_millis(50));
+            let (mut net_a, mut oracle_a) = Network::new(host_a.context().child("network"), cfg_a);
+            let (mut sender_a, mut receiver_a) = net_a.register(0, Quota::per_second(NZU32!(100)));
+            oracle_a.track(0, keyed_peers(peer_set));
+            net_a.start();
+
+            // Exchange application frames in both directions before B stops reading.
+            let ip_ns = union(&union(b"test_namespace", b"_TRACKER"), b"_IP");
+            let greeting = |ts| {
+                types::Payload::Greeting(sign_info(&ip_ns, &signer_b, pk_b.clone(), addr_b, ts))
+            };
+            let (peer, mut tx_b, mut rx_b) = listen_as(
+                ctx_b.child("first"),
+                &mut listener_b,
+                signer_b.clone(),
+                MAX_MESSAGE_SIZE + MAX_PAYLOAD_OVERHEAD,
+            )
+            .await;
+            assert_eq!(peer, pk_a);
+            tx_b.send(greeting(ctx_b.current().epoch_millis()).encode())
+                .await
+                .unwrap();
+            confirm_live_peer(&mut tx_b, &mut receiver_a, &pk_b, b"before-block").await;
+            arm_slow_reader(&mut sender_a, &pk_b, &mut rx_b).await;
+
+            // Hold one authenticated frame across the unread socket window.
+            stall_writer(
+                &net,
+                &host_a,
+                &mut sender_a,
+                &pk_b,
+                vec![0xAB; 96 * 1024],
+                1,
+            )
+            .await;
+
+            // The connection must still carry a fresh B-to-A frame after the window fills.
+            confirm_live_peer(&mut tx_b, &mut receiver_a, &pk_b, b"window-full").await;
+
+            // Subscribe after the block so the first snapshot confirms the tracker applied it.
+            let block_time = world.current();
+            crate::block_peer(&mut oracle_a, pk_b.clone());
+            let mut blocked = oracle_a.blocked();
+            assert!(blocked.recv().await.unwrap().position(&pk_b).is_some());
+
+            // Check the old socket within the same 50 ms budget as the release.
+            assert_closed_without_peer_payload(
+                &host_a,
+                &mut receiver_a,
+                &pk_b,
+                (tx_b, rx_b),
+                block_time,
+                "discovery blocked slow-reader",
+            )
+            .await;
+
+            // A must initiate a fresh session after the block expires.
+            let (peer, mut tx_b, _rx_b) = listen_as(
+                ctx_b.child("second"),
+                &mut listener_b,
+                signer_b.clone(),
+                MAX_MESSAGE_SIZE + MAX_PAYLOAD_OVERHEAD,
+            )
+            .await;
+            assert_eq!(peer, pk_a);
+            tx_b.send(greeting(ctx_b.current().epoch_millis()).encode())
+                .await
+                .unwrap();
+            confirm_live_peer(&mut tx_b, &mut receiver_a, &pk_b, b"after-unblock").await;
+            assert!(world.current() >= block_time + block_duration);
+        });
+    }
+
+    /// Peer 1 must learn and dial peer 2's new address while the old one stays blackholed.
+    #[test_traced]
+    fn test_multihead_discovery_ip_migration_under_blackhole() {
+        let cfg = deterministic::Config::default()
+            .with_seed(103)
+            .with_timeout(Some(Duration::from_secs(90)));
+        deterministic::Runner::new(cfg).orchestrate(|world| async move {
+            let ips = [
+                IpAddr::V4(Ipv4Addr::new(10, 7, 0, 1)),
+                IpAddr::V4(Ipv4Addr::new(10, 7, 0, 2)),
+                IpAddr::V4(Ipv4Addr::new(10, 7, 0, 3)),
+            ];
+            let migrated_ip = IpAddr::V4(Ipv4Addr::new(10, 7, 0, 103));
+            let addrs: Vec<SocketAddr> = ips.iter().map(|&ip| SocketAddr::new(ip, 9000)).collect();
+            let migrated_addr = SocketAddr::new(migrated_ip, 9000);
+            let hosts: Vec<_> = ips.iter().map(|&ip| world.host(ip)).collect();
+            let migrated_host = world.host(migrated_ip);
+
+            let net = world.network();
+            net.set_default_link(Some(
+                NetLink::new(Duration::from_millis(15)).with_jitter(Duration::from_millis(5)),
+            ));
+
+            let signers: Vec<_> = (0..3)
+                .map(|i| ed25519::PrivateKey::from_seed(7000 + i))
+                .collect();
+            let names: Vec<_> = signers.iter().map(|s| s.public_key()).collect();
+            let peer_set = Set::try_from(names.clone()).unwrap();
+
+            let make_cfg = |signer: ed25519::PrivateKey, addr: SocketAddr, is_boot: bool| {
+                let boots = if is_boot {
+                    Vec::new()
+                } else {
+                    vec![(names[0].clone(), addrs[0].into())]
+                };
+                let mut cfg = Config::test(signer, addr, boots, MAX_MESSAGE_SIZE);
+                cfg.handshake_timeout = NZDuration!(Duration::from_millis(500));
+                cfg.dial_timeout = NZDuration!(Duration::from_millis(800));
+                cfg.peer_connection_cooldown = Duration::from_millis(100);
+                cfg.dial_frequency = NZDuration!(Duration::from_millis(100));
+                cfg.gossip_bit_vec_frequency = NZDuration!(Duration::from_millis(300));
+                cfg
+            };
+
+            let mut senders = Vec::new();
+            let mut receivers = Vec::new();
+            for i in 0..3 {
+                // An unused advertised port prevents peer 2 from dialing back into peer 1.
+                let mut cfg = make_cfg(signers[i].clone(), addrs[i], i == 0);
+                if i == 1 {
+                    cfg.dialable = SocketAddr::new(ips[i], 9001).into();
+                }
+                let (mut network, mut oracle) = Network::new(hosts[i].context().child("network"), cfg);
+                let (s, r) = network.register(0, Quota::per_second(NZU32!(100)));
+                oracle.track(0, keyed_peers(peer_set.clone()));
+                network.start();
+                senders.push(s);
+                receivers.push(r);
+            }
+
+            // Wait until peer 1 and peer 2 exchange an initial message directly.
+            loop {
+                let _ = senders[1].send(Recipients::One(names[2].clone()), b"init".as_slice(), true);
+                select! {
+                    msg = receivers[2].recv() => {
+                        let (from, body) = msg.unwrap();
+                        if from == names[1] && body.as_ref() == b"init" {
+                            break;
+                        }
+                    },
+                    _ = world.sleep(Duration::from_millis(50)) => {},
+                }
+            }
+
+            // Crash peer 2 on old IP, blackhole all traffic to its old IP, and advance time so
+            // peer 2's migrated PeerInfo gets a strictly newer timestamp.
+            hosts[2].crash();
+            for &ip in &ips[..2] {
+                net.add_link(ip, ips[2], NetLink::ZERO.with_behavior(NetBehavior::Blackhole))
+                    .unwrap();
+                net.add_link(ips[2], ip, NetLink::ZERO.with_behavior(NetBehavior::Blackhole))
+                    .unwrap();
+            }
+            world.sleep(Duration::from_secs(2)).await;
+            assert!(
+                net.statistics().blackholes >= 1,
+                "expected peer 0/1 to hit blackholed dials to peer 2's stale IP before migration"
+            );
+
+            // Restart peer 2's identity on the brand-new IP.
+            let mig_ctx = migrated_host.context();
+            let (mut net2, mut oracle2) = Network::new(
+                mig_ctx.child("network"),
+                make_cfg(signers[2].clone(), migrated_addr, false),
+            );
+            let (mut s2, mut r2) = net2.register(0, Quota::per_second(NZU32!(100)));
+            oracle2.track(0, keyed_peers(peer_set));
+            net2.start();
+
+            // Bidirectional traffic between peer 1 and migrated peer 2 must recover despite peer 2's
+            // old IP remaining blackholed.
+            let deadline = world.current() + Duration::from_secs(30);
+            let mut heard_1_to_2 = false;
+            let mut heard_2_to_1 = false;
+            while !(heard_1_to_2 && heard_2_to_1) {
+                let _ = senders[1].send(Recipients::One(names[2].clone()), b"migrated".as_slice(), true);
+                let _ = s2.send(Recipients::One(names[1].clone()), b"migrated".as_slice(), true);
+                select! {
+                    msg = r2.recv() => {
+                        let (from, body) = msg.unwrap();
+                        if from == names[1] && body.as_ref() == b"migrated" {
+                            heard_1_to_2 = true;
+                        }
+                    },
+                    msg = receivers[1].recv() => {
+                        let (from, body) = msg.unwrap();
+                        if from == names[2] && body.as_ref() == b"migrated" {
+                            heard_2_to_1 = true;
+                        }
+                    },
+                    _ = world.sleep(Duration::from_millis(100)) => {},
+                }
+                assert!(
+                    world.current() < deadline,
+                    "discovery failed to migrate peer across blackholed old IP (1->2={heard_1_to_2}, 2->1={heard_2_to_1})"
+                );
+            }
+        });
+    }
+
+    /// Checks inbound admission, malformed frames, handshake timeouts and eviction of a
+    /// stalled peer while the honest peers continue to exchange application messages.
+    #[test_traced]
+    fn test_multihead_byzantine_protocol_edge_cases() {
+        const LIMIT: u32 = 1_024;
+        const MAX_GOSSIP_PEERS: usize = 3;
+        const MAX_PEER_SET_SIZE: u64 = 8;
+
+        let cfg = deterministic::Config::default()
+            .with_seed(203)
+            .with_timeout(Some(Duration::from_secs(90)));
+        deterministic::Runner::new(cfg).orchestrate(|world| async move {
+            let ip_a = IpAddr::V4(Ipv4Addr::new(10, 11, 0, 1));
+            let ip_b = IpAddr::V4(Ipv4Addr::new(10, 11, 0, 2));
+            let ip_c = IpAddr::V4(Ipv4Addr::new(10, 11, 0, 3));
+            let ip_byz = IpAddr::V4(Ipv4Addr::new(10, 11, 0, 10));
+            let ip_rogue_1 = IpAddr::V4(Ipv4Addr::new(10, 12, 0, 1));
+            let ip_rogue_2 = IpAddr::V4(Ipv4Addr::new(10, 13, 0, 1));
+            let ip_blackhole = IpAddr::V4(Ipv4Addr::new(10, 88, 88, 88));
+
+            let addr_a = SocketAddr::new(ip_a, 9000);
+            let addr_b = SocketAddr::new(ip_b, 9000);
+            let addr_c = SocketAddr::new(ip_c, 9000);
+            let addr_byz = SocketAddr::new(ip_byz, 9000);
+            let addr_bh = SocketAddr::new(ip_blackhole, 9000);
+
+            let host_a = world.host(ip_a);
+            let host_b = world.host(ip_b);
+            let host_c = world.host(ip_c);
+            let host_byz = world.host(ip_byz);
+            let host_rogue_1 = world.host(ip_rogue_1);
+            let host_rogue_2 = world.host(ip_rogue_2);
+            let net = world.network();
+
+            // Blackhole only ip_a -> ip_blackhole so blackhole counter deltas strictly observe
+            // host A dialing Byz's newer blackholed PeerInfo without masking by B or C.
+            net.add_link(
+                ip_a,
+                ip_blackhole,
+                NetLink::ZERO.with_behavior(NetBehavior::Blackhole),
+            )
+            .unwrap();
+
+            let signer_a = ed25519::PrivateKey::from_seed(9001);
+            let signer_b = ed25519::PrivateKey::from_seed(9002);
+            let signer_c = ed25519::PrivateKey::from_seed(9003);
+            let signer_byz = ed25519::PrivateKey::from_seed(9004);
+            let signer_rogue = ed25519::PrivateKey::from_seed(9005);
+
+            let pk_a = signer_a.public_key();
+            let pk_b = signer_b.public_key();
+            let pk_c = signer_c.public_key();
+            let pk_byz = signer_byz.public_key();
+
+            let full_set =
+                Set::try_from([pk_a.clone(), pk_b.clone(), pk_c.clone(), pk_byz.clone()]).unwrap();
+            let honest_set = Set::try_from([pk_a.clone(), pk_b.clone(), pk_c.clone()]).unwrap();
+
+            let make_cfg = |signer: ed25519::PrivateKey, addr: SocketAddr, is_boot: bool| {
+                let boots = if is_boot {
+                    Vec::new()
+                } else {
+                    vec![(pk_a.clone(), addr_a.into())]
+                };
+                let mut c = Config::test(signer, addr, boots, LIMIT);
+                c.tracked_peer_sets = NZUsize!(2);
+                c.peer_gossip_max_count = NZUsize!(MAX_GOSSIP_PEERS);
+                c.max_peers_per_set = NZUsize!(MAX_PEER_SET_SIZE as usize);
+                c.synchrony_bound = Duration::from_secs(2);
+                c.max_concurrent_handshakes = NZU32!(4);
+                c.handshake_timeout = NZDuration!(Duration::from_millis(300));
+                c.dial_timeout = NZDuration!(Duration::from_millis(300));
+                c.peer_connection_cooldown = Duration::from_millis(50);
+                c.dial_frequency = NZDuration!(Duration::from_millis(50));
+                c.gossip_bit_vec_frequency = NZDuration!(Duration::from_millis(200));
+                c.allowed_handshake_rate_per_ip = Quota::per_second(NZU32!(100));
+                c.allowed_handshake_rate_per_subnet = Quota::per_second(NZU32!(100));
+                c
+            };
+
+            let (mut net_a, mut oracle_a) = Network::new(
+                host_a.context().child("network"),
+                make_cfg(signer_a.clone(), addr_a, true),
+            );
+            let (mut sender_a, mut receiver_a) = net_a.register(0, Quota::per_second(NZU32!(500)));
+            oracle_a.track(0, keyed_peers(full_set.clone()));
+            net_a.start();
+
+            let (mut net_b, mut oracle_b) = Network::new(
+                host_b.context().child("network"),
+                make_cfg(signer_b.clone(), addr_b, false),
+            );
+            let (mut sender_b, mut receiver_b) = net_b.register(0, Quota::per_second(NZU32!(500)));
+            oracle_b.track(0, keyed_peers(full_set.clone()));
+            net_b.start();
+
+            let (mut net_c, mut oracle_c) = Network::new(
+                host_c.context().child("network"),
+                make_cfg(signer_c.clone(), addr_c, false),
+            );
+            let (_sender_c, mut receiver_c) = net_c.register(0, Quota::per_second(NZU32!(500)));
+            oracle_c.track(0, keyed_peers(full_set.clone()));
+            net_c.start();
+
+            // Wait for honest B <-> C to discover each other through bootstrapper A.
+            loop {
+                let _ = sender_b.send(Recipients::One(pk_c.clone()), b"bc-init".as_slice(), true);
+                select! {
+                    msg = receiver_c.recv() => {
+                        let (from, body) = msg.unwrap();
+                        if from == pk_b && body.as_ref() == b"bc-init" {
+                            break;
+                        }
+                    },
+                    _ = world.sleep(Duration::from_millis(30)) => {},
+                }
+            }
+
+            let ip_ns = union(&union(b"test_namespace", b"_TRACKER"), b"_IP");
+
+            let ctx_byz = host_byz.context();
+            let ctx_r1 = host_rogue_1.context();
+            let ctx_r2 = host_rogue_2.context();
+            let big_frame = LIMIT + MAX_PAYLOAD_OVERHEAD + 4096;
+
+            // A rejected reservation can close a fully authenticated socket. Only the admitted
+            // peer actor sends A's greeting, before it reads the first frame from this client.
+            let admitted = async |label: &'static str| {
+                loop {
+                    if let Some((tx, mut rx)) = dial_as(
+                        ctx_byz.child(label),
+                        signer_byz.clone(),
+                        addr_a,
+                        pk_a.clone(),
+                        big_frame,
+                    )
+                    .await
+                        && let Ok(frame) = rx.recv().await
+                    {
+                        let cfg = types::PayloadConfig {
+                            max_bit_vec: MAX_PEER_SET_SIZE,
+                            max_peers: MAX_GOSSIP_PEERS,
+                            max_data_length: LIMIT as usize,
+                            max_signature_size: ed25519::Signature::SIZE,
+                            keyed: Some(ed25519::Signature::SIZE),
+                        };
+                        let greeting =
+                            types::Payload::<ed25519::PublicKey>::decode_cfg(frame, &cfg).unwrap();
+                        assert!(
+                            matches!(greeting, types::Payload::Greeting(info) if info.name == pk_a)
+                        );
+                        break (tx, rx);
+                    }
+                    world.sleep(Duration::from_millis(60)).await;
+                }
+            };
+
+            // Untracked identities and A's own key cannot authenticate.
+            assert!(
+                dial_as(
+                    ctx_r1.child("untracked"),
+                    signer_rogue.clone(),
+                    addr_a,
+                    pk_a.clone(),
+                    big_frame,
+                )
+                .await
+                .is_none()
+            );
+            assert!(
+                dial_as(
+                    ctx_r1.child("spoof_self"),
+                    signer_a.clone(),
+                    addr_a,
+                    pk_a.clone(),
+                    big_frame,
+                )
+                .await
+                .is_none()
+            );
+
+            // Each non-greeting frame must fail as the first message on a fresh connection.
+            for (tag, first_frame) in [
+                (
+                    "missing_g_data",
+                    types::Payload::<ed25519::PublicKey>::Data(Data {
+                        channel: 0,
+                        message: IoBuf::from(b"pre-greeting".as_slice()),
+                    })
+                    .encode(),
+                ),
+                (
+                    "missing_g_bv",
+                    types::Payload::<ed25519::PublicKey>::BitVec(types::BitVec {
+                        index: 0,
+                        bits: BitMap::<1>::zeroes(4),
+                    })
+                    .encode(),
+                ),
+                (
+                    "missing_g_peers",
+                    types::Payload::<ed25519::PublicKey>::Peers(Vec::new()).encode(),
+                ),
+            ] {
+                let (mut tx, rx) = admitted(tag).await;
+                tx.send(first_frame).await.unwrap();
+                wait_closed(&world, rx, tag).await;
+                drop(tx);
+                world.sleep(Duration::from_millis(60)).await;
+            }
+
+            // Check the signature, namespace, identity and timestamp independently.
+            let now_ms = world.current().epoch_millis();
+            let mut forged = sign_info(&ip_ns, &signer_byz, pk_byz.clone(), addr_byz, now_ms);
+            let mut sig_bytes = forged.signature.0.as_ref().to_vec();
+            sig_bytes[0] ^= 0xFF;
+            forged.signature = types::RawSignature(sig_bytes.into());
+
+            let wrong_ns = sign_info(b"wrong_ns", &signer_byz, pk_byz.clone(), addr_byz, now_ms);
+            let wrong_name = sign_info(
+                &ip_ns,
+                &signer_rogue,
+                signer_rogue.public_key(),
+                addr_byz,
+                now_ms,
+            );
+            let future_ts = sign_info(
+                &ip_ns,
+                &signer_byz,
+                pk_byz.clone(),
+                addr_byz,
+                now_ms + 100_000,
+            );
+            let max_ts = sign_info(&ip_ns, &signer_byz, pk_byz.clone(), addr_byz, u64::MAX);
+
+            for (tag, bad_info) in [
+                ("forged_g", forged),
+                ("wrong_ns_g", wrong_ns),
+                ("wrong_name_g", wrong_name),
+                ("future_ts_g", future_ts),
+                ("max_ts_g", max_ts),
+            ] {
+                let (mut tx, rx) = admitted(tag).await;
+                tx.send(types::Payload::Greeting(bad_info).encode())
+                    .await
+                    .unwrap();
+                wait_closed(&world, rx, tag).await;
+                drop(tx);
+                world.sleep(Duration::from_millis(60)).await;
+            }
+
+            // Duplicate greeting must disconnect.
+            let (mut tx, rx) = admitted("dup_g").await;
+            let valid_g = sign_info(
+                &ip_ns,
+                &signer_byz,
+                pk_byz.clone(),
+                addr_byz,
+                world.current().epoch_millis(),
+            );
+            tx.send(types::Payload::Greeting(valid_g.clone()).encode())
+                .await
+                .unwrap();
+            tx.send(types::Payload::Greeting(valid_g).encode())
+                .await
+                .unwrap();
+            wait_closed(&world, rx, "dup_g").await;
+            drop(tx);
+            world.sleep(Duration::from_millis(60)).await;
+
+            // Four peer records exceed the configured limit of three.
+            let (mut tx, rx) = admitted("too_many_peers").await;
+            let ts = world.current().epoch_millis();
+            let g = sign_info(&ip_ns, &signer_byz, pk_byz.clone(), addr_byz, ts);
+            tx.send(types::Payload::Greeting(g.clone()).encode())
+                .await
+                .unwrap();
+            let too_many = vec![g.clone(); MAX_GOSSIP_PEERS + 1];
+            tx.send(types::Payload::Peers(too_many).encode())
+                .await
+                .unwrap();
+            wait_closed(&world, rx, "too_many_peers").await;
+            drop(tx);
+            world.sleep(Duration::from_millis(60)).await;
+
+            // Mixed valid + forged Peers batch must disconnect.
+            let (mut tx, rx) = admitted("mixed_forged_peers").await;
+            let ts = world.current().epoch_millis();
+            let g = sign_info(&ip_ns, &signer_byz, pk_byz.clone(), addr_byz, ts);
+            let mut bad_c = sign_info(&ip_ns, &signer_c, pk_c.clone(), addr_c, ts);
+            let mut bad_sig = bad_c.signature.0.as_ref().to_vec();
+            bad_sig[1] ^= 0x01;
+            bad_c.signature = types::RawSignature(bad_sig.into());
+            tx.send(types::Payload::Greeting(g.clone()).encode())
+                .await
+                .unwrap();
+            tx.send(types::Payload::Peers(vec![g, bad_c]).encode())
+                .await
+                .unwrap();
+            wait_closed(&world, rx, "mixed_forged_peers").await;
+            drop(tx);
+            world.sleep(Duration::from_millis(60)).await;
+
+            // A valid greeting establishes the connection for the gossip checks.
+            let (mut tx, rx) = admitted("edge_combo").await;
+            let ts = world.current().epoch_millis();
+            let g = sign_info(&ip_ns, &signer_byz, pk_byz.clone(), addr_byz, ts);
+            tx.send(types::Payload::Greeting(g).encode()).await.unwrap();
+
+            // Unknown BitVec index u64::MAX must be ignored (connection stays open).
+            tx.send(
+                types::Payload::<ed25519::PublicKey>::BitVec(types::BitVec {
+                    index: u64::MAX,
+                    bits: BitMap::<1>::zeroes(4),
+                })
+                .encode(),
+            )
+            .await
+            .unwrap();
+
+            // Send the newer blackholed PeerInfo (ts + 1) FIRST and the stale rollback PeerInfo
+            // (addr_byz, timestamp 0) SECOND. Because update_keyed applies records in vector order,
+            // accepting the stale record would overwrite addr_bh with addr_byz and prevent A from
+            // dialing ip_blackhole after disconnect.
+            let bh_byz = sign_info(&ip_ns, &signer_byz, pk_byz.clone(), addr_bh, ts + 1);
+            let stale_byz = sign_info(&ip_ns, &signer_byz, pk_byz.clone(), addr_byz, 0);
+            tx.send(types::Payload::Peers(vec![bh_byz, stale_byz]).encode())
+                .await
+                .unwrap();
+
+            // Exact 0-byte and LIMIT-byte Data frames must still be delivered.
+            tx.send(
+                types::Payload::<ed25519::PublicKey>::Data(Data {
+                    channel: 0,
+                    message: IoBuf::from(b"".as_slice()),
+                })
+                .encode(),
+            )
+            .await
+            .unwrap();
+            let (from, body) = receiver_a.recv().await.unwrap();
+            assert_eq!(from, pk_byz);
+            assert!(body.is_empty());
+
+            let exact = vec![0x5Au8; LIMIT as usize];
+            tx.send(
+                types::Payload::<ed25519::PublicKey>::Data(Data {
+                    channel: 0,
+                    message: IoBuf::from(exact.clone()),
+                })
+                .encode(),
+            )
+            .await
+            .unwrap();
+            let (from, body) = receiver_a.recv().await.unwrap();
+            assert_eq!(from, pk_byz);
+            assert_eq!(body.as_ref(), exact.as_slice());
+
+            // Wrong-length BitVec for tracked set 0 (expected 4 bits, sending 1 bit) must close!
+            tx.send(
+                types::Payload::<ed25519::PublicKey>::BitVec(types::BitVec {
+                    index: 0,
+                    bits: BitMap::<1>::zeroes(1),
+                })
+                .encode(),
+            )
+            .await
+            .unwrap();
+            wait_closed(&world, rx, "wrong_len_bv").await;
+            drop(tx);
+
+            // Give A's dialer time past cooldown to dial the injected blackholed PeerInfo without
+            // wedging.
+            let bh_before = net.statistics().blackholes;
+            world.sleep(Duration::from_millis(200)).await;
+            assert!(
+                net.statistics().blackholes > bh_before,
+                "expected A to adopt and dial Byz's newer blackholed PeerInfo (ts + 1)"
+            );
+
+            // Reject oversized data, unregistered channels and oversized bit vectors.
+            for (tag, frame) in [
+                (
+                    "oversized_data",
+                    types::Payload::<ed25519::PublicKey>::Data(Data {
+                        channel: 0,
+                        message: IoBuf::from(vec![0x99u8; LIMIT as usize + 1]),
+                    })
+                    .encode(),
+                ),
+                (
+                    "bad_channel",
+                    types::Payload::<ed25519::PublicKey>::Data(Data {
+                        channel: u64::MAX,
+                        message: IoBuf::from(b"bad-ch".as_slice()),
+                    })
+                    .encode(),
+                ),
+                (
+                    "oversized_bv",
+                    types::Payload::<ed25519::PublicKey>::BitVec(types::BitVec {
+                        // An unknown set would be ignored after a successful decode.
+                        index: u64::MAX,
+                        bits: BitMap::<1>::zeroes(MAX_PEER_SET_SIZE + 1),
+                    })
+                    .encode(),
+                ),
+            ] {
+                let (mut tx, rx) = admitted(tag).await;
+                let g = sign_info(
+                    &ip_ns,
+                    &signer_byz,
+                    pk_byz.clone(),
+                    addr_byz,
+                    world.current().epoch_millis(),
+                );
+                tx.send(types::Payload::Greeting(g).encode()).await.unwrap();
+                tx.send(frame).await.unwrap();
+                wait_closed(&world, rx, tag).await;
+                drop(tx);
+                world.sleep(Duration::from_millis(60)).await;
+            }
+
+            // Fill all inbound slots across two subnets and verify their timeout independently
+            // of which side dials when C rejoins.
+            host_c.crash();
+            let slow_held = stall_handshakes(&host_a.context(), [&ctx_r1, &ctx_r2], addr_a).await;
+
+            // Restart honest C while Slowloris sockets remain open and verify C <-> A reconnects.
+            let restarted_c = host_c.restart();
+            let (mut net_c2, mut oracle_c2) = Network::new(
+                restarted_c.child("network"),
+                make_cfg(signer_c.clone(), addr_c, false),
+            );
+            let (mut sender_c2, mut receiver_c2) =
+                net_c2.register(0, Quota::per_second(NZU32!(500)));
+            oracle_c2.track(0, keyed_peers(full_set.clone()));
+            net_c2.start();
+            let mut c_to_a = false;
+            let mut a_to_c = false;
+            while !(c_to_a && a_to_c) {
+                let _ = sender_c2.send(Recipients::One(pk_a.clone()), b"c-rejoin".as_slice(), true);
+                let _ = sender_a.send(Recipients::One(pk_c.clone()), b"a-rejoin".as_slice(), true);
+                select! {
+                    msg = receiver_a.recv() => {
+                        let (from, body) = msg.unwrap();
+                        if from == pk_c && body.as_ref() == b"c-rejoin" {
+                            c_to_a = true;
+                        }
+                    },
+                    msg = receiver_c2.recv() => {
+                        let (from, body) = msg.unwrap();
+                        if from == pk_a && body.as_ref() == b"a-rejoin" {
+                            a_to_c = true;
+                        }
+                    },
+                    _ = world.sleep(Duration::from_millis(30)) => {},
+                }
+            }
+            drop(slow_held);
+
+            // Verify application delivery on the slow connection before withholding reads.
+            let (mut tx, mut rx) = admitted("evict_slow").await;
+            let greeting = sign_info(
+                &ip_ns,
+                &signer_byz,
+                pk_byz.clone(),
+                addr_byz,
+                world.current().epoch_millis(),
+            );
+            tx.send(types::Payload::Greeting(greeting).encode())
+                .await
+                .unwrap();
+            tx.send(
+                types::Payload::<ed25519::PublicKey>::Data(Data {
+                    channel: 0,
+                    message: IoBuf::from(b"before-evict".as_slice()),
+                })
+                .encode(),
+            )
+            .await
+            .unwrap();
+            loop {
+                let (from, body) = receiver_a.recv().await.unwrap();
+                if from == pk_c && body.as_ref() == b"c-rejoin" {
+                    continue;
+                }
+                assert_eq!(
+                    (from, body.as_ref()),
+                    (pk_byz.clone(), b"before-evict".as_slice())
+                );
+                break;
+            }
+
+            arm_slow_reader(&mut sender_a, &pk_byz, &mut rx).await;
+            stall_writer(
+                &net,
+                &host_a,
+                &mut sender_a,
+                &pk_byz,
+                vec![0x77; LIMIT as usize],
+                100,
+            )
+            .await;
+
+            confirm_live_peer(&mut tx, &mut receiver_a, &pk_byz, b"window-full").await;
+
+            // Evict the slow peer only after validating the reverse path.
+            let evict_time = world.current();
+            for oracle in [&mut oracle_a, &mut oracle_b, &mut oracle_c2] {
+                oracle.track(1, keyed_peers(honest_set.clone()));
+                oracle.track(2, keyed_peers(honest_set.clone()));
+            }
+            assert!(oracle_a.peer_set(2).await.is_some());
+
+            // Check the old socket within the same 50 ms budget as the release.
+            assert_closed_without_peer_payload(
+                &host_a,
+                &mut receiver_a,
+                &pk_byz,
+                (tx, rx),
+                evict_time,
+                "discovery evicted slow-reader",
+            )
+            .await;
+
+            // The restarted C can exchange traffic with both A and B.
+            let mut c_to_b = false;
+            let mut b_to_c = false;
+            let mut c_to_a = false;
+            let mut a_to_c = false;
+            while !(c_to_b && b_to_c && c_to_a && a_to_c) {
+                if !c_to_b {
+                    let _ = sender_c2.send(Recipients::One(pk_b.clone()), b"c-ok".as_slice(), true);
+                }
+                if !b_to_c {
+                    let _ = sender_b.send(Recipients::One(pk_c.clone()), b"b-ok".as_slice(), true);
+                }
+                if !c_to_a {
+                    let _ =
+                        sender_c2.send(Recipients::One(pk_a.clone()), b"ca-ok".as_slice(), true);
+                }
+                if !a_to_c {
+                    let _ = sender_a.send(Recipients::One(pk_c.clone()), b"ac-ok".as_slice(), true);
+                }
+                select! {
+                    msg = receiver_b.recv() => {
+                        let (from, body) = msg.unwrap();
+                        if from == pk_c && body.as_ref() == b"c-ok" {
+                            c_to_b = true;
+                        }
+                    },
+                    msg = receiver_a.recv() => {
+                        let (from, body) = msg.unwrap();
+                        if from == pk_c && body.as_ref() == b"ca-ok" {
+                            c_to_a = true;
+                        }
+                    },
+                    msg = receiver_c2.recv() => {
+                        let (from, body) = msg.unwrap();
+                        if from == pk_b && body.as_ref() == b"b-ok" {
+                            b_to_c = true;
+                        } else if from == pk_a && body.as_ref() == b"ac-ok" {
+                            a_to_c = true;
+                        }
+                    },
+                    _ = world.sleep(Duration::from_millis(30)) => {},
+                }
             }
         });
     }

@@ -203,8 +203,7 @@ mod test {
     use commonware_cryptography::{
         Digest as _, Digestible, Signer as _,
         certificate::{
-            self, Attestation, ConstantProvider, Provider, Scoped, Verification, Verifier,
-            mocks::Fixture,
+            self, ConstantProvider, Provider, Scoped, Verifier, indexed::Index, mocks::Fixture,
         },
         ed25519,
         sha256::Digest as Sha256Digest,
@@ -222,7 +221,7 @@ mod test {
     use commonware_storage::archive::immutable;
     use commonware_utils::{
         Acknowledgement, NZDuration, NZU8, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, TestRng,
-        channel::oneshot, iter::NonEmpty, non_empty, probability, sync::Mutex, test_rng,
+        channel::oneshot, non_empty, probability, sync::Mutex, test_rng,
     };
     use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc, time::Duration};
 
@@ -364,53 +363,25 @@ mod test {
         }
     }
 
-    /// Wraps the mock scheme so it can verify certificates without exposing participants.
+    mod indexed {
+        commonware_cryptography::impl_certificate_indexed!(
+            super::Epoch;
+            Mock => super::Scheme,
+        );
+    }
+
+    /// A verifier whose bounded codec needs the proposal's epoch to select a decoder.
     #[derive(Clone, Debug)]
-    struct MaybeEnumerableScheme {
-        inner: Scheme,
-        enumerable: bool,
+    struct ProbeVerifier {
+        scheme: Scheme,
+        index: Index<Epoch, indexed::Kind>,
     }
 
-    impl MaybeEnumerableScheme {
-        const fn enumerable(inner: Scheme) -> Self {
-            Self {
-                inner,
-                enumerable: true,
-            }
-        }
-
-        const fn participantless(inner: Scheme) -> Self {
-            Self {
-                inner,
-                enumerable: false,
-            }
-        }
-
-        fn wrap_attestation(attestation: Attestation<Scheme>) -> Attestation<Self> {
-            Attestation {
-                signer: attestation.signer,
-                signature: attestation.signature,
-            }
-        }
-
-        fn unwrap_attestation(attestation: Attestation<Self>) -> Attestation<Scheme> {
-            Attestation {
-                signer: attestation.signer,
-                signature: attestation.signature,
-            }
-        }
-
-        const fn certificate_codec_config_unbounded()
-        -> <<Scheme as Verifier>::Certificate as Read>::Cfg {
-            Scheme::certificate_codec_config_unbounded()
-        }
-    }
-
-    impl Verifier for MaybeEnumerableScheme {
+    impl Verifier for ProbeVerifier {
         type Subject<'a, D: commonware_cryptography::Digest> =
             commonware_consensus::simplex::types::Subject<'a, D>;
         type Faults = <Scheme as Verifier>::Faults;
-        type Certificate = <Scheme as Verifier>::Certificate;
+        type Certificate = indexed::Certificate;
 
         fn verify_certificate<R, D>(
             &self,
@@ -423,22 +394,9 @@ mod test {
             R: rand_core::CryptoRng,
             D: commonware_cryptography::Digest,
         {
-            self.inner
+            let indexed::Certificate::Mock(certificate) = certificate;
+            self.scheme
                 .verify_certificate(rng, subject, certificate, strategy)
-        }
-
-        fn verify_certificates<'a, R, D>(
-            &self,
-            rng: &mut R,
-            certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
-            strategy: &impl Strategy,
-        ) -> Vec<bool>
-        where
-            R: rand_core::CryptoRng,
-            D: commonware_cryptography::Digest,
-            Self::Subject<'a, D>: Copy,
-        {
-            self.inner.verify_certificates(rng, certificates, strategy)
         }
 
         fn max_certificate_size(participants: u32) -> usize {
@@ -446,151 +404,43 @@ mod test {
         }
 
         fn certificate_codec_config(&self) -> <Self::Certificate as commonware_codec::Read>::Cfg {
-            self.inner.certificate_codec_config()
+            indexed::Config::Select(self.index.clone(), ())
         }
     }
 
-    impl certificate::Roster for MaybeEnumerableScheme {
+    impl certificate::Roster for ProbeVerifier {
         type Name = ed25519::PublicKey;
 
         fn me(&self) -> Option<certificate::Membership> {
-            self.inner.me()
+            self.scheme.me()
         }
 
         fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
-            assert!(
-                self.enumerable,
-                "verify-only scheme has no participant metadata"
-            );
-            self.inner.participants()
+            self.scheme.participants()
         }
     }
 
-    impl certificate::Scheme for MaybeEnumerableScheme {
-        type Signature = <Scheme as certificate::Scheme>::Signature;
-
-        fn sign<D: commonware_cryptography::Digest>(
-            &self,
-            subject: Self::Subject<'_, D>,
-        ) -> Option<Attestation<Self>> {
-            self.inner.sign(subject).map(Self::wrap_attestation)
-        }
-
-        fn verify_attestation<R, D>(
-            &self,
-            rng: &mut R,
-            subject: Self::Subject<'_, D>,
-            attestation: &Attestation<Self>,
-            strategy: &impl Strategy,
-        ) -> bool
-        where
-            R: rand_core::CryptoRng,
-            D: commonware_cryptography::Digest,
-        {
-            let attestation = Attestation::<Scheme> {
-                signer: attestation.signer,
-                signature: attestation.signature.clone(),
-            };
-            self.inner
-                .verify_attestation(rng, subject, &attestation, strategy)
-        }
-
-        fn verify_attestations<R, D, I>(
-            &self,
-            rng: &mut R,
-            subject: Self::Subject<'_, D>,
-            attestations: I,
-            strategy: &impl Strategy,
-        ) -> Verification<Self>
-        where
-            R: rand_core::CryptoRng,
-            D: commonware_cryptography::Digest,
-            I: IntoIterator<Item = Attestation<Self>>,
-            I::IntoIter: Send,
-        {
-            let verification = self.inner.verify_attestations(
-                rng,
-                subject,
-                attestations.into_iter().map(Self::unwrap_attestation),
-                strategy,
-            );
-            Verification::new(
-                verification
-                    .verified
-                    .into_iter()
-                    .map(Self::wrap_attestation)
-                    .collect(),
-                verification.invalid,
-            )
-        }
-
-        fn optimistic_assemble<'a, R, D, I, J>(
-            &self,
-            rng: &mut R,
-            subject: Self::Subject<'_, D>,
-            pending: I,
-            verified: J,
-            strategy: &impl Strategy,
-        ) -> Result<Self::Certificate, Verification<Self>>
-        where
-            R: rand_core::CryptoRng,
-            D: commonware_cryptography::Digest,
-            I: IntoIterator<Item = Attestation<Self>>,
-            I::IntoIter: ExactSizeIterator + Send,
-            J: IntoIterator<Item = &'a Attestation<Self>>,
-            J::IntoIter: Send,
-        {
-            certificate::optimistic_assemble::<Self, _, D, _, _>(
-                self, rng, subject, pending, verified, strategy,
-            )
-        }
-
-        fn assemble<I>(
-            &self,
-            attestations: NonEmpty<I>,
-            strategy: &impl Strategy,
-        ) -> Result<Self::Certificate, certificate::AssemblyError>
-        where
-            I: Iterator<Item = Attestation<Self>> + Send,
-        {
-            self.inner.assemble(
-                non_empty![@attestations.into_iter().map(Self::unwrap_attestation)],
-                strategy,
-            )
-        }
-
-        fn is_attributable() -> bool {
-            Scheme::is_attributable()
-        }
-
-        fn is_batchable() -> bool {
-            Scheme::is_batchable()
-        }
-    }
-
-    /// Serves a participant-less verifier from `scoped` and the full signing scheme from `scheme`.
+    /// Serves a shared verifier for proofs and an epoch roster for sampling.
     #[derive(Clone)]
-    struct ParticipantlessAllProvider {
-        verifier: Arc<MaybeEnumerableScheme>,
-        scheme: Arc<MaybeEnumerableScheme>,
-    }
+    struct ProbeProvider(Arc<ProbeVerifier>);
 
-    impl Provider for ParticipantlessAllProvider {
+    impl Provider for ProbeProvider {
         type Scope = Epoch;
-        type Verifier = MaybeEnumerableScheme;
+        type Verifier = ProbeVerifier;
 
-        fn scoped(&self, _: Epoch) -> Option<Scoped<MaybeEnumerableScheme>> {
-            Some(Scoped::verifier(self.verifier.clone()))
+        fn scoped(&self, epoch: Epoch) -> Option<Scoped<ProbeVerifier>> {
+            self.0.index.get(epoch)?;
+            Some(Scoped::verifier(self.0.clone()))
         }
 
-        fn verifier(&self, _: Epoch) -> Option<Arc<MaybeEnumerableScheme>> {
-            Some(self.scheme.clone())
+        fn verifier(&self, epoch: Epoch) -> Option<Arc<ProbeVerifier>> {
+            (epoch == Epoch::zero()).then(|| self.0.clone())
         }
 
         fn certificate_codec_config_unbounded(
             &self,
         ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
-            MaybeEnumerableScheme::certificate_codec_config_unbounded()
+            self.0.certificate_codec_config()
         }
     }
 
@@ -1595,10 +1445,9 @@ mod test {
         });
     }
 
-    /// An all-epoch verifier may be unable to enumerate participants. Probe must verify with it
-    /// but size peer samples from the epoch-scoped committee.
+    /// A verify-only scope supplies the decoder. Sampling needs the epoch's roster.
     #[test]
-    fn test_sample_size_uses_scoped_scheme_with_participantless_all_verifier() {
+    fn test_probe_selects_the_epoch_decoder_with_a_verify_only_scope() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|context| async move {
             let mut rng = test_rng();
@@ -1608,14 +1457,15 @@ mod test {
                 verifier,
                 ..
             } = scheme_mocks::fixture(&mut rng, b"_COMMONWARE_GLUE_FD_ALL_VERIFIER", 4);
-            let schemes: Vec<_> = schemes
-                .into_iter()
-                .map(MaybeEnumerableScheme::enumerable)
-                .collect();
-            let provider = ParticipantlessAllProvider {
-                verifier: Arc::new(MaybeEnumerableScheme::participantless(verifier.clone())),
-                scheme: Arc::new(MaybeEnumerableScheme::enumerable(verifier)),
-            };
+
+            // Both epochs share a verifier. Only the first supplies a roster for sampling.
+            let index = Index::new();
+            index.set(Epoch::zero(), indexed::Kind::Mock);
+            index.set(Epoch::new(1), indexed::Kind::Mock);
+            let provider = ProbeProvider(Arc::new(ProbeVerifier {
+                scheme: verifier,
+                index,
+            }));
 
             let (network, oracle) = Network::new_with_peers(
                 context.child("network"),
@@ -1645,23 +1495,18 @@ mod test {
                 .register(PROBE_CHANNEL, TEST_QUOTA)
                 .await
                 .expect("failed to register probe channel");
-            let (probe, probe_mailbox) = Probe::<
-                _,
-                MaybeEnumerableScheme,
-                ParticipantlessAllProvider,
-                Variant,
-                _,
-                ed25519::PublicKey,
-                _,
-            >::new(Config {
-                context: context.child("probe"),
-                provider,
-                strategy: Sequential,
-                mailbox_size: NZUsize!(100),
-                blocker: oracle.control(participants[0].clone()),
-                minimum_epoch: Epoch::zero(),
-                retry_timeout: NZDuration!(Duration::from_secs(3600)),
-            });
+            let (probe, probe_mailbox) =
+                Probe::<_, ProbeVerifier, ProbeProvider, Variant, _, ed25519::PublicKey, _>::new(
+                    Config {
+                        context: context.child("probe"),
+                        provider,
+                        strategy: Sequential,
+                        mailbox_size: NZUsize!(100),
+                        blocker: oracle.control(participants[0].clone()),
+                        minimum_epoch: Epoch::zero(),
+                        retry_timeout: NZDuration!(Duration::from_secs(3600)),
+                    },
+                );
             let _probe = probe.start(probe_network);
             let mut subscription = probe_mailbox.subscribe();
 
@@ -1675,7 +1520,9 @@ mod test {
                         .expect("failed to register peer probe channel"),
                 );
             }
-            let (_, finalization) = build_finalization_at(&schemes, Epoch::zero(), 1, 1);
+
+            // The proof is from an epoch with a decoder and no accessible roster.
+            let (_, finalization) = build_finalization_at(&schemes, Epoch::new(1), 2, 2);
             for (sender, _) in &peer_channels {
                 let mut sender = sender.clone();
                 sender.send(
@@ -1687,7 +1534,8 @@ mod test {
 
             context.sleep(Duration::from_millis(100)).await;
             let floor = subscription.try_recv().expect("floor resolved");
-            assert_eq!(floor, finalization);
+            assert_eq!(floor.encode(), finalization.encode());
+            assert!(oracle.blocked().await.unwrap().is_empty());
         });
     }
 

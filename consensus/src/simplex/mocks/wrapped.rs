@@ -179,7 +179,6 @@ where
     where
         R: rand_core::CryptoRng,
         D: Digest,
-        Self::Subject<'a, D>: Copy,
     {
         self.inner.verify_certificates(rng, certificates, strategy)
     }
@@ -325,6 +324,14 @@ where
             return result.and(Err(AssemblyError::RecoveryFailed));
         }
         result
+    }
+
+    fn is_stateful(&self) -> bool {
+        self.inner.is_stateful()
+    }
+
+    fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {
+        self.inner.recover_signature(signature)
     }
 
     fn is_attributable() -> bool {

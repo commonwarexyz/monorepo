@@ -649,22 +649,21 @@ macro_rules! impl_certificate_mock {
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
-                Self::Subject<'a, D>: Copy,
             {
                 // A mock that is not batchable verifies each certificate once.
                 if !BATCHABLE {
                     return certificates
                         .iter()
+                        .cloned()
                         .map(|(subject, certificate)| {
-                            self.generic.verify_certificate(rng, *subject, certificate)
+                            self.generic.verify_certificate(rng, subject, certificate)
                         })
                         .collect();
                 }
 
                 $crate::certificate::bisect(certificates, |range| {
-                    let (first, rest) =
-                        range.split_first().expect("bisection ranges are non-empty");
-                    let range = commonware_utils::iter::NonEmpty::new(*first, rest.iter().copied());
+                    let range = commonware_utils::iter::NonEmpty::try_new(range.iter().cloned())
+                        .expect("bisection ranges are non-empty");
                     self.generic.verify_certificates(rng, range)
                 })
             }

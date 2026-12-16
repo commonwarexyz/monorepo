@@ -40,7 +40,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{
     Digest as _, Digestible, Hasher, Sha256, Signer as _,
-    certificate::{ConstantProvider, Provider, mocks::Fixture},
+    certificate::{ConstantProvider, Provider, ScopeCfg, mocks::Fixture},
     ed25519, sha256,
 };
 use commonware_p2p::{max_message_size, utils::mux};
@@ -81,7 +81,7 @@ pub(super) fn qmdb_config(prefix: &str, page_cache: CacheRef) -> fixed::Config<T
         },
         log: FixedLogConfig {
             partition: format!("{prefix}-qmdb-log-journal"),
-            items_per_blob: NZU64!(7),
+            items_per_blob: LOG_ITEMS_PER_BLOB,
             page_cache,
             write_buffer: IO_BUFFER_SIZE,
             replay_buffer: IO_BUFFER_SIZE,
@@ -230,8 +230,13 @@ impl App {
     }
 }
 
-impl<E: Spawner + StorageContext, S: simplex::scheme::CertificateVerifier<sha256::Digest>>
-    Application<E> for App<S>
+impl<E, S> Application<E> for App<S>
+where
+    E: Spawner + StorageContext,
+    S: simplex::scheme::CertificateVerifier<
+            sha256::Digest,
+            Certificate: Read<Cfg: ScopeCfg<Epoch>>,
+        >,
 {
     type Verifier = S;
     type Context = Context<sha256::Digest, ed25519::PublicKey>;
@@ -667,9 +672,9 @@ where
             },
         );
 
-        // Observe the oldest operation QMDB still retains, to assert pruning ran.
+        // Observe the first readable operation after pruning.
         let prune_observer = stateful_mailbox.clone();
-        let oldest_retained: OldestRetained = Arc::new(move || {
+        let pruning_boundary: PruningBoundary = Arc::new(move || {
             let mailbox = prune_observer.clone();
             Box::pin(async move {
                 let databases = mailbox.subscribe_databases().await;
@@ -731,6 +736,7 @@ where
                 mailbox_size: NZUsize!(3),
                 epoch,
                 floor,
+                views_per_section: NZU64!(16),
                 replay_buffer: IO_BUFFER_SIZE,
                 write_buffer: IO_BUFFER_SIZE,
                 page_cache: page_cache.clone(),
@@ -813,7 +819,7 @@ where
                 marshal: marshal_mailbox,
                 state_sync_resumed,
                 state_sync_height,
-                oldest_retained,
+                pruning_boundary,
             },
         )
     }

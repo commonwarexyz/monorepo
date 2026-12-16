@@ -667,6 +667,7 @@ where
         let verifier_provider = self.verifier_provider.clone();
         let context = self.context.clone();
         let marshal = self.marshal.clone();
+        let gates = self.gates.clone();
         let epocher = self.epocher.clone();
         let proposal_parent_fetch_duration = self.proposal_parent_fetch_duration.clone();
         let ancestor_fetch_duration = self.ancestor_fetch_duration.clone();
@@ -689,10 +690,10 @@ where
             // may still be uncertified, so a fetch must stay round-bound until the
             // block is returned.
             let (parent_view, parent_commitment) = consensus_context.parent;
-            let parent_request =
-                marshal.subscribe_by_commitment(parent_commitment, parent_fallback);
             let parent_timer = proposal_parent_fetch_duration.timer(&*context);
-            let Ok(parent) = parent_request.await else {
+            let Some(parent) =
+                build::parent(&gates, &marshal, parent_commitment, parent_fallback).await
+            else {
                 debug!(
                     ?parent_commitment,
                     reason = "failed to fetch parent block",

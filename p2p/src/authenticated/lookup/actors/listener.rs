@@ -1,7 +1,7 @@
 //! Listener
 
 use crate::authenticated::{
-    Mailbox as SpawnerMailbox, Suite,
+    Mailbox as SpawnerMailbox, Suite, connection,
     lookup::actors::{spawner, tracker},
     stream::Config as StreamConfig,
 };
@@ -242,11 +242,10 @@ where
         );
 
         // Start listening for incoming connections
-        let mut listener = self
-            .context
-            .bind(self.address)
-            .await
-            .expect("failed to bind listener");
+        let Some(mut listener) = connection::bind(self.context.as_present(), self.address).await
+        else {
+            return;
+        };
 
         // Loop over incoming connections
         let mut accepted = 0;
@@ -348,22 +347,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticated::dialing::Decision;
+    use crate::authenticated::{dialing::Decision, stream::test_upgrader};
     use commonware_actor::mailbox;
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer as _,
+        Signer as _,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_macros::test_traced;
     use commonware_runtime::{
         Error as RuntimeError, Runner as _, Stream, Supervisor as _, deterministic,
     };
-    use commonware_stream::{
-        SakeCupsSuite,
-        cups::{self, Cups},
-        sake::{self, Sake},
-        utils::Timeout,
-    };
+    use commonware_stream::{SakeCupsSuite, cups, sake, utils::Timeout};
     use commonware_utils::{NZDuration, NZU32, NZUsize};
     use std::{
         net::{IpAddr, Ipv4Addr},
@@ -397,13 +391,10 @@ mod tests {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
-            let handshake = Cups::<_, ChaCha20Poly1305>::new(
-                Sake::new(
-                    PrivateKey::from_seed(1).public_key(),
-                    Duration::from_secs(1),
-                    Duration::from_secs(1),
-                )
-                .with(PrivateKey::from_seed(1), sake::X25519),
+            let handshake = test_upgrader(
+                PrivateKey::from_seed(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
             );
 
             let (updates_tx, updates_rx) = Mailbox::new();
@@ -577,13 +568,10 @@ mod tests {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
-            let handshake = Cups::<_, ChaCha20Poly1305>::new(
-                Sake::new(
-                    PrivateKey::from_seed(1).public_key(),
-                    Duration::from_secs(1),
-                    Duration::from_secs(1),
-                )
-                .with(PrivateKey::from_seed(1), sake::X25519),
+            let handshake = test_upgrader(
+                PrivateKey::from_seed(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
             );
 
             let (_updates_tx, updates_rx) = Mailbox::new();
@@ -674,13 +662,10 @@ mod tests {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
-            let handshake = Cups::<_, ChaCha20Poly1305>::new(
-                Sake::new(
-                    PrivateKey::from_seed(1).public_key(),
-                    Duration::from_secs(1),
-                    Duration::from_secs(1),
-                )
-                .with(PrivateKey::from_seed(1), sake::X25519),
+            let handshake = test_upgrader(
+                PrivateKey::from_seed(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
             );
 
             let (_updates_tx, updates_rx) = Mailbox::new();
@@ -771,13 +756,10 @@ mod tests {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
-            let handshake = Cups::<_, ChaCha20Poly1305>::new(
-                Sake::new(
-                    PrivateKey::from_seed(1).public_key(),
-                    Duration::from_secs(1),
-                    Duration::from_secs(1),
-                )
-                .with(PrivateKey::from_seed(1), sake::X25519),
+            let handshake = test_upgrader(
+                PrivateKey::from_seed(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
             );
 
             let (updates_tx, updates_rx) = Mailbox::new();
