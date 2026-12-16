@@ -417,6 +417,8 @@ impl<K: Ord + Copy, V> Node<K, V> {
         let (left, right) = children.split_at_mut(i + 1);
         let (low, a) = &mut left[i];
         let (high, b) = &mut right[0];
+        // At exactly one node's capacity, borrowing leaves both siblings half
+        // full. Merging would force the next insertion to split them again.
         let merge = match (&mut *a, &mut *b) {
             (
                 Self::Leaf {
@@ -428,13 +430,13 @@ impl<K: Ord + Copy, V> Node<K, V> {
                     values: bv,
                 },
             ) => {
-                let merge = ak.len() + bk.len() <= Self::LEAF_CAPACITY;
+                let merge = ak.len() + bk.len() < Self::LEAF_CAPACITY;
                 balance(ak, bk, merge);
                 balance(av, bv, merge);
                 merge
             }
             (Self::Branch(a), Self::Branch(b)) => {
-                let merge = a.len() + b.len() <= Self::BRANCH_CAPACITY;
+                let merge = a.len() + b.len() < Self::BRANCH_CAPACITY;
                 balance(a, b, merge);
                 merge
             }
@@ -463,12 +465,19 @@ fn node_sizes(len: usize, capacity: usize) -> impl Iterator<Item = usize> {
 /// Split a full vector and insert into the half containing the vacant slot.
 fn split_insert<T>(left: &mut Vec<T>, pos: usize, value: T) -> Vec<T> {
     let mid = left.len() / 2;
-    let mut right = left.split_off(mid);
     if pos < mid {
+        let right = left.split_off(mid);
         left.insert(pos, value);
-    } else {
-        right.insert(pos - mid, value);
+        return right;
     }
+
+    // The right half needs one more slot than split_off would allocate.
+    // Place the new entry as we move the suffix so each element moves once.
+    let mut right = Vec::with_capacity(left.len());
+    let mut suffix = left.drain(mid..);
+    right.extend(suffix.by_ref().take(pos - mid));
+    right.push(value);
+    right.extend(suffix);
     right
 }
 
@@ -582,6 +591,48 @@ mod tests {
     }
 
     #[test]
+    fn test_sliding_window_keeps_two_leaves() {
+        let capacity = Node::<u32, u64>::LEAF_CAPACITY as u32;
+        let mut tree = BPlusTree::new();
+        for key in 0..=capacity {
+            tree.try_insert(key, u64::from(key)).unwrap();
+        }
+
+        // Deleting the minimum and appending a new maximum should keep both leaves.
+        for key in 0..capacity {
+            assert_eq!(tree.remove(&key), Some(u64::from(key)));
+            assert_eq!(check_node(&tree.root, true), 1);
+            let next = key + capacity + 1;
+            assert!(!tree.try_insert(next, u64::from(next)).unwrap());
+        }
+
+        // Once the two leaves hold less than one leaf's capacity, they merge.
+        assert_eq!(tree.remove(&capacity), Some(u64::from(capacity)));
+        assert_eq!(tree.remove(&(capacity + 1)), Some(u64::from(capacity + 1)));
+        assert_eq!(check_node(&tree.root, true), 0);
+    }
+
+    #[test]
+    fn test_borrow_then_merge_branches() {
+        let half = Node::<u32, u64>::LEAF_CAPACITY / 2;
+        let fanout = Node::<u32, u64>::BRANCH_CAPACITY;
+        let mut tree = BPlusTree::new();
+        for key in 0..u32::try_from((fanout + 1) * half + 1).unwrap() {
+            tree.try_insert(key, u64::from(key)).unwrap();
+        }
+        assert_eq!(check_node(&tree.root, true), 2);
+
+        // The first leaf merge leaves exactly one branch's worth of children.
+        // The next leaf merge leaves one fewer and collapses the root.
+        assert_eq!(tree.remove(&0), Some(0));
+        assert_eq!(check_node(&tree.root, true), 2);
+        for key in 1..=half as u32 {
+            assert_eq!(tree.remove(&key), Some(u64::from(key)));
+        }
+        assert_eq!(check_node(&tree.root, true), 1);
+    }
+
+    #[test]
     fn test_split_and_merge() {
         let mut rng = test_rng();
         let n = Node::<u32, u64>::LEAF_CAPACITY * (Node::<u32, u64>::BRANCH_CAPACITY + 1);
@@ -671,6 +722,8 @@ mod tests {
         assert_eq!(wide.prev_key_value(&u8::MAX).unwrap().0, &1);
         assert_eq!(wide.next_key_value(&0).unwrap().0, &1);
         assert_eq!(wide.remove(&0), Some([0; 4096]));
+        assert!(!wide.is_leaf());
+        assert_eq!(wide.remove(&1), Some([1; 4096]));
         assert!(wide.is_leaf());
     }
 }

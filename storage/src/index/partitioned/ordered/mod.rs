@@ -585,7 +585,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_split_merge_and_reinsert_at_cursor() {
+    fn test_split_borrow_and_reinsert_at_cursor() {
         deterministic::Runner::default().start(|context| async move {
             let mut index = Index::<_, u64, 1>::new(context, WideOneCap::<256>);
 
@@ -610,7 +610,7 @@ mod tests {
             );
 
             // Delete a head with a successor, then the last value of the leftmost key.
-            // Its leaf merges with the right one. Recreating the key must split it again.
+            // The left leaf borrows 25 from its sibling. Recreating 10 fits without a split.
             {
                 let mut cursor = index.get_mut_or_insert(&boundary, 99).unwrap();
                 assert_eq!(cursor.next(), Some(&25));
@@ -626,7 +626,7 @@ mod tests {
                 cursor.insert(11);
                 cursor.insert(12);
             }
-            assert_eq!(index.state.splits.get(), 2);
+            assert_eq!(index.state.splits.get(), 1);
             assert_eq!(index.get(&[1, 10]).copied().collect::<Vec<_>>(), [11, 12]);
             assert_eq!(index.get(&boundary).copied().collect::<Vec<_>>(), [251]);
             assert_eq!((index.keys(), index.items(), index.pruned()), (5, 6, 2));
