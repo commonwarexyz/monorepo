@@ -593,13 +593,18 @@ const LAG_FLOOR_BLOCK: u8 = 7;
 fn lag_floor_steps(waiting: bool) -> Vec<StoreOp> {
     let floor = LAG_FLOOR_BLOCK;
     let (anchor, processed, next) = (floor + 1, floor + 2, floor + 3);
+    // Hold acknowledgements before the first floor to avoid racing the floor's
+    // suspended syncs. In a standalone run (no prior held backlog, processed
+    // height below `floor`, and no earlier floor at or above `floor`), this
+    // holds the first floor's anchor block so three acknowledgements step
+    // through `floor`, `anchor`, and `processed`.
     let mut steps = vec![
         StoreOp::SeedBlock { block_idx: floor },
+        StoreOp::HoldAcks { hold: true },
         StoreOp::SetFloor {
             block_idx: floor,
             late_round: false,
         },
-        StoreOp::HoldAcks { hold: true },
         StoreOp::SeedBlock {
             block_idx: processed,
         },
@@ -609,7 +614,7 @@ fn lag_floor_steps(waiting: bool) -> Vec<StoreOp> {
             block_idx: anchor,
             annotation: DeliverAnnotation::Finalized,
         },
-        StoreOp::AckBlocks { count: 2 },
+        StoreOp::AckBlocks { count: 3 },
         StoreOp::Prune {
             block_idx: processed,
             clamp: true,
@@ -1971,11 +1976,11 @@ mod tests {
     fn lag_floor_steps_are_the_recipe() {
         let recipe = vec![
             StoreOp::SeedBlock { block_idx: 7 },
+            StoreOp::HoldAcks { hold: true },
             StoreOp::SetFloor {
                 block_idx: 7,
                 late_round: false,
             },
-            StoreOp::HoldAcks { hold: true },
             StoreOp::SeedBlock { block_idx: 9 },
             StoreOp::SeedBlock { block_idx: 10 },
             StoreOp::ReportFinalization { block_idx: 10 },
@@ -1983,7 +1988,7 @@ mod tests {
                 block_idx: 8,
                 annotation: DeliverAnnotation::Finalized,
             },
-            StoreOp::AckBlocks { count: 2 },
+            StoreOp::AckBlocks { count: 3 },
             StoreOp::Prune {
                 block_idx: 9,
                 clamp: true,
@@ -2003,6 +2008,20 @@ mod tests {
             format!("{:?}", lag_floor_steps(true)),
             format!("{:?}", &recipe[..11])
         );
+    }
+
+    #[test]
+    fn lag_floor_runs_without_panicking() {
+        for waiting in [false, true] {
+            let ops = after_forced([StoreOp::LagFloor { waiting }]);
+            for unbuffered in [false, true] {
+                fuzz_marshal_actor_store(MarshalActorStoreInput {
+                    raw_bytes: vec![0],
+                    ops: ops.clone(),
+                    unbuffered,
+                });
+            }
+        }
     }
 
     #[test]
