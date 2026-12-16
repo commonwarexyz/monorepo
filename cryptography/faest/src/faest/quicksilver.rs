@@ -5,12 +5,18 @@ use super::{
     params::{D_ZK, Params},
     vole_hash::{ZkHash, ZkHash7},
 };
-use alloc::{vec, vec::Vec};
+use alloc::vec;
 use commonware_cryptography_aes::{
     Aes128, RCON,
     rijndael::{Rijndael192, Rijndael256},
 };
 use zeroize::Zeroize;
+
+const MAX_N_ST: usize = 8;
+const MAX_BLOCK_BYTES: usize = MAX_N_ST * 4;
+const MAX_BETA: usize = 2;
+const MAX_ROUNDS: usize = 14;
+const MAX_RKEYS_BYTES: usize = (MAX_ROUNDS + 1) * MAX_BLOCK_BYTES;
 
 #[inline(always)]
 fn expand_em_round_keys(owf_in: &[u8], lambda: usize, dst: &mut [u8]) {
@@ -695,6 +701,9 @@ fn enc_constraints_prover<Bf: BinaryField, E: ClmulBackend>(
     w_tag: &[Bf],
     k: &[u8],
     k_tag: &[Bf],
+    enc_tags: &mut [Bf],
+    deg7_scratch: &mut [[Bf; 8]],
+    k_deg: &mut [[Bf; 2]],
     n_st: usize,
     rounds: usize,
     eng: E,
@@ -702,21 +711,24 @@ fn enc_constraints_prover<Bf: BinaryField, E: ClmulBackend>(
     let n_st_bits = 32 * n_st;
     let n_st_bytes = n_st * 4;
 
-    let mut state_bits = vec![0u8; n_st_bytes];
-    let mut state_bits_tag = vec![Bf::zero(); n_st_bits];
-    let mut s_tilde = vec![0u8; n_st_bytes];
-    let mut s_tilde_tag = vec![Bf::zero(); n_st_bits];
-    let mut s_dd = vec![0u8; n_st_bytes];
-    let mut s_dd_tag = vec![Bf::zero(); n_st_bits];
-    let mut s_tmp = vec![0u8; n_st_bytes];
-    let mut s_tmp_tag = vec![Bf::zero(); n_st_bits];
-    let mut state_deg7 = vec![[Bf::zero(); 8]; n_st_bytes];
-    let mut state_deg7_tmp = vec![[Bf::zero(); 8]; n_st_bytes];
-    let mut k_deg = vec![[Bf::zero(); 2]; n_st_bytes];
+    let mut state_bits_buf = [0u8; MAX_BLOCK_BYTES];
+    let mut s_tilde_buf = [0u8; MAX_BLOCK_BYTES];
+    let mut s_dd_buf = [0u8; MAX_BLOCK_BYTES];
+    let mut s_tmp_buf = [0u8; MAX_BLOCK_BYTES];
+
+    let state_bits = &mut state_bits_buf[..n_st_bytes];
+    let s_tilde = &mut s_tilde_buf[..n_st_bytes];
+    let s_dd = &mut s_dd_buf[..n_st_bytes];
+    let s_tmp = &mut s_tmp_buf[..n_st_bytes];
+
+    let (state_bits_tag, rest) = enc_tags.split_at_mut(n_st_bits);
+    let (s_tilde_tag, rest) = rest.split_at_mut(n_st_bits);
+    let (s_dd_tag, s_tmp_tag) = rest.split_at_mut(n_st_bits);
+    let (state_deg7, state_deg7_tmp) = deg7_scratch.split_at_mut(n_st_bytes);
 
     add_round_key_prover(
-        &mut state_bits,
-        &mut state_bits_tag,
+        state_bits,
+        state_bits_tag,
         owf_in,
         owf_in_tag,
         k,
@@ -726,25 +738,25 @@ fn enc_constraints_prover<Bf: BinaryField, E: ClmulBackend>(
 
     // Advance through the odd round of each pair using the forward S-box.
     for r in 0..(rounds / 2) {
-        sbox_eval_prover(&mut state_deg7, &state_bits, &state_bits_tag, n_st, eng);
-        shiftrows_prover(&mut state_deg7_tmp, &state_deg7, n_st);
-        mix_columns_prover(&mut state_deg7, &state_deg7_tmp, n_st, eng);
+        sbox_eval_prover(state_deg7, state_bits, state_bits_tag, n_st, eng);
+        shiftrows_prover(state_deg7_tmp, state_deg7, n_st);
+        mix_columns_prover(state_deg7, state_deg7_tmp, n_st, eng);
 
         state_to_bytes_prover(
-            &mut k_deg,
+            k_deg,
             &k[(2 * r + 1) * n_st_bytes..],
             &k_tag[(2 * r + 1) * n_st_bits..],
             n_st,
             eng,
         );
-        add_round_key_bytes_prover_deg7(&mut state_deg7_tmp, &state_deg7, &k_deg, n_st);
+        add_round_key_bytes_prover_deg7(state_deg7_tmp, state_deg7, k_deg, n_st);
 
         // Work back from the recorded even-round state. The last pair uses the output and final
         // round key because the witness omits that state.
         if r == rounds / 2 - 1 {
             add_round_key_prover(
-                &mut s_tilde,
-                &mut s_tilde_tag,
+                s_tilde,
+                s_tilde_tag,
                 owf_out,
                 owf_out_tag,
                 &k[rounds * n_st_bytes..],
@@ -756,8 +768,8 @@ fn enc_constraints_prover<Bf: BinaryField, E: ClmulBackend>(
             s_tilde_tag.copy_from_slice(&w_tag[r * n_st_bits..(r + 1) * n_st_bits]);
         }
 
-        inverse_shiftrows_prover(&mut s_dd, &mut s_dd_tag, &s_tilde, &s_tilde_tag, n_st);
-        inverse_sbox_eval_prover(&mut state_deg7, &s_dd, &s_dd_tag, n_st, eng);
+        inverse_shiftrows_prover(s_dd, s_dd_tag, s_tilde, s_tilde_tag, n_st);
+        inverse_sbox_eval_prover(state_deg7, s_dd, s_dd_tag, n_st, eng);
 
         // The forward and backward states must agree byte by byte at the meeting point.
         for byte_i in 0..n_st_bytes {
@@ -770,12 +782,12 @@ fn enc_constraints_prover<Bf: BinaryField, E: ClmulBackend>(
 
         // Finish the even round only if another pair follows.
         if r != rounds / 2 - 1 {
-            bitwise_mix_column_prover(&mut s_tmp, &mut s_tmp_tag, &s_tilde, &s_tilde_tag, n_st);
+            bitwise_mix_column_prover(s_tmp, s_tmp_tag, s_tilde, s_tilde_tag, n_st);
             add_round_key_prover(
-                &mut state_bits,
-                &mut state_bits_tag,
-                &s_tmp,
-                &s_tmp_tag,
+                state_bits,
+                state_bits_tag,
+                s_tmp,
+                s_tmp_tag,
                 &k[(2 * r + 2) * n_st_bytes..],
                 &k_tag[(2 * r + 2) * n_st_bits..],
                 n_st,
@@ -784,22 +796,9 @@ fn enc_constraints_prover<Bf: BinaryField, E: ClmulBackend>(
     }
 
     state_bits.zeroize();
-    state_bits_tag.zeroize();
     s_tilde.zeroize();
-    s_tilde_tag.zeroize();
     s_dd.zeroize();
-    s_dd_tag.zeroize();
     s_tmp.zeroize();
-    s_tmp_tag.zeroize();
-    for row in &mut state_deg7 {
-        row.zeroize();
-    }
-    for row in &mut state_deg7_tmp {
-        row.zeroize();
-    }
-    for row in &mut k_deg {
-        row.zeroize();
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -810,6 +809,7 @@ fn enc_constraints_verifier<Bf: BinaryField, E: ClmulBackend>(
     owf_out_key: &[Bf],
     w_key: &[Bf],
     rkeys_key: &[Bf],
+    enc_scratch: &mut [Bf],
     delta_i: &[Bf; D_ZK],
     n_st: usize,
     rounds: usize,
@@ -818,41 +818,33 @@ fn enc_constraints_verifier<Bf: BinaryField, E: ClmulBackend>(
     let n_st_bits = 32 * n_st;
     let n_st_bytes = n_st * 4;
 
-    let mut state_bits_key = vec![Bf::zero(); n_st_bits];
-    let mut s_tilde_key = vec![Bf::zero(); n_st_bits];
-    let mut s_dd_key = vec![Bf::zero(); n_st_bits];
-    let mut s_tmp_key = vec![Bf::zero(); n_st_bits];
-    let mut state_key = vec![Bf::zero(); n_st_bytes];
-    let mut state_key_tmp = vec![Bf::zero(); n_st_bytes];
-    let mut k_key_bytes = vec![Bf::zero(); n_st_bytes];
+    let (state_bits_key, rest) = enc_scratch.split_at_mut(n_st_bits);
+    let (s_tilde_key, rest) = rest.split_at_mut(n_st_bits);
+    let (s_dd_key, rest) = rest.split_at_mut(n_st_bits);
+    let (s_tmp_key, rest) = rest.split_at_mut(n_st_bits);
+    let (state_key, rest) = rest.split_at_mut(n_st_bytes);
+    let (state_key_tmp, k_key_bytes) = rest.split_at_mut(n_st_bytes);
 
-    add_round_key_verifier(&mut state_bits_key, owf_in_key, rkeys_key, n_st);
+    add_round_key_verifier(state_bits_key, owf_in_key, rkeys_key, n_st);
 
     // Evaluate the forward side of each round pair at the challenge.
     for r in 0..(rounds / 2) {
-        sbox_eval_verifier(&mut state_key, &state_bits_key, delta_i, n_st, eng);
-        shiftrows_verifier(&mut state_key_tmp, &state_key, n_st);
-        mix_columns_verifier(&mut state_key, &state_key_tmp, n_st, eng);
+        sbox_eval_verifier(state_key, state_bits_key, delta_i, n_st, eng);
+        shiftrows_verifier(state_key_tmp, state_key, n_st);
+        mix_columns_verifier(state_key, state_key_tmp, n_st, eng);
 
         state_to_bytes_verifier(
-            &mut k_key_bytes,
+            k_key_bytes,
             &rkeys_key[(2 * r + 1) * n_st_bits..],
             n_st,
             eng,
         );
-        add_round_key_bytes_verifier(
-            &mut state_key_tmp,
-            &state_key,
-            &k_key_bytes,
-            delta_i,
-            n_st,
-            eng,
-        );
+        add_round_key_bytes_verifier(state_key_tmp, state_key, k_key_bytes, delta_i, n_st, eng);
 
         // Recover the backward side from the witness or the final output.
         if r == rounds / 2 - 1 {
             add_round_key_verifier(
-                &mut s_tilde_key,
+                s_tilde_key,
                 owf_out_key,
                 &rkeys_key[rounds * n_st_bits..],
                 n_st,
@@ -861,8 +853,8 @@ fn enc_constraints_verifier<Bf: BinaryField, E: ClmulBackend>(
             s_tilde_key.copy_from_slice(&w_key[r * n_st_bits..(r + 1) * n_st_bits]);
         }
 
-        inverse_shiftrows_verifier(&mut s_dd_key, &s_tilde_key, n_st);
-        inverse_sbox_eval_verifier(&mut state_key, &s_dd_key, delta_i, n_st, eng);
+        inverse_shiftrows_verifier(s_dd_key, s_tilde_key, n_st);
+        inverse_sbox_eval_verifier(state_key, s_dd_key, delta_i, n_st, eng);
 
         // Hash the differences in the same byte order as the prover.
         for byte_i in 0..n_st_bytes {
@@ -871,10 +863,10 @@ fn enc_constraints_verifier<Bf: BinaryField, E: ClmulBackend>(
 
         // Prepare the next pair with MixColumns and the even round key.
         if r != rounds / 2 - 1 {
-            bitwise_mix_column_verifier(&mut s_tmp_key, &s_tilde_key, n_st);
+            bitwise_mix_column_verifier(s_tmp_key, s_tilde_key, n_st);
             add_round_key_verifier(
-                &mut state_bits_key,
-                &s_tmp_key,
+                state_bits_key,
+                s_tmp_key,
                 &rkeys_key[(2 * r + 2) * n_st_bits..],
                 n_st,
             );
@@ -894,22 +886,35 @@ fn aes_prover_generic<Bf: BinaryField, E: ClmulBackend>(
     owf_in: &[u8],
     owf_out: &[u8],
     chall_2: &[u8],
+    bf_scratch: &mut [Bf],
+    deg7_scratch: &mut [[Bf; 8]],
+    k_deg: &mut [[Bf; 2]],
     params: &Params,
     eng: E,
 ) {
     let ell = params.ell;
     let nb = Bf::NUM_BYTES;
+    let n_st = params.n_st;
+    let block_bits = 32 * n_st;
+    let block_bytes = block_bits / 8;
+    let beta = params.beta;
+    let r = params.r;
+
+    let (w_tag, rest) = bf_scratch.split_at_mut(ell);
+    let (rkeys_tag, rest) = rest.split_at_mut((r + 1) * block_bits);
+    let (in_tag, rest) = rest.split_at_mut(block_bits);
+    let (out_tag, enc_tags) = rest.split_at_mut(beta * block_bits);
 
     // Associate each witness bit with its VOLE tag.
-    let mut w_tag: Vec<Bf> = (0..ell)
-        .map(|row| Bf::load(&v_row[row * nb..(row + 1) * nb]))
-        .collect();
+    for (row, tag) in w_tag.iter_mut().enumerate() {
+        *tag = Bf::load(&v_row[row * nb..(row + 1) * nb]);
+    }
 
     let mut hasher = ZkHash7::<Bf>::new(chall_2);
 
     // Enforce `w * (1 - w) = 0` for every witness bit. In characteristic two the linear coefficient
     // of `(v + wX)(v + (w + 1)X)` is `v`, the bit tag.
-    for tag in &w_tag {
+    for tag in &*w_tag {
         hasher.raise_and_update(tag.square(), *tag, eng);
     }
 
@@ -920,22 +925,17 @@ fn aes_prover_generic<Bf: BinaryField, E: ClmulBackend>(
     let v0 = w_tag[0].mul(w_tag[1], eng);
     hasher.raise_and_update(v0, v1, eng);
 
-    let n_st = params.n_st;
-    let block_bits = 32 * n_st;
-    let block_bytes = block_bits / 8;
-    let beta = params.beta;
-    let r = params.r;
+    let mut inp_buf = [0u8; MAX_BLOCK_BYTES];
+    let mut out_buf = [0u8; MAX_BETA * MAX_BLOCK_BYTES];
+    let mut rkeys_buf = [0u8; MAX_RKEYS_BYTES];
 
-    let mut inp = vec![0u8; block_bytes];
-    let mut out = vec![0u8; beta * block_bytes];
-    let mut rkeys = vec![0u8; (r + 1) * block_bytes];
-    let mut in_tag = vec![Bf::zero(); block_bits];
-    let mut out_tag = vec![Bf::zero(); beta * block_bits];
-    let mut rkeys_tag = vec![Bf::zero(); (r + 1) * block_bits];
+    let inp = &mut inp_buf[..block_bytes];
+    let out = &mut out_buf[..beta * block_bytes];
+    let rkeys = &mut rkeys_buf[..(r + 1) * block_bytes];
 
     // Even-Mansour expands a public key schedule. Standard AES must prove its secret key expansion.
     if params.is_em {
-        expand_em_round_keys(owf_in, Bf::LAMBDA, &mut rkeys);
+        expand_em_round_keys(owf_in, Bf::LAMBDA, rkeys);
         inp.copy_from_slice(&w[..block_bytes]);
         in_tag.copy_from_slice(&w_tag[..block_bits]);
         for i in 0..block_bytes {
@@ -945,15 +945,7 @@ fn aes_prover_generic<Bf: BinaryField, E: ClmulBackend>(
     } else {
         inp.copy_from_slice(&owf_in[..block_bytes]);
         out.copy_from_slice(&owf_out[..beta * block_bytes]);
-        keyexp_constraints_prover(
-            &mut hasher,
-            &mut rkeys,
-            &mut rkeys_tag,
-            w,
-            &w_tag,
-            params,
-            eng,
-        );
+        keyexp_constraints_prover(&mut hasher, rkeys, rkeys_tag, w, w_tag, params, eng);
     }
 
     // Check each encrypted block against its own witness segment.
@@ -964,14 +956,17 @@ fn aes_prover_generic<Bf: BinaryField, E: ClmulBackend>(
         let w_bit_off = params.l_ke + b * params.l_enc;
         enc_constraints_prover(
             &mut hasher,
-            &inp,
-            &in_tag,
+            inp,
+            in_tag,
             &out[b * block_bytes..(b + 1) * block_bytes],
             &out_tag[b * block_bits..(b + 1) * block_bits],
             &w[w_bit_off / 8..],
             &w_tag[w_bit_off..],
-            &rkeys,
-            &rkeys_tag,
+            rkeys,
+            rkeys_tag,
+            enc_tags,
+            deg7_scratch,
+            k_deg,
             n_st,
             r,
             eng,
@@ -989,13 +984,9 @@ fn aes_prover_generic<Bf: BinaryField, E: ClmulBackend>(
 
     hasher.finalize(a0_tilde, a1toi_tilde, &x1_sum, eng);
     x1_sum.zeroize();
-    w_tag.zeroize();
     inp.zeroize();
     out.zeroize();
     rkeys.zeroize();
-    in_tag.zeroize();
-    out_tag.zeroize();
-    rkeys_tag.zeroize();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1010,14 +1001,26 @@ fn aes_verifier_generic<Bf: BinaryField, E: ClmulBackend>(
     chall_2: &[u8],
     delta: &[u8],
     a1toi_tilde: &[u8],
+    bf_scratch: &mut [Bf],
     params: &Params,
     eng: E,
 ) {
     let ell = params.ell;
     let nb = Bf::NUM_BYTES;
-    let mut q_key: Vec<Bf> = (0..ell)
-        .map(|row| Bf::load(&q_row[row * nb..(row + 1) * nb]))
-        .collect();
+    let n_st = params.n_st;
+    let block_bits = 32 * n_st;
+    let block_bytes = block_bits / 8;
+    let beta = params.beta;
+    let r = params.r;
+
+    let (q_key, rest) = bf_scratch.split_at_mut(ell);
+    let (rkeys_key, rest) = rest.split_at_mut((r + 1) * block_bits);
+    let (in_key, rest) = rest.split_at_mut(block_bits);
+    let (out_key, enc_scratch) = rest.split_at_mut(beta * block_bits);
+
+    for (row, key) in q_key.iter_mut().enumerate() {
+        *key = Bf::load(&q_row[row * nb..(row + 1) * nb]);
+    }
 
     let mut b_ctx = ZkHash::<Bf>::new(chall_2);
 
@@ -1044,7 +1047,7 @@ fn aes_verifier_generic<Bf: BinaryField, E: ClmulBackend>(
     }
 
     // Evaluate the bit constraints at the challenge.
-    for &qk in &q_key[..ell] {
+    for &qk in &*q_key {
         let u = qk.add(delta_i[0]).mul(qk, eng).mul(delta_i[4], eng);
         b_ctx.update(u, eng);
     }
@@ -1053,21 +1056,12 @@ fn aes_verifier_generic<Bf: BinaryField, E: ClmulBackend>(
     let v = q_key[0].mul(q_key[1], eng).mul(delta_i[4], eng);
     b_ctx.update(v, eng);
 
-    let n_st = params.n_st;
-    let block_bits = 32 * n_st;
-    let block_bytes = block_bits / 8;
-    let beta = params.beta;
-    let r = params.r;
-
-    let mut rkeys_key = vec![Bf::zero(); (r + 1) * block_bits];
-    let mut in_key = vec![Bf::zero(); block_bits];
-    let mut out_key = vec![Bf::zero(); beta * block_bits];
-
     // Build the public Even-Mansour schedule or evaluate the AES key constraints.
     if params.is_em {
-        let mut rkeys = vec![0u8; (r + 1) * block_bytes];
-        expand_em_round_keys(owf_in, Bf::LAMBDA, &mut rkeys);
-        constant_to_vole_verifier(&mut rkeys_key, &rkeys, delta_i[0], (r + 1) * block_bits);
+        let mut rkeys_buf = [0u8; MAX_RKEYS_BYTES];
+        let rkeys = &mut rkeys_buf[..(r + 1) * block_bytes];
+        expand_em_round_keys(owf_in, Bf::LAMBDA, rkeys);
+        constant_to_vole_verifier(rkeys_key, rkeys, delta_i[0], (r + 1) * block_bits);
         in_key.copy_from_slice(&q_key[..block_bits]);
         for i in (0..block_bits).step_by(8) {
             let bits = delta_i[0].mul_bit_8(owf_out[i / 8]);
@@ -1076,9 +1070,9 @@ fn aes_verifier_generic<Bf: BinaryField, E: ClmulBackend>(
             }
         }
     } else {
-        constant_to_vole_verifier(&mut in_key, owf_in, delta_i[0], block_bits);
-        constant_to_vole_verifier(&mut out_key, owf_out, delta_i[0], beta * block_bits);
-        keyexp_constraints_verifier(&mut b_ctx, &mut rkeys_key, &q_key, &delta_i, params, eng);
+        constant_to_vole_verifier(in_key, owf_in, delta_i[0], block_bits);
+        constant_to_vole_verifier(out_key, owf_out, delta_i[0], beta * block_bits);
+        keyexp_constraints_verifier(&mut b_ctx, rkeys_key, q_key, &delta_i, params, eng);
     }
 
     // Evaluate the encryption constraints in block order.
@@ -1089,10 +1083,11 @@ fn aes_verifier_generic<Bf: BinaryField, E: ClmulBackend>(
         let w_bit_off = params.l_ke + b * params.l_enc;
         enc_constraints_verifier(
             &mut b_ctx,
-            &in_key,
+            in_key,
             &out_key[b * block_bits..(b + 1) * block_bits],
             &q_key[w_bit_off..],
-            &rkeys_key,
+            rkeys_key,
+            enc_scratch,
             &delta_i,
             n_st,
             r,
@@ -1116,9 +1111,8 @@ fn aes_verifier_generic<Bf: BinaryField, E: ClmulBackend>(
     acc.store(&mut a0_tilde[..nb]);
 }
 
-/// Runs the FAEST v3.0 QuickSilver AES/EM prover inside a single SIMD dispatch.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn aes_prove(
+fn prove_for_field<Bf: BinaryField>(
     a0_tilde: &mut [u8],
     a1toi_tilde: &mut [u8],
     w: &[u8],
@@ -1130,7 +1124,7 @@ pub(crate) fn aes_prove(
     chall_2: &[u8],
     params: &Params,
 ) {
-    struct ProveOp<'a> {
+    struct ProveOp<'a, Bf: BinaryField> {
         a0_tilde: &'a mut [u8],
         a1toi_tilde: &'a mut [u8],
         w: &'a [u8],
@@ -1140,58 +1134,35 @@ pub(crate) fn aes_prove(
         owf_in: &'a [u8],
         owf_out: &'a [u8],
         chall_2: &'a [u8],
+        bf_scratch: &'a mut [Bf],
+        deg7_scratch: &'a mut [[Bf; 8]],
+        k_deg: &'a mut [[Bf; 2]],
         params: &'a Params,
     }
 
-    impl ProveOp<'_> {
+    impl<Bf: BinaryField> ProveOp<'_, Bf> {
         #[inline(always)]
         fn run<E: ClmulBackend>(self, eng: E) {
-            match self.params.lambda {
-                128 => aes_prover_generic::<Bf128, E>(
-                    self.a0_tilde,
-                    self.a1toi_tilde,
-                    self.w,
-                    self.v_row,
-                    self.u_bar,
-                    self.v_bar,
-                    self.owf_in,
-                    self.owf_out,
-                    self.chall_2,
-                    self.params,
-                    eng,
-                ),
-                192 => aes_prover_generic::<Bf192, E>(
-                    self.a0_tilde,
-                    self.a1toi_tilde,
-                    self.w,
-                    self.v_row,
-                    self.u_bar,
-                    self.v_bar,
-                    self.owf_in,
-                    self.owf_out,
-                    self.chall_2,
-                    self.params,
-                    eng,
-                ),
-                256 => aes_prover_generic::<Bf256, E>(
-                    self.a0_tilde,
-                    self.a1toi_tilde,
-                    self.w,
-                    self.v_row,
-                    self.u_bar,
-                    self.v_bar,
-                    self.owf_in,
-                    self.owf_out,
-                    self.chall_2,
-                    self.params,
-                    eng,
-                ),
-                _ => unreachable!(),
-            }
+            aes_prover_generic::<Bf, E>(
+                self.a0_tilde,
+                self.a1toi_tilde,
+                self.w,
+                self.v_row,
+                self.u_bar,
+                self.v_bar,
+                self.owf_in,
+                self.owf_out,
+                self.chall_2,
+                self.bf_scratch,
+                self.deg7_scratch,
+                self.k_deg,
+                self.params,
+                eng,
+            );
         }
     }
 
-    impl<S: commonware_simd::Simd> commonware_simd::Operation<S> for ProveOp<'_> {
+    impl<S: commonware_simd::Simd, Bf: BinaryField> commonware_simd::Operation<S> for ProveOp<'_, Bf> {
         type Output = ();
 
         #[inline(always)]
@@ -1208,6 +1179,11 @@ pub(crate) fn aes_prove(
         }
     }
 
+    let block_bits = 32 * params.n_st;
+    let block_bytes = 4 * params.n_st;
+    let mut bf_scratch = vec![Bf::zero(); params.ell + (params.r + 6 + params.beta) * block_bits];
+    let mut deg7_scratch = vec![[Bf::zero(); 8]; 2 * block_bytes];
+    let mut k_deg = vec![[Bf::zero(); 2]; block_bytes];
     commonware_simd::dispatch(ProveOp {
         a0_tilde,
         a1toi_tilde,
@@ -1218,6 +1194,150 @@ pub(crate) fn aes_prove(
         owf_in,
         owf_out,
         chall_2,
+        bf_scratch: &mut bf_scratch,
+        deg7_scratch: &mut deg7_scratch,
+        k_deg: &mut k_deg,
+        params,
+    });
+    bf_scratch.zeroize();
+    deg7_scratch.zeroize();
+    k_deg.zeroize();
+}
+
+/// Runs the FAEST v3.0 QuickSilver AES/EM prover inside a single SIMD dispatch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn aes_prove(
+    a0_tilde: &mut [u8],
+    a1toi_tilde: &mut [u8],
+    w: &[u8],
+    v_row: &[u8],
+    u_bar: &[u8],
+    v_bar: &[u8],
+    owf_in: &[u8],
+    owf_out: &[u8],
+    chall_2: &[u8],
+    params: &Params,
+) {
+    match params.lambda {
+        128 => prove_for_field::<Bf128>(
+            a0_tilde,
+            a1toi_tilde,
+            w,
+            v_row,
+            u_bar,
+            v_bar,
+            owf_in,
+            owf_out,
+            chall_2,
+            params,
+        ),
+        192 => prove_for_field::<Bf192>(
+            a0_tilde,
+            a1toi_tilde,
+            w,
+            v_row,
+            u_bar,
+            v_bar,
+            owf_in,
+            owf_out,
+            chall_2,
+            params,
+        ),
+        256 => prove_for_field::<Bf256>(
+            a0_tilde,
+            a1toi_tilde,
+            w,
+            v_row,
+            u_bar,
+            v_bar,
+            owf_in,
+            owf_out,
+            chall_2,
+            params,
+        ),
+        _ => unreachable!(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_for_field<Bf: BinaryField>(
+    a0_tilde: &mut [u8],
+    d: &[u8],
+    q_row: &[u8],
+    q_bar: &[u8],
+    owf_in: &[u8],
+    owf_out: &[u8],
+    chall_2: &[u8],
+    delta: &[u8],
+    a1toi_tilde: &[u8],
+    params: &Params,
+) {
+    struct VerifyOp<'a, Bf: BinaryField> {
+        a0_tilde: &'a mut [u8],
+        d: &'a [u8],
+        q_row: &'a [u8],
+        q_bar: &'a [u8],
+        owf_in: &'a [u8],
+        owf_out: &'a [u8],
+        chall_2: &'a [u8],
+        delta: &'a [u8],
+        a1toi_tilde: &'a [u8],
+        bf_scratch: &'a mut [Bf],
+        params: &'a Params,
+    }
+
+    impl<Bf: BinaryField> VerifyOp<'_, Bf> {
+        #[inline(always)]
+        fn run<E: ClmulBackend>(self, eng: E) {
+            aes_verifier_generic::<Bf, E>(
+                self.a0_tilde,
+                self.d,
+                self.q_row,
+                self.q_bar,
+                self.owf_in,
+                self.owf_out,
+                self.chall_2,
+                self.delta,
+                self.a1toi_tilde,
+                self.bf_scratch,
+                self.params,
+                eng,
+            );
+        }
+    }
+
+    impl<S: commonware_simd::Simd, Bf: BinaryField> commonware_simd::Operation<S> for VerifyOp<'_, Bf> {
+        type Output = ();
+
+        #[inline(always)]
+        fn portable(self, simd: S) {
+            self.run(ScalarClmul(simd));
+        }
+
+        #[inline(always)]
+        fn x86_v4c(self, simd: S)
+        where
+            S: commonware_simd::X86V4C,
+        {
+            self.run(V4cClmul(simd));
+        }
+    }
+
+    let block_bits = 32 * params.n_st;
+    let block_bytes = 4 * params.n_st;
+    let mut bf_scratch =
+        vec![Bf::zero(); params.ell + (params.r + 6 + params.beta) * block_bits + 3 * block_bytes];
+    commonware_simd::dispatch(VerifyOp {
+        a0_tilde,
+        d,
+        q_row,
+        q_bar,
+        owf_in,
+        owf_out,
+        chall_2,
+        delta,
+        a1toi_tilde,
+        bf_scratch: &mut bf_scratch,
         params,
     });
 }
@@ -1236,94 +1356,43 @@ pub(crate) fn aes_verify(
     a1toi_tilde: &[u8],
     params: &Params,
 ) {
-    struct VerifyOp<'a> {
-        a0_tilde: &'a mut [u8],
-        d: &'a [u8],
-        q_row: &'a [u8],
-        q_bar: &'a [u8],
-        owf_in: &'a [u8],
-        owf_out: &'a [u8],
-        chall_2: &'a [u8],
-        delta: &'a [u8],
-        a1toi_tilde: &'a [u8],
-        params: &'a Params,
+    match params.lambda {
+        128 => verify_for_field::<Bf128>(
+            a0_tilde,
+            d,
+            q_row,
+            q_bar,
+            owf_in,
+            owf_out,
+            chall_2,
+            delta,
+            a1toi_tilde,
+            params,
+        ),
+        192 => verify_for_field::<Bf192>(
+            a0_tilde,
+            d,
+            q_row,
+            q_bar,
+            owf_in,
+            owf_out,
+            chall_2,
+            delta,
+            a1toi_tilde,
+            params,
+        ),
+        256 => verify_for_field::<Bf256>(
+            a0_tilde,
+            d,
+            q_row,
+            q_bar,
+            owf_in,
+            owf_out,
+            chall_2,
+            delta,
+            a1toi_tilde,
+            params,
+        ),
+        _ => unreachable!(),
     }
-
-    impl VerifyOp<'_> {
-        #[inline(always)]
-        fn run<E: ClmulBackend>(self, eng: E) {
-            match self.params.lambda {
-                128 => aes_verifier_generic::<Bf128, E>(
-                    self.a0_tilde,
-                    self.d,
-                    self.q_row,
-                    self.q_bar,
-                    self.owf_in,
-                    self.owf_out,
-                    self.chall_2,
-                    self.delta,
-                    self.a1toi_tilde,
-                    self.params,
-                    eng,
-                ),
-                192 => aes_verifier_generic::<Bf192, E>(
-                    self.a0_tilde,
-                    self.d,
-                    self.q_row,
-                    self.q_bar,
-                    self.owf_in,
-                    self.owf_out,
-                    self.chall_2,
-                    self.delta,
-                    self.a1toi_tilde,
-                    self.params,
-                    eng,
-                ),
-                256 => aes_verifier_generic::<Bf256, E>(
-                    self.a0_tilde,
-                    self.d,
-                    self.q_row,
-                    self.q_bar,
-                    self.owf_in,
-                    self.owf_out,
-                    self.chall_2,
-                    self.delta,
-                    self.a1toi_tilde,
-                    self.params,
-                    eng,
-                ),
-                _ => unreachable!(),
-            }
-        }
-    }
-
-    impl<S: commonware_simd::Simd> commonware_simd::Operation<S> for VerifyOp<'_> {
-        type Output = ();
-
-        #[inline(always)]
-        fn portable(self, simd: S) {
-            self.run(ScalarClmul(simd));
-        }
-
-        #[inline(always)]
-        fn x86_v4c(self, simd: S)
-        where
-            S: commonware_simd::X86V4C,
-        {
-            self.run(V4cClmul(simd));
-        }
-    }
-
-    commonware_simd::dispatch(VerifyOp {
-        a0_tilde,
-        d,
-        q_row,
-        q_bar,
-        owf_in,
-        owf_out,
-        chall_2,
-        delta,
-        a1toi_tilde,
-        params,
-    });
 }
