@@ -25,6 +25,16 @@ pub enum Identifier<'a, K: Array> {
     Key(&'a K),
 }
 
+/// What the archive can tell from its in-memory index without starting I/O.
+pub enum Lookup<R> {
+    /// No retained record can match.
+    Missing,
+    /// An owned read can finish the lookup without borrowing the archive.
+    Read(R),
+    /// Only a lookup on the archive itself can answer.
+    Fallback,
+}
+
 /// Errors that can occur when interacting with the archive.
 #[derive(Debug, Error)]
 pub enum Error {

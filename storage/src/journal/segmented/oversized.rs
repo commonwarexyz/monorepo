@@ -260,11 +260,18 @@ pub(crate) struct SectionReader<B: Blob, I, V: Codec> {
 }
 
 impl<B: Blob, I: Record, V: CodecShared> SectionReader<B, I, V> {
-    /// Read the value of the entry at `position`, or fail with [Error::ItemOutOfRange] past
-    /// the view.
-    pub(crate) async fn get(&self, position: u64) -> Result<V, Error> {
-        let (offset, size) = self.index.get(position).await?.value_location();
-        self.values.get(offset, size).await
+    /// Check the index entry before reading its value.
+    pub(crate) async fn get(
+        &self,
+        position: u64,
+        matches: impl FnOnce(&I) -> bool,
+    ) -> Result<Option<V>, Error> {
+        let entry = self.index.get(position).await?;
+        if !matches(&entry) {
+            return Ok(None);
+        }
+        let (offset, size) = entry.value_location();
+        self.values.get(offset, size).await.map(Some)
     }
 }
 
@@ -690,6 +697,11 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
             tracking.barrier(section);
         }
         Ok((self, position))
+    }
+
+    /// Return the index entry if it can be read without I/O.
+    pub(crate) fn try_get_sync(&self, section: u64, position: u64) -> Option<I> {
+        self.index.try_get_sync(section, position)
     }
 
     /// Get entry at position (index entry only, not value).
