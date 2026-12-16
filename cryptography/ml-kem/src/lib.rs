@@ -38,11 +38,12 @@
 //!   variants                                                implementation   builds
 //!   -----------------------------------------------------   --------------   ----------------------------------
 //!   MlKem512, MlKem768, MlKem1024                           aws-lc           BETA, x86_64 or aarch64, with std
-//!   native::MlKem512, native::MlKem768, native::MlKem1024   this crate       WIP, with alloc
+//!   native::MlKem512, native::MlKem768, native::MlKem1024   this crate       ALPHA, with alloc
 //! ```
 //!
-//! Workspace builds include `WIP`. Dependents get `ALPHA` and higher levels by default. Without
-//! `WIP`, this crate exposes variants only on x86_64 and AArch64 with `std`.
+//! Default builds include the `ALPHA` native variants on every target with `alloc`. Use
+//! `native::MlKem768` to select the native implementation of ML-KEM-768. The crate root exposes
+//! the `BETA` aws-lc variants on x86_64 and AArch64 with `std`.
 //!
 //! The native implementation uses the [CPU profiles of commonware-simd](commonware_simd). With
 //! `commonware-simd/std`, it selects a profile at runtime. Otherwise it uses the CPU features
@@ -125,7 +126,7 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
-commonware_macros::stability_scope!(WIP {
+commonware_macros::stability_scope!(ALPHA {
     pub mod native;
 
     #[cfg(feature = "fuzz")]
@@ -146,10 +147,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(
         any(feature = "std", test),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ),
-    all(
-        commonware_stability_WIP,
-        not(any(commonware_stability_ALPHA, commonware_stability_BETA))
-    )
+    not(commonware_stability_BETA)
 )) {
     #[cfg(not(feature = "std"))]
     extern crate alloc;
