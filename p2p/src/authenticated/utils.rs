@@ -8,8 +8,8 @@ use commonware_codec::{Encode, varint::UInt};
 use commonware_cryptography::{ChaCha20Poly1305, ed25519};
 use commonware_macros::select;
 use commonware_runtime::{
-    Clock, Error, Handle, IoBufs, Listener as _, ListenerOf, Metrics, Network as _, Sink as _,
-    SinkOf, Spawner, Stream as _, StreamOf, Supervisor as _,
+    Clock, Error, Handle, IoBuf, IoBufs, Listener as _, ListenerOf, Metrics, Network as _,
+    Sink as _, SinkOf, Spawner, Stream as _, StreamOf, Supervisor as _,
     deterministic::{Context, Host, network::Oracle as NetOracle},
     reschedule,
     telemetry::metrics::{count_running_tasks, metric_samples, metric_sum, raw::Counter},
@@ -18,12 +18,7 @@ use commonware_stream::{
     Receiver as StreamReceiver, SakeCups, SakeCupsSuite, Sender as StreamSender, Upgrader, cups,
     sake,
 };
-use commonware_utils::{
-    Array,
-    channel::{mpsc, oneshot},
-    sync::Mutex,
-    union,
-};
+use commonware_utils::{channel::mpsc, sync::Mutex, union};
 use std::{
     collections::HashSet,
     convert::Infallible,
@@ -38,7 +33,7 @@ use std::{
 
 /// Records each submitted batch and waits for permission to finish the write.
 pub(super) struct GatedSender {
-    started: mpsc::UnboundedSender<Vec<Vec<u8>>>,
+    started: mpsc::UnboundedSender<Vec<IoBuf>>,
     release: mpsc::UnboundedReceiver<()>,
     pub(super) completed: Counter,
 }
@@ -46,7 +41,7 @@ pub(super) struct GatedSender {
 impl GatedSender {
     pub(super) fn new() -> (
         Self,
-        mpsc::UnboundedReceiver<Vec<Vec<u8>>>,
+        mpsc::UnboundedReceiver<Vec<IoBuf>>,
         mpsc::UnboundedSender<()>,
     ) {
         let (started, batches) = mpsc::unbounded_channel();
@@ -73,10 +68,7 @@ impl StreamSender for GatedSender {
         I::Item: Into<IoBufs> + Send,
         I::IntoIter: Send,
     {
-        let batch: Vec<Vec<u8>> = messages
-            .into_iter()
-            .map(|m| m.into().coalesce().as_ref().to_vec())
-            .collect();
+        let batch: Vec<IoBuf> = messages.into_iter().map(|m| m.into().coalesce()).collect();
         let _ = self.started.send(batch);
         let _ = self.release.recv().await;
         self.completed.inc();
@@ -106,6 +98,33 @@ fn upgrader(signer: ed25519::PrivateKey) -> SakeCups<ed25519::PublicKey, ChaCha2
 /// Use the same handshake and framing versions on both ends of the connection.
 fn suite() -> SakeCupsSuite {
     SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+}
+
+/// Match each payload to its authenticated sender and record only probes from the chosen phase.
+pub(super) fn spawn_probe_reader(
+    ctx: Context,
+    mut receiver: channels::Receiver<ed25519::PublicKey>,
+    peers: Vec<ed25519::PublicKey>,
+    tag: u8,
+    seen: Arc<Mutex<HashSet<usize>>>,
+) {
+    ctx.child("reader").spawn(move |_| async move {
+        while let Ok((from, payload)) = receiver.recv().await {
+            // Every message carries the sender's index after the traffic tag.
+            let index = peers
+                .iter()
+                .position(|key| key == &from)
+                .expect("unknown sender");
+            let bytes = payload.as_ref();
+            assert!(bytes.len() >= 2, "short peer payload");
+            assert_eq!(bytes[1] as usize, index, "sender and payload disagree");
+
+            // Traffic from before recovery cannot satisfy the mesh check.
+            if bytes[0] == tag {
+                seen.lock().insert(index);
+            }
+        }
+    });
 }
 
 /// Each phase reserves a tag for authenticated probes between the selected peers.
@@ -218,19 +237,6 @@ pub(super) async fn dial_as(
         .await
         .ok()?;
     Some((tx, rx))
-}
-
-/// Keep the peer's read half stalled until a write proves the old connection closed.
-pub(super) async fn probe_closed(
-    mut tx: SendHalf,
-    _unread: ReceiveHalf,
-    probe: impl Encode,
-    closed: oneshot::Sender<()>,
-) {
-    while tx.send(probe.encode()).await.is_ok() {
-        reschedule().await;
-    }
-    let _ = closed.send(());
 }
 
 /// Waits for a raw authenticated stream receiver to hit EOF or error within 2 simulated seconds.
@@ -384,6 +390,7 @@ pub(super) async fn stall_writer(
     let server = host.context();
     let before = server.encode();
     let delivered = net.statistics().bytes;
+    let payload = IoBuf::from(payload);
     for _ in 0..count {
         assert_eq!(
             sender.send(Recipients::One(peer.clone()), payload.clone(), false),
@@ -406,20 +413,32 @@ pub(super) async fn stall_writer(
     );
 }
 
-/// A failed write can also leave a gap in the byte counters. Require a fresh message
-/// on this connection's reverse path while the peer's read half remains idle.
+/// Require fresh application traffic in the reverse direction without draining the peer's socket.
 pub(super) async fn confirm_live_peer(
     tx: &mut SendHalf,
     receiver: &mut channels::Receiver<ed25519::PublicKey>,
     peer: &ed25519::PublicKey,
+    marker: &'static [u8],
 ) {
-    const MARKER: &[u8] = b"window-full";
-    tx.send(EncodedData::new(0, MARKER.into()).payload)
+    tx.send(EncodedData::new(0, marker.into()).payload)
         .await
         .unwrap();
     let (from, body) = receiver.recv().await.unwrap();
     assert_eq!(&from, peer);
-    assert_eq!(body.as_ref(), MARKER);
+    assert_eq!(body.as_ref(), marker);
+}
+
+/// Drain protocol traffic through the last application frame before the peer stops reading.
+pub(super) async fn arm_slow_reader(
+    sender: &mut impl Sender<Name = ed25519::PublicKey>,
+    peer: &ed25519::PublicKey,
+    rx: &mut ReceiveHalf,
+) {
+    const ARM: &[u8] = b"arm";
+    let sent = sender.send(Recipients::One(peer.clone()), ARM, true);
+    assert_eq!(sent, vec![peer.clone()]);
+    let frame = EncodedData::new(0, ARM.into()).payload.coalesce();
+    while rx.recv().await.unwrap().coalesce() != frame {}
 }
 
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(50);
@@ -433,28 +452,34 @@ const CLOSE_TIMEOUT: Duration = Duration::from_millis(50);
 /// peer           +-> sender exits -> release --+   |
 /// probe                                            +-> test socket
 /// ```
-pub(super) async fn wait_for_release(host: &Host, peer: &ed25519::PublicKey, start: SystemTime) {
-    let ctx = host.context();
-    while connected(&ctx.encode(), peer) {
-        assert!(
-            ctx.current() < start + CLOSE_TIMEOUT,
-            "peer still registered after 50 ms"
-        );
-        reschedule().await;
-    }
-}
-
-/// Require a failed write on the old connection within 50 ms of the controller
-/// action. Honest peers can still deliver while the close probe runs.
-pub(super) async fn assert_closed_without_peer_payload<P: Array>(
-    ctx: &impl Clock,
-    receiver: &mut channels::Receiver<P>,
-    forbidden: &P,
-    mut closed_rx: oneshot::Receiver<()>,
+pub(super) async fn assert_closed_without_peer_payload(
+    host: &Host,
+    receiver: &mut channels::Receiver<ed25519::PublicKey>,
+    forbidden: &ed25519::PublicKey,
+    (mut tx, _unread): (SendHalf, ReceiveHalf),
     start: SystemTime,
     label: &str,
 ) {
+    // The tracker release and the failed write share one 50 ms budget.
+    let ctx = host.context();
     let deadline = start + CLOSE_TIMEOUT;
+    while connected(&ctx.encode(), forbidden) {
+        assert!(
+            ctx.current() < deadline,
+            "{label} still registered after 50 ms"
+        );
+        reschedule().await;
+    }
+
+    // Keep a partial write pinned across unrelated inbound messages.
+    let mut closed = std::pin::pin!(async {
+        let probe = EncodedData::new(0, b"after-kill".as_slice().into()).payload;
+        while tx.send(probe.clone()).await.is_ok() {
+            reschedule().await;
+        }
+    });
+
+    // Check queued application frames before accepting a failed write as proof of closure.
     loop {
         select! {
             msg = receiver.recv() => {
@@ -463,8 +488,7 @@ pub(super) async fn assert_closed_without_peer_payload<P: Array>(
                     panic!("{label}: peer delivered message after kill/eviction: {body:?}");
                 }
             },
-            res = &mut closed_rx => {
-                res.unwrap_or_else(|_| panic!("{label}: close probe channel cancelled"));
+            _ = &mut closed => {
                 assert!(ctx.current() < deadline, "{label}: connection still open after 50 ms");
                 return;
             },

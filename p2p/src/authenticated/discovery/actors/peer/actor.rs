@@ -2,7 +2,7 @@ use super::{Config, Error, Mailbox, Message};
 use crate::authenticated::{
     Suite,
     channels::Channels,
-    connection::{self, Inbox, Outbox},
+    connection::{self, Frame, Inbox, Outbox},
     data::EncodedData,
     discovery::{
         Upgrader,
@@ -13,6 +13,7 @@ use crate::authenticated::{
     relay::{Receivers, Relay},
     throttle::Throttle,
 };
+use commonware_actor::mailbox;
 use commonware_codec::Decode;
 use commonware_macros::select_loop;
 use commonware_runtime::{
@@ -23,45 +24,39 @@ use commonware_stream::{Receiver, Sender};
 use commonware_utils::{Array, Widen, time::SYSTEM_TIME_PRECISION};
 use rand_core::CryptoRng;
 use std::{
-    future::Future,
     sync::{Arc, OnceLock},
     time::Duration,
 };
 use tracing::debug;
 
-/// Gossip channel and its send counters for one connection.
+/// Maps each tracker reply to its wire payload and per-peer counter.
 struct Gossip<N: Array> {
-    receiver: super::Receiver<N>,
+    receiver: mailbox::UnreliableReceiver<Message<N>>,
     bit_vec: Counter,
     peers: Counter,
     named_peers: Counter,
 }
 
-impl<N: Array> connection::Control for Gossip<N> {
-    type Message = Message<N>;
-
-    fn recv(&mut self) -> impl Future<Output = Option<Message<N>>> + Send {
-        self.receiver.recv()
-    }
-
-    fn try_recv(&mut self) -> Option<Message<N>> {
-        self.receiver.try_recv().ok()
-    }
-
-    fn recv_kill(&mut self) -> impl Future<Output = Option<()>> + Send {
-        self.receiver.kill.recv()
-    }
-
-    type Payload = types::Payload<N>;
-
-    fn prepare(&self, msg: Message<N>) -> Option<(Self::Payload, &Counter)> {
-        let (counter, payload) = match msg {
-            Message::BitVec(bit_vec) => (&self.bit_vec, types::Payload::BitVec(bit_vec)),
-            Message::Peers(peers) => (&self.peers, types::Payload::Peers(peers)),
-            Message::NamedPeers(peers) => (&self.named_peers, types::Payload::NamedPeers(peers)),
-            Message::Kill => return None,
+impl<N: Array> Gossip<N> {
+    fn frame(&self, msg: Message<N>) -> Frame {
+        let (payload, counter): (types::Payload<N>, _) = match msg {
+            Message::BitVec(bits) => (types::Payload::BitVec(bits), &self.bit_vec),
+            Message::Peers(peers) => (types::Payload::Peers(peers), &self.peers),
+            Message::NamedPeers(peers) => (types::Payload::NamedPeers(peers), &self.named_peers),
         };
-        Some((payload, counter))
+        Frame::control(payload, counter.clone())
+    }
+}
+
+impl<N: Array> connection::Control for Gossip<N> {
+    async fn recv(&mut self) -> Option<Frame> {
+        let msg = self.receiver.recv().await?;
+        Some(self.frame(msg))
+    }
+
+    fn try_recv(&mut self) -> Option<Frame> {
+        let msg = self.receiver.try_recv().ok()?;
+        Some(self.frame(msg))
     }
 }
 
@@ -132,7 +127,7 @@ where
         let sent_greeting =
             sent_messages.get_or_create_owned(&metrics::Message::new_greeting(&peer));
         let gossip = Gossip {
-            receiver: self.control,
+            receiver: self.control.gossip,
             bit_vec: sent_messages.get_or_create_owned(&metrics::Message::new_bit_vec(&peer)),
             peers: sent_messages.get_or_create_owned(&metrics::Message::new_peers(&peer)),
             named_peers: sent_messages
@@ -149,6 +144,7 @@ where
             received.get_or_create_owned(&metrics::Message::new_greeting(&peer));
         let mut outbox = Outbox::new(
             peer.clone(),
+            self.control.kill,
             gossip,
             self.receivers,
             inbox.channels(),
@@ -364,7 +360,6 @@ mod tests {
             utils::{ChannelReceiver, GatedSender},
         },
     };
-    use commonware_actor::mailbox;
     use commonware_codec::{Decode, Encode, FixedSize};
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer,
@@ -1892,6 +1887,120 @@ mod tests {
     }
 
     #[rstest]
+    #[case::kill(true)]
+    #[case::disconnect(false)]
+    fn test_tracker_closes_during_gossip_poll(#[case] kill: bool) {
+        // Run the tracker between the initial termination check and the gossip read.
+        struct Closing {
+            mailbox: Option<Mailbox<PublicKey>>,
+            gossip: mailbox::UnreliableReceiver<Message<PublicKey>>,
+            kill: bool,
+        }
+
+        impl connection::Control for Closing {
+            async fn recv(&mut self) -> Option<Frame> {
+                let mailbox = self.mailbox.take().unwrap();
+                if self.kill {
+                    mailbox.kill();
+                } else {
+                    drop(mailbox);
+                }
+                assert!(self.gossip.recv().await.is_none());
+                None
+            }
+
+            fn try_recv(&mut self) -> Option<Frame> {
+                unreachable!()
+            }
+        }
+
+        deterministic::Runner::default().start(|context| async move {
+            // Leave the data queues open so their closure cannot end the connection.
+            let (mailbox, receiver) = Mailbox::new(context.child("mailbox"), NZUsize!(1));
+            let (_relay, data) = Relay::new(context.child("relay"), NZUsize!(1));
+            let sent: CounterFamily<metrics::Message<PublicKey>> =
+                context.family("sent", "Messages submitted to the stream");
+            let control = Closing {
+                mailbox: Some(mailbox),
+                gossip: receiver.gossip,
+                kill,
+            };
+            let mut outbox = Outbox::new(
+                PrivateKey::from_seed(1).public_key(),
+                receiver.kill,
+                control,
+                data,
+                std::iter::empty(),
+                &sent,
+                1,
+            );
+
+            // Both paths close gossip. Only the explicit request should report a kill.
+            let result = outbox.ready().await;
+            if kill {
+                assert!(
+                    matches!(result, Err(connection::Error::Killed(_))),
+                    "{result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(connection::Error::Disconnected)),
+                    "{result:?}"
+                );
+            }
+        });
+    }
+
+    #[rstest]
+    #[case::idle(false)]
+    #[case::filling(true)]
+    fn test_kill_precedes_queued_gossip(#[case] filling: bool) {
+        deterministic::Runner::default().start(|context| async move {
+            // Leave one free slot so consuming gossip first would fill the batch.
+            let peer = PrivateKey::from_seed(1).public_key();
+            let (mailbox, receiver) =
+                Mailbox::<PublicKey>::new(context.child("mailbox"), NZUsize!(1));
+            let (_relay, data) = Relay::new(context.child("relay"), NZUsize!(1));
+            let sent: CounterFamily<metrics::Message<PublicKey>> =
+                context.family("sent", "Messages submitted to the stream");
+            let gossip = Gossip {
+                receiver: receiver.gossip,
+                bit_vec: Counter::default(),
+                peers: Counter::default(),
+                named_peers: Counter::default(),
+            };
+            let size = if filling { 2 } else { 1 };
+            let mut outbox = Outbox::new(
+                peer,
+                receiver.kill,
+                gossip,
+                data,
+                std::iter::empty(),
+                &sent,
+                size,
+            );
+            if filling {
+                mailbox.bit_vec(bit_vec(0));
+                outbox.ready().await.unwrap();
+            }
+
+            // Kill and gossip are both ready on the next probe.
+            mailbox.bit_vec(bit_vec(0));
+            mailbox.bit_vec(bit_vec(1));
+            mailbox.kill();
+            let result = if filling {
+                outbox.fill()
+            } else {
+                outbox.ready().await
+            };
+            assert!(
+                matches!(result, Err(connection::Error::Killed(_))),
+                "{result:?}"
+            );
+        });
+    }
+
+    #[rstest]
     #[case::before_greeting(0, 0)]
     #[case::during_greeting(1, 0)]
     #[case::during_send_many(2, 0)]
@@ -2073,17 +2182,15 @@ mod tests {
             );
 
             // The first two replies precede application data across any batch boundary.
-            let reply = |index| {
-                types::Payload::<PublicKey>::BitVec(bit_vec(index))
-                    .encode()
-                    .to_vec()
-            };
-            let app = types::Payload::<PublicKey>::Data(Data {
-                channel: 0,
-                message,
-            })
-            .encode()
-            .to_vec();
+            let reply =
+                |index| IoBuf::from(types::Payload::<PublicKey>::BitVec(bit_vec(index)).encode());
+            let app = IoBuf::from(
+                types::Payload::<PublicKey>::Data(Data {
+                    channel: 0,
+                    message,
+                })
+                .encode(),
+            );
             let expected = [reply(0), reply(1), app];
             for batch in expected.chunks(batch_size) {
                 release_tx.send(()).unwrap();

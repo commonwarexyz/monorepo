@@ -4,6 +4,7 @@ use super::memory;
 use crate::{
     BlobVersion, Error, Handle, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
     deterministic::{BoxDynRng, Revocation},
+    utils::panics::Panics,
 };
 use bytes::Buf;
 use commonware_utils::{
@@ -20,6 +21,7 @@ use std::{
     collections::BTreeMap,
     future::poll_fn,
     io::Error as IoError,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{
         Arc, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
@@ -383,6 +385,13 @@ impl<B> PendingMutation<B> {
 /// Unresolved entries in application order within each file generation.
 type PendingMutations<B> = Arc<Mutex<Vec<PendingMutation<B>>>>;
 
+/// Caller-owned bytes and unapplied operations held until crash cleanup can run destructors.
+#[derive(Default)]
+pub(crate) struct CrashBuffers {
+    writes: Vec<IoBufs>,
+    accepted: Vec<Accepted>,
+}
+
 /// Evidence detached from the fault model. Callers release namespace locks and the mutation guard
 /// before dropping it.
 pub(crate) struct Retired<B> {
@@ -396,13 +405,6 @@ impl<B> Default for Retired<B> {
             mutations: Vec::new(),
             accepted: Vec::new(),
         }
-    }
-}
-
-impl<B> Retired<B> {
-    fn extend(&mut self, mut other: Self) {
-        self.mutations.append(&mut other.mutations);
-        self.accepted.append(&mut other.accepted);
     }
 }
 
@@ -463,10 +465,12 @@ fn settle(
     let mut due: Vec<_> = pending
         .iter_mut()
         .filter(|mutation| {
-            only.map_or_else(
-                || rate.is_none_or(|rate| !ctx.roll(rate)),
-                |generation| Arc::ptr_eq(&mutation.generation, generation),
-            )
+            // A later mutation can unwind before completed entries leave the queue.
+            mutation.result.get().is_none()
+                && only.map_or_else(
+                    || rate.is_none_or(|rate| !ctx.roll(rate)),
+                    |generation| Arc::ptr_eq(&mutation.generation, generation),
+                )
         })
         .collect();
 
@@ -481,21 +485,29 @@ fn settle(
 
     // Only memory blobs can defer. A reopen must settle this entire generation.
     for mutation in due {
-        match mutation
-            .work
-            .poll_unpin(&mut Context::from_waker(Waker::noop()))
-        {
-            Poll::Ready((result, retired)) => {
-                mutation.retired = retired;
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            mutation
+                .work
+                .poll_unpin(&mut Context::from_waker(Waker::noop()))
+        }));
+        match outcome {
+            Ok(Poll::Ready((result, retired))) => {
+                mutation.retired.extend(retired);
                 mutation
                     .result
                     .set(result)
                     .expect("a mutation completes once");
             }
-            Poll::Pending => assert!(
+            Ok(Poll::Pending) => assert!(
                 only.is_none(),
                 "a pending mutation must apply before its blob opens again"
             ),
+            Err(panic) => {
+                // A different caller can drive this queue after catching the failure.
+                // Never poll a future again once it has unwound.
+                let _ = mutation.result.set(Err(Error::Closed));
+                resume_unwind(panic);
+            }
         }
     }
 
@@ -796,14 +808,12 @@ impl<S: crate::Storage> Storage<S> {
         retired: &mut Retired<S::Blob>,
     ) -> Result<(), Error> {
         super::validate_names(partition, name)?;
-        retired
-            .accepted
-            .extend(settle(&mut self.accepted.lock(), &self.ctx, None));
+        retired.accepted = settle(&mut self.accepted.lock(), &self.ctx, None);
         if self.ctx.should_fail(Op::Remove) {
             return Err(injected_io_error().into());
         }
         self.inner.remove(partition, name).await?;
-        retired.extend(self.retire_names(partition, name));
+        retired.mutations = self.retire_names(partition, name).mutations;
         Ok(())
     }
 }
@@ -830,12 +840,17 @@ impl Storage<crate::storage::memory::Storage> {
     /// Settle the previous open of a blob that is about to open again, while no handle of it is
     /// alive. Its pending mutations take effect first. Then its unsynced mutations become durable
     /// at the configured [Config::reopen_flush_rate], which also retires their crash evidence as
-    /// a sync would, or are left to be discarded by the open. The caller releases namespace locks
-    /// before dropping the returned evidence.
-    pub(crate) fn settle_reopen(&self, partition: &str, name: &[u8]) -> Retired<memory::Blob> {
+    /// a sync would, or are left to be discarded by the open.
+    pub(crate) fn settle_reopen(
+        &self,
+        partition: &str,
+        name: &[u8],
+        retired: &mut Retired<memory::Blob>,
+    ) {
+        // The caller holds these owners past the namespace lock even if the flush draw panics.
         let key = (partition.to_owned(), name.to_vec());
         let generation = self.generations.lock().get(&key).and_then(Weak::upgrade);
-        let settled = generation
+        retired.accepted = generation
             .as_ref()
             .map(|generation| settle(&mut self.accepted.lock(), &self.ctx, Some(generation)))
             .unwrap_or_default();
@@ -851,31 +866,31 @@ impl Storage<crate::storage::memory::Storage> {
                 .any(|mutation| Arc::ptr_eq(mutation.generation(), generation))
         });
         let rate = self.ctx.policy(|c| c.reopen_flush_rate);
-        let mut retired = if self
+        if self
             .inner
             .flush_previous_open(partition, name, has_evidence, || self.ctx.roll(rate))
         {
-            clear_pending(&self.pending, generation.as_slice())
-        } else {
-            Retired::default()
-        };
-        retired.accepted = settled;
-        retired
+            retired.mutations = clear_pending(&self.pending, generation.as_slice()).mutations;
+        }
     }
 
     /// Settle memory in application order. Keep every byte owner alive until replay
     /// finishes so a destructor cannot interrupt the remaining writes.
-    pub(crate) fn crash(&self) -> Result<Retired<memory::Blob>, Error> {
+    pub(crate) fn replay(&self, buffers: &mut CrashBuffers) -> Result<(), Error> {
         // Close unapplied work before any caller can observe the saved image.
-        let accepted = std::mem::take(&mut *self.accepted.lock());
-        for entry in &accepted {
+        buffers.accepted = std::mem::take(&mut *self.accepted.lock());
+        for entry in &buffers.accepted {
             let _ = entry.result.set(Err(Error::Closed));
         }
 
         // Memory sync retires its writes at admission. Only asynchronous backends
         // can leave a sync marker in the queue.
         let mutations = std::mem::take(&mut *self.pending.lock());
-        for mutation in &mutations {
+
+        // Consume each record so its selection map dies with the last fragment.
+        // The original byte owners can reenter the runtime and must outlive replay.
+        let mut draws = Panics::default();
+        for mutation in mutations {
             match mutation {
                 PendingMutation::Write {
                     blob,
@@ -885,29 +900,49 @@ impl Storage<crate::storage::memory::Storage> {
                     selection_offset,
                     ..
                 } => {
-                    let selected = retention
-                        .selected
-                        .get_or_init(|| self.ctx.retained_bytes(retention.len, retention.policy));
+                    let selected = retention.selected.get_or_init(|| {
+                        // A retained resize can truncate a later synchronized write. Even
+                        // if a draw fails, replay every byte with unconditional retention.
+                        //
+                        //   resize(0) -> optional bytes -> synchronized suffix
+                        //      keep       draw fails         restore
+                        if !draws.failed()
+                            && let Some(mask) = draws.capture(|| {
+                                self.ctx.retained_bytes(retention.len, retention.policy)
+                            })
+                        {
+                            return mask;
+                        }
+                        vec![retention.policy.1.is_one(); retention.len]
+                    });
                     let selection_end = selection_offset
                         .checked_add(bufs.remaining())
                         .expect("a pending-write fragment stays within its selection");
-                    let mut retained = selected[*selection_offset..selection_end].iter().copied();
-                    blob.retain_crash_write(*offset, bufs, || {
+                    let mut retained = selected[selection_offset..selection_end].iter().copied();
+                    blob.retain_crash_write(offset, &bufs, || {
                         retained
                             .next()
                             .expect("the retention policy covers every submitted byte")
                     })?;
+                    buffers.writes.push(bufs);
                 }
                 PendingMutation::Resize { blob, len, .. } => {
-                    blob.retain_crash_resize(*len)?;
+                    blob.retain_crash_resize(len)?;
                 }
                 PendingMutation::Sync { .. } => unreachable!("memory sync completes at admission"),
             }
         }
-        Ok(Retired {
-            mutations,
-            accepted,
-        })
+
+        // A caught failure can be followed immediately by a restart.
+        draws.resume();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn crash(&self) -> Result<CrashBuffers, Error> {
+        let mut buffers = CrashBuffers::default();
+        self.replay(&mut buffers)?;
+        Ok(buffers)
     }
 }
 
@@ -1033,13 +1068,13 @@ impl<B: crate::Blob> Blob<B> {
 
     /// Accept `mutation` to take effect later when mutations are reordered
     /// (see [`Config::reorder_rate`]).
-    async fn defer(&self, mutation: MutationWork) -> Result<(), Error> {
+    async fn defer(&self, mutation: MutationWork, retired: Vec<IoBufs>) -> Result<(), Error> {
         let result = Arc::new(OnceLock::new());
         let mut submission = Some(Accepted {
             generation: self.generation.clone(),
             work: mutation,
             result: result.clone(),
-            retired: Vec::new(),
+            retired,
         });
         poll_fn(|cx| {
             // A crash must see the operation either before selection or after
@@ -1252,29 +1287,9 @@ impl<B: crate::Blob> Blob<B> {
         retired
     }
 
-    /// Apply a `write_at`, injecting its faults and recording its crash evidence.
-    ///
-    /// Returns caller and retired crash-evidence buffers so deferred drivers can defer dropping
-    /// their owners until any outer namespace lock is released.
+    /// Apply a write under the storage guard. Move detached buffers to the caller
+    /// so their destructors run outside the guard.
     async fn write_now(
-        &self,
-        offset: u64,
-        bufs: IoBufs,
-        options: WriteOptions,
-        write_policy: Option<WriteConfig>,
-        sync_rate: Option<Probability>,
-    ) -> (Result<(), Error>, Vec<IoBufs>) {
-        // Retain the caller's buffers outside the mutation lock so owner destructors always run
-        // unlocked, including on multi-chunk coalescing, inner write errors, unwinds, and
-        // cancellation.
-        let mut retired = vec![bufs.clone()];
-        let result = self
-            .write_now_inner(offset, bufs, options, write_policy, sync_rate, &mut retired)
-            .await;
-        (result, retired)
-    }
-
-    async fn write_now_inner(
         &self,
         offset: u64,
         bufs: IoBufs,
@@ -1440,24 +1455,25 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
             return self.inner.write_at(offset, bufs, options).await;
         }
         self.write_range(offset, total_bytes)?;
+        // The queue or the caller must keep the original owners alive outside the
+        // guarded future, even if a fault draw panics while the future is polled.
         let (write_policy, sync_rate) = self.ctx.write_policy();
+        let mut owners = vec![bufs.clone()];
         if !self.should_defer() {
-            let (result, _retired) = self
-                .ctx
-                .apply(&self.accepted, None, async {
-                    Ok(self
-                        .write_now(offset, bufs, options, write_policy, sync_rate)
-                        .await)
-                })
-                .await?;
-            return result;
+            let write = self.write_now(offset, bufs, options, write_policy, sync_rate, &mut owners);
+            return self.ctx.apply(&self.accepted, None, write).await;
         }
+
+        // The queued mutation can outlive its caller.
         let blob = self.handle();
         let write = async move {
-            blob.write_now(offset, bufs, options, write_policy, sync_rate)
-                .await
+            let mut retired = Vec::new();
+            let result = blob
+                .write_now(offset, bufs, options, write_policy, sync_rate, &mut retired)
+                .await;
+            (result, retired)
         };
-        self.defer(write.boxed()).await
+        self.defer(write.boxed(), owners).await
     }
 
     async fn resize(&self, len: u64) -> Result<(), Error> {
@@ -1476,7 +1492,7 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         }
         let blob = self.handle();
         let resize = async move { (blob.resize_now(len, policy).await, Vec::new()) };
-        self.defer(resize.boxed()).await
+        self.defer(resize.boxed(), Vec::new()).await
     }
 
     async fn sync(&self) -> Result<(), Error> {
@@ -2080,6 +2096,111 @@ mod tests {
                 .as_ref(),
             b"freshlater"
         );
+    }
+
+    #[rstest]
+    #[case::direct(false)]
+    #[case::deferred(true)]
+    fn test_write_unwind_releases_buffer_outside_queue(#[case] deferred: bool) {
+        struct Owner(Weak<Mutex<Vec<Accepted>>>, std::sync::mpsc::Sender<bool>);
+
+        impl AsRef<[u8]> for Owner {
+            fn as_ref(&self) -> &[u8] {
+                b"x"
+            }
+        }
+
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                // Reentering storage would hang if this thread still held the queue.
+                let unlocked = self.0.upgrade().unwrap().try_lock().is_some();
+                self.1.send(unlocked).unwrap();
+            }
+        }
+
+        // Exhaust the scripted RNG on the write fault draw, after any deferral draw.
+        let mut config = Config::in_call_order().write(WriteConfig {
+            failure_rate: probability!(0.5),
+            retention_rate: probability!(0.0),
+            mode: PartialWriteMode::Prefix,
+        });
+        if deferred {
+            config = config.reorder(probability!(0.5));
+        }
+        let rng = ScriptedRng::new(deferred.then_some(u64::MAX));
+        let h = Harness::with_rng(Box::new(rng), config);
+        let storage = h.storage.with_revocation(Arc::new(Revocation::default()));
+        let (blob, _) = block_on(storage.open("part", b"blob")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let bytes = bytes::Bytes::from_owner(Owner(Arc::downgrade(&storage.accepted), tx));
+
+        // A deferred write can retain its owner until the queue is discarded.
+        let write = blob.write_at(0, bytes, WriteOptions::default());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| block_on(write)));
+        let panic = result.unwrap_err();
+        assert!(crate::utils::extract_panic_message(&*panic).contains("scripted RNG"));
+        drop(storage.crash().unwrap());
+        assert_eq!(rx.try_recv(), Ok(true));
+    }
+
+    #[test]
+    fn test_settle_does_not_retry_finished_or_panicked_writes() {
+        // Defer the first write, then defer both. Only the second can fault.
+        let h = Harness::with_rng(Box::new(ScriptedRng::new([0, 0, 0])), Config::default());
+        let storage = h.storage.with_revocation(Arc::new(Revocation::default()));
+        let (a, _) = block_on(storage.open("a", b"one")).unwrap();
+        let (b, _) = block_on(storage.open("b", b"two")).unwrap();
+        let mut first = Box::pin(a.write_at(0, b"x", WriteOptions::SYNC));
+        assert!(first.as_mut().now_or_never().is_none());
+        h.config.write().write_rate = Some(WriteConfig {
+            failure_rate: probability!(0.5),
+            retention_rate: probability!(0.0),
+            mode: PartialWriteMode::Prefix,
+        });
+        let mut second = Box::pin(b.write_at(0, b"y", WriteOptions::default()));
+        assert!(second.as_mut().now_or_never().is_none());
+
+        // An independent driver applies the first write, then exhausts the script.
+        *h.config.write() = Config::in_call_order();
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| block_on(storage.scan("a"))));
+        assert!(
+            crate::utils::extract_panic_message(&*outcome.unwrap_err()).contains("scripted RNG")
+        );
+
+        // The successful caller keeps its acknowledgement. No driver can poll either write again.
+        first.now_or_never().unwrap().unwrap();
+        assert!(matches!(second.now_or_never(), Some(Err(Error::Closed))));
+        assert_eq!(block_on(storage.scan("a")).unwrap(), vec![b"one".to_vec()]);
+    }
+
+    #[test]
+    fn test_crash_releases_replayed_byte_selections() {
+        let config = Config::in_call_order().write(WriteConfig {
+            failure_rate: probability!(0.0),
+            retention_rate: probability!(1.0),
+            mode: PartialWriteMode::Prefix,
+        });
+        let h = Harness::new(config);
+        let (blob, _) = block_on(h.storage.open("part", b"blob")).unwrap();
+
+        // Reusing one buffer must not keep one byte-selection map per overwrite.
+        let bytes = crate::IoBuf::from(vec![17u8; 1024]);
+        for _ in 0..8 {
+            block_on(blob.write_at(0, bytes.clone(), WriteOptions::default())).unwrap();
+        }
+        let first = {
+            let pending = h.storage.pending.lock();
+            let PendingMutation::Write { retention, .. } = &pending[0] else {
+                panic!("expected a pending write");
+            };
+            Arc::downgrade(retention)
+        };
+
+        // Teardown still holds caller-owned buffers after the final fragment is replayed.
+        let retired = h.storage.crash().unwrap();
+        assert!(first.upgrade().is_none());
+        drop(retired);
     }
 
     #[tokio::test]

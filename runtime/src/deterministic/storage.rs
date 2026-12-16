@@ -92,8 +92,8 @@ impl Oracle {
         }
     }
 
-    // Only these setters run under the lock. A crash holds the same lock while
-    // revoking the host, so an edit either precedes the crash or has no effect.
+    // A live edit takes effect at this check. Policy readers, including the
+    // checkpoint, wait for the edit to finish before observing the settings.
     fn change(&self, apply: impl FnOnce(&mut FaultConfig)) {
         let mut config = self.config.write();
         if !self.revoked.is_set() {

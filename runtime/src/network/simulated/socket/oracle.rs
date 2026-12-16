@@ -2,7 +2,6 @@
 
 use super::{Fabric, FabricInner};
 use std::{
-    mem,
     net::IpAddr,
     sync::Arc,
     task::Waker,
@@ -133,8 +132,7 @@ impl Oracle {
                 }
             });
 
-            let previous = mem::replace(&mut inner.default_link, link);
-            inner.change_behavior(None, previous, link, now, wakers);
+            inner.set_link(None, link, now, wakers);
         })
     }
 
@@ -187,8 +185,7 @@ impl Oracle {
             } else if !must_exist && exists {
                 Err(NetworkError::LinkExists)
             } else {
-                let previous = inner.links.insert((src, dst), link).or(inner.default_link);
-                inner.change_behavior(Some((src, dst)), previous, Some(link), now, wakers);
+                inner.set_link(Some((src, dst)), Some(link), now, wakers);
                 Ok(())
             }
         })
@@ -204,8 +201,10 @@ impl Oracle {
                 h.update(dst.to_string().as_bytes());
             });
             let pair = (src, dst);
-            let previous = inner.links.remove(&pair).ok_or(NetworkError::LinkMissing)?;
-            inner.change_behavior(Some(pair), Some(previous), None, now, wakers);
+            if !inner.links.contains_key(&pair) {
+                return Err(NetworkError::LinkMissing);
+            }
+            inner.set_link(Some(pair), None, now, wakers);
             Ok(())
         })
     }

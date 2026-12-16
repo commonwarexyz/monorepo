@@ -1,7 +1,7 @@
-use super::{Config, Error, Mailbox, Message};
+use super::{Config, Error, Mailbox};
 use crate::authenticated::{
     channels::Channels,
-    connection::{self, Inbox, Outbox},
+    connection::{self, Frame, Inbox, Outbox},
     data::EncodedData,
     lookup::{metrics, types},
     relay::{Receivers, Relay},
@@ -10,36 +10,24 @@ use crate::authenticated::{
 use commonware_codec::Decode;
 use commonware_macros::select_loop;
 use commonware_runtime::{
-    Clock, Metrics, Quota, RateLimiter, Spawner,
-    telemetry::metrics::{CounterFamily, raw::Counter},
+    Clock, Metrics, Quota, RateLimiter, Spawner, telemetry::metrics::CounterFamily,
 };
 use commonware_stream::{Receiver, Sender};
-use commonware_utils::{Array, Widen, channel::ring, time::SYSTEM_TIME_PRECISION};
+use commonware_utils::{Array, Widen, channel::oneshot, time::SYSTEM_TIME_PRECISION};
 use rand_core::CryptoRng;
-use std::{future::Future, time::Duration};
+use std::{future, time::Duration};
 use tracing::debug;
 
-impl connection::Control for ring::Receiver<Message> {
-    type Message = Message;
+/// Lookup schedules its own pings and receives no tracker replies.
+struct NoGossip;
 
-    fn recv(&mut self) -> impl Future<Output = Option<Message>> + Send {
-        ring::Receiver::recv(self)
+impl connection::Control for NoGossip {
+    fn recv(&mut self) -> impl Future<Output = Option<Frame>> + Send {
+        future::pending()
     }
 
-    fn try_recv(&mut self) -> Option<Message> {
-        ring::Receiver::try_recv(self).ok()
-    }
-
-    async fn recv_kill(&mut self) -> Option<()> {
-        self.recv().await.map(|Message::Kill| ())
-    }
-
-    type Payload = types::Message;
-
-    fn prepare(&self, msg: Message) -> Option<(Self::Payload, &Counter)> {
-        match msg {
-            Message::Kill => None,
-        }
+    fn try_recv(&mut self) -> Option<Frame> {
+        None
     }
 }
 
@@ -50,7 +38,7 @@ pub struct Actor<E: Spawner + Clock + Metrics, N: Array> {
     send_batch_size: usize,
     max_message_size: usize,
 
-    control: ring::Receiver<Message>,
+    kill: oneshot::Receiver<()>,
     receivers: Receivers<EncodedData>,
 
     sent_messages: CounterFamily<metrics::Message<N>>,
@@ -60,7 +48,7 @@ pub struct Actor<E: Spawner + Clock + Metrics, N: Array> {
 
 impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
     pub fn new(context: E, cfg: Config<N>) -> (Self, Mailbox, Relay<EncodedData>) {
-        let (control_sender, control_receiver) = Mailbox::new(cfg.mailbox_size);
+        let (mailbox, kill) = Mailbox::new();
         let (relay, receivers) = Relay::new(context.child("relay"), cfg.mailbox_size);
         (
             Self {
@@ -68,13 +56,13 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
                 ping_frequency: cfg.ping_frequency,
                 send_batch_size: cfg.send_batch_size.get(),
                 max_message_size: Widen::<usize>::widen(cfg.max_message_size),
-                control: control_receiver,
+                kill,
                 receivers,
                 sent_messages: cfg.sent_messages,
                 received_messages: cfg.received_messages,
                 rate_limited: cfg.rate_limited,
             },
-            control_sender,
+            mailbox,
             relay,
         )
     }
@@ -106,7 +94,8 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
         let mut ping_throttle = Throttle::new(limiter, received, rate_limited, &label);
         let mut outbox = Outbox::new(
             peer.clone(),
-            self.control,
+            self.kill,
+            NoGossip,
             self.receivers,
             inbox.channels(),
             sent_messages,
@@ -126,9 +115,6 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
                     context,
                     on_stopped => {},
                     _ = context.sleep_until(deadline) => {
-                        // Lookup's only control message is Kill. It takes priority
-                        // even when the ping would fill the entire batch.
-                        outbox.check_control()?;
                         outbox.append(types::Message::Ping, ping.clone());
                         outbox.fill()?;
                         outbox.flush(&mut conn_sender, Error::SendFailed).await?;
@@ -666,12 +652,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::write_stalled(false)]
-    #[case::write_ready(true)]
-    fn test_kill_aborts_stalled_sender(
-        #[case] write_ready: bool,
-        #[values(1, 8)] batch_size: usize,
-    ) {
+    #[case::write_stalled(false, 8)]
+    #[case::write_ready(true, 1)]
+    fn test_kill_aborts_stalled_sender(#[case] write_ready: bool, #[case] batch_size: usize) {
         deterministic::Runner::default().start(|context| async move {
             let start = context.current();
             let peer = PrivateKey::from_seed(1).public_key();
@@ -719,7 +702,7 @@ mod tests {
             assert_eq!(from, peer);
             assert_eq!(payload.as_ref(), b"before-kill");
 
-            // Let the ping fall due, then make Kill and the write ready in the same poll.
+            // Let the ping fall due while the writer is still blocked.
             context.sleep(period).await;
             peer_mailbox.kill();
             if write_ready {
@@ -740,7 +723,7 @@ mod tests {
             // Kill wins the tie. The pending write was submitted once and never resumed.
             assert_eq!(completed.get(), 0);
 
-            // A queued kill takes precedence even when the ping would fill the batch.
+            // The sender must exit without starting a second batch for the overdue ping.
             assert_eq!(batches.recv().await, None);
             assert_eq!(
                 sent.get(&metrics::Message::new_data(&peer, 0))

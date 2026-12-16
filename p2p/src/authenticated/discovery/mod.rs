@@ -771,9 +771,9 @@ mod tests {
             relay::Relay,
             router::{Actor as RouterActor, Config as RouterConfig, Messenger as RouterMessenger},
             utils::{
-                Attacks, assert_attacks, assert_closed_without_peer_payload, assert_mesh,
-                assert_mesh_metrics, confirm_live_peer, dial_as, listen_as, probe_closed,
-                slow_handshakes, stall_handshakes, stall_writer, wait_closed, wait_for_release,
+                Attacks, arm_slow_reader, assert_attacks, assert_closed_without_peer_payload,
+                assert_mesh, assert_mesh_metrics, confirm_live_peer, dial_as, listen_as,
+                slow_handshakes, spawn_probe_reader, stall_handshakes, stall_writer, wait_closed,
             },
         },
     };
@@ -796,7 +796,7 @@ mod tests {
     use commonware_utils::{
         NZDuration, NZU32, NZUsize, SystemTimeExt as _, TryCollect, Widen,
         bitmap::BitMap,
-        channel::{mpsc, oneshot},
+        channel::mpsc,
         hostname,
         ordered::{Map, Set},
         sequence::FixedBytes,
@@ -3988,6 +3988,11 @@ mod tests {
                     net.limit_bandwidth(ip, Some(cap), Some(cap));
                 }
 
+                // A restarted host records probes under the same authenticated identity.
+                let seen_probes: Vec<Arc<Mutex<HashSet<usize>>>> = (0..N)
+                    .map(|_| Arc::new(Mutex::new(HashSet::new())))
+                    .collect();
+
                 let start_node = |host_ctx: deterministic::Context,
                                   i: usize,
                                   set_idx: u64,
@@ -4012,49 +4017,22 @@ mod tests {
                     let (sender, receiver) = network.register(CH, Quota::per_second(NZU32!(200)));
                     oracle.track(set_idx, keyed_peers(peers));
                     network.start();
-                    (oracle, sender, receiver)
+                    spawn_probe_reader(
+                        host_ctx,
+                        receiver,
+                        names.clone(),
+                        PROBE_TAG,
+                        seen_probes[i].clone(),
+                    );
+                    (oracle, sender)
                 };
 
                 let mut oracles = Vec::new();
                 let mut senders = Vec::new();
-                let mut receivers = Vec::new();
                 for (i, host) in hosts.iter().enumerate() {
-                    let (o, s, r) = start_node(host.context(), i, 0, full_set.clone());
-                    oracles.push(o);
-                    senders.push(s);
-                    receivers.push(r);
-                }
-
-                let seen_probes: Vec<Arc<Mutex<HashSet<usize>>>> = (0..N)
-                    .map(|_| Arc::new(Mutex::new(HashSet::new())))
-                    .collect();
-                let spawn_reader =
-                    |host_ctx: deterministic::Context,
-                     mut rx: super::Receiver<ed25519::PublicKey>,
-                     names: Vec<ed25519::PublicKey>,
-                     probes: Arc<Mutex<HashSet<usize>>>| {
-                        host_ctx.child("reader").spawn(move |_| async move {
-                            while let Ok((from, payload)) = rx.recv().await {
-                                let idx = names
-                                    .iter()
-                                    .position(|pk| pk == &from)
-                                    .expect("unexpected unknown sender");
-                                let bytes = payload.as_ref();
-                                assert!(bytes.len() >= 2 && bytes[1] as usize == idx);
-                                if bytes[0] == PROBE_TAG {
-                                    probes.lock().insert(idx);
-                                }
-                            }
-                        });
-                    };
-                for i in 0..N {
-                    let rx = receivers.remove(0);
-                    spawn_reader(
-                        hosts[i].context(),
-                        rx,
-                        names.clone(),
-                        seen_probes[i].clone(),
-                    );
+                    let (oracle, sender) = start_node(host.context(), i, 0, full_set.clone());
+                    oracles.push(oracle);
+                    senders.push(sender);
                 }
 
                 // Change links and peer sets while hosts crash and recover.
@@ -4121,16 +4099,8 @@ mod tests {
                         world.sleep(Duration::from_millis(200)).await;
                         let restarted_ctx = hosts[victim].restart();
                         set_idx += 1;
-                        let (o, s, r) =
+                        (oracles[victim], senders[victim]) =
                             start_node(restarted_ctx, victim, set_idx, full_set.clone());
-                        oracles[victim] = o;
-                        senders[victim] = s;
-                        spawn_reader(
-                            hosts[victim].context(),
-                            r,
-                            names.clone(),
-                            seen_probes[victim].clone(),
-                        );
                         for (j, oracle) in oracles.iter_mut().enumerate() {
                             if j != victim {
                                 oracle.track(set_idx, keyed_peers(full_set.clone()));
@@ -4535,83 +4505,6 @@ mod tests {
             let ctx_b = host_b.context();
             let mut listener_b = ctx_b.bind(addr_b).await.unwrap();
 
-            let (armed_tx, armed_rx) = oneshot::channel();
-            let (blocked_tx, blocked_rx) = oneshot::channel();
-            let (closed_tx, closed_rx) = oneshot::channel::<()>();
-
-            let pk_a_c = pk_a.clone();
-            let pk_b_c = pk_b.clone();
-            let _peer_b = ctx_b.child("slow_reader_b").spawn(move |ctx| async move {
-                let ip_ns = union(&union(b"test_namespace", b"_TRACKER"), b"_IP");
-                let make_greeting = |ts| {
-                    types::Payload::Greeting(sign_info(
-                        &ip_ns,
-                        &signer_b,
-                        pk_b_c.clone(),
-                        addr_b,
-                        ts,
-                    ))
-                };
-
-                // Accept the initial connection before exchanging application frames.
-                let (peer, mut tx_b, mut rx_b) = listen_as(
-                    ctx.child("upgrade_1"),
-                    &mut listener_b,
-                    signer_b.clone(),
-                    MAX_MESSAGE_SIZE + MAX_PAYLOAD_OVERHEAD,
-                )
-                .await;
-                assert_eq!(peer, pk_a_c);
-
-                tx_b.send(make_greeting(ctx.current().epoch_millis()).encode())
-                    .await
-                    .unwrap();
-                let hello = types::Payload::<ed25519::PublicKey>::Data(Data {
-                    channel: 0,
-                    message: IoBuf::from(b"before-block".as_slice()),
-                });
-                tx_b.send(hello.encode()).await.unwrap();
-
-                // Drain A's greeting/bitvec until we observe A's "arm" data frame, then stop
-                // reading rx_b completely.
-                loop {
-                    let raw = rx_b.recv().await.unwrap();
-                    if raw.coalesce().as_ref().windows(3).any(|w| w == b"arm") {
-                        break;
-                    }
-                }
-                let _ = armed_tx.send(tx_b);
-
-                // Wait for the controller to observe the old connection's release.
-                let tx_b = blocked_rx.await.unwrap();
-                let after = types::Payload::<ed25519::PublicKey>::Data(Data {
-                    channel: 0,
-                    message: IoBuf::from(b"after-block".as_slice()),
-                });
-                probe_closed(tx_b, rx_b, after, closed_tx).await;
-
-                // After block_duration expires, A must dial B again (proving the reservation held
-                // by the killed peer task was released).
-                let (peer, mut tx_b2, _rx_b2) = listen_as(
-                    ctx.child("upgrade_2"),
-                    &mut listener_b,
-                    signer_b.clone(),
-                    MAX_MESSAGE_SIZE + MAX_PAYLOAD_OVERHEAD,
-                )
-                .await;
-                assert_eq!(peer, pk_a_c);
-                tx_b2
-                    .send(make_greeting(ctx.current().epoch_millis()).encode())
-                    .await
-                    .unwrap();
-                let after_unblock = types::Payload::<ed25519::PublicKey>::Data(Data {
-                    channel: 0,
-                    message: IoBuf::from(b"after-unblock".as_slice()),
-                });
-                tx_b2.send(after_unblock.encode()).await.unwrap();
-                pending::<()>().await;
-            });
-
             let mut cfg_a = Config::test(
                 signer_a,
                 addr_a,
@@ -4627,13 +4520,24 @@ mod tests {
             oracle_a.track(0, keyed_peers(peer_set));
             net_a.start();
 
-            // Confirm that both directions carry application data.
-            let (from, payload) = receiver_a.recv().await.unwrap();
-            assert_eq!(from, pk_b);
-            assert_eq!(payload.as_ref(), b"before-block");
-            let sent = sender_a.send(Recipients::One(pk_b.clone()), b"arm".as_slice(), true);
-            assert_eq!(sent, vec![pk_b.clone()]);
-            let mut tx_b = armed_rx.await.unwrap();
+            // Exchange application frames in both directions before B stops reading.
+            let ip_ns = union(&union(b"test_namespace", b"_TRACKER"), b"_IP");
+            let greeting = |ts| {
+                types::Payload::Greeting(sign_info(&ip_ns, &signer_b, pk_b.clone(), addr_b, ts))
+            };
+            let (peer, mut tx_b, mut rx_b) = listen_as(
+                ctx_b.child("first"),
+                &mut listener_b,
+                signer_b.clone(),
+                MAX_MESSAGE_SIZE + MAX_PAYLOAD_OVERHEAD,
+            )
+            .await;
+            assert_eq!(peer, pk_a);
+            tx_b.send(greeting(ctx_b.current().epoch_millis()).encode())
+                .await
+                .unwrap();
+            confirm_live_peer(&mut tx_b, &mut receiver_a, &pk_b, b"before-block").await;
+            arm_slow_reader(&mut sender_a, &pk_b, &mut rx_b).await;
 
             // Hold one authenticated frame across the unread socket window.
             stall_writer(
@@ -4647,7 +4551,7 @@ mod tests {
             .await;
 
             // The connection must still carry a fresh B-to-A frame after the window fills.
-            confirm_live_peer(&mut tx_b, &mut receiver_a, &pk_b).await;
+            confirm_live_peer(&mut tx_b, &mut receiver_a, &pk_b, b"window-full").await;
 
             // Subscribe after the block so the first snapshot confirms the tracker applied it.
             let block_time = world.current();
@@ -4656,22 +4560,29 @@ mod tests {
             assert!(blocked.recv().await.unwrap().position(&pk_b).is_some());
 
             // Check the old socket within the same 50 ms budget as the release.
-            wait_for_release(&host_a, &pk_b, block_time).await;
-            let _ = blocked_tx.send(tx_b);
             assert_closed_without_peer_payload(
-                &world,
+                &host_a,
                 &mut receiver_a,
                 &pk_b,
-                closed_rx,
+                (tx_b, rx_b),
                 block_time,
                 "discovery blocked slow-reader",
             )
             .await;
 
-            // A can dial B again when the block expires.
-            let (from, payload) = receiver_a.recv().await.unwrap();
-            assert_eq!(from, pk_b);
-            assert_eq!(payload.as_ref(), b"after-unblock");
+            // A must initiate a fresh session after the block expires.
+            let (peer, mut tx_b, _rx_b) = listen_as(
+                ctx_b.child("second"),
+                &mut listener_b,
+                signer_b.clone(),
+                MAX_MESSAGE_SIZE + MAX_PAYLOAD_OVERHEAD,
+            )
+            .await;
+            assert_eq!(peer, pk_a);
+            tx_b.send(greeting(ctx_b.current().epoch_millis()).encode())
+                .await
+                .unwrap();
+            confirm_live_peer(&mut tx_b, &mut receiver_a, &pk_b, b"after-unblock").await;
             assert!(world.current() >= block_time + block_duration);
         });
     }
@@ -5300,17 +5211,7 @@ mod tests {
                 break;
             }
 
-            assert_eq!(
-                sender_a.send(Recipients::One(pk_byz.clone()), b"arm".as_slice(), true),
-                vec![pk_byz.clone()]
-            );
-            loop {
-                let raw = rx.recv().await.unwrap();
-                if raw.coalesce().as_ref().windows(3).any(|w| w == b"arm") {
-                    break;
-                }
-            }
-
+            arm_slow_reader(&mut sender_a, &pk_byz, &mut rx).await;
             stall_writer(
                 &net,
                 &host_a,
@@ -5321,7 +5222,7 @@ mod tests {
             )
             .await;
 
-            confirm_live_peer(&mut tx, &mut receiver_a, &pk_byz).await;
+            confirm_live_peer(&mut tx, &mut receiver_a, &pk_byz, b"window-full").await;
 
             // Evict the slow peer only after validating the reverse path.
             let evict_time = world.current();
@@ -5332,20 +5233,11 @@ mod tests {
             assert!(oracle_a.peer_set(2).await.is_some());
 
             // Check the old socket within the same 50 ms budget as the release.
-            wait_for_release(&host_a, &pk_byz, evict_time).await;
-            let (closed_tx, closed_rx) = oneshot::channel::<()>();
-            let _evict_probe = ctx_byz.child("evict_probe").spawn(move |_| async move {
-                let after = types::Payload::<ed25519::PublicKey>::Data(Data {
-                    channel: 0,
-                    message: IoBuf::from(b"after-evict".as_slice()),
-                });
-                probe_closed(tx, rx, after, closed_tx).await;
-            });
             assert_closed_without_peer_payload(
-                &world,
+                &host_a,
                 &mut receiver_a,
                 &pk_byz,
-                closed_rx,
+                (tx, rx),
                 evict_time,
                 "discovery evicted slow-reader",
             )

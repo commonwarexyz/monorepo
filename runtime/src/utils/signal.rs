@@ -1,5 +1,6 @@
 //! Mechanisms for coordinating actions across many tasks.
 
+use super::wake_all;
 #[commonware_macros::stability(ALPHA)]
 use crate::deterministic::Revocation;
 use commonware_utils::{
@@ -125,7 +126,7 @@ impl Drop for Guard {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(());
             if let Some(completed) = &self.completed {
-                completed.notify();
+                wake_all(completed.drain());
             }
         }
     }
@@ -265,14 +266,10 @@ struct Registrations {
 }
 
 impl Waiters {
-    fn notify(&self) {
-        // A wake may remove the next waiter.
-        while let Some((_, waker)) = {
-            let mut state = self.0.lock();
-            state.waiting.pop_first()
-        } {
-            waker.wake();
-        }
+    // A wake can remove another registration. Take one at a time and unlock
+    // before invoking the callback.
+    fn drain(&self) -> impl Iterator<Item = Waker> + '_ {
+        std::iter::from_fn(|| self.0.lock().waiting.pop_first().map(|(_, waker)| waker))
     }
 }
 
@@ -388,8 +385,8 @@ impl Shutdown {
         };
 
         // Only the publisher wakes listeners. A listener can itself call stop.
-        if first {
-            self.notify();
+        if first && let Some(observers) = &self.observers {
+            wake_all(observers.stopped.drain());
         }
         Some(Observed::new(
             completion,
@@ -397,27 +394,18 @@ impl Shutdown {
         ))
     }
 
-    /// Close a running signal without dispatching multi-host observer callbacks.
+    /// Close an unpublished signal and return the observers to wake before task cleanup.
     /// A published stop owns its notifications, even during a reentrant crash.
-    pub(crate) fn interrupt(&self) -> bool {
+    pub(crate) fn close(&self) -> impl Iterator<Item = Waker> + '_ {
         let signaler = match &mut *self.stopper.lock() {
             Stopper::Running { signaler, .. } => signaler.take(),
-            Stopper::Stopped { .. } => return false,
+            Stopper::Stopped { .. } => None,
         };
+        let closing = signaler.is_some();
         drop(signaler);
-        true
-    }
-
-    /// Finish shutdown after releasing the host's tasks and storage owners.
-    pub(crate) fn close(&self) {
-        if self.interrupt() {
-            self.notify();
-        }
-    }
-
-    fn notify(&self) {
-        if let Some(observers) = &self.observers {
-            observers.stopped.notify();
-        }
+        self.observers
+            .iter()
+            .filter(move |_| closing)
+            .flat_map(|observers| observers.stopped.drain())
     }
 }

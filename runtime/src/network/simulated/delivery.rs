@@ -273,23 +273,26 @@ mod tests {
         assert_eq!(net.next_event(), None);
     }
 
-    #[test]
-    fn lost_message_uses_only_sender_bandwidth() {
+    #[rstest]
+    #[case::uncapped(false, UNIX_EPOCH)]
+    #[case::limited(true, UNIX_EPOCH + Duration::from_secs(1))]
+    fn lost_message_uses_only_sender_bandwidth(#[case] limited: bool, #[case] finish: SystemTime) {
         let mut rng = TestRng::new(42);
         let mut net = Network::new(UNIX_EPOCH);
 
-        // The sender can transmit one byte per second. The receiver has no bandwidth.
+        // A lost byte needs no receiver bandwidth, even when ingress is zero.
         let link = Link {
             success_rate: probability!(0.0),
             ..reliable(Duration::ZERO)
         };
         assert!(net.add_link(1, 2, link));
-        net.limit_bandwidth(&1, Some(1), None);
-        net.limit_bandwidth(&2, None, Some(0));
+        if limited {
+            net.limit_bandwidth(&1, Some(1), None);
+            net.limit_bandwidth(&2, None, Some(0));
+        }
         net.send(&mut rng, 1, 2, 0, IoBuf::from(b"x"), false);
 
-        // Loss still costs a second of transmission and schedules no arrival.
-        let finish = UNIX_EPOCH + Duration::from_secs(1);
+        // Report one transmission at the sender's finish time and no arrival.
         assert_eq!(net.next_event(), Some(finish));
         assert!(matches!(
             &net.advance(finish).collect::<Vec<_>>()[..],
@@ -467,6 +470,7 @@ mod tests {
         let mut rng = TestRng::new(42);
         let mut network = Network::new(UNIX_EPOCH);
         let latency = Duration::from_millis(millis);
+        let now = UNIX_EPOCH + latency / 2;
         let link = Link {
             latency,
             jitter: Duration::ZERO,
@@ -476,9 +480,7 @@ mod tests {
 
         // A message midway through propagation has already used the link.
         network.send(&mut rng, "a", "b", 1, IoBuf::from(b"x"), false);
-        let events = network
-            .advance(UNIX_EPOCH + latency / 2)
-            .collect::<Vec<_>>();
+        let events = network.advance(now).collect::<Vec<_>>();
         assert!(matches!(&events[..], [Event::Sent { tag: 1, .. }]));
         assert_eq!(network.next_event(), Some(UNIX_EPOCH + latency));
 
@@ -494,13 +496,17 @@ mod tests {
             }
         ));
         network.send(&mut rng, "a", "b", 2, IoBuf::from(b"y"), false);
-        let events = network
-            .advance(UNIX_EPOCH + latency / 2)
-            .collect::<Vec<_>>();
+        let events = network.advance(now).collect::<Vec<_>>();
         assert!(matches!(&events[..], [
             Event::Sent { tag: 2, .. },
             Event::Received { origin: "a", recipient: "b", tag: 2, message },
         ] if message.as_ref() == b"y"));
         assert_eq!(network.next_event(), None);
+
+        // A repeated or older reading must neither replay events nor backdate the next send.
+        assert!(network.advance(now).next().is_none());
+        assert!(network.advance(UNIX_EPOCH).next().is_none());
+        network.send(&mut rng, "a", "b", 3, IoBuf::from(b"z"), false);
+        assert_eq!(network.next_event(), Some(now));
     }
 }

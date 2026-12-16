@@ -180,7 +180,8 @@ mod tests {
     use commonware_macros::{select, test_group};
     use commonware_runtime::{
         Clock, IoBuf, Metrics as _, Quota, Runner, Spawner, Supervisor as _, deterministic,
-        reschedule, telemetry::metrics::count_running_tasks,
+        reschedule,
+        telemetry::metrics::{count_running_tasks, metric_sum},
     };
     use commonware_utils::{
         NZU32, NZUsize,
@@ -1766,17 +1767,6 @@ mod tests {
         }
     }
 
-    /// Returns whether a message has arrived for `receiver`.
-    async fn has_message(
-        context: &deterministic::Context,
-        receiver: &mut impl Receiver<Name = PublicKey>,
-    ) -> bool {
-        select! {
-            _ = receiver.recv() => true,
-            _ = context.sleep(Duration::from_millis(1)) => false,
-        }
-    }
-
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6078
     ///
     /// A block or a peer-set change that ends a pair's connection discards the messages still
@@ -1863,9 +1853,20 @@ mod tests {
                 // Only the message to C arrives, unless the block keeps the connection
                 context.sleep(Duration::from_secs(10)).await;
                 let kept = event == Event::BlockWithoutDisconnect;
-                assert_eq!(has_message(&context, &mut receiver_b).await, kept);
-                assert_eq!(has_message(&context, &mut receiver_a).await, kept);
-                assert!(has_message(&context, &mut receiver_c).await);
+                for (receiver, origin, expected) in [
+                    (&mut receiver_b, &a, kept),
+                    (&mut receiver_a, &b, kept),
+                    (&mut receiver_c, &a, true),
+                ] {
+                    let message = select! {
+                        message = receiver.recv() => Some(message.unwrap()),
+                        _ = context.sleep(Duration::from_millis(1)) => None,
+                    };
+                    assert_eq!(
+                        message,
+                        expected.then(|| (origin.clone(), IoBuf::from(b"x")))
+                    );
+                }
 
                 // Once the block is lifted, the link delivers again with its latency
                 if event == Event::Block {
@@ -1917,6 +1918,97 @@ mod tests {
             })
         };
         assert_eq!(run(), run());
+    }
+
+    fn router_polls(context: &deterministic::Context) -> f64 {
+        metric_sum(
+            &context.encode(),
+            "task_polls_total",
+            &[("name", "network")],
+        )
+    }
+
+    #[test]
+    fn queued_bandwidth_change_skips_obsolete_timer() {
+        deterministic::Runner::timed(Duration::from_secs(20)).start(|context| async move {
+            // A bandwidth change already in the mailbox makes the whole transmission immediate.
+            let (oracle, a, b, mut sender, mut receiver) = tracked_pair(&context).await;
+            oracle
+                .add_link(
+                    a.clone(),
+                    b.clone(),
+                    Link {
+                        latency: Duration::ZERO,
+                        jitter: Duration::ZERO,
+                        success_rate: probability!(1.0),
+                    },
+                )
+                .await
+                .unwrap();
+            for _ in 0..16 {
+                oracle
+                    .limit_bandwidth(a.clone(), Some(1), None)
+                    .await
+                    .unwrap();
+                sender.send(
+                    Recipients::One(b.clone()),
+                    IoBuf::from(b"0123456789"),
+                    false,
+                );
+                oracle.limit_bandwidth(a.clone(), None, None).await.unwrap();
+                assert_eq!(receiver.recv().await.unwrap().1.as_ref(), b"0123456789");
+            }
+
+            // No traffic remains when the superseded transmission deadlines expire.
+            let before = router_polls(&context);
+            assert!(before > 0.0);
+            context.sleep(Duration::from_secs(11)).await;
+            assert_eq!(router_polls(&context) - before, 0.0);
+        });
+    }
+
+    #[test]
+    fn displaced_delivery_reuses_its_alarm() {
+        deterministic::Runner::timed(Duration::from_secs(20)).start(|context| async move {
+            // Keep a slow delivery pending while the reverse link delivers short messages.
+            let (oracle, a, b, mut sender, mut slow) = tracked_pair(&context).await;
+            let (mut reverse, _) = oracle
+                .control(b.clone())
+                .register(1, TEST_QUOTA)
+                .await
+                .unwrap();
+            let (_, mut fast) = oracle
+                .control(a.clone())
+                .register(1, TEST_QUOTA)
+                .await
+                .unwrap();
+            let link = |latency| Link {
+                latency,
+                jitter: Duration::ZERO,
+                success_rate: probability!(1.0),
+            };
+            oracle
+                .add_link(a.clone(), b.clone(), link(Duration::from_secs(10)))
+                .await
+                .unwrap();
+            sender.send(Recipients::One(b.clone()), IoBuf::from(b"slow"), false);
+
+            // Keep the slow delivery pending while the reverse link is active.
+            oracle
+                .add_link(b, a.clone(), link(Duration::from_millis(10)))
+                .await
+                .unwrap();
+            for _ in 0..16 {
+                reverse.send(Recipients::One(a.clone()), IoBuf::from(b"fast"), false);
+                assert_eq!(fast.recv().await.unwrap().1.as_ref(), b"fast");
+            }
+
+            // Each alarm still registered at the long deadline would poll the router again.
+            let before = router_polls(&context);
+            assert!(before > 0.0);
+            assert_eq!(slow.recv().await.unwrap().1.as_ref(), b"slow");
+            assert_eq!(router_polls(&context) - before, 1.0);
+        });
     }
 
     #[test]

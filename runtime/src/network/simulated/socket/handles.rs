@@ -2,7 +2,8 @@
 
 use super::{
     Behavior, Config, DialOutcome, EPHEMERAL_PORT_RANGE, Fabric, FabricInner, IoDeadlineWaiter,
-    IoWaitTarget, ListenerEntry, PendingDial, Pipe, Reservation, Waiter, sample_latency,
+    IoWaitTarget, ListenerEntry, MAX_CHUNK_SIZE, PendingDial, Pipe, Readiness, Reservation, Waiter,
+    sample_latency,
 };
 use crate::{
     Error, IoBufs,
@@ -19,9 +20,6 @@ use std::{
     task::{Poll, Waker},
     time::SystemTime,
 };
-
-// Bound each allocation even when a large window admits many chunks in one poll.
-const MAX_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Only the dialer's two halves share this lease. A terminal pair frees the port sooner.
 struct PortLease {
@@ -48,16 +46,9 @@ impl<'a> DeadlineGuard<'a> {
         let mut inner = fabric.inner.lock();
         let window = inner.config.send_window_size;
         let armed = if let Some(timeout) = inner.read_write_timeout
-            && let Some(pipe) = inner.pipes.get_mut(&pipe_id)
+            && let Some(pipe) = inner.pipes.get(&pipe_id)
             && target.blocked(pipe, window)
         {
-            // Share the pipe's registration without keeping a canceled operation alive.
-            let ready = match target {
-                IoWaitTarget::Recv(_) => &mut pipe.recv_waker,
-                IoWaitTarget::Send(_) => &mut pipe.send_waker,
-            };
-            let notification = Arc::downgrade(ready.slot.get_or_insert_default());
-
             // At the clock limit an already blocked call expires at admission.
             let now = inner.now();
             let deadline = now.saturating_add_ext(timeout);
@@ -70,7 +61,6 @@ impl<'a> DeadlineGuard<'a> {
                 IoDeadlineWaiter {
                     pipe_id,
                     target,
-                    notification,
                     timed_out: deadline <= now,
                 },
             );
@@ -138,26 +128,29 @@ struct Writer {
     fabric: Arc<Fabric>,
     pipe_id: u64,
     owner_revoked: Arc<Revocation>,
+    waiter: Readiness,
     _lease: Option<Arc<PortLease>>,
 }
 
 impl Drop for Writer {
     fn drop(&mut self) {
         // Notify EOF before the canceled writer's destructor can block.
-        let _retired = self.fabric.change(|inner, wakers| {
-            let pipe = inner.pipes.get_mut(&self.pipe_id)?;
+        let _retired = self.waiter.retire();
+        self.fabric.change(|inner, wakers| {
+            let Some(pipe) = inner.pipes.get_mut(&self.pipe_id) else {
+                return;
+            };
             pipe.sink_closed = true;
             if pipe.no_more_arrivals() {
                 wakers.extend(pipe.recv_waker.notification());
             }
-            pipe.send_waker.retire()
         });
     }
 }
 
 impl crate::Sink for Sink {
     async fn send(&mut self, bufs: impl Into<IoBufs> + Send) -> Result<(), Error> {
-        let writer = self.0.take().ok_or(Error::Closed)?;
+        let mut writer = self.0.take().ok_or(Error::Closed)?;
         writer.send(bufs.into()).await?;
         self.0 = Some(writer);
         Ok(())
@@ -165,7 +158,7 @@ impl crate::Sink for Sink {
 }
 
 impl Writer {
-    async fn send(&self, mut remaining: IoBufs) -> Result<(), Error> {
+    async fn send(&mut self, mut remaining: IoBufs) -> Result<(), Error> {
         if self.owner_revoked.is_set() {
             return Err(Error::SendFailed);
         }
@@ -220,7 +213,7 @@ impl Writer {
 
             // Credit can change during the copy. Debit only the bytes the pipe accepts.
             poll_fn(|cx| {
-                let cx_waker = Waiter::new(cx.waker());
+                let cx_waker = self.fabric.waiter(cx.waker());
                 let mut wakers = Vec::new();
                 let mut retired = None;
                 let mut inner = self.fabric.inner.lock();
@@ -244,9 +237,12 @@ impl Writer {
                                 // A full window needs a pull, a cut or the call deadline to wake it.
                                 if free == 0 {
                                     let pipe = inner.pipes.get_mut(&self.pipe_id).unwrap();
-                                    retired = pipe.send_waker.replace(cx_waker);
+                                    retired = pipe.send_waker.replace(&mut self.waiter, cx_waker);
                                     Poll::Pending
                                 } else {
+                                    // Charge the window only after the last fallible draw.
+                                    let latency = (link.behavior == Behavior::Deliver)
+                                        .then(|| sample_latency(link, inner.runtime.as_ref()));
                                     retired = pipe.send_waker.retire();
                                     let take_len = staged.len().min(free);
                                     let chunk_bytes = staged.split_to(take_len);
@@ -256,17 +252,8 @@ impl Writer {
                                     if unsent != 0 {
                                         deadline.update(&mut inner, IoWaitTarget::Send(unsent));
                                     }
-                                    if link.behavior == Behavior::Blackhole {
-                                        inner.stats.blackholes += 1;
-                                        inner
-                                            .pipes
-                                            .get_mut(&self.pipe_id)
-                                            .unwrap()
-                                            .blackholed
-                                            .push_back(chunk_bytes);
-                                    } else {
+                                    if let Some(latency) = latency {
                                         let now = inner.now();
-                                        let latency = sample_latency(link, inner.runtime.as_ref());
                                         let _ = inner.scheduler.enqueue(
                                             now,
                                             from,
@@ -280,6 +267,14 @@ impl Writer {
                                             },
                                         );
                                         inner.drive(now, &mut wakers);
+                                    } else {
+                                        inner.stats.blackholes += 1;
+                                        inner
+                                            .pipes
+                                            .get_mut(&self.pipe_id)
+                                            .unwrap()
+                                            .blackholed
+                                            .push_back(chunk_bytes);
                                     }
                                     Poll::Ready(Ok(()))
                                 }
@@ -305,12 +300,15 @@ struct Reader {
     pipe_id: u64,
     buffer: BytesMut,
     owner_revoked: Arc<Revocation>,
+    waiter: Readiness,
     _lease: Option<Arc<PortLease>>,
 }
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        let _retired = self.fabric.change(|inner, wakers| {
+        // Keep the canceled callback alive through the writer's notification.
+        let _retired = self.waiter.retire();
+        let _pipe = self.fabric.change(|inner, wakers| {
             // A cut already released its direction and discarded its scheduled work.
             let pipe = inner.pipes.remove(&self.pipe_id)?;
             if !pipe.failed {
@@ -323,9 +321,7 @@ impl Drop for Reader {
                 inner.drive(now, wakers);
             }
 
-            // Disarm the canceled read but keep its waker alive until after dispatch.
-            let retired = pipe.recv_waker.retire();
-            Some((pipe, retired))
+            Some(pipe)
         });
     }
 }
@@ -358,7 +354,7 @@ impl Reader {
         );
 
         poll_fn(|cx| {
-            let cx_waker = Waiter::new(cx.waker());
+            let cx_waker = self.fabric.waiter(cx.waker());
             let mut wakers = Vec::new();
             let mut retired = None;
             let mut inner = self.fabric.inner.lock();
@@ -381,13 +377,13 @@ impl Reader {
                         if front.len() <= need {
                             let chunk = pipe.recv_buf.pop_front().unwrap();
                             let n = chunk.len();
-                            self.buffer.extend_from_slice(&chunk);
+                            self.buffer.unsplit(chunk);
                             pipe.recv_buf_len -= n;
                             need -= n;
                             pulled_total += n;
                         } else {
-                            let part = front.split_to(need);
-                            self.buffer.extend_from_slice(&part);
+                            self.buffer.extend_from_slice(&front[..need]);
+                            front.advance(need);
                             pipe.recv_buf_len -= need;
                             pulled_total += need;
                             need = 0;
@@ -406,7 +402,7 @@ impl Reader {
                     } else if pipe.failed || pipe.no_more_arrivals() {
                         Poll::Ready(Err(Error::RecvFailed))
                     } else {
-                        retired = pipe.recv_waker.replace(cx_waker);
+                        retired = pipe.recv_waker.replace(&mut self.waiter, cx_waker);
                         if pulled_total > 0 {
                             deadline
                                 .update(&mut inner, IoWaitTarget::Recv(len - self.buffer.len()));
@@ -459,7 +455,7 @@ impl crate::Listener for Listener {
 
     async fn accept(&mut self) -> Result<(SocketAddr, Self::Sink, Self::Stream), Error> {
         poll_fn(|cx| {
-            let waker = Waiter::new(cx.waker());
+            let waker = self.fabric.waiter(cx.waker());
             let (poll, retired) = {
                 let mut inner = self.fabric.inner.lock();
                 let Some(entry) = inner
@@ -514,6 +510,7 @@ impl Network {
                     config,
                     ..FabricInner::default()
                 }),
+                polling: Mutex::default(),
             }),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             Arc::new(Revocation::default()),
@@ -607,6 +604,7 @@ impl Network {
             fabric: self.fabric.clone(),
             pipe_id: l2d_pipe,
             owner_revoked: listener_revoked.clone(),
+            waiter: Readiness::default(),
             _lease: None,
         }));
         let listener_stream = Stream(Some(Reader {
@@ -614,12 +612,14 @@ impl Network {
             pipe_id: d2l_pipe,
             buffer: BytesMut::new(),
             owner_revoked: listener_revoked,
+            waiter: Readiness::default(),
             _lease: None,
         }));
         let dialer_sink = Sink(Some(Writer {
             fabric: self.fabric.clone(),
             pipe_id: d2l_pipe,
             owner_revoked: self.revoked.clone(),
+            waiter: Readiness::default(),
             _lease: Some(lease.clone()),
         }));
         let dialer_stream = Stream(Some(Reader {
@@ -627,6 +627,7 @@ impl Network {
             pipe_id: l2d_pipe,
             buffer: BytesMut::new(),
             owner_revoked: self.revoked.clone(),
+            waiter: Readiness::default(),
             _lease: Some(lease),
         }));
 
@@ -698,7 +699,7 @@ impl crate::Network for Network {
         };
 
         poll_fn(|cx| {
-            let cx_waker = Waiter::new(cx.waker());
+            let cx_waker = self.fabric.waiter(cx.waker());
             let mut retired = None;
             let mut wakers = Vec::new();
             let mut inner = self.fabric.inner.lock();
@@ -710,7 +711,11 @@ impl crate::Network for Network {
                 // The first poll starts the dial. Later polls reuse its recorded state.
                 let now = inner.now();
                 let outcome = guard.waiter_id.map_or_else(
-                    || inner.handshake(now, self.ip, socket, None),
+                    || {
+                        inner.handshake(now, self.ip, socket, None, |from, to| {
+                            inner.effective_link(from, to)
+                        })
+                    },
                     |id| inner.pending_dials[&id].outcome,
                 );
                 match outcome {

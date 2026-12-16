@@ -27,8 +27,9 @@ use super::scheduler::{Delivery, Item, Priority, Scheduler};
 use crate::{
     Error,
     deterministic::{AuditHasher, Auditor, BoxDynRng, Revocation, SocketTask},
+    utils::wake_all,
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use commonware_utils::{
     DurationExt as _, NZUsize, SystemTimeExt as _,
     sync::{Mutex, MutexGuard},
@@ -42,7 +43,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     num::NonZeroUsize,
     ops::Range,
-    sync::{Arc, Weak},
+    sync::Arc,
     task::{Wake, Waker},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -57,6 +58,9 @@ const EPHEMERAL_PORT_RANGE: Range<u16> = 32768..61000;
 const AUTO_BIND_PORT_RANGE: Range<u16> = EPHEMERAL_PORT_RANGE.end..u16::MAX;
 
 const DEFAULT_SEND_WINDOW_SIZE: usize = 64 * 1024;
+
+// Bound staging and receive chunks independently of the configured window.
+const MAX_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Buffer sizes for each direction of every connection. Both default to 64 KiB.
 #[derive(Clone, Copy, Debug)]
@@ -148,10 +152,6 @@ enum Waiter {
 }
 
 impl Waiter {
-    fn new(waker: &Waker) -> Self {
-        SocketTask::current(waker).map_or_else(|| Self::Callback(waker.clone()), Self::Task)
-    }
-
     fn notify(self) -> Option<Waker> {
         match self {
             Self::Task(task) => {
@@ -180,16 +180,6 @@ struct ListenerEntry {
 impl ListenerEntry {
     fn is_live(&self, id: u64) -> bool {
         self.id == id && !self.owner_revoked.is_set()
-    }
-}
-
-impl Drop for ListenerEntry {
-    fn drop(&mut self) {
-        // The fabric releases bindings outside its lock. A crash must wake a pending
-        // accept even if a dialer is still notifying the previous one.
-        if let Some(waker) = self.accept_waker.take().and_then(Waiter::notify) {
-            waker.wake();
-        }
     }
 }
 
@@ -262,13 +252,11 @@ impl IoWaitTarget {
 struct IoDeadlineWaiter {
     pipe_id: u64,
     target: IoWaitTarget,
-    /// A cut can remove the pipe while a worker still holds its pending notification.
-    notification: Weak<Notification>,
     timed_out: bool,
 }
 
-/// A worker can pause in another socket's callback before dispatching a batch.
-/// A deadline can still reach this registration after a cut removes the pipe.
+/// A half can retire a queued callback even after a cut removes its pipe.
+#[derive(Default)]
 struct Readiness {
     slot: Option<Arc<Notification>>,
 }
@@ -279,8 +267,10 @@ struct Notification {
 }
 
 impl Readiness {
-    fn replace(&mut self, waker: Waiter) -> Option<Waiter> {
+    // The half can still cancel an unclaimed wake after a cut removes the pipe.
+    fn replace(&mut self, owner: &mut Self, waker: Waiter) -> Option<Waiter> {
         let slot = self.slot.get_or_insert_default();
+        owner.slot.get_or_insert_with(|| slot.clone());
         slot.waker.lock().replace(waker)
     }
 
@@ -335,7 +325,7 @@ struct Pipe {
     /// Bytes charged to the send window until the reader pulls them into its local buffer.
     in_flight_bytes: usize,
     /// Chunks ready for the reader to pull in arrival order.
-    recv_buf: VecDeque<Bytes>,
+    recv_buf: VecDeque<BytesMut>,
     /// Total bytes in `recv_buf`, used to check whether a read can finish.
     recv_buf_len: usize,
     /// Chunks that arrived during a blackhole and can be delivered as soon as it ends.
@@ -378,7 +368,16 @@ impl Pipe {
         stats.deliveries += 1;
         stats.bytes += bytes.len() as u64;
         self.recv_buf_len += bytes.len();
-        self.recv_buf.push_back(bytes);
+
+        // Once a write has arrived, only byte order matters. Pack short writes
+        // together and move full chunks into the queue without copying them.
+        if let Some(tail) = self.recv_buf.back_mut()
+            && tail.len() + bytes.len() <= MAX_CHUNK_SIZE
+        {
+            tail.extend_from_slice(&bytes);
+        } else {
+            self.recv_buf.push_back(bytes.into());
+        }
         if let Some(waker) = self.recv_waker.notification() {
             wakers.push(waker);
         }
@@ -566,18 +565,22 @@ impl FabricInner {
                 }
             }
 
-            // A timer can still claim a wake queued behind another callback.
+            // Settle deadlines after arrivals at the same instant. Removing a pipe
+            // already publishes its terminal wake.
             while let Some(&(deadline, id)) = self.deadlines.first() {
                 if deadline != at {
                     break;
                 }
                 self.deadlines.pop_first();
                 if let Some(waiter) = self.io_deadlines.get_mut(&id) {
-                    waiter.timed_out = self.pipes.get(&waiter.pipe_id).is_some_and(|pipe| {
-                        waiter.target.blocked(pipe, self.config.send_window_size)
-                    });
-                    if let Some(slot) = waiter.notification.upgrade() {
-                        wakers.extend(slot.notification());
+                    if let Some(pipe) = self.pipes.get(&waiter.pipe_id) {
+                        waiter.timed_out =
+                            waiter.target.blocked(pipe, self.config.send_window_size);
+                        let ready = match waiter.target {
+                            IoWaitTarget::Recv(_) => &pipe.recv_waker,
+                            IoWaitTarget::Send(_) => &pipe.send_waker,
+                        };
+                        wakers.extend(ready.notification());
                     }
                 } else {
                     self.settle_dial(id, at, wakers);
@@ -618,11 +621,10 @@ impl FabricInner {
         local: IpAddr,
         remote: SocketAddr,
         pending: Option<SystemTime>,
+        link: impl Fn(IpAddr, IpAddr) -> Option<Link>,
     ) -> DialOutcome {
-        let (Some(forward), Some(reverse)) = (
-            self.effective_link(local, remote.ip()),
-            self.effective_link(remote.ip(), local),
-        ) else {
+        let (Some(forward), Some(reverse)) = (link(local, remote.ip()), link(remote.ip(), local))
+        else {
             return DialOutcome::Failed;
         };
         match (forward.behavior, reverse.behavior) {
@@ -657,10 +659,13 @@ impl FabricInner {
             .finish(outcome, wakers);
     }
 
-    /// Record transitions into and out of a blackhole at the link change's timestamp.
-    fn refresh_dials(&mut self, now: SystemTime, wakers: &mut Vec<Waker>) {
-        let changes: Vec<_> = self
-            .pending_dials
+    /// Sample round trips against the proposed links before changing any live timer.
+    fn dial_changes(
+        &self,
+        now: SystemTime,
+        link: impl Fn(IpAddr, IpAddr) -> Option<Link>,
+    ) -> Vec<(u64, DialOutcome)> {
+        self.pending_dials
             .iter()
             .filter_map(|(&id, dial)| {
                 let pending = match dial.outcome {
@@ -668,12 +673,14 @@ impl FabricInner {
                     DialOutcome::Handshake(at) => Some(at),
                     _ => return None,
                 };
-                let next = self.handshake(now, dial.local_ip, dial.remote, pending);
+                let next = self.handshake(now, dial.local_ip, dial.remote, pending, &link);
                 (next != dial.outcome).then_some((id, next))
             })
-            .collect();
+            .collect()
+    }
 
-        // Reschedule the affected timers without waking unrelated dialers.
+    /// Reschedule the affected timers without waking unrelated dialers.
+    fn refresh_dials(&mut self, changes: Vec<(u64, DialOutcome)>, wakers: &mut Vec<Waker>) {
         for (id, next) in changes {
             let dial = self.pending_dials.get_mut(&id).unwrap();
             if let Some(at) = dial.timer() {
@@ -731,60 +738,91 @@ impl FabricInner {
         }
     }
 
-    /// Apply the effect of a behavior change to existing pipes and dials.
-    /// A missing or failed link has no surviving work to resume.
-    fn change_behavior(
+    /// Change an explicit link or the default. A missing or failed link has no work to resume.
+    fn set_link(
         &mut self,
         pair: Option<(IpAddr, IpAddr)>,
-        previous: Option<Link>,
         next: Option<Link>,
         now: SystemTime,
         wakers: &mut Vec<Waker>,
     ) {
-        let Some(old) = previous else {
-            return;
-        };
-        if old.behavior == Behavior::Fail || next.is_some_and(|l| l.behavior == old.behavior) {
-            return;
+        // A live link either enters a blackhole, leaves one, or cuts traffic.
+        let previous = pair
+            .and_then(|key| self.links.get(&key).copied())
+            .or(self.default_link);
+        let changed = previous.is_some_and(|old| {
+            old.behavior != Behavior::Fail && next.is_none_or(|new| new.behavior != old.behavior)
+        });
+        let transition = next.filter(|link| changed && link.behavior != Behavior::Fail);
+
+        // A scripted draw can panic. Finish sampling before changing the link or
+        // releasing traffic, so a charged byte always has a queue or an arrival.
+        //
+        //   sample held writes -> sample dials -> install link -> release traffic
+        let mut held = BTreeMap::<_, Vec<_>>::new();
+        let mut delays = Vec::new();
+        let mut dials = Vec::new();
+        if let Some(link) = transition {
+            let affected =
+                |key| pair.map_or_else(|| !self.links.contains_key(&key), |pair| pair == key);
+            if link.behavior == Behavior::Deliver {
+                for (&id, pipe) in &self.pipes {
+                    if pipe.blackholed.is_empty() && pipe.held_arrivals.is_empty() {
+                        continue;
+                    }
+                    let key = (pipe.from, pipe.to);
+                    if affected(key) {
+                        held.entry(key).or_default().push(id);
+                        if !link.jitter.is_zero() {
+                            delays.extend(
+                                pipe.blackholed
+                                    .iter()
+                                    .map(|_| sample_latency(link, self.runtime.as_ref())),
+                            );
+                        }
+                    }
+                }
+            }
+            dials = self.dial_changes(now, |from, to| {
+                let old = self.effective_link(from, to)?;
+                Some(if affected((from, to)) { link } else { old })
+            });
         }
 
-        // A live link either enters or leaves a blackhole. A cut also ends
-        // pending dials, so it needs no further handshake processing.
-        if let Some(link) = next.filter(|l| l.behavior != Behavior::Fail) {
-            if link.behavior == Behavior::Deliver {
-                self.resume_blackholed(pair, link, now, wakers);
+        // Removing an explicit link cuts that direction even if a default remains.
+        match (pair, next) {
+            (None, _) => self.default_link = next,
+            (Some(key), Some(link)) => {
+                self.links.insert(key, link);
             }
-            self.refresh_dials(now, wakers);
-        } else if let Some((src, dst)) = pair {
-            self.cut_links_where(now, |_, from, to| from == src && to == dst, wakers);
-        } else {
+            (Some(key), None) => {
+                self.links.remove(&key);
+            }
+        }
+        if let Some(link) = transition {
+            self.resume_blackholed(held, link.latency, delays, now, wakers);
+            self.refresh_dials(dials, wakers);
+        } else if changed {
             self.cut_links_where(
                 now,
-                |links, from, to| !links.contains_key(&(from, to)),
+                |links, from, to| {
+                    pair.map_or_else(|| !links.contains_key(&(from, to)), |key| key == (from, to))
+                },
                 wakers,
             );
         }
     }
 
-    /// Resume one explicit link, or all pipes governed by the default link.
+    /// Assign the samples in link order, then pipe order, then write order.
     fn resume_blackholed(
         &mut self,
-        pair: Option<(IpAddr, IpAddr)>,
-        link: Link,
+        held: BTreeMap<(IpAddr, IpAddr), Vec<u64>>,
+        latency: Duration,
+        delays: Vec<Duration>,
         now: SystemTime,
         wakers: &mut Vec<Waker>,
     ) {
-        // Group held work once. Sample jitter in link order, then pipe order.
-        let mut held = BTreeMap::<_, Vec<_>>::new();
-        for (&id, pipe) in &self.pipes {
-            if pipe.blackholed.is_empty() && pipe.held_arrivals.is_empty() {
-                continue;
-            }
-            let key = (pipe.from, pipe.to);
-            if pair.map_or_else(|| !self.links.contains_key(&key), |pair| pair == key) {
-                held.entry(key).or_default().push(id);
-            }
-        }
+        let mut delays = delays.into_iter();
 
         // Release bytes that already crossed the link before admitting held writes.
         for ((from, to), ids) in held {
@@ -803,7 +841,7 @@ impl FabricInner {
                         Item {
                             tag: pipe_id,
                             payload: bytes,
-                            latency: sample_latency(link, self.runtime.as_ref()),
+                            latency: delays.next().unwrap_or(latency),
                             delivery: Delivery::Deliver,
                             priority: Priority::Low,
                         },
@@ -877,9 +915,24 @@ impl FabricInner {
 #[derive(Default)]
 pub(crate) struct Fabric {
     inner: Mutex<FabricInner>,
+    // One executor polls one task at a time. A scoped worker can borrow its waker.
+    polling: Mutex<Option<(Waker, SocketTask)>>,
 }
 
 impl Fabric {
+    pub(crate) fn set_task(&self, waker: Waker, task: SocketTask) {
+        *self.polling.lock() = Some((waker, task));
+    }
+
+    fn waiter(&self, waker: &Waker) -> Waiter {
+        if let Some((native, task)) = self.polling.lock().as_ref()
+            && native.will_wake(waker)
+        {
+            return Waiter::Task(task.clone());
+        }
+        Waiter::Callback(waker.clone())
+    }
+
     pub(crate) fn oracle(self: &Arc<Self>) -> Oracle {
         Oracle {
             fabric: self.clone(),
@@ -914,6 +967,7 @@ impl Fabric {
         }
         Self {
             inner: Mutex::new(inner),
+            polling: Mutex::default(),
         }
     }
 
@@ -927,7 +981,7 @@ impl Fabric {
     pub(crate) fn advance_time(
         &self,
         advance: impl FnOnce(Option<SystemTime>) -> Result<SystemTime, &'static str>,
-    ) -> Result<SystemTime, &'static str> {
+    ) -> Result<(SystemTime, impl Iterator<Item = Waker>), &'static str> {
         // Keep the schedule and unclaimed callbacks stable through the clock decision.
         let mut inner = self.inner.lock();
         let next = if inner.notifying.is_empty() {
@@ -944,10 +998,7 @@ impl Fabric {
             inner.drive(now, &mut wakers);
         }
         drop(inner);
-        for waker in pending.into_values().flatten().chain(wakers) {
-            waker.wake();
-        }
-        Ok(now)
+        Ok((now, pending.into_values().flatten().chain(wakers)))
     }
 
     /// Publish a change and its notifications together. Callbacks can reenter the fabric.
@@ -983,28 +1034,32 @@ impl Fabric {
         #[cfg(test)]
         tests::after_publish();
         let Some(id) = batch else {
-            for waker in wakers {
-                waker.wake();
-            }
+            wake_all(wakers);
             return;
         };
 
         // Taking a callback transfers it to the worker. Waiting for it to finish
         // could deadlock a callback that needs simulated time to advance.
-        let mut inner = self.inner.lock();
-        while let Some(waker) = inner.notifying.get_mut(&id).and_then(Iterator::next) {
+        wake_all(std::iter::from_fn(|| {
+            let mut inner = self.inner.lock();
+            let waker = inner.notifying.get_mut(&id)?.next();
+            if waker.is_none() {
+                inner.notifying.remove(&id);
+            }
             drop(inner);
+
             #[cfg(test)]
-            tests::after_claim();
-            waker.wake();
-            inner = self.inner.lock();
-        }
-        inner.notifying.remove(&id);
+            if waker.is_some() {
+                tests::after_claim();
+            }
+            waker
+        }));
     }
 
-    /// Detach live sockets and return only the configuration needed for recovery.
-    pub(crate) fn retire(&self) -> NetworkCheckpoint {
+    /// Detach the saved topology before running any teardown callbacks.
+    pub(crate) fn retire(&self) -> (NetworkCheckpoint, impl Iterator<Item = Waker> + use<>) {
         // Old handles can read final statistics but can no longer reach the executor.
+        self.polling.lock().take();
         let retired = {
             let mut inner = self.inner.lock();
             let retired = mem::take(&mut *inner);
@@ -1013,24 +1068,31 @@ impl Fabric {
             retired
         };
 
-        // Listeners and wakers may reenter the fabric from their destructors.
-        for waker in retired.notifying.into_values().flatten() {
-            waker.wake();
-        }
-        drop(retired.listeners);
-        for pipe in retired.pipes.into_values() {
-            if let Some(waker) = pipe.send_waker.notification() {
-                waker.wake();
-            }
-            if let Some(waker) = pipe.recv_waker.notification() {
-                waker.wake();
-            }
-        }
-        for dial in retired.pending_dials.into_values() {
-            if let Some(waker) = dial.waker.and_then(Waiter::notify) {
-                waker.wake();
-            }
-        }
+        // Only retirement and host revocation can remove a binding with a live accept.
+        // Its owner cannot drop the listener until the accept borrow has ended.
+        let accepts = retired
+            .listeners
+            .into_values()
+            .filter_map(|entry| entry.accept_waker.and_then(Waiter::notify));
+        let streams = retired.pipes.into_values().flat_map(|pipe| {
+            [
+                pipe.send_waker.notification(),
+                pipe.recv_waker.notification(),
+            ]
+            .into_iter()
+            .flatten()
+        });
+        let dials = retired
+            .pending_dials
+            .into_values()
+            .filter_map(|dial| dial.waker.and_then(Waiter::notify));
+        let notifications = retired
+            .notifying
+            .into_values()
+            .flatten()
+            .chain(accepts)
+            .chain(streams)
+            .chain(dials);
 
         // Discard pending transfers and move the topology into the checkpoint.
         let bandwidth_caps = retired
@@ -1038,7 +1100,7 @@ impl Fabric {
             .limits()
             .map(|(&ip, egress, ingress)| (ip, (egress, ingress)))
             .collect();
-        NetworkCheckpoint {
+        let checkpoint = NetworkCheckpoint {
             config: retired.config,
             default_link: retired.default_link,
             links: retired.links,
@@ -1047,7 +1109,8 @@ impl Fabric {
             bandwidth_caps,
             connect_timeout: retired.connect_timeout,
             read_write_timeout: retired.read_write_timeout,
-        }
+        };
+        (checkpoint, notifications)
     }
 
     /// Tears down listeners, pipes, pending dials, and ephemeral ports owned by any revoked

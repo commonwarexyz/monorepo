@@ -100,7 +100,7 @@ use crate::{
     prefixed_name,
     storage::{
         audited::{Blob as AuditedBlob, Storage as AuditedStorage},
-        faulty::{Blob as FaultyBlob, Retired, Storage as FaultyStorage},
+        faulty::{Blob as FaultyBlob, CrashBuffers, Retired, Storage as FaultyStorage},
         memory::{
             Blob as MemBlob, Snapshot as MemStorageSnapshot, Storage as MemStorage,
             open::{Blob as OpenBlob, Opens},
@@ -113,8 +113,10 @@ use crate::{
     },
     utils::{
         FactoryGuard, Panicker,
+        panics::Panics,
         signal::{Shutdown, Signal},
         supervision::Tree,
+        wake_all,
     },
 };
 #[cfg(feature = "external")]
@@ -141,13 +143,12 @@ use futures::{
 use pin_project::pin_project;
 use rand::{CryptoRng, Rng, SeedableRng, TryCryptoRng, TryRng, prelude::SliceRandom, rngs::StdRng};
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BinaryHeap, HashMap},
     convert::Infallible,
     mem::{replace, take},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroUsize,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    panic::resume_unwind,
     pin::Pin,
     sync::{
         Arc, Weak,
@@ -498,6 +499,8 @@ impl Revocation {
 
     /// Only the first caller owns cancellation and the host snapshot.
     pub(crate) fn claim(&self) -> bool {
+        #[cfg(test)]
+        tests::before_lock();
         !self.0.swap(true, Ordering::AcqRel)
     }
 }
@@ -582,41 +585,31 @@ impl HostState {
         self.storage.inner().inner().config()
     }
 
-    /// Serialize revocation with oracle updates. The settings then stay frozen
-    /// for both admitted operations and the checkpoint.
-    fn revoke(&self) -> bool {
-        #[cfg(test)]
-        tests::before_lock();
-        let _settings = self.fault_config().read();
-        self.revoked.claim()
-    }
-
     /// Wait for admitted namespace operations, then settle all writes before
     /// releasing any owners that could reenter the runtime.
-    fn settle_storage(&self) -> Retired<MemBlob> {
-        self.opens.drain();
-        self.storage
-            .inner()
-            .inner()
-            .crash()
-            .expect("retaining successful unsynced writes at crash should succeed")
+    fn settle_storage(&self, panics: &mut Panics) -> CrashBuffers {
+        let mut buffers = CrashBuffers::default();
+        panics.run(|| {
+            self.opens.drain();
+            self.storage
+                .inner()
+                .inner()
+                .replay(&mut buffers)
+                .expect("retaining successful unsynced writes at crash should succeed");
+        });
+        buffers
     }
 
-    /// Publish the saved image before waking observers that may restart the host.
+    /// Publish the saved image once the old incarnation has released its resources.
     fn finish_crash(&self, executor: &Executor) {
         // A controller can update DNS on either side of this transfer.
-        {
-            let mut hosts = executor.hosts.lock();
-            let checkpoint = HostCheckpoint {
-                storage: self.storage.inner().inner().inner().take_snapshot(),
-                storage_fault_cfg: self.fault_config().read().clone(),
-                dns: take(&mut *self.dns.lock()),
-            };
-            hosts.insert(self.ip, HostSlot::Crashed(checkpoint));
-        }
-
-        // Single-host signals wake directly, after all task and storage owners are gone.
-        self.shutdown.close();
+        let mut hosts = executor.hosts.lock();
+        let checkpoint = HostCheckpoint {
+            storage: self.storage.inner().inner().inner().take_snapshot(),
+            storage_fault_cfg: self.fault_config().read().clone(),
+            dns: take(&mut *self.dns.lock()),
+        };
+        hosts.insert(self.ip, HostSlot::Crashed(checkpoint));
     }
 }
 
@@ -708,7 +701,7 @@ impl Executor {
         #[cfg(feature = "external")]
         std::thread::sleep(self.cycle);
 
-        let now = self.fabric.advance_time(|_| {
+        let now = self.step(|_| {
             let mut time = self.time.lock();
             let next = time
                 .checked_add(self.cycle)
@@ -735,7 +728,7 @@ impl Executor {
         // Hold it, the alarms and the ready queue stable through the jump.
         #[cfg(test)]
         tests::before_lock();
-        let next = self.fabric.advance_time(|network| {
+        let next = self.step(|network| {
             let sleeping = self.sleeping.lock();
             let ready = self.tasks.ready.lock();
             if !ready.is_empty() {
@@ -760,8 +753,17 @@ impl Executor {
         Ok(next)
     }
 
-    /// Wake elapsed alarms after the network has dispatched its events at this time.
-    fn wake_ready_sleepers(&self, current: SystemTime) {
+    /// Publish time once, then deliver every notification due at that instant.
+    ///
+    /// ```text
+    /// clock step -> network callbacks -> elapsed alarms -> propagate first panic
+    /// ```
+    fn step(
+        &self,
+        advance: impl FnOnce(Option<SystemTime>) -> Result<SystemTime, &'static str>,
+    ) -> Result<SystemTime, &'static str> {
+        // Collect both sets before a callback can interrupt dispatch.
+        let (current, network) = self.fabric.advance_time(advance)?;
         let mut ready = Vec::new();
         {
             let mut sleeping = self.sleeping.lock();
@@ -773,9 +775,11 @@ impl Executor {
                 }
             }
         }
-        for sleeper in ready {
-            sleeper.waker.wake();
-        }
+
+        // Taking each waker at dispatch lets earlier callbacks replace it.
+        let alarms = ready.into_iter().filter_map(|alarm| alarm.waker.take());
+        wake_all(network.chain(alarms));
+        Ok(current)
     }
 
     /// Wake sleepers until the runtime can make progress.
@@ -785,13 +789,10 @@ impl Executor {
     ///
     /// When built with the `external` feature, the passage of time is sufficient to continue.
     fn wake_until_progress(&self, mut current: SystemTime) -> Result<(), &'static str> {
-        loop {
-            self.wake_ready_sleepers(current);
-            if cfg!(feature = "external") || self.tasks.ready() != 0 {
-                return Ok(());
-            }
+        while !cfg!(feature = "external") && self.tasks.ready() == 0 {
             current = self.skip_idle_time(current)?;
         }
+        Ok(())
     }
 }
 
@@ -1066,7 +1067,13 @@ impl Runner {
                     task: Arc::downgrade(&task),
                     tasks: Arc::downgrade(&executor.tasks),
                 }));
-                let _poll = PollScope::enter(&waker, id, &executor.tasks);
+                executor.fabric.set_task(
+                    waker.clone(),
+                    SocketTask {
+                        id,
+                        tasks: Arc::downgrade(&executor.tasks),
+                    },
+                );
                 let mut cx = task::Context::from_waker(&waker);
 
                 // Poll the task
@@ -1129,28 +1136,31 @@ impl Runner {
     ) -> (Fut::Output, Checkpoint) {
         // Keep the root future alive through unwinding so cleanup runs at the same boundary.
         let mut root = None;
-        let result = catch_unwind(AssertUnwindSafe(|| {
+        let mut panics = Panics::default();
+        let result = panics.capture(|| {
             let future = root.insert(Box::pin(panicked.interrupt(create())));
             executor.register_task(Label::root(), host, Mode::Root);
 
             // A diagnostic panic hook can read the clock, inspect the fabric or wake a task.
             Self::drive(&executor, future.as_mut()).unwrap_or_else(|reason| panic!("{reason}"))
-        }));
+        });
 
-        // Single-host cleanup can use the runtime. A multi-host crash must first freeze
-        // every host so one destructor cannot alter another host's checkpoint.
+        // A destructor can still use its context. Keep the executor alive through
+        // cancellation even when a callback or storage replay fails.
         //
-        //   single   cancel tasks -> revoke -> replay storage -> save audit
-        //   multi    revoke -> replay storage -> cancel tasks -> save audit
+        //   single   cancel tasks -> freeze hosts -> release owners
+        //   multi    freeze hosts -> cancel tasks -> release owners
         executor.retiring.store(true, Ordering::Release);
-        let cancel = || {
+        let cancel = |panics: &mut Panics| {
             let alarms = take(&mut *executor.sleeping.lock());
-            drop(alarms);
-            executor.tasks.clear();
-            drop(root);
+            for alarm in alarms {
+                panics.run(move || drop(alarm));
+            }
+            executor.tasks.clear(panics);
+            panics.run(move || drop(root));
         };
 
-        let freeze = || {
+        let freeze = |panics: &mut Panics| {
             // Retirement prevents new activations. A worker may still finish
             // a crash and publish its image while the other hosts freeze.
             let mut running: Vec<_> = executor
@@ -1165,34 +1175,54 @@ impl Runner {
 
             // Revoke every live host before settling any of them. A worker that
             // already claimed an incarnation owns its tasks and its image.
-            running.retain(|state| state.revoke());
+            running.retain(|state| state.revoked.claim());
+
+            // Freeze topology before callbacks can issue more oracle commands.
+            // A destructor may join a worker parked on shutdown or a socket.
+            let (network, notifications) = executor.fabric.retire();
+            if !executor.single {
+                panics.run(|| wake_all(running.iter().flat_map(|state| state.shutdown.close())));
+            }
+            panics.run(|| wake_all(notifications));
+
+            // One host's replay failure must not skip cleanup on another.
             let frozen: Vec<_> = running
                 .into_iter()
                 .map(|state| {
-                    let work = state.settle_storage();
+                    let work = state.settle_storage(panics);
                     (state, work)
                 })
                 .collect();
-
-            // Release callbacks outside locks while the host table is still live.
-            let network_checkpoint = executor.fabric.retire();
-            (frozen, network_checkpoint)
+            (frozen, network)
         };
         let (frozen, network_checkpoint) = if executor.single {
-            cancel();
-            freeze()
+            cancel(&mut panics);
+            freeze(&mut panics)
         } else {
-            let snapshot = freeze();
-            cancel();
+            let snapshot = freeze(&mut panics);
+            cancel(&mut panics);
             snapshot
         };
 
         // Keep the controller available until all storage owners have been released.
         for (state, work) in frozen {
-            drop(work);
+            panics.run(move || drop(work));
             state.finish_crash(&executor);
+
+            // Single-host signals wake directly after the last task and storage owner drops.
+            if executor.single {
+                panics.run(|| wake_all(state.shutdown.close()));
+            }
         }
 
+        // A failed run has no checkpoint. Release its output before unwinding.
+        if let Some(payload) = panics.take() {
+            panics.run(move || drop(result));
+            resume_unwind(payload);
+        }
+        let output = result.expect("a successful run produced a root output");
+
+        // A worker claimed before retirement must have finished by the end of cancellation.
         let hosts = take(&mut *executor.hosts.lock())
             .into_iter()
             .map(|(ip, slot)| {
@@ -1210,12 +1240,6 @@ impl Runner {
             Arc::weak_count(&executor) == 0,
             "executor still has weak references"
         );
-
-        // Handle the result. Resume the original panic after cleanup if one was caught.
-        let output = match result {
-            Ok(output) => output,
-            Err(payload) => resume_unwind(payload),
-        };
 
         // Extract the executor from the Arc
         let executor = Arc::into_inner(executor).expect("executor still has strong references");
@@ -1282,29 +1306,6 @@ impl Task {
     }
 }
 
-thread_local! {
-    static POLLING: RefCell<Option<(task::Waker, SocketTask)>> = const { RefCell::new(None) };
-}
-
-/// Restore the outer task when a nested runner returns or a poll unwinds.
-struct PollScope(Option<(task::Waker, SocketTask)>);
-
-impl PollScope {
-    fn enter(waker: &task::Waker, id: u128, tasks: &Arc<Tasks>) -> Self {
-        let task = SocketTask {
-            id,
-            tasks: Arc::downgrade(tasks),
-        };
-        Self(POLLING.replace(Some((waker.clone(), task))))
-    }
-}
-
-impl Drop for PollScope {
-    fn drop(&mut self) {
-        POLLING.set(self.0.take());
-    }
-}
-
 /// A socket can publish a direct task wake without invoking a user callback.
 #[derive(Clone)]
 pub(crate) struct SocketTask {
@@ -1313,13 +1314,6 @@ pub(crate) struct SocketTask {
 }
 
 impl SocketTask {
-    pub(crate) fn current(waker: &task::Waker) -> Option<Self> {
-        POLLING.with_borrow(|poll| {
-            let (current, task) = poll.as_ref()?;
-            current.will_wake(waker).then(|| task.clone())
-        })
-    }
-
     pub(crate) fn schedule(self) {
         let Some(tasks) = self.tasks.upgrade() else {
             return;
@@ -1419,7 +1413,7 @@ impl Tasks {
     /// sweep could take the tasks before the crash that owes their cancellation.
     fn revoke_host(&self, host: &Arc<HostState>) -> Option<Vec<Arc<Task>>> {
         let mut running = self.running.lock();
-        if !host.revoke() {
+        if !host.revoked.claim() {
             return None;
         }
 
@@ -1439,10 +1433,10 @@ impl Tasks {
     }
 
     /// Cancel every task with the task table unlocked.
-    fn clear(&self) {
+    fn clear(&self, panics: &mut Panics) {
         let tasks = take(&mut *self.running.lock());
         for task in tasks.into_values() {
-            task.cancel();
+            panics.run(move || task.cancel());
         }
     }
 }
@@ -1586,7 +1580,9 @@ impl Host {
     ///
     /// A crash on another thread revokes the host before waiting for an active task
     /// poll to finish. During that poll, new I/O fails, `stopped()` resolves and
-    /// sampling randomness from the revoked context panics.
+    /// sampling randomness from the revoked context panics. Wait for the crash to
+    /// return before restarting the host. Shutdown can be observed before the
+    /// checkpoint is ready.
     ///
     /// # Panics
     ///
@@ -1623,25 +1619,22 @@ impl Host {
             hasher.update(self.ip.to_string().as_bytes());
         });
 
-        // A listener retrying a revoked accept must see shutdown in its active
-        // poll, before cancellation can take the future lock.
-        state.shutdown.interrupt();
-        let retired = state.settle_storage();
+        // Wake an unpublished signal before waiting on tasks. A stop already
+        // notifying its observers owns the rest of that dispatch to avoid reentry.
+        let mut panics = Panics::default();
+        panics.run(|| wake_all(state.shutdown.close()));
+        let retired = state.settle_storage(&mut panics);
 
-        // An active poll or wake can still hold a task after it leaves the table.
-        // Cancel each one before publishing the image, even if an earlier drop panics.
-        let mut cleanup = catch_unwind(AssertUnwindSafe(|| executor.fabric.revoke_host(self.ip)));
+        // Finish cancellation even if another task or callback panics.
+        panics.run(|| executor.fabric.revoke_host(self.ip));
         for task in tasks {
-            let canceled = catch_unwind(AssertUnwindSafe(move || task.cancel()));
-            cleanup = cleanup.and(canceled);
+            panics.run(move || task.cancel());
         }
-        let released = catch_unwind(AssertUnwindSafe(|| drop(retired)));
+        panics.run(move || drop(retired));
 
-        // A caught destructor panic must still leave a recoverable image.
+        // Publish even when cleanup failed so a caught panic cannot strand the host.
         state.finish_crash(&executor);
-        if let Err(payload) = cleanup.and(released) {
-            resume_unwind(payload);
-        }
+        panics.resume();
     }
 
     /// Restarts this host from its durable storage snapshot, crashing it first if running.
@@ -1664,7 +1657,7 @@ impl Host {
                 panic!("cannot restart host {} while it is crashing", self.ip)
             }
 
-            // A woken shutdown waiter may already have restarted this host.
+            // Another controller may have restarted this host after the crash returned.
             HostSlot::Running(_) => {}
             HostSlot::Dormant(_) => unreachable!("a host handle requires activation"),
             HostSlot::Crashed(_) => {
@@ -2095,8 +2088,14 @@ impl Future for Sleeper {
             #[cfg(test)]
             tests::before_lock();
 
-            // Teardown drains this heap and must not inherit a late waker.
+            // A step publishes time before draining the heap. Under the heap lock
+            // we either see the deadline or install the alarm before that drain.
             let mut alarms = executor.sleeping.lock();
+            if *executor.time.lock() >= self.time {
+                return Poll::Ready(());
+            }
+
+            // Teardown must not inherit a late waker for a future deadline.
             if executor.retiring.load(Ordering::Acquire) {
                 return Poll::Pending;
             }
@@ -2314,12 +2313,12 @@ impl crate::Storage for Context {
             .open_versioned_with(partition, async {
                 // Settle a previous open before admitting its replacement. Keep the
                 // retired buffers until the namespace lock has been released.
-                let mut settled = None;
+                let mut settled = Retired::default();
                 let audited = self.host.storage.inner();
                 let opened = self.host.opens.open(
                     partition,
                     name,
-                    || settled = Some(audited.inner().settle_reopen(partition, name)),
+                    || audited.inner().settle_reopen(partition, name, &mut settled),
                     audited.open_versioned_with(
                         partition,
                         name,
@@ -2397,6 +2396,7 @@ mod tests {
         cell::Cell,
         collections::HashSet,
         net::Ipv6Addr,
+        panic::{AssertUnwindSafe, catch_unwind},
         rc::Rc,
         sync::atomic::{AtomicUsize, Ordering},
     };
@@ -2884,6 +2884,67 @@ mod tests {
         assert_ne!(output1, output2);
     }
 
+    #[cfg(not(feature = "external"))]
+    #[rstest::rstest]
+    #[case::dial(true)]
+    #[case::alarm(false)]
+    fn test_clock_notifies_due_sleep_after_callback_panic(#[case] dial: bool) {
+        struct PanicOnWake;
+        impl ArcWake for PanicOnWake {
+            fn wake_by_ref(_: &Arc<Self>) {
+                panic!("first deadline");
+            }
+        }
+
+        // Both deadlines expire in the same clock step.
+        let first = Duration::from_millis(1);
+        let config = Config::default()
+            .with_connect_timeout(Some(NZDuration!(first)))
+            .with_cycle(NZDuration!(Duration::from_millis(3)));
+        let count = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let seen = count.clone();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            Runner::new(config).orchestrate(|world| async move {
+                let a = world.host(Ipv4Addr::LOCALHOST.into()).context();
+                let target = IpAddr::from([10, 0, 0, 2]);
+                world
+                    .network()
+                    .add_link(
+                        a.ip(),
+                        target,
+                        network::Link::ZERO.with_behavior(network::Behavior::Blackhole),
+                    )
+                    .unwrap();
+
+                // A failed callback must not skip a different sleeper at the published time.
+                let wake = waker(Arc::new(PanicOnWake));
+                let mut cx = task::Context::from_waker(&wake);
+                let mut connect = Box::pin(a.dial(SocketAddr::new(target, 8080)));
+                let mut sleep = Box::pin(world.sleep(first));
+                if dial {
+                    assert!(connect.as_mut().poll(&mut cx).is_pending());
+                } else {
+                    assert!(sleep.as_mut().poll(&mut cx).is_pending());
+                }
+                let mut second = Box::pin(world.sleep(Duration::from_millis(2)));
+                assert!(
+                    second
+                        .as_mut()
+                        .poll(&mut task::Context::from_waker(&waker(seen)))
+                        .is_pending()
+                );
+                pending::<()>().await;
+            });
+        }));
+
+        // The caller sees the first failure after both notifications.
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"first deadline")
+        );
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn test_alarm_min_heap() {
         // Populate heap
@@ -2972,18 +3033,21 @@ mod tests {
         assert_eq!(*executor.time.lock(), start);
     }
 
-    #[test]
-    fn test_sleep_expires_during_waker_replacement() {
+    #[rstest::rstest]
+    #[case::first(false)]
+    #[case::replacement(true)]
+    fn test_sleep_expires_during_registration(#[case] replace: bool) {
         Runner::default().orchestrate(|world| async move {
-            // Arm the alarm under the first task's waker.
+            // A replacement starts with an alarm registered to another waker.
             let mut sleep = world.sleep(Duration::from_millis(1)).boxed();
-            assert!(futures::poll!(&mut sleep).is_pending());
+            if replace {
+                assert!(futures::poll!(&mut sleep).is_pending());
+            }
 
-            // Let the clock consume the alarm just before the next task registers.
+            // Advance to the deadline before this poll can publish its registration.
             let executor = world.executor();
             BEFORE_LOCK.set(Some(Box::new(move || {
-                let now = executor.advance_time().unwrap();
-                executor.wake_ready_sleepers(now);
+                executor.advance_time().unwrap();
             })));
             let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
             let task = waker(wakes.clone());
@@ -3367,6 +3431,51 @@ mod tests {
             let read = blob.read_at(0, 4, ReadOptions::default()).await.unwrap();
             assert_eq!(read.coalesce().as_ref(), b"aaaa");
         });
+    }
+
+    #[test]
+    fn test_reopen_sampling_failure_releases_owner_outside_registry() {
+        struct Owner(Host, Arc<Opens>, std::sync::mpsc::Sender<bool>);
+        impl AsRef<[u8]> for Owner {
+            fn as_ref(&self) -> &[u8] {
+                b"x"
+            }
+        }
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                // A crash drains this same registry. Report a held lock without blocking.
+                let locked = self.1.registry_locked();
+                if !locked {
+                    self.0.crash();
+                }
+                self.2.send(locked).unwrap();
+            }
+        }
+
+        // The write defers once. Reopening settles it before drawing for the dirty flush.
+        let config = Config::default().with_rng(ScriptedRng::new([0]));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            Runner::new(config).orchestrate(|world| async move {
+                let host = world.host(Ipv4Addr::LOCALHOST.into());
+                let ctx = host.context();
+                let (blob, _) = ctx.open("a", b"b").await.unwrap();
+                let bytes = Bytes::from_owner(Owner(host, ctx.host.opens.clone(), tx));
+                assert!(
+                    blob.write_at(0, bytes, WriteOptions::default())
+                        .now_or_never()
+                        .is_none()
+                );
+                drop(blob);
+                let _ = ctx.open("a", b"b").await;
+            });
+        }));
+
+        // Preserve the original failure even when the byte owner crashes its host.
+        assert!(
+            crate::utils::extract_panic_message(&*result.unwrap_err()).contains("scripted RNG")
+        );
+        assert_eq!(rx.try_recv(), Ok(false));
     }
 
     #[rstest::rstest]
@@ -5280,8 +5389,8 @@ mod tests {
 
         impl Drop for Queued {
             fn drop(&mut self) {
-                // A worker that checked its context before revocation reaches
-                // the publisher during cancellation, before observers are notified.
+                // A worker that checked its context before revocation can still
+                // reach the publisher during cancellation.
                 let host = &self.0.host;
                 assert!(matches!(self.0.stopped().now_or_never(), Some(Err(_))));
                 assert!(host.shutdown.stop(7, &host.revoked).is_none());
@@ -5647,6 +5756,152 @@ mod tests {
         });
     }
 
+    #[rstest::rstest]
+    #[case::crash(true)]
+    #[case::teardown(false)]
+    fn test_shutdown_notifies_before_task_cleanup(#[case] crash: bool) {
+        struct Cleanup {
+            signal: Signal,
+            wakes: Arc<WakeCount>,
+            result: std::sync::mpsc::Sender<(usize, bool)>,
+        }
+
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let wakes = self.wakes.0.load(Ordering::Relaxed);
+                let closed = matches!((&mut self.signal).now_or_never(), Some(Err(_)));
+                self.result.send((wakes, closed)).unwrap();
+            }
+        }
+
+        let (send, receive) = std::sync::mpsc::channel();
+        Runner::default().orchestrate(|world| async move {
+            // A destructor can join a worker parked on this subscription.
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            let mut signal = host.context().stopped();
+            let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+            let wake = waker(wakes.clone());
+            assert!(
+                signal
+                    .poll_unpin(&mut task::Context::from_waker(&wake))
+                    .is_pending()
+            );
+
+            // Observe the join point without blocking if the notification is missing.
+            let cleanup = Cleanup {
+                signal,
+                wakes,
+                result: send,
+            };
+            let _task = host.context().spawn(move |_| async move {
+                let _cleanup = cleanup;
+                pending::<()>().await;
+            });
+            if crash {
+                host.crash();
+            }
+        });
+        assert_eq!(receive.try_recv(), Ok((1, true)));
+    }
+
+    #[test]
+    fn test_shutdown_wakes_siblings_after_cleanup_panic() {
+        struct PanicOnDrop;
+
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("host cleanup failed");
+            }
+        }
+
+        let cfg = Config::default().with_catch_panics(true);
+        Runner::new(cfg).orchestrate(|world| async move {
+            // The first shutdown observer crashes another host whose task panics on drop.
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            let victim = world.host(IpAddr::from([10, 0, 0, 1]));
+            let bomb = PanicOnDrop;
+            let _task = victim.context().spawn(move |_| async move {
+                let _bomb = bomb;
+                pending::<()>().await;
+            });
+            let mut first = host.context().stopped();
+            let mut second = host.context().stopped();
+            let crash = waker(Arc::new(CrashOnWake(victim)));
+            assert!(
+                first
+                    .poll_unpin(&mut task::Context::from_waker(&crash))
+                    .is_pending()
+            );
+            let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+            let wake = waker(wakes.clone());
+            assert!(
+                second
+                    .poll_unpin(&mut task::Context::from_waker(&wake))
+                    .is_pending()
+            );
+
+            // The publisher fails, but the other subscriber must learn the value.
+            let task = host.context().spawn(|ctx| ctx.stop(7, None));
+            assert!(matches!(task.await, Err(Error::Exited)));
+            assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+            assert_eq!(second.await.unwrap(), 7);
+        });
+    }
+
+    #[test]
+    fn test_multihead_nested_shutdown_panic_releases_signals() {
+        struct Fail(Mutex<Option<Signal>>);
+
+        impl ArcWake for Fail {
+            fn wake_by_ref(this: &Arc<Self>) {
+                let signal = this.0.lock().take();
+                if let Some(signal) = signal {
+                    std::panic::panic_any(signal);
+                }
+                panic!("first observer failed");
+            }
+        }
+
+        Runner::default().orchestrate(|world| async move {
+            let a = world.host(IpAddr::from([10, 0, 0, 1]));
+            let b = world.host(IpAddr::from([10, 0, 0, 2]));
+            let c = world.host(IpAddr::from([10, 0, 0, 3]));
+            let fail = |signal| waker(Arc::new(Fail(Mutex::new(signal))));
+
+            // B waits for its last subscriber. Its completion callback holds C's signal.
+            let held = b.context().stopped();
+            let mut stop = Box::pin(b.context().stop(7, None));
+            let completed = fail(Some(c.context().stopped()));
+            assert!(
+                stop.as_mut()
+                    .poll(&mut task::Context::from_waker(&completed))
+                    .is_pending()
+            );
+
+            // A crashes -> observer panics with B's signal -> B's callback panics with C's signal.
+            let mut observers = [a.context().stopped(), a.context().stopped()];
+            for (signal, wake) in observers.iter_mut().zip([fail(None), fail(Some(held))]) {
+                assert!(
+                    signal
+                        .poll_unpin(&mut task::Context::from_waker(&wake))
+                        .is_pending()
+                );
+            }
+            let failure = catch_unwind(AssertUnwindSafe(|| a.crash())).unwrap_err();
+
+            // Both shutdowns must finish without replacing A's first failure.
+            assert_eq!(
+                failure.downcast_ref::<&str>(),
+                Some(&"first observer failed")
+            );
+            assert!(matches!(stop.now_or_never(), Some(Ok(()))));
+            assert!(matches!(
+                c.context().stop(9, None).now_or_never(),
+                Some(Ok(()))
+            ));
+        });
+    }
+
     #[test]
     fn test_worker_crashes_host_during_poll() {
         Runner::default().orchestrate(|world| async move {
@@ -5660,7 +5915,9 @@ mod tests {
                 pending::<()>().await;
             });
             let task = host.context().spawn(move |ctx| async move {
-                let stopped = ctx.stopped();
+                let mut shutdowns = FuturesUnordered::new();
+                shutdowns.push(ctx.stopped());
+                assert!(shutdowns.next().now_or_never().is_none());
                 let mut listener = ctx.bind(SocketAddr::new(host.ip(), 8080)).await.unwrap();
                 let worker = std::thread::spawn(move || host.crash());
                 assert!(canceled.recv().is_err());
@@ -5670,7 +5927,7 @@ mod tests {
                     listener.accept().now_or_never(),
                     Some(Err(Error::ReadFailed))
                 );
-                let stopping = matches!(stopped.now_or_never(), Some(Err(_)));
+                let stopping = matches!(shutdowns.next().now_or_never(), Some(Some(Err(_))));
                 send.send((worker, failed, stopping)).unwrap();
                 pending::<()>().await;
             });
@@ -5681,6 +5938,168 @@ mod tests {
             assert!(matches!(task.await, Err(Error::Closed)));
             assert!(failed);
             assert!(stopping);
+        });
+    }
+
+    #[test]
+    fn test_caught_replay_failure_keeps_synced_range() {
+        // Retain the resize, then exhaust the script selecting the unsynced byte.
+        let faults = FaultConfig::in_call_order()
+            .resize(ResizeConfig {
+                failure_rate: probability!(0.5),
+                partial_rate: probability!(0.0),
+            })
+            .write(WriteConfig {
+                failure_rate: probability!(0.0),
+                retention_rate: probability!(0.5),
+                mode: PartialWriteMode::Subset,
+            });
+        let config = Config::default()
+            .with_catch_panics(true)
+            .with_rng(ScriptedRng::new([u64::MAX, 0]))
+            .with_storage_fault_config(faults);
+        Runner::new(config).orchestrate(|world| async move {
+            let victim = world.host(Ipv4Addr::LOCALHOST.into());
+            let ctx = victim.context();
+
+            // The retained resize can truncate the synchronized suffix during replay.
+            let (blob, _) = ctx.open("p", b"b").await.unwrap();
+            blob.write_at(0, b"AB", WriteOptions::SYNC).await.unwrap();
+            blob.resize(0).await.unwrap();
+            blob.write_at(0, b"v", WriteOptions::default())
+                .await
+                .unwrap();
+            blob.write_at(1, b"X", WriteOptions::SYNC).await.unwrap();
+
+            // Catch the replay panic in a different host. Inspect the durable image on restart.
+            let host = victim.clone();
+            let peer = world.host(IpAddr::from([10, 0, 0, 2]));
+            let task = peer.context().spawn(move |_| async move { host.crash() });
+            assert!(matches!(task.await, Err(Error::Exited)));
+
+            // Reapplying the acknowledged byte cannot depend on the optional draw.
+            let recovered = victim.restart();
+            let (_, len) = recovered.open("p", b"b").await.unwrap();
+            assert_eq!(len, 2);
+            assert_eq!(victim.logical_blob("p", b"b").unwrap()[1], b'X');
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::shutdown_callback(false, false)]
+    #[case::teardown_replay(true, false)]
+    #[case::crash_replay(true, true)]
+    fn test_teardown_panic_keeps_executor_alive_for_cleanup(
+        #[case] replay: bool,
+        #[case] crash: bool,
+    ) {
+        struct PanicOnWake;
+
+        impl ArcWake for PanicOnWake {
+            fn wake_by_ref(_: &Arc<Self>) {
+                panic!("shutdown callback failed");
+            }
+        }
+
+        struct Cleanup(Context, std::sync::mpsc::Sender<bool>);
+
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                // Reading the clock with a dead executor would panic during unwinding.
+                self.1.send(self.0.executor.upgrade().is_some()).unwrap();
+            }
+        }
+
+        // Fail during replay or while waking an existing shutdown listener.
+        let faults = FaultConfig::in_call_order().write(WriteConfig {
+            failure_rate: probability!(0.0),
+            retention_rate: probability!(0.5),
+            mode: PartialWriteMode::Subset,
+        });
+        let cfg = Config::default()
+            .with_rng(ScriptedRng::new([]))
+            .with_storage_fault_config(faults);
+        let (send, receive) = std::sync::mpsc::channel();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _signal = Runner::new(cfg).orchestrate(|world| async move {
+                let host = world.host(Ipv4Addr::LOCALHOST.into());
+                let ctx = host.context();
+                let mut signal = ctx.stopped();
+                if replay {
+                    let (blob, _) = ctx.open("partition", b"key").await.unwrap();
+                    blob.write_at(0, b"x", WriteOptions::default())
+                        .await
+                        .unwrap();
+                } else {
+                    let wake = waker(Arc::new(PanicOnWake));
+                    assert!(
+                        signal
+                            .poll_unpin(&mut task::Context::from_waker(&wake))
+                            .is_pending()
+                    );
+                }
+
+                // Leave a task that needs its context when the host or the whole run ends.
+                let cleanup = Cleanup(ctx, send);
+                let _task = host.context().spawn(move |_| async move {
+                    let _cleanup = cleanup;
+                    pending::<()>().await;
+                });
+
+                // The same replay can run at explicit crash or at controller return.
+                if crash {
+                    host.crash();
+                }
+                signal
+            });
+        }));
+
+        // Propagate the original failure only after canceling the pending task.
+        let expected = if replay {
+            "scripted RNG consumed more samples than expected"
+        } else {
+            "shutdown callback failed"
+        };
+        let panic = result.unwrap_err();
+        assert!(crate::utils::extract_panic_message(&*panic).contains(expected));
+        assert_eq!(receive.try_recv(), Ok(true));
+    }
+
+    #[test]
+    fn test_shutdown_callback_cannot_edit_checkpoint() {
+        struct Partition(network::Oracle, IpAddr, IpAddr, Arc<AtomicBool>);
+        impl ArcWake for Partition {
+            fn wake_by_ref(this: &Arc<Self>) {
+                this.0.partition(this.1, this.2);
+                this.3.store(true, Ordering::Relaxed);
+            }
+        }
+
+        // Attempt to cut the link from a callback that runs as shutdown closes.
+        let a = IpAddr::from([10, 0, 0, 1]);
+        let b = IpAddr::from([10, 0, 0, 2]);
+        let called = Arc::new(AtomicBool::new(false));
+        let observer = called.clone();
+        let (signal, checkpoint) = Runner::default().orchestrate_and_recover(|world| async move {
+            let mut signal = world.host(a).context().stopped();
+            let _other = world.host(b);
+            let wake = waker(Arc::new(Partition(world.network(), a, b, observer)));
+            assert!(
+                signal
+                    .poll_unpin(&mut task::Context::from_waker(&wake))
+                    .is_pending()
+            );
+            signal
+        });
+
+        // The saved topology must still allow a new connection.
+        assert!(called.load(Ordering::Relaxed));
+        assert!(matches!(signal.now_or_never(), Some(Err(_))));
+        Runner::from(checkpoint).orchestrate(|world| async move {
+            let ctx = world.host(b).context();
+            let addr = SocketAddr::new(b, 9090);
+            let _listener = ctx.bind(addr).await.unwrap();
+            let _connection = world.host(a).context().dial(addr).await.unwrap();
         });
     }
 

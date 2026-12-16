@@ -1402,6 +1402,7 @@ latency_bucket{node=\"b\",le=\"+Inf\"} 1
             }
 
             fn metric_type(&self) -> MetricType {
+                assert!(self.registry.upgrade().unwrap().try_lock().is_some());
                 MetricType::Counter
             }
         }

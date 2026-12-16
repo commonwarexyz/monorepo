@@ -10,7 +10,7 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_macros::{select, test_group};
-use commonware_utils::{NZDuration, NZUsize, SystemTimeExt as _, channel::oneshot};
+use commonware_utils::{NZDuration, NZUsize, ScriptedRng, SystemTimeExt as _, channel::oneshot};
 use futures::{
     FutureExt as _, StreamExt as _,
     future::join,
@@ -24,6 +24,7 @@ use std::{
     collections::HashSet,
     future::{Future as _, poll_fn},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -456,6 +457,259 @@ fn test_ready_sleeper_not_skipped_past_by_future_network_event() {
     });
 }
 
+#[rstest]
+#[case::poller(false)]
+#[case::worker(true)]
+fn test_crash_notifies_other_dials_after_callback_panic(#[case] worker: bool) {
+    struct PanicOnDrop;
+
+    impl ArcWake for PanicOnDrop {
+        fn wake_by_ref(_: &Arc<Self>) {}
+    }
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("dial observer dropped");
+        }
+    }
+
+    let cfg = DeterministicConfig::default().with_catch_panics(true);
+    DeterministicRunner::new(cfg).orchestrate(|world| async move {
+        // Only the cut can wake these two dials.
+        let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
+        let b = world.host(IpAddr::from([10, 0, 0, 2]));
+        let addr = SocketAddr::new(b.ip(), 8080);
+        let _listener = b.context().bind(addr).await.unwrap();
+        world
+            .network()
+            .add_link(
+                a.ip(),
+                b.ip(),
+                Link::ZERO.with_behavior(Behavior::Blackhole),
+            )
+            .unwrap();
+
+        // The first callback unwinds as it releases its last owner.
+        let mut first = Box::pin(a.dial(addr));
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut TaskContext::from_waker(&waker(Arc::new(PanicOnDrop))))
+                .is_pending()
+        );
+        let mut second = FuturesUnordered::new();
+        second.push(a.dial(addr));
+        assert!(second.next().now_or_never().is_none());
+
+        // The second dial depends on its own callback to observe the connection failure.
+        if worker {
+            assert!(std::thread::spawn(move || b.crash()).join().is_err());
+        } else {
+            let crash = a.child("crash").spawn(move |_| async move { b.crash() });
+            assert!(matches!(crash.await, Err(Error::Exited)));
+        }
+        assert!(matches!(
+            second.next().now_or_never(),
+            Some(Some(Err(Error::ConnectionFailed)))
+        ));
+    });
+}
+
+#[derive(Default)]
+struct PanicOnWake(AtomicUsize);
+
+impl ArcWake for PanicOnWake {
+    fn wake_by_ref(this: &Arc<Self>) {
+        this.0.fetch_add(1, Ordering::Relaxed);
+        panic!("socket callback failed");
+    }
+}
+
+#[test]
+fn test_teardown_notifies_other_dials_after_callback_panic() {
+    // Keep two pending dials on the same link until the controller returns.
+    let count = Arc::new(WakeCount(AtomicUsize::new(0)));
+    let seen = count.clone();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let _listener = DeterministicRunner::default().orchestrate(|world| async move {
+            let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
+            let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
+            let addr = SocketAddr::new(b.ip(), 8080);
+            let listener = b.bind(addr).await.unwrap();
+            world
+                .network()
+                .add_link(
+                    a.ip(),
+                    b.ip(),
+                    Link::ZERO.with_behavior(Behavior::Blackhole),
+                )
+                .unwrap();
+
+            // The task owns both dials, so the fabric must claim both wakes before cancellation.
+            let (ready, parked) = oneshot::channel();
+            let _task = a.spawn(move |ctx| async move {
+                let mut first = Box::pin(ctx.dial(addr));
+                let mut second = Box::pin(ctx.dial(addr));
+                assert!(
+                    first
+                        .as_mut()
+                        .poll(&mut TaskContext::from_waker(&waker(Arc::new(
+                            PanicOnWake::default()
+                        ))))
+                        .is_pending()
+                );
+                assert!(
+                    second
+                        .as_mut()
+                        .poll(&mut TaskContext::from_waker(&waker(seen)))
+                        .is_pending()
+                );
+                ready.send(()).unwrap();
+                std::future::pending::<()>().await;
+            });
+            parked.await.unwrap();
+            listener
+        });
+    }));
+
+    // Report the first callback's panic only after the second one runs.
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<&str>(),
+        Some(&"socket callback failed")
+    );
+    assert_eq!(count.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn test_listener_drop_does_not_wake_canceled_accept() {
+    DeterministicRunner::default().start(|ctx| async move {
+        // Cancel the accept while the listener still owns the binding.
+        let mut listener = ctx.bind(SocketAddr::new(ctx.ip(), 8080)).await.unwrap();
+        let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let wake = waker(wakes.clone());
+        assert!(
+            Box::pin(listener.accept())
+                .as_mut()
+                .poll(&mut TaskContext::from_waker(&wake))
+                .is_pending()
+        );
+
+        // A native wake here would spend an extra scheduler cycle on the canceled accept.
+        drop(listener);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+    });
+}
+
+#[rstest]
+#[case::no_waiter(false)]
+#[case::panicking_waiter(true)]
+fn test_jitter_panic_does_not_hide_eof(#[case] parked: bool) {
+    let cfg = DeterministicConfig::default()
+        .with_rng(ScriptedRng::new([]))
+        .with_catch_panics(true)
+        .with_read_write_timeout(None);
+    DeterministicRunner::new(cfg).orchestrate(|world| async move {
+        // Establish the connection without drawing from the empty script.
+        let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
+        let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
+        let addr = SocketAddr::new(b.ip(), 8080);
+        let mut listener = b.bind(addr).await.unwrap();
+        let (mut writer, _rx) = a.dial(addr).await.unwrap();
+        let (_, _tx, mut reader) = listener.accept().await.unwrap();
+
+        // Closing the writer during unwinding can itself invoke a failing callback.
+        let mut read = Box::pin(reader.recv(1));
+        let callback = Arc::new(PanicOnWake::default());
+        if parked {
+            let wake = waker(callback.clone());
+            assert!(
+                read.as_mut()
+                    .poll(&mut TaskContext::from_waker(&wake))
+                    .is_pending()
+            );
+        }
+
+        // The first write fails before a single byte enters the scheduler.
+        world
+            .network()
+            .add_link(
+                a.ip(),
+                b.ip(),
+                Link::ZERO.with_jitter(Duration::from_nanos(1)),
+            )
+            .unwrap();
+        let task = a.spawn(move |_| async move { writer.send(b"x").await });
+        assert!(matches!(task.await, Err(Error::Exited)));
+        assert_eq!(callback.0.load(Ordering::Relaxed), usize::from(parked));
+        assert!(matches!(read.now_or_never(), Some(Err(Error::RecvFailed))));
+    });
+}
+
+#[rstest]
+#[case::held_write(false, false)]
+#[case::held_dial(true, false)]
+#[case::default_link(false, true)]
+fn test_jitter_panic_preserves_held_traffic(#[case] dial_fails: bool, #[case] default_link: bool) {
+    // Use the only sample pair for the first byte. The next draw exhausts the script.
+    let cfg = DeterministicConfig::default()
+        .with_rng(ScriptedRng::new([1u64 << 62, 1u64 << 63]))
+        .with_connect_timeout(None)
+        .with_read_write_timeout(None);
+    DeterministicRunner::new(cfg).orchestrate(|world| async move {
+        let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
+        let b = world.host(IpAddr::from([10, 0, 0, 2])).context();
+        let addr = SocketAddr::new(b.ip(), 8080);
+        let mut listener = b.bind(addr).await.unwrap();
+        let (mut writer, _rx) = a.dial(addr).await.unwrap();
+        let (_, _tx, mut reader) = listener.accept().await.unwrap();
+
+        // A pending dial shares the link with bytes already accepted for delivery.
+        let network = world.network();
+        let blocked = Link::ZERO.with_behavior(Behavior::Blackhole);
+        if default_link {
+            network.set_default_link(Some(blocked));
+        } else {
+            network.add_link(a.ip(), b.ip(), blocked).unwrap();
+        }
+        let update = |link| {
+            if default_link {
+                network.set_default_link(Some(link));
+            } else {
+                network.update_link(a.ip(), b.ip(), link).unwrap();
+            }
+        };
+        let mut dial = Box::pin(a.dial(addr));
+        assert!(futures::poll!(&mut dial).is_pending());
+        writer.send(b"x").await.unwrap();
+        if !dial_fails {
+            writer.send(b"y").await.unwrap();
+        }
+
+        // A failed change must leave the old behavior and the accepted order intact.
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            update(Link::ZERO.with_jitter(Duration::from_nanos(1)))
+        }));
+        assert!(
+            crate::utils::extract_panic_message(&*failed.unwrap_err()).contains("scripted RNG")
+        );
+
+        // Restoring delivery releases the held prefix before a new send and wakes the dial.
+        update(Link::ZERO);
+        writer.send(b"z").await.unwrap();
+        let expected = if dial_fails { b"xz".as_slice() } else { b"xyz" };
+        assert_eq!(
+            reader
+                .recv(expected.len())
+                .now_or_never()
+                .unwrap()
+                .unwrap()
+                .coalesce(),
+            expected
+        );
+        assert!(matches!(dial.now_or_never(), Some(Ok(_))));
+    });
+}
+
 #[test]
 fn test_blackholed_dials_do_not_multiply_wakeups_or_leak() {
     DeterministicRunner::timed(Duration::from_secs(5)).orchestrate(|world| async move {
@@ -627,10 +881,10 @@ fn test_set_default_link_none_clears_orphan_deliveries_and_fifo_history() {
 
 #[test]
 fn test_retired_oracle_does_not_mutate_checkpoint_and_bandwidth_audit_distinct() {
-    // 1. Stale Oracle and jitter-enabled Sink surviving start_and_recover must not mutate
-    //    checkpoint RNG or auditor compared with a control recovery.
+    // Leave a jittered connection open until retirement. Closing the reader sooner
+    // would reject even a live write before it could sample the link.
     let run_and_recover = |poll_stale: bool| {
-        let ((stale_oracle, mut stale_sink), checkpoint) = DeterministicRunner::seeded(9)
+        let ((stale_oracle, mut stale_sink, _reader), checkpoint) = DeterministicRunner::seeded(9)
             .orchestrate_and_recover(|world| async move {
                 let oracle = world.network();
                 let addr = SocketAddr::from(([127, 0, 0, 1], 8099));
@@ -644,9 +898,11 @@ fn test_retired_oracle_does_not_mutate_checkpoint_and_bandwidth_audit_distinct()
                 let local = world.host(addr.ip()).context();
                 let mut l = local.bind(addr).await.unwrap();
                 let (sink, _stream) = local.dial(addr).await.unwrap();
-                let _ = l.accept().await.unwrap();
-                (oracle, sink)
+                let (_, _, reader) = l.accept().await.unwrap();
+                (oracle, sink, reader)
             });
+
+        // Stale operations must leave the recovered audit and random stream unchanged.
         if poll_stale {
             let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 7, 1));
             let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 7, 2));
@@ -661,7 +917,7 @@ fn test_retired_oracle_does_not_mutate_checkpoint_and_bandwidth_audit_distinct()
     };
     assert_eq!(run_and_recover(false), run_and_recover(true));
 
-    // 2. limit_bandwidth(None) vs limit_bandwidth(Some(usize::MAX)) have distinct audit digests.
+    // An absent bandwidth limit and the largest finite limit have distinct audit digests.
     let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 7, 1));
     let run = |egress: Option<usize>| {
         DeterministicRunner::seeded(9).orchestrate(|world| async move {
@@ -988,6 +1244,32 @@ fn test_send_deadline_during_buffer_copy(
             assert!(matches!(tx.send(b"again").await, Err(Error::Closed)));
             assert_eq!(world.network().statistics().bytes, expected);
         }
+    });
+}
+
+#[test]
+fn test_small_writes_share_receive_storage() {
+    DeterministicRunner::default().orchestrate(|world| async move {
+        // Queue one byte per write without draining the reader.
+        let ctx = world.host(Ipv4Addr::LOCALHOST.into()).context();
+        let addr = SocketAddr::new(ctx.ip(), 8080);
+        let mut listener = ctx.bind(addr).await.unwrap();
+        let (mut tx, _) = ctx.dial(addr).await.unwrap();
+        let (_, _, mut rx) = listener.accept().await.unwrap();
+        for byte in 0..=u8::MAX {
+            tx.send(vec![byte]).await.unwrap();
+        }
+
+        // Delivery counts each write, but the byte stream needs only one buffer.
+        let network = world.network();
+        {
+            let inner = network.fabric.inner.lock();
+            let pipe = inner.pipes.values().find(|p| p.recv_buf_len > 0).unwrap();
+            assert_eq!(inner.stats.deliveries, 256);
+            assert_eq!(pipe.recv_buf.len(), 1);
+        }
+        let bytes = rx.recv(256).await.unwrap().coalesce();
+        assert!(bytes.as_ref().iter().copied().eq(0..=u8::MAX));
     });
 }
 
@@ -1631,6 +1913,7 @@ async fn park_reader(
     mut stream: impl Stream,
     len: usize,
     grouped: bool,
+    delegated: bool,
 ) -> Handle<Result<IoBufs, Error>> {
     // A grouped read must run its own callback before the outer task can resume it.
     let (parked, waiting) = oneshot::channel();
@@ -1640,6 +1923,22 @@ async fn park_reader(
                 let mut reads = FuturesUnordered::new();
                 reads.push(stream.recv(len));
                 reads.next().await.unwrap()
+            } else if delegated {
+                // The same task can lend its poll to a worker without changing its waker.
+                let mut read = Box::pin(stream.recv(len));
+                poll_fn(|cx| {
+                    let wake = cx.waker().clone();
+                    let mut pending = read.as_mut();
+                    std::thread::scope(|scope| {
+                        scope
+                            .spawn(move || {
+                                pending.as_mut().poll(&mut TaskContext::from_waker(&wake))
+                            })
+                            .join()
+                            .unwrap()
+                    })
+                })
+                .await
             } else {
                 stream.recv(len).await
             }
@@ -1655,10 +1954,15 @@ async fn park_reader(
 }
 
 #[rstest]
-#[case::direct(false, false)]
-#[case::grouped_before_claim(true, false)]
-#[case::grouped_after_claim(true, true)]
-fn test_worker_socket_wake(#[case] grouped: bool, #[case] after_claim: bool) {
+#[case::direct(false, false, true)]
+#[case::delegated(false, true, true)]
+#[case::grouped_before_claim(true, false, false)]
+#[case::grouped_after_claim(true, false, true)]
+fn test_worker_socket_wake(
+    #[case] grouped: bool,
+    #[case] delegated: bool,
+    #[case] pause_after_claim: bool,
+) {
     let config = DeterministicConfig::default().with_read_write_timeout(None);
     DeterministicRunner::new(config).orchestrate(|world| async move {
         // With no read deadline, the byte is the only event that can resume the reader.
@@ -1668,7 +1972,7 @@ fn test_worker_socket_wake(#[case] grouped: bool, #[case] after_claim: bool) {
         let mut listener = b.bind(addr).await.unwrap();
         let (mut tx, _) = a.dial(addr).await.unwrap();
         let (_, _, rx) = listener.accept().await.unwrap();
-        let mut reader = park_reader(b.child("reader"), rx, 1, grouped).await;
+        let mut reader = park_reader(b.child("reader"), rx, 1, grouped, delegated).await;
 
         // Pause on either side of the handoff for a grouped read.
         //
@@ -1678,13 +1982,16 @@ fn test_worker_socket_wake(#[case] grouped: bool, #[case] after_claim: bool) {
         let pause = Arc::new(PauseWake(entered, std::sync::Barrier::new(2)));
         let gate = pause.clone();
         let worker = std::thread::spawn(move || {
-            let point = if after_claim {
+            let point = if pause_after_claim {
                 &AFTER_CLAIM
             } else {
                 &AFTER_PUBLISH
             };
             point.set(Some(gate));
             tx.send(b"x").now_or_never().unwrap().unwrap();
+
+            // A direct wake has no callback to claim. Pause after the send instead.
+            after_claim();
             tx
         });
         entering.recv().unwrap();
@@ -1698,7 +2005,7 @@ fn test_worker_socket_wake(#[case] grouped: bool, #[case] after_claim: bool) {
         let _tx = worker.join().unwrap();
 
         // A claimed callback must wake the reader when the worker resumes.
-        let data = if after_claim {
+        let data = if grouped && pause_after_claim {
             assert!(
                 result.is_none(),
                 "reader ran before the worker dispatched its callback"
@@ -1854,11 +2161,18 @@ fn test_send_deadline_wakes_during_peer_cancellation(#[case] cancel_ms: u64) {
 }
 
 #[rstest]
-#[case::cut_and_drop(false)]
-#[case::crash(true)]
-fn test_writer_deadline_after_pipe_removal(#[case] crash: bool) {
+#[case::cut_and_drop(false, false, true)]
+#[case::crash(true, false, true)]
+#[case::cancel_after_cut(false, true, true)]
+#[case::cancel_after_crash(true, true, false)]
+fn test_writer_wake_after_pipe_removal(
+    #[case] crash: bool,
+    #[case] cancel: bool,
+    #[case] timed: bool,
+) {
     let timeout = Duration::from_millis(2);
-    let config = DeterministicConfig::default().with_read_write_timeout(Some(NZDuration!(timeout)));
+    let config = DeterministicConfig::default()
+        .with_read_write_timeout(timed.then_some(NZDuration!(timeout)));
     DeterministicRunner::new(config).orchestrate(|world| async move {
         // Park a read on the first connection and fill the second connection's window.
         let a = world.host(IpAddr::from([10, 0, 0, 1])).context();
@@ -1898,12 +2212,19 @@ fn test_writer_deadline_after_pipe_removal(#[case] crash: bool) {
         });
         entering.recv().unwrap();
         drop(reader);
+
+        // A queued notification still belongs to the operation after the pipe is gone.
+        let send = (!cancel).then_some(send);
         world.sleep(timeout).await;
         let wakes = count.0.load(Ordering::Relaxed);
         pause.1.wait();
         worker.join().unwrap();
-        assert_eq!(wakes, 1);
-        assert!(matches!(send.now_or_never(), Some(Err(Error::SendFailed))));
+        if let Some(send) = send {
+            assert_eq!(wakes, 1);
+            assert!(matches!(send.now_or_never(), Some(Err(Error::SendFailed))));
+        } else {
+            assert_eq!(count.0.load(Ordering::Relaxed), 0);
+        }
     });
 }
 
@@ -1931,7 +2252,7 @@ fn test_sibling_wakes_during_cancel(
         let (_, _, first_rx) = listener.accept().await.unwrap();
         let (mut other, _) = a.dial(addr).await.unwrap();
         let (_, _, receiver) = listener.accept().await.unwrap();
-        let reader = park_reader(b.child("reader"), receiver, len, true).await;
+        let reader = park_reader(b.child("reader"), receiver, len, true, false).await;
 
         // X fills its window. Y's first byte is due but cannot pass X on the same link.
         //

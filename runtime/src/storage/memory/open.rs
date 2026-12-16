@@ -263,6 +263,10 @@ pub(crate) mod tests {
             *self.test.namespace_handoff.lock() = Some((entered, released));
         }
 
+        pub(crate) fn registry_locked(&self) -> bool {
+            self.live.is_locked()
+        }
+
         /// Report the lock state when the next namespace operation attempts entry.
         pub(crate) fn watch_registry(&self, entered: Sender<bool>) {
             *self.test.registry_observation.lock() = Some(entered);

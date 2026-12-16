@@ -27,14 +27,13 @@ use commonware_utils::{
     channel::{fallible::FallibleExt, mpsc, oneshot, ring},
     ordered::Set,
 };
-use either::Either;
-use futures::future;
+use futures::{FutureExt, future};
 use rand::Rng;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Debug,
     num::NonZeroUsize,
-    pin::pin,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -338,7 +337,7 @@ pub struct Network<E: Spawner + Rng + Clock + Metrics, N: Array> {
     blocks: BTreeSet<(N, N)>,
 
     // Membership updates for each channel sender, excluding its own identity.
-    peer_subscribers: Vec<(N, ring::Sender<Vec<N>>)>,
+    peer_subscribers: BTreeMap<(N, Channel), ring::Sender<Vec<N>>>,
 
     // Subscribers to the set of peers a given peer blocks (used by `Blocker::blocked`).
     blocked_subscribers: Vec<(N, ring::Sender<Set<N>>)>,
@@ -374,7 +373,7 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
                 peers: BTreeMap::new(),
                 network_tracker: Tracker::new(),
                 blocks: BTreeSet::new(),
-                peer_subscribers: Vec::new(),
+                peer_subscribers: BTreeMap::new(),
                 blocked_subscribers: Vec::new(),
                 received_messages,
                 sent_messages,
@@ -570,10 +569,13 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
                 let receiver = Receiver { receiver, capacity };
                 send_result(result, (sender, receiver));
 
-                // A canceled reply drops the sender. Subscribe surviving senders before
-                // the next command can change membership.
-                if !updates.is_closed() {
-                    self.peer_subscribers.push((name, updates));
+                // Replacement revokes the previous sender even when the new reply is
+                // canceled. Install the new subscription before the next command.
+                let key = (name, channel);
+                if updates.is_closed() {
+                    self.peer_subscribers.remove(&key);
+                } else {
+                    self.peer_subscribers.insert(key, updates);
                 }
             }
             ingress::Message::PeerSet {
@@ -701,7 +703,7 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
     /// memory leaks.
     fn broadcast_peer_list(&mut self) {
         let mut subscribers = std::mem::take(&mut self.peer_subscribers);
-        subscribers.retain(|(exclude, subscriber)| {
+        subscribers.retain(|(exclude, _), subscriber| {
             subscriber.send_lossy(self.connected_peers_for(exclude))
         });
         self.peer_subscribers = subscribers;
@@ -821,29 +823,33 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
     }
 
     async fn run(mut self) {
+        // Closing an inbox can call its receiver's waker. Let a failed poll unwind
+        // before closing the inboxes so a callback panic cannot abort the process.
+        if let Err(failure) = AssertUnwindSafe(self.route()).catch_unwind().await {
+            // Release any handles owned by a callback's panic payload. If its
+            // destructor panics, the next payload could have the same destructor.
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(self)))
+                && let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload)))
+            {
+                std::mem::forget(nested);
+            }
+            resume_unwind(failure);
+        }
+    }
+
+    async fn route(&mut self) {
         let mut remaining = 0;
 
-        // Reuse the alarm while commands leave the earliest event unchanged.
-        let mut deadline = None;
-        let mut tick = pin!(Either::Right(future::pending()));
+        // A canceled deterministic sleep can still wake its task. Keep earlier
+        // deadlines on top so fast arrivals can reuse a displaced slow alarm.
+        //
+        //   slow pending       [10 s]
+        //   fast admitted      [10 s, 10 ms] <- poll
+        //   fast delivered     [10 s]        <- resume
+        let mut alarms = Vec::new();
         select_loop! {
             self.context,
-            on_start => {
-                let next = self.transport.next_event();
-                if next != deadline {
-                    deadline = next;
-                    tick.set(match next {
-                        Some(when) => Either::Left(self.context.sleep_until(when)),
-                        None => Either::Right(future::pending()),
-                    });
-                }
-            },
             on_stopped => {},
-            _ = &mut tick => {
-                deadline = None;
-                tick.set(Either::Right(future::pending()));
-                self.advance(self.context.current());
-            },
             Some(message) = self.ingress.recv() else break => {
                 // A reply can synchronously enqueue another request. Process the
                 // commands already waiting together, then give other tasks a turn.
@@ -862,6 +868,28 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
                 if remaining == 0 && !self.ingress.is_empty() {
                     reschedule().await;
                 }
+            },
+            // A queued command can replace the deadline. The command path already settles
+            // due traffic, so only arm a timer when the router needs to wait.
+            _ = async {
+                let next = self.transport.next_event();
+                while alarms.last().is_some_and(|(at, _)| next.is_none_or(|when| *at < when)) {
+                    alarms.pop();
+                }
+                if let Some(when) = next && alarms.last().is_none_or(|(at, _)| *at != when) {
+                    // Cuts and rate changes can supersede saved timers. Bound the cache by
+                    // one arrival per directed pair plus the next transmission.
+                    let n = self.peers.len();
+                    alarms.truncate(n.saturating_mul(n.saturating_sub(1)));
+                    alarms.push((when, Box::pin(self.context.sleep_until(when))));
+                }
+                match alarms.last_mut() {
+                    Some((_, tick)) => tick.await,
+                    None => future::pending().await,
+                }
+            } => {
+                alarms.pop();
+                self.advance(self.context.current());
             },
         }
     }
@@ -1201,9 +1229,9 @@ mod tests {
     use commonware_runtime::{
         Quota, Runner as _, Supervisor as _, deterministic, mocks::RecordingContext,
     };
-    use commonware_utils::{NZUsize, ordered::Set, probability, sequence::FixedBytes};
-    use futures::FutureExt;
-    use std::{num::NonZeroU32, time::Duration};
+    use commonware_utils::{NZUsize, ScriptedRng, ordered::Set, probability, sequence::FixedBytes};
+    use futures::task::{ArcWake, waker};
+    use std::{num::NonZeroU32, pin::pin, task::Context as TaskContext, time::Duration};
 
     const MAX_MESSAGE_SIZE: u32 = 1024 * 1024;
 
@@ -1279,8 +1307,10 @@ mod tests {
         });
     }
 
-    #[test]
-    fn test_canceled_registration_releases_peer_subscription() {
+    #[rstest::rstest]
+    #[case::before_reply(false)]
+    #[case::after_reply(true)]
+    fn test_canceled_registration_releases_peer_subscription(#[case] after_reply: bool) {
         deterministic::Runner::default().start(|ctx| async move {
             let (mut network, oracle) = Network::new(
                 ctx.child("network"),
@@ -1294,17 +1324,107 @@ mod tests {
             let name = ed25519::PrivateKey::from_seed(1).public_key();
             let control = oracle.control(name.clone());
 
-            // Cancel after submission, before the actor handles either request.
+            // Keep the roster fixed so a membership broadcast cannot prune old subscriptions.
             for _ in 0..2 {
-                assert!(control.register(0, TEST_QUOTA).now_or_never().is_none());
+                let mut register = Box::pin(control.register(0, TEST_QUOTA));
+                assert!(register.as_mut().now_or_never().is_none());
+                if after_reply {
+                    // Cancel at the next reply, without ever reading the registration.
+                    let mut barrier = pin!(oracle.blocked());
+                    assert!(barrier.as_mut().now_or_never().is_none());
+                    for _ in 0..2 {
+                        let message = network.ingress.try_recv().unwrap();
+                        network.handle_ingress(message);
+                    }
+                    assert!(barrier.now_or_never().unwrap().is_ok());
+                }
+                drop(register);
             }
             while let Ok(message) = network.ingress.try_recv() {
                 network.handle_ingress(message);
             }
 
-            // Replacement still takes effect, but neither sender can receive updates.
+            // At most the current registration can own a subscription. A canceled
+            // request whose sender never reached the reply needs none.
             assert_eq!(network.peers[&name].mailboxes.len(), 1);
-            assert!(network.peer_subscribers.is_empty());
+            assert_eq!(network.peer_subscribers.len(), usize::from(after_reply));
+        });
+    }
+
+    #[test]
+    fn test_router_preserves_draw_panic_on_inbox_close() {
+        struct OnClose(Arc<AtomicBool>);
+        struct Payload(Arc<AtomicBool>);
+
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+                panic!("inbox panic payload dropped");
+            }
+        }
+
+        impl ArcWake for OnClose {
+            fn wake_by_ref(this: &Arc<Self>) {
+                // A second panic during unwinding would abort the test process.
+                if !std::thread::panicking() {
+                    std::panic::panic_any(Payload(this.0.clone()));
+                }
+            }
+        }
+
+        // Drive the router directly so only the link can draw from the empty script.
+        let cfg = deterministic::Config::default().with_rng(ScriptedRng::new([]));
+        deterministic::Runner::new(cfg).start(|context| async move {
+            let [a, b] = [1, 2].map(|id| FixedBytes::new([id]));
+            let cfg = Config {
+                max_size: 1,
+                max_peers_per_set: NZUsize!(2),
+                disconnect_on_block: true,
+                tracked_peer_sets: NZUsize!(1),
+            };
+            let (network, oracle) =
+                Network::new_with_peers(context.child("network"), cfg, [a.clone(), b.clone()])
+                    .await;
+            let control = oracle.control(a.clone());
+            let mut register = pin!(control.register(0, TEST_QUOTA));
+            let mut link = pin!(oracle.add_link(
+                a,
+                b.clone(),
+                ingress::Link {
+                    latency: Duration::ZERO,
+                    jitter: Duration::from_millis(1),
+                    success_rate: probability!(1.0),
+                }
+            ));
+            let mut run = pin!(network.run());
+            assert!(register.as_mut().now_or_never().is_none());
+            assert!(link.as_mut().now_or_never().is_none());
+            assert!(run.as_mut().now_or_never().is_none());
+            let (mut sender, mut inbox) = register.now_or_never().unwrap().unwrap();
+            link.now_or_never().unwrap().unwrap();
+
+            // Only closing A's idle inbox can fire this callback on a send to B.
+            let dropped = Arc::new(AtomicBool::new(false));
+            let wake = waker(Arc::new(OnClose(dropped.clone())));
+            let mut read = pin!(inbox.recv());
+            assert!(
+                read.as_mut()
+                    .poll(&mut TaskContext::from_waker(&wake))
+                    .is_pending()
+            );
+            assert_eq!(sender.send(Recipients::One(b), b"x", false).len(), 1);
+
+            // The failed draw must reach the caller even if closing the inbox panics.
+            let panic = catch_unwind(AssertUnwindSafe(|| run.as_mut().now_or_never())).unwrap_err();
+            assert!(
+                dropped.load(Ordering::Relaxed),
+                "the router must wake the inbox after unwinding and release the callback payload"
+            );
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied());
+            assert!(message.unwrap().contains("scripted RNG"));
         });
     }
 

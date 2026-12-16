@@ -91,9 +91,6 @@ where
 
     /// Capacity for internal actor mailboxes.
     ///
-    /// Each peer can queue this many gossip messages while a write is pending.
-    /// Further gossip is dropped until the sender makes room.
-    ///
     /// This does not affect inbound application message capacity, which is derived from channel
     /// rate limits and [`Config::max_peers_per_set`].
     pub mailbox_size: NonZeroUsize,
