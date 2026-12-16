@@ -81,8 +81,6 @@ pub use crate::scheme::native::{MlKem512, MlKem768, MlKem1024};
 use crate::scheme::{
     ENCAPSULATION_SEED_LENGTH, KEY_SEED_LENGTH, SHARED_SECRET_LENGTH, private::Backend,
 };
-#[cfg(all(test, not(feature = "std")))]
-use alloc::vec::Vec;
 use commonware_cryptography::Secret;
 use commonware_simd::{Operation, Simd, dispatch};
 use core::marker::PhantomData;

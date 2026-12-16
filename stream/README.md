@@ -5,9 +5,6 @@
 
 Exchange messages over arbitrary transport.
 
-[commonware-stream-wots-c](./wots-c/README.md) authenticates ordered records and broadcast
-frames with WOTS+C signatures. Payloads travel in cleartext.
-
 ## Status
 
 Stability varies by primitive. See [README](https://github.com/commonwarexyz/monorepo#stability) for details.

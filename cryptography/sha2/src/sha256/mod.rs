@@ -46,6 +46,6 @@ pub use message::{hash, hash_pair_parts, hash_parts};
 pub use stream::Hasher;
 
 #[inline]
-fn check_length(bytes: u64) {
+const fn check_length(bytes: u64) {
     assert!(bytes <= u64::MAX / 8, "SHA-256 bit length exceeds u64");
 }

@@ -1206,7 +1206,6 @@ pub(crate) fn vole_reconstruct(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec::Vec;
     use commonware_simd::check_consistent;
 
     /// Compare the folded rows and intermediate buffer across backends and row widths.

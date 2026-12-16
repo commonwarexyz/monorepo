@@ -158,7 +158,7 @@ pub(super) fn gather(parts: &[&[u8]], block: &mut [u8]) -> Option<usize> {
 }
 
 #[inline]
-pub(super) fn total(prefix: u128, len: usize) -> u128 {
+pub(super) const fn total(prefix: u128, len: usize) -> u128 {
     // A valid prefix leaves at least three high bits free for the bit length.
     let bytes = prefix + len as u128;
     assert!(bytes <= u128::MAX / 8, "SHA-512 bit length exceeds u128");

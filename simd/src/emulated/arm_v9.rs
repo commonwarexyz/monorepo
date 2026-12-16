@@ -26,7 +26,7 @@ impl ArmV9 for EmulatedArmV9 {
     #[commonware_macros::stability(ALPHA)]
     #[inline]
     fn sha512_h(self, [v1, v0]: [u64; 2], [f, g]: [u64; 2], [d, e]: [u64; 2]) -> [u64; 2] {
-        fn t1(v: u64, x: u64, y: u64, z: u64) -> u64 {
+        const fn t1(v: u64, x: u64, y: u64, z: u64) -> u64 {
             let sum = x.rotate_right(14) ^ x.rotate_right(18) ^ x.rotate_right(41);
             v.wrapping_add(sum).wrapping_add((x & y) ^ (!x & z))
         }
@@ -39,7 +39,7 @@ impl ArmV9 for EmulatedArmV9 {
     #[commonware_macros::stability(ALPHA)]
     #[inline]
     fn sha512_h2(self, [t1, t0]: [u64; 2], [c, _]: [u64; 2], [a, b]: [u64; 2]) -> [u64; 2] {
-        fn next(t: u64, x: u64, y: u64, z: u64) -> u64 {
+        const fn next(t: u64, x: u64, y: u64, z: u64) -> u64 {
             let sum = x.rotate_right(28) ^ x.rotate_right(34) ^ x.rotate_right(39);
             t.wrapping_add(sum)
                 .wrapping_add((x & y) ^ (x & z) ^ (y & z))

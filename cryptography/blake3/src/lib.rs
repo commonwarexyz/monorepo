@@ -696,7 +696,7 @@ commonware_macros::stability_scope!(ALPHA {
         }
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", test))]
     impl std::io::Read for OutputReader {
         #[inline]
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -705,7 +705,7 @@ commonware_macros::stability_scope!(ALPHA {
         }
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", test))]
     impl std::io::Seek for OutputReader {
         fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
             let cur_pos = u128::from(self.block_counter) * BLOCK_LEN as u128
@@ -899,6 +899,7 @@ commonware_macros::stability_scope!(ALPHA {
         use blake3::hazmat::HasherExt as _;
         use commonware_simd::{ArmV9, Operation, Simd, check_consistent, dispatch};
         use core::array;
+        use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
 
         fn pattern(len: usize) -> Vec<u8> {
             (0..len).map(|i| (i % 251) as u8).collect()
@@ -1376,6 +1377,53 @@ commonware_macros::stability_scope!(ALPHA {
             for (buf, got) in storage.iter().zip(&out) {
                 assert_eq!(*got, *blake3::hash(&buf[..32]).as_bytes());
             }
+        }
+
+        #[test]
+        fn reset_clears_subtree_state_and_preserves_mode() {
+            // Start each mode with a nonzero offset, a completed subtree and a partial chunk.
+            let data = pattern(2 * CHUNK_LEN + 1);
+            let key = [0x42; KEY_LEN];
+            let context = "BLAKE3 reset test";
+            let msg = b"new message";
+            for (mut hasher, expected) in [
+                (Hasher::default(), *blake3::hash(msg).as_bytes()),
+                (Hasher::new_keyed(&key), *blake3::keyed_hash(&key, msg).as_bytes()),
+                (Hasher::new_derive_key(context), blake3::derive_key(context, msg)),
+            ] {
+                hasher.set_input_offset(4 * CHUNK_LEN as u64).update(&data);
+
+                // A reset starts a new root with the same key or derivation context.
+                assert_eq!(hasher.reset().count(), 0);
+                assert_eq!(hasher.update(msg).finalize(), Hash::from_bytes(expected));
+            }
+        }
+
+        #[test]
+        fn xof_seek_errors_preserve_position() {
+            // Read across a block boundary and seek relative to the end of that read.
+            let mut expected = [0; 128];
+            blake3::Hasher::new().finalize_xof().fill(&mut expected);
+            let mut reader = Hasher::new().finalize_xof();
+            let mut buf = [0; 4];
+            assert_eq!(reader.seek(SeekFrom::Start(63)).unwrap(), 63);
+            reader.read_exact(&mut buf).unwrap();
+            assert_eq!(buf, expected[63..67]);
+            assert_eq!(reader.seek(SeekFrom::Current(-8)).unwrap(), 59);
+            assert_eq!(reader.seek(SeekFrom::Current(2)).unwrap(), 61);
+
+            // Neither an underflow nor a seek from the end can move the next read.
+            for pos in [SeekFrom::Current(-62), SeekFrom::End(0)] {
+                assert_eq!(reader.seek(pos).unwrap_err().kind(), ErrorKind::InvalidInput);
+            }
+            reader.read_exact(&mut buf).unwrap();
+            assert_eq!(buf, expected[61..65]);
+
+            // The largest absolute position is valid, but a seek past it must fail.
+            reader.seek(SeekFrom::Start(u64::MAX)).unwrap();
+            let error = reader.seek(SeekFrom::Current(1)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(reader.stream_position().unwrap(), u64::MAX);
         }
     }
 });

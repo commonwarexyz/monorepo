@@ -4,7 +4,7 @@ use super::compress::{K, REVERSE};
 use commonware_simd::X86V4C;
 
 #[inline(always)]
-fn round(s: &mut [u64; 8], wk: u64) {
+const fn round(s: &mut [u64; 8], wk: u64) {
     let [a, b, c, d, e, f, g, h] = *s;
     let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
     let ch = g ^ (e & (f ^ g));

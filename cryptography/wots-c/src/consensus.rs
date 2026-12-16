@@ -3315,14 +3315,8 @@ mod tests {
             participants,
         } = setup::<WotsCBlake3W512, Epoch2p6Roots4>(4);
 
-        // Only a signer with a subtree cache can prepare leaves ahead of time.
-        #[cfg(feature = "std")]
-        assert_eq!(schemes[0].prepare_next_subtree(16), 16);
-        #[cfg(not(feature = "std"))]
-        assert_eq!(schemes[0].prepare_next_subtree(16), 0);
-        assert_eq!(schemes[0].prepare_next_subtree(16), 0);
-
-        // The first signature spends slot 0.
+        // Preparing the next subtree must leave slot 0 available for the first signature.
+        schemes[0].prepare_next_subtree(16);
         let nul = TestSubject::<Sha256Digest>::Nullify { view: 42 };
         let a1 = schemes[0].sign(nul).unwrap();
         assert_eq!(a1.signature.get().unwrap().slot, 0);

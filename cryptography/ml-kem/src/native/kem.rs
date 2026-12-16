@@ -35,8 +35,6 @@ use super::{
 };
 #[cfg(not(feature = "std"))]
 use alloc::boxed::Box;
-#[cfg(all(test, not(feature = "std")))]
-use alloc::{vec, vec::Vec};
 use commonware_cryptography_keccak::Sha3;
 use commonware_simd::Simd;
 use subtle::{Choice, ConditionallySelectable as _, ConstantTimeEq as _};

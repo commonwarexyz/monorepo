@@ -9,6 +9,7 @@ use commonware_cryptography_keccak::{
     self as keccak, SHAKE128, SHAKE256, Shake, WORDS as KECCAK_WORDS,
 };
 use commonware_simd::{ArmV9, Operation, Simd, dispatch};
+pub(crate) use h1::shake_h1_batch;
 use zeroize::Zeroize;
 
 /// Maximum number of independent states in the permutation buffer.
@@ -239,12 +240,26 @@ pub(crate) fn h4(iv_pre: &[u8; IV_SIZE], mu: &[u8], lambda: usize) -> [u8; IV_SI
     iv
 }
 
-/// Hashes equal-length H1 inputs in batches, appending the H1 domain byte before SHAKE padding.
-pub(crate) fn shake_h1_batch(
-    inputs: &[&[u8]],
-    lambda: usize,
-    out: &mut [[u8; MAX_LAMBDA_BYTES * 2]],
-) {
+mod h1 {
+    use super::{
+        ArmV9Keccak, DOMAIN_H1, KECCAK_WORDS, KeccakBackend, MAX_LAMBDA_BYTES, PortableKeccak,
+        SHAKE_PAD, SHAKE128, STREAMS, keccak, shake_rate,
+    };
+    use commonware_simd::{ArmV9, Operation, Simd, dispatch};
+
+    /// Hashes equal-length inputs, appending the H1 domain byte before SHAKE padding.
+    pub(crate) fn shake_h1_batch(
+        inputs: &[&[u8]],
+        lambda: usize,
+        out: &mut [[u8; MAX_LAMBDA_BYTES * 2]],
+    ) {
+        dispatch(H1BatchOp {
+            inputs,
+            lambda,
+            out,
+        });
+    }
+
     struct H1BatchOp<'a> {
         inputs: &'a [&'a [u8]],
         lambda: usize,
@@ -501,11 +516,62 @@ pub(crate) fn shake_h1_batch(
         }
     }
 
-    dispatch(H1BatchOp {
-        inputs,
-        lambda,
-        out,
-    });
+    #[cfg(test)]
+    mod tests {
+        use super::{super::ShakeCtx, *};
+        use commonware_simd::{check_consistent, test_dispatch};
+        use core::array;
+
+        struct Check<'a> {
+            inputs: &'a [&'a [u8]],
+            lambda: usize,
+        }
+
+        impl<S: Simd> Operation<S> for &Check<'_> {
+            type Output = Vec<[u8; 2 * MAX_LAMBDA_BYTES]>;
+
+            fn portable(self, simd: S) -> Self::Output {
+                let mut out = vec![[0; 2 * MAX_LAMBDA_BYTES]; self.inputs.len()];
+                simd.execute(H1BatchOp {
+                    inputs: self.inputs,
+                    lambda: self.lambda,
+                    out: &mut out,
+                });
+                out
+            }
+        }
+
+        #[test]
+        fn batches_match_individual_hashes() {
+            // Offset each input so a lane swap changes the digest.
+            let data: [u8; 2 * SHAKE128 + STREAMS] = array::from_fn(|i| i as u8);
+            for lambda in [128, 192, 256] {
+                let rate = shake_rate(lambda);
+                for len in [0, rate - 2, rate - 1, rate, 2 * rate - 1, 2 * rate] {
+                    let inputs: [&[u8]; STREAMS + 1] = array::from_fn(|i| &data[i..i + len]);
+
+                    // A domain byte at the end of a block pushes padding into the next one.
+                    let expected = inputs.map(|input| {
+                        let mut hash = ShakeCtx::new(lambda);
+                        hash.update(input);
+                        let mut digest = [0; 2 * MAX_LAMBDA_BYTES];
+                        hash.finalize_domain(DOMAIN_H1, &mut digest[..2 * (lambda / 8)]);
+                        digest
+                    });
+
+                    // Include incomplete vector groups and both tails of an Armv9 triple.
+                    for count in 0..=inputs.len() {
+                        let check = Check {
+                            inputs: &inputs[..count],
+                            lambda,
+                        };
+                        check_consistent(|| &check);
+                        assert_eq!(test_dispatch(&check), expected[..count]);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[inline(always)]
