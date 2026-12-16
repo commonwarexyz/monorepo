@@ -1304,57 +1304,161 @@ fn rescue_after(
     })
 }
 
-/// Destructor captured by a future whose launch is refused after its dedicated
-/// gate or blocking pool closes and before the supervision tree is aborted.
-pub(super) struct RefusedLaunchDrop<F: FnOnce()> {
+/// Capture that reenters the runner during disposal of a refused launch.
+struct RefusedLaunchDrop<F: Fn()> {
     /// Thread that called `spawn`, which must run this destructor.
-    pub(super) caller: ThreadId,
+    caller: ThreadId,
     /// Descendant of the refused task, already aborted before disposal.
-    pub(super) descendant: Arc<Tree>,
+    descendant: Arc<Tree>,
     /// Running-task metric for the refused task, already zero before disposal.
-    pub(super) running: raw::Gauge,
+    running: raw::Gauge,
     /// Unaborted sibling context used to reenter the runtime during disposal.
-    pub(super) sibling: Option<Context>,
-    /// Placement-specific check run outside runtime locks while any
-    /// reservation is still held.
-    pub(super) check: Option<F>,
+    sibling: Context,
+    /// Placement-specific check run outside runtime locks while any reservation
+    /// is still held.
+    check: F,
     /// Number of times this destructor ran.
-    pub(super) drops: Arc<AtomicUsize>,
+    drops: Arc<AtomicUsize>,
     /// Whether this destructor panics after its checks.
-    pub(super) panic_on_drop: bool,
+    panic_on_drop: bool,
 }
 
-impl<F: FnOnce()> Drop for RefusedLaunchDrop<F> {
+impl<F: Fn()> Drop for RefusedLaunchDrop<F> {
     fn drop(&mut self) {
         assert_eq!(thread::current().id(), self.caller);
         assert!(Tree::child(&self.descendant).1);
         assert_eq!(self.running.get(), 0);
 
-        if let Some(check) = self.check.take() {
-            check();
-        }
+        (self.check)();
 
         // Reenter the runtime for every placement using an unaborted sibling
         // context. Closure must refuse every nested spawn without deadlocking
         // or invoking its factory.
-        if let Some(sibling) = self.sibling.take() {
-            for execution in [
-                Execution::Shared(false),
-                Execution::Dedicated,
-                Execution::Shared(true),
-            ] {
-                let mut nested = sibling.child("reentrant");
-                nested.execution = execution;
-                let handle = nested.spawn(|_| -> Ready<()> {
-                    panic!("a closed runner must not invoke a reentrant factory");
-                });
+        for execution in [
+            Execution::Shared(false),
+            Execution::Dedicated,
+            Execution::Shared(true),
+        ] {
+            let mut nested = self.sibling.child("reentrant");
+            nested.execution = execution;
+            let handle = nested.spawn(|_| -> Ready<()> {
+                panic!("a closed runner must not invoke a reentrant factory");
+            });
 
-                assert!(matches!(handle.now_or_never(), Some(Err(Error::Closed))));
-            }
+            assert!(matches!(handle.now_or_never(), Some(Err(Error::Closed))));
         }
 
         self.drops.fetch_add(1, Ordering::SeqCst);
         assert!(!self.panic_on_drop, "refused launch destructor failed");
+    }
+}
+
+/// A launch refused after its task set, dedicated gate or blocking pool closes,
+/// before the runner aborts the supervision tree.
+pub(super) struct Refusal {
+    publisher: JoinHandle<()>,
+    drops: Arc<AtomicUsize>,
+    polled: Arc<AtomicBool>,
+}
+
+impl Refusal {
+    /// Check again after shutdown, when even a queued task has been destroyed.
+    pub(super) fn check(self) {
+        self.publisher.join().unwrap();
+        assert_eq!(self.drops.load(Ordering::SeqCst), 1);
+        assert!(!self.polled.load(Ordering::SeqCst));
+    }
+}
+
+/// Hold a foreign factory until closure. Check the placement before releasing
+/// the factory, during disposal with its reservation held, and after release.
+pub(super) async fn refuse_launch(
+    child: Context,
+    sibling: Context,
+    panic_on_drop: bool,
+    fault: Option<FaultKey>,
+    check: impl Fn(usize) + Clone + Send + 'static,
+) -> Refusal {
+    let (release, released) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let sibling_tree = sibling.tree.clone();
+    let before = check.clone();
+    BEFORE_ABORT.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            before(1);
+            assert!(!Tree::child(&sibling_tree).1);
+            let _fault = fault.map(|key| inject_worker_fault(key, WorkerFault::Launch));
+            release.send(()).unwrap();
+            finished.recv_timeout(TEST_TIMEOUT).unwrap();
+        }));
+    });
+
+    let label = Label::task(child.name.clone(), child.execution);
+    let running = child
+        .shared
+        .metrics
+        .tasks_running
+        .get_or_create(&label)
+        .clone();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let polled = Arc::new(AtomicBool::new(false));
+    let (entered, entering) = oneshot::channel();
+    let publisher = thread::spawn({
+        let drops = drops.clone();
+        let polled = polled.clone();
+        move || {
+            let caller = thread::current().id();
+            let during = check.clone();
+            let drop_running = running.clone();
+            let drop_count = drops.clone();
+            let task_polled = polled.clone();
+            let result = catch_unwind(AssertUnwindSafe(move || {
+                child.spawn(move |inner| {
+                    let descendant = inner.child("descendant").tree;
+                    entered.send(()).unwrap();
+                    released.recv_timeout(TEST_TIMEOUT).unwrap();
+                    let guard = RefusedLaunchDrop {
+                        caller,
+                        descendant,
+                        running: drop_running,
+                        sibling,
+                        check: move || during(1),
+                        drops: drop_count,
+                        panic_on_drop,
+                    };
+                    async move {
+                        let _guard = guard;
+                        task_polled.store(true, Ordering::SeqCst);
+                    }
+                })
+            }));
+
+            if panic_on_drop {
+                let panic = result.err().expect("refused launch destructor must panic");
+                assert_eq!(
+                    extract_panic_message(&*panic),
+                    "refused launch destructor failed"
+                );
+            } else {
+                assert!(matches!(
+                    result.unwrap().now_or_never(),
+                    Some(Err(Error::Closed))
+                ));
+            }
+
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert!(!polled.load(Ordering::SeqCst));
+            assert_eq!(running.get(), 0);
+            check(0);
+            done.send(()).unwrap();
+        }
+    });
+
+    entering.await.unwrap();
+    Refusal {
+        publisher,
+        drops,
+        polled,
     }
 }
 
@@ -2193,229 +2297,47 @@ fn test_reservation_covers_factory_construction_through_shutdown() {
     }
 }
 
-/// An ordinary spawn whose factory returns after shutdown closes the task set
-/// and before the supervision tree is aborted is refused and dropped unpolled
-/// on its caller, where a reentrant destructor works and a panicking one
-/// unwinds to the caller's boundary.
 #[test]
 fn test_ordinary_spawn_refused_between_close_and_abort() {
     for catch in [false, true] {
         for panic_on_drop in [false, true] {
-            let drops = Arc::new(AtomicUsize::new(0));
-            let polled = Arc::new(AtomicBool::new(false));
-            let (release, released) = mpsc::channel();
-            let (done, finished) = mpsc::channel();
-            let (publisher_tx, publisher_rx) = mpsc::channel();
-
-            let runner = thread::spawn({
-                let drops = drops.clone();
-                let polled = polled.clone();
-                move || {
-                    Runner::new(config().with_catch_panics(catch)).start(|context| {
-                        let shared = context.shared.clone();
-                        let sibling = context.child("sibling");
-                        let sibling_tree = sibling.tree.clone();
-                        BEFORE_ABORT.with(|slot| {
-                            *slot.borrow_mut() = Some(Box::new(move || {
-                                assert!(shared.tasks.is_closed());
-                                assert!(!Tree::child(&sibling_tree).1);
-                                release.send(()).unwrap();
-                                finished.recv_timeout(TEST_TIMEOUT).unwrap();
-                            }));
-                        });
-
-                        async move {
-                            let (entered, entering) = oneshot::channel();
-                            let child = context.child("refused");
-                            let label = Label::task(child.name.clone(), Execution::Shared(false));
-                            let running = context
-                                .shared
-                                .metrics
-                                .tasks_running
-                                .get_or_create(&label)
-                                .clone();
-
-                            let publisher = thread::spawn(move || {
-                                let caller = thread::current().id();
-                                let drop_running = running.clone();
-                                let drop_count = drops.clone();
-                                let task_polled = polled.clone();
-                                let result = catch_unwind(AssertUnwindSafe(move || {
-                                    child.spawn(move |inner| {
-                                        let descendant = inner.child("descendant").tree;
-                                        entered.send(()).unwrap();
-                                        released.recv_timeout(TEST_TIMEOUT).unwrap();
-                                        let guard = RefusedLaunchDrop {
-                                            caller,
-                                            descendant,
-                                            running: drop_running,
-                                            sibling: Some(sibling),
-                                            check: Some(|| {}),
-                                            drops: drop_count,
-                                            panic_on_drop,
-                                        };
-                                        async move {
-                                            let _guard = guard;
-                                            task_polled.store(true, Ordering::SeqCst);
-                                        }
-                                    })
-                                }));
-
-                                if panic_on_drop {
-                                    let panic = result.err().expect(
-                                        "refused launch destructor panic must reach its caller",
-                                    );
-                                    assert_eq!(
-                                        extract_panic_message(&*panic),
-                                        "refused launch destructor failed"
-                                    );
-                                } else {
-                                    let handle = result.expect("refused launch must return handle");
-                                    assert!(matches!(
-                                        handle.now_or_never(),
-                                        Some(Err(Error::Closed))
-                                    ));
-                                }
-
-                                assert_eq!(drops.load(Ordering::SeqCst), 1);
-                                assert!(!polled.load(Ordering::SeqCst));
-                                assert_eq!(running.get(), 0);
-                                done.send(()).unwrap();
-                            });
-
-                            entering.await.unwrap();
-                            publisher_tx.send(publisher).unwrap();
-                        }
-                    });
-                }
-            });
-
-            let publisher = publisher_rx.recv_timeout(TEST_TIMEOUT).unwrap();
-            publisher.join().unwrap();
-            runner.join().unwrap();
-            assert_eq!(drops.load(Ordering::SeqCst), 1);
-            assert!(!polled.load(Ordering::SeqCst));
+            Runner::new(config().with_catch_panics(catch))
+                .start(|context| async move {
+                    refuse_launch(
+                        context.child("refused"),
+                        context.child("sibling"),
+                        panic_on_drop,
+                        None,
+                        move |_| assert!(context.shared.tasks.is_closed()),
+                    )
+                    .await
+                })
+                .check();
         }
     }
 }
 
-/// A dedicated spawn whose factory returns after shutdown closes the dedicated
-/// gate and before the supervision tree is aborted starts no thread, aborts its
-/// subtree, and drops unpolled on its caller before releasing its reservation.
 #[test]
 fn test_dedicated_launch_refused_between_close_and_abort() {
     for catch in [false, true] {
         for panic_on_drop in [false, true] {
-            let drops = Arc::new(AtomicUsize::new(0));
-            let polled = Arc::new(AtomicBool::new(false));
-            let (release, released) = mpsc::channel();
-            let (done, finished) = mpsc::channel();
-            let (publisher_tx, publisher_rx) = mpsc::channel();
-
-            let runner = thread::spawn({
-                let drops = drops.clone();
-                let polled = polled.clone();
-                move || {
-                    Runner::new(config().with_catch_panics(catch)).start(|context| {
-                        let shared = context.shared.clone();
-                        let sibling = context.child("sibling");
-                        let sibling_tree = sibling.tree.clone();
-                        BEFORE_ABORT.with(|slot| {
-                            *slot.borrow_mut() = Some(Box::new(move || {
-                                {
-                                    let state = shared.dedicated.state();
-                                    assert!(state.closed);
-                                    assert_eq!(state.live, 1);
-                                }
-                                assert!(!Tree::child(&sibling_tree).1);
-
-                                // Any attempt to start a thread for the refused
-                                // launch panics with an injected launch failure.
-                                let _fault = inject_worker_fault(
-                                    FaultKey::Dedicated(Arc::downgrade(&shared.dedicated)),
-                                    WorkerFault::Launch,
-                                );
-                                release.send(()).unwrap();
-                                finished.recv_timeout(TEST_TIMEOUT).unwrap();
-                            }));
-                        });
-
-                        async move {
-                            let (entered, entering) = oneshot::channel();
-                            let gate = context.shared.dedicated.clone();
-                            let child = context.child("refused").dedicated();
-                            let label = Label::task(child.name.clone(), Execution::Dedicated);
-                            let running = context
-                                .shared
-                                .metrics
-                                .tasks_running
-                                .get_or_create(&label)
-                                .clone();
-
-                            let publisher = thread::spawn(move || {
-                                let caller = thread::current().id();
-                                let drop_gate = gate.clone();
-                                let drop_running = running.clone();
-                                let drop_count = drops.clone();
-                                let task_polled = polled.clone();
-                                let result = catch_unwind(AssertUnwindSafe(move || {
-                                    child.spawn(move |inner| {
-                                        let descendant = inner.child("descendant").tree;
-                                        entered.send(()).unwrap();
-                                        released.recv_timeout(TEST_TIMEOUT).unwrap();
-                                        let guard = RefusedLaunchDrop {
-                                            caller,
-                                            descendant,
-                                            running: drop_running,
-                                            sibling: Some(sibling),
-                                            check: Some(move || {
-                                                assert_eq!(drop_gate.state().live, 1);
-                                            }),
-                                            drops: drop_count,
-                                            panic_on_drop,
-                                        };
-                                        async move {
-                                            let _guard = guard;
-                                            task_polled.store(true, Ordering::SeqCst);
-                                        }
-                                    })
-                                }));
-
-                                if panic_on_drop {
-                                    let panic = result.err().expect(
-                                        "refused launch destructor panic must reach its caller",
-                                    );
-                                    assert_eq!(
-                                        extract_panic_message(&*panic),
-                                        "refused launch destructor failed"
-                                    );
-                                } else {
-                                    let handle = result.expect("refused launch must return handle");
-                                    assert!(matches!(
-                                        handle.now_or_never(),
-                                        Some(Err(Error::Closed))
-                                    ));
-                                }
-
-                                assert_eq!(drops.load(Ordering::SeqCst), 1);
-                                assert!(!polled.load(Ordering::SeqCst));
-                                assert_eq!(running.get(), 0);
-                                assert_eq!(gate.state().live, 0);
-                                done.send(()).unwrap();
-                            });
-
-                            entering.await.unwrap();
-                            publisher_tx.send(publisher).unwrap();
-                        }
-                    });
-                }
-            });
-
-            let publisher = publisher_rx.recv_timeout(TEST_TIMEOUT).unwrap();
-            publisher.join().unwrap();
-            runner.join().unwrap();
-            assert_eq!(drops.load(Ordering::SeqCst), 1);
-            assert!(!polled.load(Ordering::SeqCst));
+            Runner::new(config().with_catch_panics(catch))
+                .start(|context| async move {
+                    let gate = context.shared.dedicated.clone();
+                    refuse_launch(
+                        context.child("refused").dedicated(),
+                        context.child("sibling"),
+                        panic_on_drop,
+                        Some(FaultKey::Dedicated(Arc::downgrade(&gate))),
+                        move |reserved| {
+                            let state = gate.state();
+                            assert!(state.closed);
+                            assert_eq!(state.live, reserved);
+                        },
+                    )
+                    .await
+                })
+                .check();
         }
     }
 }
