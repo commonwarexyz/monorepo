@@ -25,7 +25,8 @@
 //! - [PreparedKey] stores the chain tables for one [PublicKey] and [Signature].
 //! - [ChainSigner] and [ChainVerifier] advance one key per [ChainedSignature].
 //! - [consensus] and [impl_certificate_wots_c!] authenticate vote keys with epoch Merkle trees.
-//! - With `std`, `stream` authenticates ordered records with chained signatures.
+//! - [commonware-stream-wots-c](https://docs.rs/commonware-stream-wots-c) authenticates ordered
+//!   records with chained signatures.
 
 #![doc(
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",
@@ -50,8 +51,6 @@ mod backends;
 pub mod consensus;
 commonware_macros::stability_mod!(ALPHA, mod scheme);
 commonware_macros::stability_mod!(ALPHA, mod simd);
-#[cfg(feature = "std")]
-commonware_macros::stability_mod!(ALPHA, pub mod stream);
 
 commonware_macros::stability_scope!(ALPHA {
     pub use scheme::{

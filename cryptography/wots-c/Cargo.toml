@@ -24,9 +24,7 @@ commonware-cryptography-keccak.workspace = true
 commonware-formatting.workspace = true
 commonware-macros.workspace = true
 commonware-parallel.workspace = true
-commonware-runtime = { workspace = true, optional = true }
 commonware-simd.workspace = true
-commonware-stream = { workspace = true, optional = true }
 commonware-utils.workspace = true
 rand_core.workspace = true
 sha2 = { workspace = true, features = [ "zeroize" ] }
@@ -41,8 +39,6 @@ commonware-invariants.workspace = true
 commonware-math.workspace = true
 commonware-parallel = { workspace = true, features = [ "test-utils" ] }
 commonware-utils = { workspace = true, features = [ "std" ] }
-futures.workspace = true
-rand.workspace = true
 rstest.workspace = true
 sha3.workspace = true
 
@@ -54,8 +50,6 @@ default = [ "std" ]
 arbitrary = [
 	"commonware-codec/arbitrary",
 	"commonware-cryptography/arbitrary",
-	"commonware-runtime/arbitrary",
-	"commonware-stream/arbitrary",
 	"commonware-utils/arbitrary",
 	"dep:arbitrary",
 	"std",
@@ -71,8 +65,6 @@ std = [
 	"commonware-parallel/std",
 	"commonware-simd/std",
 	"commonware-utils/std",
-	"dep:commonware-runtime",
-	"dep:commonware-stream",
 	"thiserror/std",
 	"zeroize/std",
 ]
