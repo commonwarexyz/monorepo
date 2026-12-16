@@ -1,5 +1,14 @@
 //! Communicate with authenticated peers.
 //!
+//! # Upgrading Channel Messages
+//!
+//! Receivers such as [`utils::codec::WrappedBackgroundReceiver`] block the sender when
+//! they cannot decode a message.
+//!
+//! To introduce a new message type or encoding on a [`Channel`], first deploy support for
+//! receiving it. Start sending it only at an agreed point, such as an epoch boundary by
+//! which every recipient must have upgraded.
+//!
 //! # Status
 //!
 //! Stability varies by primitive. See [README](https://github.com/commonwarexyz/monorepo#stability) for details.

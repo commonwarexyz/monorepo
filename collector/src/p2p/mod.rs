@@ -84,6 +84,9 @@
 //! peers must therefore use the same request and response types, with codec configurations that
 //! accept each other's messages.
 //!
+//! When changing either format, first deploy support for decoding both versions. Start
+//! sending the new version at an agreed point, such as an epoch boundary.
+//!
 //! # Serving Requests
 //!
 //! The engine calls [Handler::process](crate::Handler::process) from its event loop and keeps a

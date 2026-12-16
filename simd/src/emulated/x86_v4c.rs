@@ -202,6 +202,11 @@ impl X86V4C for EmulatedX86V4C {
         result
     }
 
+    #[inline]
+    fn u32_broadcast_u32x4(self, value: Self::U32x4) -> Self::U32 {
+        core::array::from_fn(|i| value[i % 4])
+    }
+
     fn u8_gf_mul(self, a: Self::U8, b: Self::U8) -> Self::U8 {
         core::array::from_fn(|i| {
             let mut a = a[i];
@@ -235,12 +240,51 @@ impl X86V4C for EmulatedX86V4C {
             acc[i].wrapping_add((product >> 52) as u64)
         })
     }
+
+    #[inline]
+    fn aes_enc_round(self, state: Self::U8, round_key: Self::U8) -> Self::U8 {
+        let mut out = [0u8; 64];
+        for lane in 0..4 {
+            let base = lane * 16;
+            let blk: [u8; 16] = state[base..base + 16].try_into().unwrap();
+            let mixed = super::common::aes_mix_columns(super::common::aes_sub_shift(&blk));
+            for i in 0..16 {
+                out[base + i] = mixed[i] ^ round_key[base + i];
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn aes_enc_last(self, state: Self::U8, round_key: Self::U8) -> Self::U8 {
+        let mut out = [0u8; 64];
+        for lane in 0..4 {
+            let base = lane * 16;
+            let blk: [u8; 16] = state[base..base + 16].try_into().unwrap();
+            let sub = super::common::aes_sub_shift(&blk);
+            for i in 0..16 {
+                out[base + i] = sub[i] ^ round_key[base + i];
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn u64_leading_zeros(self, value: Self::U64) -> Self::U64 {
+        value.map(|v| u64::from(v.leading_zeros()))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{super::test_utils::words, EmulatedX86V4C};
+    use super::{
+        super::{common::AES_SBOX, test_utils::words},
+        EmulatedX86V4C,
+    };
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    use crate::native::NativeX86V4C;
     use crate::{Simd, X86V4C};
+    use core::array;
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
         vec::Vec,
@@ -694,6 +738,72 @@ mod tests {
                     [product as u8; 64]
                 );
             }
+        }
+    }
+
+    fn aes_rounds<S: X86V4C>(simd: S) {
+        // FIPS 197 Appendix B AES-128 test vector across all 4 lanes.
+        let key: [u8; 16] = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
+        let pt: [u8; 16] = [
+            0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37,
+            0x07, 0x34,
+        ];
+        let expected_ct: [u8; 16] = [
+            0x39, 0x25, 0x84, 0x1d, 0x02, 0xdc, 0x09, 0xfb, 0xdc, 0x11, 0x85, 0x97, 0x19, 0x6a,
+            0x0b, 0x32,
+        ];
+
+        // Expand the round keys independently of the instructions under test.
+        let rcon = [0x01u8, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+        let mut rks = [[0u8; 16]; 11];
+        rks[0] = key;
+        for r in 0..10 {
+            let prev = rks[r];
+            let mut next = [0u8; 16];
+            next[0] = prev[0] ^ AES_SBOX[prev[13] as usize] ^ rcon[r];
+            next[1] = prev[1] ^ AES_SBOX[prev[14] as usize];
+            next[2] = prev[2] ^ AES_SBOX[prev[15] as usize];
+            next[3] = prev[3] ^ AES_SBOX[prev[12] as usize];
+            for i in 4..16 {
+                next[i] = prev[i] ^ next[i - 4];
+            }
+            rks[r + 1] = next;
+        }
+
+        // All four lanes must reproduce the same ciphertext.
+        let splat16 = |b: [u8; 16]| -> [u8; 64] { array::from_fn(|i| b[i % 16]) };
+        let mut st = simd.u8_xor(simd.u8_load(&splat16(pt)), simd.u8_load(&splat16(rks[0])));
+        for rk in &rks[1..10] {
+            st = simd.aes_enc_round(st, simd.u8_load(&splat16(*rk)));
+        }
+        st = simd.aes_enc_last(st, simd.u8_load(&splat16(rks[10])));
+        let mut out = [0u8; 64];
+        simd.u8_store(st, &mut out);
+        assert_eq!(out, splat16(expected_ct));
+
+        // Broadcasting a round key must preserve word order in every lane.
+        let quad = [0x1122_3344u32, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00];
+        let mut bcast_out = [0u32; 16];
+        simd.u32_store(
+            simd.u32_broadcast_u32x4(simd.u32x4_load(&quad)),
+            &mut bcast_out,
+        );
+        assert_eq!(bcast_out, array::from_fn(|i| quad[i % 4]));
+    }
+
+    #[test]
+    fn aes_contracts() {
+        aes_rounds(EmulatedX86V4C);
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[test]
+    fn native_aes_contracts() {
+        if let Some(simd) = NativeX86V4C::new() {
+            aes_rounds(simd);
         }
     }
 }

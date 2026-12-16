@@ -155,9 +155,9 @@ where
     /// remain stable across both key spaces; if the order diverges, validators will reject votes as coming from
     /// the wrong validator.
     ///
-    /// Schemes must provide deterministic signatures (a participant must produce the same
-    /// signature encoding every time it signs the same subject) because Simplex compares
-    /// encoded votes when detecting equivocation.
+    /// Simplex compares encoded votes to detect equivocation. Retransmissions must preserve the
+    /// signature bytes. Stateless schemes sign deterministically. The voter caches signed nullify
+    /// votes and restores them on replay.
     pub scheme: S,
 
     /// Leader election configuration.
@@ -181,10 +181,10 @@ where
 
     /// Reporter for the consensus engine.
     ///
-    /// Activity is exported for every tracked view, including votes that arrive up to
-    /// `view_retention` views below the highest finalized view; votes below that window
-    /// are dropped without being reported. Reported votes are not guaranteed to be
-    /// verified (see [`crate::simplex::types::Activity`]). Consider wrapping with
+    /// Activity is exported for every tracked view. Incoming votes up to `view_retention`
+    /// views below the highest finalized view are reported. Older incoming votes are
+    /// dropped. Reported votes may be unverified (see [`crate::simplex::types::Activity`]).
+    /// Consider wrapping with
     /// [`crate::simplex::scheme::reporter::AttributableReporter`] to automatically filter
     /// and verify activities based on scheme attributability.
     ///
@@ -205,10 +205,10 @@ where
     /// Strategy for parallel operations.
     pub strategy: T,
 
-    /// Partition for the consensus engine.
+    /// Journal partition for this node and epoch. Give each listener its own partition too.
     ///
-    /// The partition must be unique per epoch, since journal artifacts written under
-    /// another epoch are not valid state for this engine.
+    /// A stateful signer must retain exclusive use of its journal for the lifetime of the signing
+    /// tree. Losing the journal can cause one-time key reuse.
     pub partition: String,
 
     /// Maximum number of messages held in the ready queue of each mailbox inside the
@@ -221,6 +221,14 @@ where
 
     /// Certified root for the consensus engine.
     pub floor: Floor<S, D>,
+
+    /// Number of views per voter journal section. We recommend `1024` for new journals.
+    /// Set this to `1` for one file per view.
+    ///
+    /// Keep this value fixed for the life of a batched [partition](Self::partition).
+    /// Startup rejects records whose section does not match `view / views_per_section`.
+    /// Existing per-view journals keep one file per view regardless of this setting.
+    pub views_per_section: NonZeroU64,
 
     /// Number of bytes to buffer when replaying during startup.
     pub replay_buffer: NonZeroUsize,
@@ -245,8 +253,11 @@ where
     /// stuck in a view.
     pub timeout_retry: NonZeroDuration,
 
-    /// Number of views behind the finalized tip to track (in memory and in the
-    /// journal) for recent activity.
+    /// Number of views behind the finalized tip to track for recent activity.
+    ///
+    /// The [journal](crate::simplex#persistence) keeps the section containing the oldest active
+    /// view and all later sections. A stateful signer also retains the prefix back to the vote that
+    /// spent its highest slot if that vote is older.
     pub view_retention: ViewDelta,
 
     /// Policy governing whether `nullify(v)` may be broadcast before the normal round deadlines.

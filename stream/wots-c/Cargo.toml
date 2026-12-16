@@ -1,0 +1,47 @@
+[package]
+name = "commonware-stream-wots-c"
+edition.workspace = true
+rust-version.workspace = true
+publish = true
+version.workspace = true
+license.workspace = true
+description = "Authenticate ordered streams with WOTS+C signatures."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/stream/wots-c"
+documentation = "https://docs.rs/commonware-stream-wots-c"
+
+[lints]
+workspace = true
+
+[dependencies]
+commonware-codec.workspace = true
+commonware-cryptography = { workspace = true, features = ["std"] }
+commonware-cryptography-wots-c = { workspace = true, features = ["std"] }
+commonware-macros.workspace = true
+commonware-runtime.workspace = true
+commonware-stream.workspace = true
+commonware-utils.workspace = true
+rand_core.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+commonware-conformance.workspace = true
+commonware-cryptography-slh-dsa.workspace = true
+commonware-math.workspace = true
+futures.workspace = true
+rand.workspace = true
+
+[features]
+arbitrary = [
+	"commonware-codec/arbitrary",
+	"commonware-cryptography-wots-c/arbitrary",
+	"commonware-cryptography/arbitrary",
+	"commonware-runtime/arbitrary",
+	"commonware-stream/arbitrary",
+	"commonware-utils/arbitrary",
+]
+
+[lib]
+bench = false

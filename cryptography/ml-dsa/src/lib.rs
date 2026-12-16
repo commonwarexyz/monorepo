@@ -9,13 +9,14 @@
 //! ```text
 //!   variants                                            target              implementation     builds
 //!   -------------------------------------------------   -----------------   ----------------   -----------------
-//!   MlDsa44, MlDsa65, MlDsa87                           x86_64 or aarch64   aws-lc             ALPHA, with std
-//!   MlDsa44, MlDsa65, MlDsa87                           any other           the ml-dsa crate   ALPHA, with alloc
+//!   MlDsa44, MlDsa65, MlDsa87                           x86_64 or aarch64   aws-lc             BETA, with std
+//!   MlDsa44, MlDsa65, MlDsa87                           any other           the ml-dsa crate   BETA, with alloc
 //!   native::MlDsa44, native::MlDsa65, native::MlDsa87   any                 this crate         WIP, with alloc
 //! ```
 //!
-//! The `ml-dsa` crate is the pure Rust implementation of RustCrypto. Builds inside this repository
-//! include `WIP`, and dependents build at `ALPHA`.
+//! The platform variants, [certificate] module and [impl_certificate_ml_dsa!] macro are available
+//! at `BETA`. RustCrypto supplies the `ml-dsa` backend. The separate native variants require `WIP`.
+//! Workspace builds include `WIP`, and dependents get `ALPHA` and higher levels by default.
 //!
 //! The native implementation uses the [CPU profiles of commonware-simd](commonware_simd). With
 //! `commonware-simd/std`, it selects a profile at runtime. Otherwise it uses the CPU features
@@ -119,39 +120,6 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
-#[cfg(all(
-    not(feature = "std"),
-    any(
-        all(
-            any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))),
-            not(any(
-                commonware_stability_BETA,
-                commonware_stability_GAMMA,
-                commonware_stability_DELTA,
-                commonware_stability_EPSILON,
-                commonware_stability_RESERVED
-            ))
-        ),
-        all(
-            commonware_stability_WIP,
-            not(any(
-                commonware_stability_ALPHA,
-                commonware_stability_BETA,
-                commonware_stability_GAMMA,
-                commonware_stability_DELTA,
-                commonware_stability_EPSILON,
-                commonware_stability_RESERVED
-            ))
-        )
-    )
-))]
-extern crate alloc;
-
-// A build includes `WIP` when it sets `commonware_stability_WIP` and no higher level. Within an
-// `ALPHA` scope, which excludes the levels above `ALPHA`, that is
-// `all(commonware_stability_WIP, not(commonware_stability_ALPHA))`.
-
-// The implementation of this crate, and the variants that run it.
 commonware_macros::stability_scope!(WIP {
     pub mod native;
 
@@ -159,55 +127,49 @@ commonware_macros::stability_scope!(WIP {
     pub mod fuzz;
 });
 
-// aws-lc, which the other variants run on x86_64 and aarch64. It needs `std`.
-commonware_macros::stability_scope!(ALPHA, cfg(all(
-    feature = "std",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)) {
-    mod aws_lc;
-});
-
-// The `ml-dsa` crate, which the other variants run on any other target. Tests also run it on
-// x86_64 and aarch64, through variants of their own.
-commonware_macros::stability_scope!(ALPHA, cfg(any(
-    test,
-    not(any(target_arch = "x86_64", target_arch = "aarch64"))
-)) {
-    mod rustcrypto;
-});
-
-// Modules containing #[macro_export] macros must use verbose cfg.
-// See rust-lang/rust#52234: macro-expanded macro_export macros cannot be referenced by absolute paths.
+// Gate the module directly so the exported certificate macro remains accessible by absolute path.
 #[cfg(all(
     any(
         feature = "std",
         test,
         not(any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(commonware_stability_WIP, not(commonware_stability_ALPHA))
+        all(
+            commonware_stability_WIP,
+            not(any(commonware_stability_ALPHA, commonware_stability_BETA))
+        )
     ),
     not(any(
-        commonware_stability_BETA,
         commonware_stability_GAMMA,
         commonware_stability_DELTA,
         commonware_stability_EPSILON,
         commonware_stability_RESERVED
     ))
-))] // ALPHA
+))] // BETA
 pub mod certificate;
 
-commonware_macros::stability_scope!(ALPHA, cfg(any(
+// The backends share their key and signature types. Expose them when any backend is enabled.
+commonware_macros::stability_scope!(BETA, cfg(any(
     feature = "std",
     test,
     not(any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(commonware_stability_WIP, not(commonware_stability_ALPHA))
+    all(
+        commonware_stability_WIP,
+        not(any(commonware_stability_ALPHA, commonware_stability_BETA))
+    )
 )) {
+    #[cfg(not(feature = "std"))]
+    extern crate alloc;
+
+    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    mod aws_lc;
+
+    // Tests also exercise RustCrypto on the targets that use AWS-LC.
+    #[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    mod rustcrypto;
+
     mod scheme;
     pub use scheme::{PrivateKey, PublicKey, Signature, Variant};
-});
 
-commonware_macros::stability_scope!(ALPHA, cfg(any(
-    feature = "std",
-    not(any(target_arch = "x86_64", target_arch = "aarch64"))
-)) {
+    #[cfg(any(feature = "std", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
     pub use scheme::{MlDsa44, MlDsa65, MlDsa87};
 });
