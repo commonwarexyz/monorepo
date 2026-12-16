@@ -1120,10 +1120,12 @@ pub(crate) fn bf2_poly_mul(
 mod tests {
     use super::*;
     use commonware_simd::{Operation, Simd, check_consistent};
+    use core::array;
 
     /// Compare field products and leaf hashes across the SIMD backends.
     #[test]
     fn binary_field_simd_consistent_across_profiles() {
+        // Use distinct limbs so swapping halves changes the field products.
         let a = [
             0x0123_4567_89ab_cdefu64,
             0xfedc_ba98_7654_3210,
@@ -1136,9 +1138,10 @@ mod tests {
             0x8000_0000_0000_0001,
             0xffff_0000_1234_5678,
         ];
-        let uh: [u8; 96] = core::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(7));
-        let x: [u8; 128] = core::array::from_fn(|i| (i as u8).wrapping_mul(53).wrapping_add(3));
+        let uh: [u8; 96] = array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(7));
+        let x: [u8; 128] = array::from_fn(|i| (i as u8).wrapping_mul(53).wrapping_add(3));
 
+        // Compare field products and leaf hashes at all three security levels.
         check_consistent(|| {
             struct FieldCheck {
                 a: [u64; 4],

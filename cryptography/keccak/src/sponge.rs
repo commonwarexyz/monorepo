@@ -344,11 +344,13 @@ pub fn sha3_256(parts: &[&[u8]]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::array;
     use sha3::digest::{Digest as _, ExtendableOutput as _, Update as _, XofReader as _};
 
     #[test]
     fn domain_padding_and_stream_boundaries() {
-        let input = core::array::from_fn::<_, 337, _>(|i| i as u8);
+        // Cover word boundaries and the different rates used by SHA3 and SHAKE.
+        let input = array::from_fn::<_, 337, _>(|i| i as u8);
         for len in [
             0, 1, 7, 8, 9, 71, 72, 73, 135, 136, 137, 143, 144, 145, 167, 168, 169, 271, 272, 335,
             336, 337,

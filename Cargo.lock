@@ -2069,10 +2069,8 @@ dependencies = [
  "commonware-bench",
  "commonware-codec",
  "commonware-conformance",
- "commonware-cryptography-blake3",
  "commonware-cryptography-crc",
  "commonware-cryptography-keccak",
- "commonware-cryptography-sha256",
  "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",
@@ -2364,6 +2362,7 @@ name = "commonware-cryptography-wots-c"
 version = "2026.11.0"
 dependencies = [
  "arbitrary",
+ "blake3",
  "bytes",
  "commonware-codec",
  "commonware-conformance",

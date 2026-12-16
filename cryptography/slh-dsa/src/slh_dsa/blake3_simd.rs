@@ -201,11 +201,13 @@ impl LaneKernel for Blake3Lanes<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_cryptography_blake3::{Hasher, hash};
     use commonware_invariants::minifuzz;
 
     /// Compare complete and partial input groups with independent BLAKE3 digests.
     #[test]
     fn hash_many_matches_blake3() {
+        // Vary the input length across the one-block and two-block cases.
         for in_len in [16usize, 64, 80, 96, 128] {
             let mut inputs = [[0u8; MAX_SIMD_INPUT]; 16];
             for (lane, row) in inputs.iter_mut().enumerate() {
@@ -214,10 +216,11 @@ mod tests {
                 }
             }
 
+            // Compare each lane with an independent hash of its active bytes.
             let mut outputs = [[0u8; 32]; 16];
             hash_many_equal(&inputs, 16, in_len, &mut outputs);
             for lane in 0..16 {
-                let expected = commonware_cryptography_blake3::hash(&inputs[lane][..in_len]);
+                let expected = hash(&inputs[lane][..in_len]);
                 assert_eq!(&outputs[lane], expected.as_bytes());
             }
         }
@@ -226,6 +229,7 @@ mod tests {
     /// A batch must reproduce both the final hash and the last address of each scalar chain.
     #[test]
     fn chain_batch_matches_scalar() {
+        // Give every chain a distinct address and starting value at each node width.
         for n in [16usize, 24, 32] {
             let pk_seed = [0x5Au8; 32];
             let mut adrs_list = [Adrs::default(); 16];
@@ -238,17 +242,19 @@ mod tests {
                 }
             }
 
+            // Start at step two to exercise a nonzero hash address.
             let mut simd_vals = init_vals;
             let mut simd_adrs = adrs_list;
             f_chain_batch(&pk_seed[..n], &mut simd_adrs, 16, &mut simd_vals, 2, 13, n);
 
+            // Replay each chain with scalar hashes to check its final address and value.
             for lane in 0..16 {
                 let mut cur = [0u8; MAX_N];
                 cur[..n].copy_from_slice(&init_vals[lane][..n]);
                 let mut a = adrs_list[lane];
                 for s in 2..15u32 {
                     a.set_hash_address(s);
-                    let mut h = commonware_cryptography_blake3::Hasher::new();
+                    let mut h = Hasher::new();
                     h.update(&pk_seed[..n]);
                     h.update(a.as_bytes());
                     h.update(&cur[..n]);
@@ -267,6 +273,7 @@ mod tests {
             .with_seed(0)
             .with_search_limit(64)
             .test(|u| {
+                // Compare the active prefix of a random batch with independent BLAKE3 hashes.
                 let count = u.int_in_range(1usize..=16)?;
                 let in_len = u.int_in_range(1usize..=MAX_SIMD_INPUT)?;
                 let mut inputs = [[0u8; MAX_SIMD_INPUT]; 16];
@@ -276,12 +283,10 @@ mod tests {
                 let mut got = [[0u8; 32]; 16];
                 hash_many_equal(&inputs, count, in_len, &mut got);
                 for lane in 0..count {
-                    assert_eq!(
-                        &got[lane],
-                        commonware_cryptography_blake3::hash(&inputs[lane][..in_len]).as_bytes()
-                    );
+                    assert_eq!(&got[lane], hash(&inputs[lane][..in_len]).as_bytes());
                 }
 
+                // Reuse the batch width for chains with arbitrary addresses and starting values.
                 let n = *u.choose(&[16usize, 24, 32])?;
                 let mut pk_seed = [0u8; MAX_N];
                 u.fill_buffer(&mut pk_seed[..n])?;
@@ -305,13 +310,15 @@ mod tests {
                     steps,
                     n,
                 );
+
+                // Recompute each active chain, including the case with no steps.
                 for lane in 0..count {
                     let mut cur = [0u8; MAX_N];
                     cur[..n].copy_from_slice(&vals[lane][..n]);
                     let mut a = adrs_list[lane];
                     for s in start_step..start_step + steps {
                         a.set_hash_address(s);
-                        let mut h = commonware_cryptography_blake3::Hasher::new();
+                        let mut h = Hasher::new();
                         h.update(&pk_seed[..n]);
                         h.update(a.as_bytes());
                         h.update(&cur[..n]);

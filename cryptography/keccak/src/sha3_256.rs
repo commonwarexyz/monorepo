@@ -254,6 +254,7 @@ fn permute_group<S: Simd>(simd: S, states: &mut [Shake<RATE>]) {
 mod tests {
     use super::*;
     use commonware_simd::{check_consistent, test_dispatch};
+    use core::array;
     use sha3::{Digest as _, Sha3_256};
 
     fn reference(input: &[u8]) -> [u8; 32] {
@@ -262,7 +263,8 @@ mod tests {
 
     #[test]
     fn snapshots_and_reset_at_rate_boundaries() {
-        let input: [u8; 3 * RATE + 1] = core::array::from_fn(|i| i as u8);
+        // Use one input long enough to cross three full rate blocks.
+        let input: [u8; 3 * RATE + 1] = array::from_fn(|i| i as u8);
 
         // A suffix in the last byte shares that byte with the final padding bit.
         for len in [0, 1, 7, 8, 9, 135, 136, 137, 271, 272, 273, 409] {
@@ -330,9 +332,9 @@ mod tests {
     #[test]
     fn independent_messages_and_partial_groups() {
         // Overlapping inputs exercise unaligned loads on either side of the rate boundary.
-        let data: [u8; 640] = core::array::from_fn(|i| (i % 251) as u8);
+        let data: [u8; 640] = array::from_fn(|i| (i % 251) as u8);
         for len in [0, 1, 32, 135, 136, 137, 272, 511] {
-            let messages: [&[u8]; 17] = core::array::from_fn(|i| &data[i..i + len]);
+            let messages: [&[u8]; 17] = array::from_fn(|i| &data[i..i + len]);
             for count in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17] {
                 compare(&messages[..count]);
             }

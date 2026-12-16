@@ -35,6 +35,9 @@ pub use x86_v4c::EmulatedX86V4C;
 mod test_utils {
     //! Shared scalar oracles for emulator unit tests.
 
+    use super::{EmulatedArmV9, EmulatedNeon};
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    use crate::native::{NativeArmV9, NativeNeon};
     use crate::{Neon, Simd};
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
@@ -1074,14 +1077,14 @@ mod test_utils {
         }
 
         // Check the scalar models on every host and the hardware profiles where available.
-        check(super::EmulatedNeon);
-        check(super::EmulatedArmV9);
+        check(EmulatedNeon);
+        check(EmulatedArmV9);
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         {
-            if let Some(simd) = crate::native::NativeNeon::new() {
+            if let Some(simd) = NativeNeon::new() {
                 check(simd);
             }
-            if let Some(simd) = crate::native::NativeArmV9::new() {
+            if let Some(simd) = NativeArmV9::new() {
                 check(simd);
             }
         }

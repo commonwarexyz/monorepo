@@ -11,6 +11,7 @@
 #[cfg(test)]
 mod backends;
 commonware_macros::stability_mod!(ALPHA, mod compress);
+commonware_macros::stability_mod!(ALPHA, mod keyed);
 commonware_macros::stability_mod!(ALPHA, mod simd);
 commonware_macros::stability_mod!(ALPHA, mod tree);
 
@@ -20,6 +21,7 @@ commonware_macros::stability_scope!(ALPHA {
         DERIVE_KEY_MATERIAL, IV, KEYED_HASH, PARENT, ROOT, words_from_le_bytes_32,
     };
     use core::fmt;
+    pub use keyed::KeyedBlocks;
     use simd::{
         hash_chains_64_16, hash_many_32, hash_many_4k_as_ref, hash_many_64_as_ref,
         hash_many_equal_single_chunk, hash_pair_1_block, hash_pair_2_blocks, hash_pairs_64_root,
@@ -893,7 +895,10 @@ commonware_macros::stability_scope!(ALPHA {
     #[cfg(test)]
     mod tests {
         use super::{hazmat::*, *};
-        use commonware_simd::{ArmV9, Operation, Simd, check_consistent};
+        use crate::compress::HashSingleChunkOp;
+        use blake3::hazmat::HasherExt as _;
+        use commonware_simd::{ArmV9, Operation, Simd, check_consistent, dispatch};
+        use core::array;
 
         fn pattern(len: usize) -> Vec<u8> {
             (0..len).map(|i| (i % 251) as u8).collect()
@@ -901,6 +906,7 @@ commonware_macros::stability_scope!(ALPHA {
 
         #[test]
         fn one_shot_and_streaming_match_reference_across_lengths() {
+            // Include both sides of block, chunk, and subtree boundaries.
             let mut lengths: Vec<usize> = (0..=260).collect();
             lengths.extend_from_slice(&[
                 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049, 3072, 4095, 4096, 4097, 5120,
@@ -908,11 +914,13 @@ commonware_macros::stability_scope!(ALPHA {
                 65537, 102400, 131072, 262144,
             ]);
 
+            // Use the reference digest for both ways of hashing each input.
             for len in lengths {
                 let data = pattern(len);
                 let expected = blake3::hash(&data);
                 assert_eq!(hash(&data).as_bytes(), expected.as_bytes(), "one-shot hash must match the reference for {len} bytes");
 
+                // A single update must also account for every input byte.
                 let mut h = Hasher::new();
                 h.update(&data);
                 assert_eq!(h.count(), len as u64);
@@ -922,6 +930,7 @@ commonware_macros::stability_scope!(ALPHA {
 
         #[test]
         fn chunked_incremental_updates_match_reference() {
+            // Keep the message fixed while moving update boundaries across blocks and chunks.
             let data = pattern(70_000);
             let expected = blake3::hash(&data);
             for step in [1, 7, 31, 63, 64, 65, 500, 1023, 1024, 1025, 4096, 16384, 33000] {
@@ -935,6 +944,7 @@ commonware_macros::stability_scope!(ALPHA {
 
         #[test]
         fn keyed_hash_and_derive_key_match_reference() {
+            // Check both keyed modes on empty inputs, full chunks, and partial tails.
             let key = [0x42u8; 32];
             for len in [0, 1, 64, 65, 1024, 1025, 16384, 35000] {
                 let data = pattern(len);
@@ -950,10 +960,12 @@ commonware_macros::stability_scope!(ALPHA {
                     "derived key must match the reference for {len} bytes"
                 );
 
+                // The streaming API must produce the same keyed digest.
                 let mut h = Hasher::new_keyed(&key);
                 h.update(&data);
                 assert_eq!(h.finalize().as_bytes(), blake3::keyed_hash(&key, &data).as_bytes());
 
+                // Deriving a key through the streaming API must bind the same context.
                 let mut hd = Hasher::new_derive_key(ctx);
                 hd.update(&data);
                 assert_eq!(hd.finalize().as_bytes(), &blake3::derive_key(ctx, &data));
@@ -962,6 +974,7 @@ commonware_macros::stability_scope!(ALPHA {
 
         #[test]
         fn xof_output_and_seek_match_reference() {
+            // Start both output readers from the same input.
             for len in [0, 32, 64, 1024, 4096, 35000] {
                 let data = pattern(len);
                 let mut h_ref = blake3::Hasher::new();
@@ -969,12 +982,14 @@ commonware_macros::stability_scope!(ALPHA {
                 let mut h_our = Hasher::new();
                 h_our.update(&data);
 
+                // Seek to block boundaries and to positions inside a block.
                 for pos in [0u64, 1, 17, 63, 64, 65, 512, 1024, 1025, 100_000] {
                     let mut ref_r = h_ref.finalize_xof();
                     ref_r.set_position(pos);
                     let mut our_r = h_our.finalize_xof();
                     our_r.set_position(pos);
 
+                    // Compare several consecutive output blocks after each seek.
                     let mut ref_buf = vec![0u8; 2500];
                     let mut our_buf = vec![0u8; 2500];
                     ref_r.fill(&mut ref_buf);
@@ -1004,6 +1019,7 @@ commonware_macros::stability_scope!(ALPHA {
 
         #[test]
         fn hazmat_subtree_merge_matches_reference() {
+            // Split at the largest complete subtree on the left.
             let data = pattern(96 * 1024 + 123);
             let split = 64 * 1024;
             let mut left = Hasher::new();
@@ -1011,11 +1027,13 @@ commonware_macros::stability_scope!(ALPHA {
             left.update(&data[..split]);
             let left_cv = left.finalize_non_root();
 
+            // The right subtree starts at its position in the original input.
             let mut right = Hasher::new();
             right.set_input_offset(split as u64);
             right.update(&data[split..]);
             let right_cv = right.finalize_non_root();
 
+            // Only the final merge produces the root digest.
             let merged = merge_subtrees_root(&left_cv, &right_cv, Mode::Hash);
             assert_eq!(merged.as_bytes(), blake3::hash(&data).as_bytes());
 
@@ -1036,6 +1054,7 @@ commonware_macros::stability_scope!(ALPHA {
                 blake3::keyed_hash(&key, &data).as_bytes()
             );
 
+            // Use the same derivation context for both children and their parent.
             let ctx = "hazmat derive-key subtree test";
             let d_left = hash_subtree_non_root(&data[..split], 0, Mode::DeriveKeyContext(ctx));
             let d_right = hash_subtree_non_root(
@@ -1049,7 +1068,6 @@ commonware_macros::stability_scope!(ALPHA {
             );
 
             // Exercise the high half of the chunk counter around the 32-bit boundary.
-            use blake3::hazmat::HasherExt as _;
             for hi_chunks in [(1u64 << 32) - 4, 1u64 << 32] {
                 let hi_offset = hi_chunks * (CHUNK_LEN as u64);
                 let sub = &data[..4 * CHUNK_LEN];
@@ -1065,6 +1083,7 @@ commonware_macros::stability_scope!(ALPHA {
 
         #[test]
         fn hash_parts_qmdb_shapes_match_reference() {
+            // Cover QMDB prefixes and digest pairs that straddle a block boundary.
             let msg = pattern(128);
             let cases: &[&[&[u8]]] = &[
                 &[&msg[..4], &msg[4..36]],
@@ -1074,6 +1093,8 @@ commonware_macros::stability_scope!(ALPHA {
                 &[&msg[..64], &msg[64..128]],
                 &[&msg[..64], &msg[..64], &msg[..10]],
             ];
+
+            // Compare each layout with separate updates to the reference hasher.
             for parts in cases {
                 let mut h_ref = blake3::Hasher::new();
                 for p in *parts {
@@ -1085,6 +1106,7 @@ commonware_macros::stability_scope!(ALPHA {
 
         #[test]
         fn hash_many_pairs_and_chains_match_reference() {
+            // Use an odd batch size to include a tail at each message length.
             for len in [0, 36, 40, 64, 72, 128, 256, 1024, 4096] {
                 let msgs: Vec<Vec<u8>> = (0..37)
                     .map(|i| (0..len).map(|j| ((i * 31 + j * 17 + len) & 0xff) as u8).collect())
@@ -1108,8 +1130,9 @@ commonware_macros::stability_scope!(ALPHA {
                 assert_eq!(o, blake3::hash(m).as_bytes(), "mixed lengths must preserve digest order");
             }
 
+            // Compare each pair of digests with an independent 64-byte hash.
             let pairs: Vec<[u8; 64]> = (0..67)
-                .map(|i| core::array::from_fn(|j| ((i * 19 + j * 7) & 0xff) as u8))
+                .map(|i| array::from_fn(|j| ((i * 19 + j * 7) & 0xff) as u8))
                 .collect();
             let mut pair_outs = vec![[0u8; 32]; pairs.len()];
             hash_pairs(&pairs, &mut pair_outs);
@@ -1117,8 +1140,9 @@ commonware_macros::stability_scope!(ALPHA {
                 assert_eq!(o, blake3::hash(p).as_bytes());
             }
 
+            // Exercise the same batch tail with packed 32-byte messages.
             let packed32: Vec<[u8; 32]> = (0..67)
-                .map(|i| core::array::from_fn(|j| ((i * 29 + j * 11) & 0xff) as u8))
+                .map(|i| array::from_fn(|j| ((i * 29 + j * 11) & 0xff) as u8))
                 .collect();
             let mut packed_outs = vec![[0u8; 32]; packed32.len()];
             hash_many_packed_32(&packed32, &mut packed_outs);
@@ -1170,6 +1194,7 @@ commonware_macros::stability_scope!(ALPHA {
             hash_chains(&[0x5Au8; 16], &mut single_a, &mut single_v, u32::MAX, 1);
             assert_eq!(&single_a[0][28..32], &u32::MAX.to_be_bytes());
 
+            // Give each chain a distinct address and start partway through the chain.
             let prefix = [0x5Au8; 16];
             let mut adrs: Vec<[u8; 32]> = (0..19)
                 .map(|i| {
@@ -1180,12 +1205,13 @@ commonware_macros::stability_scope!(ALPHA {
                 })
                 .collect();
             let mut vals: Vec<[u8; 16]> = (0..19)
-                .map(|i| core::array::from_fn(|j| ((i * 13 + j * 5) & 0xff) as u8))
+                .map(|i| array::from_fn(|j| ((i * 13 + j * 5) & 0xff) as u8))
                 .collect();
             let init_adrs = adrs.clone();
             let init_vals = vals.clone();
             hash_chains(&prefix, &mut adrs, &mut vals, 3, 12);
 
+            // Recompute each step independently and check both the value and the final address.
             for lane in 0..19 {
                 let mut cur = init_vals[lane];
                 let mut a = init_adrs[lane];
@@ -1204,6 +1230,7 @@ commonware_macros::stability_scope!(ALPHA {
 
         #[test]
         fn all_simd_profiles_agree() {
+            // Compare every profile on inputs that fit in one chunk, including the empty input.
             for len in [0, 36, 64, 72, 1024] {
                 let data = pattern(len);
                 let expected = *blake3::hash(&data).as_bytes();
@@ -1212,7 +1239,7 @@ commonware_macros::stability_scope!(ALPHA {
                     impl<S: Simd> Operation<S> for OwnedSingle {
                         type Output = [u8; 32];
                         fn portable(self, simd: S) -> [u8; 32] {
-                            crate::compress::HashSingleChunkOp {
+                            HashSingleChunkOp {
                                 key: &IV,
                                 input: &self.0,
                                 chunk_counter: 0,
@@ -1225,7 +1252,7 @@ commonware_macros::stability_scope!(ALPHA {
                         where
                             S: ArmV9,
                         {
-                            crate::compress::HashSingleChunkOp {
+                            HashSingleChunkOp {
                                 key: &IV,
                                 input: &self.0,
                                 chunk_counter: 0,
@@ -1235,10 +1262,7 @@ commonware_macros::stability_scope!(ALPHA {
                             .arm_v9(simd)
                         }
                     }
-                    assert_eq!(
-                        commonware_simd::dispatch(OwnedSingle(data.clone())),
-                        expected
-                    );
+                    assert_eq!(dispatch(OwnedSingle(data.clone())), expected);
                     OwnedSingle(data.clone())
                 });
             }
@@ -1246,9 +1270,7 @@ commonware_macros::stability_scope!(ALPHA {
 
         #[test]
         fn subtree_non_zero_offset_matches_reference() {
-            use blake3::hazmat::HasherExt as _;
-
-            // Test aligned non-zero offsets across single-chunk, 2-chunk, and 32-chunk subtrees.
+            // Cover aligned offsets with both full and partial final chunks.
             for (offset_chunks, len) in [
                 (2u64, 2 * CHUNK_LEN),
                 (4, 3 * CHUNK_LEN + 17),
@@ -1259,11 +1281,13 @@ commonware_macros::stability_scope!(ALPHA {
                 let offset = offset_chunks * CHUNK_LEN as u64;
                 let data = pattern(len);
 
+                // Use the reference chunk counter at the same byte offset.
                 let mut ref_h = blake3::Hasher::new();
                 ref_h.set_input_offset(offset);
                 ref_h.update(&data);
                 let expected = ref_h.finalize_non_root();
 
+                // Check both ways to obtain the chaining value without setting the root flag.
                 let mut h = Hasher::new();
                 h.set_input_offset(offset);
                 h.update(&data);
@@ -1316,12 +1340,14 @@ commonware_macros::stability_scope!(ALPHA {
 
         #[test]
         fn xof_reader_crosses_u64_max_without_repeating_block() {
+            // Start close enough to the byte position limit to cross it in a single read.
             let start = u64::MAX - 10;
             let mut reader = Hasher::new().update(b"xof-boundary").finalize_xof();
             reader.set_position(start);
             let mut got = [0u8; 96];
             reader.fill(&mut got);
 
+            // Compare the bytes on both sides of the boundary with the reference reader.
             let mut ref_reader = blake3::Hasher::new().update(b"xof-boundary").finalize_xof();
             ref_reader.set_position(start);
             let mut expected = [0u8; 96];
@@ -1338,11 +1364,14 @@ commonware_macros::stability_scope!(ALPHA {
 
         #[test]
         fn hash_many_equal_prefix_32_on_longer_slices() {
+            // Give each input a distinct suffix beyond the requested 32 bytes.
             let storage: Vec<[u8; 48]> = (0..18usize)
-                .map(|i| core::array::from_fn(|j| (i * 19 + j * 7) as u8))
+                .map(|i| array::from_fn(|j| (i * 19 + j * 7) as u8))
                 .collect();
             let refs: Vec<&[u8]> = storage.iter().map(|b| &b[..]).collect();
             let mut out = vec![[0u8; 32]; refs.len()];
+
+            // Only the requested prefix contributes to each digest.
             hash_many_equal(&refs, 32, &mut out);
             for (buf, got) in storage.iter().zip(&out) {
                 assert_eq!(*got, *blake3::hash(&buf[..32]).as_bytes());

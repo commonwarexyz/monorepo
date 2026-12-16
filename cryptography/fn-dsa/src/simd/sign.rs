@@ -830,6 +830,7 @@ mod tests {
 
         #[inline(always)]
         fn portable(self, simd: S) -> Self::Output {
+            // Expand the same secret polynomials into the signing basis and sampling tree.
             let logn = self.logn;
             let n = 1usize << logn;
             let mut basis = vec![0u64; 4 * n];
@@ -882,6 +883,7 @@ mod tests {
     }
 
     fn check_pipeline<KG: KeyPairGenerator>(logn: u32) {
+        // Derive a reproducible input stream for each polynomial degree.
         let n = 1usize << logn;
         let mut rng = SHAKE256::new();
         rng.inject(&[logn as u8]);
@@ -921,6 +923,7 @@ mod tests {
         let mut samp_seed = [0u8; 41];
         rng.extract(&mut samp_seed);
 
+        // Hold the key, target, and sampler seed fixed across all profiles.
         check_consistent(|| PipelineOp {
             logn,
             f: &f,
@@ -1003,6 +1006,7 @@ mod tests {
     /// Compare expansion and one sampling attempt across profiles at both degrees.
     #[test]
     fn expand_and_sample_consistent_across_backends() {
+        // Exercise small recursion depths before the two standard parameter sets.
         for logn in [2, 3, 4, 7] {
             check_pipeline::<KeyPairGeneratorWeak>(logn);
         }

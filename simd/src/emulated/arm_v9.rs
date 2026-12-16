@@ -160,12 +160,14 @@ impl Neon for EmulatedArmV9 {
 mod tests {
     use super::{super::test_utils::words, EmulatedArmV9};
     use crate::ArmV9;
+    use core::array;
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
         vec::Vec,
     };
 
     fn arm<S: ArmV9>(simd: S) {
+        // Vary the operands by lane to expose swaps during XOR and rotation.
         let a: Vec<u32> = (0..S::U32_LANES)
             .map(|i| 0xf13a_75c9u32.rotate_left(i as u32 * 3))
             .collect();
@@ -190,14 +192,15 @@ mod tests {
         assert_eq!(words(simd, av), a);
         assert_eq!(words(simd, bv), b);
 
-        let a4: [u32; 4] = core::array::from_fn(|i| a[i]);
-        let b4: [u32; 4] = core::array::from_fn(|i| b[i]);
+        // Check the fixed-width operation on the same four inputs.
+        let a4: [u32; 4] = array::from_fn(|i| a[i]);
+        let b4: [u32; 4] = array::from_fn(|i| b[i]);
         let av4 = simd.u32x4_load(&a4);
         let bv4 = simd.u32x4_load(&b4);
         macro_rules! rotations4 { ($($n:literal),*) => { $(
             let mut got = [0u32; 4];
             simd.u32x4_store(simd.u32x4_xor_rotate_right::<$n>(av4, bv4), &mut got);
-            assert_eq!(got, core::array::from_fn(|i| (a4[i] ^ b4[i]).rotate_right($n)));
+            assert_eq!(got, array::from_fn(|i| (a4[i] ^ b4[i]).rotate_right($n)));
         )* }; }
         rotations4!(0, 1, 7, 8, 12, 16, 31);
         assert!(

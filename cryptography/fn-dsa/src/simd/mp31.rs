@@ -349,10 +349,13 @@ mod tests {
     /// The forward and inverse power tables must agree with the scalar root generator.
     #[test]
     fn mp_rev_powers_matches_scalar_across_profiles() {
+        // Exercise every transform size with primes from different parts of the table.
         for logn in 0..=10u32 {
             for prime in [0usize, 1, 77, 300] {
                 check_consistent(|| RevPowersTestOp { logn, prime });
                 let (gm, igm) = dispatch(RevPowersTestOp { logn, prime });
+
+                // Generate both root tables independently with the scalar recurrence.
                 let pr = &PRIMES[prime];
                 let n = 1usize << logn;
                 let mut want_gm = [0u32; 1024];
@@ -381,6 +384,7 @@ mod tests {
     /// Compare both transform directions with their scalar results.
     #[test]
     fn mp_ntt_matches_scalar_across_profiles() {
+        // Use the first prime at both signing degrees and vary the input coefficients.
         let pr = PRIMES[0];
         for logn in [9u32, 10] {
             let n = 1usize << logn;
@@ -400,6 +404,7 @@ mod tests {
                 p0i: pr.p0i,
             });
 
+            // Compare each direction separately so inverse errors cannot mask forward errors.
             let (fwd, inv) = dispatch(MpNttOp {
                 logn,
                 data,

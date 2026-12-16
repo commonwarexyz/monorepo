@@ -164,10 +164,11 @@ impl Random for Digest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Keccak256;
+    use crate::{Digest as _, Keccak256};
     use commonware_codec::{Copying, DecodeExt, Encode};
     use commonware_formatting::hex;
     use commonware_parallel::mocks::explore;
+    use core::array;
     use sha3::Digest as _;
 
     #[test]
@@ -186,14 +187,14 @@ mod tests {
         assert!(Digest::decode(Copying(&abc[..31])).is_err());
         assert!(Digest::decode(Copying(&[0u8; 33][..])).is_err());
         digest.zeroize();
-        assert_eq!(digest, <Digest as crate::Digest>::EMPTY);
+        assert_eq!(digest, Digest::EMPTY);
     }
 
     #[test]
     fn strategy_preserves_independent_messages() {
         // Mix empty, aliased, short and multi-block messages in one batch.
-        let bytes: [u8; 4200] = core::array::from_fn(|i| (i % 251) as u8);
-        let mut messages: [&[u8]; 65] = core::array::from_fn(|i| &bytes[i..i + 72]);
+        let bytes: [u8; 4200] = array::from_fn(|i| (i % 251) as u8);
+        let mut messages: [&[u8]; 65] = array::from_fn(|i| &bytes[i..i + 72]);
         messages[15] = &bytes[..4096];
         messages[33] = &[];
         let expected: Vec<_> = messages

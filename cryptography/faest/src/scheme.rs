@@ -571,14 +571,16 @@ mod tests {
     use commonware_cryptography::{Signer as _, Verifier as _};
     use commonware_formatting::from_hex;
     use commonware_utils::test_rng;
+    use std::{format, vec::Vec};
 
     fn verify_kat<V: Variant>(kat_text: &str) {
-        let mut seed = std::vec::Vec::new();
-        let mut msg = std::vec::Vec::new();
-        let mut sk = std::vec::Vec::new();
-        let mut pk = std::vec::Vec::new();
-        let mut witness = std::vec::Vec::new();
-        let mut expected_sig = std::vec::Vec::new();
+        // Read the signing inputs and expected outputs from the reference vector.
+        let mut seed = Vec::new();
+        let mut msg = Vec::new();
+        let mut sk = Vec::new();
+        let mut pk = Vec::new();
+        let mut witness = Vec::new();
+        let mut expected_sig = Vec::new();
         for line in kat_text.lines() {
             if let Some((k, v)) = line.split_once(" = ") {
                 match k {
@@ -595,6 +597,7 @@ mod tests {
         let params = &V::PARAMS;
         assert!(faest::validate_sk(&sk, params));
 
+        // Key expansion must reproduce both the public key and the full witness.
         let mut derived_pk = vec![0u8; params.pk_size];
         let mut derived_wit = vec![0u8; params.ell_bytes()];
         faest::expand_sk(&sk, &mut derived_pk, &mut derived_wit, params);
@@ -607,6 +610,7 @@ mod tests {
             "the extended witness must match the reference"
         );
 
+        // Use the supplied randomness to make every signature byte comparable.
         let mut sig = vec![0u8; params.sig_size];
         faest::sign_with_randomness(
             &mut sig,
@@ -623,6 +627,7 @@ mod tests {
             "the signature must match the reference vector"
         );
 
+        // Verify the unmodified signature before changing one input at a time.
         assert!(faest::verify(
             &msg,
             &sig,
@@ -631,6 +636,7 @@ mod tests {
             params
         ));
 
+        // Keep the signature fixed while changing the message.
         let mut bad_msg = msg.clone();
         bad_msg[0] ^= 0x01;
         assert!(!faest::verify(
@@ -641,6 +647,7 @@ mod tests {
             params
         ));
 
+        // Corrupt the signature while retaining its original length.
         let mut bad_sig = sig.clone();
         bad_sig[0] ^= 0x01;
         assert!(!faest::verify(
@@ -651,6 +658,7 @@ mod tests {
             params
         ));
 
+        // Change the public output of the one-way function and leave its input intact.
         let mut bad_pk = pk;
         bad_pk[params.owf_input_size] ^= 0x01;
         assert!(!faest::verify(
@@ -683,6 +691,7 @@ mod tests {
     where
         PublicKey<V>: TryFrom<&'static [u8]>,
     {
+        // Use one key pair throughout the signing and decoding checks.
         let mut rng = test_rng();
         let sk = PrivateKey::<V>::random(&mut rng);
         let pk = sk.public_key();
@@ -696,7 +705,7 @@ mod tests {
         assert!(!pk.verify(b"ns", b"other", &sig1));
 
         // PrivateKey formatting must redact key bytes.
-        let dbg = std::format!("{sk:?}");
+        let dbg = format!("{sk:?}");
         assert!(
             dbg.contains("REDACTED"),
             "private key formatting must redact the secret"
@@ -716,6 +725,7 @@ mod tests {
         let pk_dec = PublicKey::<V>::decode(pk_bytes).unwrap();
         assert_eq!(pk, pk_dec);
 
+        // Verify again with both the public key and signature decoded from the wire.
         let sig_bytes = sig1.encode();
         assert_eq!(sig_bytes.len(), Signature::<V>::SIZE);
         assert!(Signature::<V>::decode(Copying(&sig_bytes[..sig_bytes.len() - 1])).is_err());
@@ -732,6 +742,7 @@ mod tests {
     /// Check key and signature encodings and namespace binding for every variant.
     #[test]
     fn all_12_variants_public_api_roundtrip() {
+        // Cover the small and fast variants at each security level for both constructions.
         roundtrip_variant::<Faest128s>();
         roundtrip_variant::<Faest128f>();
         roundtrip_variant::<FaestEm128s>();
@@ -794,12 +805,14 @@ mod tests {
         // The paired variants agree on the public key. Their distinct tags must separate the
         // `iv_pre` values derived for the same message.
         fn check_pair<S: Variant, F: Variant>() {
+            // Decode identical secret bytes under both parameter sets.
             let mut rng = test_rng();
             let sk_s = PrivateKey::<S>::random(&mut rng);
             let raw = sk_s.encode();
             let sk_f = PrivateKey::<F>::decode(raw).unwrap();
             assert_eq!(sk_s.public_key().as_ref(), sk_f.public_key().as_ref());
 
+            // Compare the 16 bytes immediately before the opening counter.
             let sig_s = sk_s.sign(b"ns", b"same subject");
             let sig_f = sk_f.sign(b"ns", b"same subject");
             let iv_pre_s = &sig_s[sig_s.len() - 20..sig_s.len() - 4];
@@ -812,6 +825,7 @@ mod tests {
             assert!(sk_f.public_key().verify(b"ns", b"same subject", &sig_f));
         }
 
+        // Cover every pairing of the small and fast parameter sets.
         check_pair::<Faest128s, Faest128f>();
         check_pair::<FaestEm128s, FaestEm128f>();
         check_pair::<Faest192s, Faest192f>();
@@ -823,6 +837,7 @@ mod tests {
     /// Reject malformed lengths, modified transcript fields and noncanonical padding.
     #[test]
     fn adversarial_signature_rejections() {
+        // Start each mutation from the same valid signature and framed message.
         let mut rng = test_rng();
         let sk = PrivateKey::<Faest128s>::random(&mut rng);
         let pk = sk.public_key();
@@ -906,6 +921,7 @@ mod tests {
         use super::*;
         use commonware_codec::conformance::CodecConformance;
         use commonware_conformance::{Conformance, conformance_tests};
+        use core::array;
         use std::sync::OnceLock;
 
         /// Number of signing keys reused across conformance cases for a variant.
@@ -919,7 +935,7 @@ mod tests {
         }
 
         fn build_signers<V: Variant>() -> [PrivateKey<V>; KEYS] {
-            core::array::from_fn(|i| {
+            array::from_fn(|i| {
                 let mut raw = vec![(i as u8 + 1).wrapping_mul(0x11); V::PARAMS.sk_size];
                 raw[V::PARAMS.owf_input_size] &= !0x03;
                 PrivateKey::decode(Copying(raw.as_slice())).unwrap()

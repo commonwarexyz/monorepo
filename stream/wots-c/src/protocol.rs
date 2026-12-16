@@ -861,8 +861,15 @@ mod tests {
         utils::codec::send_frame,
     };
     use commonware_utils::NonEmptyBytes;
-    use futures::join;
+    use futures::{FutureExt as _, join};
     use rand_core::Rng as _;
+    use std::{
+        iter, mem, ptr,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     /// Connection namespace shared by the test peers.
     const NS: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_TEST";
@@ -958,6 +965,8 @@ mod tests {
         // Restrict each role to the application API in turn.
         let (_, listened) = handshake_errors(ApplicationSigner::from_seed(1), listener);
         let (dialed, _) = handshake_errors(dialer, ApplicationSigner::from_seed(2));
+
+        // Both peers require the empty signing namespace that the application API excludes.
         assert!(matches!(listened, Some(Error::InvalidHandshakeSignature)));
         assert!(matches!(dialed, Some(Error::InvalidHandshakeSignature)));
     }
@@ -973,12 +982,15 @@ mod tests {
             let dialer_pk = dialer_key.public_key();
             let listener_pk = listener_key.public_key();
 
+            // Connect the peers with a separate channel in each direction.
             let (d_sink, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
 
+            // The identity keys authenticate the initial WOTS+C keys in the handshake.
             let dialer: WotsC<_> = WotsC::new(dialer_key, Config::default());
             let listener: WotsC<_> = WotsC::new(listener_key, Config::default());
 
+            // Admit only the expected dialer and authenticate the listener by its public key.
             let expected_d = dialer_pk.clone();
             let (d_res, l_res) = join!(
                 dialer.dial(
@@ -1001,31 +1013,37 @@ mod tests {
                 ),
             );
 
+            // The listener must return the identity it admitted.
             let ((), mut d_tx, mut d_rx) = d_res.unwrap();
             let (authed_d, (), (), mut l_tx, mut l_rx) = l_res.unwrap();
             assert_eq!(authed_d, dialer_pk);
 
+            // An empty message still occupies one position in the chain.
             d_tx.send(b"".as_slice()).await.unwrap();
             assert_eq!(l_rx.recv().await.unwrap().coalesce().as_ref(), b"");
 
+            // The next record must verify under the key advertised by the empty record.
             d_tx.send(b"hello from dialer".as_slice()).await.unwrap();
             assert_eq!(
                 l_rx.recv().await.unwrap().coalesce().as_ref(),
                 b"hello from dialer"
             );
 
+            // The listener can reply on its independent chain.
             l_tx.send(b"hello from listener".as_slice()).await.unwrap();
             assert_eq!(
                 d_rx.recv().await.unwrap().coalesce().as_ref(),
                 b"hello from listener"
             );
 
+            // Packing must preserve order and empty entries.
             let batch: Vec<&[u8]> = vec![b"one", b"", b"two", b"three", b"four"];
             d_tx.send_many(batch.clone()).await.unwrap();
             for expected in batch {
                 assert_eq!(l_rx.recv().await.unwrap().coalesce().as_ref(), expected);
             }
 
+            // An empty batch must add no message to the stream.
             d_tx.send_many(Vec::<&[u8]>::new()).await.unwrap();
             d_tx.send(b"after-empty-batch".as_slice()).await.unwrap();
             assert_eq!(
@@ -1039,6 +1057,7 @@ mod tests {
     fn rejects_bouncer_wrong_peer_skew_and_namespace() {
         let runner = deterministic::Runner::seeded(11);
         runner.start(|mut ctx| async move {
+            // Keep both identities fixed and use a third key for the wrong-peer case.
             ctx.sleep(Duration::from_secs(10_000)).await;
             let d_key = ed25519::PrivateKey::random(&mut ctx);
             let l_key = ed25519::PrivateKey::random(&mut ctx);
@@ -1050,6 +1069,8 @@ mod tests {
                 let (l_sink, d_stream) = mocks::Channel::init();
                 let dialer = WotsC::<_, WotsCBlake3W16>::new(d_key.clone(), Config::default());
                 let listener = WotsC::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
+
+                // Refuse admission even though the dialer has the expected listener key.
                 let (d_res, l_res) = join!(
                     dialer.dial(
                         ctx.child("d1"),
@@ -1070,6 +1091,8 @@ mod tests {
                         l_sink,
                     ),
                 );
+
+                // Admission must fail on the listener and leave the dialer without a session.
                 assert!(matches!(l_res, Err(Error::PeerRejected)));
                 assert!(d_res.is_err());
             }
@@ -1080,6 +1103,8 @@ mod tests {
                 let (l_sink, d_stream) = mocks::Channel::init();
                 let dialer = WotsC::<_, WotsCBlake3W16>::new(d_key.clone(), Config::default());
                 let listener = WotsC::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
+
+                // Let the dialer sign Syn for the third key and deliver it to the real listener.
                 let (d_res, l_res) = join!(
                     dialer.dial(
                         ctx.child("d2"),
@@ -1100,6 +1125,8 @@ mod tests {
                         l_sink,
                     ),
                 );
+
+                // The listener rebuilds the transcript with its own key, so the signature fails.
                 assert!(matches!(l_res, Err(Error::InvalidHandshakeSignature)));
                 assert!(d_res.is_err());
             }
@@ -1110,6 +1137,8 @@ mod tests {
                 let (l_sink, d_stream) = mocks::Channel::init();
                 let dialer = WotsC::<_, WotsCSha256W16>::new(d_key.clone(), Config::default());
                 let listener = WotsC::<_, WotsCSha256W16>::new(l_key.clone(), Config::default());
+
+                // Allow admission and keep both peers on the same WOTS+C profile.
                 let (d_res, l_res) = join!(
                     dialer.dial(
                         ctx.child("d3"),
@@ -1130,6 +1159,8 @@ mod tests {
                         l_sink,
                     ),
                 );
+
+                // Syn commits to ns-a. The listener rebuilds the transcript with ns-b.
                 assert!(matches!(l_res, Err(Error::InvalidHandshakeSignature)));
                 assert!(d_res.is_err());
             }
@@ -1145,6 +1176,8 @@ mod tests {
                 let listener = WotsC::<_, WotsCBlake3W16>::new(l_key.clone(), cfg);
                 let d_ctx = ctx.child("d4");
                 let l_ctx = ctx.child("l4");
+
+                // Delay receipt of Syn for twice the allowed skew.
                 let (d_res, l_res) = join!(
                     dialer.dial(
                         d_ctx,
@@ -1164,6 +1197,8 @@ mod tests {
                             .await
                     },
                 );
+
+                // The offer is already stale when the listener reads it.
                 assert!(matches!(l_res, Err(Error::InvalidTimestamp)));
                 assert!(d_res.is_err());
             }
@@ -1174,16 +1209,16 @@ mod tests {
     fn enforces_max_message_size_and_send_many() {
         let runner = deterministic::Runner::seeded(23);
         runner.start(|mut ctx| async move {
+            // Connect the peers with the same 64-byte message limit.
             ctx.sleep(Duration::from_secs(5_000)).await;
             let d_key = ed25519::PrivateKey::random(&mut ctx);
             let l_key = ed25519::PrivateKey::random(&mut ctx);
-
             let (d_sink, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
-
             let dialer = WotsC::<_, WotsCBlake3W16>::new(d_key, Config::default());
             let listener = WotsC::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
 
+            // Both sides must authenticate the limit before sending any records.
             let (d_res, l_res) = join!(
                 dialer.dial(
                     ctx.child("d"),
@@ -1214,6 +1249,7 @@ mod tests {
                 Err(Error::SendTooLarge(65))
             ));
 
+            // The receiver still expects the first record key after the local rejection.
             let exact = vec![0xBBu8; 64];
             d_tx.send(exact.clone()).await.unwrap();
             assert_eq!(
@@ -1234,7 +1270,7 @@ mod tests {
             // An oversized first item must fail before the iterator's size hint can cause a large
             // allocation.
             assert!(matches!(
-                d_tx.send_many(std::iter::repeat_n([0xAAu8; 65].as_slice(), usize::MAX))
+                d_tx.send_many(iter::repeat_n([0xAAu8; 65].as_slice(), usize::MAX))
                     .await,
                 Err(Error::SendTooLarge(65))
             ));
@@ -1249,19 +1285,22 @@ mod tests {
                     .await,
                 Err(Error::SendTooLarge(80))
             ));
+
+            // If the sender wrote the first entry, it would arrive before this message.
             d_tx.send(b"still-usable".as_slice()).await.unwrap();
             assert_eq!(
                 l_rx.recv().await.unwrap().coalesce().as_ref(),
                 b"still-usable"
             );
 
-            // After a failed write, the sender rejects even oversized messages as closed. An empty
-            // batch remains a no-op.
+            // Drop the receiver so the write fails after the sender signs the record.
             drop(l_rx);
             assert!(matches!(
                 d_tx.send(b"after-close".as_slice()).await,
                 Err(Error::SendFailed(_))
             ));
+
+            // A closed sender reports StreamClosed before checking the message length.
             assert!(matches!(
                 d_tx.send(vec![0xFFu8; 65]).await,
                 Err(Error::StreamClosed)
@@ -1270,10 +1309,11 @@ mod tests {
                 d_tx.send_many([vec![0xFFu8; 65]]).await,
                 Err(Error::StreamClosed)
             ));
-            assert!(d_tx.send_many(std::iter::empty::<&[u8]>()).await.is_ok());
 
-            // The receiver reports the encoded body length, including the message prefix, and
-            // closes.
+            // An empty batch needs no signing key, even after the sender closes.
+            assert!(d_tx.send_many(iter::empty::<&[u8]>()).await.is_ok());
+
+            // Open a fresh connection to test a size error on the receiving side.
             let (d_sink2, l_stream2) = mocks::Channel::init();
             let (l_sink2, d_stream2) = mocks::Channel::init();
             let dialer2 = WotsC::<_, WotsCBlake3W16>::new(
@@ -1282,6 +1322,8 @@ mod tests {
             );
             let l_key2 = ed25519::PrivateKey::random(&mut ctx);
             let listener2 = WotsC::<_, WotsCBlake3W16>::new(l_key2.clone(), Config::default());
+
+            // The 65-byte message fits the dialer's limit of 128 bytes. The listener allows 64.
             let (d_res2, l_res2) = join!(
                 dialer2.dial(
                     ctx.child("d2"),
@@ -1304,6 +1346,9 @@ mod tests {
             );
             let ((), mut d_tx2, _) = d_res2.unwrap();
             let (_, (), (), _, mut l_rx2) = l_res2.unwrap();
+
+            // Report the body length once, then reject further reads with StreamClosed.
+            //   1-byte length prefix + 65-byte payload = 66 bytes
             d_tx2.send(vec![0xEEu8; 65]).await.unwrap();
             assert!(matches!(l_rx2.recv().await, Err(Error::RecvTooLarge(66))));
             assert!(matches!(l_rx2.recv().await, Err(Error::StreamClosed)));
@@ -1318,6 +1363,8 @@ mod tests {
             );
             let l_key3 = ed25519::PrivateKey::random(&mut ctx);
             let listener3 = WotsC::<_, WotsCBlake3W16>::new(l_key3.clone(), Config::default());
+
+            // Forward Syn and Ack unchanged. SynAck travels directly to the dialer.
             let fwd3 = ctx.child("fwd3").spawn(move |_| async move {
                 let syn = intercept_rx3
                     .recv(Syn::<ed25519::PublicKey, WotsCBlake3W16>::SIZE)
@@ -1329,10 +1376,14 @@ mod tests {
                     .await
                     .unwrap();
                 raw_tx3.send(ack).await.unwrap();
+
+                // Inject a complete frame whose eight bytes cannot hold the signature.
                 send_frame(&mut raw_tx3, vec![0x01u8; 8], 1024)
                     .await
                     .unwrap();
             });
+
+            // Establish a valid session so the short frame reaches the record decoder.
             let (d_res3, l_res3) = join!(
                 dialer3.dial(
                     ctx.child("d3"),
@@ -1356,6 +1407,8 @@ mod tests {
             let ((), _d_tx3, _) = d_res3.unwrap();
             let (_, (), (), _, mut l_rx3) = l_res3.unwrap();
             fwd3.await.unwrap();
+
+            // Report the malformed record once, then refuse further reads.
             assert!(matches!(l_rx3.recv().await, Err(Error::MalformedRecord)));
             assert!(matches!(l_rx3.recv().await, Err(Error::StreamClosed)));
         });
@@ -1365,14 +1418,15 @@ mod tests {
     fn tamper_fails_authentication_and_poisons_receiver() {
         let runner = deterministic::Runner::seeded(31);
         runner.start(|mut ctx| async move {
+            // Use fresh identities on either side of the intercepted connection.
             ctx.sleep(Duration::from_secs(5_000)).await;
             let d_key = ed25519::PrivateKey::random(&mut ctx);
             let l_key = ed25519::PrivateKey::random(&mut ctx);
 
+            // Intercept only traffic from the dialer to the listener.
             let (mut raw_tx, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
             let (d_sink, mut intercept_rx) = mocks::Channel::init();
-
             let dialer = WotsC::<_, WotsCBlake3W16>::new(d_key, Config::default());
             let listener = WotsC::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
 
@@ -1397,6 +1451,7 @@ mod tests {
                 send_frame(&mut raw_tx, tampered, 1024).await.unwrap();
             });
 
+            // Complete the handshake through the interceptor before sending the first record.
             let (d_res, l_res) = join!(
                 dialer.dial(
                     ctx.child("d"),
@@ -1420,10 +1475,11 @@ mod tests {
             let ((), mut d_tx, _d_rx) = d_res.unwrap();
             let (_pk, (), (), _l_tx, mut l_rx) = l_res.unwrap();
 
-            // The first receive detects tampering. The next one must observe a closed stream.
+            // Wait for the interceptor to forward the altered record.
             d_tx.send(b"tamper-me".as_slice()).await.unwrap();
             mitm.await.unwrap();
 
+            // The first receive detects tampering. The next one must observe a closed stream.
             assert!(matches!(
                 l_rx.recv().await,
                 Err(Error::AuthenticationFailed)
@@ -1448,6 +1504,8 @@ mod tests {
                 now - 60,
                 Duration::from_millis(60)
             ));
+
+            // One millisecond outside either end of the window must fail.
             assert!(!timestamp_within_bound(
                 now,
                 now + 61,
@@ -1467,15 +1525,16 @@ mod tests {
         for (dial_limit, listen_limit) in [(128u32, 64u32), (64u32, 128u32)] {
             let runner = deterministic::Runner::seeded(103);
             runner.start(move |mut ctx| async move {
+                // Start a fresh session for each assignment of the two limits.
                 ctx.sleep(Duration::from_secs(5_000)).await;
                 let (d_sink, l_stream) = mocks::Channel::init();
                 let (l_sink, d_stream) = mocks::Channel::init();
-
                 let d_key = ed25519::PrivateKey::random(&mut ctx);
                 let l_key = ed25519::PrivateKey::random(&mut ctx);
                 let dialer = WotsC::<_, WotsCBlake3W16>::new(d_key, Config::default());
                 let listener = WotsC::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
 
+                // Each peer advertises its own receive limit in the handshake.
                 let (d_res, l_res) = join!(
                     dialer.dial(
                         ctx.child("d"),
@@ -1502,12 +1561,15 @@ mod tests {
                 // Each message fits both limits, but packing the pair would exceed the smaller one.
                 let m1 = vec![0xAAu8; 40];
                 let m2 = vec![0xBBu8; 40];
+
+                // The two length prefixes bring the pair to 82 bytes. Only 65 fit per record.
                 d_tx.send_many([IoBuf::from(m1.clone()), IoBuf::from(m2.clone())])
                     .await
                     .unwrap();
                 assert_eq!(l_rx.recv().await.unwrap().coalesce(), m1.as_slice());
                 assert_eq!(l_rx.recv().await.unwrap().coalesce(), m2.as_slice());
 
+                // Reverse the order to check the return path independently.
                 l_tx.send_many([IoBuf::from(m2.clone()), IoBuf::from(m1.clone())])
                     .await
                     .unwrap();
@@ -1519,11 +1581,7 @@ mod tests {
 
     #[test]
     fn cross_profile_syn_rejected_before_synack() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-
+        // Count every write so even a partial response is observable after rejection.
         struct CountingSink {
             inner: mocks::Sink,
             writes: Arc<AtomicUsize>,
@@ -1536,6 +1594,7 @@ mod tests {
             }
         }
 
+        // Observe the listener output without changing how the dialer receives it.
         let runner = deterministic::Runner::seeded(137);
         runner.start(|mut ctx| async move {
             ctx.sleep(Duration::from_secs(5_000)).await;
@@ -1543,6 +1602,8 @@ mod tests {
             let l_key = ed25519::PrivateKey::random(&mut ctx);
             let (d_sink, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
+
+            // Retain the counter so a failed handshake cannot hide an attempted write.
             let listener_writes = Arc::new(AtomicUsize::new(0));
             let counted_l_sink = CountingSink {
                 inner: l_sink,
@@ -1553,6 +1614,7 @@ mod tests {
             let dialer = WotsC::<_, WotsCBlake3W256Balanced>::new(d_key, Config::default());
             let listener = WotsC::<_, WotsCBlake3W256>::new(l_key.clone(), Config::default());
 
+            // Admit the dialer so the listener reaches signature verification.
             let (d_res, l_res) = join!(
                 dialer.dial(
                     ctx.child("d"),
@@ -1583,15 +1645,16 @@ mod tests {
 
     #[test]
     fn dropped_pending_recv_poisons_receiver() {
-        use futures::FutureExt as _;
         let runner = deterministic::Runner::seeded(149);
         runner.start(|mut ctx| async move {
+            // Keep the sender alive so an empty channel leaves the receive pending.
             ctx.sleep(Duration::from_secs(5_000)).await;
             let d_key = ed25519::PrivateKey::random(&mut ctx);
             let l_key = ed25519::PrivateKey::random(&mut ctx);
             let (d_sink, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
 
+            // Complete both sides of the handshake before polling the receiver.
             let dialer: WotsC<_> = WotsC::new(d_key, Config::default());
             let listener: WotsC<_> = WotsC::new(l_key.clone(), Config::default());
             let (d_res, l_res) = join!(
@@ -1617,10 +1680,10 @@ mod tests {
             let ((), mut d_tx, _d_rx) = d_res.unwrap();
             let (_pk, (), (), _l_tx, mut l_rx) = l_res.unwrap();
 
-            // Poll recv once while no data is queued, then drop the pending future.
+            // Poll once with no data queued. Dropping the pending read also drops its verifier.
             assert!(l_rx.recv().now_or_never().is_none());
 
-            // Receiver is permanently poisoned even if the peer later sends a valid frame.
+            // A later valid frame cannot reopen the receiver.
             d_tx.send(b"too-late".as_slice()).await.unwrap();
             assert!(matches!(l_rx.recv().await, Err(Error::StreamClosed)));
         });
@@ -1645,10 +1708,12 @@ mod tests {
             let header = IoBuf::from(vec![1, 2, 3]);
             let payload = IoBuf::from(vec![4; 1024]);
             let message = IoBufs::from([header.clone(), payload.clone()]);
+
+            // Match the original slices by address and length to catch copies of either chunk.
             let shares_message = |wire: &IoBufs| {
                 [&header, &payload].into_iter().all(|chunk| {
                     (0..wire.chunk_count())
-                        .any(|i| std::ptr::eq(wire.chunk_at(i).unwrap(), chunk.as_ref()))
+                        .any(|i| ptr::eq(wire.chunk_at(i).unwrap(), chunk.as_ref()))
                 })
             };
 
@@ -1667,6 +1732,8 @@ mod tests {
                 // The same payload can travel alone or between two other entries.
                 tx.send(message.clone()).await.unwrap();
                 assert!(shares_message(&tx.sink.last));
+
+                // Packing an empty entry and a fragmented tail must preserve both slices.
                 let tail = IoBufs::from([1, 2, 3, 4].map(|byte| IoBuf::from(vec![byte])));
                 tx.send_many([IoBufs::default(), message.clone(), tail])
                     .await
@@ -1687,16 +1754,20 @@ mod tests {
     fn send_many_packs_into_single_signed_frame_and_splits_at_limit() {
         let runner = deterministic::Runner::seeded(163);
         runner.start(|mut ctx| async move {
+            // Use separate channels so the listener's replies bypass the dialer's tap.
             ctx.sleep(Duration::from_secs(5_000)).await;
             let d_key = ed25519::PrivateKey::random(&mut ctx);
             let l_key = ed25519::PrivateKey::random(&mut ctx);
             let (d_sink, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
+
+            // Each send_many call writes every signed frame to the sink in one batch.
             let d_tap = FrameTap {
                 inner: d_sink,
                 last: IoBufs::default(),
             };
 
+            // Set a 64-byte limit on both peers to exercise the packing boundary.
             let dialer = WotsC::<_, WotsCBlake3W16>::new(d_key, Config::default());
             let listener = WotsC::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
             let (d_res, l_res) = join!(
@@ -1726,10 +1797,14 @@ mod tests {
             // their prefixes occupy 64 bytes.
             let packed = vec![vec![1u8; 15], vec![2u8; 15], vec![3u8; 15], vec![4u8; 15]];
             d_tx.send_many(packed.clone()).await.unwrap();
+
+            // All four entries share one outer length prefix and one signature.
             let sent = d_tx.sink.last.len();
             let sig_len = ChainedSignature::<WotsCBlake3W16>::SIZE;
             let expected_one_frame = UInt((sig_len + 64) as u32).encode_size() + sig_len + 64;
             assert_eq!(sent, expected_one_frame);
+
+            // The receiver must still return one message per call.
             for expected in &packed {
                 assert_eq!(
                     l_rx.recv().await.unwrap().coalesce().as_ref(),
@@ -1746,10 +1821,15 @@ mod tests {
                 vec![50u8; 15],
             ];
             d_tx.send_many(split_batch.clone()).await.unwrap();
+
+            // The second batch needs two frames, each with its own length and signature.
+            //   [length | signature | 4 entries] [length | signature | 1 entry]
             let sent_split = d_tx.sink.last.len();
             let expected_two_frames = (UInt((sig_len + 64) as u32).encode_size() + sig_len + 64)
                 + (UInt((sig_len + 16) as u32).encode_size() + sig_len + 16);
             assert_eq!(sent_split, expected_two_frames);
+
+            // Crossing the frame boundary must preserve message order.
             for expected in &split_batch {
                 assert_eq!(
                     l_rx.recv().await.unwrap().coalesce().as_ref(),
@@ -1761,6 +1841,7 @@ mod tests {
 
     #[test]
     fn rejects_empty_truncated_and_malformed_record_bodies() {
+        // Cover missing entries, malformed lengths, and truncation after a valid entry.
         let cases: &[&[u8]] = &[
             b"",                             // empty body (0 messages)
             &[0x80],                         // incomplete varint
@@ -1773,6 +1854,7 @@ mod tests {
         for (idx, bad_body) in cases.iter().enumerate() {
             let runner = deterministic::Runner::seeded(170 + idx as u64);
             runner.start(move |ctx| async move {
+                // Give each malformed body a fresh receiver because the first error closes it.
                 ctx.sleep(Duration::from_secs(5_000)).await;
                 let (mut raw_tx, l_stream) = mocks::Channel::init();
                 let mut signer =
@@ -1781,6 +1863,7 @@ mod tests {
                     ChainVerifier::<WotsCBlake3W16>::new(signer.label(), signer.public_key());
                 let mut rx = Receiver::new(l_stream, verifier, NS.to_vec(), 64);
 
+                // Sign the raw bytes so the receiver reaches the record parser.
                 let sig = signer.sign(NS, bad_body).unwrap();
                 let mut frame = IoBufMut::with_capacity(
                     ChainedSignature::<WotsCBlake3W16>::SIZE + bad_body.len(),
@@ -1789,6 +1872,7 @@ mod tests {
                 frame.put_slice(bad_body);
                 send_frame(&mut raw_tx, frame.freeze(), 1024).await.unwrap();
 
+                // Reject the entire record and prevent any prefix from being delivered later.
                 assert!(matches!(rx.recv().await, Err(Error::MalformedRecord)));
                 assert!(matches!(rx.recv().await, Err(Error::StreamClosed)));
             });
@@ -1799,6 +1883,7 @@ mod tests {
     fn slow_bouncer_does_not_reject_fresh_syn() {
         let runner = deterministic::Runner::seeded(191);
         runner.start(|mut ctx| async move {
+            // Start the peers on the same clock so only admission introduces a delay.
             ctx.sleep(Duration::from_secs(5_000)).await;
             let d_key = ed25519::PrivateKey::random(&mut ctx);
             let l_key = ed25519::PrivateKey::random(&mut ctx);
@@ -1812,6 +1897,8 @@ mod tests {
             let dialer = WotsC::<_, WotsCBlake3W16>::new(d_key, cfg.clone());
             let listener = WotsC::<_, WotsCBlake3W16>::new(l_key.clone(), cfg);
             let bouncer_ctx = ctx.child("bouncer");
+
+            // Syn arrives on time. Only the bouncer waits past the freshness window.
             let (d_res, l_res) = join!(
                 dialer.dial(
                     ctx.child("d"),
@@ -1838,7 +1925,7 @@ mod tests {
             let ((), mut d_tx, _d_rx) = d_res.unwrap();
             let (_pk, (), (), _l_tx, mut l_rx) = l_res.unwrap();
 
-            // The original arrival time keeps the handshake valid.
+            // The listener uses the saved arrival time, so the peers can still exchange data.
             d_tx.send(b"after-slow-bouncer".as_slice()).await.unwrap();
             assert_eq!(
                 l_rx.recv().await.unwrap().coalesce().as_ref(),
@@ -1851,12 +1938,14 @@ mod tests {
     fn draining_batch_with_trailing_empty_message_releases_backing_buffer() {
         let runner = deterministic::Runner::seeded(211);
         runner.start(|mut ctx| async move {
+            // Use a fresh connection to isolate the backing buffer of a single record.
             ctx.sleep(Duration::from_secs(5_000)).await;
             let d_key = ed25519::PrivateKey::random(&mut ctx);
             let l_key = ed25519::PrivateKey::random(&mut ctx);
             let (d_sink, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
 
+            // Allow enough room for both messages to share one signed record.
             let dialer = WotsC::<_, WotsCBlake3W16>::new(d_key, Config::default());
             let listener = WotsC::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
             let (d_res, l_res) = join!(
@@ -1886,16 +1975,18 @@ mod tests {
             d_tx.send_many([b"payload".as_slice(), b"".as_slice()])
                 .await
                 .unwrap();
+
+            // Drain the empty entry while retaining a view of the first payload.
             let first = l_rx.recv().await.unwrap().coalesce();
             let second = l_rx.recv().await.unwrap().coalesce();
             assert_eq!(first.as_ref(), b"payload");
             assert!(second.is_empty());
             drop(second);
 
-            // The first payload still holds the record. The drained buffer must release its
-            // reference even when the last entry is empty.
+            // The drained buffer must release the record even when the last entry is empty.
+            // A slice still sharing the first payload's allocation could not become mutable.
             assert!(l_rx.pending.is_empty());
-            assert!(std::mem::take(&mut l_rx.pending).try_into_mut().is_ok());
+            assert!(mem::take(&mut l_rx.pending).try_into_mut().is_ok());
         });
     }
 }

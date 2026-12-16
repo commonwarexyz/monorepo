@@ -281,7 +281,10 @@ mod tests {
         super::{common::AES_SBOX, test_utils::words},
         EmulatedX86V4C,
     };
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    use crate::native::NativeX86V4C;
     use crate::{Simd, X86V4C};
+    use core::array;
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
         vec::Vec,
@@ -752,6 +755,8 @@ mod tests {
             0x39, 0x25, 0x84, 0x1d, 0x02, 0xdc, 0x09, 0xfb, 0xdc, 0x11, 0x85, 0x97, 0x19, 0x6a,
             0x0b, 0x32,
         ];
+
+        // Expand the round keys independently of the instructions under test.
         let rcon = [0x01u8, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
         let mut rks = [[0u8; 16]; 11];
         rks[0] = key;
@@ -767,7 +772,9 @@ mod tests {
             }
             rks[r + 1] = next;
         }
-        let splat16 = |b: [u8; 16]| -> [u8; 64] { core::array::from_fn(|i| b[i % 16]) };
+
+        // All four lanes must reproduce the same ciphertext.
+        let splat16 = |b: [u8; 16]| -> [u8; 64] { array::from_fn(|i| b[i % 16]) };
         let mut st = simd.u8_xor(simd.u8_load(&splat16(pt)), simd.u8_load(&splat16(rks[0])));
         for rk in &rks[1..10] {
             st = simd.aes_enc_round(st, simd.u8_load(&splat16(*rk)));
@@ -777,13 +784,14 @@ mod tests {
         simd.u8_store(st, &mut out);
         assert_eq!(out, splat16(expected_ct));
 
+        // Broadcasting a round key must preserve word order in every lane.
         let quad = [0x1122_3344u32, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00];
         let mut bcast_out = [0u32; 16];
         simd.u32_store(
             simd.u32_broadcast_u32x4(simd.u32x4_load(&quad)),
             &mut bcast_out,
         );
-        assert_eq!(bcast_out, core::array::from_fn(|i| quad[i % 4]));
+        assert_eq!(bcast_out, array::from_fn(|i| quad[i % 4]));
     }
 
     #[test]
@@ -794,7 +802,7 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     #[test]
     fn native_aes_contracts() {
-        if let Some(simd) = crate::native::NativeX86V4C::new() {
+        if let Some(simd) = NativeX86V4C::new() {
             aes_rounds(simd);
         }
     }

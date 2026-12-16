@@ -9,9 +9,10 @@ use super::{
     sha2_simd, shake_simd,
 };
 use commonware_cryptography_keccak::shake256;
+use commonware_cryptography_sha256 as sha256;
 use core::fmt::Debug;
-use sha2::{Digest as _, Sha256, Sha512};
-use zeroize::Zeroize as _;
+use sha2::{Digest as _, Sha512};
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// Internal SLH-DSA tweakable hash suite.
 pub trait HashSuite: Copy + Debug + Ord + Send + Sync + 'static {
@@ -100,32 +101,36 @@ pub struct Sha2;
 /// Precomputed SHA-2 midstates after absorbing `PK.seed || 0^{block - n}`.
 #[derive(Clone)]
 pub struct Sha2Context {
-    sha256: Sha256,
+    sha256: sha256::Hasher,
     sha256_mid: [u32; 8],
     sha512: Option<Sha512>,
 }
 
 fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    // The PRF key is at most 32 bytes, so it always fits in one block.
     let mut ipad = [0x36u8; 64];
     let mut opad = [0x5cu8; 64];
     for (i, &b) in key.iter().enumerate() {
         ipad[i] ^= b;
         opad[i] ^= b;
     }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
+
+    // Hash the inner pad and message before erasing the keyed state.
+    let mut inner = Zeroizing::new(sha256::Hasher::new());
+    inner.update(&ipad);
     ipad.zeroize();
     for p in parts {
         inner.update(p);
     }
-    let mut inner_hash: [u8; 32] = inner.finalize().into();
+    let mut inner_hash = inner.finalize();
 
-    let mut outer = Sha256::new();
-    outer.update(opad);
+    // Bind the inner digest to the outer pad.
+    let mut outer = Zeroizing::new(sha256::Hasher::new());
+    outer.update(&opad);
     opad.zeroize();
-    outer.update(inner_hash);
+    outer.update(&inner_hash);
     inner_hash.zeroize();
-    outer.finalize().into()
+    outer.finalize()
 }
 
 fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
@@ -153,10 +158,7 @@ fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
 
 fn mgf1_sha256(seed: &[u8], out: &mut [u8]) {
     for (counter, chunk) in out.chunks_mut(32).enumerate() {
-        let mut h = Sha256::new();
-        h.update(seed);
-        h.update((counter as u32).to_be_bytes());
-        let digest = h.finalize();
+        let digest = sha256::hash_parts(&[seed, &(counter as u32).to_be_bytes()]);
         chunk.copy_from_slice(&digest[..chunk.len()]);
     }
 }
@@ -177,8 +179,8 @@ impl HashSuite for Sha2 {
     fn context(pk_seed: &[u8], n: usize) -> Self::Context {
         let mut block64 = [0u8; 64];
         block64[..n].copy_from_slice(&pk_seed[..n]);
-        let mut sha256 = Sha256::new();
-        sha256.update(block64);
+        let mut sha256 = sha256::Hasher::new();
+        sha256.update(&block64);
 
         let sha512 = if n > 16 {
             let mut block128 = [0u8; 128];
@@ -226,13 +228,7 @@ impl HashSuite for Sha2 {
     ) {
         // Use the same digest size for the message hash and the MGF1 expansion.
         if n == 16 {
-            let mut h = Sha256::new();
-            h.update(&r[..n]);
-            h.update(&pk_seed[..n]);
-            h.update(&pk_root[..n]);
-            h.update(prefix);
-            h.update(msg);
-            let digest = h.finalize();
+            let digest = sha256::hash_parts(&[&r[..n], &pk_seed[..n], &pk_root[..n], prefix, msg]);
             let mut seed = [0u8; 16 + 16 + 32];
             seed[..16].copy_from_slice(&r[..16]);
             seed[16..32].copy_from_slice(&pk_seed[..16]);
@@ -258,7 +254,7 @@ impl HashSuite for Sha2 {
     fn f(ctx: &Self::Context, adrs: &Adrs, m1: &[u8], n: usize, out: &mut [u8]) {
         let mut h = ctx.sha256.clone();
         let c: [u8; ADRS_COMPRESSED_LEN] = adrs.compressed();
-        h.update(c);
+        h.update(&c);
         h.update(&m1[..n]);
         let digest = h.finalize();
         out[..n].copy_from_slice(&digest[..n]);
@@ -276,7 +272,7 @@ impl HashSuite for Sha2 {
             out[..n].copy_from_slice(&digest[..n]);
         } else {
             let mut h = ctx.sha256.clone();
-            h.update(c);
+            h.update(&c);
             h.update(&m1[..n]);
             h.update(&m2[..n]);
             let digest = h.finalize();
@@ -295,7 +291,7 @@ impl HashSuite for Sha2 {
             out[..n].copy_from_slice(&digest[..n]);
         } else {
             let mut h = ctx.sha256.clone();
-            h.update(c);
+            h.update(&c);
             h.update(m);
             let digest = h.finalize();
             out[..n].copy_from_slice(&digest[..n]);

@@ -869,6 +869,7 @@ pub mod fuzz {
         /// too rarely for the other checks to meet them.
         #[test]
         fn reject_uniform_at_q() {
+            // Repeat the boundary cases in one block, with and without the unused high bit.
             let candidates = [Q - 1, Q, (Q - 1) | 1 << 23, Q | 1 << 23, 0xff_ffff, 0, 1];
             let mut block = [0; SHAKE128];
             for (bytes, candidate) in block

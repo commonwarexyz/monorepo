@@ -926,12 +926,15 @@ mod tests {
     /// Signed reduction must agree with the scalar result for short and long inputs.
     #[test]
     fn mod_small_signed_matches_scalar_across_profiles() {
+        // Vary limb count and stride independently, including zero limbs and partial vectors.
         let mut seed = 1000u64;
         for dlen in [0usize, 1, 2, 3, 7, 14, 27, 53, 104, 155, 308] {
             for n in [1usize, 2, 3, 4, 8, 16, 17, 32, 64] {
                 if dlen * n > CAP {
                     continue;
                 }
+
+                // Mix zero and all-one limbs into the signed inputs.
                 seed += 1;
                 let mut src = [0u32; CAP];
                 let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -945,6 +948,8 @@ mod tests {
                         _ => (state as u32) & W31,
                     };
                 }
+
+                // Reduce the same interleaved integers on every profile.
                 let prime = (seed as usize * 7) % 300;
                 let op = || ModSmallOp {
                     src,
@@ -954,6 +959,8 @@ mod tests {
                 };
                 check_consistent(op);
                 let got = dispatch(op());
+
+                // Compare one strided integer at a time with scalar reduction.
                 let pr = &PRIMES[prime];
                 let rx = mp_Rx31(dlen as u32, pr.p, pr.p0i, pr.R2);
                 for k in 0..n {
@@ -1001,6 +1008,7 @@ mod tests {
     /// Scaled subtraction must preserve signed carries at limb and vector boundaries.
     #[test]
     fn poly_sub_scaled_matches_scalar_across_profiles() {
+        // Include values around both the 31-bit limb boundary and the signed word limits.
         let mut state = 0x1234_5678_9ABC_DEF1u64;
         let mut next = move || {
             state ^= state << 13;
@@ -1017,6 +1025,8 @@ mod tests {
             0x3FFF_FFFF,
             0x4000_0000,
         ];
+
+        // Vary both polynomial lengths, including a source wider than the destination.
         for logn in 0..=4u32 {
             let n = 1usize << logn;
             for (flen_big, flen) in [
@@ -1032,6 +1042,8 @@ mod tests {
                 if flen_big * n > 1000 || flen * n > CAP {
                     continue;
                 }
+
+                // Shift within a limb, across whole limbs, and up to the top of the destination.
                 for sc in [
                     0u32,
                     1,
@@ -1042,6 +1054,7 @@ mod tests {
                     31 * 60,
                     31 * (flen_big as u32 - 1) + 29,
                 ] {
+                    // Mix signed multipliers and high bits that force carries between limbs.
                     let mut big_f = [0u32; CAP];
                     let mut f = [0u32; CAP];
                     let mut k = [0u32; 16];
@@ -1065,6 +1078,8 @@ mod tests {
                             _ => r as u32,
                         };
                     }
+
+                    // Run the same subtraction on each backend.
                     let op = || SubScaledOp {
                         logn,
                         big_f,
@@ -1076,6 +1091,8 @@ mod tests {
                     };
                     check_consistent(op);
                     let got = dispatch(op());
+
+                    // Compare every limb with scalar subtraction from the same initial value.
                     let mut want = big_f;
                     ref_poly_sub_scaled(
                         logn,
@@ -1098,6 +1115,7 @@ mod tests {
     /// Compare CRT reconstruction with the scalar result before and after signed normalization.
     #[test]
     fn rebuild_crt_matches_scalar_across_profiles() {
+        // Cover one and two residue sets with different limb counts and strides.
         let mut seed = 0;
         for xlen in [1usize, 2, 3, 5, 14, 27, 53, 104, 155, 207, 308] {
             for n in [1usize, 2, 3, 4, 5, 8, 16, 17, 32, 64] {
@@ -1105,6 +1123,8 @@ mod tests {
                     if n * xlen * num_sets > CAP {
                         continue;
                     }
+
+                    // Exercise both unsigned and centered reconstruction.
                     for normalize_signed in [false, true] {
                         seed += 1;
                         let xx = residues(xlen, n, num_sets, seed);
@@ -1117,6 +1137,8 @@ mod tests {
                         };
                         check_consistent(op);
                         let (got, got_tmp) = dispatch(op());
+
+                        // Compare both the reconstructed integers and the scratch buffer.
                         let mut want = xx;
                         let mut want_tmp = [0u32; 400];
                         zint_rebuild_CRT(

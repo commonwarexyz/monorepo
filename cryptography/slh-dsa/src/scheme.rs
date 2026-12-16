@@ -741,10 +741,12 @@ mod tests {
     );
 
     fn check_codec<T: Encode + DecodeExt<()> + FixedSize + PartialEq + Debug>(value: &T) {
+        // The encoded value must occupy exactly the advertised width.
         let encoded = value.encode();
         assert_eq!(encoded.len(), T::SIZE);
         assert_eq!(&T::decode(encoded).unwrap(), value);
 
+        // Check the distinct errors for one byte missing and one byte left over.
         assert!(matches!(
             T::decode(vec![0u8; T::SIZE - 1]),
             Err(CodecError::EndOfBuffer)
@@ -788,6 +790,7 @@ mod tests {
             let expected_pk = from_hex(parts[3]).unwrap();
             let expected_sk = from_hex(parts[4]).unwrap();
 
+            // Rebuild the key from just the seeds so the decoder must derive the public root.
             let mut seed = Vec::with_capacity(3 * n);
             seed.extend_from_slice(&sk_seed);
             seed.extend_from_slice(&sk_prf);
@@ -809,6 +812,7 @@ mod tests {
             let message = from_hex(parts[4]).unwrap();
             let expected_sig = from_hex(parts[5]).unwrap();
 
+            // Check the public half of the expanded key before using its components to sign.
             let sk_seed = &sk[..n];
             let sk_prf = &sk[n..2 * n];
             let pk_seed = &sk[2 * n..3 * n];
@@ -921,12 +925,15 @@ mod tests {
         )]
         _variant: PhantomData<V>,
     ) {
+        // Start from a valid signature and alter its bytes only in the signature case.
         let mut signature = PrivateKey::<V>::random(TestRng::new(0)).sign(NAMESPACE, MESSAGE);
         if flip {
             let mut raw = signature.to_vec();
             raw[Signature::<V>::SIZE / 2] ^= 1;
             signature = Signature::decode(raw).unwrap();
         }
+
+        // Verify with the identity and message framing selected by the case.
         let public_key = PrivateKey::<V>::random(TestRng::new(verifier)).public_key();
         assert!(!public_key.verify(namespace, message, &signature));
     }
@@ -937,6 +944,7 @@ mod tests {
     #[case::shake_128f(PhantomData::<SlhDsaShake128f>)]
     #[case::blake3_128f(PhantomData::<SlhDsaBlake3_128f>)]
     fn deterministic<V: Variant>(#[case] _variant: PhantomData<V>) {
+        // Repeat one seed and vary the other to distinguish reproducibility from a fixed key.
         let key = PrivateKey::<V>::random(TestRng::new(1));
         let same = PrivateKey::<V>::random(TestRng::new(1));
         let other = PrivateKey::<V>::random(TestRng::new(2));
@@ -974,8 +982,10 @@ mod tests {
     /// Fixed arrays and byte slices must preserve the public key and signature encodings.
     #[test]
     fn fixed_array() {
+        // Use the 128s parameter set to pin the array widths at compile time.
         let key = PrivateKey::<SlhDsaBlake3_128s>::random(TestRng::new(0));
 
+        // The public key must round-trip through arrays and reject a short slice.
         let public_key = key.public_key();
         let raw: [u8; 32] = (&public_key).into();
         assert_eq!(raw[..], *public_key.as_ref());
@@ -987,6 +997,7 @@ mod tests {
         assert!(PublicKey::<SlhDsaBlake3_128s>::try_from(&raw[1..]).is_err());
         assert_eq!(<[u8; 32]>::from(public_key), raw);
 
+        // Signature conversions must preserve all 7856 bytes and reject a short slice.
         let signature = key.sign(NAMESPACE, MESSAGE);
         let raw: [u8; 7856] = (&signature).into();
         assert_eq!(raw[..], *signature.as_ref());
@@ -1002,10 +1013,12 @@ mod tests {
     /// Formatting must redact private keys and show the encoded bytes of public values.
     #[test]
     fn formatting() {
+        // Neither formatting mode may expose the signing seed.
         let key = PrivateKey::<SlhDsaBlake3_128f>::random(TestRng::new(0));
         assert_eq!(format!("{:?}", key), "PrivateKey(Secret([REDACTED]))");
         assert_eq!(format!("{}", key), "PrivateKey(Secret([REDACTED]))");
 
+        // Public values use the hexadecimal representation of their encoded bytes.
         let public_key = key.public_key();
         assert_eq!(format!("{:?}", public_key), hex(&public_key));
         assert_eq!(format!("{}", public_key), hex(&public_key));

@@ -329,6 +329,7 @@ mod tests {
         slh_dsa::{ADRS_LEN, MAX_N},
     };
     use commonware_invariants::minifuzz;
+    use core::array;
     use sha2::{Digest as _, Sha256};
 
     struct RunJobs {
@@ -367,6 +368,7 @@ mod tests {
     }
 
     fn reference(job: &RunJobs, j: usize) -> [u8; MAX_N] {
+        // Pad the public seed to one block before hashing the compressed address.
         let n = job.pk_seed.len();
         let mut pad = [0u8; 64];
         pad[..n].copy_from_slice(&job.pk_seed);
@@ -381,6 +383,8 @@ mod tests {
             out[..n].copy_from_slice(&h.finalize()[..n]);
             return out;
         }
+
+        // Start each chain at the hash index encoded in its address.
         out = job.vals[j];
         let start = u32::from_be_bytes(adrs.as_bytes()[28..32].try_into().unwrap());
         for s in 0..u32::from(job.steps[j]) {
@@ -409,12 +413,14 @@ mod tests {
     /// Every backend must agree with the SHA-256 reference on chains and pairs.
     #[test]
     fn sha256_jobs_match_reference_on_all_backends() {
+        // SHA-256 handles every chain width but hashes pairs only for 16-byte nodes.
         for n in [16usize, 24, 32] {
             for pairs in [false, true] {
                 if pairs && n != 16 {
                     continue;
                 }
                 for count in [1usize, 3, 17, 40] {
+                    // Set high address bits so compression and byte order both affect the digest.
                     let adrs = (0..count)
                         .map(|j| {
                             let mut a = Adrs::default();
@@ -429,9 +435,11 @@ mod tests {
                     let steps = (0..count)
                         .map(|j| if pairs { 1 } else { ((j * 7) % 16) as u8 })
                         .collect();
+
+                    // A parent takes two children, while a chain starts with one value.
                     let inputs = if pairs { 2 * count } else { count };
                     let vals = (0..inputs)
-                        .map(|j| core::array::from_fn(|b| (j * 29 + b * 7 + n) as u8))
+                        .map(|j| array::from_fn(|b| (j * 29 + b * 7 + n) as u8))
                         .collect();
                     check_jobs(&RunJobs {
                         pk_seed: (0..n).map(|b| (b * 5 + 2) as u8).collect(),
@@ -452,11 +460,14 @@ mod tests {
             .with_seed(0)
             .with_search_limit(64)
             .test(|u| {
+                // Choose a supported job layout and a shared public seed.
                 let n = *u.choose(&[16usize, 24, 32])?;
                 let pairs = n == 16 && u.arbitrary::<bool>()?;
                 let count = u.int_in_range(1usize..=40)?;
                 let mut pk_seed = vec![0u8; n];
                 u.fill_buffer(&mut pk_seed)?;
+
+                // Vary each starting address and chain length independently.
                 let mut adrs = Vec::with_capacity(count);
                 let mut steps = Vec::with_capacity(count);
                 for _ in 0..count {
@@ -472,6 +483,8 @@ mod tests {
                     adrs.push(a);
                     steps.push(if pairs { 1 } else { u.int_in_range(0u8..=15)? });
                 }
+
+                // Provide two nodes per parent and one starting value per chain.
                 let inputs = if pairs { 2 * count } else { count };
                 let mut vals = vec![[0u8; MAX_N]; inputs];
                 for v in &mut vals {

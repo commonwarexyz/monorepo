@@ -1454,13 +1454,16 @@ mod tests {
     use super::*;
     use crate::{Aes128, Aes192, Aes256};
     use commonware_simd::{check_consistent, test_dispatch};
+    use core::array;
+    use std::panic;
 
     /// All three AES key sizes must reproduce the FIPS 197 Appendix C ciphertexts.
     #[test]
     fn fips_197_appendix_c_vectors() {
-        let pt: [u8; 16] = core::array::from_fn(|i| (i as u8) * 0x11);
+        // All three Appendix C vectors use the same plaintext and increasing key bytes.
+        let pt: [u8; 16] = array::from_fn(|i| (i as u8) * 0x11);
 
-        let k128: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let k128: [u8; 16] = array::from_fn(|i| i as u8);
         assert_eq!(
             Aes128::new(&k128).encrypt_block(&pt),
             [
@@ -1469,7 +1472,7 @@ mod tests {
             ]
         );
 
-        let k192: [u8; 24] = core::array::from_fn(|i| i as u8);
+        let k192: [u8; 24] = array::from_fn(|i| i as u8);
         assert_eq!(
             Aes192::new(&k192).encrypt_block(&pt),
             [
@@ -1478,7 +1481,7 @@ mod tests {
             ]
         );
 
-        let k256: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let k256: [u8; 32] = array::from_fn(|i| i as u8);
         assert_eq!(
             Aes256::new(&k256).encrypt_block(&pt),
             [
@@ -1513,10 +1516,11 @@ mod tests {
     /// Compare round keys, intermediate states and ciphertext across backends.
     #[test]
     fn schedules_and_complete_traces_match_across_profiles() {
-        let block = core::array::from_fn(|i| (i as u8).wrapping_mul(29));
+        // Use distinct bytes so a permutation error is visible in the round trace.
+        let block = array::from_fn(|i| (i as u8).wrapping_mul(29));
         macro_rules! check {
             ($cipher:ty, $trace:literal) => {{
-                let key = core::array::from_fn(|i| (i as u8).wrapping_mul(17).wrapping_add(1));
+                let key = array::from_fn(|i| (i as u8).wrapping_mul(17).wrapping_add(1));
                 let op = Trace::<{ <$cipher>::KEY_SIZE }, { <$cipher>::ROUNDS + 1 }, $trace> {
                     key: &key,
                     block: &block,
@@ -1586,11 +1590,11 @@ mod tests {
     #[test]
     fn production_ecb_ctr_and_batches_consistent_across_profiles() {
         // Check complete 16-block groups, partial groups and empty input.
-        let key = core::array::from_fn(|i| (i as u8).wrapping_mul(17).wrapping_add(1));
+        let key = array::from_fn(|i| (i as u8).wrapping_mul(17).wrapping_add(1));
         let cipher = Aes128::new(&key);
         for n in [0usize, 1, 3, 4, 5, 8, 16, 17, 37] {
             let blocks: Vec<[u8; 16]> = (0..n)
-                .map(|b| core::array::from_fn(|i| ((b * 16 + i) as u8).wrapping_mul(13)))
+                .map(|b| array::from_fn(|i| ((b * 16 + i) as u8).wrapping_mul(13)))
                 .collect();
             let op = Ecb {
                 keys: cipher.round_keys(),
@@ -1615,8 +1619,7 @@ mod tests {
             base_tweak: 0xffff_fffe,
             tweak_step: 3,
         };
-        let keys: [u8; 35 * 9] =
-            core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
+        let keys: [u8; 35 * 9] = array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
 
         // Cover the two-block fast path, wide single-stream loop and partial groups.
         macro_rules! check_batch {
@@ -1676,6 +1679,7 @@ mod tests {
     /// Counter and buffer limits must be checked before writing any output.
     #[test]
     fn ctr_bounds_and_zero_stride_preflight() {
+        // A 32-bit counter addresses exactly 2^32 blocks of 16 bytes.
         assert!(ctr_len_valid(1u64 << 36));
         assert!(!ctr_len_valid((1u64 << 36) + 1));
 
@@ -1690,7 +1694,7 @@ mod tests {
 
         // Short key buffer panics before writing any byte to outs.
         let mut outs = [0xaau8; 32];
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let res = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             ctr_le32_tweaked_batch_128(&key, 16, ctr, &mut outs, 16, 2);
         }));
         assert!(res.is_err());
@@ -1699,7 +1703,7 @@ mod tests {
         // Short output buffer panics before writing any byte to outs.
         let keys2 = [0x42u8; 32];
         let mut short_out = [0xbbu8; 31];
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let res = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             ctr_le32_tweaked_batch_128(&keys2, 16, ctr, &mut short_out, 16, 2);
         }));
         assert!(res.is_err());

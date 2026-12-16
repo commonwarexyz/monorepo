@@ -877,6 +877,7 @@ impl GrindCtx {
 mod tests {
     use super::*;
     use commonware_simd::check_consistent;
+    use core::array;
 
     #[test]
     fn rejected_opening_preserves_counter_order() {
@@ -902,12 +903,15 @@ mod tests {
     /// A partially filled final group must produce the same active states on every backend.
     #[test]
     fn keccak_streams_consistent_across_profiles() {
-        let init: [[u64; STREAMS]; KECCAK_WORDS] = core::array::from_fn(|w| {
-            core::array::from_fn(|lane| {
+        // Distinguish every stream and word so a transposition changes the output.
+        let init: [[u64; STREAMS]; KECCAK_WORDS] = array::from_fn(|w| {
+            array::from_fn(|lane| {
                 ((w as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
                     ^ ((lane as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))
             })
         });
+
+        // Compare the entire state after permutation, including the final group of streams.
         check_consistent(|| {
             struct Wrap([[u64; STREAMS]; KECCAK_WORDS]);
             impl<S: Simd> Operation<S> for Wrap {

@@ -18,10 +18,6 @@ features disabled, it uses the target features enabled at compile time.
 - `hash_many` writes one digest per input in order. Equal-length neighbors can
   share a padding layout. The caller supplies the output slice.
 
-The `commonware_cryptography::sha256::native::Sha256` adapter implements
-`commonware_cryptography::Hasher`. Its `Strategy` can distribute independent
-messages across workers. The blocks of one message form a single chain.
-
 ## Backends
 
 | Profile | One stream or a pair | Equal-length batches |

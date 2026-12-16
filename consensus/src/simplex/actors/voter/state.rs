@@ -1969,7 +1969,7 @@ mod tests {
         simplex::{
             elector::{Config as _, Dynamic, RoundRobin, RoundRobinElector, Terms},
             mocks,
-            scheme::ed25519,
+            scheme::{ed25519, wots_c},
             types::{
                 Finalization, Finalize, Notarization, Notarize, Nullification, Nullify, Proposal,
             },
@@ -1982,11 +1982,14 @@ mod tests {
         ed25519::PublicKey,
         sha256::{Digest as Sha256Digest, Sha256},
     };
+    use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
     use commonware_macros::test_traced;
     use commonware_p2p::Recipients;
     use commonware_parallel::Sequential;
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
-    use commonware_utils::{NZDuration, NZU32, NonZeroDuration, futures::AbortablePool, non_empty};
+    use commonware_utils::{
+        NZDuration, NZU32, NonZeroDuration, TestRng, futures::AbortablePool, non_empty,
+    };
     use std::{marker::PhantomData, sync::Arc, time::Duration};
 
     fn round_robin<S: certificate::Scheme>(scheme: &S) -> RoundRobinElector<S> {
@@ -10275,12 +10278,9 @@ mod tests {
 
     #[test]
     fn post_restart_nullify_retry_reuses_replayed_signature_without_burning_slot() {
-        use crate::simplex::scheme::wots_c;
-        use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
-        use commonware_utils::TestRng;
-
         let runtime = deterministic::Runner::default();
         runtime.start(|context| async move {
+            // Give each validator a fresh signing tree.
             let namespace = b"ns".to_vec();
             let mut rng_before = TestRng::new(42);
             let Fixture {
@@ -10299,6 +10299,7 @@ mod tests {
                 ..
             } = wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(&mut rng_after, &namespace, 4);
 
+            // Keep the epoch and timeout schedule fixed across the restart.
             let make_cfg = |scheme: wots_c::Scheme<_, WotsCBlake3W16, Epoch2p4Roots2>| Config {
                 elector: round_robin(&scheme),
                 skip_budget: scheme.participants().len() as u64,
@@ -10310,6 +10311,7 @@ mod tests {
                 timeout_retry: Duration::from_secs(3),
             };
 
+            // Start validator 0 at genesis so the same view can be replayed.
             let mut before = State::<_, _, _, Sha256Digest>::new(
                 context.child("before"),
                 make_cfg(schemes_before[0].clone()),
@@ -10347,17 +10349,15 @@ mod tests {
 
     #[test]
     fn verifier_timeout_advances_to_retry_deadline() {
-        use crate::simplex::scheme::wots_c;
-        use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
-        use commonware_utils::TestRng;
-
         let runtime = deterministic::Runner::default();
         runtime.start(|context| async move {
+            // A verifier knows the committee roots but has no signing key.
             let namespace = b"ns".to_vec();
             let mut rng = TestRng::new(43);
             let Fixture { verifier, .. } =
                 wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(&mut rng, &namespace, 4);
 
+            // Give the leader timeout and retry interval distinct lengths.
             let mut state = State::<_, _, _, Sha256Digest>::new(
                 context.child("verifier"),
                 Config {
@@ -10373,10 +10373,12 @@ mod tests {
             );
             state.set_genesis(test_genesis());
 
+            // Use the leader deadline as the reference for the retry delay.
             let view = state.current_view();
             let (first_deadline, first_reason) = state.next_timeout();
             assert_eq!(first_reason, TimeoutReason::LeaderTimeout);
 
+            // At the deadline the verifier has no nullify vote to send.
             context.sleep(Duration::from_secs(1)).await;
             assert!(state.construct_nullify(view, first_reason).is_none());
 

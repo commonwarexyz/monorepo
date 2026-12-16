@@ -442,9 +442,14 @@ fn load_padded_slices<S: X86V4C>(
     r
 }
 
+#[inline(always)]
+pub(crate) fn xor_rotate<S: Simd, const N: u32>(simd: S, a: S::U32, b: S::U32) -> S::U32 {
+    simd.u32_rotate_right::<N>(simd.u32_xor(a, b))
+}
+
 /// Interleave four independent columns so an addition can overlap a rotation in another column.
 macro_rules! g4_vec {
-    ($simd:expr, $v:expr,
+    ($rotate:ident; $simd:expr, $v:expr,
      $a0:literal, $a1:literal, $a2:literal, $a3:literal,
      $b0:literal, $b1:literal, $b2:literal, $b3:literal,
      $c0:literal, $c1:literal, $c2:literal, $c3:literal,
@@ -456,42 +461,43 @@ macro_rules! g4_vec {
         $v[$a2] = $simd.u32_add($simd.u32_add($v[$a2], $v[$b2]), $mx2);
         $v[$a3] = $simd.u32_add($simd.u32_add($v[$a3], $v[$b3]), $mx3);
 
-        $v[$d0] = $simd.u32_rotate_right::<16>($simd.u32_xor($v[$d0], $v[$a0]));
-        $v[$d1] = $simd.u32_rotate_right::<16>($simd.u32_xor($v[$d1], $v[$a1]));
-        $v[$d2] = $simd.u32_rotate_right::<16>($simd.u32_xor($v[$d2], $v[$a2]));
-        $v[$d3] = $simd.u32_rotate_right::<16>($simd.u32_xor($v[$d3], $v[$a3]));
+        $v[$d0] = $rotate::<_, 16>($simd, $v[$d0], $v[$a0]);
+        $v[$d1] = $rotate::<_, 16>($simd, $v[$d1], $v[$a1]);
+        $v[$d2] = $rotate::<_, 16>($simd, $v[$d2], $v[$a2]);
+        $v[$d3] = $rotate::<_, 16>($simd, $v[$d3], $v[$a3]);
 
         $v[$c0] = $simd.u32_add($v[$c0], $v[$d0]);
         $v[$c1] = $simd.u32_add($v[$c1], $v[$d1]);
         $v[$c2] = $simd.u32_add($v[$c2], $v[$d2]);
         $v[$c3] = $simd.u32_add($v[$c3], $v[$d3]);
 
-        $v[$b0] = $simd.u32_rotate_right::<12>($simd.u32_xor($v[$b0], $v[$c0]));
-        $v[$b1] = $simd.u32_rotate_right::<12>($simd.u32_xor($v[$b1], $v[$c1]));
-        $v[$b2] = $simd.u32_rotate_right::<12>($simd.u32_xor($v[$b2], $v[$c2]));
-        $v[$b3] = $simd.u32_rotate_right::<12>($simd.u32_xor($v[$b3], $v[$c3]));
+        $v[$b0] = $rotate::<_, 12>($simd, $v[$b0], $v[$c0]);
+        $v[$b1] = $rotate::<_, 12>($simd, $v[$b1], $v[$c1]);
+        $v[$b2] = $rotate::<_, 12>($simd, $v[$b2], $v[$c2]);
+        $v[$b3] = $rotate::<_, 12>($simd, $v[$b3], $v[$c3]);
 
         $v[$a0] = $simd.u32_add($simd.u32_add($v[$a0], $v[$b0]), $my0);
         $v[$a1] = $simd.u32_add($simd.u32_add($v[$a1], $v[$b1]), $my1);
         $v[$a2] = $simd.u32_add($simd.u32_add($v[$a2], $v[$b2]), $my2);
         $v[$a3] = $simd.u32_add($simd.u32_add($v[$a3], $v[$b3]), $my3);
 
-        $v[$d0] = $simd.u32_rotate_right::<8>($simd.u32_xor($v[$d0], $v[$a0]));
-        $v[$d1] = $simd.u32_rotate_right::<8>($simd.u32_xor($v[$d1], $v[$a1]));
-        $v[$d2] = $simd.u32_rotate_right::<8>($simd.u32_xor($v[$d2], $v[$a2]));
-        $v[$d3] = $simd.u32_rotate_right::<8>($simd.u32_xor($v[$d3], $v[$a3]));
+        $v[$d0] = $rotate::<_, 8>($simd, $v[$d0], $v[$a0]);
+        $v[$d1] = $rotate::<_, 8>($simd, $v[$d1], $v[$a1]);
+        $v[$d2] = $rotate::<_, 8>($simd, $v[$d2], $v[$a2]);
+        $v[$d3] = $rotate::<_, 8>($simd, $v[$d3], $v[$a3]);
 
         $v[$c0] = $simd.u32_add($v[$c0], $v[$d0]);
         $v[$c1] = $simd.u32_add($v[$c1], $v[$d1]);
         $v[$c2] = $simd.u32_add($v[$c2], $v[$d2]);
         $v[$c3] = $simd.u32_add($v[$c3], $v[$d3]);
 
-        $v[$b0] = $simd.u32_rotate_right::<7>($simd.u32_xor($v[$b0], $v[$c0]));
-        $v[$b1] = $simd.u32_rotate_right::<7>($simd.u32_xor($v[$b1], $v[$c1]));
-        $v[$b2] = $simd.u32_rotate_right::<7>($simd.u32_xor($v[$b2], $v[$c2]));
-        $v[$b3] = $simd.u32_rotate_right::<7>($simd.u32_xor($v[$b3], $v[$c3]));
+        $v[$b0] = $rotate::<_, 7>($simd, $v[$b0], $v[$c0]);
+        $v[$b1] = $rotate::<_, 7>($simd, $v[$b1], $v[$c1]);
+        $v[$b2] = $rotate::<_, 7>($simd, $v[$b2], $v[$c2]);
+        $v[$b3] = $rotate::<_, 7>($simd, $v[$b3], $v[$c3]);
     };
 }
+pub(crate) use g4_vec;
 
 macro_rules! round_vec_m {
     ($simd:expr, $v:expr ; $m:expr,
@@ -500,11 +506,11 @@ macro_rules! round_vec_m {
      $s8:literal, $s9:literal, $s10:literal, $s11:literal,
      $s12:literal, $s13:literal, $s14:literal, $s15:literal) => {
         g4_vec!(
-            $simd, $v, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, $m[$s0], $m[$s2],
+            xor_rotate; $simd, $v, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, $m[$s0], $m[$s2],
             $m[$s4], $m[$s6], $m[$s1], $m[$s3], $m[$s5], $m[$s7]
         );
         g4_vec!(
-            $simd, $v, 0, 1, 2, 3, 5, 6, 7, 4, 10, 11, 8, 9, 15, 12, 13, 14, $m[$s8], $m[$s10],
+            xor_rotate; $simd, $v, 0, 1, 2, 3, 5, 6, 7, 4, 10, 11, 8, 9, 15, 12, 13, 14, $m[$s8], $m[$s10],
             $m[$s12], $m[$s14], $m[$s9], $m[$s11], $m[$s13], $m[$s15]
         );
     };
@@ -540,7 +546,7 @@ macro_rules! round_vec_mem_m {
      $s8:literal, $s9:literal, $s10:literal, $s11:literal,
      $s12:literal, $s13:literal, $s14:literal, $s15:literal) => {
         g4_vec!(
-            $simd,
+            xor_rotate; $simd,
             $v,
             0,
             1,
@@ -568,7 +574,7 @@ macro_rules! round_vec_mem_m {
             $simd.u32_load(&$m[$s7 * 16..$s7 * 16 + 16])
         );
         g4_vec!(
-            $simd,
+            xor_rotate; $simd,
             $v,
             0,
             1,
@@ -9841,6 +9847,7 @@ mod tests {
     use super::*;
     use crate::backends;
     use commonware_invariants::minifuzz;
+    use core::array;
 
     fn pattern(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
@@ -9943,11 +9950,12 @@ mod tests {
         // Compare batched root hashes with independent hashes of the same 64-byte pairs.
         for count in [1usize, 4, 5, 8, 16, 17, 32, 33, 64] {
             let pairs: Vec<[u8; 64]> = (0..count)
-                .map(|i| core::array::from_fn(|j| ((i * 29 + j * 7) & 0xff) as u8))
+                .map(|i| array::from_fn(|j| ((i * 29 + j * 7) & 0xff) as u8))
                 .collect();
             let expected: Vec<[u8; 32]> =
                 pairs.iter().map(|p| *blake3::hash(p).as_bytes()).collect();
 
+            // Run the general pair operation even when the last group is incomplete.
             struct RunPairs<'a>(&'a [[u8; 64]]);
             impl<S: Simd> Operation<S> for &RunPairs<'_> {
                 type Output = Vec<[u8; 32]>;
@@ -9964,6 +9972,7 @@ mod tests {
             }
             assert_eq!(backends::run!(&RunPairs(&pairs)), expected);
 
+            // The bulk operation accepts only complete groups of 32 pairs.
             if count >= 32 && count % 32 == 0 {
                 struct RunPairsBulk<'a>(&'a [[u8; 64]]);
                 impl<S: Simd> Operation<S> for &RunPairsBulk<'_> {
@@ -9984,7 +9993,7 @@ mod tests {
         // Check the parent kernel directly, including its portable path.
         {
             let pairs: Vec<[u8; 64]> = (0..32)
-                .map(|i| core::array::from_fn(|j| ((i * 37 + j * 11) & 0xff) as u8))
+                .map(|i| array::from_fn(|j| ((i * 37 + j * 11) & 0xff) as u8))
                 .collect();
             let pa: &[[u8; 64]; 16] = (&pairs[..16]).try_into().unwrap();
             let pb: &[[u8; 64]; 16] = (&pairs[16..32]).try_into().unwrap();
@@ -10011,7 +10020,7 @@ mod tests {
         // Check packed 32-byte messages across full groups and tails.
         for count in [1usize, 4, 5, 8, 16, 17, 32, 33, 64] {
             let inputs: Vec<[u8; 32]> = (0..count)
-                .map(|i| core::array::from_fn(|j| ((i * 31 + j * 13) & 0xff) as u8))
+                .map(|i| array::from_fn(|j| ((i * 31 + j * 13) & 0xff) as u8))
                 .collect();
             let expected: Vec<[u8; 32]> =
                 inputs.iter().map(|m| *blake3::hash(m).as_bytes()).collect();
@@ -10029,6 +10038,7 @@ mod tests {
             }
             assert_eq!(backends::run!(&RunMany32(&inputs)), expected);
 
+            // Use the packed bulk operation only when no messages remain for a tail.
             if count >= 32 && count % 32 == 0 {
                 struct RunMany32Bulk<'a>(&'a [[u8; 32]]);
                 impl<S: Simd> Operation<S> for &RunMany32Bulk<'_> {
@@ -10192,7 +10202,7 @@ mod tests {
         }
 
         // Cross the low counter boundary in both complete output groups and tails.
-        let block: [u8; 64] = core::array::from_fn(|i| (i * 7 + 3) as u8);
+        let block: [u8; 64] = array::from_fn(|i| (i * 7 + 3) as u8);
         for (out_len, base_counter) in [
             (64usize, 0u64),
             (320, 0),
@@ -10227,10 +10237,10 @@ mod tests {
         // Compare both the addresses and values after five steps from a nonzero counter.
         let prefix = [0xA5u8; 16];
         let adrs: Vec<[u8; 32]> = (0..19)
-            .map(|i| core::array::from_fn(|j| ((i * 11 + j * 3) & 0xff) as u8))
+            .map(|i| array::from_fn(|j| ((i * 11 + j * 3) & 0xff) as u8))
             .collect();
         let vals: Vec<[u8; 16]> = (0..19)
-            .map(|i| core::array::from_fn(|j| ((i * 17 + j * 5) & 0xff) as u8))
+            .map(|i| array::from_fn(|j| ((i * 17 + j * 5) & 0xff) as u8))
             .collect();
         struct RunChains<'a>(&'a [u8; 16], &'a [[u8; 32]], &'a [[u8; 16]]);
         impl<S: Simd> Operation<S> for &RunChains<'_> {
@@ -10323,7 +10333,7 @@ mod tests {
                 // Vary the number of full groups and trailing pairs.
                 let count = u.int_in_range(1usize..=66)?;
                 let pairs: Vec<[u8; 64]> = (0..count)
-                    .map(|i| core::array::from_fn(|j| seed.wrapping_add((i * 17 + j * 13) as u8)))
+                    .map(|i| array::from_fn(|j| seed.wrapping_add((i * 17 + j * 13) as u8)))
                     .collect();
                 let got = backends::run!(&RunPairsRoot(&pairs));
                 for (p, h) in pairs.iter().zip(&got) {
@@ -10335,8 +10345,9 @@ mod tests {
 
     #[test]
     fn hash_many_short_32_prefix_on_longer_slices_all_backends() {
+        // Leave 16 extra bytes in each source slice to expose reads past the prefix.
         let storage: Vec<[u8; 48]> = (0..18usize)
-            .map(|i| core::array::from_fn(|j| (i * 23 + j * 11) as u8))
+            .map(|i| array::from_fn(|j| (i * 23 + j * 11) as u8))
             .collect();
         let refs: Vec<&[u8]> = storage.iter().map(|b| &b[..]).collect();
         struct RunShort<'a>(&'a [&'a [u8]]);
@@ -10352,6 +10363,8 @@ mod tests {
                 out
             }
         }
+
+        // Every backend must hash exactly the first 32 bytes of each slice.
         let got = backends::run!(&RunShort(&refs));
         for (buf, h) in storage.iter().zip(&got) {
             assert_eq!(*h, *blake3::hash(&buf[..32]).as_bytes());

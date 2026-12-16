@@ -131,9 +131,76 @@ pub fn run_chains(kernel: &mut impl LaneKernel, jobs: impl IntoIterator<Item = u
     }
 }
 
+/// Advances a fixed group of chains, keeping each in its original lane.
+///
+/// `step` receives the zero-based step and whether every lane is still active.
+/// Once a lane finishes, the kernel must preserve its last value. `record` sees
+/// the initial state and each successor. An empty group makes no calls.
+///
+/// ```text
+///     lengths [2, 4]    initial   step 0   step 1   step 2   step 3
+///     all active                     yes      yes       no       no
+///     recorded values    A0 B0     A1 B1    A2 B2    A2 B3    A2 B4
+/// ```
+#[inline(always)]
+pub fn run_lockstep<T>(
+    state: &mut T,
+    lengths: impl IntoIterator<Item = u32>,
+    mut step: impl FnMut(&mut T, u32, bool),
+    mut record: impl FnMut(&T, u32),
+) {
+    // The common prefix needs no per-lane masks.
+    let mut lengths = lengths.into_iter();
+    let Some(first) = lengths.next() else {
+        return;
+    };
+    let (shortest, longest) = lengths.fold((first, first), |(min, max), len| {
+        (min.min(len), max.max(len))
+    });
+
+    // Each row counts completed steps, including the starting nodes at zero.
+    record(state, 0);
+    for i in 0..longest {
+        step(state, i, i < shortest);
+        record(state, i + 1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lockstep_preserves_lanes_and_records_the_initial_state() {
+        // Include an empty group, zero-length chains and both kinds of tail.
+        for lengths in [&[][..], &[0, 0], &[0, 3], &[2, 2], &[3, 1, 2]] {
+            let mut rows = Vec::new();
+            let mut state = vec![0; lengths.len()];
+            run_lockstep(
+                &mut state,
+                lengths.iter().copied(),
+                |state, step, all_active| {
+                    assert_eq!(all_active, lengths.iter().all(|&len| step < len));
+                    for (value, &len) in state.iter_mut().zip(lengths) {
+                        *value += u32::from(all_active || step < len);
+                    }
+                },
+                |state, row| {
+                    assert_eq!(row as usize, rows.len());
+                    rows.push(state.clone());
+                },
+            );
+
+            // Every completed lane stays at its terminal value in subsequent rows.
+            let expected = lengths.iter().max().map_or(0, |&len| len as usize + 1);
+            assert_eq!(rows.len(), expected);
+            for (i, row) in rows.iter().enumerate() {
+                for (&value, &len) in row.iter().zip(lengths) {
+                    assert_eq!(value, len.min(i as u32));
+                }
+            }
+        }
+    }
 
     #[test]
     fn counter_order_and_exhaustion() {
@@ -178,6 +245,7 @@ mod tests {
 
     #[test]
     fn refill_skips_empty_chains_and_keeps_output_order() {
+        // Track lane reuse separately from output order with a two-lane kernel.
         struct Chains {
             values: [u32; 2],
             outputs: [u32; 5],

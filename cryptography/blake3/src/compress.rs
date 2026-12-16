@@ -1220,13 +1220,16 @@ mod tests {
     use super::*;
     use crate::backends;
     use commonware_invariants::minifuzz;
+    use core::array;
 
     #[test]
     fn all_profiles_agree_on_single_and_two_block_ops() {
-        let block0: [u8; 64] = core::array::from_fn(|i| (i * 13 + 5) as u8);
+        // Use a full block followed by an eight-byte tail for the two-block case.
+        let block0: [u8; 64] = array::from_fn(|i| (i * 13 + 5) as u8);
         let mut block1 = [0u8; 64];
         block1[..8].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
 
+        // For a partial block, the length must exclude the zero padding.
         for block_len in [36u32, 40, 64] {
             let mut blk = [0u8; 64];
             blk[..block_len as usize].copy_from_slice(&block0[..block_len as usize]);
@@ -1322,6 +1325,7 @@ mod tests {
             );
             backends::run!(&RunChunk(&buf[..len], (1u64 << 32) + 7, false));
 
+            // Check the dedicated root operation against the same input.
             struct RunRoot<'a>(&'a [u8]);
             impl<S: Simd> Operation<S> for &RunRoot<'_> {
                 type Output = [u8; 32];
@@ -1337,7 +1341,7 @@ mod tests {
 
         // Exercise full-block roots up to the chunk limit.
         let blocks: [[u8; 64]; 16] =
-            core::array::from_fn(|b| core::array::from_fn(|i| ((b * 64 + i) * 31 + 7) as u8));
+            array::from_fn(|b| array::from_fn(|i| ((b * 64 + i) * 31 + 7) as u8));
         for n_blocks in [2usize, 4, 16] {
             struct RunBlocks<'a>(&'a [[u8; 64]]);
             impl<S: Simd> Operation<S> for &RunBlocks<'_> {
@@ -1360,6 +1364,7 @@ mod tests {
             .with_seed(0)
             .with_search_limit(128)
             .test(|u| {
+                // Draw any input that fits in one chunk, including an empty message.
                 let len = u.int_in_range(0usize..=1024)?;
                 let data = u.bytes(len)?;
                 struct RunRoot<'a>(&'a [u8]);
@@ -1373,6 +1378,8 @@ mod tests {
                     backends::run!(&RunRoot(data)),
                     *blake3::hash(data).as_bytes()
                 );
+
+                // An exact block also exercises the fixed-length compression path.
                 if len == 64 {
                     let block: &[u8; 64] = data.try_into().unwrap();
                     struct Run64<'a>(&'a [u8; 64]);

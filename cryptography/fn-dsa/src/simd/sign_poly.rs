@@ -574,6 +574,7 @@ mod tests {
 
         #[inline(always)]
         fn portable(self, simd: S) -> Self::Output {
+            // Keep the transformed inputs intact while computing their product.
             let n = 1usize << self.logn;
             let mut fa = [0u64; 1024];
             let mut fb = [0u64; 1024];
@@ -584,6 +585,7 @@ mod tests {
             let mut prod = fa;
             poly_mul_fft(simd, self.logn, &mut prod, &fb);
 
+            // Split and merge the first input independently of the product.
             let mut f0 = [0u64; 512];
             let mut f1 = [0u64; 512];
             let mut merged = [0u64; 1024];
@@ -596,6 +598,7 @@ mod tests {
     /// Compare multiplication and split followed by merge with the scalar FFT at both degrees.
     #[test]
     fn sign_poly_fft_split_merge_matches_scalar_bit_for_bit() {
+        // Use the same small coefficients on every backend at each signing degree.
         for logn in [9u32, 10] {
             let n = 1usize << logn;
             let mut a = [0i8; 1024];

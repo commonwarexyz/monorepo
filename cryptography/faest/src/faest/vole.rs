@@ -1206,27 +1206,30 @@ pub(crate) fn vole_reconstruct(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
     use commonware_simd::check_consistent;
 
     /// Compare the folded rows and intermediate buffer across backends and row widths.
     #[test]
     fn vole_fold_and_crt_consistent_across_profiles() {
+        // Keep the tree depth fixed while varying the number of bytes per row.
         for outlen in [48usize, 200, 248, 320] {
             let depth = 4usize;
             let num_instances = 1usize << depth;
-            let init_r: alloc::vec::Vec<u8> = (0..num_instances * outlen)
+            let init_r: Vec<u8> = (0..num_instances * outlen)
                 .map(|i| ((i * 31 + 7) & 0xff) as u8)
                 .collect();
 
+            // Check both the folded rows and the buffer left for the next stage.
             check_consistent(|| {
                 struct FoldWrap {
-                    r: alloc::vec::Vec<u8>,
+                    r: Vec<u8>,
                     num_instances: usize,
                     depth: usize,
                     outlen: usize,
                 }
                 impl<S: Simd> Operation<S> for FoldWrap {
-                    type Output = (alloc::vec::Vec<u8>, alloc::vec::Vec<u8>);
+                    type Output = (Vec<u8>, Vec<u8>);
                     fn portable(mut self, simd: S) -> Self::Output {
                         let mut v = vec![0u8; self.depth * self.outlen];
                         VoleFoldOp {

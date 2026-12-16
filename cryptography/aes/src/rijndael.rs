@@ -140,6 +140,7 @@ mod tests {
             ]
         );
 
+        // Check a nonzero key and plaintext with the eight-column state layout.
         let r256_kat = Rijndael256::new(&[
             0xf7, 0x33, 0xd0, 0xca, 0x3c, 0xc2, 0xb5, 0xd0, 0x7f, 0x64, 0xa4, 0x6b, 0xbd, 0x02,
             0x67, 0x2c, 0xed, 0x19, 0xfb, 0x73, 0x5b, 0xf0, 0x46, 0xaf, 0x23, 0x6e, 0x38, 0x79,
@@ -180,6 +181,7 @@ mod tests {
             );
         };
 
+        // Vary the key schedule while keeping the AES block size fixed.
         let pt16 = [0x32u8; 16];
         let a128 = Aes128::new(&[0x11u8; 16]);
         let mut t128 = [0u8; 64];
@@ -213,6 +215,7 @@ mod tests {
         store_words(&mut got192, &st6);
         assert_eq!(got192, ct192);
 
+        // For eight columns the last recorded state comes from round 12.
         let mut tr256 = [0u8; 192];
         assert_eq!(r256.trace_even_shift_rows(&[0u8; 32], &mut tr256), ct256);
         let mut st8 = load_words::<8>(&tr256[160..192]);

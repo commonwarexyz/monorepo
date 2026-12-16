@@ -14989,6 +14989,7 @@ mod tests {
             .await
         };
 
+        // Let peer certificates move the activity floor past the local vote before restart.
         let runner = deterministic::Runner::timed(Duration::from_secs(20));
         let ((), checkpoint) = runner.start_and_recover(async |context| {
             // Only the local timeout spends a slot on this signer.
@@ -15062,6 +15063,7 @@ mod tests {
         // All restarts must open the same voter journal.
         const PARTITION: &str = "wots_c_prune_recovery";
 
+        // Check which sections stay pinned until the restarted voter signs again.
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
             // Recreate the same tree with a fresh signer on each start.

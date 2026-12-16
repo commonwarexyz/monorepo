@@ -7,7 +7,9 @@ use commonware_codec::{
     FixedSize, Read, ReadExt, Write, varint::UInt,
 };
 use commonware_cryptography::Secret;
+use commonware_cryptography_blake3::Hasher as Blake3Hasher;
 use commonware_cryptography_keccak::{sha3_256, shake256};
+use commonware_cryptography_sha256 as sha256;
 use commonware_formatting::Hex;
 use commonware_utils::{Array, Span, sequence::FixedBytes};
 use core::{
@@ -165,16 +167,8 @@ pub(crate) mod private {
         /// Finds the first four-byte counter suffix that satisfies the digit constraints.
         fn grind_salt(input: Grind<'_>) -> (u32, [u8; MAX_N]);
 
-        /// Derives `l` secret starting nodes of `n` bytes each from the key material.
-        fn derive_chain_starts(
-            domain: &[u8],
-            seed: &[u8; 32],
-            label: &[u8; 16],
-            counter: u64,
-            l: usize,
-            n: usize,
-            out: &mut [[u8; MAX_N]],
-        );
+        /// Expands the framed key material into the concatenated starting nodes.
+        fn expand_chain_starts(parts: &[&[u8]], out: &mut [u8]);
 
         /// Advances independent chains in place. When recording a table, jobs occupy consecutive
         /// columns for each word of a node.
@@ -219,18 +213,36 @@ impl private::HashSuite for Blake3 {
     }
 
     fn hash_secret_32(parts: &[&[u8]]) -> [u8; 32] {
-        let mut h = commonware_cryptography_blake3::Hasher::new();
-        for p in parts {
-            h.update(p);
+        let mut h = Zeroizing::new(Blake3Hasher::new());
+        for part in parts {
+            h.update(part);
         }
-        let digest = *h.finalize().as_bytes();
-        h.zeroize();
-        digest
+        *h.finalize().as_bytes()
     }
 
     fn salt_hash(base_key: &[u8; 32], salt: &[u8], n: usize) -> [u8; MAX_N] {
-        let mut out = [0u8; MAX_N];
-        simd::blake3_salt_hash_scalar(base_key, salt, n, &mut out);
+        // The low counter bits select one slot in a 64-byte keyed output block.
+        //
+        //     Node bytes   Block number   Byte offset
+        //     16           ctr >> 2       (ctr & 3) * 16
+        //     24 or 32     ctr >> 1       (ctr & 1) * 32
+        let ctr = u32::from_le_bytes(salt[n - 4..n].try_into().unwrap());
+        let (number, offset) = if n == 16 {
+            (ctr >> 2, (ctr & 3) * 16)
+        } else {
+            (ctr >> 1, (ctr & 1) * 32)
+        };
+
+        // Right-align the salt and replace its counter with the block number.
+        let mut block = [0; 64];
+        block[64 - n..60].copy_from_slice(&salt[..n - 4]);
+        block[60..].copy_from_slice(&number.to_le_bytes());
+        let mut reader = Blake3Hasher::new_keyed(base_key)
+            .update(&block)
+            .finalize_xof();
+        reader.set_position(u64::from(offset));
+        let mut out = [0; MAX_N];
+        reader.fill(&mut out[..n]);
         out
     }
 
@@ -238,16 +250,12 @@ impl private::HashSuite for Blake3 {
         commonware_simd::dispatch(simd::Blake3GrindOp(input))
     }
 
-    fn derive_chain_starts(
-        domain: &[u8],
-        seed: &[u8; 32],
-        label: &[u8; 16],
-        counter: u64,
-        l: usize,
-        n: usize,
-        out: &mut [[u8; MAX_N]],
-    ) {
-        simd::blake3_derive_chain_starts(domain, seed, label, counter, l, n, out);
+    fn expand_chain_starts(parts: &[&[u8]], out: &mut [u8]) {
+        let mut h = Zeroizing::new(Blake3Hasher::new());
+        for part in parts {
+            h.update(part);
+        }
+        Zeroizing::new(h.finalize_xof()).fill(out);
     }
 
     fn run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>) {
@@ -277,62 +285,39 @@ pub struct Sha256;
 
 impl private::HashSuite for Sha256 {
     fn hash_32(parts: &[&[u8]]) -> [u8; 32] {
-        use sha2::{Digest as _, Sha256 as H};
-        let mut h = H::new();
-        for p in parts {
-            h.update(p);
+        sha256::hash_parts(parts)
+    }
+
+    fn hash_secret_32(parts: &[&[u8]]) -> [u8; 32] {
+        let mut h = Zeroizing::new(sha256::Hasher::new());
+        for part in parts {
+            h.update(part);
         }
-        h.finalize().into()
+        h.finalize()
     }
 
     fn salt_hash(base_key: &[u8; 32], salt: &[u8], n: usize) -> [u8; MAX_N] {
-        let mut out = [0u8; MAX_N];
-        simd::sha256_salt_hash_scalar(base_key, salt, n, &mut out);
-        out
+        // The zero-padded key occupies the entire first block.
+        Self::hash_n(&[base_key, &[0; 32], &salt[..n]], n)
     }
 
     fn grind_salt(input: simd::Grind<'_>) -> (u32, [u8; MAX_N]) {
         commonware_simd::dispatch(simd::Sha256GrindOp(input))
     }
 
-    fn derive_chain_starts(
-        domain: &[u8],
-        seed: &[u8; 32],
-        label: &[u8; 16],
-        counter: u64,
-        l: usize,
-        n: usize,
-        out: &mut [[u8; MAX_N]],
-    ) {
-        use sha2::{Digest as _, Sha256 as H};
-
+    fn expand_chain_starts(parts: &[&[u8]], out: &mut [u8]) {
         // All output blocks share the same secret prefix.
-        let mut base = H::new();
-        base.update(domain);
-        base.update(seed);
-        base.update(label);
-        base.update(counter.to_le_bytes());
-        let mut flat = [0u8; MAX_L * MAX_N];
-        let total = l * n;
-        let mut off = 0usize;
-        let mut blk = 0u32;
+        let mut base = Zeroizing::new(sha256::Hasher::new());
+        for part in parts {
+            base.update(part);
+        }
 
-        // Hash consecutive block numbers until the stream holds every starting node.
-        while off < total {
+        // Append the little-endian block number before hashing each suffix.
+        for (block, chunk) in out.chunks_mut(32).enumerate() {
             let mut h = base.clone();
-            h.update(blk.to_le_bytes());
-            let digest = h.finalize();
-            let take = (total - off).min(32);
-            flat[off..off + take].copy_from_slice(&digest[..take]);
-            off += take;
-            blk += 1;
+            h.update(&(block as u32).to_le_bytes());
+            chunk.copy_from_slice(&h.finalize()[..chunk.len()]);
         }
-
-        // A node can straddle two digest blocks. Split the stream only after concatenation.
-        for (i, slot) in out.iter_mut().enumerate().take(l) {
-            slot[..n].copy_from_slice(&flat[i * n..(i + 1) * n]);
-        }
-        flat.zeroize();
     }
 
     fn run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>) {
@@ -357,36 +342,15 @@ impl private::HashSuite for Sha3 {
     }
 
     fn salt_hash(base_key: &[u8; 32], salt: &[u8], n: usize) -> [u8; MAX_N] {
-        let mut out = [0u8; MAX_N];
-        simd::sha3_salt_hash_scalar(base_key, salt, n, &mut out);
-        out
+        Self::hash_n(&[base_key, &salt[..n]], n)
     }
 
     fn grind_salt(input: simd::Grind<'_>) -> (u32, [u8; MAX_N]) {
         commonware_simd::dispatch(simd::Sha3GrindOp(input))
     }
 
-    fn derive_chain_starts(
-        domain: &[u8],
-        seed: &[u8; 32],
-        label: &[u8; 16],
-        counter: u64,
-        l: usize,
-        n: usize,
-        out: &mut [[u8; MAX_N]],
-    ) {
-        // Derive every start in one SHAKE256 stream.
-        let mut buf = [0u8; MAX_L * MAX_N];
-        shake256(
-            &[domain, seed, label, &counter.to_le_bytes()],
-            &mut buf[..l * n],
-        );
-
-        // Store the active bytes of each node and erase the contiguous copy.
-        for (i, slot) in out.iter_mut().enumerate().take(l) {
-            slot[..n].copy_from_slice(&buf[i * n..(i + 1) * n]);
-        }
-        buf.zeroize();
+    fn expand_chain_starts(parts: &[&[u8]], out: &mut [u8]) {
+        shake256(parts, out);
     }
 
     fn run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>) {
@@ -570,6 +534,26 @@ pub type WotsCSha3_256 = WotsC<Sha3, W256_256>;
 #[inline]
 pub(crate) fn derive_key_tweak<S: private::HashSuite>(label: &Label, counter: u64) -> [u8; 32] {
     S::hash_32(&[DOMAIN_CHAIN_KEY, label, &counter.to_le_bytes()])
+}
+
+fn derive_chain_starts<V: Variant>(
+    seed: &[u8; SEED_LEN],
+    label: &Label,
+    counter: u64,
+    out: &mut [[u8; MAX_N]; MAX_L],
+) {
+    // Every suite expands the same fields in the same order.
+    let mut buf = Zeroizing::new([0; MAX_L * MAX_N]);
+    let nodes = &mut buf[..V::L * V::N];
+    <V::Suite as private::HashSuite>::expand_chain_starts(
+        &[DOMAIN_CHAIN_START, seed, label, &counter.to_le_bytes()],
+        nodes,
+    );
+
+    // A node can straddle two digest blocks.
+    for (slot, node) in out.iter_mut().zip(nodes.chunks_exact(V::N)) {
+        slot[..V::N].copy_from_slice(node);
+    }
 }
 
 /// Encodes `(chain_idx, pos)` into a unique 32-bit step tweak (`chain_idx < 32`, `pos < W <= 512`).
@@ -1031,15 +1015,7 @@ impl<V: Variant> PreparedKey<V> {
         // The public tweak is common to all chains. Each chain starts from a separate secret node.
         let key = derive_key_tweak::<V::Suite>(&label, counter);
         let mut starts = [[0u8; MAX_N]; MAX_L];
-        <V::Suite as private::HashSuite>::derive_chain_starts(
-            DOMAIN_CHAIN_START,
-            seed,
-            &label,
-            counter,
-            l,
-            n,
-            &mut starts[..l],
-        );
+        derive_chain_starts::<V>(seed, &label, counter, &mut starts);
 
         // Record every step, including the initial node at position zero.
         let mut jobs = [ChainJob {
@@ -1100,24 +1076,8 @@ impl<V: Variant> PreparedKey<V> {
         let key1 = derive_key_tweak::<V::Suite>(&label, c1);
         let mut s0 = [[0u8; MAX_N]; MAX_L];
         let mut s1 = [[0u8; MAX_N]; MAX_L];
-        <V::Suite as private::HashSuite>::derive_chain_starts(
-            DOMAIN_CHAIN_START,
-            seed,
-            &label,
-            c0,
-            16,
-            16,
-            &mut s0[..16],
-        );
-        <V::Suite as private::HashSuite>::derive_chain_starts(
-            DOMAIN_CHAIN_START,
-            seed,
-            &label,
-            c1,
-            16,
-            16,
-            &mut s1[..16],
-        );
+        derive_chain_starts::<V>(seed, &label, c0, &mut s0);
+        derive_chain_starts::<V>(seed, &label, c1, &mut s1);
 
         // Advance both keys together while preserving separate tables.
         let mut j0 = [ChainJob {
@@ -1185,15 +1145,7 @@ impl<V: Variant> PreparedKey<V> {
 
         let key = derive_key_tweak::<V::Suite>(&label, counter);
         let mut starts = [[0u8; MAX_N]; MAX_L];
-        <V::Suite as private::HashSuite>::derive_chain_starts(
-            DOMAIN_CHAIN_START,
-            seed,
-            &label,
-            counter,
-            l,
-            n,
-            &mut starts[..l],
-        );
+        derive_chain_starts::<V>(seed, &label, counter, &mut starts);
 
         // Run each chain to its tip without recording intermediate positions.
         let mut jobs = [ChainJob {
@@ -1238,15 +1190,7 @@ impl<V: Variant> PreparedKey<V> {
         for k in 0..count {
             let counter = start_counter + k as u64;
             let key = derive_key_tweak::<V::Suite>(&label, counter);
-            <V::Suite as private::HashSuite>::derive_chain_starts(
-                DOMAIN_CHAIN_START,
-                seed,
-                &label,
-                counter,
-                l,
-                n,
-                &mut starts[..l],
-            );
+            derive_chain_starts::<V>(seed, &label, counter, &mut starts);
             for (i, &start) in starts.iter().enumerate().take(l) {
                 jobs.push(ChainJob {
                     key,
@@ -1358,15 +1302,7 @@ impl<V: Variant> PreparedKey<V> {
         // Advance each chain only as far as its selected digit.
         let key = derive_key_tweak::<V::Suite>(&label, counter);
         let mut starts = [[0u8; MAX_N]; MAX_L];
-        <V::Suite as private::HashSuite>::derive_chain_starts(
-            DOMAIN_CHAIN_START,
-            seed,
-            &label,
-            counter,
-            l,
-            n,
-            &mut starts[..l],
-        );
+        derive_chain_starts::<V>(seed, &label, counter, &mut starts);
         let mut jobs = [ChainJob {
             key,
             val: [0u8; MAX_N],
@@ -1816,6 +1752,7 @@ impl_fixed_array!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blake3::Hasher as ReferenceBlake3;
     use commonware_codec::Encode;
     use commonware_formatting::hex;
     use rstest::rstest;
@@ -1831,6 +1768,31 @@ mod tests {
 
     /// Input shared by the signing and verification checks.
     const MSG: &[u8] = b"hello post-quantum world";
+
+    #[rstest]
+    #[case::w512(PhantomData::<WotsCBlake3W512>)]
+    #[case::w256(PhantomData::<WotsCBlake3W256>)]
+    #[case::w16(PhantomData::<WotsCBlake3W16>)]
+    #[case::n24(PhantomData::<WotsCBlake3_192>)]
+    #[case::n32(PhantomData::<WotsCBlake3_256>)]
+    fn blake3_chain_starts_match_xof<V: Variant>(#[case] _variant: PhantomData<V>) {
+        // Read the reference stream one node at a time, including nodes that cross blocks.
+        let mut reference = ReferenceBlake3::new();
+        reference.update(DOMAIN_CHAIN_START);
+        reference.update(&SEED);
+        reference.update(&LABEL);
+        reference.update(&42u64.to_le_bytes());
+        let mut reader = reference.finalize_xof();
+
+        // Each chain takes the next N bytes regardless of the SIMD width.
+        let mut nodes = [[0; MAX_N]; MAX_L];
+        derive_chain_starts::<V>(&SEED, &LABEL, 42, &mut nodes);
+        for node in &nodes[..V::L] {
+            let mut expected = [0; MAX_N];
+            reader.fill(&mut expected[..V::N]);
+            assert_eq!(node, &expected);
+        }
+    }
 
     #[rstest]
     #[case::blake3_w512(PhantomData::<WotsCBlake3W512>)]
@@ -1907,6 +1869,7 @@ mod tests {
         bad11[0] ^= 0x01;
         sigs[11] = Signature::decode(Copying(bad11.as_slice())).unwrap();
 
+        // Only the two damaged entries may fail, and verdicts must stay in input order.
         let items: Vec<_> = (0..count)
             .map(|c| BatchItem {
                 public_key: &pks[c],
@@ -1937,6 +1900,7 @@ mod tests {
     #[case::sha3_w16(PhantomData::<WotsCSha3W16>)]
     #[case::sha3_256(PhantomData::<WotsCSha3_256>)]
     fn chained_signer_verifier_roundtrip<V: Variant>(#[case] _v: PhantomData<V>) {
+        // Anchor the verifier at the first public key before the signer advances.
         let mut signer = ChainSigner::<V>::new(SEED, LABEL);
         let mut verifier = ChainVerifier::<V>::new(LABEL, signer.public_key());
 
@@ -2019,6 +1983,7 @@ mod tests {
         let s3_w256_sig = PreparedKey::<WotsCSha3W256>::sign_stateless(&SEED, LABEL, 0, NS, MSG);
         assert!(s3_w256_pk.verify(LABEL, 0, NS, MSG, &s3_w256_sig));
 
+        // Pin the public key and the first 32 signature bytes for each parameter set.
         assert_eq!(hex(&b3_pk), "bd34d9881fc6e680ea3f7a1f4d737332");
         assert_eq!(
             hex(&b3_sig.as_ref()[..32]),
@@ -2050,6 +2015,7 @@ mod tests {
             "c0d0986c98ce788473e3b6f21f000000c6a85ecc5c6a2b2cc6fa286a2fa467bf"
         );
 
+        // The same seed and label yield distinct public keys for these three suites.
         assert_ne!(hex(&b3_pk), hex(&s2_pk));
         assert_ne!(hex(&b3_pk), hex(&s3_pk));
         assert_ne!(hex(&s2_pk), hex(&s3_pk));

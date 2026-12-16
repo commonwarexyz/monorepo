@@ -271,7 +271,7 @@ pub(crate) fn mqpoly_verify_poly<S: Simd>(
 mod tests {
     use super::*;
     use crate::fn_dsa::mq as ref_mq;
-    use commonware_simd::{Operation, check_consistent};
+    use commonware_simd::{Operation, check_consistent, dispatch};
 
     struct VerifyPolyOp {
         logn: u32,
@@ -295,6 +295,7 @@ mod tests {
     /// The fused verifier must return the same pair of squared norms as the scalar implementation.
     #[test]
     fn mq_verify_matches_scalar_across_profiles() {
+        // Use signed signature coefficients and reduced challenge and public key coefficients.
         for logn in [9u32, 10] {
             let n = 1usize << logn;
             let mut s2i = [0i16; 1024];
@@ -312,13 +313,14 @@ mod tests {
                 h_ext,
             });
 
+            // Convert the key for the scalar verifier and compare both squared norms.
             let mut h_ref = h_ext;
             ref_mq::mqpoly_ext_to_int(logn, &mut h_ref[..n]);
             ref_mq::mqpoly_to_mont(logn, &mut h_ref[..n]);
             let mut t2_ref = [0u16; 1024];
             let expected =
                 ref_mq::mqpoly_verify_poly(logn, &s2i[..n], &c_ext[..n], &h_ref[..n], &mut t2_ref);
-            let actual = commonware_simd::dispatch(VerifyPolyOp {
+            let actual = dispatch(VerifyPolyOp {
                 logn,
                 s2i,
                 c_ext,

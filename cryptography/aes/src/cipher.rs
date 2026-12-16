@@ -416,6 +416,7 @@ mod tests {
     }
 
     fn ref_sbox(x: u8) -> u8 {
+        // Raise x to the power 254 in GF(256) to invert nonzero inputs and leave zero fixed.
         let a2 = ref_gf256_mul(x, x);
         let a3 = ref_gf256_mul(a2, x);
         let a6 = ref_gf256_mul(a3, a3);
@@ -427,12 +428,15 @@ mod tests {
         let a240 = ref_gf256_mul(a120, a120);
         let a252 = ref_gf256_mul(a240, a12);
         let t = ref_gf256_mul(a252, a2);
+
+        // Apply the AES affine map to the inverse.
         t ^ t.rotate_left(1) ^ t.rotate_left(2) ^ t.rotate_left(3) ^ t.rotate_left(4) ^ 0x63
     }
 
     /// The bitsliced S-box must match field inversion and the AES affine map on every byte.
     #[test]
     fn bitsliced_sbox_matches_algebraic_for_all_256_bytes() {
+        // Pack consecutive bytes so each word tests four distinct S-box inputs.
         for base in (0..256usize).step_by(4) {
             let word = u32::from_le_bytes([
                 base as u8,

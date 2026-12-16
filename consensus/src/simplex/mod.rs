@@ -757,6 +757,8 @@ pub mod scheme;
 pub mod types;
 
 use crate::types::{TermLength, View, ViewDelta};
+#[cfg(test)]
+use commonware_utils::{Faults, N3f1};
 
 /// Defines term boundaries and optimistic lookahead.
 ///
@@ -981,8 +983,6 @@ pub mod mocks;
 /// Convenience alias for [`N3f1::quorum`].
 #[cfg(test)]
 pub(crate) fn quorum(n: u32) -> u32 {
-    use commonware_utils::{Faults, N3f1};
-
     N3f1::quorum(n)
 }
 
@@ -1029,6 +1029,7 @@ mod tests {
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
+    use commonware_cryptography_wots_c::{WotsCBlake3W512, consensus::Epoch2p10Roots4};
     use commonware_macros::{select, test_group, test_traced};
     use commonware_p2p::{
         Manager as _, Recipients, Sender as _, TrackedPeers, max_message_size,
@@ -1042,7 +1043,7 @@ mod tests {
         telemetry::metrics::count_running_tasks,
     };
     use commonware_utils::{
-        Faults, N3f1, NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, TestRng, Widen,
+        NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, TestRng, Widen,
         channel::{fallible::OneshotExt as _, oneshot},
         non_empty,
         ordered::Set,
@@ -1708,11 +1709,7 @@ mod tests {
     #[test_traced]
     fn test_all_online_wots_c() {
         all_online::<_, _, RoundRobin, _>(
-            wots_c::fixture::<
-                commonware_cryptography_wots_c::WotsCBlake3W512,
-                commonware_cryptography_wots_c::consensus::Epoch2p10Roots4,
-                _,
-            >,
+            wots_c::fixture::<WotsCBlake3W512, Epoch2p10Roots4, _>,
             RoundRobin::default(),
             |_| Sequential,
         );

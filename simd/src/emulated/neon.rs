@@ -166,8 +166,12 @@ impl Neon for EmulatedNeon {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::test_utils, EmulatedNeon};
+    use super::{
+        super::{common::AES_SBOX, test_utils},
+        EmulatedNeon,
+    };
     use crate::{Neon, Simd};
+    use core::array;
 
     #[test]
     fn common_contracts() {
@@ -185,27 +189,31 @@ mod tests {
     #[test]
     fn aes_contracts() {
         // FIPS 197 Appendix C.1 AES-128 test vector.
-        let pt: [u8; 16] = core::array::from_fn(|i| (i as u8) * 0x11);
-        let key: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let pt: [u8; 16] = array::from_fn(|i| (i as u8) * 0x11);
+        let key: [u8; 16] = array::from_fn(|i| i as u8);
         let expected = [
             0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4,
             0xc5, 0x5a,
         ];
+
+        // Expand the round keys independently of the instructions under test.
         let rcon = [0x01u8, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
         let mut rks = [[0u8; 16]; 11];
         rks[0] = key;
         for r in 0..10 {
             let p = rks[r];
             let mut next = [0u8; 16];
-            next[0] = p[0] ^ super::super::common::AES_SBOX[p[13] as usize] ^ rcon[r];
-            next[1] = p[1] ^ super::super::common::AES_SBOX[p[14] as usize];
-            next[2] = p[2] ^ super::super::common::AES_SBOX[p[15] as usize];
-            next[3] = p[3] ^ super::super::common::AES_SBOX[p[12] as usize];
+            next[0] = p[0] ^ AES_SBOX[p[13] as usize] ^ rcon[r];
+            next[1] = p[1] ^ AES_SBOX[p[14] as usize];
+            next[2] = p[2] ^ AES_SBOX[p[15] as usize];
+            next[3] = p[3] ^ AES_SBOX[p[12] as usize];
             for i in 4..16 {
                 next[i] = p[i] ^ next[i - 4];
             }
             rks[r + 1] = next;
         }
+
+        // The last round omits MixColumns and ends with a separate key addition.
         let check = |simd: EmulatedNeon| {
             let mut st = simd.u8_load(&pt);
             for rk in &rks[..9] {

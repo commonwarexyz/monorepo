@@ -1416,6 +1416,8 @@ mod tests {
 mod sha_tests {
     use super::*;
     use crate::emulated::EmulatedNeon;
+    use core::array;
+
     fn words(simd: NativeNeon, value: <NativeNeon as Simd>::U32x4) -> [u32; 4] {
         let mut output = [0; 4];
         simd.u32x4_store(value, &mut output);
@@ -1468,10 +1470,8 @@ mod sha_tests {
 
         // Compare AESE and AESMC separately so an error in one cannot mask the other.
         for step in 0..64u8 {
-            let s: [u8; 16] =
-                core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(step));
-            let k: [u8; 16] =
-                core::array::from_fn(|i| (i as u8).wrapping_mul(53).wrapping_add(!step));
+            let s: [u8; 16] = array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(step));
+            let k: [u8; 16] = array::from_fn(|i| (i as u8).wrapping_mul(53).wrapping_add(!step));
             let mut got = [0u8; 16];
             simd.u8_store(simd.aes_enc(simd.u8_load(&s), simd.u8_load(&k)), &mut got);
             assert_eq!(got, emulated.aes_enc(s, k));

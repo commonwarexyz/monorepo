@@ -185,6 +185,7 @@ fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
 mod tests {
     use super::*;
     use commonware_simd::{check_consistent, test_dispatch};
+    use core::array;
     use sha2::{Digest as _, Sha256};
 
     struct Check<'a>(&'a [&'a [u8]]);
@@ -212,11 +213,11 @@ mod tests {
     #[test]
     fn equal_runs_and_partial_groups() {
         // Different offsets in one buffer cover aliased and unaligned messages.
-        let data: [u8; 544] = core::array::from_fn(|i| (i % 251) as u8);
+        let data: [u8; 544] = array::from_fn(|i| (i % 251) as u8);
         for len in [
             0, 1, 31, 32, 36, 40, 55, 56, 63, 64, 65, 72, 73, 105, 119, 120, 128, 255, 511,
         ] {
-            let refs: [&[u8]; 33] = core::array::from_fn(|i| &data[i..i + len]);
+            let refs: [&[u8]; 33] = array::from_fn(|i| &data[i..i + len]);
             for count in [
                 0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 15, 16, 17, 31, 32, 33,
             ] {

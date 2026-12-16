@@ -3086,7 +3086,7 @@ macro_rules! impl_certificate_wots_c {
 mod tests {
     use super::*;
     use crate::{
-        WotsCBlake3W16, WotsCBlake3W256, WotsCBlake3W512, WotsCSha3W16, WotsCSha256W256,
+        LABEL_LEN, WotsCBlake3W16, WotsCBlake3W256, WotsCBlake3W512, WotsCSha3W16, WotsCSha256W256,
         WotsCSha256W512,
     };
     use bytes::Bytes;
@@ -3094,7 +3094,9 @@ mod tests {
     use commonware_cryptography::{
         Digest, certificate::Verifier as _, ed25519, sha256::Digest as Sha256Digest,
     };
-    use commonware_cryptography_slh_dsa::{PrivateKey as SlhKey, SlhDsaBlake3_128f};
+    use commonware_cryptography_slh_dsa::{
+        PrivateKey as SlhKey, PublicKey as SlhPublicKey, SlhDsaBlake3_128f,
+    };
     use commonware_math::algebra::Random as _;
     use commonware_parallel::{Sequential, mocks::explore};
     use commonware_utils::{N3f1, TestRng, non_empty};
@@ -3159,6 +3161,7 @@ mod tests {
     }
 
     fn setup<V: Variant, E: EpochConfig>(n: usize) -> TestSetup<V, E> {
+        // Derive the identities and signing trees from a reproducible sequence.
         let mut rng = TestRng::new(42);
         let ns = b"test-wots-c-consensus";
         let mut pks = Vec::with_capacity(n);
@@ -3170,7 +3173,7 @@ mod tests {
             let sk = ed25519::PrivateKey::random(&mut rng);
             let pk = sk.public_key();
             let mut seed = [0u8; SEED_LEN];
-            let mut label = [0u8; crate::LABEL_LEN];
+            let mut label = [0u8; LABEL_LEN];
             rng.fill_bytes(&mut seed);
             rng.fill_bytes(&mut label);
             let tree = EpochTree::<V, E>::build(seed, label);
@@ -3202,6 +3205,7 @@ mod tests {
     #[case::sha256_w256(PhantomData::<WotsCSha256W256>)]
     #[case::sha3_w16(PhantomData::<WotsCSha3W16>)]
     fn full_lifecycle_sliding_and_certificates<V: Variant>(#[case] _v: PhantomData<V>) {
+        // Give each validator 64 slots and keep a second payload for negative checks.
         let mut rng = TestRng::new(7);
         let TestSetup {
             schemes, verifier, ..
@@ -3301,6 +3305,7 @@ mod tests {
 
     #[test]
     fn monotonic_slots_and_crash_recovery() {
+        // Retain the committee and registration data needed to recreate the first signer.
         let mut rng = TestRng::new(99);
         let ns = b"test-wots-c-consensus";
         let TestSetup {
@@ -3358,9 +3363,10 @@ mod tests {
 
     #[test]
     fn from_roots_rejects_mismatched_seed_and_prefix_caps_slots() {
+        // Fix the label so the seed is the only input that changes during recovery.
         let mut rng = TestRng::new(123);
         let mut seed = [0u8; SEED_LEN];
-        let mut label = [0u8; crate::LABEL_LEN];
+        let mut label = [0u8; LABEL_LEN];
         rng.fill_bytes(&mut seed);
         rng.fill_bytes(&mut label);
 
@@ -3442,13 +3448,13 @@ mod tests {
         assert_eq!(
             encoded.len(),
             EpochRegistration::<
-                commonware_cryptography_slh_dsa::PublicKey<SlhDsaBlake3_128f>,
+                SlhPublicKey<SlhDsaBlake3_128f>,
                 WotsCBlake3W512,
                 Epoch2p4Roots2,
             >::SIZE
         );
         let decoded = EpochRegistration::<
-            commonware_cryptography_slh_dsa::PublicKey<SlhDsaBlake3_128f>,
+            SlhPublicKey<SlhDsaBlake3_128f>,
             WotsCBlake3W512,
             Epoch2p4Roots2,
         >::decode(encoded)
@@ -3481,6 +3487,7 @@ mod tests {
         } = setup::<WotsCBlake3W512, Epoch2p6Roots4>(4);
         let payload = Sha256Digest::from([0x55u8; 32]);
 
+        // Keep the payload fixed and distinguish certificates by view.
         let mut certs = Vec::new();
         for view in 1..=5u64 {
             let sub = TestSubject::Notarize {
@@ -3590,11 +3597,12 @@ mod tests {
             .collect();
         ids.sort_by_key(|k| k.public_key());
 
+        // Give each identity an independent tree before introducing the overlap.
         let mut trees = Vec::new();
         let mut roots_list = Vec::new();
         for _ in 0..4 {
             let mut seed = [0u8; SEED_LEN];
-            let mut label = [0u8; crate::LABEL_LEN];
+            let mut label = [0u8; LABEL_LEN];
             rng.fill_bytes(&mut seed);
             rng.fill_bytes(&mut label);
             let tree = EpochTree::<WotsCBlake3W512, Epoch2p4Roots2>::build(seed, label);
@@ -3626,6 +3634,7 @@ mod tests {
         let participants = BiMap::try_from(pairs)
             .expect("registrations sharing only one root must remain distinct");
 
+        // Confirm the original vote verifies under the identity that signed it.
         let participants_for_c = participants.clone();
         let signer_a = Scheme::signer(ns, participants.clone(), trees.remove(0)).unwrap();
         let verifier = Scheme::verifier(ns, participants);
@@ -3649,6 +3658,7 @@ mod tests {
         assert_eq!(batch.verified.len(), 1);
         assert_eq!(batch.invalid, vec![Participant::new(1)]);
 
+        // Add a third vote so the forged certificate has enough entries for a quorum.
         let signer_c = Scheme::signer(ns, participants_for_c, trees.remove(1)).unwrap();
         let att_c = signer_c.sign(sub).unwrap();
         let forged_cert = verifier
@@ -3714,6 +3724,7 @@ mod tests {
             payload: &payload_b,
         };
 
+        // Use the same signers for both subjects and spend a separate slot for each.
         let mut atts_a = Vec::with_capacity(QUORUM);
         let mut atts_b = Vec::with_capacity(QUORUM);
         for (i, scheme) in schemes.iter().take(QUORUM).enumerate() {
@@ -3761,6 +3772,7 @@ mod tests {
         assert_eq!(lc.super_root(), super_root);
         assert_eq!(lc.participants(), N_VALIDATORS as u32);
 
+        // The standalone proof must round-trip within the checkpoint-derived size bound.
         let encoded_proof = proof_a.encode();
         assert!(
             encoded_proof.len()
@@ -3773,6 +3785,7 @@ mod tests {
         .unwrap();
         assert_eq!(decoded_proof, proof_a);
 
+        // The certificate and its attached proof must also fit their combined bound.
         let encoded_light = light_cert_a.encode();
         assert!(
             encoded_light.len()
@@ -3807,6 +3820,7 @@ mod tests {
         };
         assert!(!lc.verify_certificate(&mut rng, wrong_subject, &decoded_light, &Sequential));
 
+        // Changing a single bit of the trusted root must invalidate the proof.
         let mut bad_root_bytes = *super_root.as_bytes();
         bad_root_bytes[0] ^= 1;
         let bad_lc = LightVerifier::<ed25519::PublicKey, V, E>::new(
@@ -3817,6 +3831,7 @@ mod tests {
         .unwrap();
         assert!(!bad_lc.verify_certificate(&mut rng, subject_a, &decoded_light, &Sequential));
 
+        // A matching root cannot compensate for the wrong committee size.
         let wrong_n_lc = LightVerifier::<ed25519::PublicKey, V, E>::new(
             ns,
             super_root,
@@ -3825,6 +3840,7 @@ mod tests {
         .unwrap();
         assert!(!wrong_n_lc.verify_certificate(&mut rng, subject_a, &decoded_light, &Sequential));
 
+        // Keep the proof intact and corrupt one signature without changing its length.
         let mut bad_sig = decoded_light.clone();
         let mut sig_bytes = bad_sig.certificate.signatures[0]
             .signature
@@ -3835,6 +3851,7 @@ mod tests {
             Signature::decode(Copying(sig_bytes.as_slice())).unwrap();
         assert!(!lc.verify_certificate(&mut rng, subject_a, &bad_sig, &Sequential));
 
+        // Change one sibling on the path from a subtree to its validator root.
         let mut bad_roots_path = decoded_light.clone();
         let mut mutated_path = bad_roots_path.proof.signers[0].roots_path().to_vec();
         mutated_path[0][0] ^= 1;
@@ -3846,18 +3863,22 @@ mod tests {
         .unwrap();
         assert!(!lc.verify_certificate(&mut rng, subject_a, &bad_roots_path, &Sequential));
 
+        // Corrupt the shared path from the validator leaves to the committee root.
         let mut bad_val_proof = decoded_light.clone();
         bad_val_proof.proof.validator_proof[0][0] ^= 1;
         assert!(!lc.verify_certificate(&mut rng, subject_a, &bad_val_proof, &Sequential));
 
+        // A valid proof must consume every sibling supplied by the sender.
         let mut trailing_proof = decoded_light.clone();
         trailing_proof.proof.validator_proof.push([0u8; 32]);
         assert!(!lc.verify_certificate(&mut rng, subject_a, &trailing_proof, &Sequential));
 
+        // Signer proofs must follow the participant order in the certificate bitmap.
         let mut swapped_signers = decoded_light.clone();
         swapped_signers.proof.signers.swap(0, 1);
         assert!(!lc.verify_certificate(&mut rng, subject_a, &swapped_signers, &Sequential));
 
+        // A valid membership proof cannot make up for a missing quorum vote.
         let short_cert = Certificate::<V, E> {
             signers: Signers::new(N_VALIDATORS as u32, cert_a.signers.iter().take(QUORUM - 1))
                 .unwrap(),
@@ -3869,6 +3890,7 @@ mod tests {
 
     #[test]
     fn light_client_handles_non_power_of_two_and_single_validator_sets() {
+        // Use the same subject for every committee size.
         let mut rng = TestRng::new(77);
         let ns = b"test-wots-c-consensus";
         let payload = Sha256Digest::from([0x77u8; 32]);
@@ -3943,6 +3965,7 @@ mod tests {
 
     #[test]
     fn subtree_mismatch_fails_closed_and_from_roots_rejects_empty_prefix() {
+        // Keep the seed and label fixed while changing which roots are registered.
         let seed = [0x5Au8; SEED_LEN];
         let label: Label = [0xA5u8; 16];
 
@@ -3968,6 +3991,7 @@ mod tests {
         corrupted_roots.roots[1] = PublicKey::decode(Copying(bad_root_bytes.as_slice()))
             .expect("changing one byte must preserve the key width");
 
+        // Restoring the first subtree must succeed before the second root is checked.
         let corrupted_tree =
             EpochTree::<WotsCBlake3W16, Epoch2p4Roots2>::from_roots(seed, corrupted_roots)
                 .expect("the first subtree must still match");

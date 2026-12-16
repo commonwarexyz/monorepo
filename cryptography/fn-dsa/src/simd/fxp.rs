@@ -275,6 +275,7 @@ mod tests {
     /// A product taken through the FFT and its inverse must agree with the scalar coefficients.
     #[test]
     fn fxp_fft_matches_scalar_bit_for_bit() {
+        // Multiply the same pair of polynomials on every backend at each supported degree.
         for logn in [9u32, 10] {
             let n = 1usize << logn;
             let mut a = [0u64; 1024];

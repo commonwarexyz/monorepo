@@ -1543,6 +1543,7 @@ mod tests {
     /// quotient.
     #[test]
     fn fxr_division_matches_scalar_across_profiles() {
+        // Vary the transform size and power-of-two scale independently.
         for logn in 1..=10u32 {
             let hn = 1usize << (logn - 1);
             for e in [0u32, 5, 14] {
@@ -1552,6 +1553,7 @@ mod tests {
                 check_consistent(op);
                 let (norm, inv, quo) = dispatch(op());
 
+                // Compute the scaled inverse norm from both complex inputs.
                 let r = FXR::from_i32(1i32 << e);
                 for i in 0..hn {
                     let z1 = FXR(a[i]).sqr() + FXR(a[i + hn]).sqr();
@@ -1562,6 +1564,7 @@ mod tests {
                         "the inverse norm must match scalar division at logn={logn}, index {i}"
                     );
 
+                    // The inverse uses the conjugate divided by the squared magnitude.
                     let re = FXR(a[i]);
                     let im = -FXR(a[i + hn]);
                     let z = re.sqr() + FXR(a[i + hn]).sqr();
@@ -1576,6 +1579,7 @@ mod tests {
                         "the imaginary part of the inverse must match scalar division at logn={logn}, index {i}"
                     );
 
+                    // Check both components of the quotient against the same real divisor.
                     let c = FXR(b[i]);
                     assert_eq!(
                         quo[i],
@@ -1622,6 +1626,7 @@ mod tests {
     /// Recover `G` as in scalar modular division, including zero divisors and short final groups.
     #[test]
     fn solve_g_matches_scalar_across_profiles() {
+        // Include partial vectors and divisors of zero, one, and minus one.
         let p = P0.p;
         let mut state = 0x0123_4567_89AB_CDEFu64;
         for n in [1usize, 2, 4, 5, 8, 16, 33, 512, 1024] {
@@ -1638,6 +1643,8 @@ mod tests {
                     r => ((r * 0x1234_5679 + i as u64) % u64::from(p)) as u32,
                 };
             }
+
+            // Recompute each coefficient of G as (q + gF) / f modulo the first prime.
             let op = || SolveGTestOp { n, g, big_f, f };
             check_consistent(op);
             let out = dispatch(op());

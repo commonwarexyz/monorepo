@@ -355,6 +355,7 @@ mod tests {
     use super::*;
     use crate::fn_dsa::sign::flr::FLR;
     use commonware_simd::{Operation, check_consistent, dispatch};
+    use core::array;
 
     struct FlrBatchOp {
         xs: [u64; 16],
@@ -415,6 +416,7 @@ mod tests {
         ys[0] = FLR::ONE.0;
         ys[1] = (-FLR::ONE).0;
 
+        // Compare each result bit for bit with scalar emulation, including the sign of zero.
         check_consistent(|| FlrBatchOp { xs: specials, ys });
         let (add, sub, mul, div, half) = dispatch(FlrBatchOp { xs: specials, ys });
         for i in 0..16 {
@@ -479,9 +481,10 @@ mod tests {
             sign | (exp << 52) | mant
         };
 
+        // Check all five operations on the same sequence of input pairs.
         for _ in 0..256 {
-            let xs = core::array::from_fn(|_| gen_flr(true));
-            let ys = core::array::from_fn(|_| gen_flr(false));
+            let xs = array::from_fn(|_| gen_flr(true));
+            let ys = array::from_fn(|_| gen_flr(false));
             let (add, sub, mul, div, half) = dispatch(FlrBatchOp { xs, ys });
             for i in 0..16 {
                 let x = FLR(xs[i]);

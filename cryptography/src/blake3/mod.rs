@@ -32,10 +32,7 @@
 use crate::Hasher;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use blake3::{
-    Hash,
-    hazmat::{ChainingValue, HasherExt as _, Mode, merge_subtrees_non_root, merge_subtrees_root},
-};
+use blake3::Hash;
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
 use commonware_formatting::Hex;
@@ -50,7 +47,6 @@ use core::{
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
-commonware_macros::stability_mod!(ALPHA, pub mod native);
 mod tree;
 
 /// Re-export [blake3::Hasher] as `CoreBlake3` for external use if needed.
@@ -62,25 +58,6 @@ const DIGEST_LENGTH: usize = blake3::OUT_LEN;
 #[derive(Debug, Default)]
 pub struct Blake3 {
     hasher: CoreBlake3,
-}
-
-impl tree::Backend for Blake3 {
-    fn subtree<'a>(offset: u64, parts: impl Iterator<Item = &'a [u8]>) -> ChainingValue {
-        let mut hasher = CoreBlake3::new();
-        hasher.set_input_offset(offset);
-        for part in parts {
-            hasher.update(part);
-        }
-        hasher.finalize_non_root()
-    }
-
-    fn merge(left: &ChainingValue, right: &ChainingValue, root: bool) -> ChainingValue {
-        if root {
-            *merge_subtrees_root(left, right, Mode::Hash).as_bytes()
-        } else {
-            merge_subtrees_non_root(left, right, Mode::Hash)
-        }
-    }
 }
 
 impl Hasher for Blake3 {
@@ -95,7 +72,7 @@ impl Hasher for Blake3 {
     }
 
     fn hash_across(parts: &[&[u8]], strategy: &impl Strategy) -> Self::Digest {
-        tree::hash_across::<Self>(parts, strategy)
+        tree::hash_across(parts, strategy)
     }
 
     fn hash_pair(
@@ -328,8 +305,7 @@ mod tests {
         }
     }
 
-    /// Compare both backends with the reference digest across part, chunk and
-    /// subtree boundaries, including a partial last chunk and empty parts.
+    /// Part, chunk and subtree boundaries must not change the digest.
     #[test]
     fn test_hash_long_messages() {
         /// Size in bytes of a complete 16-chunk subtree.
@@ -359,26 +335,25 @@ mod tests {
             (1 << 20) + 1,
             (1 << 20) + 5000,
         ] {
+            // Include empty parts on both sides of an aligned subtree boundary.
             let message = &data[..len];
             let expected: Digest = blake3::hash(message).into();
             let (a, b) = (len / 3, len / 3 + GROUP.min(len - len / 3));
+            let (left, right) = message.split_at(GROUP.min(len));
             let splits: [Vec<&[u8]>; 4] = [
                 vec![message],
                 vec![&message[..a], &message[a..b], &message[b..]],
-                vec![&[], message, &[]],
+                vec![&[], left, &[], &[], right, &[]],
                 message.chunks(1000).collect(),
             ];
+
+            // Compare every partition with a single hash of the contiguous message.
             for parts in &splits {
                 assert_eq!(Blake3::hash(parts), expected, "len={len}");
                 assert_eq!(
                     explore(|strategy| Blake3::hash_across(parts, strategy)),
                     expected,
                     "len={len}"
-                );
-                assert_eq!(
-                    explore(|strategy| native::Blake3::hash_across(parts, strategy)),
-                    expected,
-                    "native hash must match the reference for {len} bytes"
                 );
             }
         }
@@ -392,7 +367,6 @@ mod tests {
         for batch in [&messages[..0], &messages[2..3], &messages[..]] {
             let expected: Vec<Digest> = batch.iter().map(|m| blake3::hash(m).into()).collect();
             assert_eq!(explore(|s| Blake3::hash_many(batch, s)), expected);
-            assert_eq!(explore(|s| native::Blake3::hash_many(batch, s)), expected);
         }
     }
 
