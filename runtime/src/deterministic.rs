@@ -6062,7 +6062,7 @@ mod tests {
             .with_storage_fault_config(faults);
         let (send, receive) = std::sync::mpsc::channel();
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let _signal = Runner::new(cfg).orchestrate(|world| async move {
+            Runner::new(cfg).orchestrate(|world| async move {
                 let host = world.host(Ipv4Addr::LOCALHOST.into());
                 let ctx = host.context();
                 let mut signal = ctx.stopped();
@@ -6080,10 +6080,12 @@ mod tests {
                     );
                 }
 
-                // Leave a task that needs its context when the host or the whole run ends.
+                // The task holds the shutdown subscription until cancellation and
+                // needs its context when cleanup runs.
                 let cleanup = Cleanup(ctx, send);
                 let _task = host.context().spawn(move |_| async move {
                     let _cleanup = cleanup;
+                    let _signal = signal;
                     pending::<()>().await;
                 });
 
@@ -6091,7 +6093,6 @@ mod tests {
                 if crash {
                     host.crash();
                 }
-                signal
             });
         }));
 
@@ -6121,7 +6122,7 @@ mod tests {
         let b = IpAddr::from([10, 0, 0, 2]);
         let called = Arc::new(AtomicBool::new(false));
         let observer = called.clone();
-        let (signal, checkpoint) = Runner::default().orchestrate_and_recover(|world| async move {
+        let (signal, checkpoint) = Runner::default().orchestrate_and_recover(|world| {
             let mut signal = world.host(a).context().stopped();
             let _other = world.host(b);
             let wake = waker(Arc::new(Partition(world.network(), a, b, observer)));
@@ -6130,7 +6131,7 @@ mod tests {
                     .poll_unpin(&mut task::Context::from_waker(&wake))
                     .is_pending()
             );
-            signal
+            ready(signal)
         });
 
         // The saved topology must still allow a new connection.
