@@ -218,6 +218,10 @@ fn finish_inputs<S: Simd, K: Kernel<S>, const L: usize>(
     // Compress complete blocks directly from the original slices.
     let full = len / 64;
     let aligned = inputs.map(|m| m.as_chunks::<64>().0);
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "Each block index advances all streams together. The inner loop selects the stream."
+    )]
     for i in 0..full {
         let blocks = blocks(
             simd,
@@ -280,8 +284,8 @@ impl Job for Leaf<'_> {
         //   4-byte prefix    [p abc] [defg] [h 80 0 0] [0 0 0 288]
         //   8-byte prefix    [pq ab] [cdef] [gh 80 0 ] [0 0 0 320]
         let Self(pos, data) = self;
-        let block = if let Ok(p) = <&[u8; 4]>::try_from(pos) {
-            let prefix = simd.u32x4_load(&[0, 0, 0, u32::from_be_bytes(*p)]);
+        let block = if let [a, b, c, d] = *pos {
+            let prefix = simd.u32x4_load(&[0, 0, 0, u32::from_be_bytes([a, b, c, d])]);
             let lo = simd.u32x4_load_be(data);
             let hi = simd.u32x4_load_be(&data[16..]);
             let pad = simd.u32x4_load(&[0x8000_0000, 0, 0, 0]);

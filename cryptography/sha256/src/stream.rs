@@ -55,7 +55,7 @@ impl Hasher {
     }
 
     /// Starts a new message with the initial state.
-    pub fn reset(&mut self) -> &mut Self {
+    pub const fn reset(&mut self) -> &mut Self {
         *self = Self::new();
         self
     }
