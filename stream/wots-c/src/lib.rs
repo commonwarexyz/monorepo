@@ -6,7 +6,7 @@
 //!
 //! [WOTS+C signatures]: commonware_cryptography_wots_c::ChainedSignature
 //!
-//! The default `WotsCBlake3W256Balanced` adds 276 signature bytes per record.
+//! The default `WotsCBlake3W256Balanced` adds 288 signature bytes per record.
 //! `WotsCBlake3W16` uses smaller key tables.
 //!
 //! # Handshake

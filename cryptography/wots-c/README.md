@@ -25,6 +25,10 @@ digits sum to `S`. Verification performs `l * (w - 1) - S` steps on a valid sign
 All profiles prehash the message to 256 bits, so classical collision resistance is at
 most 128 bits even with wider nodes.
 
+A chained signature adds the next public key (`n` bytes). The signer binds that key to
+the message and derives the salt prefix from the current secret key and the resulting
+digest. A chained signature takes 288 bytes with `W256` or `W256Balanced`.
+
 ## Consensus WOTS+C
 
 Each new vote spends the next one-time key and includes a path to a registered root.
