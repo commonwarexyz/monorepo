@@ -127,16 +127,19 @@
 //!                                                                     `-- rest: run queue
 //!
 //! dedicated spawn:
-//!   Workers::reserve --> factory --> new thread
-//!                                      |
-//!                                      v
-//!                               Worker::run_task
-//!                                      |
-//!                                      v
-//!                               drop Reservation
+//!   Workers::reserve --> factory --> Workers::commit
+//!                                      +-- closed --> abort, drop unpolled
+//!                                      `-- open --> new thread
+//!                                                     |
+//!                                                     v
+//!                                              Worker::run_task
+//!                                                     |
+//!                                                     v
+//!                                              drop Reservation
 //!
 //! blocking spawn:
 //!   Workers::reserve --> factory --> Workers::submit
+//!                                      +-- closed --> abort, drop unpolled
 //!                                      +-- idle thread --> wake it
 //!                                      +-- below the limit --> new thread
 //!                                      `-- otherwise --> wait in the queue
@@ -254,12 +257,14 @@
 //! closed timers before its deadline panics. A dedicated worker closes its
 //! mailbox once its root is gone.
 //!
-//! Closing the worker registry also wakes the idle blocking threads, which
-//! exit. A blocking thread still running a task, or started for a task accepted
-//! before the registry closed, takes queued tasks until none remain, then
-//! exits. Each blocking thread releases its reference to [`Shared`] before the
-//! runner stops waiting for it. Its native thread-local destructors may still
-//! run after the runner returns.
+//! Closing the worker registry also refuses dedicated and blocking spawns whose
+//! factories return afterwards, dropping them unpolled on their callers without
+//! starting a thread, and wakes the idle blocking threads, which exit. A
+//! blocking thread still running a task, or started for a task queued before
+//! the registry closed, takes queued tasks until none remain, then exits. Each
+//! blocking thread releases its reference to [`Shared`] before the runner stops
+//! waiting for it. Its native thread-local destructors may still run after the
+//! runner returns.
 //!
 //! The blocking I/O worker keeps running while blocking tasks run, the pool's
 //! shutdown included. Once every blocking thread has exited, nothing can hand
@@ -908,8 +913,13 @@ struct Launch {
     reservation: Reservation,
 }
 
-/// Transfer a reserved dedicated task and its cleanup to a new thread.
-fn launch_dedicated(launch: Launch) {
+/// Transfer a reserved dedicated task and its cleanup to a new thread, unless
+/// registration has closed.
+fn launch_dedicated(launch: Launch) -> Result<(), Launch> {
+    if !launch.shared.workers.commit() {
+        return Err(launch);
+    }
+
     #[cfg(test)]
     let launch = tests::before_dedicated_launch(launch);
 
@@ -927,6 +937,8 @@ fn launch_dedicated(launch: Launch) {
             });
         })
         .expect("failed to spawn thread");
+
+    Ok(())
 }
 
 /// Runtime capabilities and supervision context for the current task.
@@ -1013,8 +1025,8 @@ impl crate::Spawner for Context {
         };
 
         // User construction runs on the caller with no runtime borrow or lock.
-        // A reserved task remains counted through construction and launch,
-        // including when the factory unwinds or shutdown closes the registry.
+        // A reserved task remains counted through construction and launch or
+        // disposal after closure, including when the factory unwinds.
         let guard = FactoryGuard::new(&parent, metric);
         let future = f(self);
 
@@ -1029,16 +1041,24 @@ impl crate::Spawner for Context {
         // A dedicated or blocking worker polls the future as its root. An
         // ordinary spawn becomes a task of the pool.
         if let Some(reservation) = reservation {
+            let workers = shared.workers.clone();
             let launch = Launch {
                 task: Box::pin(future),
-                shared: shared.clone(),
+                shared,
                 reservation,
             };
 
-            if matches!(execution, Execution::Dedicated) {
-                launch_dedicated(launch);
+            let refused = if matches!(execution, Execution::Dedicated) {
+                launch_dedicated(launch)
             } else {
-                shared.workers.submit(launch);
+                workers.submit(launch)
+            };
+
+            if let Err(launch) = refused {
+                // Rejection after closure follows the caller's panic boundary.
+                // Cancel descendants and finish metrics before destroying captures.
+                parent.abort();
+                drop(launch);
             }
         } else if let Err(task) =
             Task::register(future, &shared.tasks, Arc::downgrade(&shared.pool))

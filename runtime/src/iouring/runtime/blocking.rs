@@ -164,8 +164,14 @@ impl Workers {
         Some(Reservation(self.clone()))
     }
 
+    /// Commit a reserved dedicated launch unless registration has closed.
+    pub(super) fn commit(&self) -> bool {
+        !self.state.lock().closed
+    }
+
     /// Stop accepting dedicated and blocking tasks while retaining every
-    /// existing reservation, and wake the idle blocking threads so they exit.
+    /// existing reservation, refuse launches whose factories return afterwards,
+    /// and wake the idle blocking threads so they exit.
     pub(super) fn close(&self) {
         let mut state = self.state.lock();
         state.closed = true;
@@ -195,12 +201,17 @@ impl Workers {
         }
     }
 
-    /// Queue a reserved blocking task and wake the most recently idle blocking
-    /// thread. Without one, start a thread while fewer than the configured
-    /// maximum hold slots. The task goes to whichever blocking thread takes the
-    /// oldest queued task next, which may be one that finishes its task first.
-    /// The caller submits once the task's factory has returned, so tasks queue
-    /// in the order of these calls rather than of their reservations.
+    /// Queue a reserved blocking task unless registration has closed, and wake
+    /// the most recently idle blocking thread. Without one, start a thread
+    /// while fewer than the configured maximum hold slots. The task goes to
+    /// whichever blocking thread takes the oldest queued task next, which may
+    /// be one that finishes its task first. The caller submits once the task's
+    /// factory has returned, so tasks queue in the order of these calls rather
+    /// than of their reservations.
+    ///
+    /// Returns `Err(launch)` after unlocking if registration has closed,
+    /// without waking or starting a thread, so the caller can abort its subtree
+    /// and destroy it unpolled outside any lock.
     ///
     /// A new thread is created under the lock and before the task is queued, so
     /// it can take the task only once the lock is released, and a failure
@@ -208,13 +219,17 @@ impl Workers {
     /// fails, after destroying the task outside the lock. It does so even
     /// while other threads hold slots, rather than queue the task behind them,
     /// since their tasks may never end or may wait for this one.
-    pub(super) fn submit(&self, launch: Launch) {
+    pub(super) fn submit(&self, launch: Launch) -> Result<(), Launch> {
         let mut state = self.state.lock();
+        if state.closed {
+            return Err(launch);
+        }
+
         if let Some(unparker) = state.idle.pop() {
             state.queue.push_back(launch);
             drop(state);
             unparker.unpark();
-            return;
+            return Ok(());
         }
 
         let max = launch.shared.cfg.max_blocking_threads.get() as usize;
@@ -227,6 +242,7 @@ impl Workers {
         }
 
         state.queue.push_back(launch);
+        Ok(())
     }
 
     /// Start the configured minimum of blocking threads for the runner of
