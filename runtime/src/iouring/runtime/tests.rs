@@ -1304,6 +1304,96 @@ fn rescue_after(
     })
 }
 
+/// Destructor captured by a future whose launch is refused after registration
+/// closes and before the supervision tree is aborted.
+pub(super) struct RefusedLaunchDrop<F: FnOnce()> {
+    /// Thread that called `spawn`, which must run this destructor.
+    pub(super) caller: ThreadId,
+    /// Descendant of the refused task, already aborted before disposal.
+    pub(super) descendant: Arc<Tree>,
+    /// Running-task metric for the refused task, already zero before disposal.
+    pub(super) running: raw::Gauge,
+    /// Unaborted sibling context used to reenter the runtime during disposal.
+    pub(super) sibling: Option<Context>,
+    /// Placement-specific check run outside runtime locks while any
+    /// reservation is still held.
+    pub(super) check: Option<F>,
+    /// Number of times this destructor ran.
+    pub(super) drops: Arc<AtomicUsize>,
+    /// Whether this destructor panics after its checks.
+    pub(super) panic_on_drop: bool,
+}
+
+impl<F: FnOnce()> Drop for RefusedLaunchDrop<F> {
+    fn drop(&mut self) {
+        assert_eq!(thread::current().id(), self.caller);
+        assert!(Tree::child(&self.descendant).1);
+        assert_eq!(self.running.get(), 0);
+
+        if let Some(check) = self.check.take() {
+            check();
+        }
+
+        // Reenter the runtime for every placement using an unaborted sibling
+        // context. Closure must refuse every nested spawn without deadlocking
+        // or invoking its factory.
+        if let Some(sibling) = self.sibling.take() {
+            for execution in [
+                Execution::Shared(false),
+                Execution::Dedicated,
+                Execution::Shared(true),
+            ] {
+                let mut nested = sibling.child("reentrant");
+                nested.execution = execution;
+                let handle = nested.spawn(|_| -> Ready<()> {
+                    panic!("a closed runner must not invoke a reentrant factory");
+                });
+
+                assert!(matches!(handle.now_or_never(), Some(Err(Error::Closed))));
+            }
+        }
+
+        self.drops.fetch_add(1, Ordering::SeqCst);
+        assert!(!self.panic_on_drop, "refused launch destructor failed");
+    }
+}
+
+/// Wait until `done` holds for the runner's blocking pool, polling again
+/// after every other piece of work on the root's worker. Panics if it does not
+/// hold within [`TEST_TIMEOUT`].
+pub(super) async fn until_blocking(context: &Context, done: impl Fn(&blocking::State) -> bool) {
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    poll_fn(|cx| {
+        if done(&context.shared.blocking.state()) {
+            Poll::Ready(())
+        } else {
+            assert!(Instant::now() < deadline, "the blocking pool's state");
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+/// A receive of one byte on `fd`, without a deadline, registered on the current
+/// worker, or handed through the proxy to the blocking I/O worker on a blocking
+/// thread.
+pub(super) fn register_recv(fd: Arc<OwnedFd>) -> Operation {
+    Operation::register(Request::Recv(RecvRequest {
+        fd,
+        buf: IoBufMut::with_capacity(1),
+        offset: 0,
+        len: 1,
+        exact: true,
+        deadline: None,
+    }))
+}
+
+/// The name of the current thread.
+pub(super) fn thread_name() -> Option<String> {
+    thread::current().name().map(str::to_string)
+}
+
 #[test]
 fn test_config_validation_before_startup() {
     // The documented defaults are valid.
@@ -2103,60 +2193,6 @@ fn test_reservation_covers_factory_construction_through_shutdown() {
     }
 }
 
-/// Destructor captured by a future whose launch is refused after registration
-/// closes and before the supervision tree is aborted.
-pub(super) struct RefusedLaunchDrop<F: FnOnce()> {
-    /// Thread that called `spawn`, which must run this destructor.
-    pub(super) caller: ThreadId,
-    /// Descendant of the refused task, already aborted before disposal.
-    pub(super) descendant: Arc<Tree>,
-    /// Running-task metric for the refused task, already zero before disposal.
-    pub(super) running: raw::Gauge,
-    /// Unaborted sibling context used to reenter the runtime during disposal.
-    pub(super) sibling: Option<Context>,
-    /// Placement-specific check run outside runtime locks while any
-    /// reservation is still held.
-    pub(super) check: Option<F>,
-    /// Number of times this destructor ran.
-    pub(super) drops: Arc<AtomicUsize>,
-    /// Whether this destructor panics after its checks.
-    pub(super) panic_on_drop: bool,
-}
-
-impl<F: FnOnce()> Drop for RefusedLaunchDrop<F> {
-    fn drop(&mut self) {
-        assert_eq!(thread::current().id(), self.caller);
-        assert!(Tree::child(&self.descendant).1);
-        assert_eq!(self.running.get(), 0);
-
-        if let Some(check) = self.check.take() {
-            check();
-        }
-
-        // Reenter the runtime for every placement using an unaborted sibling
-        // context. Closure must refuse every nested spawn without deadlocking
-        // or invoking its factory.
-        if let Some(sibling) = self.sibling.take() {
-            for execution in [
-                Execution::Shared(false),
-                Execution::Dedicated,
-                Execution::Shared(true),
-            ] {
-                let mut nested = sibling.child("reentrant");
-                nested.execution = execution;
-                let handle = nested.spawn(|_| -> Ready<()> {
-                    panic!("a closed runner must not invoke a reentrant factory");
-                });
-
-                assert!(matches!(handle.now_or_never(), Some(Err(Error::Closed))));
-            }
-        }
-
-        self.drops.fetch_add(1, Ordering::SeqCst);
-        assert!(!self.panic_on_drop, "refused launch destructor failed");
-    }
-}
-
 /// An ordinary spawn whose factory returns after shutdown closes the task set
 /// and before the supervision tree is aborted is refused and dropped unpolled
 /// on its caller, where a reentrant destructor works and a panicking one
@@ -2563,42 +2599,6 @@ fn test_completed_dedicated_task_leaves_dedicated_spawns_open() {
 
         assert_eq!(result, 11);
     });
-}
-
-/// Wait until `done` holds for the runner's blocking pool, polling again
-/// after every other piece of work on the root's worker. Panics if it does not
-/// hold within [`TEST_TIMEOUT`].
-pub(super) async fn until_blocking(context: &Context, done: impl Fn(&blocking::State) -> bool) {
-    let deadline = Instant::now() + TEST_TIMEOUT;
-    poll_fn(|cx| {
-        if done(&context.shared.blocking.state()) {
-            Poll::Ready(())
-        } else {
-            assert!(Instant::now() < deadline, "the blocking pool's state");
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-    })
-    .await;
-}
-
-/// A receive of one byte on `fd`, without a deadline, registered on the current
-/// worker, or handed through the proxy to the blocking I/O worker on a blocking
-/// thread.
-pub(super) fn register_recv(fd: Arc<OwnedFd>) -> Operation {
-    Operation::register(Request::Recv(RecvRequest {
-        fd,
-        buf: IoBufMut::with_capacity(1),
-        offset: 0,
-        len: 1,
-        exact: true,
-        deadline: None,
-    }))
-}
-
-/// The name of the current thread.
-pub(super) fn thread_name() -> Option<String> {
-    thread::current().name().map(str::to_string)
 }
 
 #[test]

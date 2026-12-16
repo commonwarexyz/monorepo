@@ -668,6 +668,111 @@ mod tests {
         }
     }
 
+    /// Wait until every blocking task has released its reservation and every
+    /// blocking thread that holds a slot waits idle.
+    async fn until_blocking_idle(context: &Context) {
+        until_blocking(context, |state| {
+            state.reservations == 0 && state.idle.len() == state.slots
+        })
+        .await;
+    }
+
+    /// A waker that the blocking I/O worker wakes with a receive's result. It
+    /// reports the wake, holds the worker until released, if given a release, and
+    /// then fails the worker, if asked to.
+    struct HoldingWaker {
+        /// Reports the first wake.
+        woken: Mutex<Option<mpsc::Sender<()>>>,
+        /// Holds the waking worker until the test sends on it or drops it.
+        release: Option<Mutex<mpsc::Receiver<()>>>,
+        /// Whether the wake then fails the waking worker.
+        fail: bool,
+    }
+
+    impl Wake for HoldingWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let Some(woken) = self.woken.lock().take() else {
+                return;
+            };
+
+            let _ = woken.send(());
+            if let Some(release) = &self.release {
+                let _ = release.lock().recv_timeout(TEST_TIMEOUT);
+            }
+
+            assert!(!self.fail, "blocking I/O waker failed");
+        }
+    }
+
+    /// On a blocking task, register a receive on a new socket and poll it with a
+    /// [`HoldingWaker`], then complete it, so the blocking I/O worker wakes that
+    /// waker. Returns the pending receive, the channel that reports the wake, and
+    /// the release of a holding waker.
+    fn wake_blocking_io(
+        hold: bool,
+        fail: bool,
+    ) -> (Operation, mpsc::Receiver<()>, Option<mpsc::Sender<()>>) {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let (woken, waking) = mpsc::channel();
+        let (release, released) = if hold {
+            let (release, released) = mpsc::channel();
+            (Some(release), Some(Mutex::new(released)))
+        } else {
+            (None, None)
+        };
+
+        let waker = Waker::from(Arc::new(HoldingWaker {
+            woken: Mutex::new(Some(woken)),
+            release: released,
+            fail,
+        }));
+
+        // Without data, the receive cannot complete before this poll installs the
+        // waker.
+        let mut recv = register_recv(Arc::new(socket.into()));
+        let polled = Pin::new(&mut recv).poll(&mut TaskContext::from_waker(&waker));
+        assert!(polled.is_pending());
+        peer.write_all(b"x").unwrap();
+        (recv, waking, release)
+    }
+
+    /// A waker whose destruction records whether its thread was unwinding, then
+    /// fails.
+    struct FailingDropWaker(Arc<Mutex<Option<bool>>>);
+
+    // The destructor performs the callback, which Waker::noop cannot model.
+    #[allow(clippy::manual_noop_waker)]
+    impl Wake for FailingDropWaker {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for FailingDropWaker {
+        fn drop(&mut self) {
+            *self.0.lock() = Some(thread::panicking());
+            panic!("observer waker destructor failed");
+        }
+    }
+
+    /// Polls an operation once more when dropped, with a waker other than its
+    /// last poll's, and records whether the operation reported closure.
+    struct FinalPoll(Operation, Arc<AtomicBool>);
+
+    impl Drop for FinalPoll {
+        fn drop(&mut self) {
+            let polled = self
+                .0
+                .poll_unpin(&mut TaskContext::from_waker(Waker::noop()));
+
+            let closed = matches!(polled, Poll::Ready(Err(Error::Closed)));
+            self.1.store(closed, Ordering::SeqCst);
+        }
+    }
+
     #[test]
     fn test_blocking_reservation_before_close_remains_counted_until_release() {
         let pool = Arc::new(blocking::Pool::default());
@@ -918,15 +1023,6 @@ mod tests {
                 .await;
             }
         });
-    }
-
-    /// Wait until every blocking task has released its reservation and every
-    /// blocking thread that holds a slot waits idle.
-    async fn until_blocking_idle(context: &Context) {
-        until_blocking(context, |state| {
-            state.reservations == 0 && state.idle.len() == state.slots
-        })
-        .await;
     }
 
     #[test]
@@ -1383,70 +1479,6 @@ mod tests {
         }
 
         fs::remove_dir_all(directory).unwrap();
-    }
-
-    /// A waker that the blocking I/O worker wakes with a receive's result. It
-    /// reports the wake, holds the worker until released, if given a release, and
-    /// then fails the worker, if asked to.
-    struct HoldingWaker {
-        /// Reports the first wake.
-        woken: Mutex<Option<mpsc::Sender<()>>>,
-        /// Holds the waking worker until the test sends on it or drops it.
-        release: Option<Mutex<mpsc::Receiver<()>>>,
-        /// Whether the wake then fails the waking worker.
-        fail: bool,
-    }
-
-    impl Wake for HoldingWaker {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            let Some(woken) = self.woken.lock().take() else {
-                return;
-            };
-
-            let _ = woken.send(());
-            if let Some(release) = &self.release {
-                let _ = release.lock().recv_timeout(TEST_TIMEOUT);
-            }
-
-            assert!(!self.fail, "blocking I/O waker failed");
-        }
-    }
-
-    /// On a blocking task, register a receive on a new socket and poll it with a
-    /// [`HoldingWaker`], then complete it, so the blocking I/O worker wakes that
-    /// waker. Returns the pending receive, the channel that reports the wake, and
-    /// the release of a holding waker.
-    fn wake_blocking_io(
-        hold: bool,
-        fail: bool,
-    ) -> (Operation, mpsc::Receiver<()>, Option<mpsc::Sender<()>>) {
-        let (socket, mut peer) = UnixStream::pair().unwrap();
-        socket.set_nonblocking(true).unwrap();
-        let (woken, waking) = mpsc::channel();
-        let (release, released) = if hold {
-            let (release, released) = mpsc::channel();
-            (Some(release), Some(Mutex::new(released)))
-        } else {
-            (None, None)
-        };
-
-        let waker = Waker::from(Arc::new(HoldingWaker {
-            woken: Mutex::new(Some(woken)),
-            release: released,
-            fail,
-        }));
-
-        // Without data, the receive cannot complete before this poll installs the
-        // waker.
-        let mut recv = register_recv(Arc::new(socket.into()));
-        let polled = Pin::new(&mut recv).poll(&mut TaskContext::from_waker(&waker));
-        assert!(polled.is_pending());
-        peer.write_all(b"x").unwrap();
-        (recv, waking, release)
     }
 
     /// A first failure of the blocking I/O worker during shutdown cleanup, after
@@ -2059,38 +2091,6 @@ mod tests {
             until_blocking(&context, |state| state.reservations == 0).await;
             assert!(matches!(recv.await, Err(Error::Closed)));
         });
-    }
-
-    /// A waker whose destruction records whether its thread was unwinding, then
-    /// fails.
-    struct FailingDropWaker(Arc<Mutex<Option<bool>>>);
-
-    // The destructor performs the callback, which Waker::noop cannot model.
-    #[allow(clippy::manual_noop_waker)]
-    impl Wake for FailingDropWaker {
-        fn wake(self: Arc<Self>) {}
-    }
-
-    impl Drop for FailingDropWaker {
-        fn drop(&mut self) {
-            *self.0.lock() = Some(thread::panicking());
-            panic!("observer waker destructor failed");
-        }
-    }
-
-    /// Polls an operation once more when dropped, with a waker other than its
-    /// last poll's, and records whether the operation reported closure.
-    struct FinalPoll(Operation, Arc<AtomicBool>);
-
-    impl Drop for FinalPoll {
-        fn drop(&mut self) {
-            let polled = self
-                .0
-                .poll_unpin(&mut TaskContext::from_waker(Waker::noop()));
-
-            let closed = matches!(polled, Poll::Ready(Err(Error::Closed)));
-            self.1.store(closed, Ordering::SeqCst);
-        }
     }
 
     /// A blocking task that panics drops its pending operations during the unwind,
