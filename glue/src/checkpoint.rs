@@ -59,6 +59,8 @@ pub struct Authority<V> {
 
 /// One durable base for the frozen prefix shared by the opening's candidates.
 ///
+/// The frozen prefix ends at the last ordered output before a candidate's
+/// payment tail. The base height counts ordered outputs and cannot exceed it.
 /// Candidate-specific suffixes and payment data stay in the application's
 /// custody. Check each one separately with [Self::holds].
 pub struct Pin<E: Context, B: Block + Codec> {
@@ -196,6 +198,9 @@ impl<E: Context, B: Block + Codec> Pin<E, B> {
     /// the selected lineage, state, floor, ordered suffix and payment data
     /// for this exact candidate are pinned and available to other replicas.
     /// Recheck those holds on restart, even when the block is still present.
+    ///
+    /// Returns false without calling `retained` when the candidate closes
+    /// another epoch or its frozen prefix ends below the pinned base.
     pub fn holds(
         &self,
         candidate: &Candidate<B::Digest>,
