@@ -1188,8 +1188,9 @@ mod tests {
             let [(one, first), (two, second)] = finalized_chain::<CodingHarness, 2>(&schemes);
             let proof = CodingHarness::make_notarization(first.proposal.clone(), &schemes, QUORUM);
             let prefix = "peer-reads";
+            let stores = context.child("stores");
             let (certificates, blocks) =
-                <Prunable as Stores<CodingHarness>>::open(&context.child("stores"), prefix).await;
+                <Prunable as Stores<CodingHarness>>::open(&stores, prefix).await;
             let config = actor_config::<CodingHarness>(
                 prefix,
                 ConstantProvider::new(schemes[0].clone()),
