@@ -42,6 +42,16 @@ use std::{num::NonZeroU64, ops::RangeInclusive};
 #[cfg(test)]
 pub(crate) mod tests;
 
+/// Returns the height of the block checkpoint `checkpoint` certifies when checkpoints are taken
+/// every `interval` blocks, or `None` if it exceeds the height space.
+pub(crate) fn block_height(checkpoint: Height, interval: NonZeroU64) -> Option<Height> {
+    checkpoint
+        .get()
+        .checked_add(1)?
+        .checked_mul(interval.get())
+        .map(|end| Height::new(end - 1))
+}
+
 /// Trusted signing parameters from the selected epoch history.
 ///
 /// Use the chain's signing namespace and global checkpoint interval. The range
@@ -144,13 +154,8 @@ impl<E: Context, B: Block + Codec> Pin<E, B> {
             return Ok(self);
         };
         let item = &certificate.item;
-        let end = item
-            .height
-            .get()
-            .checked_add(1)
-            .and_then(|count| count.checked_mul(authority.interval.get()));
         if item.epoch != authority.epoch
-            || end.map(|value| value - 1) != Some(height.get())
+            || block_height(item.height, authority.interval) != Some(height)
             || item.digest != block.digest()
             || !certificate.verify(rng, verifier, strategy)
         {
