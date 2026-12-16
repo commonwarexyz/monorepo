@@ -45,9 +45,8 @@ const REPLAY_BATCH_BYTES: usize = 8 * 1024 * 1024;
 /// Regions filled concurrently by one request.
 const CONCURRENT_FILLS: usize = 8;
 
-/// Digests in each sealed chunk of a [Level]. A clone copies fewer than this many digests per
-/// level. One less than a power of two leaves room for a chunk's reference counts, so a chunk of
-/// 32-byte digests fills a 2048-byte allocation.
+/// Digests per sealed chunk of a [Level]. With 32-byte digests, 63 entries leave room for the
+/// reference counts within 2048 bytes. A clone copies at most 62 tail digests per level.
 const CHUNK_LEN: usize = 63;
 
 /// Born nodes of one resident height at or past the boundary, in ordinal order.
@@ -72,9 +71,8 @@ struct Level<D> {
     /// Ordinal of the first digest of chunk 0. A chunk is dropped once `first` passes its last
     /// digest.
     origin: u64,
-    /// Full chunks of [CHUNK_LEN] digests by index. A clone shares every chunk, whatever their
-    /// number. Sealing a chunk or dropping chunks changes only the nodes of the map above them,
-    /// and copies those a clone still shares.
+    /// Full chunks of [CHUNK_LEN] digests. Sealing or trimming copies only shared nodes on the
+    /// affected map path.
     sealed: Map<Arc<[D; CHUNK_LEN]>>,
     /// Chunks sealed so far, including dropped ones.
     chunks: u64,
@@ -1437,16 +1435,18 @@ mod tests {
             assert_eq!(level.get(ordinal), Some(ordinal));
         }
         for chunk in 0..level.first_chunk() {
-            assert!(level.sealed.get(chunk).is_none(), "chunk {chunk} retained");
+            assert!(
+                level.sealed.get(chunk).is_none(),
+                "trimmed chunk {chunk} must be absent"
+            );
         }
         let capacity = level.capacity();
         assert!(capacity >= level.len());
         assert!(capacity <= level.len() + 2 * CHUNK_LEN);
     }
 
-    /// A level reads every held ordinal across its sealed chunks and its tail while the chunk
-    /// map grows to three levels, and drops from the front inside a chunk, to a chunk edge, past
-    /// whole nodes of the map, into the tail, and to the end.
+    /// Check every retained ordinal as the map grows to three levels. Trim inside a chunk, at a
+    /// chunk boundary, past whole subtrees, into the tail and finally to the end.
     #[test]
     fn level_reads_across_chunks_and_drops_from_front() {
         let chunk = CHUNK_LEN as u64;
@@ -1614,8 +1614,8 @@ mod tests {
         for ordinal in 0..2 * CHUNK_LEN as u64 {
             level.push(ordinal);
         }
-        let [first, second] =
-            [0, 1].map(|index| Arc::downgrade(level.sealed.get(index).expect("chunk is sealed")));
+        let [first, second] = [0, 1]
+            .map(|index| Arc::downgrade(level.sealed.get(index).expect("chunk must be sealed")));
 
         // A clone keeps the chunk the original drops.
         let frozen = level.clone();

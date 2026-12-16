@@ -68,9 +68,8 @@ const SEED_CHUNK: u64 = 1 << 20;
 /// Criterion samples per benchmark.
 const SAMPLES: usize = 100;
 
-/// Warm-up and measurement time per benchmark. The reported step is a small part of each cycle,
-/// so a budget this short makes every sample about one cycle and every benchmark about [SAMPLES]
-/// cycles, whatever the step costs.
+/// Warm-up and measurement time per benchmark. Keep this short because each timed step requires a
+/// full cycle of database work.
 const BUDGET: Duration = Duration::from_millis(1);
 
 /// A captured snapshot, kept alive only to be dropped later.

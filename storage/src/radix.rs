@@ -5,14 +5,13 @@ use std::sync::Arc;
 /// Bits of a key consumed by each node.
 const BITS: u32 = 5;
 
-/// Children or values held by each node. A change copies at most this many pointers for each
-/// node between the root and the changed key that a clone still shares.
+/// Slots per node. Updating a shared node copies its child references or clones its leaf values.
 pub(crate) const FANOUT: usize = 1 << BITS;
 
 /// A [Map] copies a shared node before changing it.
 ///
-/// A node lives only behind an [Arc], so the size of its larger variant costs no moves, and
-/// boxing that variant would add a pointer to follow at every level of a lookup.
+/// Each node already lives behind an [Arc]. Keeping both variants inline avoids a second pointer
+/// lookup at each level.
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
 enum Node<T> {
@@ -96,8 +95,7 @@ impl<T> Map<T> {
 }
 
 impl<T: Clone> Map<T> {
-    /// Stores `value` at `key`, returning the value it replaces. Creates the nodes that lead to
-    /// `key` and copies those a clone shares.
+    /// Store `value` at `key` and return the previous value, if any.
     pub(crate) fn insert(&mut self, key: u64, value: T) -> Option<T> {
         // Add levels above the root until it covers the key. An empty map starts over from
         // one level.
