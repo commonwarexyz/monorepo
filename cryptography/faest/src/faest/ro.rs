@@ -935,17 +935,23 @@ mod tests {
             })
         });
 
-        // Compare the entire state after permutation, including the final group of streams.
-        check_consistent(|| {
-            struct Wrap([[u64; STREAMS]; KECCAK_WORDS]);
-            impl<S: Simd> Operation<S> for Wrap {
-                type Output = [[u64; STREAMS]; KECCAK_WORDS];
-                fn portable(mut self, simd: S) -> Self::Output {
-                    simd.execute(PermuteStreams(&mut self.0, STREAMS));
-                    self.0
+        // Compare active lanes across counts that exercise full groups, partial vectors, and the
+        // Armv9 3 + 1 scalar tail.
+        for count in [1, 2, 3, 4, STREAMS] {
+            check_consistent(|| {
+                struct Wrap([[u64; STREAMS]; KECCAK_WORDS], usize);
+                impl<S: Simd> Operation<S> for Wrap {
+                    type Output = [[u64; STREAMS]; KECCAK_WORDS];
+                    fn portable(mut self, simd: S) -> Self::Output {
+                        simd.execute(PermuteStreams(&mut self.0, self.1));
+                        for row in &mut self.0 {
+                            row[self.1..].fill(0);
+                        }
+                        self.0
+                    }
                 }
-            }
-            Wrap(init)
-        });
+                Wrap(init, count)
+            });
+        }
     }
 }
