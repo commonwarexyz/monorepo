@@ -1784,12 +1784,13 @@ mod tests {
                         marker.clone().await.unwrap();
                     }
                 }
-                *context.storage_fault_config().write() =
-                    FaultConfig::default().write(WriteConfig {
+                context
+                    .storage()
+                    .set_config(FaultConfig::default().write(WriteConfig {
                         failure_rate: probability!(0.0),
                         retention_rate: retention,
                         mode,
-                    });
+                    }));
                 for section in [1, 2] {
                     let id = generations + 1;
                     (journal, _, _, _) = journal
@@ -1815,7 +1816,7 @@ mod tests {
             let maximum = generations + 1;
             let (counts, checkpoint) =
                 deterministic::Runner::from(checkpoint).start_and_recover(|context| async move {
-                    *context.storage_fault_config().write() = FaultConfig::default();
+                    context.storage().set_config(FaultConfig::default());
                     let cfg = test_cfg();
                     let journal = init_tracked(&context, cfg, "close-crash-metadata").await;
                     assert_marker_prefixes(&journal, minimum, maximum).await
@@ -6195,12 +6196,14 @@ mod tests {
                     (journal, _) = journal.prune(1).await.unwrap();
 
                     // Fail removals at random until one destroy stops with one marker copy left.
-                    *context.storage_fault_config().write() = deterministic::FaultConfig {
+                    context.storage().set_config(deterministic::FaultConfig {
                         remove_rate: Some(probability!(0.5)),
                         ..Default::default()
-                    };
+                    });
                     let failed = journal.destroy().await.is_err();
-                    *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+                    context
+                        .storage()
+                        .set_config(deterministic::FaultConfig::default());
                     failed
                         && context
                             .scan(MARKERS)
@@ -6251,11 +6254,11 @@ mod tests {
             let (pruned, checkpoint) = deterministic::Runner::default().start_and_recover({
                 let faults = faults.clone();
                 |context| async move {
-                    context.storage_fault_config().write().reorder_rate = if reorder {
+                    context.storage().set_reorder_rate(if reorder {
                         probability!(0.75)
                     } else {
                         probability!(0.0)
-                    };
+                    });
                     let context = MutationFaultContext {
                         inner: context,
                         faults: faults.clone(),
@@ -6377,11 +6380,11 @@ mod tests {
             let (pruned, checkpoint) = deterministic::Runner::default().start_and_recover({
                 let faults = faults.clone();
                 |context| async move {
-                    context.storage_fault_config().write().reorder_rate = if reorder {
+                    context.storage().set_reorder_rate(if reorder {
                         probability!(0.75)
                     } else {
                         probability!(0.0)
-                    };
+                    });
                     let context = MutationFaultContext {
                         inner: context,
                         faults: faults.clone(),

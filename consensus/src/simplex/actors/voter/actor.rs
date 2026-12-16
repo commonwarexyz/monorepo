@@ -46,7 +46,7 @@ use core::{
 };
 use rand_core::CryptoRng;
 use std::{
-    num::NonZeroUsize,
+    num::{NonZeroU64, NonZeroUsize},
     pin::Pin,
     task::{self, Poll},
 };
@@ -162,11 +162,13 @@ pub struct Actor<
 
     certificate_config: <S::Certificate as Read>::Cfg,
     partition: String,
+    views_per_section: NonZeroU64,
     replay_buffer: NonZeroUsize,
     write_buffer: NonZeroUsize,
     page_cache: CacheRef,
     journal: Option<Journal<E, Artifact<S, D>>>,
-    dirty_section: Option<View>,
+    dirty_view: Option<View>,
+    last_signed: Option<(u64, View)>,
 
     mailbox_receiver: mailbox::Receiver<Message<S, D>>,
 
@@ -249,11 +251,13 @@ impl<
 
                 certificate_config,
                 partition: cfg.partition,
+                views_per_section: cfg.views_per_section,
                 replay_buffer: cfg.replay_buffer,
                 write_buffer: cfg.write_buffer,
                 page_cache: cfg.page_cache,
                 journal: None,
-                dirty_section: None,
+                dirty_view: None,
+                last_signed: None,
 
                 mailbox_receiver,
 
@@ -281,33 +285,68 @@ impl<
         Some(elapsed.as_secs_f64())
     }
 
-    /// Drops views and journal entries that are below the activity floor.
+    /// Groups consecutive views into sections. Replay recognizes legacy journals
+    /// because only a width of one maps a nonzero view to its own number.
+    fn journal_section(&self, view: View) -> u64 {
+        view.get() / self.views_per_section
+    }
+
+    /// Prunes inactive rounds and keeps the journal evidence needed to recover the signer.
     async fn prune_views(mut self) -> Self {
-        let removed = self.state.prune();
-        if removed.is_empty() {
-            return self;
-        }
-        for view in &removed {
+        for view in self.state.prune() {
             debug!(
                 %view,
                 last_finalized = %self.state.last_finalized(),
                 "pruned view"
             );
         }
-        let min_active = self.state.min_active();
-        if self.journal.is_some() {
+
+        // A quorum can advance without us. Stop pruning at the vote that spent our highest slot,
+        // even if its round has left memory.
+        let mut min = self.state.min_active();
+        if let Some((_, view)) = self.last_signed {
+            min = min.min(view);
+        }
+
+        // A skipped view or a newly synced vote can release a section even
+        // when no in-memory round was evicted.
+        let section = self.journal_section(min);
+        if let Some(oldest) = self.journal.as_ref().and_then(Journal::oldest_section)
+            && oldest < section
+        {
+            assert!(
+                self.dirty_view.is_none(),
+                "the journal must be synced before pruning"
+            );
             let span = info_span!(
                 "simplex.voter.journal.prune",
                 epoch = self.state.epoch().traced(),
-                min = min_active.traced()
+                min = min.traced()
             );
             rebind(&mut self.journal, |journal| {
-                journal.prune(min_active.get()).instrument(span)
+                journal.prune(section).instrument(span)
             })
             .await
             .expect("unable to prune journal");
         }
         self
+    }
+
+    /// Tracks the view that spent the highest local slot. A late vote can spend a higher slot in an
+    /// earlier view, so journal order alone cannot identify it.
+    ///
+    /// ```text
+    /// signing order     nullify(2)    finalize(1)
+    /// slot                   0             1
+    /// per-view scan        second        first
+    /// same-section scan    first         second
+    /// ```
+    fn record_signed_slot(&mut self, artifact: &Artifact<S, D>) {
+        if let Some(slot) = self.state.recover_artifact(artifact)
+            && self.last_signed.is_none_or(|(highest, _)| slot > highest)
+        {
+            self.last_signed = Some((slot, artifact.view()));
+        }
     }
 
     /// Appends a verified message to the journal.
@@ -320,18 +359,20 @@ impl<
     /// replay do not re-journal the artifacts they restore.
     async fn append_journal(mut self, artifact: Artifact<S, D>) -> Self {
         if self.journal.is_some() {
+            self.record_signed_slot(&artifact);
             let view = artifact.view();
+            let section = self.journal_section(view);
             rebind(&mut self.journal, |journal| {
-                journal.append(view.get(), &artifact)
+                journal.append(section, &artifact)
             })
             .await
             .expect("unable to append to journal");
-            match self.dirty_section {
+            match self.dirty_view {
                 Some(dirty) => assert_eq!(
                     dirty, view,
-                    "one voter iteration must append to a single journal section"
+                    "journal appends in one voter iteration must share a view"
                 ),
-                None => self.dirty_section = Some(view),
+                None => self.dirty_view = Some(view),
             }
         }
         self
@@ -345,7 +386,7 @@ impl<
     /// certification only in the next iteration, so a durable child certification
     /// implies its parent anchor is durable. A single sync coalesces all appends.
     async fn sync_journal(mut self) -> Self {
-        let Some(view) = self.dirty_section else {
+        let Some(view) = self.dirty_view else {
             return self;
         };
         let span = info_span!(
@@ -353,12 +394,13 @@ impl<
             epoch = self.state.epoch().traced(),
             view = view.traced()
         );
+        let section = self.journal_section(view);
         rebind(&mut self.journal, |journal| {
-            journal.sync(view.get()).instrument(span)
+            journal.sync(section).instrument(span)
         })
         .await
         .expect("unable to sync journal");
-        self.dirty_section = None;
+        self.dirty_view = None;
         self
     }
 
@@ -583,24 +625,19 @@ impl<
         }
     }
 
-    /// Handle a timeout.
-    ///
-    /// Builds a nullify vote for the current view (as many times as required
-    /// until we exit the view) and records it on the first attempt. Returns
-    /// the vote for broadcast by [Self::notify], along with the best entry
-    /// certificate for the current view (on retry) to help others enter it
-    /// (see [State::get_best_certificate]).
+    /// Returns the current view's nullify vote for [Self::notify] to broadcast. A retry pairs the
+    /// cached vote with the best available entry certificate from [State::get_best_certificate].
     async fn timeout(
         mut self,
         reason: TimeoutReason,
     ) -> (Self, Option<(Nullify<S>, Option<Certificate<S, D>>)>) {
-        // Construct a nullify vote for the current view
+        // A listener or a signer without a vote has nothing to broadcast.
         let view = self.state.current_view();
         let Some((retry, nullify)) = self.state.construct_nullify(view, reason) else {
             return (self, None);
         };
 
-        // Persist the nullify if it is a first attempt
+        // Journal the vote once. Retries reuse the signed bytes, including after replay.
         if !retry {
             self = self
                 .append_journal(Artifact::Nullify(nullify.clone()))
@@ -608,10 +645,8 @@ impl<
             return (self, Some((nullify, None)));
         }
 
-        // Include entry to help others enter the view (if on retry).
-        //
-        // We don't worry about recording this certificate because it must've already existed (and thus
-        // we must've already broadcast and persisted it).
+        // The entry certificate can help a peer catch up to this view. Sending it again adds no new
+        // decision to the journal.
         let entry = self.state.get_best_certificate();
         (self, Some((nullify, entry)))
     }
@@ -982,7 +1017,7 @@ impl<
         staged: Staged<S, D>,
     ) {
         assert!(
-            self.dirty_section.is_none(),
+            self.dirty_view.is_none(),
             "journal must be synced before broadcast"
         );
 
@@ -1040,6 +1075,65 @@ impl<
         }
     }
 
+    /// Restores one section in view order and leaves the buffer ready for reuse.
+    async fn replay_section(
+        mut self,
+        resolver: &mut resolver::Mailbox<S, D>,
+        artifacts: &mut Vec<Artifact<S, D>>,
+    ) -> Self {
+        // Parents must precede children. A stable sort keeps each notarization
+        // ahead of its certification within the same view.
+        //
+        //   views per section = 10
+        //   append    7  9a   8  9b  |  11  10
+        //   replay    7   8  9a  9b  |  10  11
+        artifacts.sort_by_key(Viewable::view);
+
+        // The journal stays detached until replay finishes, so the live handlers
+        // can restore certificates without appending them again.
+        for artifact in artifacts.drain(..) {
+            self.state.replay(&artifact);
+            match artifact {
+                Artifact::Notarize(notarize) => {
+                    self.reporter.report(Activity::Notarize(notarize));
+                }
+                Artifact::Notarization(notarization) => {
+                    (self, _) = self.handle_notarization(notarization.clone()).await;
+                    resolver.updated(Certificate::Notarization(notarization.clone()));
+                    self.reporter.report(Activity::Notarization(notarization));
+                }
+                Artifact::Certification(round, success) => {
+                    let notarization;
+                    (self, notarization) = self.handle_certification(round.view(), success).await;
+                    let Some(notarization) = notarization else {
+                        continue;
+                    };
+                    resolver.certified(notarization.clone(), success);
+                    if success {
+                        self.reporter.report(Activity::Certification(notarization));
+                    }
+                }
+                Artifact::Nullify(nullify) => {
+                    self.reporter.report(Activity::Nullify(nullify));
+                }
+                Artifact::Nullification(nullification) => {
+                    (self, _) = self.handle_nullification(nullification.clone()).await;
+                    resolver.updated(Certificate::Nullification(nullification.clone()));
+                    self.reporter.report(Activity::Nullification(nullification));
+                }
+                Artifact::Finalize(finalize) => {
+                    self.reporter.report(Activity::Finalize(finalize));
+                }
+                Artifact::Finalization(finalization) => {
+                    (self, _) = self.handle_finalization(finalization.clone()).await;
+                    resolver.updated(Certificate::Finalization(finalization.clone()));
+                    self.reporter.report(Activity::Finalization(finalization));
+                }
+            }
+        }
+        self
+    }
+
     /// Spawns the actor event loop with the provided channels.
     pub fn start(
         mut self,
@@ -1083,8 +1177,7 @@ impl<
         .await
         .expect("unable to open journal");
 
-        // Add initial view from the configured floor. Replay skips all
-        // artifacts at or below the floor's view.
+        // Apply the floor to round replay only after recovering the signing slot.
         let floor = self.floor.take().expect("floor not initialized");
         let replay_floor = floor.view();
 
@@ -1108,15 +1201,45 @@ impl<
         });
 
         // Rebuild from journal, nested under the startup span.
-        let replayed;
-        (self, replayed) = async {
-            while let Some(artifact) = replay.next().await {
-                let (_, _, _, artifact) = artifact.expect("unable to replay journal");
+        self = async {
+            let mut previous_section = None;
+            let mut artifacts = Vec::new();
+            while let Some(record) = replay.next().await {
+                let (section, .., artifact) = record.expect("unable to replay journal");
+                let view = artifact.view();
+
+                // Inspect the first record even if the replay floor covers it.
+                // Every recorded view is positive, so dividing by any width greater than one
+                // gives `section < view`. A single match identifies a per-view journal.
+                //
+                //   view                 1  2  3  4  5  6  7  8
+                //   section = view / 1   1  2  3  4  5  6  7  8
+                //   section = view / 4   0  0  0  1  1  1  1  2
+                if previous_section.is_none() && section == view.get() {
+                    self.views_per_section = NonZeroU64::MIN;
+                }
+
+                // Sections arrive in order. Replay each one before buffering the next.
+                if previous_section.is_some_and(|previous| previous != section) {
+                    self = self.replay_section(&mut resolver, &mut artifacts).await;
+                }
+                previous_section = Some(section);
+
+                // Check every record against the layout selected by the first.
+                assert_eq!(
+                    self.journal_section(view),
+                    section,
+                    "voter journal section for view {} is incompatible with views_per_section={}",
+                    view,
+                    self.views_per_section
+                );
+
+                // The vote that spent our highest slot can be at or below the replay floor.
+                self.record_signed_slot(&artifact);
 
                 // A journaled finalization at or above the floor already anchors later restarts
                 // there, so the configured floor need not be journaled.
-                if matches!(artifact, Artifact::Finalization(_)) && artifact.view() >= replay_floor
-                {
+                if matches!(artifact, Artifact::Finalization(_)) && view >= replay_floor {
                     floor_finalization = None;
                 }
 
@@ -1126,63 +1249,18 @@ impl<
                 // same-term view), so the gate would treat it as healed anyway.
                 // If the gate ever stops keying off last_finalized, this skip
                 // must be revisited.
-                if artifact.view() <= replay_floor {
-                    continue;
+                if view > replay_floor {
+                    artifacts.push(artifact);
                 }
-
-                self.state.replay(&artifact);
-                match artifact {
-                    Artifact::Notarize(notarize) => {
-                        self.reporter.report(Activity::Notarize(notarize));
-                    }
-                    Artifact::Notarization(notarization) => {
-                        (self, _) = self.handle_notarization(notarization.clone()).await;
-                        resolver.updated(Certificate::Notarization(notarization.clone()));
-                        self.reporter.report(Activity::Notarization(notarization));
-                    }
-                    Artifact::Certification(round, success) => {
-                        let notarization;
-                        (self, notarization) =
-                            self.handle_certification(round.view(), success).await;
-                        let Some(notarization) = notarization else {
-                            continue;
-                        };
-                        resolver.certified(notarization.clone(), success);
-                        if success {
-                            self.reporter.report(Activity::Certification(notarization));
-                        }
-                    }
-                    Artifact::Nullify(nullify) => {
-                        self.reporter.report(Activity::Nullify(nullify));
-                    }
-                    Artifact::Nullification(nullification) => {
-                        (self, _) = self.handle_nullification(nullification.clone()).await;
-                        resolver.updated(Certificate::Nullification(nullification.clone()));
-                        self.reporter.report(Activity::Nullification(nullification));
-                    }
-                    Artifact::Finalize(finalize) => {
-                        self.reporter.report(Activity::Finalize(finalize));
-                    }
-                    Artifact::Finalization(finalization) => {
-                        (self, _) = self.handle_finalization(finalization.clone()).await;
-                        resolver.updated(Certificate::Finalization(finalization.clone()));
-                        self.reporter.report(Activity::Finalization(finalization));
-                    }
-                }
-
-                // We deliberately avoid re-seeding the batcher with our
-                // own votes (or the votes of other peers) on replay. We assume that
-                // whatever view we were in during shutdown is no longer the latest
-                // and we'll quickly jump ahead to a new view.
-                //
-                // If this is not the case (cluster-wide shutdown), we will recover
-                // when timing out.
             }
-            (self, replay.finish().expect("unable to replay journal"))
+
+            // Replay the last section before enabling journal writes.
+            self = self.replay_section(&mut resolver, &mut artifacts).await;
+            self.journal = Some(replay.finish().expect("unable to replay journal"));
+            self
         }
         .instrument(info_span!(parent: &start_span, "simplex.voter.replay", epoch = epoch.traced()))
         .await;
-        self.journal = Some(replayed);
 
         // Every recovered certificate has been forwarded, so the resolver can
         // start background repair above the recovered floor.
@@ -1208,7 +1286,9 @@ impl<
             "consensus initialized"
         );
 
-        // Initialize batcher with leader for current view
+        // Give the batcher the recovered leader without replaying votes into it. Peers
+        // usually move ahead during a restart. After a cluster-wide stop, timeouts
+        // let the voters advance together.
         let leader = self
             .state
             .leader_index(observed_view)

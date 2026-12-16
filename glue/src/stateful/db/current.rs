@@ -5,7 +5,7 @@
 
 use crate::stateful::db::{
     Shared,
-    qmdb::{Merkleized, Qmdb, Unmerkleized},
+    qmdb::{Merkleized, Qmdb, Unmerkleized, floor_candidates},
 };
 use commonware_codec::Codec;
 use commonware_cryptography::Hasher;
@@ -307,6 +307,18 @@ where
     async fn start_sync(self) -> Result<(Self, Handle<()>), Error<F>> {
         self.start_sync().await
     }
+
+    fn prefetch_floor(
+        &self,
+        batch: &Arc<Self::MerkleizedBatch>,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let bounds = batch.bounds();
+        Self::prefetch_floor(
+            self,
+            bounds.inactivity_floor,
+            floor_candidates(bounds, Self::bounds(self).end),
+        )
+    }
 }
 
 impl<F, E, C, I, H, K, V, const N: usize, S> Qmdb for Db<F, E, C, I, H, ordered::Update<K, V>, N, S>
@@ -343,6 +355,18 @@ where
 
     async fn start_sync(self) -> Result<(Self, Handle<()>), Error<F>> {
         self.start_sync().await
+    }
+
+    fn prefetch_floor(
+        &self,
+        batch: &Arc<Self::MerkleizedBatch>,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let bounds = batch.bounds();
+        Self::prefetch_floor(
+            self,
+            bounds.inactivity_floor,
+            floor_candidates(bounds, Self::bounds(self).end),
+        )
     }
 }
 

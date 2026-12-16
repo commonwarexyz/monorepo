@@ -10,6 +10,8 @@
 //! Only the first value of each translated key occupies a leaf slot. Additional
 //! values live in a separate queue for that key. A lookup can still visit every
 //! colliding value, so choose enough prefix bytes for the input distribution.
+//! With `P=3`, [`FourCap`](crate::translator::FourCap) indexes a 7-byte prefix and
+//! saves 4 bytes per entry over [`EightCap`](crate::translator::EightCap).
 
 mod cursor;
 mod handle;

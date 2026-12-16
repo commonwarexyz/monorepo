@@ -10,9 +10,12 @@ Key features:
 - Simulates peers distributed across specified AWS regions with real-world latency/jitter in virtual time.
 - Supports defining simulation tasks via a simple DSL with logical operators (AND/OR) and parentheses for complex conditional logic.
 - Outputs latency statistics (mean, median, std dev) at intermediate points in the simulation, both per-proposer and averaged across all runs.
-- Deterministic runtime for reproducible results.
+- Reproducible runs with a virtual clock and one random seed per proposer.
 
-With built-in handling for message passing (proposes, broadcasts, replies), waiting/collecting thresholds, and compound conditional expressions, it's suitable for testing new consensus algorithms or other broadcast-based protocols.
+The estimator drives `commonware_runtime::network::simulated::delivery` directly. Each run seeds
+link jitter with the proposer's index. Peers are numbered in region-name order and take turns in
+peer order at the same virtual time. The same task, distribution and latency data reproduce the
+same results. The optional `--reload` flag can change the latency data.
 
 ## Usage
 
@@ -47,7 +50,7 @@ cargo run -- hotstuff.lazy --distribution us-east-1:3,eu-west-1:2
 cargo run -- hotstuff.lazy --distribution us-east-1:3:1000/500,eu-west-1:2:2000
 
 # With message sizes for more realistic bandwidth simulation
-cargo run -- simplex_with_sizes.lazy --distribution us-east-1:3:1000,eu-west-1:2:2000
+cargo run -- simplex_small_block.lazy --distribution us-east-1:3:1000,eu-west-1:2:2000
 ```
 
 The first example runs simulations with 5 peers (3 in us-east-1, 2 in eu-west-1) without bandwidth constraints. The second adds bandwidth limits, and the third uses message sizes for more realistic simulations.
@@ -111,19 +114,23 @@ The DSL is a plain text file where each non-empty line represents a command or c
 - Parameters are specified as `key=value` pairs, separated by commas.
 - Lines must not end with semicolons or other terminators.
 - Thresholds can be absolute counts (e.g., `5`), percentages (e.g., `80%`), or fault bounds (e.g., `n-f`). See `collect` for the accepted forms.
-- Delays are optional and specified as `delay=(<message_delay>,<completion_delay>)`, where delays are floats in milliseconds (e.g., `(0.1,1)`). The message delay is incurred for each processed message and completion delay is incurred once after the threshold is met.
-- Each command must have a unique `id` (u32) for tracking messages.
-- Execution is per-peer: Proposers (current proposer) may behave differently (e.g., in `propose` or `collect`).
-- Peers process commands in lockstep but use async selects for receiving messages when blocked on `wait`/`collect`.
+- Each message has a 32-bit `id`. A threshold counts each sender once per ID.
+- Each peer runs until it needs a message or starts a processing delay. Arrivals queue while the
+  peer is busy. A blocked peer reads one message at a time and checks its condition again.
+- In `delay=(0.1,1)`, each check takes 0.1 ms, including the initial check. After a successful
+  check the peer records its latency and waits 1 ms before starting its next command.
+- Only the proposer executes `propose` and `collect`.
 - AND (`&&`) has higher precedence than OR (`||`). Use parentheses to override.
-- If a `wait` or `collect` has a per-message delay and it is used in an AND or OR expression, the delay (in milliseconds) is applied for each check on an incoming message (i.e. the delay is additive).
+- A compound check adds the per-message delays of both branches, even if the first decides the
+  result. It has no additional completion delay.
 
 ### Message Sizes and Bandwidth
 
 All message commands (`propose`, `broadcast`, `reply`) support an optional `size` parameter to specify message size in bytes. This allows for more realistic simulations when combined with bandwidth limits:
 
 - **Default behavior**: Without the `size` parameter, messages are 4 bytes (just the message ID)
-- **With size parameter**: Messages are padded to the specified size with the ID in the first 4 bytes
+- The `size` parameter includes the 4-byte ID. Smaller sizes still use 4 bytes. The link charges
+  no extra framing bytes.
 - **Bandwidth impact**: Larger messages take longer to transmit over limited bandwidth connections
 - **Realistic simulation**: Use message sizes that match your actual protocol (e.g., 1KB block proposals, 64-byte votes)
 

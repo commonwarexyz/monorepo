@@ -104,7 +104,8 @@ use commonware_utils::{
     sync::{AsyncRwLockReadGuard, AsyncRwLockWriteGuard, TracedAsyncRwLock},
 };
 use futures::{
-    future::{Either, pending},
+    FutureExt as _,
+    future::{BoxFuture, Either, pending},
     join,
 };
 use std::{
@@ -415,6 +416,20 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
         async { Ok(self) }
     }
 
+    /// Returns a future that reads into the cache the storage a child of `batch` is likely to
+    /// read when it raises the inactivity floor, so processing the child waits on fewer reads.
+    ///
+    /// The future does not borrow the database, so callers can release their read access before
+    /// awaiting it. Prefetching is best effort and the future can be dropped at any point.
+    /// Callers must finish or drop it before reopening the database. The default implementation
+    /// reads nothing, for databases without an inactivity floor.
+    fn prefetch_floor(
+        &self,
+        _batch: &Self::Merkleized,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        async {}
+    }
+
     /// Returns the target of the latest applied checkpoint (which need not be durable yet).
     fn sync_target(&self) -> Self::SyncTarget;
 }
@@ -592,6 +607,19 @@ pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
     ///
     /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
     fn prune(&self, targets: &Self::SyncTargets) -> impl Future<Output = ()> + Send;
+
+    /// Chooses the storage that children of `batches` are likely to read when they raise their
+    /// inactivity floors (see [`ManagedDb::prefetch_floor`]) and returns a future that reads it
+    /// into the cache.
+    ///
+    /// Choosing waits for no lock, so a database that cannot be read at once, or that was lost,
+    /// reads nothing. The future borrows no database. The default implementation reads nothing.
+    fn prefetch_floors(
+        &self,
+        _batches: &Self::Merkleized,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        async {}
+    }
 
     /// Returns the targets of the latest applied checkpoints (which need not be durable yet).
     fn committed_targets(&self) -> impl Future<Output = Self::SyncTargets> + Send;
@@ -828,6 +856,13 @@ impl<E: Send + Sync, T: ManagedDb<E> + 'static> DatabaseSet<E> for Shared<T> {
 
     async fn prune(&self, target: &Self::SyncTargets) {
         prune_shared::<E, T>(self, target, None).await;
+    }
+
+    fn prefetch_floors(
+        &self,
+        batches: &Self::Merkleized,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        prefetch_floor_shared::<E, T>(self, batches)
     }
 
     async fn committed_targets(&self) -> Self::SyncTargets {
@@ -1081,6 +1116,16 @@ macro_rules! impl_database_set {
                     &targets.$idx,
                     Some($idx),
                 ),)+);
+            }
+
+            fn prefetch_floors(
+                &self,
+                batches: &Self::Merkleized,
+            ) -> impl Future<Output = ()> + Send + 'static {
+                let prefetches = ($(prefetch_floor_shared::<E, $T>(&self.$idx, &batches.$idx),)+);
+                async move {
+                    join!($(prefetches.$idx,)+);
+                }
             }
 
             async fn committed_targets(&self) -> Self::SyncTargets {
@@ -1790,6 +1835,20 @@ async fn prune_shared<E, T: ManagedDb<E>>(
 ) {
     let (slot, database) = shared.write().await;
     slot.put(prune(database, target, index).await);
+}
+
+/// Chooses the storage a child of `batch` is likely to read when it raises the inactivity floor
+/// and returns a future that reads it into the cache. A database whose read lock is not free at
+/// once, or that was lost, reads nothing.
+fn prefetch_floor_shared<E, T: ManagedDb<E>>(
+    shared: &Shared<T>,
+    batch: &T::Merkleized,
+) -> BoxFuture<'static, ()> {
+    let database = shared.0.try_read();
+    match database.as_deref() {
+        Some(Some(database)) => T::prefetch_floor(database, batch).boxed(),
+        _ => async {}.boxed(),
+    }
 }
 
 #[tracing::instrument(name = "stateful.db.prune", level = "info", skip_all, fields(index = index))]

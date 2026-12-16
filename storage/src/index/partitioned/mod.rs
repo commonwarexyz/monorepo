@@ -20,7 +20,14 @@
 //!
 //! In the [`ordered`] index, larger partitions split into sorted leaves. A longer
 //! prefix reduces the number of leaves to search per partition at the cost of more
-//! partition headers. The translator only needs to distinguish the remaining bytes.
+//! partition headers.
+//!
+//! Because the `P` prefix bytes already distinguish partitions, the translator only needs enough
+//! suffix bytes to keep collisions rare within a partition (`P + N` total prefix bytes). With
+//! `P=3`, [`FourCap`](crate::translator::FourCap) already indexes a 7-byte (56-bit) key prefix
+//! while storing 4-byte `u32` keys instead of 8-byte `u64` keys under
+//! [`EightCap`](crate::translator::EightCap), saving 4 bytes per entry in the [`ordered`]
+//! leaf key vectors.
 
 pub mod ordered;
 pub mod unordered;

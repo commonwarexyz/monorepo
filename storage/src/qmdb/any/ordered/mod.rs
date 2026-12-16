@@ -1790,7 +1790,7 @@ mod test {
             let batch = batch.merkleize(&db).await.unwrap();
             let db = db.apply_batch(batch).await.unwrap().sync().await.unwrap();
             cache.clear();
-            context.storage_fault_config().write().read_rate = Some(probability!(1.0));
+            context.storage().set_read_rate(Some(probability!(1.0)));
 
             // Construction performs no reads, and the first read error arrives on polling.
             let before = context.auditor().state();
@@ -1799,14 +1799,14 @@ mod test {
             pin_mut!(stream);
             assert!(stream.next().await.unwrap().is_err());
             assert!(stream.next().await.unwrap().is_err());
-            context.storage_fault_config().write().read_rate = None;
+            context.storage().set_read_rate(None);
             assert_eq!(stream.next().await.unwrap().unwrap(), (keys[0], keys[0]));
 
             // A later bucket is also read again without losing or repeating a successful entry.
             cache.clear();
-            context.storage_fault_config().write().read_rate = Some(probability!(1.0));
+            context.storage().set_read_rate(Some(probability!(1.0)));
             assert!(stream.next().await.unwrap().is_err());
-            context.storage_fault_config().write().read_rate = None;
+            context.storage().set_read_rate(None);
             assert_eq!(
                 stream.try_collect::<Vec<_>>().await.unwrap(),
                 keys[1..].iter().map(|&key| (key, key)).collect::<Vec<_>>()
@@ -1815,16 +1815,16 @@ mod test {
             // A lower bound with no bucket of its own starts at the next translated key, and
             // that read is repeated too.
             cache.clear();
-            context.storage_fault_config().write().read_rate = Some(probability!(1.0));
+            context.storage().set_read_rate(Some(probability!(1.0)));
             let stream = db.stream_range(neighbor_key([12, 0, 0])..);
             pin_mut!(stream);
             assert!(stream.next().await.unwrap().is_err());
-            context.storage_fault_config().write().read_rate = None;
+            context.storage().set_read_rate(None);
             assert_eq!(stream.next().await.unwrap().unwrap().0, keys[1]);
 
             // Empty ranges and completion at the upper bound need no further reads.
             cache.clear();
-            context.storage_fault_config().write().read_rate = Some(probability!(1.0));
+            context.storage().set_read_rate(Some(probability!(1.0)));
             assert!(
                 db.stream_range(keys[1]..keys[0])
                     .try_collect::<Vec<_>>()
@@ -1839,23 +1839,23 @@ mod test {
                     .unwrap()
                     .is_empty()
             );
-            context.storage_fault_config().write().read_rate = None;
+            context.storage().set_read_rate(None);
             let stream = db.stream_range(..=keys[0]);
             pin_mut!(stream);
             assert_eq!(stream.next().await.unwrap().unwrap().0, keys[0]);
             cache.clear();
-            context.storage_fault_config().write().read_rate = Some(probability!(1.0));
+            context.storage().set_read_rate(Some(probability!(1.0)));
             assert!(stream.next().await.is_none());
-            context.storage_fault_config().write().read_rate = None;
+            context.storage().set_read_rate(None);
 
             // A bound between two keys also ends the scan without reading the next bucket.
             let stream = db.stream_range(..=neighbor_key([12, 0, 0]));
             pin_mut!(stream);
             assert_eq!(stream.next().await.unwrap().unwrap().0, keys[0]);
             cache.clear();
-            context.storage_fault_config().write().read_rate = Some(probability!(1.0));
+            context.storage().set_read_rate(Some(probability!(1.0)));
             assert!(stream.next().await.is_none());
-            context.storage_fault_config().write().read_rate = None;
+            context.storage().set_read_rate(None);
         });
     }
 
