@@ -29,7 +29,7 @@ use super::{
     lanes::{self, Msgs},
 };
 use commonware_cryptography::hash::{LaneKernel, MAX_LANES};
-use commonware_cryptography_sha256 as sha256;
+use commonware_cryptography_sha2::sha256;
 use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch};
 
 /// The first block of every PRF, F and SHA-256 H call is the same for a given key.
@@ -330,7 +330,6 @@ mod tests {
     };
     use commonware_invariants::minifuzz;
     use core::array;
-    use sha2::{Digest as _, Sha256};
 
     struct RunJobs {
         pk_seed: Vec<u8>,
@@ -375,9 +374,9 @@ mod tests {
         let mut adrs = job.adrs[j];
         let mut out = [0u8; MAX_N];
         if job.pairs {
-            let mut h = Sha256::new();
-            h.update(pad);
-            h.update(adrs.compressed());
+            let mut h = sha256::Hasher::new();
+            h.update(&pad);
+            h.update(&adrs.compressed());
             h.update(&job.vals[2 * j][..n]);
             h.update(&job.vals[2 * j + 1][..n]);
             out[..n].copy_from_slice(&h.finalize()[..n]);
@@ -389,9 +388,9 @@ mod tests {
         let start = u32::from_be_bytes(adrs.as_bytes()[28..32].try_into().unwrap());
         for s in 0..u32::from(job.steps[j]) {
             adrs.set_hash_address(start + s);
-            let mut h = Sha256::new();
-            h.update(pad);
-            h.update(adrs.compressed());
+            let mut h = sha256::Hasher::new();
+            h.update(&pad);
+            h.update(&adrs.compressed());
             h.update(&out[..n]);
             out[..n].copy_from_slice(&h.finalize()[..n]);
         }

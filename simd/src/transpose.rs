@@ -1,6 +1,56 @@
 //! Convert between consecutive rows and vectors of corresponding words on x86v4c.
 
 use crate::X86V4C;
+use core::array;
+
+// Treat each 128-bit group as one cell in a 4 x 4 transpose.
+#[inline(always)]
+fn finish4<S: X86V4C>(simd: S, g: [S::U32; 4]) -> [S::U32; 4] {
+    let u0 = simd.u32_shuffle_groups::<0x44>(g[0], g[1]);
+    let u1 = simd.u32_shuffle_groups::<0xEE>(g[0], g[1]);
+    let u2 = simd.u32_shuffle_groups::<0x44>(g[2], g[3]);
+    let u3 = simd.u32_shuffle_groups::<0xEE>(g[2], g[3]);
+    [
+        simd.u32_shuffle_groups::<0x88>(u0, u2),
+        simd.u32_shuffle_groups::<0xDD>(u0, u2),
+        simd.u32_shuffle_groups::<0x88>(u1, u3),
+        simd.u32_shuffle_groups::<0xDD>(u1, u3),
+    ]
+}
+
+/// Transposes eight vectors of eight 64-bit words.
+/// Output vector `j` holds word `j` of every input vector, in order.
+#[inline(always)]
+pub fn transpose_8x8<S: X86V4C>(simd: S, rows: [S::U64; 8]) -> [S::U64; 8] {
+    // Pair adjacent rows within each 128-bit lane, separating even and odd columns.
+    let r = rows.map(
+        #[inline(always)]
+        |v| simd.u64_as_u32(v),
+    );
+    let even = finish4(
+        simd,
+        array::from_fn(
+            #[inline(always)]
+            |i| simd.u32_unpacklo64(r[2 * i], r[2 * i + 1]),
+        ),
+    );
+    let odd = finish4(
+        simd,
+        array::from_fn(
+            #[inline(always)]
+            |i| simd.u32_unpackhi64(r[2 * i], r[2 * i + 1]),
+        ),
+    );
+
+    // Interleave the columns in their original order.
+    [
+        even[0], odd[0], even[1], odd[1], even[2], odd[2], even[3], odd[3],
+    ]
+    .map(
+        #[inline(always)]
+        |v| simd.u32_as_u64(v),
+    )
+}
 
 /// Transposes a square of 16 rows of 16 words. Output vector `j` holds input word `j` of
 /// every row in order.
@@ -54,20 +104,6 @@ pub fn transpose_16x16<S: X86V4C>(simd: S, r: [S::U32; 16]) -> [S::U32; 16] {
     ];
 
     // Collect the four lanes belonging to each output column.
-    #[inline(always)]
-    fn finish4<S: X86V4C>(simd: S, g: [S::U32; 4]) -> [S::U32; 4] {
-        let u0 = simd.u32_shuffle_groups::<0x44>(g[0], g[1]);
-        let u1 = simd.u32_shuffle_groups::<0xEE>(g[0], g[1]);
-        let u2 = simd.u32_shuffle_groups::<0x44>(g[2], g[3]);
-        let u3 = simd.u32_shuffle_groups::<0xEE>(g[2], g[3]);
-        [
-            simd.u32_shuffle_groups::<0x88>(u0, u2),
-            simd.u32_shuffle_groups::<0xDD>(u0, u2),
-            simd.u32_shuffle_groups::<0x88>(u1, u3),
-            simd.u32_shuffle_groups::<0xDD>(u1, u3),
-        ]
-    }
-
     let c0 = finish4(simd, b0);
     let c1 = finish4(simd, b1);
     let c2 = finish4(simd, b2);
@@ -128,4 +164,24 @@ pub fn store_transpose_16x8<S: X86V4C>(simd: S, cv: &[S::U32; 8], out: &mut [u8]
     let y3 = simd.u32_shuffle_groups::<0xEE>(d0[3], d1[3]);
     simd.u32_store_le(simd.u32_shuffle_groups::<0x88>(y2, y3), &mut out[320..384]);
     simd.u32_store_le(simd.u32_shuffle_groups::<0xDD>(y2, y3), &mut out[448..512]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emulated::EmulatedX86V4C;
+
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn transpose_words() {
+        // Label the high and low halves independently to catch a 32-bit shuffle.
+        let value = |i: usize, j: usize| ((i as u64) << 32) | j as u64;
+        let rows = array::from_fn(|i| array::from_fn(|j| value(i, j)));
+
+        // Column j must contain the original rows in increasing order.
+        let columns = transpose_8x8(EmulatedX86V4C, rows);
+        for (j, column) in columns.iter().enumerate() {
+            assert_eq!(*column, array::from_fn(|i| value(i, j)));
+        }
+    }
 }

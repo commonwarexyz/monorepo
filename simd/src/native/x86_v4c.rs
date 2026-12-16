@@ -13,7 +13,7 @@ use core::arch::x86_64::*;
 pub struct NativeX86V4C(());
 
 impl NativeX86V4C {
-    /// Returns a token when the CPU supports SSE4.2, AVX-512F, AVX-512CD, AVX-512BW, AVX-512VL,
+    /// Returns a token when the CPU supports SSE4.2, BMI2, AVX-512F, AVX-512CD, AVX-512BW, AVX-512VL,
     /// GFNI, AVX-512IFMA, SHA-NI, PCLMULQDQ, VAES, and VPCLMULQDQ.
     ///
     /// With `std`, checks the current CPU and operating system's vector support.
@@ -21,6 +21,7 @@ impl NativeX86V4C {
     pub fn new() -> Option<Self> {
         #[cfg(feature = "std")]
         let supported = std::arch::is_x86_feature_detected!("sse4.2")
+            && std::arch::is_x86_feature_detected!("bmi2")
             && std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512cd")
             && std::arch::is_x86_feature_detected!("avx512bw")
@@ -32,7 +33,8 @@ impl NativeX86V4C {
             && std::arch::is_x86_feature_detected!("vaes")
             && std::arch::is_x86_feature_detected!("vpclmulqdq");
         #[cfg(not(feature = "std"))]
-        let supported = cfg!(target_feature = "avx512f")
+        let supported = cfg!(target_feature = "bmi2")
+            && cfg!(target_feature = "avx512f")
             && cfg!(target_feature = "avx512cd")
             && cfg!(target_feature = "avx512bw")
             && cfg!(target_feature = "avx512vl")
@@ -47,7 +49,7 @@ impl NativeX86V4C {
 
     #[inline]
     #[target_feature(
-        enable = "avx512f,avx512cd,avx512bw,avx512vl,gfni,avx512ifma,sha,pclmulqdq,vaes,vpclmulqdq"
+        enable = "bmi2,avx512f,avx512cd,avx512bw,avx512vl,gfni,avx512ifma,sha,pclmulqdq,vaes,vpclmulqdq"
     )]
     unsafe fn execute_x86_v4c<O: Operation<Self>>(self, operation: O) -> O::Output {
         operation.x86_v4c(self)

@@ -111,8 +111,8 @@ jobs:
       continue-on-error: true
       env:
         CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-    - name: Publish cryptography-sha256
-      run: cargo publish --manifest-path cryptography/sha256/Cargo.toml
+    - name: Publish cryptography-sha2
+      run: cargo publish --manifest-path cryptography/sha2/Cargo.toml
       continue-on-error: true
       env:
         CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

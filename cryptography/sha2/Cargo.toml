@@ -1,15 +1,15 @@
 [package]
-name = "commonware-cryptography-sha256"
+name = "commonware-cryptography-sha2"
 edition.workspace = true
 rust-version.workspace = true
 publish = true
 version.workspace = true
 license.workspace = true
-description = "SHA-256 hashing and batched block compression with commonware-simd."
+description = "SHA-256 and SHA-512 hashing and batched block compression with commonware-simd."
 readme = "README.md"
 homepage.workspace = true
-repository = "https://github.com/commonwarexyz/monorepo/tree/main/cryptography/sha256"
-documentation = "https://docs.rs/commonware-cryptography-sha256"
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/cryptography/sha2"
+documentation = "https://docs.rs/commonware-cryptography-sha2"
 
 [lints]
 workspace = true
@@ -20,7 +20,7 @@ commonware-simd.workspace = true
 zeroize = { workspace = true, features = ["zeroize_derive"] }
 
 [dev-dependencies]
-sha2.workspace = true
+commonware-formatting.workspace = true
 
 [lib]
 bench = false

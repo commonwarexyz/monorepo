@@ -467,6 +467,10 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
     let a: [u64; 2] = u.arbitrary()?;
     let b: [u64; 2] = u.arbitrary()?;
     clmul(n, e, &a, &b);
+    assert_eq!(
+        longs(n, n.u64_ext(n.u64_load(&a), n.u64_load(&b))),
+        longs(e, e.u64_ext(e.u64_load(&a), e.u64_load(&b))),
+    );
     let acc: [u64; 2] = u.arbitrary()?;
     let na = n.u64_narrow(n.u64_load(&a));
     let nb = n.u64_narrow(n.u64_load(&b));
@@ -808,6 +812,25 @@ pub fn arm_v9<N: ArmV9, E: ArmV9>(n: N, e: E, u: &mut Unstructured<'_>) -> arbit
     let c: [u64; 2] = u.arbitrary()?;
     let (na, nb, nc) = (n.u64_load(&a), n.u64_load(&b), n.u64_load(&c));
     let (ea, eb, ec) = (e.u64_load(&a), e.u64_load(&b), e.u64_load(&c));
+
+    // Check both halves of the hash and schedule updates on independent operands.
+    assert_eq!(
+        longs(n, n.sha512_h(na, nb, nc)),
+        longs(e, e.sha512_h(ea, eb, ec))
+    );
+    assert_eq!(
+        longs(n, n.sha512_h2(na, nb, nc)),
+        longs(e, e.sha512_h2(ea, eb, ec))
+    );
+    assert_eq!(
+        longs(n, n.sha512_su0(na, nb)),
+        longs(e, e.sha512_su0(ea, eb))
+    );
+    assert_eq!(
+        longs(n, n.sha512_su1(na, nb, nc)),
+        longs(e, e.sha512_su1(ea, eb, ec))
+    );
+
     macro_rules! rotations64 { ($($rotation:literal),*) => { $(
         assert_eq!(
             longs(n, n.u64_xor_rotate_right::<$rotation>(na, nb)),

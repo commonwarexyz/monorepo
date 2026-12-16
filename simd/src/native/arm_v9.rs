@@ -2,12 +2,14 @@
 
 use super::neon::NativeNeon;
 use crate::{ArmV9, ClMul, Neon, Operation, Simd};
+#[commonware_macros::stability(ALPHA)]
+use core::arch::aarch64::{vsha512h2q_u64, vsha512hq_u64, vsha512su0q_u64, vsha512su1q_u64};
 use core::arch::{
     aarch64::{vreinterpretq_u32_u64, vreinterpretq_u64_u32},
     asm,
 };
 
-/// Native Armv9 execution token for the NEON profile plus SVE and SVE2.
+/// Native Armv9 execution token for the NEON profile plus SHA3, SVE and SVE2.
 ///
 /// Every SVE register has at least 128 bits. Using only the low 128 bits preserves
 /// the NEON lane counts across threads with different SVE vector lengths.
@@ -15,23 +17,30 @@ use core::arch::{
 pub struct NativeArmV9(NativeNeon);
 
 impl NativeArmV9 {
-    /// Returns a token when the CPU supports the NEON profile, SVE, and SVE2.
+    /// Returns a token when the CPU supports the NEON profile, SHA3, SVE and SVE2.
     ///
     /// With `std`, checks at runtime. Otherwise all features must be enabled at
     /// compile time.
     #[inline]
     pub fn new() -> Option<Self> {
         let neon = NativeNeon::new()?;
+
+        // Rust's sha3 feature includes both FEAT_SHA3 and FEAT_SHA512.
         #[cfg(feature = "std")]
-        let supported = std::arch::is_aarch64_feature_detected!("sve")
+        let supported = std::arch::is_aarch64_feature_detected!("sha3")
+            && std::arch::is_aarch64_feature_detected!("sve")
             && std::arch::is_aarch64_feature_detected!("sve2");
         #[cfg(not(feature = "std"))]
-        let supported = cfg!(target_feature = "sve") && cfg!(target_feature = "sve2");
+        let supported = cfg!(all(
+            target_feature = "sha3",
+            target_feature = "sve",
+            target_feature = "sve2"
+        ));
         supported.then_some(Self(neon))
     }
 
     #[inline]
-    #[target_feature(enable = "neon,sha2,crc,aes,sve,sve2")]
+    #[target_feature(enable = "neon,sha2,sha3,crc,aes,sve,sve2")]
     unsafe fn execute_arm_v9<O: Operation<Self>>(self, operation: O) -> O::Output {
         operation.arm_v9(self)
     }
@@ -747,7 +756,7 @@ impl Simd for NativeArmV9 {
     #[inline]
     fn execute<O: Operation<Self>>(self, operation: O) -> O::Output {
         // SAFETY: The inner token guarantees NEON, SHA2, CRC, AES, and PMULL.
-        // The Armv9 constructor also checks SVE and SVE2.
+        // The Armv9 constructor also checks SHA3, SVE and SVE2.
         unsafe { self.execute_arm_v9(operation) }
     }
 }
@@ -760,6 +769,12 @@ impl ClMul for NativeArmV9 {
 }
 
 impl Neon for NativeArmV9 {
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        self.0.u64_ext(a, b)
+    }
+
     #[inline]
     fn sha256_h(self, abcd: Self::U32x4, efgh: Self::U32x4, wk: Self::U32x4) -> Self::U32x4 {
         self.0.sha256_h(abcd, efgh, wk)
@@ -871,6 +886,34 @@ impl Neon for NativeArmV9 {
 }
 
 impl ArmV9 for NativeArmV9 {
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn sha512_h(self, v: Self::U64, fg: Self::U64, de: Self::U64) -> Self::U64 {
+        // SAFETY: The token guarantees SHA512H.
+        unsafe { vsha512hq_u64(v, fg, de) }
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn sha512_h2(self, t: Self::U64, cd: Self::U64, ab: Self::U64) -> Self::U64 {
+        // SAFETY: The token guarantees SHA512H2.
+        unsafe { vsha512h2q_u64(t, cd, ab) }
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn sha512_su0(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        // SAFETY: The token guarantees SHA512SU0.
+        unsafe { vsha512su0q_u64(a, b) }
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn sha512_su1(self, a: Self::U64, b: Self::U64, c: Self::U64) -> Self::U64 {
+        // SAFETY: The token guarantees SHA512SU1.
+        unsafe { vsha512su1q_u64(a, b, c) }
+    }
+
     #[inline]
     fn u32_xor_rotate_right<const N: u32>(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         assert!(N < 32);

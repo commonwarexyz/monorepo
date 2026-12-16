@@ -2322,12 +2322,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "commonware-cryptography-sha256"
+name = "commonware-cryptography-sha2"
 version = "2026.11.0"
 dependencies = [
+ "commonware-formatting",
  "commonware-macros",
  "commonware-simd",
- "sha2 0.11.0",
  "zeroize",
 ]
 
@@ -2342,7 +2342,7 @@ dependencies = [
  "commonware-cryptography",
  "commonware-cryptography-blake3",
  "commonware-cryptography-keccak",
- "commonware-cryptography-sha256",
+ "commonware-cryptography-sha2",
  "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",
@@ -2352,8 +2352,6 @@ dependencies = [
  "commonware-utils",
  "rand_core 0.10.1",
  "rstest",
- "sha2 0.11.0",
- "sha3",
  "zeroize",
 ]
 
@@ -2369,7 +2367,7 @@ dependencies = [
  "commonware-cryptography",
  "commonware-cryptography-blake3",
  "commonware-cryptography-keccak",
- "commonware-cryptography-sha256",
+ "commonware-cryptography-sha2",
  "commonware-cryptography-slh-dsa",
  "commonware-formatting",
  "commonware-invariants",

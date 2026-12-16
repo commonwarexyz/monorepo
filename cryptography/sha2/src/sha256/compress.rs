@@ -400,8 +400,7 @@ pub(super) fn intel_rounds<S: X86V4C, const L: usize, const FIXED: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_simd::{Operation, check_consistent, dispatch};
-    use sha2::block_api::compress256;
+    use commonware_simd::{Operation, check_consistent, dispatch, emulated::EmulatedScalar};
 
     // Distinct chaining values and block words expose lane or register swaps.
     fn state(lane: usize) -> [u32; 8] {
@@ -413,13 +412,10 @@ mod tests {
     }
 
     fn expected(lane: usize) -> [u32; 8] {
-        let mut bytes = [0; 64];
-        for (dst, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(block(lane)) {
-            *dst = word.to_be_bytes();
-        }
-        let mut output = state(lane);
-        compress256(&mut output, &[bytes]);
-        output
+        let simd = EmulatedScalar;
+        let initial = state(lane).map(|w| simd.u32_splat(w));
+        let words = block(lane).map(|w| simd.u32_splat(w));
+        compress_many(simd, &initial, words).map(|row| row[0])
     }
 
     struct Check;
@@ -458,7 +454,7 @@ mod tests {
         let states = array::from_fn(|w| load(array::from_fn(|lane| state(lane)[w])));
         let blocks = array::from_fn(|w| load(array::from_fn(|lane| block(lane)[w])));
 
-        // Recover each message's result and compare it to independent compression.
+        // Recover each message's result and compare it to one scalar stream.
         let words = compress(simd, &states, blocks).map(|word| {
             let mut row = [0; 16];
             simd.u32_store(word, &mut row);
@@ -487,7 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn independent_blocks_match_sha2() {
+    fn independent_blocks_match_scalar() {
         check_consistent(|| Check);
         dispatch(Check);
     }

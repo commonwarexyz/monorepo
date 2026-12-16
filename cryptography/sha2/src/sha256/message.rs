@@ -1,6 +1,6 @@
 //! Keep chaining words in the selected instruction layout for the life of a message.
 
-use crate::{IV, check_length, compress, stream::hash_general};
+use super::{IV, check_length, compress, stream::hash_general};
 use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch, emulated::EmulatedScalar};
 use core::array;
 
@@ -495,12 +495,62 @@ pub fn hash_pair_parts(a: &[&[u8]], b: &[&[u8]]) -> ([u8; 32], [u8; 32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Hasher;
+    use crate::sha256::Hasher;
+    use commonware_formatting::hex;
     use commonware_simd::{check_consistent, test_dispatch};
-    use sha2::{Digest as _, Sha256};
 
     fn reference(bytes: &[u8]) -> [u8; 32] {
-        Sha256::digest(bytes).into()
+        Bytes(bytes).run::<_, Portable>(EmulatedScalar)
+    }
+
+    #[test]
+    fn published_vectors() {
+        // NIST CAVP byte-oriented SHA256ShortMsg.rsp and SHA256LongMsg.rsp.
+        // https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/shs/shabytetestvectors.zip
+        let cases: &[(&[u8], [u8; 32])] = &[
+            (
+                &[],
+                hex!("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            ),
+            (
+                &hex!(
+                    "3ebfb06db8c38d5ba037f1363e118550aad94606e26835a01af05078533cc25f"
+                    "2f39573c04b632f62f68c294ab31f2a3e2a1a0d8c2be51"
+                ),
+                hex!("6595a2ef537a69ba8583dfbf7f5bec0ab1f93ce4c8ee1916eff44a93af5749c4"),
+            ),
+            (
+                &hex!(
+                    "2d52447d1244d2ebc28650e7b05654bad35b3a68eedc7f8515306b496d75f3e7"
+                    "3385dd1b002625024b81a02f2fd6dffb6e6d561cb7d0bd7a"
+                ),
+                hex!("cfb88d6faf2de3a69d36195acec2e255e2af2b7d933997f348e09f6ce5758360"),
+            ),
+            (
+                &hex!(
+                    "5a86b737eaea8ee976a0a24da63e7ed7eefad18a101c1211e2b3650c5187c2a8"
+                    "a650547208251f6d4237e661c7bf4c77f335390394c37fa1a9f9be836ac28509"
+                ),
+                hex!("42e61e174fbb3897d6dd6cef3dd2802fe67b331953b06114a65c772859dfc1aa"),
+            ),
+            (
+                &hex!(
+                    "451101250ec6f26652249d59dc974b7361d571a8101cdfd36aba3b5854d3ae08"
+                    "6b5fdd4597721b66e3c0dc5d8c606d9657d0e323283a5217d1f53f2f284f57b8"
+                    "5c8a61ac8924711f895c5ed90ef17745ed2d728abd22a5f7a13479a462d71b56"
+                    "c19a74a40b655c58edfe0a188ad2cf46cbf30524f65d423c837dd1ff2bf462ac"
+                    "4198007345bb44dbb7b1c861298cdf61982a833afc728fae1eda2f87aa2c9480"
+                    "858bec"
+                ),
+                hex!("3c593aa539fdcdae516cdf2f15000f6634185c88f505b39775fb9ab137a10aa2"),
+            ),
+        ];
+
+        // Check the scalar recurrence and the selected backend against the same digests.
+        for &(input, expected) in cases {
+            assert_eq!(reference(input), expected);
+            assert_eq!(hash(input), expected);
+        }
     }
 
     #[test]

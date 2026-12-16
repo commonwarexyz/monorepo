@@ -9,9 +9,8 @@ use super::{
     sha2_simd, shake_simd,
 };
 use commonware_cryptography_keccak::shake256;
-use commonware_cryptography_sha256 as sha256;
+use commonware_cryptography_sha2::{sha256, sha512};
 use core::fmt::Debug;
-use sha2::{Digest as _, Sha512};
 use zeroize::{Zeroize as _, Zeroizing};
 
 /// Internal SLH-DSA tweakable hash suite.
@@ -103,73 +102,54 @@ pub struct Sha2;
 pub struct Sha2Context {
     sha256: sha256::Hasher,
     sha256_mid: [u32; 8],
-    sha512: Option<Sha512>,
+    sha512: Option<sha512::Hasher>,
 }
 
-fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    // The PRF key is at most 32 bytes, so it always fits in one block.
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for (i, &b) in key.iter().enumerate() {
-        ipad[i] ^= b;
-        opad[i] ^= b;
-    }
+/// The SLH-DSA PRF key is at most 32 bytes, so it fits both SHA-2 block sizes.
+macro_rules! hmac {
+    ($name:ident, $hash:ident, $block:literal, $size:literal) => {
+        fn $name(key: &[u8], parts: &[&[u8]]) -> [u8; $size] {
+            // Bind the key to separate inner and outer hash domains.
+            let mut ipad = [0x36u8; $block];
+            let mut opad = [0x5cu8; $block];
+            for (i, &b) in key.iter().enumerate() {
+                ipad[i] ^= b;
+                opad[i] ^= b;
+            }
 
-    // Hash the inner pad and message before erasing the keyed state.
-    let mut inner = Zeroizing::new(sha256::Hasher::new());
-    inner.update(&ipad);
-    ipad.zeroize();
-    for p in parts {
-        inner.update(p);
-    }
-    let mut inner_hash = inner.finalize();
+            // Keep both keyed states and the inner digest in zeroizing storage.
+            let mut inner = Zeroizing::new($hash::Hasher::new());
+            inner.update(&ipad);
+            ipad.zeroize();
+            for part in parts {
+                inner.update(part);
+            }
+            let inner_hash = Zeroizing::new(inner.finalize());
 
-    // Bind the inner digest to the outer pad.
-    let mut outer = Zeroizing::new(sha256::Hasher::new());
-    outer.update(&opad);
-    opad.zeroize();
-    outer.update(&inner_hash);
-    inner_hash.zeroize();
-    outer.finalize()
+            // Bind the inner digest to the outer pad.
+            let mut outer = Zeroizing::new($hash::Hasher::new());
+            outer.update(&opad);
+            opad.zeroize();
+            outer.update(&*inner_hash);
+            outer.finalize()
+        }
+    };
 }
 
-fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
-    let mut ipad = [0x36u8; 128];
-    let mut opad = [0x5cu8; 128];
-    for (i, &b) in key.iter().enumerate() {
-        ipad[i] ^= b;
-        opad[i] ^= b;
-    }
-    let mut inner = Sha512::new();
-    inner.update(ipad);
-    ipad.zeroize();
-    for p in parts {
-        inner.update(p);
-    }
-    let mut inner_hash: [u8; 64] = inner.finalize().into();
+hmac!(hmac_sha256, sha256, 64, 32);
+hmac!(hmac_sha512, sha512, 128, 64);
 
-    let mut outer = Sha512::new();
-    outer.update(opad);
-    opad.zeroize();
-    outer.update(inner_hash);
-    inner_hash.zeroize();
-    outer.finalize().into()
-}
-
-fn mgf1_sha256(seed: &[u8], out: &mut [u8]) {
-    for (counter, chunk) in out.chunks_mut(32).enumerate() {
-        let digest = sha256::hash_parts(&[seed, &(counter as u32).to_be_bytes()]);
-        chunk.copy_from_slice(&digest[..chunk.len()]);
-    }
-}
-
-fn mgf1_sha512(seed: &[u8], out: &mut [u8]) {
-    for (counter, chunk) in out.chunks_mut(64).enumerate() {
-        let mut h = Sha512::new();
-        h.update(seed);
-        h.update((counter as u32).to_be_bytes());
-        let digest = h.finalize();
-        chunk.copy_from_slice(&digest[..chunk.len()]);
+/// Expand R, PK.seed and the message digest with a big-endian MGF1 counter.
+fn mgf1<const SIZE: usize>(
+    hash: fn(&[&[u8]]) -> [u8; SIZE],
+    r: &[u8],
+    pk_seed: &[u8],
+    digest: &[u8; SIZE],
+    out: &mut [u8],
+) {
+    for (counter, chunk) in out.chunks_mut(SIZE).enumerate() {
+        let block = hash(&[r, pk_seed, digest, &(counter as u32).to_be_bytes()]);
+        chunk.copy_from_slice(&block[..chunk.len()]);
     }
 }
 
@@ -185,8 +165,8 @@ impl HashSuite for Sha2 {
         let sha512 = if n > 16 {
             let mut block128 = [0u8; 128];
             block128[..n].copy_from_slice(&pk_seed[..n]);
-            let mut h = Sha512::new();
-            h.update(block128);
+            let mut h = sha512::Hasher::new();
+            h.update(&block128);
             Some(h)
         } else {
             None
@@ -227,26 +207,13 @@ impl HashSuite for Sha2 {
         out: &mut [u8],
     ) {
         // Use the same digest size for the message hash and the MGF1 expansion.
+        let parts = [&r[..n], &pk_seed[..n], &pk_root[..n], prefix, msg];
         if n == 16 {
-            let digest = sha256::hash_parts(&[&r[..n], &pk_seed[..n], &pk_root[..n], prefix, msg]);
-            let mut seed = [0u8; 16 + 16 + 32];
-            seed[..16].copy_from_slice(&r[..16]);
-            seed[16..32].copy_from_slice(&pk_seed[..16]);
-            seed[32..64].copy_from_slice(&digest);
-            mgf1_sha256(&seed, out);
+            let digest = sha256::hash_parts(&parts);
+            mgf1(sha256::hash_parts, parts[0], parts[1], &digest, out);
         } else {
-            let mut h = Sha512::new();
-            h.update(&r[..n]);
-            h.update(&pk_seed[..n]);
-            h.update(&pk_root[..n]);
-            h.update(prefix);
-            h.update(msg);
-            let digest = h.finalize();
-            let mut seed = [0u8; MAX_N * 2 + 64];
-            seed[..n].copy_from_slice(&r[..n]);
-            seed[n..2 * n].copy_from_slice(&pk_seed[..n]);
-            seed[2 * n..2 * n + 64].copy_from_slice(&digest);
-            mgf1_sha512(&seed[..2 * n + 64], out);
+            let digest = sha512::hash_parts(&parts);
+            mgf1(sha512::hash_parts, parts[0], parts[1], &digest, out);
         }
     }
 
@@ -265,7 +232,7 @@ impl HashSuite for Sha2 {
         let c: [u8; ADRS_COMPRESSED_LEN] = adrs.compressed();
         if let Some(ref base) = ctx.sha512 {
             let mut h = base.clone();
-            h.update(c);
+            h.update(&c);
             h.update(&m1[..n]);
             h.update(&m2[..n]);
             let digest = h.finalize();
@@ -285,7 +252,7 @@ impl HashSuite for Sha2 {
         let c: [u8; ADRS_COMPRESSED_LEN] = adrs.compressed();
         if let Some(ref base) = ctx.sha512 {
             let mut h = base.clone();
-            h.update(c);
+            h.update(&c);
             h.update(m);
             let digest = h.finalize();
             out[..n].copy_from_slice(&digest[..n]);
@@ -344,10 +311,36 @@ impl HashSuite for Sha2 {
         n: usize,
         out: &mut [[u8; MAX_N]],
     ) {
-        // Categories 3 and 5 compute H with SHA-512.
-        if n != 16 {
-            return h_pairs_one_by_one::<Self>(ctx, adrs, input, n, out);
+        // The public seed fills the first SHA-512 block. Each remaining
+        // message fits one padded block, even with two 32-byte children.
+        //
+        //     block 0             block 1
+        //     PK.seed | zeros     ADRS^c[22] | left[n] | right[n] | padding
+        if let Some(base) = &ctx.sha512 {
+            let mut suffixes = [[0u8; ADRS_COMPRESSED_LEN + 2 * MAX_N]; 8];
+            let mut digests = [[0u8; 64]; 8];
+            let width = ADRS_COMPRESSED_LEN + 2 * n;
+            for (batch, parents) in adrs.chunks(8).enumerate() {
+                let first = 8 * batch;
+                for (i, addr) in parents.iter().enumerate() {
+                    let j = 2 * (first + i);
+                    let (address, children) = suffixes[i].split_at_mut(ADRS_COMPRESSED_LEN);
+                    address.copy_from_slice(&addr.compressed());
+                    children[..n].copy_from_slice(&input[j][..n]);
+                    children[n..2 * n].copy_from_slice(&input[j + 1][..n]);
+                }
+
+                // All parents share the precomputed seed and preserve their input order.
+                let refs = suffixes.each_ref().map(|s| &s[..width]);
+                base.finalize_many(&refs[..parents.len()], &mut digests[..parents.len()]);
+                for (dst, digest) in out[first..first + parents.len()].iter_mut().zip(&digests) {
+                    dst[..n].copy_from_slice(&digest[..n]);
+                }
+            }
+            return;
         }
+
+        // Category 1 uses the same SHA-256 kernel as the chain jobs.
         for jobs in chunks(adrs.len()) {
             sha2_simd::hash_jobs(
                 &ctx.sha256_mid,
@@ -641,5 +634,40 @@ impl HashSuite for Blake3 {
         vals: &mut [[u8; MAX_N]],
     ) {
         blake3_simd::chains(&ctx.pk_seed[..n], adrs, steps, vals);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::array;
+
+    #[test]
+    fn sha2_parent_batches_match_individual_nodes() {
+        // Distinct child values and addresses expose swaps within and across batches.
+        let input: [[u8; MAX_N]; 34] = array::from_fn(|i| [i as u8; MAX_N]);
+        let addresses: [Adrs; 17] = array::from_fn(|i| {
+            let mut address = Adrs::default();
+            address.set_tree_index(i as u32);
+            address
+        });
+
+        // Check each digest width, including partial groups after a full batch.
+        for n in [16, 24, 32] {
+            let ctx = Sha2::context(&[0x53; MAX_N], n);
+            let mut expected = [[0; MAX_N]; 17];
+            h_pairs_one_by_one::<Sha2>(&ctx, &addresses, &input, n, &mut expected);
+            for count in [1, 2, 7, 8, 9, 16, 17] {
+                let mut actual = [[0; MAX_N]; 17];
+                Sha2::h_pairs(
+                    &ctx,
+                    &addresses[..count],
+                    &input[..2 * count],
+                    n,
+                    &mut actual[..count],
+                );
+                assert_eq!(actual[..count], expected[..count]);
+            }
+        }
     }
 }

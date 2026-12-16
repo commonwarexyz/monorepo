@@ -250,10 +250,6 @@ mod tests {
     };
     use commonware_invariants::minifuzz;
     use core::array;
-    use sha3::{
-        Shake256,
-        digest::{ExtendableOutput as _, Update as _, XofReader as _},
-    };
 
     struct RunJobs {
         pk_seed: Vec<u8>,
@@ -292,13 +288,16 @@ mod tests {
         let n = job.pk_seed.len();
         let mut adrs = job.adrs[j];
         if job.pairs {
-            let mut h = Shake256::default();
-            h.update(&job.pk_seed);
-            h.update(adrs.as_bytes());
-            h.update(&job.vals[2 * j][..n]);
-            h.update(&job.vals[2 * j + 1][..n]);
             let mut out = [0u8; MAX_N];
-            h.finalize_xof().read(&mut out[..n]);
+            keccak::shake256(
+                &[
+                    &job.pk_seed,
+                    adrs.as_bytes(),
+                    &job.vals[2 * j][..n],
+                    &job.vals[2 * j + 1][..n],
+                ],
+                &mut out[..n],
+            );
             return out;
         }
 
@@ -307,11 +306,8 @@ mod tests {
         let start = u32::from_be_bytes(adrs.as_bytes()[28..32].try_into().unwrap());
         for s in 0..u32::from(job.steps[j]) {
             adrs.set_hash_address(start + s);
-            let mut h = Shake256::default();
-            h.update(&job.pk_seed);
-            h.update(adrs.as_bytes());
-            h.update(&val[..n]);
-            h.finalize_xof().read(&mut val[..n]);
+            let input = val;
+            keccak::shake256(&[&job.pk_seed, adrs.as_bytes(), &input[..n]], &mut val[..n]);
         }
         val
     }

@@ -731,7 +731,7 @@ pub trait ClMul: Simd {
 /// The x86v4c profile uses 512-bit vectors with 64 byte lanes, 32 `u16` lanes, 16 `u32` lanes,
 /// or eight `u64` lanes.
 ///
-/// Native execution requires SSE4.2, AVX-512F, AVX-512CD, AVX-512BW, AVX-512VL, GFNI,
+/// Native execution requires SSE4.2, BMI2, AVX-512F, AVX-512CD, AVX-512BW, AVX-512VL, GFNI,
 /// AVX-512IFMA, SHA-NI, PCLMULQDQ, VAES, and VPCLMULQDQ.
 ///
 /// Instruction contracts use the [notation defined by `Simd`](Simd#instruction-notation).
@@ -857,11 +857,37 @@ pub trait X86V4C: ClMul {
     fn u64_leading_zeros(self, value: Self::U64) -> Self::U64;
 }
 
-/// The Armv9 profile requires the NEON profile plus SVE and SVE2. Vectors retain NEON's
-/// 128-bit width. Optional SVE2 extensions require separate checks.
+/// The Armv9 profile requires the NEON profile plus SHA3, SVE and SVE2. Vectors retain
+/// NEON's 128-bit width. Optional SVE2 extensions require separate checks.
 ///
 /// Instruction contracts use the [notation defined by `Simd`](Simd#instruction-notation).
 pub trait ArmV9: Neon {
+    /// Two SHA-512 rounds, with the later round in the low lane (SHA512H).
+    /// `T1` adds the choice and Sigma1 terms to the word from `v`, modulo 2^64.
+    ///
+    /// ```text
+    ///   v = [G + K1 + W1, H + K0 + W0]
+    ///   t = sha512_h(v, [F, G], [D, E])   -> [T1_1, T1_0]
+    ///   sha512_h2(t, [C, D], [A, B])     -> [A'', A']
+    ///   t + [C, D]                       -> [E'', E']
+    /// ```
+    #[commonware_macros::stability(ALPHA)]
+    fn sha512_h(self, v: Self::U64, fg: Self::U64, de: Self::U64) -> Self::U64;
+
+    /// Adds the majority and Sigma0 terms to [Self::sha512_h]'s two sums (SHA512H2).
+    #[commonware_macros::stability(ALPHA)]
+    fn sha512_h2(self, t: Self::U64, cd: Self::U64, ab: Self::U64) -> Self::U64;
+
+    /// Adds sigma0 of `[a[1], b[0]]` to `a` modulo 2^64 (SHA512SU0).
+    /// `sigma0(x) = rotr_64(x,1) ^ rotr_64(x,8) ^ (x >> 7)`.
+    #[commonware_macros::stability(ALPHA)]
+    fn sha512_su0(self, a: Self::U64, b: Self::U64) -> Self::U64;
+
+    /// Returns `a + sigma1(b) + c` modulo 2^64 (SHA512SU1).
+    /// `sigma1(x) = rotr_64(x,19) ^ rotr_64(x,61) ^ (x >> 6)`.
+    #[commonware_macros::stability(ALPHA)]
+    fn sha512_su1(self, a: Self::U64, b: Self::U64, c: Self::U64) -> Self::U64;
+
     /// `r[i] = rotr_32(a[i] ^ b[i], N)` (SVE2 XAR).
     ///
     /// # Panics
@@ -899,6 +925,10 @@ pub trait ArmV9: Neon {
 ///
 /// Instruction contracts use the [notation defined by `Simd`](Simd#instruction-notation).
 pub trait Neon: ClMul {
+    /// `r = [a[1], b[0]]` (EXT at byte offset eight).
+    #[commonware_macros::stability(ALPHA)]
+    fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64;
+
     /// Four SHA-256 rounds, returning `[A, B, C, D]` (SHA256H).
     ///
     /// For each `wk[t]`, compute `T1 = H + Sigma1(E) + Ch(E,F,G) + wk[t]` and

@@ -14,7 +14,7 @@ no_std_packages=(
   commonware-cryptography-keccak
   commonware-cryptography-ml-dsa
   commonware-cryptography-ml-kem
-  commonware-cryptography-sha256
+  commonware-cryptography-sha2
   commonware-cryptography-slh-dsa
   commonware-cryptography-wots-c
   commonware-math

@@ -7,7 +7,7 @@
 //! if a message reaches 2^61 bytes.
 //!
 //! ```
-//! use commonware_cryptography_sha256::{hash, hash_many, hash_parts, Hasher};
+//! use commonware_cryptography_sha2::sha256::{hash, hash_many, hash_parts, Hasher};
 //!
 //! let mut h = Hasher::new();
 //! h.update(b"ab").update(b"c");
@@ -35,25 +35,17 @@
 //! Select the compressor once per batch inside the backend's target-feature scope. When passing
 //! it to a generic loop, use an `#[inline(always)]` closure so the rounds retain those features.
 
-#![doc(
-    html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",
-    html_favicon_url = "https://commonware.xyz/favicon.ico"
-)]
-#![cfg_attr(not(any(feature = "std", test)), no_std)]
+mod batch;
+mod compress;
+mod message;
+mod stream;
 
-commonware_macros::stability_scope!(ALPHA {
-    mod batch;
-    mod compress;
-    mod message;
-    mod stream;
+pub use batch::hash_many;
+pub use compress::{IV, compress_many, compress_many_x86_v4c, compress_neon, compress_sha_ni};
+pub use message::{hash, hash_pair_parts, hash_parts};
+pub use stream::Hasher;
 
-    pub use batch::hash_many;
-    pub use compress::{IV, compress_many, compress_many_x86_v4c, compress_neon, compress_sha_ni};
-    pub use message::{hash, hash_pair_parts, hash_parts};
-    pub use stream::Hasher;
-
-    #[inline]
-    fn check_length(bytes: u64) {
-        assert!(bytes <= u64::MAX / 8, "SHA-256 bit length exceeds u64");
-    }
-});
+#[inline]
+fn check_length(bytes: u64) {
+    assert!(bytes <= u64::MAX / 8, "SHA-256 bit length exceeds u64");
+}

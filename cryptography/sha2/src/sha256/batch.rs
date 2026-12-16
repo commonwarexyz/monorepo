@@ -1,9 +1,10 @@
 //! Single-threaded hashing of independent messages.
 
-use crate::{
+use super::{
     IV, check_length, compress_many_x86_v4c,
     message::{Arm, Intel, Kernel, Portable, equal},
 };
+use crate::batch::for_each_group;
 use commonware_simd::{
     Neon, Operation, Simd, X86V4C, dispatch,
     emulated::EmulatedScalar,
@@ -17,34 +18,12 @@ use commonware_simd::{
 /// Panics if the number of destinations differs from the number of inputs.
 #[inline]
 pub fn hash_many<M: AsRef<[u8]>>(inputs: &[M], out: &mut [[u8; 32]]) {
-    assert_eq!(inputs.len(), out.len(), "each message requires one digest");
-    groups(inputs, out, |group| dispatch(group));
+    for_each_group::<16, _>(inputs, out, |inputs, out| dispatch(Group { inputs, out }));
 }
 
 struct Group<'a> {
     inputs: &'a [&'a [u8]],
     out: &'a mut [[u8; 32]],
-}
-
-fn groups<M: AsRef<[u8]>>(inputs: &[M], out: &mut [[u8; 32]], mut run: impl FnMut(Group<'_>)) {
-    // Borrow each input once. An equal-length run can share one padding layout.
-    for (chunk, out) in inputs.chunks(16).zip(out.chunks_mut(16)) {
-        let mut messages: [&[u8]; 16] = [&[]; 16];
-        for (slot, input) in messages.iter_mut().zip(chunk) {
-            *slot = input.as_ref();
-        }
-
-        // Preserve input order even when lengths change within the group.
-        let mut offset = 0;
-        for inputs in messages[..chunk.len()].chunk_by(|a, b| a.len() == b.len()) {
-            let end = offset + inputs.len();
-            run(Group {
-                inputs,
-                out: &mut out[offset..end],
-            });
-            offset = end;
-        }
-    }
 }
 
 impl<S: Simd> Operation<S> for Group<'_> {
@@ -184,9 +163,9 @@ fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sha256::hash;
     use commonware_simd::{check_consistent, test_dispatch};
     use core::array;
-    use sha2::{Digest as _, Sha256};
 
     struct Check<'a>(&'a [&'a [u8]]);
 
@@ -195,14 +174,16 @@ mod tests {
 
         fn portable(self, simd: S) -> Self::Output {
             let mut out = vec![[0; 32]; self.0.len()];
-            groups(self.0, &mut out, |group| simd.execute(group));
+            for_each_group::<16, _>(self.0, &mut out, |inputs, out| {
+                simd.execute(Group { inputs, out })
+            });
             out
         }
     }
 
     fn check(messages: &[&[u8]]) {
         // Compare the entire output, including the final partial group.
-        let expected: Vec<[u8; 32]> = messages.iter().map(|m| Sha256::digest(m).into()).collect();
+        let expected: Vec<[u8; 32]> = messages.iter().map(|m| hash(m)).collect();
         check_consistent(|| Check(messages));
         assert_eq!(test_dispatch(Check(messages)), expected);
         let mut out = vec![[0xa5; 32]; messages.len()];

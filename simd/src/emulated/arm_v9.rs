@@ -1,6 +1,7 @@
 //! Emulation of the Armv9 with SVE2 instruction profile.
 
 use crate::{ArmV9, Neon};
+use core::array;
 
 /// Emulated Armv9 with SVE2 execution token with 16 byte, eight u16, four u32, and two u64 lanes.
 ///
@@ -22,10 +23,57 @@ super::common::impl_common!(EmulatedArmV9, 16, 8, 4, 2, arm_v9);
 super::common::impl_clmul!(EmulatedArmV9);
 
 impl ArmV9 for EmulatedArmV9 {
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn sha512_h(self, [v1, v0]: [u64; 2], [f, g]: [u64; 2], [d, e]: [u64; 2]) -> [u64; 2] {
+        fn t1(v: u64, x: u64, y: u64, z: u64) -> u64 {
+            let sum = x.rotate_right(14) ^ x.rotate_right(18) ^ x.rotate_right(41);
+            v.wrapping_add(sum).wrapping_add((x & y) ^ (!x & z))
+        }
+
+        // The first round supplies E for the second.
+        let first = t1(v0, e, f, g);
+        [t1(v1, d.wrapping_add(first), e, f), first]
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn sha512_h2(self, [t1, t0]: [u64; 2], [c, _]: [u64; 2], [a, b]: [u64; 2]) -> [u64; 2] {
+        fn next(t: u64, x: u64, y: u64, z: u64) -> u64 {
+            let sum = x.rotate_right(28) ^ x.rotate_right(34) ^ x.rotate_right(39);
+            t.wrapping_add(sum)
+                .wrapping_add((x & y) ^ (x & z) ^ (y & z))
+        }
+
+        // The first round supplies A for the second.
+        let first = next(t0, a, b, c);
+        [next(t1, first, a, b), first]
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn sha512_su0(self, a: [u64; 2], b: [u64; 2]) -> [u64; 2] {
+        let next = [a[1], b[0]];
+        array::from_fn(|i| {
+            let x = next[i];
+            a[i].wrapping_add(x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7))
+        })
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn sha512_su1(self, a: [u64; 2], b: [u64; 2], c: [u64; 2]) -> [u64; 2] {
+        array::from_fn(|i| {
+            let x = b[i];
+            let sum = x.rotate_right(19) ^ x.rotate_right(61) ^ (x >> 6);
+            a[i].wrapping_add(sum).wrapping_add(c[i])
+        })
+    }
+
     #[inline]
     fn u32_xor_rotate_right<const N: u32>(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         assert!(N < 32);
-        core::array::from_fn(|i| (a[i] ^ b[i]).rotate_right(N))
+        array::from_fn(|i| (a[i] ^ b[i]).rotate_right(N))
     }
 
     #[inline]
@@ -36,12 +84,12 @@ impl ArmV9 for EmulatedArmV9 {
     #[inline]
     fn u64_xor_rotate_right<const N: u32>(self, a: Self::U64, b: Self::U64) -> Self::U64 {
         assert!(N < 64);
-        core::array::from_fn(|i| (a[i] ^ b[i]).rotate_right(N))
+        array::from_fn(|i| (a[i] ^ b[i]).rotate_right(N))
     }
 
     #[inline]
     fn u64_bcax(self, a: Self::U64, b: Self::U64, c: Self::U64) -> Self::U64 {
-        core::array::from_fn(|i| a[i] ^ (b[i] & !c[i]))
+        array::from_fn(|i| a[i] ^ (b[i] & !c[i]))
     }
 
     #[inline]
@@ -51,6 +99,12 @@ impl ArmV9 for EmulatedArmV9 {
 }
 
 impl Neon for EmulatedArmV9 {
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        super::neon::EmulatedNeon.u64_ext(a, b)
+    }
+
     #[inline]
     fn sha256_h(self, abcd: Self::U32x4, efgh: Self::U32x4, wk: Self::U32x4) -> Self::U32x4 {
         super::neon::EmulatedNeon.sha256_h(abcd, efgh, wk)

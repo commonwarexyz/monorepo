@@ -9,7 +9,7 @@ use commonware_codec::{
 use commonware_cryptography::Secret;
 use commonware_cryptography_blake3::Hasher as Blake3Hasher;
 use commonware_cryptography_keccak::{sha3_256, shake256};
-use commonware_cryptography_sha256 as sha256;
+use commonware_cryptography_sha2::sha256;
 use commonware_formatting::Hex;
 use commonware_utils::{Array, Span, sequence::FixedBytes};
 use core::{

@@ -2,6 +2,8 @@
 
 use super::partial::{load_below_8, store_below_8};
 use crate::{ClMul, Neon, Operation, Simd};
+#[commonware_macros::stability(ALPHA)]
+use core::arch::aarch64::vextq_u64;
 use core::arch::aarch64::{
     __crc32cb, __crc32cd, __crc32ch, __crc32cw, uint8x16_t, uint8x16x2_t, uint16x8_t, uint32x2_t,
     uint32x4_t, uint64x2_t, vadd_u32, vaddq_u8, vaddq_u16, vaddq_u32, vaddq_u64, vaddv_u8,
@@ -1083,6 +1085,13 @@ impl ClMul for NativeNeon {
 }
 
 impl Neon for NativeNeon {
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        // SAFETY: The token guarantees NEON. One lane is half of a register.
+        unsafe { vextq_u64::<1>(a, b) }
+    }
+
     #[inline]
     fn sha256_h(self, abcd: Self::U32x4, efgh: Self::U32x4, wk: Self::U32x4) -> Self::U32x4 {
         // SAFETY: Construction of this token established NEON and SHA2 support.

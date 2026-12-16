@@ -12,6 +12,12 @@ super::common::impl_common!(EmulatedNeon, 16, 8, 4, 2, neon);
 super::common::impl_clmul!(EmulatedNeon);
 
 impl Neon for EmulatedNeon {
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        [a[1], b[0]]
+    }
+
     #[inline]
     fn sha256_h(self, abcd: Self::U32x4, efgh: Self::U32x4, wk: Self::U32x4) -> Self::U32x4 {
         let state = rounds(abcd, efgh, wk);
