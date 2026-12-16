@@ -1,0 +1,184 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1336" viewBox="0 0 1400 1336">
+<style>text{font-family:"Liberation Mono","DejaVu Sans Mono",monospace}</style>
+<rect x="0.00" y="0.00" width="1400.00" height="1336.00" fill="white"/>
+<rect x="0.00" y="0.00" width="1400.00" height="6.00" fill="#2424d4"/>
+<g transform="translate(26,24) scale(.082)" fill="#000000">
+<path d="M223.31 143.654L241.505 156.006C233.481 174.346 225.596 186.885 217.853 193.623C210.109 200.266 202.131 203.589 193.92 203.589C180.858 202.84 169.055 196.055 158.512 183.236C148.062 170.322 140.691 161.199 136.399 155.865C132.107 150.438 126.556 147.771 119.745 147.865C112.56 147.865 107.102 151.28 103.37 158.111C99.6379 164.848 95.7192 173.457 91.6139 183.937L73 173.27C78.4116 155.959 85.4092 143.186 93.9931 134.951C102.577 126.717 111.207 122.599 119.885 122.599C135.653 122.412 149.741 131.77 162.151 150.672C174.653 169.574 185.244 179.025 193.92 179.025C201.292 179.025 207.309 175.001 211.974 166.954C216.64 158.813 220.418 151.046 223.31 143.654Z"/>
+<path d="M344.651 88.3513V150.532H406.931V174.253H344.651V236.433H321.139V174.253H258.999V150.532H321.139V88.3513H344.651Z"/>
+<path d="M430.862 152.075H579.214V175.797H430.862V152.075Z"/>
+<path d="M754.296 131.442L692.158 165.129L754.296 198.956L744.5 216.08L685.999 180.85V246.258H665.986V180.85L607.485 216.08L597.688 198.956L659.968 165.129L597.688 131.442L607.485 114.178L665.986 149.409V84H685.999V149.409L744.5 114.178L754.296 131.442Z"/>
+<path d="M175.027 369.402V656.863H150.955V369.402H175.027Z"/>
+<path d="M565.079 581.068C558.174 585.091 551.037 588.086 543.666 590.051C536.388 592.109 528.924 593.139 521.273 593.139C497.014 593.139 478.027 585.84 464.312 571.242C450.69 556.644 443.879 536.432 443.879 510.606C443.879 484.779 450.69 464.567 464.312 449.97C478.027 435.372 497.014 428.074 521.273 428.074C528.831 428.074 536.201 429.056 543.385 431.02C550.571 432.986 557.801 436.027 565.079 440.145V467.234C558.268 461.152 551.41 456.754 544.506 454.04C537.695 451.327 529.951 449.97 521.273 449.97C505.132 449.97 492.722 455.21 484.045 465.69C475.369 476.17 471.03 491.142 471.03 510.606C471.03 529.976 475.369 544.948 484.045 555.522C492.816 566.002 505.225 571.242 521.273 571.242C530.231 571.242 538.254 569.886 545.346 567.172C552.437 564.365 559.014 560.06 565.079 554.259V581.068Z"/>
+<path d="M862.761 423.722V485.903H925.041V509.623H862.761V571.804H839.248V509.623H777.109V485.903H839.248V423.722H862.761Z"/>
+<path d="M171.947 759.093V821.274H234.227V844.994H171.947V907.175H148.435V844.994H86.2954V821.274H148.435V759.093H171.947Z"/>
+<path d="M396.014 814.395L414.208 826.748C406.184 845.088 398.3 857.627 390.556 864.365C382.811 871.008 374.835 874.33 366.624 874.33C353.561 873.582 341.759 866.797 331.215 853.977C320.765 841.065 313.395 831.941 309.103 826.607C304.811 821.18 299.259 818.513 292.448 818.606C285.264 818.606 279.805 822.022 276.074 828.853C272.341 835.59 268.422 844.199 264.317 854.679L245.704 844.012C251.115 826.701 258.113 813.928 266.696 805.694C275.28 797.458 283.911 793.341 292.588 793.341C308.356 793.154 322.445 802.511 334.854 821.413C347.357 840.316 357.946 849.766 366.624 849.766C373.994 849.766 380.013 845.743 384.678 837.695C389.343 829.555 393.122 821.788 396.014 814.395Z"/>
+<path d="M690.057 759.093V821.274H752.337V844.994H690.057V907.175H666.545V844.994H604.405V821.274H666.545V759.093H690.057Z"/>
+<path d="M927 802.184L864.86 835.871L927 869.698L917.203 886.822L858.703 851.592V917H838.689V851.592L780.188 886.822L770.391 869.698L832.67 835.871L770.391 802.184L780.188 784.919L838.689 820.15V754.742H858.703V820.15L917.203 784.919L927 802.184Z"/>
+</g>
+<text x="126.00" y="62.00" font-size="38" fill="#11131a" font-weight="700" text-anchor="start">Commonware SHA-256</text>
+<text x="126.00" y="94.00" font-size="20" fill="#454b58" font-weight="400" text-anchor="start">Host-specific builds on AMD Zen 5 and AWS Graviton4</text>
+<rect x="728.80" y="49.00" width="16.00" height="16.00" fill="#2424d4"/>
+<text x="752.80" y="63.00" font-size="15.5" fill="#2424d4" font-weight="700" text-anchor="start">commonware-simd</text>
+<rect x="918.76" y="49.00" width="16.00" height="16.00" fill="#b8bdc7"/>
+<text x="942.76" y="63.00" font-size="15.5" fill="#11131a" font-weight="700" text-anchor="start">Current Sha256</text>
+<rect x="1099.39" y="49.00" width="16.00" height="16.00" fill="#646b79"/>
+<text x="1123.39" y="63.00" font-size="15.5" fill="#11131a" font-weight="700" text-anchor="start">Best of sha2, ring, AWS-LC</text>
+<text x="1366.00" y="94.00" font-size="17" fill="#454b58" font-weight="400" text-anchor="end">Shorter bars mean less time</text>
+<rect x="34.00" y="121.00" width="1332.00" height="2.00" fill="#11131a"/>
+<text x="34.00" y="159.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">AWS EC2</text>
+<text x="34.00" y="185.00" font-size="17" fill="#454b58" font-weight="400" text-anchor="start">Instance type</text>
+<text x="250.00" y="159.00" font-size="25" fill="#11131a" font-weight="700" text-anchor="start">c8a.4xlarge</text>
+<text x="250.00" y="185.00" font-size="18" fill="#454b58" font-weight="400" text-anchor="start">Zen 5 / SHA-NI and AVX-512</text>
+<text x="828.00" y="159.00" font-size="25" fill="#11131a" font-weight="700" text-anchor="start">c8g.4xlarge</text>
+<text x="828.00" y="185.00" font-size="18" fill="#454b58" font-weight="400" text-anchor="start">Graviton4 / Arm SHA2</text>
+<rect x="34.00" y="207.00" width="1332.00" height="105.00" fill="#f0f2ff"/>
+<text x="46.00" y="249.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">Median time</text>
+<text x="46.00" y="274.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">saved</text>
+<text x="46.00" y="297.00" font-size="16" fill="#454b58" font-weight="400" text-anchor="start">38 workloads</text>
+<text x="250.00" y="255.00" font-size="34" fill="#2424d4" font-weight="700" text-anchor="start">4.2%</text>
+<text x="250.00" y="287.00" font-size="18" fill="#11131a" font-weight="700" text-anchor="start">vs current</text>
+<text x="515.00" y="255.00" font-size="34" fill="#2424d4" font-weight="700" text-anchor="start">50.4%</text>
+<text x="515.00" y="287.00" font-size="18" fill="#11131a" font-weight="700" text-anchor="start">vs best external</text>
+<text x="828.00" y="255.00" font-size="34" fill="#2424d4" font-weight="700" text-anchor="start">23.2%</text>
+<text x="828.00" y="287.00" font-size="18" fill="#11131a" font-weight="700" text-anchor="start">vs current</text>
+<text x="1093.00" y="255.00" font-size="34" fill="#2424d4" font-weight="700" text-anchor="start">36.6%</text>
+<text x="1093.00" y="287.00" font-size="18" fill="#11131a" font-weight="700" text-anchor="start">vs best external</text>
+<rect x="806.00" y="223.00" width="1.00" height="73.00" fill="#cbd0e9"/>
+<text x="34.00" y="372.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">32 B</text>
+<text x="34.00" y="397.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">One message</text>
+<rect x="250.00" y="341.00" width="151.46" height="17.00" fill="#2424d4"/>
+<text x="410.46" y="356.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">20.9 ns</text>
+<rect x="250.00" y="367.00" width="328.76" height="17.00" fill="#b8bdc7"/>
+<text x="587.76" y="382.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">45.3 ns</text>
+<rect x="250.00" y="393.00" width="345.37" height="17.00" fill="#646b79"/>
+<text x="604.37" y="408.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">47.6 ns</text>
+<rect x="828.00" y="341.00" width="181.60" height="17.00" fill="#2424d4"/>
+<text x="1018.60" y="356.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">25.0 ns</text>
+<rect x="828.00" y="367.00" width="416.00" height="17.00" fill="#b8bdc7"/>
+<text x="1253.00" y="382.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">57.3 ns</text>
+<rect x="828.00" y="393.00" width="398.82" height="17.00" fill="#646b79"/>
+<text x="1235.82" y="408.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">54.9 ns</text>
+<rect x="34.00" y="429.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="476.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">16 MiB</text>
+<text x="34.00" y="501.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">One message</text>
+<rect x="250.00" y="445.00" width="266.36" height="17.00" fill="#2424d4"/>
+<text x="525.36" y="460.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">7.82 ms</text>
+<rect x="250.00" y="471.00" width="266.03" height="17.00" fill="#b8bdc7"/>
+<text x="525.03" y="486.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">7.81 ms</text>
+<rect x="250.00" y="497.00" width="265.82" height="17.00" fill="#646b79"/>
+<text x="524.82" y="512.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">7.80 ms</text>
+<rect x="828.00" y="445.00" width="320.58" height="17.00" fill="#2424d4"/>
+<text x="1157.58" y="460.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">9.41 ms</text>
+<rect x="828.00" y="471.00" width="416.00" height="17.00" fill="#b8bdc7"/>
+<text x="1253.00" y="486.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">12.2 ms</text>
+<rect x="828.00" y="497.00" width="320.05" height="17.00" fill="#646b79"/>
+<text x="1157.05" y="512.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">9.40 ms</text>
+<rect x="34.00" y="533.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="580.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">BMT pair</text>
+<text x="34.00" y="605.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">2 x 64 B, 2 parts each</text>
+<rect x="250.00" y="549.00" width="172.07" height="17.00" fill="#2424d4"/>
+<text x="431.07" y="564.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">72.1 ns</text>
+<rect x="250.00" y="575.00" width="164.34" height="17.00" fill="#b8bdc7"/>
+<text x="423.34" y="590.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">68.8 ns</text>
+<rect x="250.00" y="601.00" width="359.13" height="17.00" fill="#646b79"/>
+<text x="618.13" y="616.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">150 ns</text>
+<rect x="828.00" y="549.00" width="189.97" height="17.00" fill="#2424d4"/>
+<text x="1026.97" y="564.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">79.6 ns</text>
+<rect x="828.00" y="575.00" width="208.70" height="17.00" fill="#b8bdc7"/>
+<text x="1045.70" y="590.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">87.4 ns</text>
+<rect x="828.00" y="601.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="616.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">174 ns</text>
+<rect x="34.00" y="637.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="684.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">MMR pair</text>
+<text x="34.00" y="709.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">2 x 72 B, 3 parts each</text>
+<rect x="250.00" y="653.00" width="128.02" height="17.00" fill="#2424d4"/>
+<text x="387.02" y="668.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">74.4 ns</text>
+<rect x="250.00" y="679.00" width="121.10" height="17.00" fill="#b8bdc7"/>
+<text x="380.10" y="694.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">70.4 ns</text>
+<rect x="250.00" y="705.00" width="327.76" height="17.00" fill="#646b79"/>
+<text x="586.76" y="720.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">190 ns</text>
+<rect x="828.00" y="653.00" width="150.18" height="17.00" fill="#2424d4"/>
+<text x="987.18" y="668.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">87.3 ns</text>
+<rect x="828.00" y="679.00" width="150.90" height="17.00" fill="#b8bdc7"/>
+<text x="987.90" y="694.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">87.7 ns</text>
+<rect x="828.00" y="705.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="720.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">242 ns</text>
+<rect x="34.00" y="741.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="788.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">QMDB update</text>
+<text x="34.00" y="813.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">73 B, unordered</text>
+<rect x="250.00" y="757.00" width="177.37" height="17.00" fill="#2424d4"/>
+<text x="436.37" y="772.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">45.1 ns</text>
+<rect x="250.00" y="783.00" width="308.45" height="17.00" fill="#b8bdc7"/>
+<text x="567.45" y="798.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">78.4 ns</text>
+<rect x="250.00" y="809.00" width="368.56" height="17.00" fill="#646b79"/>
+<text x="627.56" y="824.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">93.7 ns</text>
+<rect x="828.00" y="757.00" width="217.93" height="17.00" fill="#2424d4"/>
+<text x="1054.93" y="772.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">55.4 ns</text>
+<rect x="828.00" y="783.00" width="416.00" height="17.00" fill="#b8bdc7"/>
+<text x="1253.00" y="798.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">106 ns</text>
+<rect x="828.00" y="809.00" width="347.62" height="17.00" fill="#646b79"/>
+<text x="1184.62" y="824.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">88.3 ns</text>
+<rect x="34.00" y="845.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="892.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">QMDB update</text>
+<text x="34.00" y="917.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">105 B, ordered</text>
+<rect x="250.00" y="861.00" width="201.46" height="17.00" fill="#2424d4"/>
+<text x="460.46" y="876.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">45.9 ns</text>
+<rect x="250.00" y="887.00" width="342.91" height="17.00" fill="#b8bdc7"/>
+<text x="601.91" y="902.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">78.2 ns</text>
+<rect x="250.00" y="913.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="675.00" y="928.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">94.8 ns</text>
+<rect x="828.00" y="861.00" width="244.90" height="17.00" fill="#2424d4"/>
+<text x="1081.90" y="876.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">55.8 ns</text>
+<rect x="828.00" y="887.00" width="304.54" height="17.00" fill="#b8bdc7"/>
+<text x="1141.54" y="902.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">69.4 ns</text>
+<rect x="828.00" y="913.00" width="367.75" height="17.00" fill="#646b79"/>
+<text x="1204.75" y="928.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">83.8 ns</text>
+<rect x="34.00" y="949.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="996.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">Batch 64×32 B</text>
+<text x="34.00" y="1021.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">Packed, one worker</text>
+<rect x="250.00" y="965.00" width="101.73" height="17.00" fill="#2424d4"/>
+<text x="360.73" y="980.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">885 ns</text>
+<rect x="250.00" y="991.00" width="114.60" height="17.00" fill="#b8bdc7"/>
+<text x="373.60" y="1006.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">997 ns</text>
+<rect x="250.00" y="1017.00" width="333.61" height="17.00" fill="#646b79"/>
+<text x="592.61" y="1032.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">2.90 µs</text>
+<rect x="828.00" y="965.00" width="163.45" height="17.00" fill="#2424d4"/>
+<text x="1000.45" y="980.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">1.42 µs</text>
+<rect x="828.00" y="991.00" width="416.00" height="17.00" fill="#b8bdc7"/>
+<text x="1253.00" y="1006.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">3.62 µs</text>
+<rect x="828.00" y="1017.00" width="389.14" height="17.00" fill="#646b79"/>
+<text x="1226.14" y="1032.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">3.39 µs</text>
+<rect x="34.00" y="1053.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="1100.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">Batch 64×72 B</text>
+<text x="34.00" y="1125.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">One worker</text>
+<rect x="250.00" y="1069.00" width="122.21" height="17.00" fill="#2424d4"/>
+<text x="381.21" y="1084.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">1.63 µs</text>
+<rect x="250.00" y="1095.00" width="138.75" height="17.00" fill="#b8bdc7"/>
+<text x="397.75" y="1110.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">1.85 µs</text>
+<rect x="250.00" y="1121.00" width="312.57" height="17.00" fill="#646b79"/>
+<text x="571.57" y="1136.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">4.16 µs</text>
+<rect x="828.00" y="1069.00" width="228.09" height="17.00" fill="#2424d4"/>
+<text x="1065.09" y="1084.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">3.04 µs</text>
+<rect x="828.00" y="1095.00" width="330.62" height="17.00" fill="#b8bdc7"/>
+<text x="1167.62" y="1110.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">4.40 µs</text>
+<rect x="828.00" y="1121.00" width="416.00" height="17.00" fill="#646b79"/>
+<text x="1253.00" y="1136.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">5.54 µs</text>
+<rect x="34.00" y="1157.00" width="1332.00" height="1.00" fill="#d7dce4"/>
+<text x="34.00" y="1204.00" font-size="20" fill="#11131a" font-weight="700" text-anchor="start">128×4 KiB</text>
+<text x="34.00" y="1229.00" font-size="15.5" fill="#454b58" font-weight="400" text-anchor="start">Eight workers</text>
+<rect x="250.00" y="1173.00" width="148.04" height="17.00" fill="#2424d4"/>
+<text x="407.04" y="1188.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">20.7 µs</text>
+<rect x="250.00" y="1199.00" width="156.68" height="17.00" fill="#b8bdc7"/>
+<text x="415.68" y="1214.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">21.9 µs</text>
+<rect x="250.00" y="1225.00" width="275.66" height="17.00" fill="#646b79"/>
+<text x="534.66" y="1240.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">38.5 µs</text>
+<rect x="828.00" y="1173.00" width="220.07" height="17.00" fill="#2424d4"/>
+<text x="1057.07" y="1188.00" font-size="17.5" fill="#2424d4" font-weight="700" text-anchor="start">30.8 µs</text>
+<rect x="828.00" y="1199.00" width="416.00" height="17.00" fill="#b8bdc7"/>
+<text x="1253.00" y="1214.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">58.1 µs</text>
+<rect x="828.00" y="1225.00" width="343.28" height="17.00" fill="#646b79"/>
+<text x="1180.28" y="1240.00" font-size="17.5" fill="#11131a" font-weight="400" text-anchor="start">48.0 µs</text>
+<rect x="34.00" y="1265.00" width="1332.00" height="2.00" fill="#11131a"/>
+<text x="34.00" y="1304.00" font-size="16.5" fill="#454b58" font-weight="400" text-anchor="start">Median of 5 rounds per workload. Each row shares one time scale.</text>
+<text x="1366.00" y="1304.00" font-size="16.5" fill="#454b58" font-weight="400" text-anchor="end">Best external time per workload and CPU</text>
+</svg>

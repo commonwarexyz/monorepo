@@ -82,6 +82,7 @@ def render_card(
     footer_left: str,
     footer_right: str,
     per_cpu_scale: bool = False,
+    host_names: list[str] = HOST_NAMES,
 ) -> str:
     W = 1400
     pad = 34
@@ -141,7 +142,7 @@ def render_card(
     for i, h in enumerate(HOSTS):
         x = x0 + i * pitch
         text(x, 159, f"{h}.4xlarge", 25, INK, True)
-        text(x, 185, HOST_NAMES[i], 18, MUTED)
+        text(x, 185, host_names[i], 18, MUTED)
 
     rect(pad, 207, W - 2 * pad, 105, "#f0f2ff")
     text(pad + 12, 249, "Median time", 20, INK, True)
@@ -267,6 +268,59 @@ def build_blake3(rdir: Path, out_dir: Path):
         footer_right="Each row uses one time scale across both CPUs",
     )
     save_card(out_dir, "commonware-blake3", svg)
+
+
+def build_sha256(rdir: Path, out_dir: Path):
+    # Compare equal units of work. Every batch time includes all output digests.
+    cases = [
+        ("32 B", "One message", "hash/32"),
+        ("16 MiB", "One message", "hash/16777216"),
+        ("BMT pair", "2 x 64 B, 2 parts each", "pair/bmt_node_64"),
+        ("MMR pair", "2 x 72 B, 3 parts each", "pair/mmr_node_72"),
+        ("QMDB update", "73 B, unordered", "parts/unordered_73"),
+        ("QMDB update", "105 B, ordered", "parts/ordered_105"),
+        ("Batch 64×32 B", "Packed, one worker", "packed/32"),
+        ("Batch 64×72 B", "One worker", "batch/72"),
+        ("128×4 KiB", "Eight workers", "parallel/4096"),
+    ]
+    for build, label in [("portable", "Runtime detection"), ("native", "Host-specific builds")]:
+        # The fastest external library can differ by workload and processor.
+        data = {}
+        for host in HOSTS:
+            times = data[host] = {}
+            for mode in ("single", "parallel"):
+                path = rdir / "sha256" / f"{host}_{build}_{mode}.json"
+                for row in json.loads(path.read_text()):
+                    us = {k: median(v) / 1000 for k, v in row["ns"].items()}
+                    best = min(us["sha2"], us["ring"], us["aws_lc"])
+                    times[row["name"]] = us["native"], us["assembly"], best
+        assert data["c8a"].keys() == data["c8g"].keys()
+
+        # Summaries include every measured request shape, including both Hasher entry points.
+        stats = [
+            [
+                fmt_stat([v[0] / v[1] for v in data[h].values()], "current"),
+                fmt_stat([v[0] / v[2] for v in data[h].values()], "best external"),
+            ]
+            for h in HOSTS
+        ]
+        svg = render_card(
+            title="Commonware SHA-256",
+            subtitle=f"{label} on AMD Zen 5 and AWS Graviton4",
+            legend_labels=["commonware-simd", "Current Sha256", "Best of sha2, ring, AWS-LC"],
+            summary_workloads_label=f"{len(data['c8a'])} workloads",
+            summary_stats=stats,
+            rows=[(name, sub, [data[h][key] for h in HOSTS]) for name, sub, key in cases],
+            fmt_fn=fmt_us,
+            row_step=104,
+            bar_gap=26,
+            bar_top_offset=14,
+            footer_left="Median of 5 rounds per workload. Each row shares one time scale.",
+            footer_right="Best external time per workload and CPU",
+            host_names=["Zen 5 / SHA-NI and AVX-512", "Graviton4 / Arm SHA2"],
+        )
+        suffix = "" if build == "portable" else "-native"
+        save_card(out_dir, f"commonware-sha256{suffix}", svg)
 
 
 def build_crc32c(rdir: Path, out_dir: Path):
@@ -668,6 +722,7 @@ def main():
     out_dir = root / "charts"
     out_dir.mkdir(parents=True, exist_ok=True)
     build_blake3(rdir, out_dir)
+    build_sha256(rdir, out_dir)
     build_crc32c(rdir, out_dir)
     build_mldsa(rdir, out_dir)
     build_mlkem(rdir, out_dir)

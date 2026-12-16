@@ -6,6 +6,7 @@ within a row. Shorter bars mean less time.
 | Workload | Comparisons | Chart |
 |---|---|---|
 | BLAKE3 | `blake3` and `blake3-servil` | [PNG](charts/commonware-blake3.png) |
+| SHA-256 | [Current Sha256, sha2, ring and AWS-LC](results/sha256/README.md) | [Release](charts/commonware-sha256.png) · [Host-specific](charts/commonware-sha256-native.png) |
 | CRC-32C | `commonware_cryptography::Crc32` against `crc-fast` and `crc32c` | [PNG](charts/commonware-crc32c.png) |
 | ML-DSA | Native, AWS-LC and RustCrypto | [PNG](charts/commonware-mldsa.png) |
 | ML-KEM | Native, AWS-LC and RustCrypto | [PNG](charts/commonware-mlkem.png) |
@@ -19,9 +20,12 @@ within a row. Shorter bars mean less time.
 
 For each host and baseline, the summary takes the median of the per-workload time ratios
 (`Commonware / baseline`). A percentage reports the fraction of time saved. A multiplier reports
-how much longer the workload took. The BLAKE3 and CRC-32C charts show selected rows from the
+how much longer the workload took. The BLAKE3, SHA-256 and CRC-32C charts show selected rows from the
 larger sets used in their summaries.
 
+- SHA-256 compares the SIMD adapter with the existing Commonware hasher and the fastest
+  external crate for each CPU and workload. Its [full results](results/sha256/README.md)
+  separate the default release build from a second build with `-C target-cpu=native`.
 - The ML-DSA and ML-KEM charts compare the native `WIP` variants with the default AWS-LC
   variants on both hosts and with RustCrypto directly.
 - FN-DSA uses integer arithmetic for signing. The comparison implementations use hardware
@@ -36,9 +40,9 @@ larger sets used in their summaries.
 
 The [results](results/) include the [x86-64](results/c8a/cpu.txt) and [Arm](results/c8g/cpu.txt)
 CPU reports and the timings from the [Rust and C/C++ harnesses](harnesses/). The Rust release
-profiles enable overflow checks. The runs used `RUSTFLAGS="--cfg commonware_stability_WIP"`
+profiles enable overflow checks. Default builds used `RUSTFLAGS="--cfg commonware_stability_WIP"`
 with runtime CPU detection. Single-threaded measurements used `taskset -c 0`. The parallel
-BLAKE3 measurements used eight workers.
+BLAKE3 and SHA-256 measurements used eight workers.
 
 Signing samples cover 64 messages for ML-DSA and 16 for FAEST and WOTS+C so the samples include
 variation in the number of attempts. The CRC-32C summary combines four runs of 12 samples.
