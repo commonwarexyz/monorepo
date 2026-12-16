@@ -131,6 +131,8 @@ stability_scope!(BETA {
     }
 });
 stability_scope!(ALPHA {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub mod marshal;
     pub mod multimmit;
 });
 stability_scope!(ALPHA, cfg(any(test, feature = "mocks")) {
@@ -552,4 +554,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
             ancestry: impl Ancestry<Self::Block>,
         ) -> impl Future<Output = bool> + Send;
     }
+});
+stability_scope!(ALPHA {
+    pub mod aggregation;
 });

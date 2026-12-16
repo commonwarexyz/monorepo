@@ -34,10 +34,11 @@ mod closing;
 mod sign;
 mod transcript;
 
-use super::{Available, DaCertificateOf, RoleDigest, Scheme};
+use super::{Available, DaCertificateOf, RoleDigest, Scheme, bls12381};
 use crate::{
     Epochable,
     multimmit::{
+        checkpoint,
         config::Parameters,
         types::{ChainId, ChainLimits, CodecConfig, Error as TypesError, LeaderBlock, VoteBody},
     },
@@ -49,9 +50,10 @@ pub use assemble::SignatureVerification;
 pub(crate) use batch::CertificateVotes;
 use commonware_cryptography::{
     Digest, Hasher as _, Sha256,
+    bls12381::primitives::variant::Variant,
     certificate::{self, Membership, Roster as _},
 };
-use commonware_utils::{Faults as _, Participant, ordered::Set};
+use commonware_utils::{Array, Faults as _, Participant, ordered::Set};
 use core::fmt;
 use std::sync::Arc;
 
@@ -236,6 +238,26 @@ impl<S: Scheme> fmt::Debug for Generic<S> {
             .field("participants", &self.participants().len())
             .field("me", &self.me())
             .finish()
+    }
+}
+
+impl<P: Array, V: Variant, R: bls12381::DaRole> Generic<bls12381::Scheme<P, V, R>> {
+    /// Derives an aggregation scheme from this committee's nullification sharing under `namespace`.
+    ///
+    /// A signer signs checkpoint shares, and a full verifier checks shares and certificates.
+    /// Returns `None` when this instance holds only the group key. Use
+    /// [`Self::checkpoint_verifier`] to verify recovered certificates with that key.
+    pub fn checkpoint(&self, namespace: &[u8]) -> Option<checkpoint::Scheme<P, V>> {
+        Some(self.nullify()?.checkpoint(namespace))
+    }
+
+    /// Derives a verifier for recovered checkpoint certificates under `namespace`.
+    pub fn checkpoint_verifier(&self, namespace: &[u8]) -> checkpoint::CertificateVerifier<V> {
+        let identity = match &self.nullify {
+            Role::Full(scheme) => scheme.identity(),
+            Role::Certificates(verifier) => verifier.identity(),
+        };
+        checkpoint::CertificateVerifier::new(namespace, *identity)
     }
 }
 

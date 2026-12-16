@@ -134,11 +134,22 @@ pub(super) type End<D> = (CertificateId<D>, D, Vec<Height>);
 
 type CertificateWaiters<S, D> = Waiters<CertificateId<D>, Option<Arc<Lqc<S, D>>>>;
 
+/// What wants a block that is not held.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Want {
+    /// The proven order.
+    Order,
+    /// A placement hint, which may never be answered.
+    Hint,
+    /// The boundary of the floor being installed.
+    Floor,
+}
+
 /// The range a broadcast lookup should fetch on a miss.
 #[derive(Clone, Copy)]
 pub(super) struct Probe {
     low: Height,
-    speculative: bool,
+    want: Want,
 }
 
 /// A completed job.
@@ -305,6 +316,8 @@ where
     writing: Option<floor::Writer>,
     /// The floor install in progress.
     install: Option<floor::Install<S, H::Digest>>,
+    /// The verification in flight belongs to a cancelled install. The next install waits for it.
+    floor_stale: bool,
     /// Floor and prune requests waiting for answers.
     floor_waiters: Vec<floor::Waiter<S, H::Digest>>,
     /// All bootstrap callers want the same thing: any durable closing L-QC.
@@ -430,6 +443,7 @@ where
             released: vec![None; codec.chains()],
             writing: None,
             install: None,
+            floor_stale: false,
             floor_waiters: Vec::new(),
             closing_waiters: Waiters::new(limits.mailbox_size.get()),
             closing_sync: Waiters::new(limits.mailbox_size.get()),

@@ -10,8 +10,9 @@ use crate::{
             input::{Delivered, Feed, Message},
             wire,
         },
-        types::genesis_history,
+        types::{Activity, FinalityId, Placement, genesis_history},
     },
+    types::{Height, View},
 };
 use commonware_actor::Feedback;
 use commonware_codec::EncodeSize as _;
@@ -21,7 +22,11 @@ use commonware_runtime::{
     Clock as _, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
     telemetry::metrics::metric_sum,
 };
-use commonware_utils::{NZUsize, channel::mpsc, vec::NonEmptyVec};
+use commonware_utils::{
+    NZUsize,
+    channel::{mpsc, oneshot},
+    vec::NonEmptyVec,
+};
 use std::{
     num::NonZeroU16,
     sync::{
@@ -332,6 +337,141 @@ fn proven_delivery_reclaims_credit_from_a_stalled_caller() {
                 .unwrap()
                 .is_some()
         );
+    });
+}
+
+/// Delivers a delayed response for a single block through the peer interface.
+async fn respond(bridge: &mut Bridge<Sha256, S, TestBody>, block: &Arc<TestBlock>) -> Outcome {
+    bridge
+        .deliver(
+            Delivery {
+                key: Key::Blocks {
+                    head: block.reference(),
+                    len: NonZeroU16::MIN,
+                },
+                subscribers: NonEmptyVec::new(((), tracing::Span::none())),
+            },
+            wire::encode_blocks::<Sha256, TestBody>(std::slice::from_ref(block)),
+        )
+        .await
+        .unwrap()
+}
+
+#[test]
+fn a_floor_reclaims_credit_from_pruned_order_and_hint_requests() {
+    for credits in [1, 2] {
+        runner(902).start(move |context| async move {
+            let mut h = Harness::new(context.child("harness"), 902, 1).await;
+            let bytes = h.limits.max_block_bytes.get();
+            h.limits.max_response_bytes = NZUsize!(bytes + 9);
+            h.limits.max_fetch_bytes = NZUsize!(credits * bytes + 9);
+            h.start(0).await;
+            let mut node = h.mailbox(0);
+            let mut bridge = h.nodes[0].as_ref().unwrap().bridge.clone();
+            let old = h.script.certify([1, 0]).blocks[0][0].clone();
+            let hinted = h.script.certify([1, 0]);
+            let hint = hinted.blocks[0][0].clone();
+
+            // A hint can borrow all but the last credit. The proven order takes the rest.
+            if credits == 2 {
+                let tip = hint.reference();
+                assert_eq!(
+                    node.report(Activity::Placed {
+                        view: View::new(2),
+                        evidence: FinalityId::Lqc(hinted.lqc.id::<Sha256>()),
+                        history: hinted.history.commitment::<Sha256>(),
+                        placed: vec![Placement::new(tip, Height::new(1), tip.height())],
+                    }),
+                    Feedback::Ok
+                );
+                h.settle(Duration::from_millis(300)).await;
+                assert_eq!(counter(&context, "ledger_fetches_total"), 1);
+            }
+            h.script.prove(&node, 0);
+            h.settle(Duration::from_millis(300)).await;
+            assert_eq!(counter(&context, "ledger_fetches_total"), credits as u64);
+            assert_eq!(
+                counter(&context, "ledger_fetch_bytes"),
+                (credits * bytes) as u64
+            );
+
+            // Leave earlier requests unanswered and delay both boundary replies across ticks.
+            h.script.certify([1, 1]);
+            let boundary = &h.script.views[2];
+            let floor = boundary.floor(h.script.tips[3].clone());
+            let index = OutputIndex::new(4);
+            let (commit, committed) = oneshot::channel();
+            let mut install = Box::pin(node.install_floor_within(floor, index, commit));
+            assert!(futures::poll!(&mut install).is_pending());
+            h.settle(Duration::from_secs(1)).await;
+            assert_eq!(
+                counter(&context, "ledger_fetches_total"),
+                2 * credits as u64
+            );
+            assert_eq!(respond(&mut bridge, &old).await, Outcome::Ignored);
+            if credits == 2 {
+                assert_eq!(respond(&mut bridge, &hint).await, Outcome::Ignored);
+            }
+            assert!(matches!(
+                respond(&mut bridge, &boundary.blocks[0][0]).await,
+                Outcome::Resolved(_)
+            ));
+            h.settle(Duration::from_secs(1)).await;
+            assert!(futures::poll!(&mut install).is_pending());
+            // The order can reclaim the single credit once between boundary requests.
+            if credits == 1 {
+                assert!((3..=4).contains(&counter(&context, "ledger_fetches_total")));
+            }
+            assert!(matches!(
+                respond(&mut bridge, &boundary.blocks[1][0]).await,
+                Outcome::Resolved(_)
+            ));
+            install.await.unwrap();
+            committed.await.unwrap();
+            assert_eq!(node.progress().await.unwrap().acknowledged, index);
+            assert!(h.applications[0].delivered().is_empty());
+        });
+    }
+}
+
+#[test]
+fn cancelling_a_floor_returns_the_last_credit_to_the_order() {
+    runner(903).start(|context| async move {
+        let mut h = Harness::new(context.child("harness"), 903, 1).await;
+        let one = NZUsize!(h.limits.max_block_bytes.get() + 9);
+        h.limits.max_response_bytes = one;
+        h.limits.max_fetch_bytes = one;
+        h.start(0).await;
+        let node = h.mailbox(0);
+        let mut bridge = h.nodes[0].as_ref().unwrap().bridge.clone();
+        let old = h.script.certify([1, 0]).blocks[0][0].clone();
+        h.script.prove(&node, 0);
+        h.settle(Duration::from_millis(300)).await;
+        assert_eq!(counter(&context, "ledger_fetches_total"), 1);
+
+        let boundary = h.script.certify([1, 0]).blocks[0][0].clone();
+        let floor = h.script.views[1].floor(h.script.tips[2].clone());
+        let (commit, committed) = oneshot::channel();
+        let mut install = Box::pin(node.install_floor_within(floor, OutputIndex::new(2), commit));
+        assert!(futures::poll!(&mut install).is_pending());
+        h.settle(Duration::from_millis(300)).await;
+        assert_eq!(counter(&context, "ledger_fetches_total"), 2);
+        drop(committed);
+        assert!(matches!(install.await, Err(Error::Rejected(_))));
+
+        // The next tick reissues the order. A late boundary reply cannot spend its credit.
+        h.settle(Duration::from_millis(300)).await;
+        assert_eq!(counter(&context, "ledger_fetches_total"), 3);
+        assert_eq!(respond(&mut bridge, &boundary).await, Outcome::Ignored);
+        assert!(matches!(
+            respond(&mut bridge, &old).await,
+            Outcome::Resolved(_)
+        ));
+        assert_eq!(
+            h.wait_delivered(0, 1).await[0].block.reference(),
+            old.reference()
+        );
+        assert_eq!(node.progress().await.unwrap().floor, None);
     });
 }
 

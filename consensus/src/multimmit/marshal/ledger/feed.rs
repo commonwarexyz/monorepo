@@ -475,10 +475,15 @@ where
                 let _ = verdict.send(Outcome::Resolved(Resolution::Complete));
                 self.accept_proof(proof, fact);
             }
-            Verify::Floor => match verified {
-                Some((proof, fact)) => self.on_floor_verified(proof, fact),
-                None => self.reject("the floor's certificate does not verify"),
-            },
+            Verify::Floor => {
+                if std::mem::take(&mut self.floor_stale) {
+                    return;
+                }
+                match verified {
+                    Some((proof, fact)) => self.on_floor_verified(proof, fact),
+                    None => self.reject("the floor's certificate does not verify"),
+                }
+            }
         }
     }
 

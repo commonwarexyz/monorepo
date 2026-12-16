@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     Reporter as _, Viewable as _,
+    marshal::Floors,
     multimmit::{
         config::Protocol,
         epoch::{
@@ -28,7 +29,7 @@ use commonware_actor::Feedback;
 use commonware_cryptography::{Digestible as _, Sha256};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner as _, Supervisor as _};
-use commonware_utils::test_rng;
+use commonware_utils::{channel::oneshot, test_rng};
 use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
 #[test]
@@ -259,12 +260,15 @@ fn successor_delivery_keeps_the_departed_chains_indices_after_restart() {
         let mut harness = Harness::with_script(
             context.child("delivery"),
             Script::from_committee(committee),
-            1,
+            2,
         )
         .await;
         harness.start(0).await;
         let mailbox = harness.mailbox(0);
-        assert_eq!(mailbox.progress().await.unwrap().acknowledged.get(), 2);
+        assert_eq!(
+            Floors::resume_index(&mailbox).await.unwrap(),
+            Some(OutputIndex::new(2))
+        );
         cluster
             .launch(LaunchSpec::new(0).reporter(mailbox.clone()))
             .await;
@@ -286,6 +290,36 @@ fn successor_delivery_keeps_the_departed_chains_indices_after_restart() {
         harness
             .wait_progress(0, |p| p.acknowledged.get() == 3)
             .await;
+        let target = OutputIndex::new(3);
+        let floor = loop {
+            if let Some((index, floor)) = Floors::floor_at(&mailbox, target).await.unwrap()
+                && index == target
+            {
+                break floor;
+            }
+            harness.settle(Duration::from_millis(10)).await;
+        };
+
+        harness.start(1).await;
+        let follower = harness.mailbox(1);
+        let (commit, committed) = oneshot::channel();
+        assert_eq!(
+            Floors::install(&follower, floor.clone(), OutputIndex::new(2), commit)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(committed.await.is_err());
+        let (commit, committed) = oneshot::channel();
+        assert_eq!(
+            Floors::install(&follower, floor, target, commit)
+                .await
+                .unwrap(),
+            Some(target)
+        );
+        assert!(committed.await.is_ok());
+        assert_eq!(Floors::resume_index(&follower).await.unwrap(), Some(target));
+
         cluster.crash(0).await;
         harness.crash(0).await;
         harness.start(0).await;
