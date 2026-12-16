@@ -266,6 +266,7 @@ impl<E: Context, B: Block + Codec> Pin<E, B> {
     /// genesis must match the pin. Other pins require [super::Start::Checkpoint].
     /// Returns false if custody or the epoch check fails, genesis is missing
     /// or different, or the executor cannot commit to reaching the base.
+    /// Seeding can succeed while state sync is still in progress.
     /// After activation, restart from the successor's own store without seeding.
     pub async fn seed(
         &self,
