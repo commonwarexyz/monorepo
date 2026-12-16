@@ -816,9 +816,13 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
     }
 
     /// Start a joint data sync and publish only previously completed tracked boundaries.
+    ///
+    /// `defer_marker` excludes one additional section from marker publication without
+    /// changing which data writes the caller must wait for.
     pub(crate) async fn start_sync_tracked(
         mut self,
         sections: &BTreeSet<u64>,
+        defer_marker: Option<u64>,
     ) -> Result<(Self, Submission), Error> {
         let mut tracking = self
             .tracking
@@ -913,7 +917,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
             let publish = tracking
                 .barriers
                 .iter_mut()
-                .filter(|(section, _)| !sections.contains(section))
+                .filter(|(section, _)| !sections.contains(section) && Some(**section) != defer_marker)
                 .map(|(&section, barrier)| (section, barrier.boundary()))
                 .collect::<Vec<_>>();
             if tracking.stage_markers(publish) {
@@ -971,7 +975,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
     pub async fn sync(mut self, sections: impl crate::Sections) -> Result<Self, Error> {
         if self.tracking.is_some() {
             let sections = sections.sections().collect::<BTreeSet<_>>();
-            let (journal, sync) = self.start_sync_tracked(&sections).await?;
+            let (journal, sync) = self.start_sync_tracked(&sections, None).await?;
             return journal.finish_sync(join_syncs(sync.writes)).await;
         }
 
@@ -993,7 +997,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
     ) -> Result<(Self, Handle<()>), Error> {
         if self.tracking.is_some() {
             let sections = sections.sections().collect::<BTreeSet<_>>();
-            let (journal, sync) = self.start_sync_tracked(&sections).await?;
+            let (journal, sync) = self.start_sync_tracked(&sections, None).await?;
             let handle = journal.sync_handle(join_syncs(sync.writes));
             return Ok((journal, handle));
         }
@@ -1631,7 +1635,7 @@ mod tests {
             journal = journal.sync_all().await.unwrap();
 
             // Prune persists the staged floors before a clean start can observe the marker.
-            let (journal, _) = journal.start_sync_tracked(&BTreeSet::new()).await.unwrap();
+            let (journal, _) = journal.start_sync_tracked(&BTreeSet::new(), None).await.unwrap();
             assert!(
                 journal
                     .tracking
@@ -2018,7 +2022,7 @@ mod tests {
                             .unwrap();
                     }
                     journal = journal.sync_all().await.unwrap();
-                    let (next, sync) = journal.start_sync_tracked(&BTreeSet::new()).await.unwrap();
+                    let (next, sync) = journal.start_sync_tracked(&BTreeSet::new(), None).await.unwrap();
                     journal = next.finish_sync(join_syncs(sync.writes)).await.unwrap();
                     if let Some(marker) = &journal.tracking.as_ref().unwrap().marker_sync_pending {
                         marker.clone().await.unwrap();

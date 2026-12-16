@@ -7,7 +7,7 @@ use commonware_runtime::{
     deterministic,
     mocks::{
         DeferredRemoveContext, DelayedSyncContext, MutationFaultContext,
-        MutationFaults, PendingSyncs, fail_pending_syncs,
+        MutationFaults, PendingSyncs, RecordingContext, fail_pending_syncs,
     },
 };
 use commonware_storage::{
@@ -19,6 +19,7 @@ use commonware_storage::{
     translator::EightCap,
 };
 use commonware_utils::{NZU16, NZU64, NZUsize, sequence::U64};
+use std::time::Duration;
 
 type Records<E> = Archive<EightCap, E, U64, u64>;
 
@@ -36,6 +37,87 @@ fn config() -> Config<EightCap, ()> {
         value_write_buffer: NZUsize!(4096),
         replay_buffer: NZUsize!(4096),
     }
+}
+
+#[test]
+fn rolling_prune_needs_no_write_and_does_not_block_the_next_receipt() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let (recorded, calls) = RecordingContext::new(context.child("record"));
+        let faults = MutationFaults::default();
+        let (storage, deletes) = DeferredRemoveContext::new(MutationFaultContext {
+            inner: recorded,
+            faults: faults.clone(),
+        });
+        let archive = Records::init(storage.child("archive"), config()).await.unwrap();
+
+        // Close the partly retired section with a write to its successor.
+        let archive = archive.put_sync(0, U64::new(0), &10).await.unwrap();
+        let archive = archive.prune_deferred(1).await.unwrap();
+        let (archive, receipt) = archive.put_start_sync(4, U64::new(4), &14).await.unwrap();
+        receipt.await.unwrap();
+        calls.clear();
+
+        // Block all mutations except queuing the batch. Reads see the new floor immediately.
+        faults.allow(0);
+        let archive = archive.prune_deferred(4).await.unwrap();
+        assert!(!faults.failed());
+        assert!(calls.snapshot().writes.is_empty());
+        assert_eq!(deletes.follows(), vec![false]);
+        assert_eq!(archive.first_index(), Some(4));
+        assert_eq!(
+            archive.get(Identifier::Key(&U64::new(0))).await.unwrap(),
+            None
+        );
+        assert_eq!(context.scan("keys").await.unwrap().len(), 2);
+
+        // A write in the already open section becomes durable with deletion still parked.
+        faults.disarm();
+        let (archive, receipt) = archive.put_start_sync(5, U64::new(5), &15).await.unwrap();
+        receipt.await.unwrap();
+        assert_eq!(deletes.len(), 1);
+        assert!(calls.snapshot().removes.is_empty());
+
+        // Each reference disappears before the bytes it addresses.
+        deletes.release(&storage.inner).await;
+        archive.wait_for_removals().await.unwrap();
+        let name = Some(0u64.to_be_bytes().to_vec());
+        assert_eq!(
+            calls.snapshot().removes,
+            vec![("keys".into(), name.clone()), ("values".into(), name)]
+        );
+        drop(archive);
+        let archive = Records::init(context.child("reopen"), config())
+            .await
+            .unwrap();
+        assert_eq!(archive.ranges().collect::<Vec<_>>(), vec![(4, 5)]);
+        assert_eq!(archive.get(Identifier::Index(5)).await.unwrap(), Some(15));
+    });
+}
+
+#[test]
+fn published_marker_must_retire_before_deletion() {
+    deterministic::Runner::default().start(|context| async move {
+        let faults = MutationFaults::default();
+        let (storage, deletes) = DeferredRemoveContext::new(MutationFaultContext {
+            inner: context.child("storage"),
+            faults: faults.clone(),
+        });
+        let archive = Records::init(storage, config()).await.unwrap();
+        let archive = archive.put_sync(0, U64::new(0), &10).await.unwrap();
+        let archive = archive.prune_deferred(1).await.unwrap();
+
+        // An empty sync publishes the previous proof even for a partly pruned section.
+        let archive = archive.sync().await.unwrap();
+        let archive = archive.sync().await.unwrap();
+        faults.allow(0);
+        assert!(matches!(
+            archive.prune_deferred(4).await,
+            Err(Error::Metadata(_))
+        ));
+        assert!(deletes.is_empty());
+        assert_eq!(context.scan("keys").await.unwrap().len(), 1);
+        assert_eq!(context.scan("values").await.unwrap().len(), 1);
+    });
 }
 
 #[test]

@@ -881,10 +881,18 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
             return Ok(self);
         }
 
+        // Publishing a marker for the partly pruned section would force a metadata
+        // sync before deletion. An empty sync can still publish it.
+        let defer_marker = (!self.pending.is_empty() && self.pruned.end() > 0)
+            .then(|| self.section(self.publisher.view().oldest_allowed));
+
         // An ended marker leaves the pending writes buffered. Publish only sections
         // for which the journal submitted a data batch.
         let submitted;
-        (self.oversized, submitted) = self.oversized.start_sync_tracked(&self.pending).await?;
+        (self.oversized, submitted) = self
+            .oversized
+            .start_sync_tracked(&self.pending, defer_marker)
+            .await?;
         if submitted.flushed {
             let dirty = std::mem::take(&mut self.pending);
             self.syncs.inc_by(dirty.len() as u64);
