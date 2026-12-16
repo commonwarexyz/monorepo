@@ -13,9 +13,9 @@
 //! 1. [`Unmerkleized`]: a mutable batch (concrete types expose reads and writes).
 //! 2. [`Merkleized`]: a sealed batch with a computed state root.
 //! 3. Applied: [`ManagedDb::apply`] exposes the batch as a recoverable checkpoint.
-//!    [`ManagedDb::finalize_with_snapshot`] captures that state for peers and starts
-//!    persisting it. A [`Barrier`] observes completion. Batches applied while it is pending
-//!    can share the next barrier.
+//!    [`ManagedDb::finalize`] captures that state for peers and starts persisting it.
+//!    A [`Barrier`] observes completion. Batches applied while it is pending can share
+//!    the next barrier.
 //!
 //! [`DatabaseSet`] groups one or more [`ManagedDb`] instances into one unit for execution and
 //! commit. [`Single`] implements it for one database, and tuples of up to eight [`Single`]
@@ -273,34 +273,20 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
         batch: Self::Merkleized,
     ) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 
-    /// Starts persisting every checkpoint applied before this call.
+    /// Captures the applied state and starts persisting every checkpoint through that state.
     ///
-    /// The returned handle resolves once that state is durable. Batches applied while it is
-    /// pending are not covered and need a later finalization. Callers must await the handle before
-    /// finalizing again.
-    fn finalize(self) -> impl Future<Output = Result<(Self, Handle<()>), Self::Error>> + Send;
+    /// The snapshot must be usable while the handle is pending. If [`Self::snapshot`] can
+    /// wait for an active sync, capture first. The handle resolves once the checkpoints
+    /// are durable. Await it before finalizing again to cover later batches.
+    fn finalize(
+        self,
+    ) -> impl Future<Output = Result<(Self, Self::Snapshot, Handle<()>), Self::Error>> + Send;
 
     /// Captures a snapshot of the current applied state.
     ///
     /// The snapshot reflects every batch applied before this call and nothing applied after it,
-    /// including state that may not yet be durable. It may wait for the persistence a pending
-    /// [`Self::finalize`] started.
+    /// including state that may not yet be durable. It may wait for a pending sync.
     fn snapshot(self) -> impl Future<Output = Result<(Self, Self::Snapshot), Self::Error>> + Send;
-
-    /// Captures and starts persisting the same applied state. The snapshot must be usable
-    /// while the handle is pending. The handle has the same contract as [`Self::finalize`].
-    ///
-    /// Capture first when [`Self::snapshot`] could wait for a pending sync. Backends that
-    /// can share the flush between both operations can override this method.
-    fn finalize_with_snapshot(
-        self,
-    ) -> impl Future<Output = Result<(Self, Self::Snapshot, Handle<()>), Self::Error>> + Send {
-        async move {
-            let (db, snapshot) = self.snapshot().await?;
-            let (db, handle) = db.finalize().await?;
-            Ok((db, snapshot, handle))
-        }
-    }
 
     /// Prunes the database to a previously finalized sync target.
     ///
@@ -1759,7 +1745,7 @@ async fn finalize<E, T: ManagedDb<E>>(
     let Single { writer } = member;
     let (writer, (snapshot, handle)) = writer
         .mutate(|database| async move {
-            match database.finalize_with_snapshot().await {
+            match database.finalize().await {
                 Ok((database, snapshot, handle)) => (database, (snapshot, handle)),
                 Err(err) => {
                     let index = index.map_or(String::new(), |i| format!("index {i}, "));
@@ -2434,17 +2420,17 @@ mod tests {
             async fn apply(self, _batch: Self::Merkleized) -> Result<Self, Self::Error> {
                 Ok(self)
             }
-
-            async fn finalize(self) -> Result<(Self, Handle<()>), Self::Error> {
-                Ok((self, Handle::ready(Ok(()))))
-            }
         };
     }
 
-    /// Implements [`ManagedDb::snapshot`] for a mock with nothing to serve.
+    /// A mock with nothing to serve can return a unit snapshot at either capture point.
     macro_rules! unit_snapshot {
         () => {
             type Snapshot = ();
+
+            async fn finalize(self) -> Result<(Self, Self::Snapshot, Handle<()>), Self::Error> {
+                Ok((self, (), Handle::ready(Ok(()))))
+            }
 
             async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
                 Ok((self, ()))
@@ -2633,10 +2619,6 @@ mod tests {
             Err(TestApplyError)
         }
 
-        async fn finalize(self) -> Result<(Self, Handle<()>), Self::Error> {
-            Ok((self, Handle::ready(Ok(()))))
-        }
-
         fn sync_target(&self) -> Self::SyncTarget {}
     }
 
@@ -2688,6 +2670,10 @@ mod tests {
         type Config = ();
         type SyncTarget = ();
         type Snapshot = ();
+
+        async fn finalize(self) -> Result<(Self, Self::Snapshot, Handle<()>), Self::Error> {
+            Err(TestApplyError)
+        }
 
         async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
             Err(TestApplyError)
@@ -2797,10 +2783,6 @@ mod tests {
                 let _ = release.await;
             }
             Ok(self)
-        }
-
-        async fn finalize(self) -> Result<(Self, Handle<()>), Self::Error> {
-            Ok((self, Handle::ready(Ok(()))))
         }
 
         fn sync_target(&self) -> Self::SyncTarget {}

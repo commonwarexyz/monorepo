@@ -234,17 +234,11 @@ impl<D: Qmdb> ManagedDb<D::Context> for D {
         Qmdb::apply_batch(self, batch.inner).await
     }
 
-    async fn finalize(self) -> Result<(Self, Handle<()>), Error<D::Family>> {
-        Qmdb::start_sync(self).await
-    }
-
     async fn snapshot(self) -> Result<(Self, D::Snapshot), Error<D::Family>> {
         Qmdb::snapshot(self).await
     }
 
-    async fn finalize_with_snapshot(
-        self,
-    ) -> Result<(Self, D::Snapshot, Handle<()>), Error<D::Family>> {
+    async fn finalize(self) -> Result<(Self, D::Snapshot, Handle<()>), Error<D::Family>> {
         // With no intervening append, capture has no pages left to flush.
         //
         // start_sync   write [full pages | partial page] together -> sync pending

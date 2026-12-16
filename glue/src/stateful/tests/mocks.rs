@@ -258,19 +258,20 @@ impl<E: Send> ManagedDb<E> for TestDb {
         Ok(self)
     }
 
-    async fn finalize(self) -> Result<(Self, Handle<()>), Self::Error> {
-        if let Some(control) = &self.control {
+    async fn finalize(self) -> Result<(Self, Self::Snapshot, Handle<()>), Self::Error> {
+        let (db, snapshot) = <Self as ManagedDb<E>>::snapshot(self).await?;
+        let handle = if let Some(control) = &db.control {
             let (release, released) = oneshot::channel();
             control.flushes.lock().push(release);
             control.progress.wake();
-            return Ok((self, Handle::from_receiver(released)));
-        }
-        let handle = self
-            .sync
-            .lock()
-            .take()
-            .unwrap_or_else(|| Handle::ready(Ok(())));
-        Ok((self, handle))
+            Handle::from_receiver(released)
+        } else {
+            db.sync
+                .lock()
+                .take()
+                .unwrap_or_else(|| Handle::ready(Ok(())))
+        };
+        Ok((db, snapshot, handle))
     }
 
     async fn prune(mut self, target: &Self::SyncTarget) -> Result<Self, Self::Error> {
@@ -712,9 +713,10 @@ pub(crate) async fn apply_durably<E, D: ManagedDb<E>>(
             let db = D::apply(db, batch)
                 .await
                 .unwrap_or_else(|err| panic!("apply must succeed: {err:?}"));
-            D::finalize(db)
+            let (db, _, sync) = D::finalize(db)
                 .await
-                .unwrap_or_else(|err| panic!("finalization must succeed: {err:?}"))
+                .unwrap_or_else(|err| panic!("finalization must succeed: {err:?}"));
+            (db, sync)
         })
         .await;
     sync.await.expect("database sync must succeed");
