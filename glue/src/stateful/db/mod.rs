@@ -1779,10 +1779,10 @@ fn prefetch_floor<E, T: ManagedDb<E>>(
     reader: &Reader<T>,
     batch: &T::Merkleized,
 ) -> BoxFuture<'static, ()> {
-    match reader.try_read() {
-        Some(database) => T::prefetch_floor(&database, batch).boxed(),
-        None => async {}.boxed(),
-    }
+    reader.try_read().map_or_else(
+        || async {}.boxed(),
+        |database| T::prefetch_floor(&database, batch).boxed(),
+    )
 }
 
 #[tracing::instrument(name = "stateful.db.prune", level = "info", skip_all, fields(index = index))]
