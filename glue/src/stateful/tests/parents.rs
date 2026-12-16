@@ -50,7 +50,8 @@ async fn serial_chain(
             .unwrap();
 
         // Persist the checkpoint before the next block can read it.
-        let (next, _, barrier) = databases.apply(proposed.merkleized).await.finalize().await;
+        let applied = Box::pin(databases.apply(proposed.merkleized)).await;
+        let (next, _, barrier) = applied.finalize().await;
         assert!(barrier.durable().await);
         databases = next;
         parent = proposed.block;
@@ -374,8 +375,9 @@ fn recover_parent_during_child_build(#[case] cut: Cut) {
         // Use the same chain and signing keys on both boots.
         let (genesis, blocks) = build_multi_chain(&context, 4).await;
         let (one, parent) = (&blocks[0], &blocks[1]);
+        let mut signing_context = context.child("signing");
         let fixture = scheme_mocks::fixture(
-            &mut context.child("signing"),
+            &mut signing_context,
             b"_COMMONWARE_GLUE_PARENT_RECOVERY",
             1,
         );
