@@ -4172,6 +4172,7 @@ pub fn reject_stale_block_delivery_after_floor_update<H: TestHarness>() {
             no_handles.as_mut_slice(),
         )
         .await;
+
         // Wait for the actor to handle `set_floor` before restoring delayed delivery.
         let _ = victim_mailbox.get_processed().await;
 

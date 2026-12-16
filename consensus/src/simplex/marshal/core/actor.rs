@@ -66,7 +66,7 @@ use tracing::{Instrument as _, Span, debug, info_span, warn};
 // may differ from the block digest for coded variants.
 type ResolverRequestFor<V> = Key<<V as Variant>::Commitment>;
 
-// The reader task over the readers of the finalized stores.
+// The task that serves finalized heights.
 type ReaderTask<E, V, FC, FB, T> =
     Reader<E, V, <FC as Certificates>::Reader, <FB as Blocks>::Reader, T>;
 
@@ -181,11 +181,8 @@ where
 {
     context: ContextCell<E>,
 
-    // The finalized stores are declared ahead of the mailbox and of the block subscriptions
-    // because fields drop in declaration order. Both orders matter. When the actor is dropped,
-    // the stores' readers miss before the mailbox fails the lookups it holds and before the
-    // subscriptions that wait for a block close, so a caller that sees either gets no later
-    // lookup answered by the reader task.
+    // Fields drop in declaration order. Close both store views before the mailbox or block
+    // subscriptions wake a caller that might issue a new lookup.
     //
     // Finalizations stored by height
     finalizations_by_height: FC,
@@ -196,7 +193,7 @@ where
     mailbox: mailbox::Receiver<Message<P::Verifier, V, N>>,
     // Requests to the reader task
     reader: mailbox::Sender<reader::Message<P::Verifier, V>>,
-    // The reader task, until run starts it
+    // The reader task until the actor starts it.
     reader_task: Option<ReaderTask<E, V, FC, FB, T>>,
 
     // Provider of the verifier of each epoch
@@ -414,7 +411,7 @@ where
             let _ = processed_height.try_set(last_processed_height.get());
         }
 
-        // Initialize the reader task over the stores' readers
+        // Prepare both store readers before handing out the mailbox.
         let reader_context = context.child("reader");
         let (reader, reader_mailbox) =
             mailbox::new(reader_context.child("mailbox"), config.mailbox_size);
@@ -426,9 +423,8 @@ where
             config.strategy.clone(),
         );
 
-        // A configured floor is a floor request from the start. Its start is the first message
-        // the reader task receives, so no lookup by height is answered from the readers before
-        // the floor is applied or discarded.
+        // Queue the configured floor first so even the earliest height lookup goes to the actor
+        // until it applies or discards the floor.
         if configured.is_some() {
             let _ = reader.enqueue(reader::Message::FloorStarted);
         }
@@ -585,10 +581,8 @@ where
     /// without releasing any deliveries that depended on that sync. Callers
     /// observe their own verification and certification receipts.
     ///
-    /// The reader task starts first and runs as a child of this actor. When no floor is
-    /// configured, heights that are already stored are readable from it while the startup work
-    /// below and the loop's handlers run. With a configured floor every lookup by height waits
-    /// for the actor until that floor is applied or discarded.
+    /// Stored heights are readable during startup unless a configured floor still needs to be
+    /// applied or discarded.
     async fn run<R, Buf>(
         mut self: Box<Self>,
         mut application: impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
@@ -600,11 +594,10 @@ where
         R: TargetedResolver<Key = ResolverRequestFor<V>, Subscriber = Annotation, Name = N>,
         Buf: Buffer<V, Name = N>,
     {
-        // Start the reader task. It is a child of this actor's context, so it stops when this
-        // task ends.
+        // Start the reader before recovery can block on storage.
         self.reader_task
             .take()
-            .expect("reader task starts once")
+            .expect("reader task must start exactly once")
             .start();
 
         // Create a local pool for waiter futures.
@@ -847,9 +840,8 @@ where
             return Some(self);
         }
 
-        // Bind the actor after the reply in each asynchronous lookup and subscription. Locals
-        // drop in reverse order on cancellation, so a failed lookup or a closed subscription
-        // can only wake its caller after the stores have closed their readers.
+        // On cancellation, locals drop in reverse order. Bind the actor after the reply so the
+        // stores close their views before the caller wakes.
         match message {
             Message::GetInfo {
                 identifier,
@@ -1326,10 +1318,8 @@ where
             .verify_delivered(delivers, buffer, application, resolver)
             .await?;
 
-        // Attempt to fill gaps before handling produce requests so we can serve
-        // data received earlier in the same batch. For finalized heights, the
-        // built-in archives publish writes to readers when `start_sync`
-        // flushes them.
+        // Repair gaps before serving requests from the same batch. The built-in archives publish
+        // repaired heights when `start_sync` flushes them.
         (self, _) = self.try_repair_gaps(buffer, resolver, application).await?;
 
         // Start a pooled sync so any writes buffered by this batch become
@@ -1368,8 +1358,7 @@ where
                 response.send_lossy(block.encode());
             }
             Key::Finalized { height } => {
-                // The reader task answers from the stores' readers, so this loop never waits
-                // for the reads. A request it cannot answer is dropped.
+                // Forward the request so the actor can keep writing while the reader serves it.
                 let _ = self.reader.enqueue(reader::Message::Serve {
                     span: Span::current(),
                     height,
@@ -1493,20 +1482,15 @@ where
             .insert(span, key, response, waiters, buffer);
     }
 
-    /// Releases the floor requests the actor has applied or discarded. One floor
-    /// can stand for several requests after coalescing or replacement.
+    /// Tell the reader how many floor requests the actor applied or discarded.
     fn finish_floors(&self, requests: u64) {
         let _ = self
             .reader
             .enqueue(reader::Message::FloorsFinished { requests });
     }
 
-    /// Verifies and installs a floor, awaiting the anchor block from the buffer or peers if needed.
-    ///
-    /// `requests` is the number of floor requests this floor stands for. They are reported to
-    /// the reader task when the floor is discarded or applied. A floor that waits for its
-    /// anchor keeps them for as long as it waits, and hands them to a newer floor that
-    /// replaces it.
+    /// Verify the floor and install it if its anchor is available. Otherwise keep the request count
+    /// with the pending floor until the anchor arrives or a newer floor supersedes it.
     async fn install_floor<Buf, R>(
         mut self: Box<Self>,
         finalization: Finalization<P::Verifier, V::Commitment>,
@@ -1546,10 +1530,7 @@ where
             .put_finalization(round, digest, &finalization)
             .await;
 
-        // A pending floor at the same or a newer round already blocks
-        // progress. Keep waiting for it instead of replacing it. This floor is
-        // discarded and deletes nothing itself, so its requests are finished. The
-        // pending floor's own requests keep lookups by height with the actor.
+        // Discard this request. The pending floor still routes height lookups to the actor.
         if let Some(pending) = self.floor.pending()
             && pending.round() >= round
         {
@@ -1615,9 +1596,8 @@ where
     /// Notifies subscribers of a validated block and applies it to any
     /// pending floor transition.
     ///
-    /// Subscribers can be notified before the block is persisted. Actor lookups wait for
-    /// this arm to complete. Concurrent readers can already see a stored block if the
-    /// store publishes it before sync. A crash can lose a block a subscriber received.
+    /// Subscribers can receive a block before it is durable. [`Self::try_dispatch_blocks`] delivers
+    /// blocks in height order after their finalized writes are durable.
     ///
     /// The flag indicates whether the block matched the pending floor. An interrupted sync returns
     /// `None`.
@@ -1634,8 +1614,7 @@ where
             return Some((self, false));
         };
 
-        // The requests are finished only once the floor is applied, which prunes the stores
-        // below it.
+        // Keep height lookups on the actor through the floor transition, including any pruning.
         self = self
             .apply_floor(finalization, block, buffer, application, resolver)
             .await?;
@@ -2272,11 +2251,9 @@ where
     /// Wait for both archives before advancing the processed floor or releasing delivery. An
     /// interrupted sync returns `None`.
     ///
-    /// Blocking the actor stalls every request the actor handles behind the
-    /// sync. The reader task can still answer height lookups and peer
-    /// requests the actor has already forwarded. Prefer
-    /// [`Self::start_finalized_sync`] unless work later in the same arm
-    /// requires the writes to already be durable.
+    /// Cover writes from [`Self::store_finalization`] and [`Self::try_repair_gaps`] in the same
+    /// loop iteration. Use [`Self::start_finalized_sync`] when the handler can continue before
+    /// durability. Reads already admitted by the reader task can finish during either sync.
     #[tracing::instrument(name = "marshal.actor.sync_finalized", level = "info", skip_all)]
     async fn sync_finalized(self: Box<Self>) -> Option<Box<Self>> {
         // A worker can close its completion channel while the actor is still

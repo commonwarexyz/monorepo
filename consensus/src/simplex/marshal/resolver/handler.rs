@@ -91,9 +91,8 @@ impl<D: Digest> Policy for Message<D> {
     type Overflow = Pending<D>;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) {
-        // Drop produce requests that find the ready queue full, so the requests
-        // that wait for the actor stay bounded by it. We prefer handling our own
-        // responses over serving peers, who can ask a less loaded peer instead.
+        // Keep peer requests out of overflow. Peers can retry elsewhere while the actor processes
+        // responses to its own requests.
         if matches!(message, Self::Produce { .. }) {
             return;
         }

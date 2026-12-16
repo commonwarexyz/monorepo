@@ -216,9 +216,8 @@
 //!  peer request     --> actor --> reader task --hit--> peer    (anything else is dropped)
 //! ```
 //!
-//! A reader sees a write once its store publishes it to readers. That is no later than the sync
-//! that covers the write and may be before the write is durable. A lookup the reader task cannot
-//! answer goes to the actor, behind the caller's earlier messages.
+//! Each store publishes writes by the time their sync completes. A hit can precede durability.
+//! Unanswered lookups join the actor's queue behind earlier messages.
 //!
 //! A prune request leaves the published views available. Each store removes heights from
 //! its view as it prunes. A read that already loaded a view may still return a removed

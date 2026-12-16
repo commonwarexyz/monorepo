@@ -1,7 +1,7 @@
 //! Latency of one lookup of a stored block by height, with the actor idle or finalizing.
 //!
-//! The caller issues one lookup after another, so a stalled lookup delays the ones behind it
-//! without adding slow samples. The mean shows that time. The percentiles alone do not.
+//! Each caller waits for one reply before sending the next request. A single stall can dominate the
+//! mean while leaving most percentiles unchanged.
 
 use super::utils::{Node, calls, mean, percentile, run, stop, stored};
 use commonware_runtime::Supervisor as _;

@@ -455,8 +455,7 @@ impl Node {
             (requests, Offline),
         );
 
-        // Startup delivers genesis and every stored block. The actor is idle once it recorded
-        // the last acknowledgement, so nothing left over from startup runs in a timed region.
+        // Wait for the actor to record the last acknowledgement before timing any requests.
         let mut finalizer = Finalizer {
             mailbox: mailbox.clone(),
             buffer,
@@ -530,10 +529,7 @@ impl Node {
     }
 }
 
-/// Aborts background `tasks` and waits until they are gone.
-///
-/// A sample calls this after its timed region and while its [Node] is alive. The tasks expect
-/// marshal to run, and marshal stops when the node is dropped.
+/// Stop and join the background tasks while the [Node] can still answer their requests.
 pub async fn stop(tasks: impl IntoIterator<Item = Handle<()>>) {
     for task in tasks {
         task.abort();

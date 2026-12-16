@@ -1,8 +1,7 @@
 //! Interfaces for stores of finalized certificates and blocks.
 //!
-//! The marshal actor owns both stores and is their only writer. Each store also hands out
-//! readers ([CertificateReader], [BlockReader]) that read by height while the actor writes, so
-//! reads of finalized heights need not wait for the actor.
+//! The marshal actor owns both stores. [CertificateReader] and [BlockReader] serve heights while
+//! the actor writes.
 //!
 //! Here height 4 ends a section of a prunable store.
 //!
@@ -31,16 +30,13 @@ use commonware_storage::{
 };
 use std::{error::Error, future::Future};
 
-/// Reads [Finalizations](Finalization) by height from a [Certificates] store while its owner
-/// writes to it.
+/// Reads [finalizations](Finalization) by height while the [Certificates] store accepts writes.
 ///
-/// - A read never waits for a write, and never makes a mutation of the store wait.
-/// - A hit matches the store at that height. It may precede durability.
-/// - A written finalization can miss until readers see it. Readers see it no later than the
-///   completion of the sync that covers it.
-/// - A read that starts after [prune](Certificates::prune) returned does not return a height
-///   the store no longer returns.
-/// - A read that starts after the store is dropped returns an error or a miss.
+/// - Reads must not wait for writes or block mutations.
+/// - A hit must match the stored value. Unless pruned, a write must be visible by the time its sync
+///   completes. It may become visible earlier.
+/// - Reads started after [prune](Certificates::prune) returns must miss any height it removed.
+/// - Reads started after the store drops must miss or return an error.
 pub trait CertificateReader: Send + Sync + 'static {
     /// The type of [Digest] included in consensus certificates.
     type Commitment: Digest;
@@ -65,15 +61,13 @@ pub trait CertificateReader: Send + Sync + 'static {
     > + Send;
 }
 
-/// Reads finalized [Blocks](Block) by height from a [Blocks] store while its owner writes to it.
+/// Reads finalized [blocks](Block) by height while the [Blocks] store accepts writes.
 ///
-/// - A read never waits for a write, and never makes a mutation of the store wait.
-/// - A hit matches the store at that height. It may precede durability.
-/// - A written block can miss until readers see it. Readers see it no later than the
-///   completion of the sync that covers it.
-/// - A read that starts after [prune](Blocks::prune) returned does not return a height the
-///   store no longer returns.
-/// - A read that starts after the store is dropped returns an error or a miss.
+/// - Reads must not wait for writes or block mutations.
+/// - A hit must match the stored value. Unless pruned, a write must be visible by the time its sync
+///   completes. It may become visible earlier.
+/// - Reads started after [prune](Blocks::prune) returns must miss any height it removed.
+/// - Reads started after the store drops must miss or return an error.
 pub trait BlockReader: Send + Sync + 'static {
     /// The type of [Block] that is read, as decoded from storage.
     type Block: Send;

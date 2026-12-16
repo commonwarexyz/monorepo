@@ -176,9 +176,7 @@ pub(super) fn retained_from<E: Epocher>(
 /// Dropping the pending floor aborts its buffer waiter, if one exists.
 struct Pending<S: Verifier, C: Digest> {
     finalization: Finalization<S, C>,
-    /// Count this request and all floors it replaced. The actor reports the total to
-    /// the reader task once this floor is applied or
-    /// discarded, so lookups by height keep going through the actor while it waits.
+    /// The number of outstanding floor requests, including those this floor replaced.
     requests: u64,
     _aborter: Option<Aborter>,
 }
@@ -297,8 +295,7 @@ impl<S: Verifier, C: Digest> State<S, C> {
         self.pending.as_ref().map(|pending| &pending.finalization)
     }
 
-    /// Takes the pending floor if `cutoff` covers its round, which aborts any buffer waiter it
-    /// holds. Returns the number of floor requests it stood for.
+    /// If `cutoff` covers the pending floor, cancel its buffer waiter and return its request count.
     #[must_use]
     pub(super) fn take_covered(&mut self, cutoff: Cutoff) -> Option<u64> {
         self.pending
@@ -306,11 +303,8 @@ impl<S: Verifier, C: Digest> State<S, C> {
             .map(|pending| pending.requests)
     }
 
-    /// Records a verified floor finalization whose block anchor still needs to arrive.
-    /// `requests` is the number of floor requests it stands for.
-    ///
-    /// Taking or replacing the pending floor drops `aborter`, which aborts its
-    /// buffer waiter. A floor that replaces the pending one also stands for its requests.
+    /// Record a verified floor pending installation. Replacing a floor cancels its buffer waiter
+    /// and transfers its request count to the new floor.
     pub(super) fn set_pending(
         &mut self,
         finalization: Finalization<S, C>,
@@ -329,8 +323,7 @@ impl<S: Verifier, C: Digest> State<S, C> {
         });
     }
 
-    /// Takes the pending floor if `commitment` is its payload, with the number of floor
-    /// requests the caller reports once the floor is applied.
+    /// Take the floor matching `commitment` and the request count to report after installation.
     #[must_use]
     pub(super) fn take_matching(&mut self, commitment: C) -> Option<(Finalization<S, C>, u64)> {
         self.pending
@@ -789,8 +782,7 @@ mod tests {
     fn pending_floor_sums_the_requests_it_stands_for() {
         let mut floor = floor();
 
-        // A floor waits and a newer one, which stands for two requests, replaces it. The newer
-        // floor stands for all three when it is taken to be applied.
+        // The new floor combines its two requests with the one it replaces.
         floor.set_pending(finalization(6), 1, None);
         floor.set_pending(finalization(7), 2, None);
         let (taken, requests) = floor
@@ -799,8 +791,7 @@ mod tests {
         assert_eq!(taken.round(), round(7));
         assert_eq!(requests, 3);
 
-        // A floor stays pending until a cutoff covers its round. It then returns the requests
-        // it stands for.
+        // Only a cutoff that covers the pending round releases its requests.
         floor.set_pending(finalization(8), 2, None);
         assert_eq!(floor.take_covered(Cutoff::Round(round(7))), None);
         assert!(floor.pending().is_some());

@@ -401,9 +401,7 @@ pub(crate) struct Controls {
     pub(crate) readers: Arc<AtomicUsize>,
 }
 
-/// A finalized-store wrapper a test steers through its [`Controls`]. A test can hold the
-/// store's syncs, its prunes and the actor's block lookups, hold the reads of its readers,
-/// fail the next reader read, and count the reader reads and the readers that are alive.
+/// A finalized store with gates, failure injection and read counters for tests.
 pub(crate) struct Held<T> {
     inner: T,
     controls: Controls,

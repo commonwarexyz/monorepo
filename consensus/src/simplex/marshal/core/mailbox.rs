@@ -678,6 +678,7 @@ impl<S: Verifier, V: Variant, N: Array> Policy for Message<S, V, N> {
             } => {
                 overflow.hint_finalized(span, height, targets);
             }
+
             // Keep the newest floor and the highest prune.
             Self::SetFloor {
                 span,
@@ -757,23 +758,20 @@ impl<S: Verifier, V: Variant, N: Array> Policy for Message<S, V, N> {
 /// # Lookups by height
 ///
 /// [get_block](Self::get_block), [get_info](Self::get_info) and
-/// [get_finalization](Self::get_finalization) by height first ask a reader task that reads the
-/// finalized stores without waiting for the actor.
+/// [get_finalization](Self::get_finalization) by height first try the published stores. A hit can
+/// return before the actor handles earlier messages or the write becomes durable.
+/// [`Update::Block`](crate::simplex::marshal::Update::Block) signals durable delivery.
 ///
-/// - A lookup the reader task can answer waits for that task's read and not for the actor. It
-///   does not wait for messages sent before it, and the data it returns may have been written
-///   but not yet made durable. [`Update::Block`](crate::simplex::marshal::Update::Block)
-///   remains the signal of durable delivery.
-/// - Any other lookup goes to the actor, behind the messages already sent.
-/// - [Pruning](Self::prune) takes effect as each store publishes its updated view. A lookup
-///   can still return a value that a queued or running prune will remove.
-/// - After [set_floor](Self::set_floor) returns, the actor handles height lookups until it
-///   applies or discards the floor, including while it waits for the anchor block.
+/// - On a miss or read error, the lookup joins the actor's queue behind earlier messages.
+/// - [Pruning](Self::prune) takes effect as each store publishes its new view. An earlier read can
+///   still return a removed height.
+/// - After [set_floor](Self::set_floor) returns, the actor handles height lookups until it applies
+///   or discards the floor, even while waiting for the anchor.
 ///
 /// # Order
 ///
-/// Every other request is handled by the actor, in the order it was sent while the actor's
-/// mailbox has room. The overflow policy coalesces waiting requests.
+/// The actor handles queued requests in order while the mailbox has room. Overflow coalesces
+/// pending requests.
 ///
 /// - Only the floor with the newest round and the highest prune are kept, and the actor
 ///   handles them ahead of the other waiting requests.
@@ -805,8 +803,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         }
     }
 
-    /// Asks the reader task for a height. Returns `None` when it did not answer, in which case
-    /// the caller asks the actor.
+    /// Try the reader first. A dropped reply sends the lookup to the actor.
     async fn read<T>(
         &self,
         request: impl FnOnce(oneshot::Sender<T>) -> reader::Message<S, V>,

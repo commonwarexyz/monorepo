@@ -1,7 +1,6 @@
 //! Throughput of peer requests for a stored finalized height, reported as the time per request.
 //!
-//! No network is involved. A request enters marshal through its resolver handler, which is
-//! the call the resolver engine makes for a request it received from a peer.
+//! Requests enter through the resolver handler, so the timing excludes network latency.
 
 use super::utils::{Node, operations, run, scaled, stored};
 use criterion::{Criterion, criterion_group};

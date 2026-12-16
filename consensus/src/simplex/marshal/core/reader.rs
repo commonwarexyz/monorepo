@@ -1,9 +1,8 @@
-//! Reads finalized heights away from the actor's loop.
+//! Reads finalized heights while the [actor](super::Actor) writes to the same
+//! [stores](crate::simplex::marshal::store).
 //!
-//! The [Actor](super::Actor) alone writes the finalized stores, and its loop awaits syncs and
-//! other long work. The reader task is a separate task that holds a reader of each store (see
-//! [store](crate::simplex::marshal::store)), so a read by height that hits waits for neither.
-//! A lookup this task cannot answer goes to the actor and can wait behind a sync there.
+//! The reader can answer from a published view while the actor waits for a sync. A local lookup
+//! that falls back to the actor can wait behind that sync.
 //!
 //! ```text
 //!  Mailbox --- lookup by height -------------------> +-------------+
@@ -17,35 +16,15 @@
 //!  +-------+ --> stores (the only writer)
 //! ```
 //!
-//! # Contract
-//!
-//! - The actor is the only writer of the finalized stores. It enqueues messages here
-//!   without waiting for this task.
-//! - A hit reflects the store's published view. A prune can remove that height while
-//!   the read is in flight.
-//! - The mailbox sends a lookup to the actor on a miss, a failed read, an outstanding
-//!   floor request or loss of the reader task. It queues behind the caller's earlier messages.
-//! - Each read is its own future, so reads overlap each other and none holds the actor. Two
-//!   reads of one cold page can share one fetch in the storage layer.
-//! - A read in flight runs to completion when its caller leaves. A caller that left is
-//!   noticed before its read starts and when its answer is sent.
-//! - A peer request whose read fails is logged, counted once and dropped.
-//! - The task stops with the actor. Stopping drops the reads in flight and then the stores'
-//!   readers.
-//!
-//! ## Deliberately absent
-//!
-//! - No cap, queue bound, deadline or shedding of lookups or peer requests here. Peer rate
-//!   limits govern arrivals upstream.
-//! - No membership check on the reader traits. A height a reader does not hold is found by
-//!   reading it.
-//! - No change to the overflow policy of the actor's mailbox. A lookup that overflows there
-//!   below a queued prune is still dropped and returns `None`.
-//!
 //! # Lookups
 //!
-//! Dropping a lookup's response sends the caller back through the actor's mailbox.
-//! Ordinary pruning needs no coordination here. Each store publishes its own changes.
+//! A local lookup by height falls back to the actor on a miss, a read error, reader shutdown or a
+//! pending floor. Dropping the reply tells the mailbox to enqueue the lookup behind the caller's
+//! earlier messages. The actor's mailbox can drop an overflowed lookup below a queued prune. The
+//! caller then receives `None`.
+//!
+//! Each store publishes its own prune. A read that already selected a section can still return a
+//! height the prune removes. Concurrent reads of a cold page can share one fetch.
 //!
 //! ```text
 //!  caller    prune(5) ---- get_block(3) ---------------- get_block(3)
@@ -76,10 +55,16 @@
 //!
 //! # Peer requests
 //!
-//! The actor forwards each peer request for a finalized height without waiting for it. A
-//! request reads its finalization and its block at the same time. A request the readers cannot
-//! answer is dropped, which the requester sees as a retryable miss. A peer request the actor
-//! forwarded can proceed while a floor is pending.
+//! The actor forwards requests without waiting for a reply. Peer rate limits govern arrivals. The
+//! reader runs requests concurrently without a separate limit, even during a floor update. Each
+//! request reads the certificate and block in parallel. A miss lets the peer retry. The reader logs
+//! and counts a failure once per request, even if both reads fail.
+//!
+//! # Cancellation
+//!
+//! The reader skips work if the caller has already left. Once a read starts, it can finish even if
+//! the caller leaves. When the actor exits, the runtime cancels the reader task. It drops the reads
+//! in flight before releasing the store readers.
 
 use super::Variant;
 use crate::{
@@ -180,9 +165,7 @@ struct Readers<C, B, T> {
     failed: Counter,
 }
 
-/// Serves reads of finalized heights through the stores' readers.
-///
-/// The [Actor](super::Actor) starts it as a child, so it stops with the actor.
+/// The [actor's](super::Actor) child task for reading finalized heights.
 pub(super) struct Reader<E, V, C, B, T>
 where
     E: Spawner + Metrics,
@@ -300,7 +283,7 @@ where
             Message::FloorsFinished { requests } => {
                 *pending_floors = pending_floors
                     .checked_sub(requests)
-                    .expect("the actor finished a floor request that never started");
+                    .expect("each completed floor request must have started");
             }
             Message::Serve {
                 span,
@@ -314,6 +297,7 @@ where
                 );
                 reads.push(self.serve::<V>(height, response).instrument(span));
             }
+
             // Only local lookups fall back to the actor.
             _ if *pending_floors > 0 => {}
             Message::GetInfo {
@@ -390,8 +374,8 @@ where
                 ));
             }
             Ok(None) => {}
-            // A failed read does not show that no finalization is stored, so it is never
-            // answered from the block.
+
+            // Only a confirmed miss permits falling back to the block.
             Err(err) => {
                 warn!(%height, ?err, "failed to read finalization");
                 return None;
@@ -401,11 +385,8 @@ where
         Some((block.height(), block.digest()))
     }
 
-    /// Answers a peer's request for the finalization and block at `height`.
-    ///
-    /// The finalization and the block are read at the same time, and both reads run to
-    /// completion. A miss or a failed read drops `response`. A request with a failed read is
-    /// logged and counted once as failed, whatever the other read returned.
+    /// Reply with the finalization and block at `height`. Drop the reply if either is missing or
+    /// unreadable.
     async fn serve<V>(&self, height: Height, response: oneshot::Sender<Bytes>)
     where
         V: Variant<Commitment = C::Commitment, StoredBlock = B::Block>,
@@ -414,9 +395,8 @@ where
             return;
         }
 
-        // Both reads start for every height, including one whose block was repaired by
-        // walking back from a later finalization and has no finalization of its own. A failed
-        // read takes precedence over a miss, so a request with a failed read is always counted.
+        // A block recovered from a later finalization can lack its own certificate. Wait for both
+        // reads so a miss on one side cannot hide a failure on the other.
         let (finalization, stored) =
             match join!(self.finalizations.get(height), self.blocks.get(height)) {
                 (Ok(Some(finalization)), Ok(Some(stored))) => (finalization, stored),
@@ -447,8 +427,7 @@ where
     }
 }
 
-/// Sends a hit to the caller. A miss drops `response`, which reports "not here". Nothing is
-/// read for a caller that already left.
+/// Send a hit or drop the reply to trigger fallback. Skip the read if the caller has left.
 async fn answer<T>(response: oneshot::Sender<T>, read: impl Future<Output = Option<T>>) {
     if response.is_closed() {
         return;
@@ -596,7 +575,8 @@ mod tests {
                 ConstantProvider::new(schemes[0].clone()),
                 NZUsize!(1),
             );
-            // finalized_chain signs every height, including the largest floor, in epoch zero.
+
+            // Keep all signed blocks and floor anchors in epoch zero.
             config.epocher = FixedEpocher::new(NZU64!(N as u64 + 1));
             configure(&mut config, &chain, &controls.0, &controls.1);
             let buffer = HeldBlocks::default();
@@ -698,7 +678,7 @@ mod tests {
 
             // A peer request sent behind them is answered from the readers.
             select! {
-                _ = &mut *lookups => panic!("a lookup was answered while the actor was held"),
+                _ = &mut *lookups => panic!("lookup must wait for the held actor"),
                 response = self.serve(stored) => {
                     assert!(response.is_some(), "the readers must hold the stored height");
                 },
@@ -1351,8 +1331,7 @@ mod tests {
             run.assert_stored(25).await;
             assert_eq!(run.reads(), before);
 
-            // The finalization of block ten, which is processed, raises the round floor past
-            // the round of the waiting floor. The actor discards the floor.
+            // The finalization of processed block 10 advances the cutoff past the pending floor.
             let _ = run
                 .mailbox()
                 .clone()
@@ -1407,8 +1386,7 @@ mod tests {
         });
     }
 
-    /// Records, each time a caller of the actor is woken, whether both store views were closed
-    /// at that instant, which is when the caller can run on another worker.
+    /// Check both views when the caller wakes. Another worker could resume it immediately.
     struct ViewsAtWake {
         certificates: CertificateView,
         blocks: BlockView,
@@ -1446,9 +1424,8 @@ mod tests {
         SubscribeByCommitment,
     }
 
-    /// A cancelled actor closes both store views before it fails a request it holds, in a
-    /// block lookup or in its mailbox. Recovery can then fall back to an earlier height and
-    /// rewind the databases without a reader that still answers.
+    /// Cancelling the actor must close both store views before waking callers with queued or
+    /// in-flight requests. A new lookup during recovery must miss the old views.
     #[rstest::rstest]
     #[case::anchor(HeldRequest::Anchor)]
     #[case::info(HeldRequest::Info)]
@@ -1542,10 +1519,13 @@ mod tests {
             run.marshal.handle.abort();
             let _ = run.marshal.handle.await;
             for (request, probe, _) in requests {
-                assert!(request.await, "a request was answered by a cancelled actor");
+                assert!(
+                    request.await,
+                    "a cancelled actor must leave the request unanswered"
+                );
                 assert!(
                     probe.closed.load(Ordering::Acquire),
-                    "a caller was woken while a store view was still readable"
+                    "store views must close before the caller wakes"
                 );
             }
         });
@@ -1585,7 +1565,7 @@ mod tests {
             assert!(subscription.await.is_err());
             assert!(
                 probe.closed.load(Ordering::Acquire),
-                "a subscriber was woken while a store view was still readable"
+                "store views must close before the subscriber wakes"
             );
         });
     }
