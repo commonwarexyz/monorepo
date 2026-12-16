@@ -2830,7 +2830,7 @@ impl<S: Simd> Operation<S> for Sha3GrindOp<'_> {
 
                 // Split each Keccak word into consecutive low and high digit words.
                 let mut out = [simd.u32_splat(0); 8];
-                for (pair, row) in out.chunks_exact_mut(2).zip(digest) {
+                for (pair, row) in out.as_chunks_mut::<2>().0.iter_mut().zip(digest) {
                     let mut lo = [0; MAX_U32_LANES];
                     let mut hi = [0; MAX_U32_LANES];
                     for (lane, word) in row.into_iter().enumerate() {
