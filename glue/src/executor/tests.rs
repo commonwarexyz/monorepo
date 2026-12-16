@@ -1,5 +1,6 @@
 //! Executor tests.
 
+mod rotation;
 use super::{mailbox::JoinProgress, *};
 use bytes::BufMut;
 use commonware_actor::{Feedback, mailbox::new as channel};
@@ -483,8 +484,8 @@ impl Reportable for Report {
     }
 }
 
-type TestExecutor =
-    Executor<deterministic::Context, Adder, Marshal, Consumer, TwoCap, Exact, Sequential>;
+type TestExecutor<L = Marshal> =
+    Executor<deterministic::Context, Adder, L, Consumer, TwoCap, Exact, Sequential>;
 type TestInbox = Inbox<Report>;
 type TestMailbox = Mailbox<Total>;
 
@@ -503,11 +504,20 @@ impl Parts {
         &self,
         context: &deterministic::Context,
     ) -> (Handle<Result<(), Halt>>, TestInbox, TestMailbox) {
+        let (executor, inbox, chain) = self.init_in::<Marshal>(context, Epoch::zero()).await;
+        (executor.start(self.marshal.clone()), inbox, chain)
+    }
+
+    async fn init_in<L: Ledger<Block = Input>>(
+        &self,
+        context: &deterministic::Context,
+        epoch: Epoch,
+    ) -> (TestExecutor<L>, TestInbox, TestMailbox) {
         let config = Config {
             execute: self.adder.clone(),
             consumer: self.consumer.clone(),
             ack_window: NZUsize!(16),
-            epoch: Epoch::zero(),
+            epoch,
             start: if self.checkpoint {
                 Start::Checkpoint
             } else {
@@ -525,9 +535,7 @@ impl Parts {
             mailbox_size: NZUsize!(16),
             strategy: Sequential,
         };
-        let (executor, inbox, mailbox) =
-            TestExecutor::init::<Report>(context.child("executor"), config).await;
-        (executor.start(self.marshal.clone()), inbox, mailbox)
+        TestExecutor::<L>::init::<Report>(context.child("executor"), config).await
     }
 }
 

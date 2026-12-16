@@ -44,7 +44,7 @@ use std::{
     hash::Hash,
     mem,
     num::NonZeroUsize,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use tracing::{debug, error, warn};
 
@@ -210,9 +210,8 @@ where
 {
     context: ContextCell<E>,
     execute: X,
-    /// The engine's marshal, which delivers the inputs and is pruned behind the consumer, once
-    /// the executor starts.
-    marshal: Option<L>,
+    /// The live marshal can start after the successor replays the predecessor's inputs.
+    marshal: Arc<OnceLock<L>>,
     consumer: R,
     store: Store<E, T, X::Block>,
     /// Inputs from the engine's marshal, until it drops every [`Inbox`].
@@ -356,7 +355,7 @@ where
         let mut executor = Self {
             context: ContextCell::new(context),
             execute,
-            marshal: None,
+            marshal: Arc::default(),
             consumer,
             store,
             inbox: Some(inbox),
@@ -392,13 +391,35 @@ where
     ///
     /// Panics if `marshal`'s acknowledgement window is not the configured one.
     pub fn start(mut self, marshal: L) -> Handle<Result<(), Halt>> {
-        assert_eq!(
-            marshal.ack_window(),
-            self.chain.ack_window(),
-            "marshal's acknowledgement window is not the configured one"
-        );
-        self.marshal = Some(marshal);
+        self.attachment()(marshal);
         spawn_cell!(self.context, self.run())
+    }
+
+    /// Starts replay before the successor marshal can open. After the application
+    /// acknowledges the boundary, activate the successor and pass its
+    /// marshal to the returned function before delivering live inputs.
+    /// Repeat any prune request made before attachment.
+    ///
+    /// # Panics
+    ///
+    /// The returned function panics if the marshal's acknowledgement window differs
+    /// from the configured window.
+    pub fn start_replay(mut self) -> (Handle<Result<(), Halt>>, impl FnOnce(L)) {
+        let attach = self.attachment();
+        (spawn_cell!(self.context, self.run()), attach)
+    }
+
+    fn attachment(&self) -> impl FnOnce(L) + use<E, X, L, R, T, A, S> {
+        let window = self.chain.ack_window();
+        let ledger = Arc::clone(&self.marshal);
+        move |marshal: L| {
+            assert_eq!(
+                marshal.ack_window(),
+                window,
+                "marshal's acknowledgement window is not the configured one"
+            );
+            assert!(ledger.set(marshal).is_ok(), "marshal already attached");
+        }
     }
 
     async fn run(mut self) -> Result<(), Halt> {
@@ -1092,12 +1113,12 @@ where
         if below <= self.pruned {
             return;
         }
+        let Some(marshal) = self.marshal.get().cloned() else {
+            debug!(%below, "no marshal attached to prune");
+            return;
+        };
         self.pruned = below;
         self.store.prune(below).await;
-        let marshal = self
-            .marshal
-            .clone()
-            .expect("a running executor has a marshal");
         self.context.child("prune").spawn(move |_| async move {
             if let Err(error) = marshal.prune(OutputIndex::new(below.get())).await {
                 warn!(%error, %below, "marshal did not prune");

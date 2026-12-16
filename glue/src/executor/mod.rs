@@ -67,6 +67,28 @@
 //! or more than `f` distinct signers disagree with the executed digest. Run one driver per
 //! executor and share its [`Checkpoints`] with the probe.
 //!
+//! # Multimmit committee changes
+//!
+//! Open a separate executor partition for the successor. Use [`Start::Genesis`]
+//! for a height-zero pin and [`Start::Checkpoint`] for a later base.
+//! Use [`Checkpoints::successor`] with the selected epoch checkpoint on every
+//! restart. It keeps the global schedule and skips positions in the old segment.
+//! Persist this authenticated epoch checkpoint before releasing the old pin.
+//! A continuing validator must isolate the new application state or tolerate
+//! replay of inputs it applied in the previous epoch.
+//!
+//! After marshal persists the selection, call [`Executor::start_replay`] and
+//! [`Pin::seed`](crate::checkpoint::Pin::seed). Repeat both calls after a crash
+//! during handoff. Until activation, use only the selected pin as a sync target
+//! for this partition. Seeding must succeed before the first replayed input and
+//! before acknowledging the boundary, even if no inputs remain.
+//!
+//! Replay the remaining inputs in order, including any payment tail. Wait for
+//! the executor to acknowledge them. Record the boundary durably in application
+//! state before acknowledging `Delivery::End`. Activate the successor, open its
+//! marshal and attach it to the executor. Keep serving the pin and replay data
+//! until the successor can meet the same obligations despite faults.
+//!
 //! # State Sync
 //!
 //! An empty chain configured with [`Start::Checkpoint`] waits for a certified base.

@@ -1,4 +1,4 @@
-mod committee;
+pub(crate) mod committee;
 
 use super::*;
 use crate::stateful::tests::mocks::TestBlock as Executed;
@@ -258,6 +258,48 @@ fn before_the_first_checkpoint_genesis_requires_full_replay_custody() {
             })
             .unwrap();
         pins.destroy().await.unwrap();
+    });
+}
+
+#[test]
+fn a_checkpoint_inside_the_payment_tail_cannot_pin() {
+    Runner::default().start(|mut context| async move {
+        let fixture = committee::Fixture::with_payment();
+        let candidate = &fixture.candidate;
+        let frozen = candidate.through() - candidate.tail_len();
+        assert_eq!((frozen, candidate.tail_len()), (3, 1));
+        let (tail_authority, tail) = checkpoint(Executed::new(candidate.through(), 10));
+        let (last_authority, last) = checkpoint(Executed::new(frozen, 11));
+
+        // The proof and custody are valid. The block is the selected payment output.
+        let pins = open(context.child("pins"))
+            .await
+            .certified(
+                candidate,
+                tail,
+                |_, _| Some(OutputIndex::zero()),
+                &tail_authority,
+                &mut context,
+                &Sequential,
+            )
+            .await
+            .unwrap();
+        assert!(pins.get().is_none());
+
+        // The last frozen block can be the base.
+        let pins = pins
+            .certified(
+                candidate,
+                last.clone(),
+                |_, _| Some(OutputIndex::zero()),
+                &last_authority,
+                &mut context,
+                &Sequential,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pins.get(), Some(&(last.0, Some(last.1))));
+        assert!(pins.holds(candidate, |_, _| Some(OutputIndex::zero())));
     });
 }
 

@@ -146,9 +146,9 @@ impl<S: Scheme<D>, D: Digest> Slot<S, D> {
 ///
 /// # Progress and repair
 ///
-/// The driver collects the next [`window`](Config::window) checkpoints above the newest
-/// durable checkpoint, starting at zero on a new chain. Only a durable match advances
-/// the window. This keeps validators with different execution speeds voting on a common
+/// The driver collects a [`window`](Config::window) of checkpoints starting at
+/// [`Checkpoints::first`]. Each new durable match moves the window past that checkpoint.
+/// This keeps validators with different execution speeds voting on a common
 /// set of checkpoints. Progress requires enough validators to execute and sign at least
 /// one common checkpoint in the window.
 ///
@@ -299,7 +299,7 @@ where
     /// Moves the window above the newest durable checkpoint and asks the chain for the digests of
     /// the checkpoints that entered it.
     async fn pin(&mut self, sender: &mut impl Sender<Name = S::Name>) -> Result<(), Stopped> {
-        let mut first = 0;
+        let mut first = self.checkpoints.first().get();
         if let Some(certificate) = self.checkpoints.latest() {
             let item = certificate.item.clone();
             let through = item.height;

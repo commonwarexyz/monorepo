@@ -402,8 +402,9 @@ pub struct Handoff<E: Context, D: Digest> {
 }
 
 impl<E: Context, D: Digest> Handoff<E, D> {
-    /// Commit a verified decision after the old Marshal has durably delivered
-    /// the complete frozen prefix. Use one stable prefix for all epochs.
+    /// Commit a verified decision once the complete frozen prefix is durable.
+    /// A successor that did not run the old marshal must have acquired the
+    /// prefix and its replay data before opening. Use one stable prefix for all epochs.
     ///
     /// Supply any missing payment tail ancestor headers via `fetch`. Headers
     /// embedded in the closing proof are used automatically, and after a
@@ -543,7 +544,9 @@ impl<E: Context, D: Digest> Handoff<E, D> {
         read_link(context, prefix, old, max_bytes).await
     }
 
-    pub(super) const fn selected(&self) -> &Selected<D> {
+    /// Returns the verified selection supplied to [Self::open]. A different
+    /// witness can select the same candidate. Read the original with [Self::proofs].
+    pub const fn selected(&self) -> &Selected<D> {
         &self.selected
     }
 

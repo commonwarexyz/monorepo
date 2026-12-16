@@ -6,7 +6,7 @@ use super::{
     sample::Sample,
     wire,
 };
-use crate::executor::checkpoints;
+use crate::checkpoint::block_height;
 use bytes::{Buf as _, Bytes};
 use commonware_actor::mailbox::{self as actor_mailbox, Policy, Receiver as MailboxReceiver};
 use commonware_codec::{Codec, Copying, Decode as _, Encode as _, Read, ReadExt as _};
@@ -364,7 +364,9 @@ where
                 }
             }
             wire::Message::Response(response) | wire::Message::ResponseAt(response) => {
-                if response.certificate.item.epoch != source.epoch() {
+                if response.certificate.item.epoch != source.epoch()
+                    || response.certificate.item.height < source.first()
+                {
                     self.replies_ignored.inc();
                     return;
                 }
@@ -480,8 +482,8 @@ where
             floor,
         } = response;
         let item = &certificate.item;
-        let height = checkpoints::height(item.height, interval)
-            .ok_or("checkpoint exceeds the height space")?;
+        let height =
+            block_height(item.height, interval).ok_or("checkpoint exceeds the height space")?;
         if block.height() != height {
             return Err("block is not at the checkpoint's height");
         }
