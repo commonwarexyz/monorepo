@@ -289,16 +289,51 @@ jobs:
             ;;
         esac
 
+  CI-Time:
+    name: CI Time
+    needs: [Benchmarks, Fuzz, Unsafe, Conformance-Gate]
+    if: "!cancelled() && (github.event_name == 'merge_group' || (github.event_name == 'pull_request' && !github.event.pull_request.draft))"
+    runs-on: ubuntu-latest
+    timeout-minutes: 195
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            .github/workflows
+      - name: Install UV
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+      - name: Test CI time calculation
+        working-directory: .github/scripts
+        run: uv run --with-requirements check_ci_time.py test_check_ci_time.py
+      - name: Check CI wall-clock time
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/check_ci_time.py
+
+  # Branch protection requires Unsafe-Tests. A skipped check also satisfies
+  # protection, so explicitly require both results on PRs and merge groups.
   Unsafe-Tests-Gate:
     name: "Unsafe-Tests"
     runs-on: ubuntu-slim
-    needs: Unsafe
+    needs: [Unsafe, CI-Time]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     steps:
       - name: Check test results
         run: |
           if [ "${{ needs.Unsafe.result }}" != "success" ]; then
             echo "Tests failed or were cancelled"
+            exit 1
+          fi
+          if [[ "${{ github.event_name }}" =~ ^(pull_request|merge_group)$ && "${{ needs.CI-Time.result }}" != "success" ]]; then
+            echo "CI Time failed or was cancelled. See its job summary for the critical path."
             exit 1
           fi
           echo "All tests passed successfully!"
