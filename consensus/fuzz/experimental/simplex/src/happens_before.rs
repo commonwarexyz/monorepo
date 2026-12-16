@@ -442,12 +442,15 @@ fn mean_pairwise_jaccard_distance(sets: &[&BTreeSet<(Token, Token)>]) -> f64 {
 }
 
 /// Tracing capture: per-node subscribers that classify simplex tracing events
-/// into an ordered, node-attributed [Event] log. Relies on the runtime's
-/// dispatch propagation so each validator's whole task tree reports to its own
-/// subscriber. Stores no spans of its own (the view is read from each event's
-/// fields), avoiding the sharded-registry cross-scope span-drop panic: spans
-/// are either dummies (stand-alone) or forwarded to one shared inner registry
-/// (teed).
+/// into an ordered, node-attributed [Event] log. Relies on
+/// [`commonware_consensus_fuzz_core::subscriber_context::SubscriberContext`]
+/// to propagate the subscriber that was current when the validator was started
+/// across every task that its engine and application spawn: the node's
+/// `NodeSubscriber` for a start inside its `with_default`, and the caller's
+/// for a continuation restart (`restart`). Stores no spans of its own (the
+/// view is read from each event's fields), avoiding the sharded-registry
+/// cross-scope span-drop panic: spans are either dummies (stand-alone) or
+/// forwarded to one shared inner registry (teed).
 pub mod capture {
     use super::{Event, EventKind, NodeHistory, Summary};
     use commonware_utils::sync::Mutex;
@@ -520,9 +523,11 @@ pub mod capture {
 
     /// A per-node subscriber. Wire per validator with
     /// `dispatcher::with_default(&Dispatch::new(NodeSubscriber::new(node, log)), || start_node())`.
-    /// Installing it shadows the ambient default for the node's whole task tree;
-    /// [Self::with_inner] tees to that shadowed collector so it still observes
-    /// validator tasks.
+    /// Installing it shadows the ambient default for every task that the
+    /// validator's engine and application spawn from that start (a
+    /// continuation `restart` outside `with_default` inherits the caller's
+    /// subscriber instead); [Self::with_inner] tees to that shadowed
+    /// collector so it still observes those tasks.
     pub struct NodeSubscriber {
         node: u32,
         log: EventLog,

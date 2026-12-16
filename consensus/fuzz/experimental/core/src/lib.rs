@@ -22,6 +22,7 @@ pub mod state_bounds;
 #[cfg(any(feature = "mocks", test))]
 pub use commonware_consensus::simplex::mocks::scheme as simplex_certificate_mock;
 pub mod strategy;
+pub mod subscriber_context;
 pub mod torn_crash;
 mod twins_network;
 pub use twins_network::{resolver_view as twins_resolver_view, within_mask as twins_within_mask};
@@ -36,6 +37,7 @@ use crate::{
     strategy::{
         AnyScope, FutureScope, HeaderScope, SmallScope, SplitHeader, Strategy, StrategyChoice,
     },
+    subscriber_context::SubscriberContext,
     utils::{Action, Partition, SetPartition, apply_partition, link_peers, register},
     yielding_sync::YieldingSyncContext,
 };
@@ -68,7 +70,8 @@ use commonware_storage::journal::{
     segmented::variable::{Config as JConfig, Journal, Recovery},
 };
 use commonware_utils::{
-    Array, FuzzRng, NZDuration, NZU16, NZU32, NZUsize, NonZeroDuration, channel::mpsc, probability,
+    Array, FuzzRng, NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, channel::mpsc,
+    probability,
 };
 #[cfg(any(feature = "mocks", test))]
 pub use simplex::{
@@ -78,7 +81,7 @@ pub use simplex::{
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt,
-    num::{NonZeroU16, NonZeroUsize},
+    num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     panic,
     sync::Arc,
     time::Duration,
@@ -88,6 +91,7 @@ pub const EPOCH: u64 = 333;
 
 pub const FUZZ_LOG_ENV: &str = "CONSENSUS_FUZZ_LOG";
 
+pub const VIEWS_PER_SECTION: NonZeroU64 = NZU64!(16);
 pub const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
 pub const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(10);
 /// Index of the byzantine validator in `participants`. Single source of truth
@@ -232,24 +236,22 @@ async fn setup_degraded_network<P: Array, E: Clock>(oracle: &mut Oracle<P, E>, p
         if peer_idx == victim_idx {
             continue;
         }
-        oracle.remove_link(victim.clone(), peer.clone()).await.ok();
-        oracle.remove_link(peer.clone(), victim.clone()).await.ok();
-        oracle
-            .add_link(
-                victim.clone(),
-                peer.clone(),
-                slow::link(victim_idx, peer_idx, &degraded),
-            )
-            .await
-            .unwrap();
-        oracle
-            .add_link(
-                peer.clone(),
-                victim.clone(),
-                slow::link(peer_idx, victim_idx, &degraded),
-            )
-            .await
-            .unwrap();
+        utils::set_link(
+            oracle,
+            victim.clone(),
+            peer.clone(),
+            slow::link(victim_idx, peer_idx, &degraded),
+        )
+        .await
+        .unwrap();
+        utils::set_link(
+            oracle,
+            peer.clone(),
+            victim.clone(),
+            slow::link(peer_idx, victim_idx, &degraded),
+        )
+        .await
+        .unwrap();
     }
 }
 
@@ -1353,6 +1355,8 @@ pub struct EngineSettings {
     pub view_retention: ViewDelta,
     /// The engine's `skip` policy.
     pub skip: SkipPolicy,
+    /// The engine's `views_per_section`.
+    pub views_per_section: NonZeroU64,
     /// The engine's `replay_buffer`.
     pub replay_buffer: NonZeroUsize,
     /// The engine's `write_buffer`.
@@ -1372,6 +1376,7 @@ impl Default for EngineSettings {
                 timeout: Duration::from_secs(11),
                 budget: SkipBudget::Participants,
             },
+            views_per_section: VIEWS_PER_SECTION,
             replay_buffer: NZUsize!(1024 * 1024),
             write_buffer: NZUsize!(1024 * 1024),
             track_historical_votes: false,
@@ -1530,6 +1535,7 @@ where
         fetch_retry_delay: settings.fetch_retry_delay,
         view_retention: settings.view_retention,
         skip: settings.skip,
+        views_per_section: settings.views_per_section,
         replay_buffer: settings.replay_buffer,
         write_buffer: settings.write_buffer,
         page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -1538,7 +1544,10 @@ where
         track_historical_votes: settings.track_historical_votes,
     };
     let engine = Engine::new(
-        YieldingSyncContext::new(context.child("engine"), yielding_sync::turns()),
+        YieldingSyncContext::new(
+            SubscriberContext::new(context.child("engine")),
+            yielding_sync::turns(),
+        ),
         engine_cfg,
     );
     engine.start(
@@ -1995,8 +2004,10 @@ where
         certify_latency: (10.0, 5.0),
         should_certify: certify.into_certifier(validator_idx),
     };
-    let (mut actor, application) =
-        application::Application::new(context.child("application"), app_cfg);
+    let (mut actor, application) = application::Application::new(
+        SubscriberContext::new(context.child("application")),
+        app_cfg,
+    );
     actor.set_handoff(handoff);
     let app_handle = actor.start();
     let automaton = reporter.automaton(&context, application.clone());
@@ -2238,8 +2249,10 @@ where
         certify_latency: (10.0, 5.0),
         should_certify: certify.into_certifier(validator_idx),
     };
-    let (mut actor, application) =
-        block_relay::Application::new(context.child("application"), app_cfg);
+    let (mut actor, application) = block_relay::Application::new(
+        SubscriberContext::new(context.child("application")),
+        app_cfg,
+    );
     actor.set_handoff(handoff);
     let _app_handle = actor.start();
     let automaton = reporter.automaton(&context, application.clone());

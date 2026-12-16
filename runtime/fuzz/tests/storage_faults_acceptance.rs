@@ -1,5 +1,4 @@
-//! Acceptance tests derived from `runtime/fuzz/SPEC.md` and
-//! `storage-faults-acceptance.md`.
+//! Acceptance tests derived from `runtime/fuzz/SPEC.md`.
 
 use arbitrary::{Arbitrary, Unstructured};
 use bytes::Buf as _;
@@ -16,7 +15,7 @@ use commonware_runtime_fuzz::{
     },
     storage_model::{Offset, value},
 };
-use commonware_utils::sync::{Mutex, RwLock};
+use commonware_utils::sync::Mutex;
 use futures::{StreamExt as _, stream};
 use std::{
     collections::BTreeSet,
@@ -716,11 +715,11 @@ fn acceptance_at_004_fault_windows_are_exact() {
         let outcome = run(
             input,
             move |context: deterministic::Context| {
-                let faults = context.storage_fault_config();
+                let faults = context.storage();
                 seam_state
                     .session_starts
                     .lock()
-                    .push(format!("{:?}", *faults.read()));
+                    .push(format!("{:?}", faults.config()));
                 let session = seam_state.next_session.fetch_add(1, Ordering::Relaxed);
                 PlantStorage {
                     inner: context,
@@ -1240,14 +1239,14 @@ struct PlantStorage<S> {
     inner: S,
     state: Arc<PlantState>,
     session: usize,
-    faults: Arc<RwLock<FaultConfig>>,
+    faults: deterministic::storage::Oracle,
 }
 
 struct PlantBlob<B> {
     inner: B,
     state: Arc<PlantState>,
     session: usize,
-    faults: Arc<RwLock<FaultConfig>>,
+    faults: deterministic::storage::Oracle,
     partition: String,
     name: Vec<u8>,
 }
@@ -1287,13 +1286,13 @@ impl<S: Storage> Storage for PlantStorage<S> {
                 return Err(Error::Closed);
             }
             Err(error) if plant == Plant::I6a && is_io(&error) => {
-                let saved = self.faults.read().clone();
-                *self.faults.write() = FaultConfig::default();
+                let saved = self.faults.config();
+                self.faults.set_config(FaultConfig::default());
                 let extra = self
                     .inner
                     .open_versioned(partition, name, BlobVersion::new(0)..=BlobVersion::new(0))
                     .await;
-                *self.faults.write() = saved;
+                self.faults.set_config(saved);
                 drop(extra);
                 return Err(error);
             }
@@ -1328,21 +1327,21 @@ impl<S: Storage> Storage for PlantStorage<S> {
         if plant == Plant::I11 && self.session == 0 && p0a && prior_opens > 0 {
             let last_write = self.state.last_write.lock().clone();
             if let Some((offset, bytes)) = last_write {
-                let saved = self.faults.read().clone();
-                *self.faults.write() = FaultConfig::default();
+                let saved = self.faults.config();
+                self.faults.set_config(FaultConfig::default());
                 inner
                     .write_at(offset, bytes, WriteOptions::default())
                     .await?;
-                *self.faults.write() = saved;
+                self.faults.set_config(saved);
             }
         }
         if plant == Plant::I12 && self.session == 0 && p0a && prior_opens > 0 {
-            let saved = self.faults.read().clone();
-            *self.faults.write() = FaultConfig::default();
+            let saved = self.faults.config();
+            self.faults.set_config(FaultConfig::default());
             inner
                 .write_at(20, vec![0xff], WriteOptions::default())
                 .await?;
-            *self.faults.write() = saved;
+            self.faults.set_config(saved);
         }
         Ok((self.wrap(inner, partition, name), size, version))
     }
@@ -1362,10 +1361,10 @@ impl<S: Storage> Storage for PlantStorage<S> {
         }
         let result = self.inner.remove(partition, name).await;
         if plant == Plant::I6d && result.as_ref().is_err_and(is_io) {
-            let saved = self.faults.read().clone();
-            *self.faults.write() = FaultConfig::default();
+            let saved = self.faults.config();
+            self.faults.set_config(FaultConfig::default());
             let _ = self.inner.remove(partition, name).await;
-            *self.faults.write() = saved;
+            self.faults.set_config(saved);
         }
         if result.is_ok() && partition == "p0" && name == Some(b"a".as_slice()) {
             self.state.removed_p0a.store(true, Ordering::Relaxed);
@@ -1388,10 +1387,10 @@ impl<S: Storage> Storage for PlantStorage<S> {
         }
         let mut result = self.inner.scan(partition).await;
         if plant == Plant::I6e && result.as_ref().is_err_and(is_io) {
-            let saved = self.faults.read().clone();
-            *self.faults.write() = FaultConfig::default();
+            let saved = self.faults.config();
+            self.faults.set_config(FaultConfig::default());
             let _ = self.inner.remove("p0", Some(b"a")).await;
-            *self.faults.write() = saved;
+            self.faults.set_config(saved);
         }
         if plant == Plant::I14a
             && self.session == 0
@@ -1409,7 +1408,7 @@ impl<S: Storage> PlantStorage<S> {
         self.state
             .observed_faults
             .lock()
-            .push(format!("{:?}", *self.faults.read()));
+            .push(format!("{:?}", self.faults.config()));
     }
 
     fn wrap(&self, inner: S::Blob, partition: &str, name: &[u8]) -> PlantBlob<S::Blob> {
@@ -1436,25 +1435,25 @@ impl<B: Blob> PlantBlob<B> {
         self.state
             .observed_faults
             .lock()
-            .push(format!("{:?}", *self.faults.read()));
+            .push(format!("{:?}", self.faults.config()));
     }
 
     async fn extra_write(&self, offset: u64, bytes: Vec<u8>) -> Result<(), Error> {
-        let saved = self.faults.read().clone();
-        *self.faults.write() = FaultConfig::default();
+        let saved = self.faults.config();
+        self.faults.set_config(FaultConfig::default());
         let result = self
             .inner
             .write_at(offset, bytes, WriteOptions::default())
             .await;
-        *self.faults.write() = saved;
+        self.faults.set_config(saved);
         result
     }
 
     async fn extra_resize(&self, len: u64) -> Result<(), Error> {
-        let saved = self.faults.read().clone();
-        *self.faults.write() = FaultConfig::default();
+        let saved = self.faults.config();
+        self.faults.set_config(FaultConfig::default());
         let result = self.inner.resize(len).await;
-        *self.faults.write() = saved;
+        self.faults.set_config(saved);
         result
     }
 
@@ -1700,7 +1699,7 @@ fn planted(input: &FuzzInput, plant: Plant) -> commonware_runtime_fuzz::storage_
         move |context: deterministic::Context| {
             let session = state.next_session.fetch_add(1, Ordering::Relaxed);
             PlantStorage {
-                faults: context.storage_fault_config(),
+                faults: context.storage(),
                 inner: context,
                 state: state.clone(),
                 session,

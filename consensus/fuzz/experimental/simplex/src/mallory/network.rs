@@ -110,7 +110,7 @@ impl<P: Array, E: Clock> Topology<P, E> {
     }
 
     /// Restore the full mesh. Idempotent: healing an already-connected topology
-    /// re-adds every edge, so it is safe to call unconditionally.
+    /// sets every edge, so it is safe to call unconditionally.
     pub(crate) async fn heal(&self) {
         apply_partition(&self.oracle, &self.participants, None, &self.link).await;
     }

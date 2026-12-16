@@ -94,7 +94,7 @@ impl TornCrash {
 
     /// Arms the plan's write fault for every write issued from now on in this runtime.
     pub fn arm(&self, context: &deterministic::Context) {
-        *context.storage_fault_config().write() = self.fault_config();
+        context.storage().set_config(self.fault_config());
     }
 
     /// Runs the phase on for the plan's wait; the caller then ends the phase.
@@ -128,15 +128,15 @@ where
             Phase::Crash(carry) => {
                 (outcome, checkpoint) =
                     deterministic::Runner::from(checkpoint).start_and_recover(|context| {
-                        let config = context.storage_fault_config();
-                        let torn = config
-                            .read()
+                        let storage = context.storage();
+                        let torn = storage
+                            .config()
                             .write_rate
                             .is_some_and(|write| !write.retention_rate.is_zero());
                         if torn {
                             TORN.with(|count| count.set(count.get() + 1));
                         }
-                        *config.write() = FaultConfig::default();
+                        storage.set_config(FaultConfig::default());
                         phase(context, Some(carry))
                     });
             }

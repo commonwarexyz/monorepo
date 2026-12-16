@@ -773,6 +773,8 @@ fn run_inner<P: Simplex>(
     let cfg = deterministic::Config::new().with_rng(rng);
     let executor = deterministic::Runner::new(cfg);
     let hb_log = happens_before::capture::EventLog::new();
+    #[cfg(test)]
+    let hb_log_for_test = hb_log.clone();
 
     executor.start(|mut context| async move {
         // `oracle` and `participants` are retained (not moved into the topology
@@ -1623,6 +1625,8 @@ fn run_inner<P: Simplex>(
         crate::check_honest_blocks_with_corrupted(&oracle, &participants, &byzantine, &corrupted)
             .await;
     });
+    #[cfg(test)]
+    tests::record_hb_summary(hb_log_for_test.summary());
 }
 
 #[cfg(test)]
@@ -1645,6 +1649,17 @@ mod tests {
         /// Makes the next run on this thread plant, before its checks, an
         /// unverifiable accusation naming node 0 in node 1's reporter.
         static PLANT_ACCUSATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Happens-before summary from the last completed episode on this thread.
+        static LAST_HB_SUMMARY: std::cell::RefCell<Option<happens_before::Summary>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn record_hb_summary(summary: happens_before::Summary) {
+        LAST_HB_SUMMARY.with(|cell| *cell.borrow_mut() = Some(summary));
+    }
+
+    fn take_hb_summary() -> Option<happens_before::Summary> {
+        LAST_HB_SUMMARY.with(|cell| cell.borrow_mut().take())
     }
 
     /// `plan`, or while [`PIN_CORRUPTION`] is set and `plan` corrupts packets,
@@ -1853,6 +1868,21 @@ mod tests {
                 "the episode must apply {fault}: {log:#?}"
             );
         }
+        let summary = take_hb_summary().expect("mallory episode must record hb summary");
+        assert_eq!(
+            summary.node_count(),
+            4,
+            "all four honest validators tracked"
+        );
+        let toks = summary.tokens();
+        assert!(
+            toks.iter().any(|t| t.contains("proc_")),
+            "expected tracing certificate-processing tokens in mallory hb_log, got {toks:?}"
+        );
+        assert!(
+            toks.iter().any(|t| t.contains("send_notarize")),
+            "expected tracing send_notarize tokens in mallory hb_log, got {toks:?}"
+        );
     }
 
     #[test]

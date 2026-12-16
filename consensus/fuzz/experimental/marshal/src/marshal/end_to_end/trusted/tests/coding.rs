@@ -9,6 +9,7 @@ use commonware_consensus::simplex::{marshal::coding::types::Shard, types::Certif
 use commonware_consensus_fuzz_core::continuation::{ActorRegistry, MarshalInbound};
 use commonware_cryptography::Sha256;
 use commonware_p2p::Receiver as _;
+use std::collections::BTreeSet;
 
 type Mock = SimplexCertificateMock;
 type Commit = CommitmentOf<Mock>;
@@ -228,9 +229,47 @@ async fn others_passed(cx: &PrefixContext<Mock>, honest: &[usize], r: usize) -> 
     true
 }
 
+/// Gossips every shard assigned to B that arrived in B's marshal inbox since `*read`,
+/// advancing `*read` and sending each commitment at most once. Together with [Echo],
+/// this keeps B acting as an honest third participant on both consensus votes and shard
+/// dissemination while R is held, so the other two honest nodes meet the `f + 1` shard
+/// reconstruction threshold directly instead of depending on random backfill peer draws.
+fn gossip_own_shards(
+    cx: &PrefixContext<Mock>,
+    b: usize,
+    to: &[usize],
+    read: &mut usize,
+    gossiped: &mut BTreeSet<Commit>,
+) {
+    let inbox = cx.marshal_inbox();
+    for entry in inbox.iter().skip(*read) {
+        if entry.value.channel != MarshalChannel::Broadcast {
+            continue;
+        }
+        let Some(shard) = shard_of(&entry.value.payload) else {
+            continue;
+        };
+        if usize::from(shard.index()) == b && gossiped.insert(shard.commitment()) {
+            let recipients: Vec<usize> = to
+                .iter()
+                .copied()
+                .filter(|&peer| entry.value.from != Some(peer))
+                .collect();
+            if !recipients.is_empty() {
+                cx.send_marshal(
+                    MarshalChannel::Broadcast,
+                    &recipients,
+                    entry.value.payload.clone(),
+                );
+            }
+        }
+    }
+    *read = inbox.len();
+}
+
 /// A prefix that holds every marshal message to R, the last participant, while B echoes
-/// the others' votes, so the others finalize blocks R cannot reconstruct; then it passes
-/// what R holds.
+/// the others' votes and gossips its own shards, so the others finalize blocks R cannot
+/// reconstruct; then it passes what R holds.
 struct HoldShards(HoldShardsSeen);
 
 impl Prefix<Mock> for HoldShards {
@@ -243,13 +282,17 @@ impl Prefix<Mock> for HoldShards {
 
     fn run(self: Box<Self>, cx: PrefixContext<Mock>) -> PrefixFuture {
         Box::pin(async move {
+            let b = cx.byzantine().expect("coding base runs B");
             let honest = cx.honest();
             let r = honest[honest.len() - 1];
             assert!(cx.hold_marshal(r, |_| true));
             let mut echo = Echo::default();
+            let mut shards_read = 0;
+            let mut gossiped = BTreeSet::new();
             let until = cx.now() + Duration::from_secs(10);
             while cx.now() < until {
                 echo.step_as::<Mock, Commit>(&cx, &honest);
+                gossip_own_shards(&cx, b, &honest, &mut shards_read, &mut gossiped);
                 cx.sleep(STEP).await;
             }
             // The lossy poison base may finalize its first blocks near the end of that
@@ -260,6 +303,7 @@ impl Prefix<Mock> for HoldShards {
                 let check = cx.now() + Duration::from_millis(500);
                 while cx.now() < check {
                     echo.step_as::<Mock, Commit>(&cx, &honest);
+                    gossip_own_shards(&cx, b, &honest, &mut shards_read, &mut gossiped);
                     cx.sleep(STEP).await;
                 }
             }
@@ -268,6 +312,7 @@ impl Prefix<Mock> for HoldShards {
                 .iter()
                 .filter(|message| {
                     message.channel == MarshalChannel::Broadcast
+                        && message.from != Some(b)
                         && shard_of(&message.payload).is_some()
                 })
                 .count();
@@ -282,6 +327,7 @@ impl Prefix<Mock> for HoldShards {
             let mut after = None;
             while cx.now() < until {
                 echo.step_as::<Mock, Commit>(&cx, &honest);
+                gossip_own_shards(&cx, b, &honest, &mut shards_read, &mut gossiped);
                 after = cx.processed_height(r).await;
                 if matches!((after, stalled), (Some(Some(now)), Some(Some(then))) if now > then) {
                     break;

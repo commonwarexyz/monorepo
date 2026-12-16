@@ -29,7 +29,7 @@
 //! [`report`] keeps what the controller did in the last run on this thread, for
 //! tests.
 
-use crate::{clog, fault_log, progress::Watch};
+use crate::{clog, fault_log, progress::Watch, utils::set_link};
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_p2p::simulated::{Link, Oracle};
 use commonware_runtime::{Clock, Handle, Spawner, Supervisor as _, deterministic};
@@ -445,16 +445,9 @@ impl<P: Array> Links<P> {
                 self.participants[sender].clone(),
                 self.participants[receiver].clone(),
             );
-            // A link is replaced by removing it first; an aborted swap may
-            // have removed it already.
-            self.oracle
-                .remove_link(sender.clone(), receiver.clone())
+            set_link(&self.oracle, sender, receiver, link.clone())
                 .await
-                .ok();
-            self.oracle
-                .add_link(sender, receiver, link.clone())
-                .await
-                .expect("the pair has no link");
+                .expect("the link is set");
         }
     }
 
