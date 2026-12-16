@@ -1,8 +1,8 @@
-use crate::{
+use commonware_codec::{Copying, DecodeExt as _, FixedSize, Write as _};
+use commonware_cryptography_wots_c::{
     ChainSigner, ChainVerifier, ChainedSignature, Error as WotsError, Label, PublicKey, SEED_LEN,
     Variant, WotsCBlake3W256,
 };
-use commonware_codec::{Copying, DecodeExt as _, FixedSize, Write as _};
 use commonware_runtime::{BufMut, IoBuf, IoBufMut};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -136,7 +136,7 @@ impl<V: Variant> BroadcastReceiver<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{WotsCBlake3W16, WotsCSha256W16};
+    use commonware_cryptography_wots_c::{WotsCBlake3W16, WotsCSha256W16};
 
     #[test]
     fn zero_copy_fanout_to_many_receivers() {

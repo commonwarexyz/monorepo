@@ -1,9 +1,10 @@
 //! Authenticate an ordered stream with WOTS+C signatures.
 //!
 //! [WotsCStream] uses identity signatures to authenticate both peers in the handshake. Each
-//! direction then uses a fresh chain of [WOTS+C signatures](crate::ChainedSignature) to
-//! authenticate records in order and reject replays. The peers exchange no shared secret. Payloads
-//! travel in cleartext.
+//! direction uses a fresh chain of [WOTS+C signatures] to authenticate records in order and reject
+//! replays. The peers exchange no shared secret. Payloads travel in cleartext.
+//!
+//! [WOTS+C signatures]: commonware_cryptography_wots_c::ChainedSignature
 //!
 //! [BroadcastSender] signs one frame for all [BroadcastReceiver] peers. Each receiver needs an
 //! authenticated starting point and every frame in order. Start a fresh chain after a restart.
@@ -92,10 +93,17 @@
 //! transport error closes the affected half, as does dropping a pending send or receive. Later
 //! operations on that half return [`Error::StreamClosed`]. An empty `send_many` remains a no-op.
 
-mod broadcast;
-#[cfg(test)]
-mod conformance;
-mod protocol;
+#![doc(
+    html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",
+    html_favicon_url = "https://commonware.xyz/favicon.ico"
+)]
 
-pub use broadcast::{BroadcastError, BroadcastReceiver, BroadcastSender};
-pub use protocol::{Config, Error, Receiver, Sender, WotsCStream};
+commonware_macros::stability_scope!(ALPHA {
+    mod broadcast;
+    #[cfg(test)]
+    mod conformance;
+    mod protocol;
+
+    pub use broadcast::{BroadcastError, BroadcastReceiver, BroadcastSender};
+    pub use protocol::{Config, Error, Receiver, Sender, WotsCStream};
+});

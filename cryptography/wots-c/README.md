@@ -7,6 +7,8 @@ WOTS+C signs one message per key. Use a chain of keys for ordered records or reg
 Merkle roots for a fixed number of consensus votes. Each profile supports BLAKE3,
 SHA-256 and SHA3-256 through `commonware-simd`.
 
+For authenticated streams and broadcast, see [commonware-stream-wots-c](../../stream/wots-c/README.md).
+
 ## Parameter Sets
 
 | Parameter Set | Node bits | `n` | `w` | `l` | Target Sum `S` | Signature Size |

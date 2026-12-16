@@ -42,6 +42,7 @@ members = [
     "simd",
     "storage",
     "stream",
+    "stream/wots-c",
     "invariants",
     "utils",
     "examples/bridge",
@@ -179,6 +180,7 @@ commonware-runtime-macros = { version = "2026.11.0", path = "runtime/macros" }
 commonware-simd = { version = "2026.11.0", path = "simd", default-features = false }
 commonware-storage = { version = "2026.11.0", path = "storage", default-features = false }
 commonware-stream = { version = "2026.11.0", path = "stream" }
+commonware-stream-wots-c = { version = "2026.11.0", path = "stream/wots-c" }
 commonware-utils = { version = "2026.11.0", path = "utils", default-features = false }
 console-subscriber = "0.5.0"
 const-hex = { version = "1.19.1", default-features = false }
@@ -364,6 +366,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.commonware-cryptography-wots-c]
+opt-level = 3
+
+[profile.test.package.commonware-stream-wots-c]
 opt-level = 3
 
 [profile.test.package.ctutils]

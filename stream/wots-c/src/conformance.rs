@@ -1,6 +1,6 @@
 //! WOTS+C stream wire conformance test.
 
-use crate::stream::{Config, WotsCStream};
+use crate::{Config, WotsCStream};
 use commonware_conformance::{Conformance, conformance_tests};
 use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
 use commonware_math::algebra::Random as _;

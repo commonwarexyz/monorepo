@@ -1,7 +1,3 @@
-use crate::{
-    ChainSigner, ChainVerifier, ChainedSignature, Error as WotsError, HashFamily, LABEL_LEN, Label,
-    PublicKey, SEED_LEN, Variant, WotsCBlake3W256Balanced,
-};
 use commonware_codec::{
     Buf as CodecBuf, Copying, DecodeExt as _, Encode as _, EncodeSize, Error as CodecError,
     FixedSize, Read, ReadExt, Write,
@@ -10,8 +6,12 @@ use commonware_codec::{
 use commonware_cryptography::{
     PublicKey as IdentityPublicKey, Signer as IdentitySigner, handshake, transcript::Transcript,
 };
+use commonware_cryptography_wots_c::{
+    ChainSigner, ChainVerifier, ChainedSignature, Error as WotsError, HashFamily, LABEL_LEN, Label,
+    PublicKey, SEED_LEN, Variant, WotsCBlake3W256Balanced,
+};
 use commonware_runtime::{
-    Buf as _, BufMut, Clock, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Sink, Stream,
+    Buf, BufMut, Clock, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Sink, Stream,
 };
 use commonware_stream::{
     Admission, Receiver as StreamReceiver, Sender as StreamSender, Upgrader,
@@ -197,7 +197,7 @@ impl<V: Variant> Offer<V> {
     }
 
     /// The handshake commits the timestamp separately. The remaining bytes form one packet.
-    fn payload(&self) -> impl bytes::Buf + '_ {
+    fn payload(&self) -> impl Buf + '_ {
         Cursor::new(self.max_message_size.to_be_bytes())
             .chain(self.label.as_slice())
             .chain(self.initial_pk.as_ref())
@@ -329,7 +329,7 @@ pub struct WotsCStream<S, V = WotsCBlake3W256Balanced> {
 
 impl<S, V> WotsCStream<S, V> {
     /// Creates an upgrader with the given identity and configuration. Read [Sharing an identity
-    /// key](crate::stream#sharing-an-identity-key) before signing application messages with this
+    /// key](crate#sharing-an-identity-key) before signing application messages with this
     /// identity.
     pub const fn new(signer: S, config: Config) -> Self {
         Self {
@@ -844,9 +844,9 @@ impl<I: Stream, V: Variant> StreamReceiver for Receiver<I, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{WotsCBlake3W16, WotsCBlake3W256, WotsCSha256W16};
     use commonware_cryptography::ed25519;
     use commonware_cryptography_slh_dsa::{PrivateKey as SlhKey, SlhDsaBlake3_128s};
+    use commonware_cryptography_wots_c::{WotsCBlake3W16, WotsCBlake3W256, WotsCSha256W16};
     use commonware_math::algebra::Random;
     use commonware_runtime::{
         IoBuf, Runner as _, Spawner as _, Supervisor as _, deterministic, mocks,
