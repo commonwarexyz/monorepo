@@ -953,6 +953,12 @@ pub(crate) struct HashSingleChunkBlocksRootOp<'a> {
     pub blocks: &'a [[u8; 64]],
 }
 
+/// Returns `count` (at least 1) through an optimization barrier to keep short round loops rolled.
+#[inline(always)]
+fn keep_rolled(count: usize) -> usize {
+    core::hint::black_box(count).max(1)
+}
+
 impl<S: Simd> Operation<S> for HashSingleChunkBlocksRootOp<'_> {
     type Output = [u8; 32];
 
@@ -963,9 +969,9 @@ impl<S: Simd> Operation<S> for HashSingleChunkBlocksRootOp<'_> {
         let mut cv1 = simd.u32x4_load(&IV[4..8]);
         let last = self.blocks.len() - 1;
 
-        // Keep the loop body small by sharing it across the first six rounds. The last round can
-        // skip the message permutation.
-        let six = core::hint::black_box(6usize).max(1);
+        // Keep the loop body rolled across the first six rounds; the seventh skips message
+        // permutation.
+        let six = keep_rolled(6);
         for (idx, blk) in self.blocks.iter().enumerate() {
             let bf = if idx == 0 { CHUNK_START } else { 0 }
                 | if idx == last { CHUNK_END | ROOT } else { 0 };
