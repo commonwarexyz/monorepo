@@ -12,7 +12,7 @@ use crate::{
     simplex::{scheme::Scheme, types::Finalization},
     types::{Height, OutputIndex},
 };
-use commonware_utils::Acknowledgement;
+use commonware_utils::{Acknowledgement, channel::oneshot};
 use std::{convert::Infallible, num::NonZeroUsize};
 
 /// Simplex orders blocks as they finalize, so it never reports [`Reported::Final`].
@@ -83,11 +83,21 @@ where
             .map(|previous| (OutputIndex::new(previous.get()), finalization)))
     }
 
-    /// Marshal fetches the block the floor finalizes, which states the floor's height.
-    async fn install(&self, floor: Self::Floor) -> Result<Option<OutputIndex>, Infallible> {
-        // Marshal redelivers the floor's block.
+    async fn resume_index(&self) -> Result<Option<OutputIndex>, Infallible> {
         Ok(self
-            .install_floor(floor)
+            .get_processed()
+            .await
+            .map(|processed| OutputIndex::new(processed.height().get())))
+    }
+
+    async fn install(
+        &self,
+        floor: Self::Floor,
+        at_most: OutputIndex,
+        commit: oneshot::Sender<()>,
+    ) -> Result<Option<OutputIndex>, Infallible> {
+        Ok(self
+            .request_floor(floor, Some((Height::new(at_most.get()), commit)))
             .await
             .and_then(|height| height.previous())
             .map(|previous| OutputIndex::new(previous.get())))

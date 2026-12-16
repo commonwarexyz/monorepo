@@ -4,7 +4,7 @@
 //! its body are durable, and the acknowledgement window has room. Acknowledgements drain in
 //! order; each drained group is written to the progress record, one write at a time.
 
-use super::{Error, Event, Ledger, Probe, failed, order::Slot};
+use super::{Error, Event, Ledger, Probe, Want, failed, order::Slot};
 use crate::{
     Reporter,
     multimmit::{
@@ -279,15 +279,18 @@ where
 
     /// Wants the exact block `block` and its ancestors down to `low`.
     pub(super) fn want(&mut self, block: BlockRef<H::Digest>, low: Height) {
-        self.probe(block, low, false);
+        self.probe(block, low, Want::Order);
     }
 
-    fn probe(&mut self, block: BlockRef<H::Digest>, low: Height, speculative: bool) {
+    /// Looks for `block` in the broadcast buffer, then fetches it and its ancestors down to
+    /// `low` from peers.
+    pub(super) fn probe(&mut self, block: BlockRef<H::Digest>, low: Height, want: Want) {
+        let speculative = want == Want::Hint;
         if self.blocks.known(block) || self.buffering.contains(&block) {
             return;
         }
         if self.asked.requests_head(&block) {
-            // A caller's single-block request now also serves the order.
+            // The order or floor now depends on this caller's request.
             if !speculative {
                 self.public_fetches.remove(&Key::Blocks {
                     head: block,
@@ -296,19 +299,28 @@ where
             }
             return;
         }
-        // A public fetch can borrow even the last block's credit while the order is idle.
-        // Reclaim it for progress, leaving the caller parked for the next free slot.
         let bytes = self.limits.max_block_bytes.get() as u64;
         if speculative && !self.admits(bytes.saturating_mul(2)) {
             return;
         }
         if !self.admits(bytes) {
-            let Some(key) = self
+            // Reclaim borrowed credit first. A verified floor can also displace an order
+            // or hint request outside the boundary. The order retries on its next turn.
+            let wanted = |head| {
+                self.install
+                    .as_ref()
+                    .is_some_and(|install| install.wants(head))
+            };
+            let public = self
                 .public_fetches
                 .iter()
-                .find(|key| matches!(key, Key::Blocks { .. }))
                 .copied()
-            else {
+                .find(|key| matches!(key, Key::Blocks { head, .. } if !wanted(*head)));
+            let key = match (public, want) {
+                (None, Want::Floor) => self.asked.outside_boundary(wanted),
+                _ => public,
+            };
+            let Some(key) = key else {
                 return;
             };
             self.cancel_request(key);
@@ -322,7 +334,7 @@ where
             move |found| {
                 Event::Buffered(
                     block,
-                    Some(Probe { low, speculative }),
+                    Some(Probe { low, want }),
                     found.map(|digested| digested.inner_shared()),
                 )
             },
@@ -331,7 +343,8 @@ where
 
     /// Fetches `head` and its ancestors down to `low` from peers.
     pub(super) fn fetch_range(&mut self, head: BlockRef<H::Digest>, probe: Probe) {
-        let Probe { low, speculative } = probe;
+        let Probe { low, want } = probe;
+        let speculative = want == Want::Hint;
         // The buffer probe already reserved one block. Extend the request only into free
         // space. Each missing ancestor is requested again until the path is complete.
         let available =
@@ -429,7 +442,7 @@ where
                 }
             }
             match missing {
-                Some(block) => self.probe(block, low, true),
+                Some(block) => self.probe(block, low, Want::Hint),
                 None => self.hints[chain] = None,
             }
         }

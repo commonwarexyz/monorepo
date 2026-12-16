@@ -31,9 +31,14 @@ pub trait Source: Clone + Send + Sync + 'static {
     /// Returns the checkpoint height of the newest certified checkpoint, if any, without waiting.
     fn latest(&self) -> Option<Height>;
 
-    /// Returns the newest checkpoint to serve, if any.
+    /// Returns a floor at or below the bound even when no checkpoint is available.
+    fn floor_at(&self, at_most: OutputIndex) -> impl Future<Output = Option<Self::Floor>> + Send;
+
+    /// Returns the newest checkpoint, with a floor at or below both its block and
+    /// `at_most` when supplied. The bound applies only to the floor.
     fn newest(
         &self,
+        at_most: Option<OutputIndex>,
     ) -> impl Future<Output = Option<Checkpoint<Self::Scheme, Self::Block, Self::Floor>>> + Send;
 }
 
@@ -89,15 +94,21 @@ where
             .map(|certificate| certificate.item.height)
     }
 
-    async fn newest(&self) -> Option<Checkpoint<S, B, M::Floor>> {
-        let (certificate, block) = self.checkpoints.latest_retained()?;
-        let floor = self
-            .marshal
-            .floor_at(OutputIndex::new(block.height().get()))
+    async fn floor_at(&self, at_most: OutputIndex) -> Option<M::Floor> {
+        self.marshal
+            .floor_at(at_most)
             .await
             .ok()
             .flatten()
-            .map(|(_, floor)| floor);
+            .map(|(_, floor)| floor)
+    }
+
+    async fn newest(&self, at_most: Option<OutputIndex>) -> Option<Checkpoint<S, B, M::Floor>> {
+        let (certificate, block) = self.checkpoints.latest_retained()?;
+        let index = OutputIndex::new(block.height().get());
+        let floor = self
+            .floor_at(at_most.map_or(index, |bound| bound.min(index)))
+            .await;
         Some(Checkpoint {
             certificate,
             block,

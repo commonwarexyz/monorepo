@@ -33,9 +33,8 @@ where
     pub certificate: Certificate<S, B::Digest>,
     /// The executed block the certificate names.
     pub block: Digested<B>,
-    /// The floors the replies carried, newest round first.
+    /// Candidate floors, newest round first. Bounded samples include late replies.
     ///
-    /// Each came from a different validator and is unverified: marshal verifies a floor when it
-    /// installs it.
+    /// Each comes from a different validator. Marshal verifies each floor before installation.
     pub floors: Vec<F>,
 }

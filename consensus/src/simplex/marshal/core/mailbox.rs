@@ -449,6 +449,7 @@ impl<S: Scheme, V: Variant> Message<S, V> {
             Self::GetAnchor { response, .. } => response.is_closed(),
             Self::SubscribeByDigest { response, .. }
             | Self::SubscribeByCommitment { response, .. } => response.is_closed(),
+            Self::SetFloor { installed, .. } => installed.as_ref().is_some_and(Installed::canceled),
             Self::HintNotarized { .. } => false,
             Self::HintFinalized { .. }
             | Self::Forward { .. }
@@ -456,7 +457,6 @@ impl<S: Scheme, V: Variant> Message<S, V> {
             | Self::Prepared { .. }
             | Self::Verified { .. }
             | Self::Certified { .. }
-            | Self::SetFloor { .. }
             | Self::Prune { .. }
             | Self::Notarization { .. }
             | Self::Finalization { .. }
@@ -518,11 +518,9 @@ impl<S: Scheme, V: Variant> Pending<S, V> {
         installed: Option<Installed>,
     ) {
         let round = finalization.round();
-        if self
-            .floor
-            .as_ref()
-            .is_some_and(|(_, floor, _)| floor.round() >= round)
-        {
+        if self.floor.as_ref().is_some_and(|(_, floor, current)| {
+            !Installed::replace(current.as_ref(), floor.round(), installed.as_ref(), round)
+        }) {
             return;
         }
 
@@ -1127,11 +1125,19 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
         &self,
         finalization: Finalization<S, V::Commitment>,
     ) -> Option<Height> {
-        let (installed, receiver) = oneshot::channel();
+        self.request_floor(finalization, None).await
+    }
+
+    pub(in crate::simplex::marshal) async fn request_floor(
+        &self,
+        finalization: Finalization<S, V::Commitment>,
+        guard: Option<(Height, oneshot::Sender<()>)>,
+    ) -> Option<Height> {
+        let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::SetFloor {
             span: info_span!("marshal.mailbox.install_floor", round = %finalization.round()),
             finalization,
-            installed: Some(installed),
+            installed: Some(Installed { response, guard }),
         });
         receiver.await.ok()
     }

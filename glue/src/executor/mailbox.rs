@@ -13,7 +13,15 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digested, Digestible};
 use commonware_utils::{Acknowledgement as _, channel::oneshot};
-use std::{collections::VecDeque, future::Future, num::NonZeroUsize};
+use std::{
+    collections::VecDeque,
+    future::Future,
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 /// Checks verified evidence before archiving a new block and returns its digest afterward.
 pub(super) struct Subscriber<B: Digestible> {
@@ -40,13 +48,18 @@ where
 }
 
 /// An input that is final but not yet delivered in the finalized stream.
-pub(super) struct Final<I: Block>(pub(super) Digested<I>);
+pub(super) struct Final<I: Block> {
+    pub input: Digested<I>,
+    /// Index of the last ordered delivery when marshal sent this hint.
+    pub after: u64,
+}
 
-/// Keeps every report, in order.
+/// Keep only the newest overflow hint when the ready queue fills.
 impl<I: Block> Policy for Final<I> {
     type Overflow = VecDeque<Self>;
 
     fn handle(overflow: &mut Self::Overflow, input: Self) {
+        overflow.clear();
         overflow.push_back(input);
     }
 }
@@ -65,6 +78,17 @@ pub(super) type Recover<B> = Box<dyn FnMut(&Digested<B>, Bytes) + Send>;
 pub(super) struct Restore<B: Digestible> {
     pub response: oneshot::Sender<()>,
     pub recover: Recover<B>,
+}
+
+/// The input index through which the executor can safely accept a marshal floor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum JoinProgress {
+    /// No checkpoint has been persisted.
+    Waiting,
+    /// The application must reach at least this index.
+    Syncing(OutputIndex),
+    /// The consumer has applied through this index.
+    Based(OutputIndex),
 }
 
 /// A request to the executor.
@@ -98,16 +122,10 @@ pub(super) enum Message<B: Digestible> {
         proof: Option<Bytes>,
         response: oneshot::Sender<bool>,
     },
-    /// Answers whether the chain has neither a base nor a state sync target.
-    AwaitsFloor { response: oneshot::Sender<bool> },
-    /// Answers whether marshal delivered an input after `index` while the chain had no base, or
-    /// whether the chain has a base.
-    ResumedAfter {
-        index: OutputIndex,
-        response: oneshot::Sender<bool>,
+    /// Returns the highest index a floor can cover without skipping a required input.
+    JoinProgress {
+        response: oneshot::Sender<JoinProgress>,
     },
-    /// Answers whether the chain has a base.
-    HasBase { response: oneshot::Sender<bool> },
 }
 
 /// Keeps every request in order, and drops reads whose caller left.
@@ -133,6 +151,7 @@ impl<B: Digestible> Policy for Message<B> {
 pub struct Inbox<U: Delivery> {
     sender: Sender<Input<U::Block, U::Acknowledgement>>,
     finals: Sender<Final<U::Block>>,
+    last_index: Arc<AtomicU64>,
 }
 
 impl<U: Delivery> Clone for Inbox<U> {
@@ -140,16 +159,21 @@ impl<U: Delivery> Clone for Inbox<U> {
         Self {
             sender: self.sender.clone(),
             finals: self.finals.clone(),
+            last_index: self.last_index.clone(),
         }
     }
 }
 
 impl<U: Delivery> Inbox<U> {
-    pub(super) const fn new(
+    pub(super) fn new(
         sender: Sender<Input<U::Block, U::Acknowledgement>>,
         finals: Sender<Final<U::Block>>,
     ) -> Self {
-        Self { sender, finals }
+        Self {
+            sender,
+            finals,
+            last_index: Arc::default(),
+        }
     }
 }
 
@@ -158,13 +182,19 @@ impl<U: Delivery> Reporter for Inbox<U> {
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         match activity.reported() {
-            Reported::Finalized(input) => self.sender.enqueue(Input(input)),
+            Reported::Finalized(input) => {
+                self.last_index.store(input.index.get(), Ordering::Relaxed);
+                self.sender.enqueue(Input(input))
+            }
             // The executor executes every input on its own, so boundaries carry nothing for it.
             Reported::Boundary(boundary) => {
                 boundary.acknowledgement.acknowledge();
                 Feedback::Ok
             }
-            Reported::Final(input) => self.finals.enqueue(Final(input)),
+            Reported::Final(input) => self.finals.enqueue(Final {
+                input,
+                after: self.last_index.load(Ordering::Relaxed),
+            }),
             Reported::Advisory => Feedback::Ok,
         }
     }
@@ -276,30 +306,11 @@ impl<B: Block> Mailbox<B> {
         receiver.await.unwrap_or(false)
     }
 
-    /// Returns whether the chain has neither a base nor a state sync target, the only time
-    /// marshal's floor may be installed.
-    pub async fn awaits_floor(&self) -> bool {
+    /// Returns the safe floor bound, or `None` if the executor stopped.
+    pub(super) async fn join_progress(&self) -> Option<JoinProgress> {
         let (response, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::AwaitsFloor { response });
-        receiver.await.unwrap_or(false)
-    }
-
-    /// Returns whether marshal delivered an input after `index` while the chain had no base,
-    /// which shows it resumed the stream from a floor that resumes after `index`. Returns `true`
-    /// once the chain has a base, and `false` once the executor stopped.
-    pub async fn resumed_after(&self, index: OutputIndex) -> bool {
-        let (response, receiver) = oneshot::channel();
-        let _ = self
-            .sender
-            .enqueue(Message::ResumedAfter { index, response });
-        receiver.await.unwrap_or(false)
-    }
-
-    /// Returns whether the chain has a base, or `false` once the executor stopped.
-    pub async fn has_base(&self) -> bool {
-        let (response, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::HasBase { response });
-        receiver.await.unwrap_or(false)
+        let _ = self.sender.enqueue(Message::JoinProgress { response });
+        receiver.await.ok()
     }
 }
 

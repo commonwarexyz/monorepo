@@ -2539,6 +2539,12 @@ mod tests {
     }
 
     #[test_traced("WARN")]
+    fn test_standard_bounded_floor_recovery() {
+        harness::bounded_floor_recovery::<InlineHarness>();
+        harness::bounded_floor_recovery::<DeferredHarness>();
+    }
+
+    #[test_traced("WARN")]
     fn test_standard_finalization_floors_survive_pruning() {
         harness::finalization_floors_survive_pruning::<InlineHarness>();
         harness::finalization_floors_survive_pruning::<DeferredHarness>();
@@ -6660,6 +6666,7 @@ mod tests {
         blocks: Arc<Mutex<Vec<B>>>,
         last_handed: Arc<Mutex<Option<Weak<B>>>>,
         evict_on_next_hit: Arc<Mutex<bool>>,
+        cancel_on_next_hit: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
         digest_subscriptions: Arc<Mutex<Vec<oneshot::Sender<Digested<B>>>>>,
         commitment_subscriptions: Arc<Mutex<Vec<oneshot::Sender<Digested<B>>>>>,
         sends: Arc<Mutex<Vec<BufferSend>>>,
@@ -6685,6 +6692,7 @@ mod tests {
         fn find(&self, digest: D) -> Option<Digested<B>> {
             let mut blocks = self.blocks.lock();
             let index = blocks.iter().position(|block| block.digest() == digest)?;
+            drop(self.cancel_on_next_hit.lock().take());
             let block = if std::mem::take(&mut *self.evict_on_next_hit.lock()) {
                 blocks.remove(index)
             } else {
@@ -8278,6 +8286,90 @@ mod tests {
         });
     }
 
+    #[test_traced("WARN")]
+    fn test_standard_cancel_checkpoint_during_fetch_and_local_lookup() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|mut context| async move {
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let buffer = RecordingBuffer::default();
+            let (mailbox, _, resolver, _actor_handle) = start_standard_actor(
+                context.child("validator"),
+                "cancel-checkpoint",
+                ConstantProvider::new(schemes[0].clone()),
+                Application::<B>::manual_ack(),
+                Some(buffer.clone()),
+                Start::Genesis(StandardHarness::genesis_block(NUM_VALIDATORS as u16)),
+            )
+            .await;
+            let block = make_raw_block(Sha256::hash(&[b"parent"]), Height::new(2), 200);
+            let round = Round::new(Epoch::zero(), View::new(2));
+            let floor = StandardHarness::make_finalization(
+                Proposal::new(round, View::new(1), block.digest()),
+                &schemes,
+                QUORUM,
+            );
+
+            // Keep an independent fetch for the same commitment and one for a different key.
+            mailbox.hint_notarized(round, block.digest());
+            let subscription = mailbox.subscribe_by_commitment(
+                block.digest(),
+                CommitmentFallback::FetchByCommitment {
+                    height: Height::new(2),
+                    round: None,
+                },
+            );
+            assert_eq!(mailbox.get_processed().await, None);
+            drop(subscription);
+            let independent = resolver.active_fetches();
+            assert_eq!(independent.len(), 2);
+
+            let (commit, committed) = oneshot::channel();
+            let mut install =
+                Box::pin(mailbox.request_floor(floor.clone(), Some((Height::new(1), commit))));
+            assert!(futures::poll!(&mut install).is_pending());
+            assert_eq!(mailbox.get_processed().await, None);
+            let checkpoint =
+                handler::Request::untrusted(block.digest(), Height::new(2), Some(round))
+                    .into_inner();
+            assert!(resolver.active_fetches().contains(&checkpoint));
+            drop(committed);
+            assert_eq!(install.await, None);
+            let remaining = resolver.active_fetches();
+            assert_eq!(remaining.len(), independent.len());
+            assert!(independent.iter().all(|fetch| remaining.contains(fetch)));
+
+            // Retry with a live subscriber. Cancellation must now keep the anchor fetch.
+            let subscription =
+                mailbox.subscribe_by_commitment(block.digest(), CommitmentFallback::Wait);
+            let (commit, committed) = oneshot::channel();
+            let mut retry =
+                Box::pin(mailbox.request_floor(floor.clone(), Some((Height::new(1), commit))));
+            assert!(futures::poll!(&mut retry).is_pending());
+            assert_eq!(mailbox.get_processed().await, None);
+            assert!(resolver.active_fetches().contains(&checkpoint));
+            drop(committed);
+            assert_eq!(retry.await, None);
+            assert!(resolver.active_fetches().contains(&checkpoint));
+
+            // Cancel after the actor accepts the request but before it commits the local anchor.
+            let digest = block.digest();
+            buffer.insert(block);
+            let (commit, committed) = oneshot::channel();
+            *buffer.cancel_on_next_hit.lock() = Some(committed);
+            assert_eq!(
+                mailbox
+                    .request_floor(floor, Some((Height::new(1), commit)))
+                    .await,
+                None
+            );
+            assert!(buffer.cancel_on_next_hit.lock().is_none());
+            assert_eq!(subscription.await.unwrap().digest(), digest);
+            assert_eq!(mailbox.get_processed().await, None);
+            assert!(mailbox.get_finalization(Height::new(2)).await.is_none());
+        });
+    }
+
     /// A pending floor releases its buffer waiter when a newer floor replaces it,
     /// whether or not the newer anchor is local, and when its anchor installs
     /// through another path.
@@ -8810,6 +8902,18 @@ mod tests {
                 &schemes,
                 QUORUM,
             );
+            // A newer round cannot authorize a checkpoint at the processed height.
+            let (commit, committed) = oneshot::channel();
+            assert_eq!(
+                mailbox
+                    .request_floor(
+                        same_height_finalization.clone(),
+                        Some((Height::new(1), commit))
+                    )
+                    .await,
+                None
+            );
+            assert!(committed.await.is_err());
             mailbox.set_floor(same_height_finalization);
             assert!(mailbox.get_block(Height::new(1)).await.is_some());
 

@@ -2,7 +2,7 @@
 
 use super::Sampled;
 use commonware_actor::mailbox::{Policy, Sender};
-use commonware_consensus::{Block, aggregation::scheme::Scheme};
+use commonware_consensus::{Block, aggregation::scheme::Scheme, types::OutputIndex};
 use commonware_utils::channel::oneshot;
 use std::collections::VecDeque;
 
@@ -12,8 +12,14 @@ where
     S: Scheme<B::Digest>,
     B: Block,
 {
+    /// Requests only floors for an installed base.
+    Floors {
+        at_most: OutputIndex,
+        response: oneshot::Sender<Vec<F>>,
+    },
     /// Samples the validators' newest checkpoints.
     Sample {
+        at_most: Option<OutputIndex>,
         response: oneshot::Sender<Sampled<S, B, F>>,
     },
 }
@@ -28,8 +34,11 @@ where
     type Overflow = VecDeque<Self>;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) {
-        let Self::Sample { response } = &message;
-        if !response.is_closed() {
+        let closed = match &message {
+            Self::Sample { response, .. } => response.is_closed(),
+            Self::Floors { response, .. } => response.is_closed(),
+        };
+        if !closed {
             overflow.push_back(message);
         }
     }
@@ -68,15 +77,28 @@ where
         Self { sender }
     }
 
-    /// Samples the validators' newest checkpoints and returns the newest one, with every floor
-    /// the replies carried, or `None` if the probe stopped first.
+    /// Returns the newest checkpoint in the sample and candidate floors, or `None`
+    /// if the probe stopped first.
     ///
     /// A call joins the sample in progress, or starts one that asks every validator, and counts
     /// the replies that arrive while it waits. Replies carry no request identifier, so a late reply
     /// to an earlier request may count too.
     pub async fn sample(&self) -> Option<Sampled<S, B, F>> {
+        self.sample_at(None).await
+    }
+
+    /// Returns available floors, waiting for one reply if none have arrived yet.
+    pub(super) async fn floors(&self, at_most: OutputIndex) -> Option<Vec<F>> {
         let (response, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::Sample { response });
+        let _ = self.sender.enqueue(Message::Floors { at_most, response });
+        receiver.await.ok()
+    }
+
+    /// Ask for the newest checkpoint with a floor through at most the given input index.
+    /// Marshal checks the actual index before installing any returned floor.
+    pub(super) async fn sample_at(&self, at_most: Option<OutputIndex>) -> Option<Sampled<S, B, F>> {
+        let (response, receiver) = oneshot::channel();
+        let _ = self.sender.enqueue(Message::Sample { at_most, response });
         receiver.await.ok()
     }
 }

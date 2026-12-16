@@ -1,6 +1,6 @@
 //! Executor tests.
 
-use super::*;
+use super::{mailbox::JoinProgress, *};
 use bytes::BufMut;
 use commonware_actor::{Feedback, mailbox::new as channel};
 use commonware_codec::{
@@ -31,7 +31,7 @@ use commonware_storage::translator::TwoCap;
 use commonware_utils::{
     Acknowledgement as _, NZDuration, NZU16, NZU64, NZUsize,
     acknowledgement::{Exact, ExactWaiter},
-    channel::ring,
+    channel::{oneshot, ring},
     non_empty, probability,
     sync::Mutex,
 };
@@ -193,6 +193,8 @@ struct Adder {
     clones: Clones,
     /// How many clones of the adder existed when each execution started.
     clones_at_execution: Arc<Mutex<Vec<usize>>>,
+    /// Update signals held until the test records them.
+    recordings: Arc<Mutex<Vec<oneshot::Sender<()>>>>,
     /// Which block a state sync reaches.
     reach: Reach,
 }
@@ -248,6 +250,10 @@ enum Reach {
     /// The target it started from, at once.
     #[default]
     Target,
+    /// Receive updates without recording or reaching them.
+    Ignore,
+    /// Let the test record updates in any order.
+    Manual,
     /// The first newer target.
     Update,
     /// The target it started from, once a newer one arrives.
@@ -295,6 +301,8 @@ impl Execute<deterministic::Context> for Adder {
                 return future::pending().await;
             };
             match self.reach {
+                Reach::Ignore => {}
+                Reach::Manual => self.recordings.lock().push(recorded),
                 Reach::Update => return block,
                 Reach::Target | Reach::Stale => return target,
                 Reach::Record(height) => {
@@ -499,6 +507,14 @@ impl Parts {
         &self,
         context: &deterministic::Context,
     ) -> (Handle<Result<(), Halt>>, TestInbox, TestMailbox) {
+        self.start_with_mailbox(context, NZUsize!(16)).await
+    }
+
+    async fn start_with_mailbox(
+        &self,
+        context: &deterministic::Context,
+        mailbox_size: NonZeroUsize,
+    ) -> (Handle<Result<(), Halt>>, TestInbox, TestMailbox) {
         let config = Config {
             execute: self.adder.clone(),
             consumer: self.consumer.clone(),
@@ -518,7 +534,7 @@ impl Parts {
                 replay_buffer: NZUsize!(1024),
                 codec_config: (),
             },
-            mailbox_size: NZUsize!(16),
+            mailbox_size,
             strategy: Sequential,
         };
         let (executor, inbox, mailbox) =
@@ -1126,6 +1142,22 @@ fn overflow_preserves_input_order_and_skips_abandoned_reads() {
         }
         assert!(pending.try_recv().is_err());
 
+        let (finals, mut hints) = channel(context.child("finals"), NZUsize!(1));
+        for index in 1..=3 {
+            let (finalized, _) = input(index, index);
+            assert!(
+                finals
+                    .enqueue(mailbox::Final {
+                        input: finalized.block,
+                        after: index,
+                    })
+                    .accepted()
+            );
+        }
+        assert_eq!(hints.try_recv().unwrap().after, 1);
+        assert_eq!(hints.try_recv().unwrap().after, 3);
+        assert!(hints.try_recv().is_err());
+
         let (requests, mut queued) = channel(context.child("requests"), NZUsize!(1));
         let chain = TestMailbox::new(requests.clone(), NZUsize!(1), Epoch::zero());
         chain.prune(OutputIndex::new(1)).await.unwrap();
@@ -1303,10 +1335,9 @@ fn checkpoint_start_executes_after_the_synced_block() {
         assert!(mailbox.block_at(Height::zero()).await.is_none());
 
         // Inputs at or below the synced block are acknowledged without executing them.
-        assert!(mailbox.awaits_floor().await);
+        assert_eq!(mailbox.join_progress().await, Some(JoinProgress::Waiting));
         let base = certified(3, 2, 100);
         mailbox.sync_to(base.clone()).await;
-        assert!(!mailbox.awaits_floor().await);
         until_acknowledged(&context, &mut waiters[1]).await;
         assert!(acknowledged(&mut waiters[0]));
 
@@ -1331,25 +1362,73 @@ fn checkpoint_start_executes_after_the_synced_block() {
 }
 
 #[test]
-fn checkpoint_start_reports_whether_marshal_resumed_after_its_floor() {
-    deterministic::Runner::default().start(|context| async move {
-        let parts = Parts {
+fn join_progress_tracks_the_recorded_target_until_restart() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+        let mut parts = Parts {
+            adder: Adder {
+                reach: Reach::Ignore,
+                ..Adder::default()
+            },
             checkpoint: true,
             ..Parts::default()
         };
-        let (_executor, mut inbox, mailbox) = parts.start(&context).await;
-        assert!(!mailbox.resumed_after(OutputIndex::new(1)).await);
+        let (executor, mut inbox, mailbox) = parts.start(&context).await;
+        let genesis = Digested::<Total>::compute(parts.adder.genesis().await, &Sequential).await;
+        let first = certificate(&schemes, 0, genesis.digest());
+        assert!(
+            mailbox
+                .sync_to_with_proof(genesis.clone(), first.encode())
+                .await
+        );
+        let mut inputs = report(&mut inbox, &[(0, 9), (1, 1)]);
+        until_acknowledged(&context, &mut inputs[0]).await;
 
-        let _first = report(&mut inbox, &[(2, 1)]);
-        context.sleep(Duration::from_millis(10)).await;
-        assert!(mailbox.resumed_after(OutputIndex::new(1)).await);
-        assert!(!mailbox.resumed_after(OutputIndex::new(2)).await);
+        // The application can still return genesis after the executor persists block 15.
+        let mut target = genesis;
+        for _ in 1..=15 {
+            target = child(&target, 1);
+        }
+        let private = certificate(&schemes, 15, target.digest());
+        assert!(
+            mailbox
+                .sync_to_with_proof(target.clone(), private.encode())
+                .await
+        );
+        assert_eq!(
+            mailbox.join_progress().await,
+            Some(JoinProgress::Syncing(OutputIndex::zero()))
+        );
+        assert!(!acknowledged(&mut inputs[1]));
+        executor.abort();
+        let _ = executor.await;
+        assert_eq!(mailbox.join_progress().await, None);
 
-        // A newer floor supersedes the inputs delivered after the old one.
-        let _second = report(&mut inbox, &[(5, 4)]);
-        context.sleep(Duration::from_millis(10)).await;
-        assert!(!mailbox.resumed_after(OutputIndex::new(5)).await);
-        assert!(mailbox.resumed_after(OutputIndex::new(4)).await);
+        // A restart begins at the newest persisted target without another peer reply.
+        parts.adder.reach = Reach::Target;
+        let restarted_context = context.child("restarted");
+        let (_executor, mut inbox, mailbox) = parts.start(&restarted_context).await;
+        let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(1));
+        checkpoints
+            .restore(&mut context, &schemes[0], &Sequential)
+            .await
+            .unwrap();
+        let (proof, block) = checkpoints.latest_retained().unwrap();
+        assert_eq!(proof.encode(), private.encode());
+        assert_eq!(block.digest(), target.digest());
+
+        let mut next = report(&mut inbox, &[(16, 3)]);
+        until(&context, || parts.consumer.heights() == vec![16]).await;
+        assert_eq!(
+            mailbox.join_progress().await,
+            Some(JoinProgress::Based(OutputIndex::new(15)))
+        );
+        parts.consumer.apply(16);
+        until_acknowledged(&context, &mut next[0]).await;
+        assert_eq!(
+            mailbox.join_progress().await,
+            Some(JoinProgress::Based(OutputIndex::new(16)))
+        );
     });
 }
 
@@ -1370,11 +1449,13 @@ fn sync_follows_newer_targets_and_resumes_after_a_crash() {
         executor.abort();
         let _ = executor.await;
 
-        // The persisted target restarts the sync, which keeps marshal's floor, and only newer
-        // targets reach it.
+        // The persisted target restarts the sync, and only newer targets reach it.
         let restarted_context = context.child("restarted");
         let (_executor, mut inbox, mailbox) = parts.start(&restarted_context).await;
-        assert!(!mailbox.awaits_floor().await);
+        assert_eq!(
+            mailbox.join_progress().await,
+            Some(JoinProgress::Syncing(OutputIndex::new(3)))
+        );
         until(&context, || *parts.adder.synced.lock() == vec![3, 3]).await;
         assert!(mailbox.sync_to(certified(2, 1, 50)).await);
         assert!(mailbox.sync_to(certified(3, 2, 100)).await);
@@ -1415,6 +1496,44 @@ fn a_base_that_executed_another_input_halts() {
 }
 
 #[test]
+fn a_recorded_update_releases_inputs_while_an_earlier_signal_is_pending() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let parts = Parts {
+            adder: Adder {
+                reach: Reach::Manual,
+                ..Adder::default()
+            },
+            checkpoint: true,
+            ..Parts::default()
+        };
+        let (_executor, mut inbox, mailbox) = parts.start(&context).await;
+        let base = certified(3, 2, 100);
+        mailbox.sync_to(base.clone()).await;
+        let mut waiters = report(&mut inbox, &[(4, 1), (5, 1), (6, 1), (7, 1), (8, 1)]);
+        let first = child(&child(&base, 1), 1);
+        mailbox.sync_to(first.clone()).await;
+        let signals = &parts.adder.recordings;
+        until(&context, || signals.lock().len() == 1).await;
+        mailbox.sync_to(child(&child(&first, 1), 1)).await;
+        until(&context, || signals.lock().len() == 2).await;
+        assert!(!acknowledged(&mut waiters[0]));
+
+        // Keep the signal for block 5 open while the application records block 7.
+        signals.lock().pop().unwrap().send(()).unwrap();
+        until_acknowledged(&context, &mut waiters[3]).await;
+        assert!(waiters[..3].iter_mut().all(acknowledged));
+        assert!(!acknowledged(&mut waiters[4]));
+        let progress = Some(JoinProgress::Syncing(OutputIndex::new(7)));
+        assert_eq!(mailbox.join_progress().await, progress);
+
+        signals.lock().pop().unwrap().send(()).unwrap();
+        context.sleep(Duration::from_millis(1)).await;
+        assert_eq!(mailbox.join_progress().await, progress);
+        assert!(!acknowledged(&mut waiters[4]));
+    });
+}
+
+#[test]
 fn sync_acknowledges_the_inputs_it_is_certain_to_reach() {
     deterministic::Runner::default().start(|context| async move {
         let parts = Parts {
@@ -1443,6 +1562,10 @@ fn sync_acknowledges_the_inputs_it_is_certain_to_reach() {
         let recorded = child(&child(&base, 1), 1);
         mailbox.sync_to(recorded.clone()).await;
         until_acknowledged(&context, &mut waiters[3]).await;
+        assert_eq!(
+            mailbox.join_progress().await,
+            Some(JoinProgress::Syncing(OutputIndex::new(5)))
+        );
         assert!(acknowledged(&mut waiters[2]));
         let mut later = report(&mut inbox, &[(6, 1), (7, 1)]);
         context.sleep(Duration::from_millis(10)).await;
@@ -1887,7 +2010,8 @@ fn execution_does_not_wait_for_preparation_and_aborts_it() {
 fn a_burst_of_final_inputs_does_not_delay_execution() {
     deterministic::Runner::default().start(|context| async move {
         let parts = Parts::default();
-        let (_executor, mut inbox, _) = parts.start(&context).await;
+        // Final reports can fill two acknowledgement windows before ordered delivery.
+        let (_executor, mut inbox, _) = parts.start_with_mailbox(&context, NZUsize!(32)).await;
         let finals: Vec<_> = (100..1_100).map(|index| (index, 1)).collect();
         report_final(&mut inbox, &finals);
         let before = parts.adder.clones.count();
@@ -1902,10 +2026,23 @@ fn a_burst_of_final_inputs_does_not_delay_execution() {
             "execution waited for {} preparations",
             at_execution - before
         );
-        until(&context, || {
-            parts.adder.prepared.lock().len() == finals.len()
-        })
-        .await;
+        // Even finished preparations keep a handle until ordered delivery. A second burst
+        // must not accumulate more handles or prevent ordered work from starting.
+        until(&context, || parts.adder.prepared.lock().len() >= 32).await;
+        let full = parts.adder.clones.count();
+        report_final(&mut inbox, &[(1_100, 1)]);
+        context.sleep(Duration::from_millis(10)).await;
+        assert_eq!(parts.adder.clones.count(), full);
+        assert_eq!(
+            sorted(&parts.adder.prepared),
+            (100..132).collect::<Vec<_>>()
+        );
+
+        // The executor clones the adder for both executions and to prepare input 3.
+        // Execution can finish before the preparation task gets its first poll.
+        report(&mut inbox, &[(2, 1), (3, 1)]);
+        until(&context, || parts.consumer.heights() == vec![1, 2, 3]).await;
+        assert_eq!(parts.adder.clones.count() - full, 3);
     });
 }
 
@@ -1942,13 +2079,14 @@ fn final_reports_of_redeliverable_inputs_are_not_prepared_after_restart() {
         let _ = executor.await;
         assert_eq!(sorted(&parts.adder.prepared), vec![2, 3]);
 
-        // Marshal reports the applied inputs final before redelivering them, and they are not
-        // prepared. A new input is.
+        // Replay overtakes the early reports. Only the hint sent after replay can start work.
         let restarted_context = context.child("restarted");
         let (_executor, mut inbox, _) = parts.start(&restarted_context).await;
-        report_final(&mut inbox, &[(1, 5), (2, 7), (3, 3), (4, 1)]);
+        report_final(&mut inbox, &[(1, 5), (2, 7), (3, 3)]);
+        report(&mut inbox, &[(1, 5), (2, 7), (3, 3)]);
+        report_final(&mut inbox, &[(4, 1)]);
         until(&context, || sorted(&parts.adder.prepared) == vec![2, 3, 4]).await;
-        report(&mut inbox, &[(1, 5), (2, 7), (3, 3), (4, 1)]);
+        report(&mut inbox, &[(4, 1)]);
         until(&context, || parts.consumer.heights() == vec![1, 2, 3, 4]).await;
         context.sleep(Duration::from_millis(10)).await;
         assert_eq!(sorted(&parts.adder.prepared), vec![2, 3, 4]);
@@ -1956,7 +2094,7 @@ fn final_reports_of_redeliverable_inputs_are_not_prepared_after_restart() {
 }
 
 #[test]
-fn preparations_of_inputs_a_state_sync_skipped_are_released() {
+fn floor_jumps_after_the_base_skip_early_reports_even_after_restart() {
     deterministic::Runner::default().start(|context| async move {
         let parts = Parts {
             adder: Adder {
@@ -1966,20 +2104,41 @@ fn preparations_of_inputs_a_state_sync_skipped_are_released() {
             checkpoint: true,
             ..Parts::default()
         };
-        let (_executor, mut inbox, mailbox) = parts.start(&context).await;
-        assert!(mailbox.sync_to(certified(10, 1, 100)).await);
+        let (executor, mut inbox, mailbox) = parts.start(&context).await;
+        assert!(mailbox.sync_to(certified(95, 1, 100)).await);
         until(&context, || parts.adder.resumed.lock().len() == 1).await;
 
-        // Marshal resumed from a floor below the base, so it reports inputs the base covers
-        // final. The base's own input is known and not prepared.
-        report_final(&mut inbox, &[(9, 5), (10, 1), (11, 2)]);
-        until(&context, || sorted(&parts.adder.prepared) == vec![9, 11]).await;
+        // Marshal is still behind the base. Preparation for 10 would stay pending forever
+        // if a floor skipped it without delivering it.
+        let mut first = report(&mut inbox, &[(8, 1)]);
+        until_acknowledged(&context, &mut first[0]).await;
+        report_final(&mut inbox, &[(10, 1)]);
+        context.sleep(Duration::from_millis(10)).await;
+        assert!(parts.adder.prepared.lock().is_empty());
+        executor.abort();
+        let _ = executor.await;
 
-        // Delivering them acknowledges those at or below the base, executes the rest, and
-        // releases every preparation.
-        let mut waiters = report(&mut inbox, &[(9, 5), (10, 1), (11, 2)]);
-        until_acknowledged(&context, &mut waiters[0]).await;
-        until(&context, || parts.consumer.heights() == vec![11]).await;
-        until(&context, || sorted(&parts.adder.aborted) == vec![9, 11]).await;
+        // Ordered deliveries overtake queued hints from both sides of the first jump.
+        let restarted = context.child("restarted");
+        let (_executor, mut inbox, _) = parts.start(&restarted).await;
+        let mut other = inbox.clone();
+        report_final(&mut other, &[(10, 1)]);
+        let mut jumps = report(&mut inbox, &[(40, 1)]);
+        report_final(&mut other, &[(42, 1)]);
+        jumps.extend(report(&mut inbox, &[(95, 1)]));
+        report_final(&mut other, &[(96, 2)]);
+        for waiter in &mut jumps {
+            until_acknowledged(&context, waiter).await;
+        }
+        until(&context, || sorted(&parts.adder.prepared) == vec![96]).await;
+
+        // The useful preparation stays pending until execution releases it.
+        let mut next = report(&mut inbox, &[(96, 2)]);
+        until(&context, || parts.consumer.heights() == vec![96]).await;
+        parts.consumer.apply(96);
+        until_acknowledged(&context, &mut next[0]).await;
+        until(&context, || sorted(&parts.adder.aborted) == vec![96]).await;
+        assert_eq!(sorted(&parts.adder.prepared), vec![96]);
+        assert_eq!(parts.consumer.totals(), vec![102]);
     });
 }

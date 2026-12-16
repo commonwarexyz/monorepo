@@ -2,7 +2,10 @@
 
 use super::{
     Context, Execute, Executed as _, Update,
-    mailbox::{Certified, Final, Inbox, Input, Mailbox, Message, Recover, Restore, Subscriber},
+    mailbox::{
+        Certified, Final, Inbox, Input, JoinProgress, Mailbox, Message, Recover, Restore,
+        Subscriber,
+    },
     store::{Opened, Store, StoreConfig},
 };
 use bytes::Bytes;
@@ -32,6 +35,7 @@ use commonware_utils::{
     Acknowledgement, NZUsize,
     acknowledgement::{Canceled, Exact, ExactWaiter},
     channel::{fallible::OneshotExt as _, oneshot, ring},
+    futures::Pool,
 };
 use futures::{FutureExt as _, future::BoxFuture};
 use rand_core::Rng;
@@ -50,8 +54,8 @@ use tracing::{debug, error, warn};
 pub enum Start {
     /// From the application's genesis block.
     Genesis,
-    /// From a block a checkpoint certifies, once one is offered through [`Mailbox::sync_to`] and
-    /// the application syncs its state to it.
+    /// From a certified block after [`probe::join`](fn@super::probe::join) or [`Mailbox::sync_to`]
+    /// starts the application sync and the application reaches its base.
     Checkpoint,
 }
 
@@ -71,7 +75,7 @@ pub struct Config<X, R, T: Translator, C, S> {
     pub start: Start,
     /// Storage of the executed chain.
     pub store: StoreConfig<T, C>,
-    /// Capacity of the executor's mailbox.
+    /// Capacity of each executor mailbox. Also limits speculative preparations.
     pub mailbox_size: NonZeroUsize,
     /// Strategy for computing the digests of the genesis block and of archived blocks read back
     /// by height.
@@ -113,8 +117,8 @@ struct Syncing<B: Digestible> {
     recorded: Height,
     /// Offers targets above the first to the application.
     updates: ring::Sender<Update<B>>,
-    /// Updates not yet recorded, by increasing height, each with the signal of its recording.
-    unrecorded: VecDeque<(Height, oneshot::Receiver<()>)>,
+    /// The application can record a newer update while it still holds an older one.
+    unrecorded: Pool<'static, Option<Height>>,
     /// Resolves to the block the application synced its state to.
     base: BoxFuture<'static, Digested<B>>,
 }
@@ -129,33 +133,32 @@ struct Delivered<A> {
 
 /// The preparations of inputs ahead of their execution in the current run.
 ///
-/// Every input with a running or finished preparation is final and not yet delivered, so marshal
-/// delivers it later unless a floor skips it, which it never does once the chain has a base. Its
-/// entry is released once the input finishes executing or is acknowledged without executing, so
-/// the entries are bounded by the final inputs marshal has not delivered.
+/// Marshal can report final inputs well ahead of its ordered delivery window.
+/// Bound speculative work by the final report mailbox. Ordered inputs can still
+/// start preparations when this limit is reached.
 struct Preparations<D> {
     /// Preparations, running or finished, of inputs that have not settled, by input digest.
     prepared: HashMap<D, Handle<()>>,
     /// The newest inputs that settled, by starting to execute or being acknowledged without
     /// executing, oldest first.
     ///
-    /// After a restart, marshal redelivers inputs from its acknowledgement floor, at most an
-    /// acknowledgement window below the applied cursor, and may report them final first. The
-    /// executor seeds this with the inputs of that window, and keeping that many settled inputs
-    /// keeps such reports from preparing inputs that will not execute.
+    /// Ordered deliveries can overtake final reports in the separate queue. Remember the
+    /// last acknowledgement window to suppress reports for inputs that already executed.
     settled: VecDeque<D>,
     /// The members of `settled`.
     recent: HashSet<D>,
-    capacity: NonZeroUsize,
+    ack_window: NonZeroUsize,
+    speculative_limit: NonZeroUsize,
 }
 
 impl<D: Copy + Eq + Hash> Preparations<D> {
-    fn new(capacity: NonZeroUsize) -> Self {
+    fn new(ack_window: NonZeroUsize, speculative_limit: NonZeroUsize) -> Self {
         Self {
             prepared: HashMap::new(),
             settled: VecDeque::new(),
             recent: HashSet::new(),
-            capacity,
+            ack_window,
+            speculative_limit,
         }
     }
 
@@ -174,7 +177,7 @@ impl<D: Copy + Eq + Hash> Preparations<D> {
             return;
         }
         self.settled.push_back(input);
-        if self.settled.len() > self.capacity.get() {
+        if self.settled.len() > self.ack_window.get() {
             let oldest = self.settled.pop_front().expect("settled is not empty");
             self.recent.remove(&oldest);
         }
@@ -191,8 +194,8 @@ impl<D: Copy + Eq + Hash> Preparations<D> {
 
 /// Executes a finalized stream of inputs into a chain of blocks.
 ///
-/// Marshal must deliver every input after the applied one, once and in index order. The executor
-/// does not follow a floor installed on marshal.
+/// Marshal must deliver every input after the applied one in index order. A floor change can
+/// repeat deliveries or skip inputs through the applied index.
 ///
 /// See the [module documentation](super).
 pub struct Executor<E, X, L, R, T, A, S>
@@ -309,25 +312,6 @@ where
             Opened::Syncing(target) => (VecDeque::new(), target),
         };
         let applied = store.applied();
-        let mut preparations = Preparations::new(ack_window);
-        if !line.is_empty() {
-            // Marshal redelivers the inputs from its acknowledgement floor, which trails the
-            // applied cursor by at most an acknowledgement window, and may report them final
-            // before it does. They are acknowledged without executing, so none is prepared.
-            let oldest = applied
-                .get()
-                .saturating_sub(ack_window.get() as u64 - 1)
-                .max(1);
-            for height in oldest..=applied.get() {
-                if let Some(input) = store
-                    .get(Height::new(height))
-                    .await
-                    .and_then(|block| block.input())
-                {
-                    preparations.settle(input);
-                }
-            }
-        }
         let (inputs, inbox) = actor_mailbox::new(context.child("inbox"), mailbox_size);
         let (finals_sender, finals) = actor_mailbox::new(context.child("finals"), mailbox_size);
         let (sender, mailbox) = actor_mailbox::new(context.child("mailbox"), mailbox_size);
@@ -367,7 +351,7 @@ where
             inputs: VecDeque::new(),
             execution: None,
             delivered: VecDeque::new(),
-            preparations,
+            preparations: Preparations::new(ack_window, mailbox_size),
             pruned: Height::zero(),
             subscribers: BTreeMap::new(),
             restores: Vec::new(),
@@ -428,7 +412,15 @@ where
             },
             // Served last, so execution, acknowledgements, and ordered inputs always win.
             input = next_final(&mut self.finals) => match input {
-                Some(input) => self.prepare(input),
+                Some(Final { input, after }) => {
+                    // A floor can skip inputs through the applied cursor. Check where marshal
+                    // was when it sent the hint, even if ordered delivery has since caught up.
+                    if after >= self.store.applied().get()
+                        && self.preparations.prepared.len() < self.preparations.speculative_limit.get()
+                    {
+                        self.prepare(input);
+                    }
+                },
                 None => self.finals = None,
             },
         }
@@ -457,11 +449,13 @@ where
                 error!(%height, "executed block diverges from the one honest validators signed");
                 return Err(Halt::Diverged(height));
             }
-            Message::Target { response, .. } | Message::AwaitsFloor { response } => {
+            Message::Target { response, .. } => {
                 response.send_lossy(false);
             }
-            Message::ResumedAfter { response, .. } | Message::HasBase { response } => {
-                response.send_lossy(true);
+            Message::JoinProgress { response } => {
+                response.send_lossy(JoinProgress::Based(OutputIndex::new(
+                    self.store.applied().get(),
+                )));
             }
         }
         Ok(())
@@ -487,7 +481,7 @@ where
                     let Some(message) = message else {
                         return Ok(false);
                     };
-                    self.handle_syncing(message, next).await?;
+                    self.handle_syncing(message).await?;
                 },
                 progress = next_progress(&mut self.syncing) => match progress {
                     Progress::Recorded(height) => self.recorded(height),
@@ -506,13 +500,8 @@ where
         Ok(true)
     }
 
-    /// Handles a request while the chain has no base. `next` is the index of the input after the
-    /// newest one marshal delivered, once it delivered one.
-    async fn handle_syncing(
-        &mut self,
-        message: Message<X::Block>,
-        next: Option<Height>,
-    ) -> Result<(), Halt> {
+    /// Handles a request while the chain has no base.
+    async fn handle_syncing(&mut self, message: Message<X::Block>) -> Result<(), Halt> {
         match message {
             Message::Block { response, .. } => {
                 response.send_lossy(None);
@@ -535,16 +524,15 @@ where
                 self.offer(block, proof).await;
                 response.send_lossy(true);
             }
-            Message::AwaitsFloor { response } => {
-                response.send_lossy(self.syncing.is_none());
-            }
-            Message::ResumedAfter { index, response } => {
-                response.send_lossy(
-                    next.is_some_and(|next| next.get() > index.get().saturating_add(1)),
-                );
-            }
-            Message::HasBase { response } => {
-                response.send_lossy(false);
+            Message::JoinProgress { response } => {
+                // The application can return below an update it has yet to record.
+                let progress = self
+                    .syncing
+                    .as_ref()
+                    .map_or(JoinProgress::Waiting, |syncing| {
+                        JoinProgress::Syncing(OutputIndex::new(syncing.recorded.get()))
+                    });
+                response.send_lossy(progress);
             }
         }
         Ok(())
@@ -585,7 +573,10 @@ where
         match &mut self.syncing {
             Some(syncing) => {
                 let (recorded, record) = oneshot::channel();
-                syncing.unrecorded.push_back((block.height(), record));
+                let height = block.height();
+                syncing
+                    .unrecorded
+                    .push(async move { record.await.ok().map(|()| height) });
                 syncing.updates.send_lossy(Update {
                     block: block.clone(),
                     recorded,
@@ -666,7 +657,7 @@ where
             recorded: target.height(),
             target,
             updates,
-            unrecorded: VecDeque::new(),
+            unrecorded: Pool::default(),
             base: async move { execute.sync(first, receiver).await }.boxed(),
         }
     }
@@ -1129,12 +1120,12 @@ where
 }
 
 /// Waits for the next input reported final, or forever once marshal dropped every [`Inbox`].
-async fn next_final<I>(finals: &mut Option<Receiver<Final<I>>>) -> Option<Digested<I>>
+async fn next_final<I>(finals: &mut Option<Receiver<Final<I>>>) -> Option<Final<I>>
 where
     I: Block,
 {
     match finals {
-        Some(finals) => finals.recv().await.map(|Final(input)| input),
+        Some(finals) => finals.recv().await,
         None => future::pending().await,
     }
 }
@@ -1145,6 +1136,10 @@ where
     B: super::Executed<I::Digest>,
     I: Block,
 {
+    // Marshal's genesis input belongs to the engine. The executed genesis consumes no input.
+    if target.height().is_zero() {
+        return;
+    }
     assert_eq!(
         target.input(),
         Some(input.block.digest()),
@@ -1171,18 +1166,13 @@ async fn next_progress<B: Digestible>(syncing: &mut Option<Syncing<B>>) -> Progr
     }
 }
 
-/// Waits for the application to record the oldest unrecorded update, skipping updates it dropped
-/// unrecorded, and returns its height.
-async fn next_record(unrecorded: &mut VecDeque<(Height, oneshot::Receiver<()>)>) -> Height {
-    while let Some((height, record)) = unrecorded.front_mut() {
-        let height = *height;
-        let recorded = record.await.is_ok();
-        unrecorded.pop_front();
-        if recorded {
+/// Waits for any recorded update and skips updates the application dropped.
+async fn next_record(unrecorded: &mut Pool<'static, Option<Height>>) -> Height {
+    loop {
+        if let Some(height) = unrecorded.next_completed().await {
             return height;
         }
     }
-    future::pending().await
 }
 
 /// Waits for the consumer to acknowledge the oldest delivered block, if any.

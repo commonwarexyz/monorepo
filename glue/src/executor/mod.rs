@@ -20,37 +20,35 @@
 //! 3. once the consumer acknowledges the block, makes the archive and its applied cursor durable,
 //!    and only then acknowledges the input to marshal.
 //!
-//! After a crash, marshal redelivers inputs from its own acknowledgement floor, which is at or
-//! below the applied cursor. The executor acknowledges each input at or below the cursor once it
-//! checks the input against the archived block, and executes each input above it again, checks
-//! that the block equals the archived one, and delivers it again. A consumer therefore sees every
-//! block at least once, in order, and always after the executor produced it in the current
-//! process. A mismatch means execution is not deterministic and halts the executor.
+//! After a crash, marshal can redeliver inputs through the applied cursor. The executor
+//! checks each input against its archived block if it still has one, then acknowledges it.
+//! Above the cursor, the executor executes each input again and checks any archived block
+//! before delivery. A mismatch halts execution. The consumer must tolerate redelivery.
 //!
 //! Execution runs ahead of acknowledgement, bounded by marshal's acknowledgement window. Inputs
-//! are handed to the application as they arrive and are never stored; the executor stores only
-//! the executed chain and its applied cursor.
+//! go to the application as they arrive. The executor stores the executed chain, its applied
+//! cursor, and checkpoint data for pruning and state sync.
 //!
 //! # Preparation
 //!
 //! Inputs execute one at a time, in order, so an input often waits for earlier ones to be ordered
 //! and executed. [`Execute::prepare`] lets the application use that wait, for example to read the
-//! storage an input will touch into a cache. The executor prepares an input, on a task of its
-//! own, at most once per run:
+//! storage an input will touch into a cache. Once the chain has a base, the executor prepares
+//! inputs that queue behind other inputs. Each input is prepared at most once per run.
+//! The executor can also prepare an input as soon as marshal
+//! reports it final, before it is ordered (see [`Reported::Final`]).
 //!
-//! - as soon as marshal reports it final, before it is ordered (see [`Reported::Final`]); or
-//! - otherwise, when marshal delivers it in order behind inputs that have not executed.
+//! The executor serves final reports only when it has no other work. It limits speculative
+//! preparations to [`Config::mailbox_size`] and can discard reports under load.
+//! Ordered inputs can still start preparation when the executor reaches this limit.
 //!
-//! It does not prepare an input that starts executing as soon as it arrives, one marshal reports
-//! after it started executing, one that marshal may redeliver at or below the applied cursor,
-//! which is acknowledged without executing, or any input while the chain has no base. A
-//! preparation still running once its input finishes executing, or is acknowledged without
-//! executing, is aborted.
+//! A floor can skip inputs through the applied cursor. Final reports carry no input index.
+//! The executor drops a hint if the last ordered index when marshal sent it is below
+//! the applied height when the executor handles it. This also applies after a restart.
 //!
-//! Preparation never delays execution, delivery, or acknowledgements: final inputs arrive on an
-//! ingress of their own, which the executor serves only when it has nothing else to do, and each
-//! costs it one spawn. Nothing about preparation is persisted: after a restart, the inputs marshal
-//! reports final again are prepared again.
+//! Preparation runs on a separate task. Execution and acknowledgement never wait for it.
+//! The executor aborts any remaining work when it acknowledges an input without executing it.
+//! Preparations do not persist across restarts.
 //!
 //! # Checkpoints
 //!
@@ -68,27 +66,21 @@
 //!
 //! # State Sync
 //!
-//! An executor configured with [`Start::Checkpoint`] and an empty chain executes nothing until it
-//! has a base. [`probe::join`](fn@probe::join) offers a certified block and its proof. The executor persists
-//! both as its target and asks the application to sync its state to the block through
-//! [`Execute::sync`]. Newer offers move the target forward while the sync runs. The block the sync
-//! reaches becomes the base: the executor archives it as applied, acknowledges every input at or
-//! below it without executing them, and executes the inputs after it.
+//! An empty chain configured with [`Start::Checkpoint`] waits for a certified base.
+//! [`probe::join`](fn@probe::join) offers a verified block and its proof before installing
+//! any marshal floor. The executor persists both before starting [`Execute::sync`] or
+//! acknowledging inputs through the target. A crash during sync resumes the application
+//! at the newest persisted target, even if peers no longer serve its certificate.
 //!
-//! [`probe`] finds the newest certified block, and floors to resume marshal from, among the
-//! validators, and [`probe::join`](fn@probe::join) installs a floor and keeps offering newer blocks while the sync
-//! runs. Marshal must resume the stream at or below the first target so that no input after the
-//! base is missing: install marshal's floor before offering the first target, and not again, even
-//! after a restart that resumes the sync. Marshal's jump to the installed floor may reach the
-//! executor after the first target; the inputs held from the earlier floor are then acknowledged
-//! and dropped.
+//! The application can return the first target or an update. It must reach every update
+//! it [records](Update::recorded). During sync the joiner can repair marshal's floor up to
+//! the first target or the latest recorded update. A newer offer alone cannot raise this
+//! bound. The executor holds inputs above the bound until the application records another
+//! update or returns its base. It installs the base as applied and executes inputs after it.
 //!
-//! Inputs keep arriving while the sync runs. Those at or below the first target, or at or below an
-//! update the application [recorded](Update::recorded), are acknowledged at once, because the base
-//! is at or above them. The rest are held unacknowledged until the base is known, which stops
-//! marshal once its acknowledgement window fills. An application that records updates as they
-//! arrive therefore lets marshal follow the newest checkpoint for as long as the sync runs. A
-//! crash during the sync resumes it toward the newest persisted target.
+//! Once the chain has a base, the joiner takes one snapshot of the applied index and uses
+//! it as a fixed bound for floor repair. Until marshal catches up, peers must retain a
+//! compatible floor and the inputs after it for every base the application can return.
 //!
 //! [`Finalized`]: commonware_consensus::marshal::Finalized
 //! [`Ledger`]: commonware_consensus::marshal::Ledger
@@ -132,8 +124,7 @@ pub struct Update<B: Digestible> {
     /// A block a checkpoint certifies, above every earlier target.
     pub block: Digested<B>,
     /// Signaled once the sync is certain to reach `block` or a later update. The executor then
-    /// acknowledges the inputs up to `block`. Updates arrive in increasing height, so a sync may
-    /// also signal one it ignores as below the block it already targets.
+    /// acknowledges the inputs up to `block`. The application can signal updates in any order.
     pub recorded: oneshot::Sender<()>,
 }
 
@@ -230,9 +221,9 @@ where
     /// inputs that have not executed in the current run (see the
     /// [module documentation](self#preparation)). Preparation is only a hint: it may run late,
     /// concurrently with the execution of `input` or of other inputs, more than once across
-    /// restarts, or not at all, and it may be aborted at any await point, as it is once `input`
-    /// finishes executing. Execution never waits for it, so it must not affect any execution's
-    /// result. A preparation whose work is CPU-heavy should run it on a
+    /// restarts, or not at all. The executor can abort it at any await point
+    /// and aborts it when `input` finishes executing. Execution never waits for preparation,
+    /// so it must not affect any execution's result. Run CPU-heavy work on a
     /// [`shared`](commonware_runtime::Spawner::shared) task.
     ///
     /// All work belongs in the returned future, which runs on the preparation's own task.

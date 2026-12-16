@@ -56,6 +56,10 @@ impl<V: Variant> Subscriptions<V> {
         }
     }
 
+    pub(super) fn contains(&self, key: &KeyFor<V>) -> bool {
+        self.entries.contains_key(key)
+    }
+
     pub(super) fn remove(&mut self, key: &KeyFor<V>) {
         self.entries.remove(key);
     }

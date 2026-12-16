@@ -10,7 +10,9 @@ use bytes::{Buf as _, Bytes};
 use commonware_actor::mailbox::{self as actor_mailbox, Policy, Receiver as MailboxReceiver};
 use commonware_codec::{Codec, Copying, Decode as _, Encode as _, Read, ReadExt as _};
 use commonware_consensus::{
-    Block, Heightable as _, Roundable, aggregation::scheme::Scheme, types::Height,
+    Block, Heightable as _, Roundable,
+    aggregation::scheme::Scheme,
+    types::{Height, OutputIndex},
 };
 use commonware_cryptography::{Digested, Digestible as _};
 use commonware_macros::select_loop;
@@ -29,6 +31,7 @@ use futures::future::{self, Either};
 use rand_core::CryptoRng;
 use std::{
     cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     num::{NonZeroU64, NonZeroUsize},
 };
 use tracing::{debug, warn};
@@ -62,6 +65,20 @@ where
     pub mailbox_size: NonZeroUsize,
 }
 
+/// A checkpoint sample and floor repair can compete for the same peer's quota.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Request {
+    Sample,
+    Floors(OutputIndex),
+}
+
+/// A bounded lookup occupies one queue slot until its reply is ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lookup {
+    Checkpoint(OutputIndex),
+    Floor(OutputIndex),
+}
+
 /// The response this node serves, for the checkpoint it names.
 struct Served {
     /// Height of the checkpoint.
@@ -93,13 +110,26 @@ where
     max_response_size: NonZeroUsize,
     /// Callers awaiting the sample in progress.
     subscribers: Vec<oneshot::Sender<Sampled<S, B, F>>>,
+    /// The floor bound to send on every retry of this sample.
+    at_most: Option<OutputIndex>,
     sample: Sample<S::PublicKey, Checkpoint<S, B, F>>,
+    /// Each request kind keeps one pending or received floor per validator.
+    /// A shared sample can finish while the joiner waits for a different floor.
+    sample_floors: BTreeMap<S::PublicKey, Option<F>>,
+    repair: BTreeMap<S::PublicKey, Option<F>>,
+    /// Give a refused request the next send to that validator.
+    deferred: BTreeMap<S::PublicKey, Request>,
+    /// The joiner waiting for a floor after the executor installed its base.
+    floor_waiter: Option<oneshot::Sender<Vec<F>>>,
     /// Certificate checks owned by the sample in progress. Cancellation drops their task guards.
     verifications: Verifications<S::PublicKey, Checkpoint<S, B, F>>,
     /// The response this node serves, once it has a certified checkpoint.
     served: Option<Served>,
     /// Builds the response for a newer checkpoint, if one is being built.
     refresh: Option<Handle<Option<Served>>>,
+    /// Bounded requests use one source lookup at a time. The active peer stays at the front.
+    lookups: VecDeque<(S::PublicKey, Lookup)>,
+    pending: BTreeSet<S::PublicKey>,
 
     samples_started: Counter,
     samples_completed: Counter,
@@ -140,13 +170,12 @@ where
         let peers_blocked = config
             .context
             .counter("peers_blocked", "Number of peer blocking decisions");
-        let requests_served = config.context.counter(
-            "requests_served",
-            "Number of requests answered with a checkpoint",
-        );
+        let requests_served = config
+            .context
+            .counter("requests_served", "Number of probe requests answered");
         let responses_too_large = config.context.counter(
             "responses_too_large",
-            "Number of checkpoint responses exceeding the serving limit",
+            "Number of probe responses exceeding the serving limit",
         );
         (
             Self {
@@ -159,10 +188,17 @@ where
                 retry_timeout: config.retry_timeout,
                 max_response_size: config.max_response_size,
                 subscribers: Vec::new(),
+                at_most: None,
                 sample: Sample::new(),
+                sample_floors: BTreeMap::new(),
+                repair: BTreeMap::new(),
+                deferred: BTreeMap::new(),
+                floor_waiter: None,
                 verifications: Pool::default(),
                 served: None,
                 refresh: None,
+                lookups: VecDeque::new(),
+                pending: BTreeSet::new(),
                 samples_started,
                 samples_completed,
                 replies_recorded,
@@ -203,9 +239,15 @@ where
     {
         let interval = source.interval();
         let mut deadline = self.context.current();
+        let mut lookup = None;
         select_loop! {
             self.context,
             on_start => {
+                if lookup.is_none()
+                    && let Some((_, request)) = self.lookups.front()
+                {
+                    lookup = Some(self.lookup(&source, *request));
+                }
                 self.subscribers.retain(|subscriber| !subscriber.is_closed());
                 let retry = if self.subscribers.is_empty() {
                     Either::Left(future::pending())
@@ -230,24 +272,14 @@ where
                     }
                 }
             },
-            message = next_message(&mut self.mailbox) => match message {
-                Some(Message::Sample { response }) => {
-                    let sampling = self.subscribers.iter().any(|subscriber| !subscriber.is_closed());
-                    self.subscribers.push(response);
-                    if !sampling {
-                        // Each sample owns its replies and pending certificate checks.
-                        self.verifications.cancel_all();
-                        self.sample.reset();
-                        self.samples_started.inc();
-                        self.request(&mut sender);
-                        deadline = self.context.current() + self.retry_timeout.get();
-                    }
+            served = next_refresh(&mut lookup) => {
+                lookup = None;
+                let (peer, _) = self.lookups.pop_front().expect("lookup has a requester");
+                self.pending.remove(&peer);
+                if let Ok(Some(response)) = served {
+                    sender.send(Recipients::One(peer), response, false);
+                    self.requests_served.inc();
                 }
-                // Nobody can ask for samples anymore, but peers still ask this node.
-                None => self.mailbox = None,
-            },
-            Ok((peer, message)) = receiver.recv() else break => {
-                self.receive(peer, message, &mut sender, &source, interval).await;
             },
             served = next_refresh(&mut self.refresh) => {
                 self.refresh = None;
@@ -257,27 +289,95 @@ where
             },
             _ = retry => {
                 debug!("too few validators replied, asking the rest again");
-                self.request(&mut sender);
+                self.request(&mut sender, Request::Sample);
                 deadline = self.context.current() + self.retry_timeout.get();
+            },
+            message = next_message(&mut self.mailbox) => match message {
+                Some(Message::Floors { at_most, response }) => {
+                    if response.is_closed() {
+                        continue;
+                    }
+                    // Keep late replies from slower validators between attempts.
+                    let floors = Self::take_floors(&mut self.repair);
+                    if floors.is_empty() {
+                        self.floor_waiter = Some(response);
+                    } else {
+                        response.send_lossy(floors);
+                    }
+                    self.request(&mut sender, Request::Floors(at_most));
+                }
+                Some(Message::Sample { at_most, response }) => {
+                    let sampling = self.subscribers.iter().any(|subscriber| !subscriber.is_closed());
+                    self.subscribers.push(response);
+                    // A joiner needs a bounded request even when a public sample is in progress.
+                    // Later public callers can share that request without lifting the bound.
+                    if !sampling || (at_most.is_some() && self.at_most.is_none()) {
+                        self.at_most = at_most;
+                        self.verifications.cancel_all();
+                        self.sample.reset();
+                        self.samples_started.inc();
+                        self.request(&mut sender, Request::Sample);
+                        deadline = self.context.current() + self.retry_timeout.get();
+                    }
+                }
+                // Nobody can ask for samples anymore, but peers still ask this node.
+                None => self.mailbox = None,
+            },
+            Ok((peer, message)) = receiver.recv() else break => {
+                self.receive(peer, message, &mut sender, &source, interval).await;
             },
         }
     }
 
-    /// Asks validators whose replies are neither recorded nor under verification for their
-    /// newest checkpoint.
-    fn request(&mut self, sender: &mut impl Sender<PublicKey = S::PublicKey>) {
-        let validators = self
-            .scheme
-            .participants()
-            .iter()
-            .filter(|validator| self.sample.awaits(validator))
-            .cloned()
-            .collect();
-        sender.send(
-            Recipients::Some(validators),
-            wire::Message::<S, B, F>::Request.encode(),
-            false,
-        );
+    /// Retry the request that missed a turn first. The two timers can otherwise
+    /// spend every token on the same request, even on a reliable link.
+    fn request(&mut self, sender: &mut impl Sender<PublicKey = S::PublicKey>, request: Request) {
+        let sample = self
+            .at_most
+            .map_or(wire::Message::<S, B, F>::Request, wire::Message::RequestAt);
+        let mut peers = Vec::new();
+        for peer in self.scheme.participants().iter() {
+            let sampling = !self.subscribers.is_empty() && self.sample.awaits(peer);
+            if request == Request::Sample && !sampling {
+                continue;
+            }
+            let turn = match self.deferred.remove(peer) {
+                Some(Request::Sample) if sampling => Request::Sample,
+                Some(Request::Floors(bound)) if request == Request::Sample => {
+                    Request::Floors(bound)
+                }
+                _ => request,
+            };
+            if turn != Request::Sample {
+                self.repair.entry(peer.clone()).or_default();
+            } else if self.at_most.is_some() {
+                self.sample_floors.entry(peer.clone()).or_default();
+            }
+            if turn == request {
+                peers.push(peer.clone());
+                continue;
+            }
+            let message = match turn {
+                Request::Sample => sample.encode(),
+                Request::Floors(bound) => wire::Message::<S, B, F>::RequestFloor(bound).encode(),
+            };
+            let sent = sender.send(Recipients::One(peer.clone()), message, false);
+            self.deferred
+                .insert(peer.clone(), if sent.is_empty() { turn } else { request });
+        }
+        if peers.is_empty() {
+            return;
+        }
+        let message = match request {
+            Request::Sample => sample,
+            Request::Floors(bound) => wire::Message::RequestFloor(bound),
+        };
+        for peer in &peers {
+            self.deferred.insert(peer.clone(), request);
+        }
+        for peer in sender.send(Recipients::Some(peers), message.encode(), false) {
+            self.deferred.remove(&peer);
+        }
     }
 
     /// Serves a request, or records a reply to the sample in progress.
@@ -291,11 +391,23 @@ where
     ) where
         R: Source<Scheme = S, Block = B, Floor = F>,
     {
-        // A reply nobody awaits, or from a non-validator, is skipped before it is decoded or
-        // verified.
+        // A late reply may still carry a requested floor. Only an active sample
+        // needs the block digest and certificate checks.
+        let floor_only = message.chunk().first() == Some(&wire::FLOOR);
+        let bounded = floor_only || message.chunk().first() == Some(&wire::RESPONSE_AT);
         let tag = wire::Tag::read(&mut Copying(message.chunk()));
-        if tag.is_ok_and(|tag| tag == wire::Tag::Response) {
-            if self.subscribers.is_empty() || !self.sample.awaits(&peer) {
+        let sampling = !self.subscribers.is_empty() && self.sample.awaits(&peer);
+        let slots = if floor_only {
+            &mut self.repair
+        } else {
+            &mut self.sample_floors
+        };
+        let requested_floor = bounded && matches!(slots.get(&peer), Some(None));
+        if bounded || tag.is_ok_and(|tag| tag == wire::Tag::Response) {
+            if requested_floor {
+                slots.remove(&peer);
+            }
+            if !requested_floor && (floor_only || !sampling) {
                 self.replies_ignored.inc();
                 return;
             }
@@ -308,6 +420,7 @@ where
         let message = match wire::Message::<S, B, F>::decode_cfg(message, &self.codec) {
             Ok(message) => message,
             Err(err) => {
+                slots.remove(&peer);
                 self.peers_blocked.inc();
                 commonware_p2p::block!(self.blocker, peer, ?err, "invalid probe message");
                 return;
@@ -315,9 +428,27 @@ where
         };
         match message {
             wire::Message::Request => self.serve(peer, sender, source),
-            wire::Message::Response(response) => {
+            wire::Message::RequestAt(index) => self.enqueue(peer, Lookup::Checkpoint(index)),
+            wire::Message::RequestFloor(index) => self.enqueue(peer, Lookup::Floor(index)),
+            wire::Message::Floor(floor) => {
+                if let Some(waiter) = self.floor_waiter.take()
+                    && !waiter.is_closed()
+                {
+                    waiter.send_lossy(vec![floor]);
+                } else {
+                    self.repair.insert(peer, Some(floor));
+                }
+            }
+            wire::Message::Response(response) | wire::Message::ResponseAt(response) => {
                 if response.certificate.item.epoch != source.epoch() {
                     self.replies_ignored.inc();
+                    return;
+                }
+                // Marshal authenticates the floor independently of the checkpoint.
+                if requested_floor && response.floor.is_some() {
+                    slots.insert(peer.clone(), response.floor.clone());
+                }
+                if !sampling {
                     return;
                 }
                 match Self::validate(response, interval, &self.strategy).await {
@@ -340,6 +471,7 @@ where
                             .push(async move { (peer, verification.join().await.ok().flatten()) });
                     }
                     Err(reason) => {
+                        slots.remove(&peer);
                         self.peers_blocked.inc();
                         commonware_p2p::block!(self.blocker, peer, reason, "invalid checkpoint");
                     }
@@ -378,27 +510,69 @@ where
             return;
         }
         let source = source.clone();
-        let max_response_size = self.max_response_size.get();
-        let responses_too_large = self.responses_too_large.clone();
+        let limit = self.max_response_size.get();
+        let oversized = self.responses_too_large.clone();
         self.refresh = Some(self.context.child("refresh").spawn(move |_| async move {
-            let checkpoint = source.newest().await?;
+            let checkpoint = source.newest(None).await?;
             let height = checkpoint.certificate.item.height;
-            let response = wire::Message::Response(wire::Response::new(checkpoint)).encode();
-            let response = if response.len() <= max_response_size {
-                Some(response)
-            } else {
-                responses_too_large.inc();
-                warn!(
-                    size = response.len(),
-                    max_response_size, "checkpoint response is too large to serve"
-                );
-                None
-            };
+            let message = wire::Message::Response(wire::Response::new(checkpoint));
             Some(Served {
                 checkpoint: height,
-                response,
+                response: Self::encode(message, limit, &oversized),
             })
         }));
+    }
+
+    fn enqueue(&mut self, peer: S::PublicKey, request: Lookup) {
+        // Reserve room for every validator even if outsiders fill the queue.
+        let validators = self.scheme.participants();
+        if self.pending.len() >= validators.len() && validators.position(&peer).is_none() {
+            return;
+        }
+        if self.pending.insert(peer.clone()) {
+            self.lookups.push_back((peer, request));
+        }
+    }
+
+    fn lookup<R>(&self, source: &R, request: Lookup) -> Handle<Option<Bytes>>
+    where
+        R: Source<Scheme = S, Block = B, Floor = F>,
+    {
+        let source = source.clone();
+        let limit = self.max_response_size.get();
+        let oversized = self.responses_too_large.clone();
+        self.context.child("lookup").spawn(move |_| async move {
+            let message = match request {
+                Lookup::Checkpoint(bound) => {
+                    let checkpoint = source.newest(Some(bound)).await?;
+                    wire::Message::ResponseAt(wire::Response::new(checkpoint))
+                }
+                Lookup::Floor(bound) => wire::Message::Floor(source.floor_at(bound).await?),
+            };
+            Self::encode(message, limit, &oversized)
+        })
+    }
+
+    fn encode(message: wire::Message<S, B, F>, limit: usize, oversized: &Counter) -> Option<Bytes> {
+        let response = message.encode();
+        if response.len() > limit {
+            oversized.inc();
+            warn!(
+                size = response.len(),
+                limit, "probe response is too large to serve"
+            );
+            return None;
+        }
+        Some(response)
+    }
+
+    fn take_floors(slots: &mut BTreeMap<S::PublicKey, Option<F>>) -> Vec<F> {
+        let mut floors: Vec<_> = slots
+            .extract_if(.., |_, floor| floor.is_some())
+            .filter_map(|(_, floor)| floor)
+            .collect();
+        floors.sort_by_key(|floor| Reverse(floor.round()));
+        floors
     }
 
     /// Checks the checkpoint's height and block, computing the block's digest, before scheduling
@@ -440,12 +614,17 @@ where
         ) else {
             return;
         };
-        let mut floors: Vec<_> = self
-            .sample
-            .replies()
-            .filter_map(|checkpoint| checkpoint.floor.clone())
-            .collect();
-        floors.sort_by_key(|floor| Reverse(floor.round()));
+        let floors = if self.at_most.is_some() {
+            Self::take_floors(&mut self.sample_floors)
+        } else {
+            let mut floors: Vec<_> = self
+                .sample
+                .replies()
+                .filter_map(|checkpoint| checkpoint.floor.clone())
+                .collect();
+            floors.sort_by_key(|floor| Reverse(floor.round()));
+            floors
+        };
         let sampled = Sampled {
             certificate: newest.certificate,
             block: newest.block,
@@ -469,9 +648,9 @@ async fn next_message<M: Policy>(mailbox: &mut Option<MailboxReceiver<M>>) -> Op
 }
 
 /// Waits for the response being built, if any.
-async fn next_refresh(
-    refresh: &mut Option<Handle<Option<Served>>>,
-) -> Result<Option<Served>, RuntimeError> {
+async fn next_refresh<T: Send + 'static>(
+    refresh: &mut Option<Handle<Option<T>>>,
+) -> Result<Option<T>, RuntimeError> {
     match refresh {
         Some(refresh) => refresh.await,
         None => future::pending().await,
@@ -481,8 +660,12 @@ async fn next_refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::probe::tests::Validators;
-    use commonware_cryptography::ed25519::PublicKey;
+    use crate::executor::probe::tests::{Executed, Floor, Validators};
+    use commonware_consensus::aggregation::scheme::ed25519;
+    use commonware_cryptography::{
+        Signer as _,
+        ed25519::{PrivateKey, PublicKey},
+    };
     use commonware_parallel::Sequential;
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{NZDuration, NZUsize};
@@ -560,6 +743,72 @@ mod tests {
                     .item
                     .height,
                 Height::new(3)
+            );
+        });
+    }
+
+    #[test]
+    fn outsiders_cannot_fill_the_bounded_request_queue_against_validators() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            let validators = Validators::start(&mut context, 4).await;
+            let (mut probe, _mailbox) = Probe::new(Config {
+                context: context.child("queued"),
+                scheme: validators.schemes[0].clone(),
+                strategy: Sequential,
+                blocker: validators
+                    .oracle
+                    .control(validators.participants[0].clone()),
+                block_codec: (),
+                floor_codec: (),
+                retry_timeout: NZDuration!(Duration::from_millis(100)),
+                max_response_size: NZUsize!(1024 * 1024),
+                mailbox_size: NZUsize!(16),
+            });
+            let mut sender = validators.senders[0].clone();
+            let source = validators.sources[0].clone();
+            let interval = source.interval();
+            let request =
+                wire::Message::<ed25519::Scheme, Executed, Floor>::RequestAt(OutputIndex::new(5))
+                    .encode();
+
+            // Outsiders take one slot per validator. The next outsider is dropped.
+            let outsiders = validators.participants.len() as u64;
+            for seed in 0..=outsiders {
+                let outsider = PrivateKey::from_seed(1_000 + seed).public_key();
+                probe
+                    .receive(
+                        outsider,
+                        IoBuf::from(request.clone()),
+                        &mut sender,
+                        &source,
+                        interval,
+                    )
+                    .await;
+            }
+            assert_eq!(probe.pending.len(), validators.participants.len());
+            assert_eq!(probe.lookups.len(), validators.participants.len());
+
+            // A validator still gets one slot. Its retry cannot displace the pending bound.
+            let member = validators.participants[1].clone();
+            for bound in [5, 7] {
+                let request = wire::Message::<ed25519::Scheme, Executed, Floor>::RequestAt(
+                    OutputIndex::new(bound),
+                );
+                probe
+                    .receive(
+                        member.clone(),
+                        IoBuf::from(request.encode()),
+                        &mut sender,
+                        &source,
+                        interval,
+                    )
+                    .await;
+            }
+            assert!(probe.pending.contains(&member));
+            assert_eq!(probe.lookups.len(), validators.participants.len() + 1);
+            assert_eq!(
+                probe.lookups.back(),
+                Some(&(member, Lookup::Checkpoint(OutputIndex::new(5))))
             );
         });
     }

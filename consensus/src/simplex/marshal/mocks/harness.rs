@@ -3995,7 +3995,10 @@ pub fn floor_retains_processed_predecessor<H: TestHarness>() {
 
         // Installing the floor prunes before it dispatches block 20, so processing 20 means
         // pruning finished.
-        mailbox.set_floor(floor.unwrap());
+        assert_eq!(
+            mailbox.install_floor(floor.unwrap()).await,
+            Some(Height::new(20))
+        );
         while mailbox.get_processed().await.map(Processed::height) != Some(Height::new(20)) {
             context.sleep(Duration::from_millis(10)).await;
         }
@@ -5339,13 +5342,182 @@ pub fn finalization_floors<H: TestHarness>() {
         )
         .await;
         setup_network_links(&mut oracle, &participants, LINK).await;
-        assert_eq!(Floors::install(&fresh.mailbox, forged).await.unwrap(), None);
-        assert_eq!(
-            Floors::install(&fresh.mailbox, floor).await.unwrap(),
-            Some(OutputIndex::new(3))
-        );
-        assert_eq!(Floors::install(&fresh.mailbox, older).await.unwrap(), None);
+        let bound = OutputIndex::new(3);
+        for (candidate, at_most, expected) in [
+            (forged, bound, None),
+            (floor.clone(), OutputIndex::new(2), None),
+            (floor, bound, Some(bound)),
+            (older, bound, None),
+        ] {
+            let (commit, committed) = oneshot::channel();
+            assert_eq!(
+                Floors::install(&fresh.mailbox, candidate, at_most, commit)
+                    .await
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(committed.await.is_ok(), expected.is_some());
+        }
     })
+}
+
+/// A rejected local floor leaves acknowledgements live. A canceled fetch cannot block a lower
+/// floor or publish its anchor after that floor installs.
+pub fn bounded_floor_recovery<H: TestHarness>() {
+    const PREFIX: &str = "bounded-floor";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    let ((provider, two, four), checkpoint) = runner.start_and_recover(|mut context| async move {
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let provider = ConstantProvider::new(schemes[0].clone());
+        let [_, two, three, four] = finalized_chain::<H, 4>(&schemes);
+        // A cached certificate for this block would restore the tip on restart.
+        let seed_context = context.child("seed");
+        seed_uncached_block::<H>(&seed_context, PREFIX, &three.0).await;
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        let application = Application::manual_ack();
+        let marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            actor_config::<H>(PREFIX, provider.clone(), NZUsize!(1)),
+            application.clone(),
+            None,
+        )
+        .await;
+        let mailbox = &marshal.mailbox;
+        assert_eq!(Floors::resume_index(mailbox).await.unwrap(), None);
+        let (commit, committed) = oneshot::channel();
+        assert_eq!(
+            Floors::install(mailbox, three.1, OutputIndex::new(1), commit)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(committed.await.is_err());
+        assert!(mailbox.get_finalization(Height::new(3)).await.is_none());
+
+        // The genesis acknowledgement must still work while another fetch is pending.
+        let (commit, mut committed) = oneshot::channel();
+        let mut stalled = Box::pin(Floors::install(
+            mailbox,
+            four.1.clone(),
+            OutputIndex::new(3),
+            commit,
+        ));
+        assert!(futures::poll!(&mut stalled).is_pending());
+        assert_eq!(mailbox.get_processed().await, None);
+        assert_eq!(application.acknowledged().await, Height::zero());
+        while mailbox.get_processed().await.is_none() {
+            context.sleep(Duration::from_millis(1)).await;
+        }
+        committed.close();
+        assert_eq!(stalled.await.unwrap(), None);
+        (provider, two, four)
+    });
+
+    let (provider, checkpoint) =
+        deterministic::Runner::from(checkpoint).start_and_recover(move |context| async move {
+            let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+            let buffer = HeldBlocks::<H>::default();
+            buffer.insert(two.0);
+            let marshal = start_actor::<H, _, _, _>(
+                &context,
+                certificates,
+                blocks,
+                actor_config::<H>(PREFIX, provider.clone(), NZUsize!(1)),
+                Application::manual_ack(),
+                Some(buffer),
+            )
+            .await;
+            let mailbox = &marshal.mailbox;
+            assert_eq!(
+                Floors::resume_index(mailbox).await.unwrap(),
+                Some(OutputIndex::new(0))
+            );
+            assert!(mailbox.get_finalization(Height::new(3)).await.is_none());
+
+            let (commit, mut committed) = oneshot::channel();
+            let mut stalled = Box::pin(Floors::install(
+                mailbox,
+                four.1.clone(),
+                OutputIndex::new(3),
+                commit,
+            ));
+            assert!(futures::poll!(&mut stalled).is_pending());
+            let _ = mailbox.get_processed().await;
+            let fetch = marshal
+                .resolver
+                .fetches()
+                .into_iter()
+                .find(|fetch| fetch.key == handler::Key::Block(H::commitment(&four.0)))
+                .expect("missing anchor fetch");
+            // A lower checkpoint cannot displace the live fetch.
+            let (commit, rejected) = oneshot::channel();
+            let bound = OutputIndex::new(1);
+            assert_eq!(
+                Floors::install(mailbox, two.1.clone(), bound, commit)
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert!(rejected.await.is_err());
+            committed.close();
+
+            let (commit, committed) = oneshot::channel();
+            assert_eq!(
+                Floors::install(mailbox, two.1, bound, commit)
+                    .await
+                    .unwrap(),
+                Some(bound)
+            );
+            committed.await.unwrap();
+            assert_eq!(stalled.await.unwrap(), None);
+
+            // The highest permitted anchor is already processed. Reject the newer
+            // certificate without waiting for its block.
+            let (commit, committed) = oneshot::channel();
+            assert_eq!(
+                Floors::install(mailbox, four.1, OutputIndex::new(0), commit)
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert!(committed.await.is_err());
+
+            let block: VariantBlock<H> = four.0.into();
+            assert_eq!(
+                deliver(&marshal, fetch.key, fetch.subscriber, block.encode()).await,
+                Outcome::Resolved(Resolution::Complete)
+            );
+            assert_eq!(Floors::resume_index(mailbox).await.unwrap(), Some(bound));
+            assert!(mailbox.get_block(Height::new(4)).await.is_none());
+            provider
+        });
+
+    deterministic::Runner::from(checkpoint).start(move |context| async move {
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        let marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            actor_config::<H>(PREFIX, provider, NZUsize!(1)),
+            Application::manual_ack(),
+            None,
+        )
+        .await;
+        assert_eq!(
+            Floors::resume_index(&marshal.mailbox).await.unwrap(),
+            Some(OutputIndex::new(1))
+        );
+        assert!(
+            marshal
+                .mailbox
+                .get_finalization(Height::new(4))
+                .await
+                .is_none()
+        );
+    });
 }
 
 /// Test that pruning below an index keeps the newest floor at or below it, even when that floor's
