@@ -4,9 +4,12 @@
 //! SHA-NI on x86v4c or SHA2 instructions on Arm. SHA3-256 uses 64-bit Keccak lanes. On Armv9 an
 //! extra state runs in integer registers alongside the two vector lanes.
 
+use crate::scheme::MAX_L;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
+use commonware_cryptography::hash::{LaneKernel, find_counter, run_chains};
 use commonware_cryptography_keccak as keccak;
+use commonware_cryptography_sha256 as sha256;
 use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch};
 use core::array;
 #[cfg(test)]
@@ -25,7 +28,7 @@ const MAX_U32_LANES: usize = 16;
 const MAX_U64_LANES: usize = 8;
 
 /// One chain advancement job for cross-chain or cross-signature SIMD batching.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct ChainJob {
     /// Public tweak shared by all chains of one one-time key.
     pub(crate) key: [u8; 32],
@@ -35,45 +38,6 @@ pub struct ChainJob {
     pub(crate) start_pos: u32,
     /// Number of chain steps to execute.
     pub(crate) steps: u32,
-}
-
-/// Checks the digit sum and any required zero bits without storing the digits.
-#[inline(always)]
-pub(crate) fn digits_sum_matches(digest: &[u8], n: usize, w: usize, target_sum: u32) -> bool {
-    let mut sum = 0u32;
-    if w == 16 {
-        for &b in &digest[..n] {
-            sum += u32::from(b & 0x0f) + u32::from(b >> 4);
-        }
-    } else if w == 512 {
-        debug_assert_eq!(n, 16);
-        let w0 = u32::from_le_bytes(digest[0..4].try_into().unwrap());
-        let w1 = u32::from_le_bytes(digest[4..8].try_into().unwrap());
-        let w2 = u32::from_le_bytes(digest[8..12].try_into().unwrap());
-        let w3 = u32::from_le_bytes(digest[12..16].try_into().unwrap());
-        if (w3 >> 30) != 0 {
-            return false;
-        }
-        sum = (w0 & 0x1ff)
-            + ((w0 >> 9) & 0x1ff)
-            + ((w0 >> 18) & 0x1ff)
-            + (((w0 >> 27) | (w1 << 5)) & 0x1ff)
-            + ((w1 >> 4) & 0x1ff)
-            + ((w1 >> 13) & 0x1ff)
-            + ((w1 >> 22) & 0x1ff)
-            + (((w1 >> 31) | (w2 << 1)) & 0x1ff)
-            + ((w2 >> 8) & 0x1ff)
-            + ((w2 >> 17) & 0x1ff)
-            + (((w2 >> 26) | (w3 << 6)) & 0x1ff)
-            + ((w3 >> 3) & 0x1ff)
-            + ((w3 >> 12) & 0x1ff)
-            + ((w3 >> 21) & 0x1ff);
-    } else {
-        for &b in &digest[..n] {
-            sum += u32::from(b);
-        }
-    }
-    sum == target_sum
 }
 
 /// Writes the digits from low to high and returns their sum. W512 rejects a digest if either of its
@@ -1210,129 +1174,162 @@ fn simd_u16_zero_mask<S: Simd>(simd: S, diff: S::U32, hi_ff: S::U32, zero_u8: S:
     simd.u8_eq(simd.u32_as_u8(folded), zero_u8)
 }
 
-struct Blake3GrindOp<'a> {
-    base_key: &'a [u8; 32],
-    salt_prefix: &'a [u8],
-    n: usize,
-    w: usize,
-    target_sum: u32,
+/// Fixed inputs to the salt search. The final four salt bytes hold the winning counter.
+pub struct Grind<'a> {
+    pub(crate) base_key: &'a [u8; 32],
+    pub(crate) salt_prefix: &'a [u8],
+    pub(crate) n: usize,
+    pub(crate) w: usize,
+    pub(crate) target_sum: u32,
 }
 
-macro_rules! impl_blake3_grind_body {
-    ($self:ident, $simd:ident, $xof_fn:ident) => {{
-        let zero = $simd.u32_splat(0);
-        let mut key_s = [0u32; 8];
-        for w in 0..8 {
-            key_s[w] = u32::from_le_bytes($self.base_key[w * 4..w * 4 + 4].try_into().unwrap());
-        }
-        let r0_s = b3_hoisted_r0_columns_scalar(&key_s);
-        let target_v = $simd.u32_splat($self.target_sum);
-        let hi_ff = $simd.u32_splat(0xFFFF_FF00);
-        let zero_u8 = $simd.u8_splat(0);
+impl Grind<'_> {
+    /// Each lane holds one or more equal slots of little-endian digest words.
+    /// Compare the digit sums in parallel and extract bytes only on a match.
+    #[inline(always)]
+    fn search<S: Simd, const SLOTS: usize, const WORDS: usize>(
+        &self,
+        simd: S,
+        width: usize,
+        mut hash: impl FnMut(u32, usize) -> [S::U32; WORDS],
+    ) -> (u32, [u8; MAX_N]) {
+        let words = self.n / 4;
+        let target = simd.u32_splat(self.target_sum);
+        let hi_ff = simd.u32_splat(0xFFFF_FF00);
+        let zero = simd.u8_splat(0);
+        let stride = WORDS / SLOTS;
 
-        let mut m = [zero; 16];
-        let salt_words = $self.n / 4;
-        let salt_start_word = 16 - salt_words;
-        for w in 0..salt_words - 1 {
-            let off = w * 4;
-            m[salt_start_word + w] = $simd.u32_splat(u32::from_le_bytes(
-                $self.salt_prefix[off..off + 4].try_into().unwrap(),
-            ));
-        }
-
-        let lanes = S::U32_LANES;
-        let mut lane_offsets_arr = [0u32; MAX_U32_LANES];
-        for (i, slot) in lane_offsets_arr.iter_mut().enumerate() {
-            *slot = i as u32;
-        }
-        let lane_offsets = $simd.u32_load(&lane_offsets_arr);
-        let mut block_ctr_base = 0u32;
-
-        // A 16-byte digest supplies four candidates per lane. Scan lanes first and offsets second
-        // to preserve counter order.
-        if $self.n == 16 {
-            let zero_prefix = $self.salt_prefix[..12] == [0u8; 12];
-            loop {
-                m[15] = $simd.u32_add($simd.u32_splat(block_ctr_base), lane_offsets);
-                let out = if zero_prefix {
-                    $xof_fn::<S, 15>($simd, &r0_s, &key_s, &m)
-                } else {
-                    $xof_fn::<S, 12>($simd, &r0_s, &key_s, &m)
-                };
-                let d0 = simd_digit_diff($simd, &out[0..4], $self.w, target_v);
-                let d1 = simd_digit_diff($simd, &out[4..8], $self.w, target_v);
-                let d2 = simd_digit_diff($simd, &out[8..12], $self.w, target_v);
-                let d3 = simd_digit_diff($simd, &out[12..16], $self.w, target_v);
-                let any = $simd.u8_or(
-                    $simd.u8_or(
-                        simd_u16_zero_mask($simd, d0, hi_ff, zero_u8),
-                        simd_u16_zero_mask($simd, d1, hi_ff, zero_u8),
-                    ),
-                    $simd.u8_or(
-                        simd_u16_zero_mask($simd, d2, hi_ff, zero_u8),
-                        simd_u16_zero_mask($simd, d3, hi_ff, zero_u8),
-                    ),
+        // A batch with no matching lane needs no scalar inspection.
+        find_counter(
+            0..=u32::MAX,
+            width,
+            #[inline(always)]
+            |first, count| {
+                let out = hash(first, count);
+                let mut any = zero;
+                let diffs: [S::U32; SLOTS] = array::from_fn(
+                    #[inline(always)]
+                    |slot| {
+                        let start = slot * stride;
+                        let diff =
+                            simd_digit_diff(simd, &out[start..start + words], self.w, target);
+                        any = simd.u8_or(any, simd_u16_zero_mask(simd, diff, hi_ff, zero));
+                        diff
+                    },
                 );
-                if $simd.u8_any(any) {
-                    let mut diffs = [[0u32; MAX_U32_LANES]; 4];
-                    $simd.u32_store(d0, &mut diffs[0]);
-                    $simd.u32_store(d1, &mut diffs[1]);
-                    $simd.u32_store(d2, &mut diffs[2]);
-                    $simd.u32_store(d3, &mut diffs[3]);
-                    for lane in 0..lanes {
-                        for (j, chunk_diffs) in diffs.iter().enumerate() {
-                            if chunk_diffs[lane] == 0 {
-                                let mut digest = [0u8; MAX_N];
-                                let mut row = [0u32; MAX_U32_LANES];
-                                let base_w = j * 4;
-                                for w in 0..4 {
-                                    $simd.u32_store(out[base_w + w], &mut row);
-                                    digest[w * 4..w * 4 + 4]
-                                        .copy_from_slice(&row[lane].to_le_bytes());
-                                }
-                                let ctr = ((block_ctr_base + lane as u32) << 2) | (j as u32);
-                                return (ctr, digest);
-                            }
-                        }
-                    }
+                if !simd.u8_any(any) {
+                    return None;
                 }
-                block_ctr_base = block_ctr_base.wrapping_add(lanes as u32);
-            }
+                let mut rows = [[0; MAX_U32_LANES]; SLOTS];
+                for (row, diff) in rows.iter_mut().zip(diffs) {
+                    simd.u32_store(diff, row);
+                }
+                Some((rows, out))
+            },
+            #[inline(always)]
+            |(diffs, out), offset| {
+                let lane = offset / SLOTS;
+                let slot = offset % SLOTS;
+                if diffs[slot][lane] != 0 {
+                    return None;
+                }
+                let mut digest = [0; MAX_N];
+                let mut row = [0; MAX_U32_LANES];
+                for (dst, &word) in digest[..self.n]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(&out[slot * stride..])
+                {
+                    simd.u32_store(word, &mut row);
+                    *dst = row[lane].to_le_bytes();
+                }
+                Some(digest)
+            },
+        )
+        .expect("WOTS+C salt counter exhausted")
+    }
+
+    /// BLAKE3 splits a 64-byte output into four 16-byte or two 32-byte slots.
+    ///
+    /// ```text
+    ///                lane 0       lane 1
+    ///     n = 16     0 1 2 3      4 5 6 7
+    ///     n = 24/32  0 1          2 3
+    /// ```
+    #[inline(always)]
+    fn blake3<S: Simd, const SLOTS: usize>(
+        &self,
+        simd: S,
+        compress: impl Fn(&[u32; 16], &[u32; 8], &[S::U32; 16]) -> [S::U32; 16],
+    ) -> (u32, [u8; MAX_N]) {
+        // The key and leading zeros fix the column half of round zero.
+        let key = self.base_key.as_chunks::<4>().0;
+        let key = array::from_fn(|i| u32::from_le_bytes(key[i]));
+        let r0 = b3_hoisted_r0_columns_scalar(&key);
+        let words = self.n / 4;
+        let mut block = [simd.u32_splat(0); 16];
+        for (word, bytes) in block[16 - words..15]
+            .iter_mut()
+            .zip(self.salt_prefix.as_chunks::<4>().0)
+        {
+            *word = simd.u32_splat(u32::from_le_bytes(*bytes));
+        }
+
+        // One block counter identifies all slots in a lane.
+        let offsets = simd.u32_load(&array::from_fn::<_, MAX_U32_LANES, _>(|i| i as u32));
+        self.search::<S, SLOTS, 16>(
+            simd,
+            S::U32_LANES * SLOTS,
+            #[inline(always)]
+            |first, _| {
+                block[15] = simd.u32_add(simd.u32_splat(first / SLOTS as u32), offsets);
+                compress(&r0, &key, &block)
+            },
+        )
+    }
+
+    /// The salt, SHA-256 padding and bit length follow a full block holding the base key.
+    #[inline(always)]
+    fn sha256_block(&self) -> [u32; 16] {
+        let mut block = [0; 16];
+        let words = self.n / 4;
+        for (word, bytes) in block[..words - 1]
+            .iter_mut()
+            .zip(self.salt_prefix.as_chunks::<4>().0)
+        {
+            *word = u32::from_be_bytes(*bytes);
+        }
+        block[words] = 0x8000_0000;
+        block[15] = ((64 + self.n) * 8) as u32;
+        block
+    }
+}
+
+pub(crate) struct Blake3GrindOp<'a>(pub(crate) Grind<'a>);
+
+// With a zero salt prefix, only the last word can be nonzero.
+macro_rules! blake3_grind {
+    ($op:expr, $simd:expr, $compress:ident) => {{
+        let op = $op;
+        if op.n != 16 {
+            op.blake3::<S, 2>(
+                $simd,
+                #[inline(always)]
+                |r, k, m| $compress::<S, 8>($simd, r, k, m),
+            )
+        } else if op.salt_prefix[..12] == [0; 12] {
+            op.blake3::<S, 4>(
+                $simd,
+                #[inline(always)]
+                |r, k, m| $compress::<S, 15>($simd, r, k, m),
+            )
         } else {
-            // Wider nodes use one candidate from each 32-byte half of the output.
-            let out_words_n = $self.n / 4;
-            loop {
-                m[15] = $simd.u32_add($simd.u32_splat(block_ctr_base), lane_offsets);
-                let out = $xof_fn::<S, 8>($simd, &r0_s, &key_s, &m);
-                let d0 = simd_digit_diff($simd, &out[0..out_words_n], $self.w, target_v);
-                let d1 = simd_digit_diff($simd, &out[8..8 + out_words_n], $self.w, target_v);
-                let any = $simd.u8_or(
-                    simd_u16_zero_mask($simd, d0, hi_ff, zero_u8),
-                    simd_u16_zero_mask($simd, d1, hi_ff, zero_u8),
-                );
-                if $simd.u8_any(any) {
-                    let mut diffs = [[0u32; MAX_U32_LANES]; 2];
-                    $simd.u32_store(d0, &mut diffs[0]);
-                    $simd.u32_store(d1, &mut diffs[1]);
-                    for lane in 0..lanes {
-                        for (j, chunk_diffs) in diffs.iter().enumerate() {
-                            if chunk_diffs[lane] == 0 {
-                                let mut digest = [0u8; MAX_N];
-                                let mut row = [0u32; MAX_U32_LANES];
-                                let base_w = j * 8;
-                                for w in 0..out_words_n {
-                                    $simd.u32_store(out[base_w + w], &mut row);
-                                    digest[w * 4..w * 4 + 4]
-                                        .copy_from_slice(&row[lane].to_le_bytes());
-                                }
-                                let ctr = ((block_ctr_base + lane as u32) << 1) | (j as u32);
-                                return (ctr, digest);
-                            }
-                        }
-                    }
-                }
-                block_ctr_base = block_ctr_base.wrapping_add(lanes as u32);
-            }
+            op.blake3::<S, 4>(
+                $simd,
+                #[inline(always)]
+                |r, k, m| $compress::<S, 12>($simd, r, k, m),
+            )
         }
     }};
 }
@@ -1342,7 +1339,7 @@ impl<S: Simd> Operation<S> for Blake3GrindOp<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) -> Self::Output {
-        impl_blake3_grind_body!(self, simd, b3_compress_xof64_from_r0_scalar_portable)
+        blake3_grind!(self.0, simd, b3_compress_xof64_from_r0_scalar_portable)
     }
 
     #[inline(always)]
@@ -1350,25 +1347,8 @@ impl<S: Simd> Operation<S> for Blake3GrindOp<'_> {
     where
         S: ArmV9,
     {
-        impl_blake3_grind_body!(self, simd, b3_compress_xof64_from_r0_scalar_arm_v9)
+        blake3_grind!(self.0, simd, b3_compress_xof64_from_r0_scalar_arm_v9)
     }
-}
-
-/// Returns the lowest valid salt counter and the corresponding digest in counter order.
-pub(crate) fn blake3_grind_salt(
-    base_key: &[u8; 32],
-    salt_prefix: &[u8],
-    n: usize,
-    w: usize,
-    target_sum: u32,
-) -> (u32, [u8; MAX_N]) {
-    dispatch(Blake3GrindOp {
-        base_key,
-        salt_prefix,
-        n,
-        w,
-        target_sum,
-    })
 }
 
 /// Advances BLAKE3 chains, optionally retaining intermediate nodes for signing.
@@ -1965,8 +1945,55 @@ impl<S: Simd> Operation<S> for Blake3ChainsOp<'_> {
     }
 }
 
-/// Groups chains by remaining length when they span multiple batches. Table columns stay in job
-/// order, so recording bypasses the sort.
+/// Group similar chain lengths while keeping table columns in input order.
+fn grouped_chains(
+    jobs: &mut [ChainJob],
+    table: Option<(&mut [u32], usize)>,
+    run: impl FnOnce(&mut [ChainJob], Option<(&mut [u32], usize)>),
+) {
+    if jobs.is_empty() {
+        return;
+    }
+    if table.is_some() || jobs.iter().all(|j| j.steps == jobs[0].steps) {
+        run(jobs, table);
+        return;
+    }
+
+    // Keep a single signature on the stack, including its permutation.
+    let mut indices;
+    let mut heap_order;
+    let order: &mut [usize] = if jobs.len() <= MAX_L {
+        indices = array::from_fn::<_, MAX_L, _>(|i| i);
+        &mut indices[..jobs.len()]
+    } else {
+        heap_order = (0..jobs.len()).collect::<Vec<_>>();
+        &mut heap_order
+    };
+    order.sort_unstable_by(|&a, &b| jobs[b].steps.cmp(&jobs[a].steps));
+
+    // Gather only the active jobs, preserving each chain's original position.
+    let mut local;
+    let mut heap_jobs;
+    let sorted: &mut [ChainJob] = if jobs.len() <= MAX_L {
+        local = [ChainJob::default(); MAX_L];
+        for (dst, &index) in local.iter_mut().zip(order.iter()) {
+            *dst = jobs[index];
+        }
+        &mut local[..jobs.len()]
+    } else {
+        heap_jobs = order.iter().map(|&index| jobs[index]).collect::<Vec<_>>();
+        &mut heap_jobs
+    };
+    run(sorted, None);
+
+    // The barrier keeps the clear observable without a volatile store per byte.
+    for (src, &index) in sorted.iter_mut().zip(order.iter()) {
+        jobs[index] = *src;
+        src.val.fill(0);
+    }
+    zeroize::optimization_barrier(sorted);
+}
+
 pub(crate) fn blake3_run_chains(
     jobs: &mut [ChainJob],
     n: usize,
@@ -1987,48 +2014,13 @@ pub(crate) fn blake3_run_chains(
     // Sorting cannot reduce the longest chain in a single group.
     let simd_lanes = dispatch(LanesOp);
     let single_wave_32 = simd_lanes == 16 && n == 16 && jobs.len() == 32;
-    let uniform =
-        jobs.len() <= simd_lanes || single_wave_32 || jobs.iter().all(|j| j.steps == jobs[0].steps);
-    if table.is_some() || uniform {
+    if jobs.len() <= simd_lanes || single_wave_32 {
         dispatch(Blake3ChainsOp { jobs, n, table });
         return;
     }
-
-    // Keep the permutation and sorted jobs on the stack for small batches.
-    if jobs.len() <= 32 {
-        let len = jobs.len();
-        let mut order = [0usize; 32];
-        for (i, slot) in order.iter_mut().enumerate().take(len) {
-            *slot = i;
-        }
-        order[..len].sort_unstable_by(|&a, &b| jobs[b].steps.cmp(&jobs[a].steps));
-        let mut sorted = [jobs[0]; 32];
-        for i in 0..len {
-            sorted[i] = jobs[order[i]];
-        }
-        dispatch(Blake3ChainsOp {
-            jobs: &mut sorted[..len],
-            n,
-            table: None,
-        });
-        for i in 0..len {
-            jobs[order[i]] = sorted[i];
-        }
-        return;
-    }
-
-    // Restore the original job order after running the sorted chains.
-    let mut order: Vec<usize> = (0..jobs.len()).collect();
-    order.sort_unstable_by(|&a, &b| jobs[b].steps.cmp(&jobs[a].steps));
-    let mut sorted: Vec<ChainJob> = order.iter().map(|&idx| jobs[idx]).collect();
-    dispatch(Blake3ChainsOp {
-        jobs: &mut sorted,
-        n,
-        table: None,
+    grouped_chains(jobs, table, |jobs, table| {
+        dispatch(Blake3ChainsOp { jobs, n, table })
     });
-    for (pos, &orig_idx) in order.iter().enumerate() {
-        jobs[orig_idx] = sorted[pos];
-    }
 }
 
 /// Fills two independent tables for 16 chains of 16-byte nodes per key. AVX-512 can advance both
@@ -2160,165 +2152,6 @@ pub(crate) fn blake3_run_two_keys_16(
     });
 }
 
-/// Initial SHA-256 chaining words before the padded key block.
-const SHA256_IV: [u32; 8] = [
-    0x6a09_e667,
-    0xbb67_ae85,
-    0x3c6e_f372,
-    0xa54f_f53a,
-    0x510e_527f,
-    0x9b05_688c,
-    0x1f83_d9ab,
-    0x5be0_cd19,
-];
-
-/// SHA-256 round constants in message schedule order.
-const SHA256_K: [u32; 64] = [
-    0x428a_2f98,
-    0x7137_4491,
-    0xb5c0_fbcf,
-    0xe9b5_dba5,
-    0x3956_c25b,
-    0x59f1_11f1,
-    0x923f_82a4,
-    0xab1c_5ed5,
-    0xd807_aa98,
-    0x1283_5b01,
-    0x2431_85be,
-    0x550c_7dc3,
-    0x72be_5d74,
-    0x80de_b1fe,
-    0x9bdc_06a7,
-    0xc19b_f174,
-    0xe49b_69c1,
-    0xefbe_4786,
-    0x0fc1_9dc6,
-    0x240c_a1cc,
-    0x2de9_2c6f,
-    0x4a74_84aa,
-    0x5cb0_a9dc,
-    0x76f9_88da,
-    0x983e_5152,
-    0xa831_c66d,
-    0xb003_27c8,
-    0xbf59_7fc7,
-    0xc6e0_0bf3,
-    0xd5a7_9147,
-    0x06ca_6351,
-    0x1429_2967,
-    0x27b7_0a85,
-    0x2e1b_2138,
-    0x4d2c_6dfc,
-    0x5338_0d13,
-    0x650a_7354,
-    0x766a_0abb,
-    0x81c2_c92e,
-    0x9272_2c85,
-    0xa2bf_e8a1,
-    0xa81a_664b,
-    0xc24b_8b70,
-    0xc76c_51a3,
-    0xd192_e819,
-    0xd699_0624,
-    0xf40e_3585,
-    0x106a_a070,
-    0x19a4_c116,
-    0x1e37_6c08,
-    0x2748_774c,
-    0x34b0_bcb5,
-    0x391c_0cb3,
-    0x4ed8_aa4a,
-    0x5b9c_ca4f,
-    0x682e_6ff3,
-    0x748f_82ee,
-    0x78a5_636f,
-    0x84c8_7814,
-    0x8cc7_0208,
-    0x90be_fffa,
-    0xa450_6ceb,
-    0xbef9_a3f7,
-    0xc671_78f2,
-];
-
-#[inline(always)]
-fn sha256_compress_lanes<S: Simd>(simd: S, h_in: &[S::U32; 8], w_in: &[S::U32; 16]) -> [S::U32; 8] {
-    let mut w = *w_in;
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *h_in;
-
-    // A circular schedule retains the sixteen words needed to derive the next word.
-    for round in 0..64 {
-        let wi = if round < 16 {
-            w[round]
-        } else {
-            let w15 = w[(round + 1) & 15];
-            let w2 = w[(round + 14) & 15];
-            let s0 = simd.u32_xor(
-                simd.u32_xor(
-                    simd.u32_rotate_right::<7>(w15),
-                    simd.u32_rotate_right::<18>(w15),
-                ),
-                simd.u32_shr::<3>(w15),
-            );
-            let s1 = simd.u32_xor(
-                simd.u32_xor(
-                    simd.u32_rotate_right::<17>(w2),
-                    simd.u32_rotate_right::<19>(w2),
-                ),
-                simd.u32_shr::<10>(w2),
-            );
-            let nw = simd.u32_add(
-                simd.u32_add(w[round & 15], s0),
-                simd.u32_add(w[(round + 9) & 15], s1),
-            );
-            w[round & 15] = nw;
-            nw
-        };
-
-        let s1 = simd.u32_xor(
-            simd.u32_xor(
-                simd.u32_rotate_right::<6>(e),
-                simd.u32_rotate_right::<11>(e),
-            ),
-            simd.u32_rotate_right::<25>(e),
-        );
-        let ch = simd.u32_select(e, f, g);
-        let t1 = simd.u32_add(
-            simd.u32_add(simd.u32_add(h, s1), ch),
-            simd.u32_add(simd.u32_splat(SHA256_K[round]), wi),
-        );
-
-        let s0 = simd.u32_xor(
-            simd.u32_xor(
-                simd.u32_rotate_right::<2>(a),
-                simd.u32_rotate_right::<13>(a),
-            ),
-            simd.u32_rotate_right::<22>(a),
-        );
-        let maj = simd.u32_or(simd.u32_and(a, b), simd.u32_and(c, simd.u32_or(a, b)));
-        let t2 = simd.u32_add(s0, maj);
-
-        h = g;
-        g = f;
-        f = e;
-        e = simd.u32_add(d, t1);
-        d = c;
-        c = b;
-        b = a;
-        a = simd.u32_add(t1, t2);
-    }
-
-    [
-        simd.u32_add(a, h_in[0]),
-        simd.u32_add(b, h_in[1]),
-        simd.u32_add(c, h_in[2]),
-        simd.u32_add(d, h_in[3]),
-        simd.u32_add(e, h_in[4]),
-        simd.u32_add(f, h_in[5]),
-        simd.u32_add(g, h_in[6]),
-        simd.u32_add(h, h_in[7]),
-    ]
-}
-
 /// Computes `SHA-256(key || 32 zero bytes || node || pos_le)[..n]`. The key fills its own block, so
 /// its chaining value can be reused. The node and position take at most 36 bytes and fit with the
 /// padding in one more block.
@@ -2355,290 +2188,169 @@ pub(crate) fn sha256_salt_hash_scalar(base_key: &[u8; 32], salt: &[u8], n: usize
     out[..n].copy_from_slice(&d[..n]);
 }
 
-/// SHA-256 state `[A, B, C, D, E, F, G, H]` as the Armv8 SHA2 registers `[A, B, C, D]` and
-/// `[E, F, G, H]`.
-#[inline(always)]
-fn sha256_neon_state<S: Neon>(simd: S, h: &[u32; 8]) -> [S::U32x4; 2] {
-    [simd.u32x4_load(&h[..4]), simd.u32x4_load(&h[4..])]
-}
+// Each SHA instruction stream holds two state registers and four message registers.
+type Sha256State<S> = [<S as Simd>::U32x4; 2];
+type Sha256Block<S> = [<S as Simd>::U32x4; 4];
 
-/// Compresses one block per independent SHA-256 stream using Arm SHA2 instructions. Interleaving
-/// four-round groups lets one stream advance while another waits for its state.
+/// Absorb the zero-padded key block once per distinct key.
 #[inline(always)]
-fn sha256_neon_compress<S: Neon, const L: usize>(
+fn sha256_key_midstate<S: Simd>(
     simd: S,
-    state: &[[S::U32x4; 2]; L],
-    blocks: &[[u32; 16]; L],
-) -> [[u32; 8]; L] {
-    let mut w: [[S::U32x4; 4]; L] =
-        array::from_fn(|s| array::from_fn(|q| simd.u32x4_load(&blocks[s][4 * q..])));
-    let mut abcd: [S::U32x4; L] = array::from_fn(|s| state[s][0]);
-    let mut efgh: [S::U32x4; L] = array::from_fn(|s| state[s][1]);
-
-    // Group `g` runs rounds 4g..4g+4 with `w[g % 4] = W[4g..4g+4]`, then replaces it
-    // with `W[4g+16..4g+20]`.
-    for g in 0..16 {
-        let k = simd.u32x4_load(&SHA256_K[4 * g..]);
-        for s in 0..L {
-            let wk = simd.u32x4_add(w[s][g % 4], k);
-            if g < 12 {
-                w[s][g % 4] = simd.sha256_su1(
-                    simd.sha256_su0(w[s][g % 4], w[s][(g + 1) % 4]),
-                    w[s][(g + 2) % 4],
-                    w[s][(g + 3) % 4],
-                );
-            }
-            let prev = abcd[s];
-            abcd[s] = simd.sha256_h(prev, efgh[s], wk);
-            efgh[s] = simd.sha256_h2(efgh[s], prev, wk);
-        }
-    }
-
-    let mut out = [[0u32; 8]; L];
-    for s in 0..L {
-        simd.u32x4_store(simd.u32x4_add(abcd[s], state[s][0]), &mut out[s][..4]);
-        simd.u32x4_store(simd.u32x4_add(efgh[s], state[s][1]), &mut out[s][4..]);
-    }
-    out
+    key: &[u8; 32],
+    compress: impl Fn(&[Sha256State<S>; 1], [Sha256Block<S>; 1]) -> [Sha256State<S>; 1],
+) -> Sha256State<S> {
+    let iv = [
+        simd.u32x4_load(&sha256::IV),
+        simd.u32x4_load(&sha256::IV[4..]),
+    ];
+    let zero = simd.u32x4_load(&[0; 4]);
+    let block = [
+        simd.u32x4_load_be(key),
+        simd.u32x4_load_be(&key[16..]),
+        zero,
+        zero,
+    ];
+    compress(&[iv], [block])[0]
 }
 
-/// Interleave independent SHA-NI streams so one can issue while another waits for its state.
-///
-/// ```text
-/// SHA256RNDS2    [H G D C] [F E B A]  ->  [F' E' B' A']
-/// after 2 rounds [F E B A]            ->  [H' G' D' C']
-/// ```
-#[inline(always)]
-fn sha256_x86_compress<S: X86V4C, const L: usize>(
+/// SHA-256 instruction streams share a key midstate when adjacent jobs use the same tweak.
+struct Sha256Streams<'a, S: Simd, const L: usize, K, C> {
     simd: S,
-    state: &[[S::U32x4; 2]; L],
-    blocks: &[[u32; 16]; L],
-) -> [[u32; 8]; L] {
-    // Each stream keeps the next sixteen schedule words in four registers.
-    let mut w: [[S::U32x4; 4]; L] =
-        array::from_fn(|s| array::from_fn(|q| simd.u32x4_load(&blocks[s][4 * q..])));
-    let mut abef: [S::U32x4; L] = array::from_fn(|s| state[s][0]);
-    let mut cdgh: [S::U32x4; L] = array::from_fn(|s| state[s][1]);
-
-    // Advance four rounds and replace the consumed words with their successors.
-    for g in 0..16 {
-        let k = simd.u32x4_load(&SHA256_K[4 * g..]);
-        for s in 0..L {
-            let wk = simd.u32x4_add(w[s][g % 4], k);
-            if g < 12 {
-                let first = simd.sha256_msg1(w[s][g % 4], w[s][(g + 1) % 4]);
-                let last = w[s][(g + 3) % 4];
-                let middle = simd.u32x4_align::<1>(w[s][(g + 2) % 4], last);
-                w[s][g % 4] = simd.sha256_msg2(simd.u32x4_add(first, middle), last);
-            }
-            cdgh[s] = simd.sha256_rounds2(cdgh[s], abef[s], wk);
-            abef[s] = simd.sha256_rounds2(abef[s], cdgh[s], simd.u32x4_shuffle::<0xee>(wk));
-        }
-    }
-
-    // Add the initial state before restoring the digest word order.
-    let mut out = [[0u32; 8]; L];
-    for s in 0..L {
-        let x = simd.u32x4_shuffle::<0x1b>(simd.u32x4_add(abef[s], state[s][0]));
-        let y = simd.u32x4_shuffle::<0x1b>(simd.u32x4_add(cdgh[s], state[s][1]));
-        simd.u32x4_store(simd.u32x4_zip64_lo(x, y), &mut out[s][..4]);
-        simd.u32x4_store(simd.u32x4_zip64_hi(x, y), &mut out[s][4..]);
-    }
-    out
+    op: Sha256ChainsOp<'a>,
+    key_midstate: K,
+    compress: C,
+    cached: Option<([u8; 32], Sha256State<S>)>,
+    mids: [Sha256State<S>; L],
+    blocks: [[u32; 16]; L],
 }
 
-#[inline(always)]
-fn sha256_key_block(key: &[u8; 32]) -> [u32; 16] {
-    let mut block = [0u32; 16];
-    for (word, bytes) in block.iter_mut().zip(key.as_chunks::<4>().0) {
-        *word = u32::from_be_bytes(*bytes);
-    }
-    block
-}
-
-#[inline(always)]
-fn sha256_neon_key_midstate<S: Neon>(simd: S, key: &[u8; 32]) -> [S::U32x4; 2] {
-    let iv = sha256_neon_state(simd, &SHA256_IV);
-    let mid = sha256_neon_compress(simd, &[iv], &[sha256_key_block(key)])[0];
-    sha256_neon_state(simd, &mid)
-}
-
-#[inline(always)]
-fn sha256_x86_key_midstate<S: X86V4C>(simd: S, key: &[u8; 32]) -> [S::U32x4; 2] {
-    let pack = |[a, b, c, d, e, f, g, h]: [u32; 8]| {
-        [
-            simd.u32x4_load(&[f, e, b, a]),
-            simd.u32x4_load(&[h, g, d, c]),
-        ]
-    };
-    let iv = pack(SHA256_IV);
-    let mid = sha256_x86_compress(simd, &[iv], &[sha256_key_block(key)])[0];
-    pack(mid)
-}
-
-/// Tests `L` consecutive salt counters per group. Inspect streams in order to select the smallest
-/// match.
-#[inline(always)]
-fn sha256_neon_grind<S: Neon, const L: usize>(
-    simd: S,
-    op: Sha256GrindOp<'_>,
-) -> (u32, [u8; MAX_N]) {
-    let mid = [sha256_neon_key_midstate(simd, op.base_key); L];
-
-    // Block 1 holds the salt prefix, little-endian counter and SHA-256 padding.
-    let salt_words = op.n / 4;
-    let mut block = [0u32; 16];
-    for (word, bytes) in block[..salt_words - 1]
-        .iter_mut()
-        .zip(op.salt_prefix.as_chunks::<4>().0)
-    {
-        *word = u32::from_be_bytes(*bytes);
-    }
-    block[salt_words] = 0x8000_0000;
-    let total_bits = ((64 + op.n) as u64) * 8;
-    block[14] = (total_bits >> 32) as u32;
-    block[15] = total_bits as u32;
-
-    // Vary only the counter word across streams and check candidates in counter order.
-    let mut blocks = [block; L];
-
-    let mut ctr_base = 0u32;
-    loop {
-        for (s, block) in blocks.iter_mut().enumerate() {
-            block[salt_words - 1] = ctr_base.wrapping_add(s as u32).swap_bytes();
-        }
-        let out = sha256_neon_compress(simd, &mid, &blocks);
-        for (s, words) in out.iter().enumerate() {
-            let mut digest = [0u8; MAX_N];
-            for (bytes, word) in digest[..op.n].as_chunks_mut::<4>().0.iter_mut().zip(words) {
-                *bytes = word.to_be_bytes();
-            }
-            if digits_sum_matches(&digest, op.n, op.w, op.target_sum) {
-                return (ctr_base.wrapping_add(s as u32), digest);
+impl<S: Simd, const L: usize, K, C> Sha256Streams<'_, S, L, K, C> {
+    /// Table rows hold one word of the same step across all jobs.
+    #[inline(always)]
+    fn record(&mut self, lane: usize, job: usize, step: u32) {
+        if let Some((ref mut table, total)) = self.op.table {
+            let words = self.op.n / 4;
+            for (i, &word) in self.blocks[lane][..words].iter().enumerate() {
+                table[(step as usize * words + i) * total + job] = word.swap_bytes();
             }
         }
-        ctr_base = ctr_base.wrapping_add(L as u32);
     }
 }
 
-/// Advances `L` interleaved SHA-256 streams. A completed chain frees its stream for the next job.
-/// Unused streams at the tail discard the compression result. Table writes stop at each chain's
-/// last step.
+impl<S: Simd, const L: usize, K, C> LaneKernel for Sha256Streams<'_, S, L, K, C>
+where
+    K: Fn(&[u8; 32]) -> Sha256State<S>,
+    C: Fn(&[Sha256State<S>; L], [Sha256Block<S>; L]) -> [Sha256State<S>; L],
+{
+    #[inline(always)]
+    fn lanes(&self) -> usize {
+        L
+    }
+
+    #[inline(always)]
+    fn load(&mut self, lane: usize, job: usize) -> u32 {
+        // Record the start row even for a zero-step job.
+        let words = self.op.n / 4;
+        let input = &self.op.jobs[job];
+        for (word, bytes) in self.blocks[lane][..words]
+            .iter_mut()
+            .zip(input.val.as_chunks::<4>().0)
+        {
+            *word = u32::from_be_bytes(*bytes);
+        }
+        let steps = input.steps;
+        self.record(lane, job, 0);
+        if steps == 0 {
+            return 0;
+        }
+
+        // The position is a little-endian suffix of the current node.
+        let input = &self.op.jobs[job];
+        self.blocks[lane][words] = input.start_pos.swap_bytes();
+        self.mids[lane] = match self.cached {
+            Some((key, mid)) if key == input.key => mid,
+            _ => {
+                let mid = (self.key_midstate)(&input.key);
+                self.cached = Some((input.key, mid));
+                mid
+            }
+        };
+        steps
+    }
+
+    #[inline(always)]
+    fn step(&mut self) {
+        let simd = self.simd;
+        let input =
+            array::from_fn(|s| array::from_fn(|q| simd.u32x4_load(&self.blocks[s][4 * q..])));
+        let out = (self.compress)(&self.mids, input);
+
+        // Retain the position and padding after the truncated digest.
+        for (block, [abcd, efgh]) in self.blocks.iter_mut().zip(out) {
+            simd.u32x4_store(abcd, block);
+            if self.op.n > 16 {
+                let mut tail = [0; 4];
+                simd.u32x4_store(efgh, &mut tail);
+                block[4..self.op.n / 4].copy_from_slice(&tail[..self.op.n / 4 - 4]);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn advance(&mut self, lane: usize, job: usize) {
+        let pos = &mut self.blocks[lane][self.op.n / 4];
+        let next = pos.swap_bytes() + 1;
+        *pos = next.swap_bytes();
+        self.record(lane, job, next - self.op.jobs[job].start_pos);
+    }
+
+    #[inline(always)]
+    fn save(&mut self, lane: usize, job: usize) {
+        self.record(lane, job, self.op.jobs[job].steps);
+        let output = &mut self.op.jobs[job];
+        for (bytes, word) in output.val[..self.op.n]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&self.blocks[lane])
+        {
+            *bytes = word.to_be_bytes();
+        }
+        output.start_pos += output.steps;
+        output.steps = 0;
+    }
+}
+
 #[inline(always)]
 fn sha256_interleaved_chains<S: Simd, const L: usize>(
     simd: S,
     op: Sha256ChainsOp<'_>,
-    key_midstate: impl Fn(&[u8; 32]) -> [S::U32x4; 2],
-    compress: impl Fn(&[[S::U32x4; 2]; L], &[[u32; 16]; L]) -> [[u32; 8]; L],
+    key_midstate: impl Fn(&[u8; 32]) -> Sha256State<S>,
+    compress: impl Fn(&[Sha256State<S>; L], [Sha256Block<S>; L]) -> [Sha256State<S>; L],
 ) {
-    /// A vacant stream has no job index to update.
-    const IDLE: usize = usize::MAX;
+    // All streams share the padding after the node and position.
+    let count = op.jobs.len();
+    let mut tail = [0; 16];
+    tail[op.n / 4 + 1] = 0x8000_0000;
+    tail[15] = ((64 + op.n + 4) * 8) as u32;
+    let mut kernel = Sha256Streams {
+        simd,
+        op,
+        key_midstate,
+        compress,
+        cached: None,
+        mids: [[simd.u32x4_load(&[0; 4]); 2]; L],
+        blocks: [tail; L],
+    };
 
-    let Sha256ChainsOp { jobs, n, mut table } = op;
-    let val_words = n / 4;
-
-    // The second block holds the current node, little-endian position and SHA-256 padding.
-    let mut tail = [0u32; 16];
-    tail[val_words + 1] = 0x8000_0000;
-    let total_bits = ((64 + n + 4) as u64) * 8;
-    tail[14] = (total_bits >> 32) as u32;
-    tail[15] = total_bits as u32;
-
-    let mut mids = [[simd.u32x4_load(&[0; 4]); 2]; L];
-    let mut blocks = [tail; L];
-    let mut slots = [IDLE; L];
-    let mut done = [0u32; L];
-    let mut cached: Option<([u8; 32], [S::U32x4; 2])> = None;
-    let mut next = 0;
-    loop {
-        // Refill idle streams. Jobs without steps only record their start row.
-        let mut busy = false;
-        for s in 0..L {
-            while slots[s] == IDLE && next < jobs.len() {
-                let job = &jobs[next];
-                let mut block = tail;
-                for (word, bytes) in block[..val_words]
-                    .iter_mut()
-                    .zip(job.val.as_chunks::<4>().0)
-                {
-                    *word = u32::from_be_bytes(*bytes);
-                }
-                if let Some((ref mut tbl, total_jobs)) = table {
-                    for (w, &word) in block[..val_words].iter().enumerate() {
-                        tbl[w * total_jobs + next] = word.swap_bytes();
-                    }
-                }
-                if job.steps > 0 {
-                    mids[s] = match cached {
-                        Some((key, mid)) if key == job.key => mid,
-                        _ => {
-                            let mid = key_midstate(&job.key);
-                            cached = Some((job.key, mid));
-                            mid
-                        }
-                    };
-                    blocks[s] = block;
-                    slots[s] = next;
-                    done[s] = 0;
-                }
-                next += 1;
-            }
-            busy |= slots[s] != IDLE;
-        }
-        if !busy {
-            break;
-        }
-
-        // Advance every busy stream one step. Idle streams compress stale blocks.
-        for s in 0..L {
-            if slots[s] != IDLE {
-                blocks[s][val_words] = (jobs[slots[s]].start_pos + done[s]).swap_bytes();
-            }
-        }
-        let out = compress(&mids, &blocks);
-        for s in 0..L {
-            let j = slots[s];
-            if j == IDLE {
-                continue;
-            }
-            blocks[s][..val_words].copy_from_slice(&out[s][..val_words]);
-            done[s] += 1;
-            if let Some((ref mut tbl, total_jobs)) = table {
-                let row = done[s] as usize * val_words;
-                for (w, &word) in out[s][..val_words].iter().enumerate() {
-                    tbl[(row + w) * total_jobs + j] = word.swap_bytes();
-                }
-            }
-            if done[s] == jobs[j].steps {
-                for (bytes, word) in jobs[j].val[..n]
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(&out[s])
-                {
-                    *bytes = word.to_be_bytes();
-                }
-                slots[s] = IDLE;
-            }
-        }
-    }
-
-    for job in jobs.iter_mut() {
-        job.start_pos += job.steps;
-        job.steps = 0;
-    }
-    for block in &mut blocks {
+    // Process jobs in order and clear the buffered nodes.
+    run_chains(&mut kernel, 0..count);
+    for block in &mut kernel.blocks {
         block.zeroize();
     }
 }
 
-struct Sha256GrindOp<'a> {
-    base_key: &'a [u8; 32],
-    salt_prefix: &'a [u8],
-    n: usize,
-    w: usize,
-    target_sum: u32,
-}
+pub(crate) struct Sha256GrindOp<'a>(pub(crate) Grind<'a>);
 
 impl<S: Simd> Operation<S> for Sha256GrindOp<'_> {
     type Output = (u32, [u8; MAX_N]);
@@ -2648,82 +2360,122 @@ impl<S: Simd> Operation<S> for Sha256GrindOp<'_> {
     where
         S: Neon,
     {
-        sha256_neon_grind::<S, 4>(simd, self)
+        // Interleave four streams with the same initial chaining value.
+        let op = self.0;
+        let mid = sha256_key_midstate(
+            simd,
+            op.base_key,
+            #[inline(always)]
+            |mid, blocks| sha256::compress_neon(simd, mid, blocks),
+        );
+        let mut blocks = [op.sha256_block(); 4];
+
+        // The four counter bytes are little-endian inside a big-endian SHA-256 word.
+        op.search::<S, 1, 8>(
+            simd,
+            blocks.len(),
+            #[inline(always)]
+            |first, count| {
+                for (lane, block) in blocks[..count].iter_mut().enumerate() {
+                    block[op.n / 4 - 1] = (first + lane as u32).swap_bytes();
+                }
+                let input =
+                    array::from_fn(|s| array::from_fn(|q| simd.u32x4_load(&blocks[s][4 * q..])));
+                let states = sha256::compress_neon(simd, &[mid; 4], input);
+
+                // Transpose each half of the state into one candidate per lane.
+                //
+                //     SHA states          Digit input
+                //     A0 B0 C0 D0         A0 A1 A2 A3
+                //     A1 B1 C1 D1    ->   B0 B1 B2 B3
+                //     A2 B2 C2 D2         C0 C1 C2 C3
+                //     A3 B3 C3 D3         D0 D1 D2 D3
+                let mut out = [simd.u32_splat(0); 8];
+                for half in 0..2 {
+                    let [a, b, c, d] = states.map(|state| state[half]);
+                    let ab = [simd.u32x4_zip_lo(a, b), simd.u32x4_zip_hi(a, b)];
+                    let cd = [simd.u32x4_zip_lo(c, d), simd.u32x4_zip_hi(c, d)];
+                    for i in 0..2 {
+                        let pair = [
+                            simd.u32x4_zip64_lo(ab[i], cd[i]),
+                            simd.u32x4_zip64_hi(ab[i], cd[i]),
+                        ];
+                        for (j, word) in pair.into_iter().enumerate() {
+                            let mut bytes = [0; 16];
+                            simd.u32x4_store_be(word, &mut bytes);
+                            out[4 * half + 2 * i + j] = simd.u32_load_le(&bytes);
+                        }
+                    }
+                }
+                out
+            },
+        )
     }
 
     #[inline(always)]
     fn portable(self, simd: S) -> Self::Output {
-        let zero = simd.u32_splat(0);
-        let mut iv = [zero; 8];
-        for i in 0..8 {
-            iv[i] = simd.u32_splat(SHA256_IV[i]);
-        }
+        self.run_words(
+            simd,
+            #[inline(always)]
+            |state, block| sha256::compress_many(simd, state, block),
+        )
+    }
 
-        // Block 0 holds the 32-byte base key followed by 32 zero bytes.
-        let mut blk0 = [zero; 16];
-        for w in 0..8 {
-            blk0[w] = simd.u32_splat(u32::from_be_bytes(
-                self.base_key[w * 4..w * 4 + 4].try_into().unwrap(),
-            ));
-        }
-        let mid = sha256_compress_lanes(simd, &iv, &blk0);
-
-        // Block 1 holds the salt and SHA-256 padding.
-        let salt_words = self.n / 4;
-        let mut blk1 = [zero; 16];
-        for w in 0..salt_words - 1 {
-            blk1[w] = simd.u32_splat(u32::from_be_bytes(
-                self.salt_prefix[w * 4..w * 4 + 4].try_into().unwrap(),
-            ));
-        }
-        blk1[salt_words] = simd.u32_splat(0x8000_0000);
-        let total_bits = ((64 + self.n) as u64) * 8;
-        blk1[14] = simd.u32_splat((total_bits >> 32) as u32);
-        blk1[15] = simd.u32_splat(total_bits as u32);
-
-        let lanes = S::U32_LANES;
-        let mut ctr_base = 0u32;
-        loop {
-            // Salt counter is stored as little-endian bytes, loaded as big-endian word in SHA-256.
-            let mut ctr_be = [0u32; MAX_U32_LANES];
-            for (lane, slot) in ctr_be.iter_mut().enumerate().take(lanes) {
-                *slot = (ctr_base + lane as u32).swap_bytes();
-            }
-            blk1[salt_words - 1] = simd.u32_load(&ctr_be);
-
-            let state = sha256_compress_lanes(simd, &mid, &blk1);
-            let mut ow = [[0u32; MAX_U32_LANES]; 8];
-            for w in 0..salt_words {
-                simd.u32_store(state[w], &mut ow[w]);
-            }
-            for lane in 0..lanes {
-                let mut digest = [0u8; MAX_N];
-                for (w, row) in ow.iter().enumerate().take(salt_words) {
-                    digest[w * 4..w * 4 + 4].copy_from_slice(&row[lane].to_be_bytes());
-                }
-                if digits_sum_matches(&digest, self.n, self.w, self.target_sum) {
-                    return (ctr_base + lane as u32, digest);
-                }
-            }
-            ctr_base = ctr_base.wrapping_add(lanes as u32);
-        }
+    #[inline(always)]
+    fn x86_v4c(self, simd: S) -> Self::Output
+    where
+        S: X86V4C,
+    {
+        self.run_words(
+            simd,
+            #[inline(always)]
+            |state, block| sha256::compress_many_x86_v4c(simd, state, block),
+        )
     }
 }
 
-pub(crate) fn sha256_grind_salt(
-    base_key: &[u8; 32],
-    salt_prefix: &[u8],
-    n: usize,
-    w: usize,
-    target_sum: u32,
-) -> (u32, [u8; MAX_N]) {
-    dispatch(Sha256GrindOp {
-        base_key,
-        salt_prefix,
-        n,
-        w,
-        target_sum,
-    })
+impl Sha256GrindOp<'_> {
+    #[inline(always)]
+    fn run_words<S: Simd>(
+        self,
+        simd: S,
+        compress: impl Fn(&[S::U32; 8], [S::U32; 16]) -> [S::U32; 8],
+    ) -> (u32, [u8; MAX_N]) {
+        // Absorb the common key block before varying the salt.
+        let op = self.0;
+        let iv = sha256::IV.map(|w| simd.u32_splat(w));
+        let mut key = [simd.u32_splat(0); 16];
+        for (word, bytes) in key.iter_mut().zip(op.base_key.as_chunks::<4>().0) {
+            *word = simd.u32_splat(u32::from_be_bytes(*bytes));
+        }
+        let mid = compress(&iv, key);
+        let mut block = op.sha256_block().map(|w| simd.u32_splat(w));
+
+        // Load a consecutive counter in each active lane.
+        op.search::<S, 1, 8>(
+            simd,
+            S::U32_LANES,
+            #[inline(always)]
+            |first, count| {
+                let mut counters = [0; MAX_U32_LANES];
+                for (lane, slot) in counters[..count].iter_mut().enumerate() {
+                    *slot = (first + lane as u32).swap_bytes();
+                }
+                block[op.n / 4 - 1] = simd.u32_load(&counters);
+
+                // Reverse the bytes in each SHA-256 word for the little-endian digit layout.
+                let mut state = compress(&mid, block);
+                for word in &mut state {
+                    *word = simd.u32_select(
+                        simd.u32_splat(0xff00_ff00),
+                        simd.u32_rotate_right::<8>(*word),
+                        simd.u32_rotate_right::<24>(*word),
+                    );
+                }
+                state
+            },
+        )
+    }
 }
 
 struct Sha256ChainsOp<'a> {
@@ -2744,9 +2496,16 @@ impl<S: Simd> Operation<S> for Sha256ChainsOp<'_> {
             simd,
             self,
             #[inline(always)]
-            |key| sha256_neon_key_midstate(simd, key),
+            |key| {
+                sha256_key_midstate(
+                    simd,
+                    key,
+                    #[inline(always)]
+                    |mid, blocks| sha256::compress_neon(simd, mid, blocks),
+                )
+            },
             #[inline(always)]
-            |mids, blocks| sha256_neon_compress(simd, mids, blocks),
+            |mids, blocks| sha256::compress_neon(simd, mids, blocks),
         );
     }
 
@@ -2774,22 +2533,45 @@ impl<S: Simd> Operation<S> for Sha256ChainsOp<'_> {
                 simd,
                 self,
                 #[inline(always)]
-                |key| sha256_x86_key_midstate(simd, key),
+                |key| {
+                    sha256_key_midstate(
+                        simd,
+                        key,
+                        #[inline(always)]
+                        |mid, blocks| sha256::compress_sha_ni(simd, mid, blocks),
+                    )
+                },
                 #[inline(always)]
-                |mids, blocks| sha256_x86_compress(simd, mids, blocks),
+                |mids, blocks| sha256::compress_sha_ni(simd, mids, blocks),
             );
         } else {
-            self.portable(simd);
+            self.run_words(
+                simd,
+                #[inline(always)]
+                |state, block| sha256::compress_many_x86_v4c(simd, state, block),
+            );
         }
     }
 
     #[inline(always)]
-    fn portable(mut self, simd: S) {
+    fn portable(self, simd: S) {
+        self.run_words(
+            simd,
+            #[inline(always)]
+            |state, block| sha256::compress_many(simd, state, block),
+        );
+    }
+}
+
+impl Sha256ChainsOp<'_> {
+    #[inline(always)]
+    fn run_words<S: Simd>(
+        mut self,
+        simd: S,
+        compress: impl Fn(&[S::U32; 8], [S::U32; 16]) -> [S::U32; 8],
+    ) {
         let zero = simd.u32_splat(0);
-        let mut iv = [zero; 8];
-        for i in 0..8 {
-            iv[i] = simd.u32_splat(SHA256_IV[i]);
-        }
+        let iv = sha256::IV.map(|w| simd.u32_splat(w));
         let lanes = S::U32_LANES;
         let val_words = self.n / 4;
         let total_bits = ((64 + self.n + 4) as u64) * 8;
@@ -2828,7 +2610,7 @@ impl<S: Simd> Operation<S> for Sha256ChainsOp<'_> {
             for w in 0..8 {
                 blk0[w] = simd.u32_load(&key_w[w]);
             }
-            let mid = sha256_compress_lanes(simd, &iv, &blk0);
+            let mid = compress(&iv, blk0);
 
             let mut cur_val = [zero; 8];
             for w in 0..val_words {
@@ -2862,7 +2644,7 @@ impl<S: Simd> Operation<S> for Sha256ChainsOp<'_> {
                 }
                 blk1[val_words] = simd.u32_load(&pos_be);
 
-                let next = sha256_compress_lanes(simd, &mid, &blk1);
+                let next = compress(&mid, blk1);
                 let mask = simd.u32_load(&mask_arr);
                 for w in 0..val_words {
                     cur_val[w] = simd.u32_select(mask, next[w], cur_val[w]);
@@ -2902,29 +2684,9 @@ pub(crate) fn sha256_run_chains(
     n: usize,
     table: Option<(&mut [u32], usize)>,
 ) {
-    if jobs.is_empty() {
-        return;
-    }
-    if table.is_some() || jobs.len() <= 1 || jobs.iter().all(|j| j.steps == jobs[0].steps) {
-        dispatch(Sha256ChainsOp { jobs, n, table });
-        return;
-    }
-
-    // Group similar chain lengths while retaining the inverse mapping to job order.
-    let mut order: Vec<usize> = (0..jobs.len()).collect();
-    order.sort_unstable_by(|&a, &b| jobs[b].steps.cmp(&jobs[a].steps));
-    let mut sorted: Vec<ChainJob> = order.iter().map(|&idx| jobs[idx]).collect();
-    dispatch(Sha256ChainsOp {
-        jobs: &mut sorted,
-        n,
-        table: None,
+    grouped_chains(jobs, table, |jobs, table| {
+        dispatch(Sha256ChainsOp { jobs, n, table })
     });
-    for (pos, &orig_idx) in order.iter().enumerate() {
-        jobs[orig_idx] = sorted[pos];
-    }
-    for job in &mut sorted {
-        job.val.zeroize();
-    }
 }
 
 /// Bytes absorbed per SHA3-256 permutation, including any padding.
@@ -3032,13 +2794,7 @@ impl<S: Simd> Operation<S> for Sha3Width {
     }
 }
 
-struct Sha3GrindOp<'a> {
-    base_key: &'a [u8; 32],
-    salt_prefix: &'a [u8],
-    n: usize,
-    w: usize,
-    target_sum: u32,
-}
+pub(crate) struct Sha3GrindOp<'a>(pub(crate) Grind<'a>);
 
 impl<S: Simd> Operation<S> for Sha3GrindOp<'_> {
     type Output = (u32, [u8; MAX_N]);
@@ -3046,12 +2802,12 @@ impl<S: Simd> Operation<S> for Sha3GrindOp<'_> {
     #[inline(always)]
     fn portable(self, simd: S) -> Self::Output {
         // The counter occupies the top half of the last salt word.
+        let op = self.0;
         let lanes = simd.execute(Sha3Width);
-        let out_words = self.n / 8;
-        let in_len = 32 + self.n;
+        let in_len = 32 + op.n;
         let mut base = [0u8; SHA3_RATE];
-        base[..32].copy_from_slice(self.base_key);
-        base[32..in_len - 4].copy_from_slice(&self.salt_prefix[..self.n - 4]);
+        base[..32].copy_from_slice(op.base_key);
+        base[32..in_len - 4].copy_from_slice(&op.salt_prefix[..op.n - 4]);
         base[in_len] = 0x06;
         base[SHA3_RATE - 1] = 0x80;
         let mut block = Sha3Block([[0; MAX_U64_LANES]; SHA3_RATE / 8]);
@@ -3061,41 +2817,33 @@ impl<S: Simd> Operation<S> for Sha3GrindOp<'_> {
         let ctr_word = in_len / 8 - 1;
         let low = block.0[ctr_word][0];
 
-        // Wrapping keeps a three-lane group valid across the end of the counter space.
-        let mut ctr_base = 0u32;
-        loop {
-            for (lane, slot) in block.0[ctr_word][..lanes].iter_mut().enumerate() {
-                *slot = low | (u64::from(ctr_base.wrapping_add(lane as u32)) << 32);
-            }
-            let words = simd.execute(&block);
-            for lane in 0..lanes {
-                let mut digest = [0u8; MAX_N];
-                for (row, bytes) in words[..out_words].iter().zip(digest.as_chunks_mut::<8>().0) {
-                    *bytes = row[lane].to_le_bytes();
+        // A final partial batch can occur with three Armv9 streams.
+        op.search::<S, 1, 8>(
+            simd,
+            lanes,
+            #[inline(always)]
+            |first, count| {
+                for (lane, slot) in block.0[ctr_word][..count].iter_mut().enumerate() {
+                    *slot = low | (u64::from(first + lane as u32) << 32);
                 }
-                if digits_sum_matches(&digest, self.n, self.w, self.target_sum) {
-                    return (ctr_base.wrapping_add(lane as u32), digest);
-                }
-            }
-            ctr_base = ctr_base.wrapping_add(lanes as u32);
-        }
-    }
-}
+                let digest = simd.execute(&block);
 
-pub(crate) fn sha3_grind_salt(
-    base_key: &[u8; 32],
-    salt_prefix: &[u8],
-    n: usize,
-    w: usize,
-    target_sum: u32,
-) -> (u32, [u8; MAX_N]) {
-    dispatch(Sha3GrindOp {
-        base_key,
-        salt_prefix,
-        n,
-        w,
-        target_sum,
-    })
+                // Split each Keccak word into consecutive low and high digit words.
+                let mut out = [simd.u32_splat(0); 8];
+                for (pair, row) in out.chunks_exact_mut(2).zip(digest) {
+                    let mut lo = [0; MAX_U32_LANES];
+                    let mut hi = [0; MAX_U32_LANES];
+                    for (lane, word) in row.into_iter().enumerate() {
+                        lo[lane] = word as u32;
+                        hi[lane] = (word >> 32) as u32;
+                    }
+                    pair[0] = simd.u32_load(&lo);
+                    pair[1] = simd.u32_load(&hi);
+                }
+                out
+            },
+        )
+    }
 }
 
 struct Sha3ChainsOp<'a> {
@@ -3167,29 +2915,9 @@ impl<S: Simd> Operation<S> for Sha3ChainsOp<'_> {
 }
 
 pub(crate) fn sha3_run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>) {
-    if jobs.is_empty() {
-        return;
-    }
-    if table.is_some() || jobs.len() <= 1 || jobs.iter().all(|j| j.steps == jobs[0].steps) {
-        dispatch(Sha3ChainsOp { jobs, n, table });
-        return;
-    }
-
-    // Sorting keeps long chains together. Scatter the resulting nodes back to input order.
-    let mut order: Vec<usize> = (0..jobs.len()).collect();
-    order.sort_unstable_by(|&a, &b| jobs[b].steps.cmp(&jobs[a].steps));
-    let mut sorted: Vec<ChainJob> = order.iter().map(|&idx| jobs[idx]).collect();
-    dispatch(Sha3ChainsOp {
-        jobs: &mut sorted,
-        n,
-        table: None,
+    grouped_chains(jobs, table, |jobs, table| {
+        dispatch(Sha3ChainsOp { jobs, n, table })
     });
-    for (pos, &orig_idx) in order.iter().enumerate() {
-        jobs[orig_idx] = sorted[pos];
-    }
-    for job in &mut sorted {
-        job.val.zeroize();
-    }
 }
 
 #[cfg(test)]
@@ -3310,32 +3038,47 @@ mod tests {
         kind: u8,
     }
 
+    impl RunGrind<'_> {
+        fn check_first_match(&self) {
+            let (counter, digest) = backends::run!(self);
+            let hash = match self.kind {
+                0 => blake3_salt_hash_scalar,
+                1 => sha256_salt_hash_scalar,
+                _ => sha3_salt_hash_scalar,
+            };
+
+            // Check every earlier counter independently of the batch and slot layout.
+            let mut salt = [0; MAX_N];
+            salt[..self.n - 4].copy_from_slice(&self.salt_prefix[..self.n - 4]);
+            let mut expected = [0; MAX_N];
+            for i in 0..=counter {
+                salt[self.n - 4..self.n].copy_from_slice(&i.to_le_bytes());
+                hash(self.base_key, &salt, self.n, &mut expected);
+                assert_eq!(
+                    extract_digits(&expected, self.n, self.w, &mut [0; MAX_L])
+                        == Some(self.target_sum),
+                    i == counter,
+                );
+            }
+            assert_eq!(digest, expected);
+        }
+    }
+
     impl<S: Simd> Operation<S> for &RunGrind<'_> {
         type Output = (u32, [u8; MAX_N]);
 
         fn portable(self, simd: S) -> Self::Output {
+            let grind = Grind {
+                base_key: self.base_key,
+                salt_prefix: self.salt_prefix,
+                n: self.n,
+                w: self.w,
+                target_sum: self.target_sum,
+            };
             match self.kind {
-                0 => simd.execute(Blake3GrindOp {
-                    base_key: self.base_key,
-                    salt_prefix: self.salt_prefix,
-                    n: self.n,
-                    w: self.w,
-                    target_sum: self.target_sum,
-                }),
-                1 => simd.execute(Sha256GrindOp {
-                    base_key: self.base_key,
-                    salt_prefix: self.salt_prefix,
-                    n: self.n,
-                    w: self.w,
-                    target_sum: self.target_sum,
-                }),
-                _ => simd.execute(Sha3GrindOp {
-                    base_key: self.base_key,
-                    salt_prefix: self.salt_prefix,
-                    n: self.n,
-                    w: self.w,
-                    target_sum: self.target_sum,
-                }),
+                0 => simd.execute(Blake3GrindOp(grind)),
+                1 => simd.execute(Sha256GrindOp(grind)),
+                _ => simd.execute(Sha3GrindOp(grind)),
             }
         }
     }
@@ -3393,21 +3136,15 @@ mod tests {
             // Check both the derived salt prefix and the all-zero prefix used by chained
             // signatures.
             for prefix in [&salt_prefix, &[0u8; MAX_N]] {
-                let (ctr, digest) = backends::run!(&RunGrind {
+                RunGrind {
                     base_key: &base_key,
                     salt_prefix: prefix,
                     n,
                     w,
                     target_sum: s,
                     kind: 0,
-                });
-                let mut full_salt = [0u8; MAX_N];
-                full_salt[..n - 4].copy_from_slice(&prefix[..n - 4]);
-                full_salt[n - 4..n].copy_from_slice(&ctr.to_le_bytes());
-                let mut expected = [0u8; MAX_N];
-                blake3_salt_hash_scalar(&base_key, &full_salt, n, &mut expected);
-                assert_eq!(&digest[..n], &expected[..n]);
-                assert!(digits_sum_matches(&digest, n, w, s));
+                }
+                .check_first_match();
             }
         }
 
@@ -3698,21 +3435,15 @@ mod tests {
                 with_table: true,
             });
 
-            let (ctr, digest) = backends::run!(&RunGrind {
+            RunGrind {
                 base_key: &base_key,
                 salt_prefix: &salt_prefix,
                 n,
                 w,
                 target_sum: s,
                 kind: 1,
-            });
-            let mut full_salt = [0u8; MAX_N];
-            full_salt[..n - 4].copy_from_slice(&salt_prefix[..n - 4]);
-            full_salt[n - 4..n].copy_from_slice(&ctr.to_le_bytes());
-            let mut expected = [0u8; MAX_N];
-            sha256_salt_hash_scalar(&base_key, &full_salt, n, &mut expected);
-            assert_eq!(&digest[..n], &expected[..n]);
-            assert!(digits_sum_matches(&digest, n, w, s));
+            }
+            .check_first_match();
         }
     }
 
@@ -3757,21 +3488,15 @@ mod tests {
                 with_table: true,
             });
 
-            let (ctr, digest) = backends::run!(&RunGrind {
+            RunGrind {
                 base_key: &base_key,
                 salt_prefix: &salt_prefix,
                 n,
                 w,
                 target_sum: s,
                 kind: 2,
-            });
-            let mut full_salt = [0u8; MAX_N];
-            full_salt[..n - 4].copy_from_slice(&salt_prefix[..n - 4]);
-            full_salt[n - 4..n].copy_from_slice(&ctr.to_le_bytes());
-            let mut expected = [0u8; MAX_N];
-            sha3_salt_hash_scalar(&base_key, &full_salt, n, &mut expected);
-            assert_eq!(&digest[..n], &expected[..n]);
-            assert!(digits_sum_matches(&digest, n, w, s));
+            }
+            .check_first_match();
         }
     }
 

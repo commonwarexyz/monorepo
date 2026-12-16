@@ -21,6 +21,7 @@ commonware-codec.workspace = true
 commonware-cryptography.workspace = true
 commonware-cryptography-blake3.workspace = true
 commonware-cryptography-keccak.workspace = true
+commonware-cryptography-sha256.workspace = true
 commonware-formatting.workspace = true
 commonware-macros.workspace = true
 commonware-parallel.workspace = true
@@ -59,6 +60,7 @@ std = [
 	"commonware-codec/std",
 	"commonware-cryptography-blake3/std",
 	"commonware-cryptography-keccak/std",
+	"commonware-cryptography-sha256/std",
 	"commonware-cryptography/std",
 	"commonware-formatting/std",
 	"commonware-macros/std",

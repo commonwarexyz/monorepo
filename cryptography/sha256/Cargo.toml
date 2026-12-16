@@ -1,0 +1,29 @@
+[package]
+name = "commonware-cryptography-sha256"
+edition.workspace = true
+rust-version.workspace = true
+publish = true
+version.workspace = true
+license.workspace = true
+description = "Batched SHA-256 block compression with commonware-simd."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/cryptography/sha256"
+documentation = "https://docs.rs/commonware-cryptography-sha256"
+
+[lints]
+workspace = true
+
+[dependencies]
+commonware-macros.workspace = true
+commonware-simd.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+
+[lib]
+bench = false
+
+[features]
+default = [ "std" ]
+std = [ "commonware-macros/std", "commonware-simd/std" ]

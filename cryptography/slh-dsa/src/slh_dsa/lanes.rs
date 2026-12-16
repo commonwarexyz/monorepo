@@ -1,25 +1,14 @@
 //! Schedule independent tweakable hashes across SIMD lanes.
 //!
-//! [run] starts the longest chains first and refills a lane when its current chain ends. Each step
-//! in a WOTS+ chain uses the preceding output and increments the hash address for the next step.
-//! The step counts come from public data.
-//!
-//! ```text
-//!     Chains A, B and C need 5, 3 and 2 steps.
-//!
-//!     step      1 2 3 4 5
-//!     lane 0    A A A A A
-//!     lane 1    B B B C C
-//! ```
+//! Run the longest public chains first. Keep the original job indices so completed
+//! chains can write their outputs in message order.
 
 use super::{Adrs, MAX_N};
+use commonware_cryptography::hash::{LaneKernel, run_chains};
 use core::ops::Range;
 
 /// Maximum jobs per call to [run]. [chunks] splits longer lists.
 pub(crate) const MAX_JOBS: usize = 512;
-
-/// Maximum number of simultaneous jobs in a kernel.
-pub(crate) const MAX_LANES: usize = 16;
 
 /// Step counts for jobs that hash once.
 pub(crate) const ONE_STEP: [u8; MAX_JOBS] = [1; MAX_JOBS];
@@ -86,78 +75,41 @@ impl Msgs<'_> {
     }
 }
 
-/// A multi-lane hash kernel driven by [run].
-pub(crate) trait LaneKernel {
-    /// Number of lanes hashed by one [Self::step], at most [MAX_LANES].
-    fn lanes(&self) -> usize;
-
-    /// Places job `job`'s address and message in `lane`.
-    fn load(&mut self, lane: usize, job: usize);
-
-    /// Writes `lane`'s latest output to job `job`.
-    fn save(&mut self, lane: usize, job: usize);
-
-    /// Prepares the next step using the latest output and the next hash address.
-    fn advance(&mut self, lane: usize);
-
-    /// Hashes all lanes once. Results from idle lanes are ignored.
-    fn step(&mut self);
-}
-
-/// Runs up to [MAX_JOBS] jobs. Each job takes `steps[j]` hashes and writes to its own output slot.
-/// A zero-step job leaves that slot untouched.
+/// Runs up to [MAX_JOBS] jobs with public lengths from 0 to 15.
+/// A zero-step job leaves its output untouched.
 #[inline(always)]
 pub(crate) fn run<K: LaneKernel>(kernel: &mut K, steps: &[u8]) {
-    let lanes = kernel.lanes();
-    assert!(steps.len() <= MAX_JOBS && lanes <= MAX_LANES);
+    assert!(steps.len() <= MAX_JOBS);
 
-    // Insertion sort is linear when the step counts agree. Zero-step jobs end up at the back.
+    // A PRF, a parent hash or a full WOTS+ chain uses the same length in every lane.
     let mut order = [0u16; MAX_JOBS];
-    for (i, &s) in steps.iter().enumerate() {
-        let mut k = i;
-        while k > 0 && steps[order[k - 1] as usize] < s {
-            order[k] = order[k - 1];
-            k -= 1;
+    let mut count = steps.len();
+    if steps.iter().all(|&s| s == steps[0]) {
+        for (i, slot) in order[..count].iter_mut().enumerate() {
+            *slot = i as u16;
         }
-        order[k] = i as u16;
-    }
-    let mut pending = order[..steps.iter().filter(|&&s| s > 0).count()]
-        .iter()
-        .map(|&j| j as usize);
+    } else {
+        // A WOTS+ digit selects at most 15 steps. Compute the end of each
+        // length's range, longest first, leaving zero-step jobs out.
+        let mut ends = [0usize; 16];
+        for &s in steps {
+            ends[usize::from(s)] += 1;
+        }
+        for s in (1..15).rev() {
+            ends[s] += ends[s + 1];
+        }
+        count = ends[1];
 
-    // Retain each job index so completions can write results in the original order.
-    let mut job = [0usize; MAX_LANES];
-    let mut remaining = [0u8; MAX_LANES];
-    let mut live = 0usize;
-    for lane in 0..lanes {
-        if let Some(j) = pending.next() {
-            job[lane] = j;
-            remaining[lane] = steps[j];
-            live += 1;
-            kernel.load(lane, j);
+        // Fill backwards to retain input order among equal lengths.
+        for (i, &s) in steps.iter().enumerate().rev() {
+            if s != 0 {
+                let end = &mut ends[usize::from(s)];
+                *end -= 1;
+                order[*end] = i as u16;
+            }
         }
     }
 
-    // Advance unfinished chains. Save a completed lane before assigning it another job.
-    while live > 0 {
-        kernel.step();
-        for lane in 0..lanes {
-            if remaining[lane] == 0 {
-                continue;
-            }
-            remaining[lane] -= 1;
-            if remaining[lane] > 0 {
-                kernel.advance(lane);
-                continue;
-            }
-            kernel.save(lane, job[lane]);
-            if let Some(j) = pending.next() {
-                job[lane] = j;
-                remaining[lane] = steps[j];
-                kernel.load(lane, j);
-            } else {
-                live -= 1;
-            }
-        }
-    }
+    // The scheduler writes results back by job index.
+    run_chains(kernel, order[..count].iter().map(|&j| usize::from(j)));
 }

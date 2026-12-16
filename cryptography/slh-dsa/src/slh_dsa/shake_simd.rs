@@ -14,8 +14,9 @@
 
 use super::{
     Adrs, clear_rows,
-    lanes::{self, LaneKernel, Msgs},
+    lanes::{self, Msgs},
 };
+use commonware_cryptography::hash::LaneKernel;
 use commonware_cryptography_keccak::{self as keccak, WORDS};
 use commonware_simd::{ArmV9, Operation, Simd, dispatch};
 use core::marker::PhantomData;
@@ -63,6 +64,7 @@ struct ShakeLanes<'a, S: Simd, P, const NW: usize, const MW: usize> {
     pk_seed: [S::U64; NW],
     pk_words: [u64; NW],
     adrs: &'a [Adrs],
+    steps: &'a [u8],
     msgs: Msgs<'a>,
     adrs_words: [[u64; MAX_U64_LANES]; 4],
     msg_words: [[u64; MAX_U64_LANES]; MW],
@@ -79,7 +81,7 @@ impl<S: Simd, P: Permute<S>, const NW: usize, const MW: usize> LaneKernel
     }
 
     #[inline(always)]
-    fn load(&mut self, lane: usize, job: usize) {
+    fn load(&mut self, lane: usize, job: usize) -> u32 {
         let bytes = self.adrs[job].as_bytes();
         for (w, chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
             self.adrs_words[w][lane] = u64::from_le_bytes(*chunk);
@@ -93,6 +95,7 @@ impl<S: Simd, P: Permute<S>, const NW: usize, const MW: usize> LaneKernel
         for (w, chunk) in chunks.enumerate() {
             self.msg_words[w][lane] = u64::from_le_bytes(*chunk);
         }
+        u32::from(self.steps[job])
     }
 
     #[inline(always)]
@@ -109,7 +112,7 @@ impl<S: Simd, P: Permute<S>, const NW: usize, const MW: usize> LaneKernel
     }
 
     #[inline(always)]
-    fn advance(&mut self, lane: usize) {
+    fn advance(&mut self, lane: usize, _: usize) {
         self.hash[lane] = self.hash[lane].wrapping_add(1);
         self.adrs_words[3][lane] = (self.adrs_words[3][lane] & 0xFFFF_FFFF)
             | (u64::from(self.hash[lane].swap_bytes()) << 32);
@@ -193,6 +196,7 @@ impl ShakeJobs<'_> {
             pk_seed: pk_words.map(|w| simd.u64_splat(w)),
             pk_words,
             adrs: self.adrs,
+            steps: self.steps,
             msgs: self.msgs,
             adrs_words: [[0; MAX_U64_LANES]; 4],
             msg_words: [[0; MAX_U64_LANES]; MW],

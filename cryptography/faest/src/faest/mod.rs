@@ -271,25 +271,18 @@ pub(crate) fn sign_with_randomness(
     // result must be independent of the number of lanes.
     let mut decoded = [0u16; MAX_TAU];
     let decom_len = params.com_size() * params.tau + params.t_open * lb;
-    let mut ctr = 0u32;
-    loop {
-        let (cand_ctr, cand_chall_3) = grind.find_next_candidate(ctr, lambda - params.w_grind);
-        decode_all_chall_3(&mut decoded, &cand_chall_3[..lb], params);
-        if bavc_open(
+    let (ctr, challenge) = grind.find_opening(lambda - params.w_grind, |candidate| {
+        decode_all_chall_3(&mut decoded, candidate, params);
+        bavc_open(
             &mut sig[off.decom_start..off.decom_start + decom_len],
             &bavc,
             &decoded[..params.tau],
             params,
-        ) {
-            sig[off.chall_3_start..off.chall_3_start + lb].copy_from_slice(&cand_chall_3[..lb]);
-            ctr = cand_ctr;
-            break;
-        }
-        ctr = cand_ctr
-            .checked_add(1)
-            .expect("FAEST grinding counter must not overflow");
-    }
+        )
+    });
 
+    // Commit the counter and challenge that produced this opening.
+    sig[off.chall_3_start..off.chall_3_start + lb].copy_from_slice(&challenge[..lb]);
     sig[off.ctr_start..off.ctr_start + 4].copy_from_slice(&ctr.to_le_bytes());
 }
 
