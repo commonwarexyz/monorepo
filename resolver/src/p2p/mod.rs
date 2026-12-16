@@ -126,12 +126,11 @@
 //! to serve data. Across attempts, sampling is with replacement: any eligible peer can be chosen
 //! again, including after a transient failure.
 //!
-//! Each time the resolver looks for a request to dispatch, it tries each eligible peer at most
-//! once, whatever the number of due keys. Rate-limit skips and locally rejected or closed sends
-//! continue with the remaining peers, without changing scores or `r`. Within one pass, each
-//! selection chooses its mode with the probabilities above and draws from the eligible peers that
-//! the pass has not yet tried. These temporary exclusions end with that pass: a later pass can
-//! choose any eligible peer again.
+//! In one pass over the due keys, the resolver tries each eligible peer at most once. For each draw
+//! it chooses a mode with the probabilities above and samples from the remaining eligible peers. If
+//! a peer is over quota or the local sender rejects the request or has closed, the resolver tries
+//! another peer without changing scores or `r`. All eligible peers can participate again in the
+//! next pass.
 //!
 //! Tracking a peer does not guarantee a connection. Sends to disconnected peers may be accepted
 //! locally and time out before a retry is scheduled.

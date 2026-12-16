@@ -212,8 +212,7 @@ impl<N: Array> Channels<N> {
         self.messenger.bind(mailbox);
     }
 
-    /// Returns the peers that the router publishes and that every registered channel sender sends
-    /// to for [`Recipients::All`].
+    /// Returns the router's peer list, which all registered channels use for [`Recipients::All`].
     pub(super) fn peers(&self) -> PeerList<N> {
         self.messenger.peers()
     }

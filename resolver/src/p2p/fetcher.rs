@@ -381,20 +381,19 @@ where
 
     /// Attempts to send a fetch request for a pending key.
     ///
-    /// Tries due keys in priority order until a send succeeds. For each key, tries
-    /// eligible peers in selection order. On success, the key moves from pending
-    /// to active. On failure, the key remains pending for retry.
+    /// Tries due keys in priority order until a send succeeds. For each key, tries eligible peers
+    /// in selection order. On success, the key moves from pending to active. On failure, the key
+    /// remains pending for retry.
     ///
-    /// Each draw selects an eligible peer that this call has not yet tried, so a call makes at
-    /// most one draw and one send attempt per eligible peer, whatever the number of due keys. A
-    /// failed submission counts against the peer, not the key, so a sender that rejects or
-    /// redirects by message content can keep later keys from reaching that peer.
+    /// Across all due keys, this call draws and tries each eligible peer at most once. A failed
+    /// submission excludes the peer for the rest of the scan. If the sender rejects or redirects
+    /// requests by content, later keys may never reach that peer.
     ///
-    /// If no request is submitted to its selected peer, schedules the next scan for the earliest
-    /// future key deadline, peer quota refill, or retry after a failed submission (the longer of
-    /// `retry_delay` and 1ms, because rejected submissions spend no quota). Without a wake time,
-    /// or when the scan starts at the clock limit and its next wake time equals that limit, the
-    /// queue waits for an external change.
+    /// If no submission includes its selected peer, the fetcher schedules the next scan for the
+    /// earliest future key deadline, quota refill or retry deadline. Rejections cost no quota, so
+    /// failed submissions set a retry deadline after the longer of `retry_delay` and 1ms. The queue
+    /// waits for an external change if there is no deadline or if the scan starts at the clock
+    /// limit and the next deadline is also at the limit.
     pub fn fetch<NetS: Sender<Name = N>>(
         &mut self,
         sender: &mut WrappedSender<NetS, wire::Message<Key>>,
@@ -3329,7 +3328,6 @@ mod tests {
         }
     }
 
-    /// A failed scan tries each peer once, whatever the number of due keys.
     #[test]
     fn test_failed_scan_tries_each_peer_once() {
         Runner::default().start(|context| async move {
@@ -3345,8 +3343,8 @@ mod tests {
             }));
             let mut sender = WrappedSender::new(RecordingSender(state.clone()));
 
-            // Each key tries only the peers that no earlier key tried. The first key tries its two
-            // targets, the second tries its one target that is left, and the third finds none.
+            // The first key uses both targets. Only one untried target remains for the second key,
+            // and the third has no untried peers.
             fetcher.add_targets(MockKey(1), peers[..2].iter().cloned());
             fetcher.add_targets(MockKey(2), peers[1..].iter().cloned());
             for key in 1..=3 {
@@ -3406,7 +3404,7 @@ mod tests {
         })
     }
 
-    /// A key whose eligible peers all failed for an earlier key in the scan draws nothing.
+    /// The fetcher skips the random draw if it already tried all eligible peers for earlier keys.
     #[test]
     fn test_failed_scan_skips_keys_without_untried_peers() {
         // A first key without targets tries every peer. Later keys without targets, or with

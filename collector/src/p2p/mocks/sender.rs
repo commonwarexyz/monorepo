@@ -37,8 +37,8 @@ impl<N: Array> Sender for Failing<N> {
 /// Recipients, first payload byte, and priority of each send made through a [Recording] sender.
 pub type Sent<N> = Arc<Mutex<Vec<(Recipients<N>, u8, bool)>>>;
 
-/// A sender that records the recipients, first payload byte, and priority of every send and
-/// reports each explicitly named recipient once as sent to.
+/// A sender that records the recipients, first payload byte, and priority of every send and returns
+/// each explicitly named recipient once.
 #[derive(Clone, Debug)]
 pub struct Recording<N: Array> {
     sent: Sent<N>,

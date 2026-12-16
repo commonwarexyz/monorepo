@@ -6,15 +6,14 @@ use commonware_runtime::{Clock, IoBufs, KeyedRateLimiter, Quota};
 use commonware_utils::{Array, sync::Mutex};
 use std::{cmp, collections::HashSet, fmt, mem, sync::Arc, time::SystemTime};
 
-/// The peers that a [`LimitedSender`] sends to for [`Recipients::All`].
+/// Broadcast recipients for [`LimitedSender`] ([`Recipients::All`]).
 ///
-/// Clones share one list. Each call to [`PeerList::set`] replaces the list and increments its
-/// version, even if the entries are the same. A [`LimitedSender`] reads the version and the list
-/// together on each send to [`Recipients::All`], and prunes its rate limiter when the version
-/// differs from the one it last read.
+/// Clones share the list. [`PeerList::set`] replaces it and increments its version even when the
+/// entries are identical. On each broadcast, the sender reads the list and version together and
+/// prunes its rate limiter if the version has changed since its last read.
 ///
-/// A sender reads the list while it holds its own lock. [`PeerList::set`] takes only the lock of
-/// the list, and holds it only to replace the list.
+/// The sender holds its own lock while reading the list. [`PeerList::set`] takes only the list lock
+/// and holds it just long enough to replace the list.
 #[derive(Clone)]
 pub struct PeerList<N: Array>(Arc<Mutex<(u64, Arc<[N]>)>>);
 
@@ -49,22 +48,19 @@ impl<N: Array> PeerList<N> {
 ///
 /// # Accounting
 ///
-/// [`LimitedSender::try_send`] charges quota only when the wrapped sender accepts the submission,
-/// so an unaccepted submission costs nothing. An accepted submission includes each recipient at
-/// most once, even if the caller lists it more than once, and costs one cell per included
-/// recipient. A recipient can be included while offline. The result lists the charged recipients.
+/// When the wrapped sender accepts a message, [`LimitedSender::try_send`] charges one cell per
+/// distinct recipient and returns the charged peers. Each peer appears once, even if listed
+/// multiple times. This includes offline peers. Unaccepted sends cost nothing.
 ///
 /// # Clones
 ///
-/// Clones share one rate limiter. A send holds the lock that all clones share from the rate-limit
-/// test, through the submission, to the charge, so no clone can spend a recipient's quota in
-/// between.
+/// Clones share a rate limiter. A send holds the same lock across the quota check, submission and
+/// charge so two clones cannot spend the same cell.
 ///
-/// While the lock is held, the wrapped sender runs and can drop the submitted payload or one from
-/// an earlier submission. The wrapped sender's send method and a payload destructor must not call
-/// into any [`LimitedSender`] or [`crate::Sender`], directly or indirectly, and must not wait for
-/// a send to finish. A send through a clone waits for the held lock, and sends through two senders
-/// can wait for each other's locks. The wrapped sender's send method must return without blocking.
+/// The wrapped sender must return without blocking. It can drop the current payload or an earlier
+/// one under the lock. Neither its send method nor a payload destructor may call into any
+/// [`LimitedSender`] or [`crate::Sender`], directly or indirectly, or wait for a send to finish. A
+/// clone would wait for the same lock, and two senders could each wait for the other's lock.
 pub struct LimitedSender<E, S>
 where
     E: Clock,
@@ -130,8 +126,8 @@ impl<N: Array, E: Clock> State<N, E> {
 
     /// Prunes the rate limiter when it tracks at least `prune_at` peers.
     ///
-    /// A pass sets `prune_at` to twice the number of peers it keeps, and to [`MIN_PRUNE_AT`] at
-    /// least.
+    /// The next threshold is twice the number of peers left after pruning, with a minimum of
+    /// [`MIN_PRUNE_AT`].
     fn maybe_prune(&mut self) {
         if self.rate_limit.len() >= self.prune_at {
             self.prune();
@@ -227,8 +223,8 @@ where
         // run arbitrary code
         let message = message.into();
 
-        // Hold the lock from the availability test to the charge, so no clone can spend the quota
-        // of a recipient in between
+        // Hold the lock across availability check, send, and charge so no clone can spend a
+        // recipient's quota in between
         let mut state = self.state.lock();
         let recipients = state.available(recipients).map_err(SendError::Limited)?;
         let peers = resolved(&recipients);
@@ -629,7 +625,6 @@ mod tests {
         });
     }
 
-    /// The wrapped sender runs while the lock that all clones share is held.
     #[test]
     fn wrapped_send_runs_under_shared_lock() {
         type Shared = Arc<Mutex<State<PublicKey, deterministic::Context>>>;
@@ -705,7 +700,7 @@ mod tests {
             let peer1 = key(1);
             let peer2 = key(2);
 
-            // The peers repeat a peer in the first list and in an update
+            // Include duplicate peers in both the initial list and a later update
             let peers = with_peers(vec![peer1.clone(), peer2.clone(), peer1.clone()]);
             let mut limited =
                 LimitedSender::new(sender.clone(), quota_per_second(3), context, peers.clone());
@@ -718,14 +713,14 @@ mod tests {
             );
             assert_sent_to(&sender, 0, &[peer1.clone(), peer2.clone()]);
 
-            // A peer that the first list repeats is sent to once
+            // Duplicate peers in the initial list are sent to once
             assert_eq!(
                 limited.try_send(Recipients::All, IoBuf::from(b"second"), false),
                 Ok(vec![peer1.clone(), peer2.clone()])
             );
             assert_sent_to(&sender, 1, &[peer1.clone(), peer2.clone()]);
 
-            // A peer that an update repeats is sent to once, in first-occurrence order
+            // Duplicate peers in an update are sent to once, in first-occurrence order
             peers.set(vec![peer2.clone(), peer1.clone(), peer2.clone()]);
             assert_eq!(
                 limited.try_send(Recipients::All, IoBuf::from(b"third"), false),

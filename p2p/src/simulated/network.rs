@@ -693,10 +693,8 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
         });
     }
 
-    /// Returns the [`PeerList`] that the senders of `name` send to for [`Recipients::All`].
-    ///
-    /// All channels of `name` share one [`PeerList`]. This returns a new list if `name` has
-    /// none yet. `name` must exist.
+    /// Returns `name`'s shared [`PeerList`] for [`Recipients::All`], building a new list from
+    /// current peer sets if `name` has none yet. `name` must exist.
     fn connected_peers(&self, name: &N) -> PeerList<N> {
         if let Some(peers) = &self.peers[name].connected {
             return peers.clone();
@@ -706,11 +704,9 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
         peers
     }
 
-    /// Updates the [`PeerList`] of every peer that has registered a channel.
-    ///
-    /// This runs when a tracker accepts a new set or resets its membership. A change to the
-    /// tracker of one peer can change the connected peers of another, because two peers connect
-    /// only when each tracks the other.
+    /// Refreshes the [`PeerList`] of each peer with a registered channel when a tracker accepts a
+    /// set or resets its membership. Peers must track each other, so updating one tracker can
+    /// change other peers' lists.
     fn refresh_connected_peers(&self) {
         for (name, peer) in &self.peers {
             if let Some(peers) = &peer.connected {
@@ -1184,8 +1180,7 @@ struct Peer<N: Array> {
     tracker: Tracker<N>,
     // Revoke the old sender before closing its inbox can wake a receiver.
     mailboxes: BTreeMap<Channel, (RegistrationGuard, mpsc::UnboundedSender<NetworkMessage<N>>)>,
-    // Peers that the senders of the peer send to for Recipients::All, set when a registration
-    // of the peer reaches its caller
+    // Shared Recipients::All list, set when the first channel registration reaches its caller
     connected: Option<PeerList<N>>,
 }
 
@@ -2117,8 +2112,8 @@ mod tests {
             let sent = crate::Sender::send(&mut sender, both, message, false);
             assert_eq!(sent, vec![peer_b]);
 
-            // A send whose every recipient was spent by a clone reaches no one and reports the
-            // retry time
+            // The clone spends the only recipient's quota. The original send fails with a retry
+            // time.
             context.sleep(Duration::from_secs(1)).await;
             let message = Contending {
                 competitor: sender.clone(),
@@ -2129,7 +2124,6 @@ mod tests {
         });
     }
 
-    /// [`crate::Sender::send`] on a split sender returns the recipients its forwarder selected.
     #[test]
     fn test_split_sender_send_returns_forwarded_recipients() {
         let executor = deterministic::Runner::default();

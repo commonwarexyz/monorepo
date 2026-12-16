@@ -3654,7 +3654,7 @@ mod tests {
                 vec![pk2.clone()]
             );
 
-            // A second channel of the same peer shares the list of the first
+            // A second channel on the same peer shares the first channel's peer list
             let (mut second, _) = control.register(1, TEST_QUOTA).await.unwrap();
             assert_eq!(second.available(Recipients::All).unwrap(), vec![pk2]);
             control.reset_peer_sets();

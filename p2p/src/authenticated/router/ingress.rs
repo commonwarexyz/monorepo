@@ -128,8 +128,8 @@ impl<N: Array, R> Drop for Registration<N, R> {
     }
 }
 
-// Channels register before the router mailbox exists. They share the peers that the router
-// publishes. The list is empty until the first connection is ready.
+// Channels register before the router mailbox exists and share the router's peer list, which stays
+// empty until the first connection is ready.
 struct Shared<N: Array> {
     mailbox: OnceLock<Option<Mailbox<N>>>,
     peers: PeerList<N>,
@@ -194,7 +194,7 @@ impl<N: Array> Messenger<N> {
         Arc::new(OwnedMessenger { messenger })
     }
 
-    /// Returns the peers that the router has a connection with.
+    /// Returns the router's connected peer list.
     pub(in crate::authenticated) fn peers(&self) -> PeerList<N> {
         self.shared.peers.clone()
     }

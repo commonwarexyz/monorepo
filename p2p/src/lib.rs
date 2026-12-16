@@ -121,7 +121,7 @@ stability_scope!(BETA {
         ) -> Unreliable<Feedback>;
     }
 
-    /// Reason that [`Sender::try_send`] submitted nothing.
+    /// Error returned when [`Sender::try_send`] does not submit a message.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
     pub enum SendError {
         /// The submission has at least one recipient and every recipient is rate-limited. The
