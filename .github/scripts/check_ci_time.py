@@ -21,21 +21,47 @@ from pathlib import Path
 
 import yaml
 
-# These workflows run together on every commit. Performance only runs on PRs.
-SLOW = ".github/workflows/slow.yml"
-WORKFLOWS = {
+TIMER = ".github/workflows/ci-time.yml"
+# Require these established workflows in historical samples when they ran on this head.
+BASELINE_WORKFLOWS = {
     f".github/workflows/{name}.yml"
-    for name in ("coverage", "fast", "forge", "loom", "mcp", "quint", "slow")
+    for name in (
+        "coverage",
+        "fast",
+        "forge",
+        "loom",
+        "mcp",
+        "performance",
+        "quint",
+        "slow",
+    )
 }
 SAMPLES = 9
 
 
-def is_ci(path):
-    # Count new workflows too, but exclude PR administration triggered by labels or opens.
-    return Path(path).parent == Path(".github/workflows") and Path(path).stem not in (
-        "auto-assign",
-        "conformance-label",
-    )
+def expected_workflows(event, action):
+    """Wait even for workflows that have not appeared in the runs API yet."""
+    expected = set()
+    for path in Path(".github/workflows").glob("*.y*ml"):
+        if str(path) == TIMER:
+            continue
+        triggers = yaml.load(path.read_bytes(), Loader=yaml.BaseLoader)["on"]
+        if event not in triggers:
+            continue
+        config = triggers[event] if isinstance(triggers, dict) else None
+        # The runs API tells us which path- and branch-filtered workflows fired.
+        if config and config.keys() - {"types"}:
+            continue
+        if event == "pull_request":
+            # Marking a draft ready reuses the workflows from its last push.
+            actions = {action}
+            if action == "ready_for_review":
+                actions.add("synchronize")
+            types = (config or {}).get("types", ["opened", "synchronize", "reopened"])
+            if not actions.intersection(types):
+                continue
+        expected.add(str(path))
+    return expected
 
 
 def api(path):
@@ -63,7 +89,7 @@ def pages(path, key):
         page += 1
 
 
-def critical_path(workflow, jobs, slow=False):
+def critical_path(workflow, jobs):
     """Each matrix finishes with its slowest shard. A join waits for its last parent."""
     definitions = workflow["jobs"]
     # The jobs API returns expanded display names, without job IDs or needs.
@@ -80,9 +106,6 @@ def critical_path(workflow, jobs, slow=False):
         if job["conclusion"] in ("skipped", "cancelled"):
             continue
         name = job["name"]
-        # The measuring job and its downstream gate cannot measure themselves.
-        if slow and name in ("CI Time", "Unsafe-Tests"):
-            continue
         matches = [key for key, pattern in patterns.items() if pattern.fullmatch(name)]
         if len(matches) != 1:
             raise ValueError(f"Cannot identify job {name!r}")
@@ -118,12 +141,14 @@ def measure(run, current):
         source = base64.b64decode(file["content"])
     workflow = yaml.load(source, Loader=yaml.BaseLoader)
     jobs = pages(f"actions/runs/{run['id']}/jobs?filter=latest", "jobs")
-    seconds, chain = critical_path(workflow, jobs, path == SLOW)
+    seconds, chain = critical_path(workflow, jobs)
     return seconds, f"{Path(path).stem} / {' -> '.join(chain)}"
 
 
-def history(current, required):
+def history(current, active):
     """Find complete, successful comparisons, one per other branch."""
+    # Newly added workflows count immediately, even before they have a history.
+    required = BASELINE_WORKFLOWS.intersection(active)
     groups = defaultdict(dict)
     event = current["event"]
     # GitHub limits filtered searches to 1,000 results. Freeze the window on reruns.
@@ -136,7 +161,7 @@ def history(current, required):
         if (
             branch == current["head_branch"]
             or sha == current["head_sha"]
-            or not is_ci(path)
+            or path not in active
             or not run["head_repository"]
             or run["head_repository"]["id"] != run["repository"]["id"]
         ):
@@ -150,35 +175,50 @@ def history(current, required):
             yield group
 
 
-def siblings(current, required):
-    """Slow also runs on ready_for_review, possibly hours after the other workflows."""
+def siblings(current, expected, draft):
+    """Wait for all workflows on this head, regardless of completion order."""
     query = f"actions/runs?event={current['event']}&head_sha={current['head_sha']}"
-    for attempt in range(360):
-        group = {SLOW: current}
+    while True:
+        group = {}
+        cancelled = set()
+        pending = set()
         for run in pages(query, "workflow_runs"):
             path = run["path"]
             if (
-                not is_ci(path)
-                or path == SLOW
+                path == TIMER
+                or Path(path).parent != Path(".github/workflows")
                 or not run["head_repository"]
                 or run["head_repository"]["id"] != current["head_repository"]["id"]
                 or run["head_branch"] != current["head_branch"]
-                or run["conclusion"] == "cancelled"
+            ):
+                continue
+            if run["conclusion"] == "cancelled":
+                cancelled.add(path)
+                continue
+            if run["status"] != "completed":
+                pending.add(path)
+            # A skipped draft run can be visible before its ready_for_review replacement.
+            if (
+                run["conclusion"] == "skipped"
+                and not draft
+                and path in BASELINE_WORKFLOWS
             ):
                 continue
             if path not in group or run["id"] > group[path]["id"]:
                 group[path] = run
-        missing = required - group.keys()
-        if missing and attempt >= 5:
-            raise RuntimeError(f"Missing CI runs: {sorted(missing)}")
-        pending = [
-            p for p, r in group.items() if p != SLOW and r["status"] != "completed"
-        ]
-        if not missing and not pending:
-            return group
-        print(f"Waiting for {sorted(missing | set(pending))}", flush=True)
+        pending.update(expected - group.keys())
+        if pending and pending <= cancelled - group.keys():
+            raise RuntimeError(
+                f"CI runs cancelled without replacement: {sorted(pending)}"
+            )
+        if not pending:
+            return {
+                path: run
+                for path, run in group.items()
+                if run["conclusion"] != "skipped"
+            }
+        print(f"Waiting for {sorted(pending)}", flush=True)
         time.sleep(30)
-    raise RuntimeError("Timed out waiting for CI runs")
 
 
 def check(seconds, samples):
@@ -192,27 +232,28 @@ def check(seconds, samples):
 
 def main():
     current = api(f"actions/runs/{os.environ['GITHUB_RUN_ID']}")
-    required = WORKFLOWS.copy()
-    if current["event"] == "pull_request":
-        required.add(".github/workflows/performance.yml")
+    payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    expected = expected_workflows(current["event"], payload["action"])
+    group = siblings(
+        current, expected, payload.get("pull_request", {}).get("draft", False)
+    )
 
     samples = {}
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for group in islice(history(current, required), SAMPLES + 3):
-            sha = group[SLOW]["head_sha"]
+        seconds, chain = max(pool.map(lambda run: measure(run, True), group.values()))
+        for past in islice(history(current, group.keys()), SAMPLES + 3):
+            sha = next(iter(past.values()))["head_sha"]
             try:
-                seconds, chain = max(
-                    pool.map(lambda run: measure(run, False), group.values())
+                duration, path = max(
+                    pool.map(lambda run: measure(run, False), past.values())
                 )
             except (ValueError, yaml.YAMLError, subprocess.SubprocessError) as error:
                 print(f"Discarding incomplete baseline {sha}: {error}", flush=True)
                 continue
-            print(f"{sha}: {seconds}s ({chain})", flush=True)
-            samples[sha] = seconds
+            print(f"{sha}: {duration}s ({path})", flush=True)
+            samples[sha] = duration
             if len(samples) == SAMPLES:
                 break
-        group = siblings(current, required)
-        seconds, chain = max(pool.map(lambda run: measure(run, True), group.values()))
 
     baseline, failed = check(seconds, list(samples.values()))
     summary = (

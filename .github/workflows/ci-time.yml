@@ -1,0 +1,39 @@
+name: CI Time
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: ci-time-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  time:
+    name: CI Time
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            .github/workflows
+      - name: Install UV
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+      - name: Test CI time calculation
+        working-directory: .github/scripts
+        run: uv run --with-requirements check_ci_time.py test_check_ci_time.py
+      - name: Wait for all workflows and check CI wall-clock time
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/check_ci_time.py

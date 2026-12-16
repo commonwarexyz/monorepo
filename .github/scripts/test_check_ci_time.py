@@ -1,12 +1,16 @@
 """Run with uv run --with-requirements check_ci_time.py test_check_ci_time.py."""
 
 import unittest
+from contextlib import chdir
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 import check_ci_time as ci
 
 FAST = ".github/workflows/fast.yml"
+SLOW = ".github/workflows/slow.yml"
+EXTRA = ".github/workflows/new.yml"
 
 
 def job(name, seconds, delay=0):
@@ -36,6 +40,23 @@ def run(path, sha="abc", branch="topic", **fields):
 
 
 class WallClockTests(unittest.TestCase):
+    def test_expected_workflows_include_late_registrations_but_exclude_self(self):
+        with chdir(Path(__file__).resolve().parents[2]):
+            for event, action in (
+                ("pull_request", "synchronize"),
+                ("pull_request", "ready_for_review"),
+                ("merge_group", "checks_requested"),
+            ):
+                expected = ci.expected_workflows(event, action)
+                self.assertNotIn(ci.TIMER, expected)
+                self.assertTrue(
+                    {FAST, SLOW, ".github/workflows/coverage.yml"} <= expected
+                )
+                self.assertEqual(
+                    ".github/workflows/performance.yml" in expected,
+                    event == "pull_request",
+                )
+
     def test_parallelism_and_queue_delays_do_not_change_path(self):
         workflow = {
             "jobs": {
@@ -61,11 +82,14 @@ class WallClockTests(unittest.TestCase):
         jobs = [
             job("test", 30),
             {"conclusion": "skipped"},
-            job("CI Time", 900),
-            {"name": "Unsafe-Tests", "conclusion": None},
+            {"conclusion": "cancelled"},
+            job("Unsafe-Tests", 50),
         ]
         self.assertEqual(
-            ci.critical_path({"jobs": {"test": {}}}, jobs, slow=True), (30, ["test"])
+            ci.critical_path(
+                {"jobs": {"test": {}, "Unsafe-Tests": {"needs": "test"}}}, jobs
+            ),
+            (80, ["test", "Unsafe-Tests"]),
         )
 
     def test_missing_data_does_not_count_as_zero(self):
@@ -95,46 +119,56 @@ class WallClockTests(unittest.TestCase):
     def test_history_requires_distinct_complete_heads(self, pages):
         pages.return_value = [
             run(FAST, "old"),
-            run(ci.SLOW, "old"),
+            run(SLOW, "old"),
             run(FAST, "abc", "other"),
-            run(ci.SLOW, "abc", "other"),
+            run(SLOW, "abc", "other"),
             run(FAST, "one", "a"),
-            run(ci.SLOW, "two", "a"),
+            run(SLOW, "two", "a"),
             run(FAST, "three", "b"),
-            run(ci.SLOW, "three", "b"),
+            run(SLOW, "three", "b"),
             run(FAST, "four", "b"),
-            run(ci.SLOW, "four", "b"),
+            run(SLOW, "four", "b"),
         ]
-        history = list(ci.history(run(ci.SLOW), {FAST, ci.SLOW}))
+        history = list(ci.history(run(ci.TIMER), {FAST, SLOW}))
         self.assertEqual([group[FAST]["head_sha"] for group in history], ["three"])
         self.assertIn("event=pull_request&status=success", pages.call_args.args[0])
 
     @patch.object(ci.time, "sleep")
     @patch.object(ci, "pages")
-    def test_wait_for_live_sibling_despite_cancelled_duplicate(self, pages, sleep):
-        current = run(ci.SLOW, status="in_progress", conclusion=None)
-        fast = run(FAST)
-        duplicate = run(FAST, id=2, conclusion="cancelled")
-        pages.side_effect = [
-            [dict(fast, status="in_progress", conclusion=None), duplicate],
-            [
-                fast,
-                duplicate,
-                run(FAST, branch="other", id=3),
-                run(".github/workflows/auto-assign.yml"),
-                run(".github/workflows/new.yml"),
-            ],
-        ]
-        self.assertEqual(
-            ci.siblings(current, {FAST, ci.SLOW}),
-            {
-                ci.SLOW: current,
-                FAST: fast,
-                ".github/workflows/new.yml": run(".github/workflows/new.yml"),
-            },
-        )
-        sleep.assert_called_once()
+    def test_every_workflow_can_finish_last(self, pages, sleep):
+        current = run(ci.TIMER, status="in_progress", conclusion=None)
+        expected = {FAST, SLOW, EXTRA}
+        for last in expected:
+            others = [run(path) for path in expected - {last}]
+            others += [current, run(last, branch="other", id=4)]
+            pages.side_effect = [
+                others,
+                [*others, run(last, status="queued", conclusion=None)],
+                [*others, run(last), run(last, id=2, conclusion="cancelled")],
+            ]
+            self.assertEqual(
+                ci.siblings(current, expected, False),
+                {path: run(path) for path in expected},
+            )
+            self.assertEqual(sleep.call_count, 2)
+            sleep.reset_mock()
         self.assertIn("event=pull_request&head_sha=abc", pages.call_args.args[0])
+
+    @patch.object(ci.time, "sleep")
+    @patch.object(ci, "pages")
+    def test_draft_skip_cannot_stand_in_for_ready_run(self, pages, sleep):
+        current = run(ci.TIMER)
+        draft = [run(FAST), run(SLOW, conclusion="skipped")]
+        pages.side_effect = [draft, draft, [*draft, run(SLOW, id=2)]]
+        self.assertEqual(ci.siblings(current, {FAST, SLOW}, True), {FAST: run(FAST)})
+        self.assertEqual(ci.siblings(current, {FAST, SLOW}, False)[SLOW]["id"], 2)
+        sleep.assert_called_once()
+
+    @patch.object(ci, "pages")
+    def test_cancelled_workflow_is_not_a_measurement(self, pages):
+        pages.return_value = [run(FAST, conclusion="cancelled")]
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            ci.siblings(run(ci.TIMER), {FAST}, False)
 
 
 if __name__ == "__main__":
