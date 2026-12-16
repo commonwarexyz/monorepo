@@ -211,14 +211,17 @@ impl Peer {
 /// The [`window`](Config::window) starts at the first scheduled block the
 /// committee can sign in the retained chain. Each durable match moves it past
 /// that checkpoint. Validators retry votes until a certificate covers them.
-/// A node asks one validator per retry for a proof that advances its window.
+/// Each retry selects the next validator for a repair request. The driver skips
+/// itself and retries pending requests to other validators.
 ///
 /// State sync can install a block without its proof. If validators then have
 /// disjoint windows, a validator can ask its peers to vote for its first
 /// checkpoint. A peer that retains the block can return its vote even when
-/// the checkpoint lies above its own window. Each retry sends up to one reply
-/// per validator. If a send fails, the next retry resumes there while the
-/// messages stay in the window.
+/// the checkpoint lies above its own window. The driver queues validator replies
+/// until the next retry and sends at most one per validator per retry. After a
+/// refused send, the next retry starts at the same position if it still exists.
+/// Otherwise it starts with the reply. A window change can move another vote
+/// into that position.
 ///
 /// Progress requires a quorum that reaches a common scheduled block and
 /// continues to exchange votes and proofs. Use a separate channel per epoch.
@@ -241,10 +244,10 @@ impl Peer {
 /// by the driver before it archives or delivers that block. Earlier blocks in the
 /// interval may already have reached the consumer. For a registered checkpoint,
 /// the driver checks the evidence again before signing. For a request above the
-/// window, it rechecks the active slots and the newest durable checkpoint before
-/// signing the retained digest. The driver reports later conflicts asynchronously.
-/// A restart loses pending evidence. Peers retry active votes and serve their
-/// newest durable proof.
+/// window, the driver signs the retained digest only if the position still has
+/// no slot and no durable checkpoint covers it. The driver reports later conflicts
+/// asynchronously. A restart loses pending evidence. Peers retry active votes
+/// and serve their newest durable proof.
 pub struct CheckpointDriver<E, S, B, K, T>
 where
     E: Spawner + CryptoRng + Clock,
@@ -1172,6 +1175,10 @@ mod tests {
                     retry_timeout: NZDuration!(Duration::from_millis(100)),
                 },
             );
+            // Earlier sync targets can still exist below the retained range.
+            driver.first = NEWEST;
+            driver.request(participants[1].clone(), Height::zero(), &mut sender);
+            assert!(matches!(driver.peers[1].reply, Reply::Idle));
             driver.request(participants[1].clone(), NEWEST, &mut sender);
             assert!(driver.lookups.next_completed().now_or_never().is_none());
             let Some(Request::Block { height, response }) = requests.recv().await else {

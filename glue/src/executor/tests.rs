@@ -1357,18 +1357,44 @@ fn checkpoint_driver_votes_above_a_proofless_sync_base() {
             4,
         );
         let parts = Parts {
+            adder: Adder {
+                reach: Reach::Update,
+                ..Adder::default()
+            },
             checkpoint: true,
             ..Parts::default()
         };
-        let (executor, mut inbox, mailbox) = parts.start(&context).await;
-        let base = certified(9, 1, 100);
+        let (executor, _inbox, mailbox) = parts.start(&context).await;
+        let earlier = certified(3, 1, 94);
+        assert!(mailbox.sync_to(earlier.clone()).await);
+        until(&context, || *parts.adder.synced.lock() == vec![3]).await;
+        let mut base = earlier.clone();
+        for _ in 4..=9 {
+            base = child(&base, 1);
+        }
         assert!(mailbox.sync_to(base.clone()).await);
-        let checkpoints = TestCheckpoints::new(mailbox, NZU64!(4));
+        until(&context, || *parts.adder.resumed.lock() == vec![9]).await;
+        executor.abort();
+        let _ = executor.await;
 
-        // The schedule starts at block 3. The retained chain starts at block 9.
+        // The archive retains the first target at block 3. The continuous chain
+        // starts at block 9, so the first vote after restart must be for block 11.
+        let restarted = context.child("before_certification");
+        let (executor, mut inbox, mailbox) = parts.start(&restarted).await;
+        let checkpoints = TestCheckpoints::new(mailbox, NZU64!(4));
         let first = checkpoints.first();
         assert_eq!(checkpoints.height(first), Some(Height::new(3)));
-        assert_eq!(checkpoints.subscribe(first, |_| false).await.unwrap(), None);
+        assert_eq!(
+            checkpoints.subscribe(first, |_| false).await.unwrap(),
+            Some(earlier.digest())
+        );
+        assert_eq!(
+            checkpoints
+                .subscribe(first.next(), |_| false)
+                .await
+                .unwrap(),
+            None
+        );
 
         let (network, oracle) = Network::new_with_peers(
             context.child("network"),
