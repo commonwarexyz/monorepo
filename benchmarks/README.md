@@ -33,8 +33,9 @@ larger sets used in their summaries.
 - The SLH-DSA chart includes the three profiles shared by all implementations. The raw results
   also include Commonware's BLAKE3-128f profile.
 - The WOTS+C comparison uses BLAKE3 as the numerator. Batch verification reports the time
-  per signature in a batch of 64. The harness reuses a disposable key to isolate signing cost.
-  Never sign distinct messages with one WOTS+C key in production.
+  per signature in a batch of 64. The recorded signing samples reused a disposable key.
+  The harness prepares a fresh key per message before starting the timer. Signing includes
+  clearing the consumed key's table.
 
 ## Reproducing the charts
 

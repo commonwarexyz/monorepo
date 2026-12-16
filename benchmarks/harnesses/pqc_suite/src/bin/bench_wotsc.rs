@@ -1,12 +1,12 @@
 use commonware_cryptography_wots_c::{
-    BatchItem, PreparedKey, Variant,
-    WotsCBlake3W16, WotsCBlake3W256, WotsCBlake3W512,
-    WotsCSha256W16, WotsCSha256W256, WotsCSha256W512,
-    WotsCSha3W16, WotsCSha3W256, WotsCSha3W512,
+    BatchItem, HashFamily, PreparedKey, Variant, WotsCBlake3W16, WotsCBlake3W256, WotsCBlake3W512,
+    WotsCSha3W16, WotsCSha3W256, WotsCSha3W512, WotsCSha256W16, WotsCSha256W256, WotsCSha256W512,
     verify_batch,
 };
-use std::hint::black_box;
-use std::time::Instant;
+use std::{
+    hint::black_box,
+    time::{Duration, Instant},
+};
 
 fn make_msgs() -> [[u8; 32]; 16] {
     let mut msgs = [[0u8; 32]; 16];
@@ -18,64 +18,124 @@ fn make_msgs() -> [[u8; 32]; 16] {
     msgs
 }
 
-fn measure_per_op(mut f: impl FnMut(), ops_per_call: usize, min_calls: usize, min_us: f64) -> f64 {
-    for _ in 0..3 { f(); }
-    let mut r = Vec::new();
+fn measure_per_op<T>(
+    mut prepare: impl FnMut() -> T,
+    mut run: impl FnMut(T),
+    ops_per_call: usize,
+    min_calls: usize,
+    min_us: f64,
+) -> f64 {
+    // Warm up with the same preparation and ownership as the timed calls.
+    for _ in 0..3 {
+        run(prepare());
+    }
+
+    // Only the operation counts toward the time budget.
+    let mut samples = Vec::new();
     for _ in 0..5 {
-        let mut calls = 0usize;
-        let t0 = Instant::now();
-        while calls < min_calls || (t0.elapsed().as_secs_f64() * 1e6) < min_us {
-            f();
+        let mut calls = 0;
+        let mut elapsed = Duration::ZERO;
+        while calls < min_calls || elapsed.as_secs_f64() * 1e6 < min_us {
+            let input = prepare();
+            let start = Instant::now();
+            run(input);
+            elapsed += start.elapsed();
             calls += 1;
         }
-        r.push(t0.elapsed().as_secs_f64() * 1e6 / ((calls * ops_per_call) as f64));
+        samples.push(elapsed.as_secs_f64() * 1e6 / (calls * ops_per_call) as f64);
     }
-    r.sort_by(|a, b| a.total_cmp(b));
-    r[2]
+    samples.sort_by(f64::total_cmp);
+    samples[2]
 }
 
 fn bench_variant<V: Variant>(profile: &str) -> serde_json::Value {
-    // This fixed key is disposable. Reusing it across messages isolates signing cost and would
-    // compromise a real one-time key.
-    let seed = [0x42u8; 32];
+    // Give each hash family and parameter profile its own reproducible test seed.
+    let mut seed = [V::Hash::ID; 32];
+    seed[..4].copy_from_slice(&V::TARGET_SUM.to_le_bytes());
     let label = [0x11u8; 16];
     let msgs = make_msgs();
-    let key = PreparedKey::<V>::generate(&seed, label, 0);
-    let pk = key.public_key();
-    let sigs: Vec<_> = msgs.iter().map(|m| key.sign(b"", m)).collect();
-    for (m, s) in msgs.iter().zip(sigs.iter()) {
-        assert!(pk.verify(label, 0, b"", m, s));
-    }
 
-    // Give each batch entry its own counter and check every result before timing.
-    let keys64: Vec<_> = (0..64u64).map(|c| PreparedKey::<V>::generate(&seed, label, c)).collect();
-    let pks64: Vec<_> = keys64.iter().map(|k| k.public_key()).collect();
-    let sigs64: Vec<_> = keys64.iter().enumerate().map(|(i, k)| k.sign(b"", &msgs[i & 15])).collect();
-    let items64: Vec<_> = (0..64).map(|i| BatchItem {
-        public_key: &pks64[i],
-        label,
-        counter: i as u64,
-        namespace: b"",
-        message: &msgs[i & 15],
-        signature: &sigs64[i],
-    }).collect();
-    assert!(verify_batch::<V>(&items64).into_iter().all(|v| v));
+    // Build both verification workloads from the same 64 independent keys.
+    let (pks, sigs): (Vec<_>, Vec<_>) = (0..64)
+        .map(|i| {
+            let key = PreparedKey::<V>::generate(&seed, label, i as u64);
+            (key.public_key(), key.sign(b"", &msgs[i % msgs.len()]))
+        })
+        .unzip();
+    let items: Vec<_> = (0..pks.len())
+        .map(|i| BatchItem {
+            public_key: &pks[i],
+            label,
+            counter: i as u64,
+            namespace: b"",
+            message: &msgs[i % msgs.len()],
+            signature: &sigs[i],
+        })
+        .collect();
+    assert!(verify_batch::<V>(&items).into_iter().all(|v| v));
 
-    // Measure key preparation separately from signing with a prepared key.
-    let mut ctr = 100u64;
-    let kg = measure_per_op(|| {
-        ctr = ctr.wrapping_add(1);
-        black_box(PreparedKey::<V>::generate(&seed, label, ctr));
-    }, 1, 10, 200_000.0);
-    let sn = measure_per_op(|| {
-        for m in &msgs { black_box(key.sign(b"", m)); }
-    }, 16, 2, 250_000.0);
-    let vf = measure_per_op(|| {
-        for (m, s) in msgs.iter().zip(sigs.iter()) { assert!(black_box(pk.verify(label, 0, b"", m, s))); }
-    }, 16, 5, 200_000.0);
-    let bv = measure_per_op(|| {
-        black_box(verify_batch::<V>(&items64));
-    }, 64, 2, 200_000.0);
+    // Give key generation a separate label so its sample count cannot affect signing inputs.
+    let mut ctr = 0;
+    let kg = measure_per_op(
+        || {
+            ctr += 1;
+            ctr
+        },
+        |counter| {
+            black_box(PreparedKey::<V>::generate(&seed, [0x12; 16], counter));
+        },
+        1,
+        10,
+        200_000.0,
+    );
+
+    // Exclude table preparation and consume a fresh key for each message.
+    let mut next = items.len() as u64;
+    let sn = measure_per_op(
+        || {
+            msgs.map(|_| {
+                let key = PreparedKey::<V>::generate(&seed, label, next);
+                next += 1;
+                key
+            })
+        },
+        |keys| {
+            for (key, msg) in keys.into_iter().zip(&msgs) {
+                black_box(key.sign(b"", msg));
+            }
+        },
+        msgs.len(),
+        2,
+        250_000.0,
+    );
+
+    // Verify one signature per message, then time all 64 signatures as a batch.
+    let vf = measure_per_op(
+        || &items[..msgs.len()],
+        |entries| {
+            for item in entries {
+                assert!(black_box(item.public_key.verify(
+                    item.label,
+                    item.counter,
+                    item.namespace,
+                    item.message,
+                    item.signature,
+                )));
+            }
+        },
+        msgs.len(),
+        5,
+        200_000.0,
+    );
+    let bv = measure_per_op(
+        || items.as_slice(),
+        |entries| {
+            black_box(verify_batch::<V>(entries));
+        },
+        items.len(),
+        2,
+        200_000.0,
+    );
 
     serde_json::json!({
         "variant": profile,
