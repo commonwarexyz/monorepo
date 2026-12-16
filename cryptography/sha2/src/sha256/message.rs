@@ -2,126 +2,156 @@
 
 use super::{IV, check_length, compress, stream::hash_general};
 use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch, emulated::EmulatedScalar};
+#[cfg(test)]
 use core::array;
 
 pub(super) type State<S> = [<S as Simd>::U32x4; 2];
 pub(super) type Block<S> = [<S as Simd>::U32x4; 4];
 
-/// A stream owns two state registers and one four-register schedule window.
-pub(super) trait Kernel<S: Simd> {
+/// Chaining state in the active backend's SHA-256 register order.
+#[derive(Clone, Copy)]
+pub(super) struct Entered<S: Simd>(State<S>);
+
+struct Enter<S: Simd>(State<S>);
+
+impl<S: Simd> Operation<S> for Enter<S> {
+    type Output = Entered<S>;
+
     #[inline(always)]
-    fn enter(_: S, state: State<S>) -> State<S> {
-        state
+    fn portable(self, _: S) -> Entered<S> {
+        Entered(self.0)
     }
 
     #[inline(always)]
-    fn leave(_: S, state: State<S>) -> State<S> {
-        state
-    }
-
-    /// `FIXED` selects the padding schedule for a 64-byte message.
-    fn compress<const L: usize, const FIXED: bool>(
-        simd: S,
-        state: &[State<S>; L],
-        blocks: [Block<S>; L],
-    ) -> [State<S>; L];
-}
-
-pub(super) struct Arm;
-pub(super) struct Intel;
-pub(super) struct Portable;
-
-impl<S: Neon> Kernel<S> for Arm {
-    #[inline(always)]
-    fn compress<const L: usize, const FIXED: bool>(
-        simd: S,
-        state: &[State<S>; L],
-        blocks: [Block<S>; L],
-    ) -> [State<S>; L] {
-        compress::arm_rounds::<_, L, FIXED>(simd, state, blocks)
+    fn x86_v4c(self, simd: S) -> Entered<S>
+    where
+        S: X86V4C,
+    {
+        Entered(compress::sha_ni_load(simd, self.0))
     }
 }
 
-impl<S: X86V4C> Kernel<S> for Intel {
+struct Leave<S: Simd>(Entered<S>);
+
+impl<S: Simd> Operation<S> for Leave<S> {
+    type Output = State<S>;
+
     #[inline(always)]
-    fn enter(simd: S, state: State<S>) -> State<S> {
-        compress::sha_ni_load(simd, state)
+    fn portable(self, _: S) -> State<S> {
+        self.0.0
     }
 
     #[inline(always)]
-    fn leave(simd: S, state: State<S>) -> State<S> {
-        compress::sha_ni_store(simd, state)
-    }
-
-    #[inline(always)]
-    fn compress<const L: usize, const FIXED: bool>(
-        simd: S,
-        state: &[State<S>; L],
-        blocks: [Block<S>; L],
-    ) -> [State<S>; L] {
-        compress::intel_rounds::<_, L, FIXED>(simd, state, blocks)
+    fn x86_v4c(self, simd: S) -> State<S>
+    where
+        S: X86V4C,
+    {
+        compress::sha_ni_store(simd, self.0.0)
     }
 }
 
-impl Kernel<EmulatedScalar> for Portable {
-    #[inline(always)]
-    fn compress<const L: usize, const FIXED: bool>(
-        simd: EmulatedScalar,
-        state: &[State<EmulatedScalar>; L],
-        blocks: [Block<EmulatedScalar>; L],
-    ) -> [State<EmulatedScalar>; L] {
-        // A single message uses the same word recurrence as independent lanes.
-        array::from_fn(|i| {
-            let mid = array::from_fn(|w| simd.u32_splat(state[i][w / 4][w % 4]));
-            let block = array::from_fn(|w| simd.u32_splat(blocks[i][w / 4][w % 4]));
-            let result = compress::compress_many(simd, &mid, block);
-            array::from_fn(|g| array::from_fn(|j| result[4 * g + j][0]))
-        })
+// Keep the cold scalar fallback out of line so dispatch wrappers stay small.
+#[inline(never)]
+fn compress_scalar(state: [u32; 8], block: [u32; 16]) -> [u32; 8] {
+    let mut mid = [[0u32; 2]; 8];
+    for (dst, &w) in mid.iter_mut().zip(&state) {
+        *dst = EmulatedScalar.u32_splat(w);
     }
+    let mut words = [[0u32; 2]; 16];
+    for (dst, &w) in words.iter_mut().zip(&block) {
+        *dst = EmulatedScalar.u32_splat(w);
+    }
+    let result = compress::compress_many(EmulatedScalar, &mid, words);
+    let mut out = [0u32; 8];
+    for (dst, lane) in out.iter_mut().zip(result) {
+        *dst = lane[0];
+    }
+    out
 }
 
-/// Implements [`Operation`] for a SHA-256 job type whose `run` method is generic over [`Kernel`].
-macro_rules! impl_sha256_op {
-    ([$($gen:tt)*] $ty:ty => $out:ty) => {
-        impl<S: Simd, $($gen)*> Operation<S> for $ty {
-            type Output = $out;
+/// `FIXED` selects the padding schedule for a 64-byte message.
+struct Compress<'a, S: Simd, const L: usize, const FIXED: bool>(&'a [Entered<S>; L], [Block<S>; L]);
 
-            #[inline(never)]
-            fn portable(self, _: S) -> Self::Output {
-                self.run::<_, Portable>(EmulatedScalar)
+impl<S: Simd, const L: usize, const FIXED: bool> Operation<S> for Compress<'_, S, L, FIXED> {
+    type Output = [Entered<S>; L];
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> [Entered<S>; L] {
+        let mut out = *self.0;
+        for i in 0..L {
+            let mut state_words = [0u32; 8];
+            simd.u32x4_store(self.0[i].0[0], &mut state_words[..4]);
+            simd.u32x4_store(self.0[i].0[1], &mut state_words[4..]);
+            let mut block_words = [0u32; 16];
+            for g in 0..4 {
+                simd.u32x4_store(self.1[i][g], &mut block_words[4 * g..]);
             }
-
-            #[inline(always)]
-            fn x86_v4c(self, simd: S) -> Self::Output
-            where
-                S: X86V4C,
-            {
-                self.run::<_, Intel>(simd)
-            }
-
-            #[inline(always)]
-            fn neon(self, simd: S) -> Self::Output
-            where
-                S: Neon,
-            {
-                self.run::<_, Arm>(simd)
-            }
+            let words = compress_scalar(state_words, block_words);
+            out[i] = Entered([simd.u32x4_load(&words[..4]), simd.u32x4_load(&words[4..])]);
         }
-    };
-    ($ty:ty => $out:ty) => {
-        impl_sha256_op!([] $ty => $out);
-    };
+        out
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S) -> [Entered<S>; L]
+    where
+        S: X86V4C,
+    {
+        let mut raw = [self.0[0].0; L];
+        for (dst, s) in raw.iter_mut().zip(self.0) {
+            *dst = s.0;
+        }
+        let next = compress::intel_rounds::<_, L, FIXED>(simd, &raw, self.1);
+        let mut out = *self.0;
+        for (dst, s) in out.iter_mut().zip(next) {
+            *dst = Entered(s);
+        }
+        out
+    }
+
+    #[inline(always)]
+    fn neon(self, simd: S) -> [Entered<S>; L]
+    where
+        S: Neon,
+    {
+        let mut raw = [self.0[0].0; L];
+        for (dst, s) in raw.iter_mut().zip(self.0) {
+            *dst = s.0;
+        }
+        let next = compress::arm_rounds::<_, L, FIXED>(simd, &raw, self.1);
+        let mut out = *self.0;
+        for (dst, s) in out.iter_mut().zip(next) {
+            *dst = Entered(s);
+        }
+        out
+    }
 }
-pub(super) use impl_sha256_op;
 
 #[inline(always)]
-pub(super) fn init<S: Simd, K: Kernel<S>>(simd: S, state: &[u32; 8]) -> State<S> {
-    K::enter(simd, [simd.u32x4_load(state), simd.u32x4_load(&state[4..])])
+pub(super) fn init<S: Simd>(simd: S, state: &[u32; 8]) -> Entered<S> {
+    simd.execute(Enter([
+        simd.u32x4_load(state),
+        simd.u32x4_load(&state[4..]),
+    ]))
 }
 
 #[inline(always)]
-fn digest<S: Simd, K: Kernel<S>>(simd: S, state: State<S>) -> [u8; 32] {
-    let [abcd, efgh] = K::leave(simd, state);
+pub(super) fn leave<S: Simd>(simd: S, state: Entered<S>) -> State<S> {
+    simd.execute(Leave(state))
+}
+
+#[inline(always)]
+pub(super) fn compress_blocks<S: Simd, const L: usize, const FIXED: bool>(
+    simd: S,
+    state: &[Entered<S>; L],
+    blocks: [Block<S>; L],
+) -> [Entered<S>; L] {
+    simd.execute(Compress::<_, L, FIXED>(state, blocks))
+}
+
+#[inline(always)]
+fn digest<S: Simd>(simd: S, state: Entered<S>) -> [u8; 32] {
+    let [abcd, efgh] = leave(simd, state);
     let mut out = [0; 32];
     simd.u32x4_store_be(abcd, &mut out);
     simd.u32x4_store_be(efgh, &mut out[16..]);
@@ -129,10 +159,10 @@ fn digest<S: Simd, K: Kernel<S>>(simd: S, state: State<S>) -> [u8; 32] {
 }
 
 #[inline(always)]
-fn digests<S: Simd, K: Kernel<S>, const L: usize>(simd: S, state: [State<S>; L]) -> [[u8; 32]; L] {
+fn digests<S: Simd, const L: usize>(simd: S, state: [Entered<S>; L]) -> [[u8; 32]; L] {
     let mut out = [[0; 32]; L];
     for (dst, s) in out.iter_mut().zip(state) {
-        *dst = digest::<_, K>(simd, s);
+        *dst = digest(simd, s);
     }
     out
 }
@@ -176,12 +206,9 @@ fn blocks<S: Simd, const L: usize>(simd: S, load: impl Fn(usize) -> Block<S>) ->
 
 /// Interleave `L` independent messages of equal length.
 #[inline(always)]
-pub(super) fn equal<S: Simd, K: Kernel<S>, const L: usize>(
-    simd: S,
-    inputs: [&[u8]; L],
-) -> [[u8; 32]; L] {
+pub(super) fn equal<S: Simd, const L: usize>(simd: S, inputs: [&[u8]; L]) -> [[u8; 32]; L] {
     let len = inputs[0].len();
-    let mut state = [init::<_, K>(simd, &IV); L];
+    let mut state = [init(simd, &IV); L];
 
     // A 32-byte digest fills two registers. A 64-byte parent has a fixed second block.
     if len == 32 {
@@ -197,9 +224,9 @@ pub(super) fn equal<S: Simd, K: Kernel<S>, const L: usize>(
                 ]
             },
         );
-        state = K::compress::<L, false>(simd, &state, input);
+        state = compress_blocks::<_, L, false>(simd, &state, input);
     } else if len == 64 {
-        state = K::compress::<L, false>(
+        state = compress_blocks::<_, L, false>(
             simd,
             &state,
             blocks(
@@ -208,17 +235,17 @@ pub(super) fn equal<S: Simd, K: Kernel<S>, const L: usize>(
                 |j| load(simd, inputs[j]),
             ),
         );
-        state = K::compress::<L, true>(simd, &state, [padding(simd, 64); L]);
+        state = compress_blocks::<_, L, true>(simd, &state, [padding(simd, 64); L]);
     } else {
-        return finish_inputs::<_, K, L>(simd, state, inputs, len);
+        return finish_inputs::<_, L>(simd, state, inputs, len);
     }
-    digests::<_, K, L>(simd, state)
+    digests::<_, L>(simd, state)
 }
 
 #[inline(always)]
-fn finish_inputs<S: Simd, K: Kernel<S>, const L: usize>(
+fn finish_inputs<S: Simd, const L: usize>(
     simd: S,
-    mut state: [State<S>; L],
+    mut state: [Entered<S>; L],
     inputs: [&[u8]; L],
     total: usize,
 ) -> [[u8; 32]; L] {
@@ -241,7 +268,7 @@ fn finish_inputs<S: Simd, K: Kernel<S>, const L: usize>(
             #[inline(always)]
             |j| load(simd, &aligned[j][i]),
         );
-        state = K::compress::<L, false>(simd, &state, blocks);
+        state = compress_blocks::<_, L, false>(simd, &state, blocks);
     }
 
     // A delimiter at byte 56 or later leaves no room for the eight-byte length.
@@ -254,7 +281,7 @@ fn finish_inputs<S: Simd, K: Kernel<S>, const L: usize>(
             buf[rem] = 0x80;
         }
         if rem >= 56 {
-            state = K::compress::<L, false>(
+            state = compress_blocks::<_, L, false>(
                 simd,
                 &state,
                 blocks(
@@ -270,25 +297,28 @@ fn finish_inputs<S: Simd, K: Kernel<S>, const L: usize>(
             *block = load(simd, buf);
         }
     }
-    state = K::compress::<L, false>(simd, &state, tail);
-    digests::<_, K, L>(simd, state)
+    state = compress_blocks::<_, L, false>(simd, &state, tail);
+    digests::<_, L>(simd, state)
 }
 
 struct Bytes<'a>(&'a [u8]);
 
-impl Bytes<'_> {
+impl<S: Simd> Operation<S> for Bytes<'_> {
+    type Output = [u8; 32];
+
     #[inline(always)]
-    fn run<S: Simd, K: Kernel<S>>(self, simd: S) -> [u8; 32] {
-        equal::<_, K, 1>(simd, [self.0])[0]
+    fn portable(self, simd: S) -> [u8; 32] {
+        equal::<_, 1>(simd, [self.0])[0]
     }
 }
-impl_sha256_op!(Bytes<'_> => [u8; 32]);
 
 struct Leaf<'a>(&'a [u8], &'a [u8; 32]);
 
-impl Leaf<'_> {
+impl<S: Simd> Operation<S> for Leaf<'_> {
+    type Output = [u8; 32];
+
     #[inline(always)]
-    fn run<S: Simd, K: Kernel<S>>(self, simd: S) -> [u8; 32] {
+    fn portable(self, simd: S) -> [u8; 32] {
         // Splice the position and digest directly into the padded block.
         //
         //   4-byte prefix    [p abc] [defg] [h 80 0 0] [0 0 0 288]
@@ -313,11 +343,10 @@ impl Leaf<'_> {
                 end(simd, 320),
             ]
         };
-        let state = K::compress::<1, false>(simd, &[init::<_, K>(simd, &IV)], [block]);
-        digest::<_, K>(simd, state[0])
+        let state = compress_blocks::<_, 1, false>(simd, &[init(simd, &IV)], [block]);
+        digest(simd, state[0])
     }
 }
-impl_sha256_op!(Leaf<'_> => [u8; 32]);
 
 #[inline(always)]
 fn join<S: Simd>(simd: S, a: &[u8], b: &[u8]) -> S::U32x4 {
@@ -336,9 +365,11 @@ fn last_eight<S: Simd>(simd: S, data: &[u8; 32]) -> S::U32x4 {
 /// directly from the operation, then continue from byte 56 of the operation.
 struct Positioned<'a, M: ?Sized>(&'a [u8; 8], &'a M);
 
-impl<M: AsRef<[u8]> + ?Sized> Positioned<'_, M> {
+impl<S: Simd, M: AsRef<[u8]> + ?Sized> Operation<S> for Positioned<'_, M> {
+    type Output = [u8; 32];
+
     #[inline(always)]
-    fn run<S: Simd, K: Kernel<S>>(self, simd: S) -> [u8; 32] {
+    fn portable(self, simd: S) -> [u8; 32] {
         let Self(pos, op) = self;
         let op = op.as_ref();
 
@@ -349,13 +380,12 @@ impl<M: AsRef<[u8]> + ?Sized> Positioned<'_, M> {
             simd.u32x4_load_be(&op[24..]),
             simd.u32x4_load_be(&op[40..]),
         ];
-        let mid = K::compress::<1, false>(simd, &[init::<_, K>(simd, &IV)], [first]);
+        let mid = compress_blocks::<_, 1, false>(simd, &[init(simd, &IV)], [first]);
 
         // Only the bytes after the first block remain. The suffix counts the position too.
-        finish_inputs::<_, K, 1>(simd, mid, [&op[56..]], op.len() + 8)[0]
+        finish_inputs::<_, 1>(simd, mid, [&op[56..]], op.len() + 8)[0]
     }
 }
-impl_sha256_op!([M: AsRef<[u8]> + ?Sized] Positioned<'_, M> => [u8; 32]);
 
 struct Node<'a, const P: usize> {
     pos: &'a [u8; P],
@@ -381,11 +411,13 @@ impl<'a, const P: usize> Node<'a, P> {
 
 struct Nodes<'a, const L: usize, const P: usize>([Node<'a, P>; L]);
 
-impl<const L: usize, const P: usize> Nodes<'_, L, P> {
+impl<S: Simd, const L: usize, const P: usize> Operation<S> for Nodes<'_, L, P> {
+    type Output = [[u8; 32]; L];
+
     #[inline(always)]
-    fn run<S: Simd, K: Kernel<S>>(self, simd: S) -> [[u8; 32]; L] {
+    fn portable(self, simd: S) -> [[u8; 32]; L] {
         let nodes = self.0;
-        let iv = [init::<_, K>(simd, &IV); L];
+        let iv = [init(simd, &IV); L];
 
         // A position moves the final eight bytes of the right child into the second block.
         //
@@ -405,14 +437,14 @@ impl<const L: usize, const P: usize> Nodes<'_, L, P> {
                     ]
                 },
             );
-            let mid = K::compress::<L, false>(simd, &iv, first);
+            let mid = compress_blocks::<_, L, false>(simd, &iv, first);
             let zero = simd.u32x4_load(&[0; 4]);
             let tail = blocks(
                 simd,
                 #[inline(always)]
                 |i| [last_eight(simd, nodes[i].right), zero, zero, end(simd, 576)],
             );
-            K::compress::<L, false>(simd, &mid, tail)
+            compress_blocks::<_, L, false>(simd, &mid, tail)
         } else {
             let first = blocks(
                 simd,
@@ -427,13 +459,12 @@ impl<const L: usize, const P: usize> Nodes<'_, L, P> {
                     ]
                 },
             );
-            let mid = K::compress::<L, false>(simd, &iv, first);
-            K::compress::<L, true>(simd, &mid, [padding(simd, 64); L])
+            let mid = compress_blocks::<_, L, false>(simd, &iv, first);
+            compress_blocks::<_, L, true>(simd, &mid, [padding(simd, 64); L])
         };
-        digests::<_, K, L>(simd, state)
+        digests::<_, L>(simd, state)
     }
 }
-impl_sha256_op!([const L: usize, const P: usize] Nodes<'_, L, P> => [[u8; 32]; L]);
 
 /// Hashes one contiguous byte slice.
 #[inline]
@@ -513,7 +544,7 @@ mod tests {
     use commonware_simd::{check_consistent, test_dispatch};
 
     fn reference(bytes: &[u8]) -> [u8; 32] {
-        Bytes(bytes).run::<_, Portable>(EmulatedScalar)
+        test_dispatch(Bytes(bytes))
     }
 
     #[test]

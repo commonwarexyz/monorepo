@@ -1,8 +1,8 @@
 use super::{
     IV, check_length,
-    message::{Arm, Intel, Kernel, Portable, impl_sha256_op, init, load},
+    message::{compress_blocks, init, leave, load},
 };
-use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch, emulated::EmulatedScalar};
+use commonware_simd::{Operation, Simd, dispatch};
 use core::fmt;
 use zeroize::Zeroize;
 
@@ -28,20 +28,21 @@ impl fmt::Debug for Hasher {
 
 struct Blocks<'a>(&'a mut [u32; 8], &'a [[u8; 64]]);
 
-impl Blocks<'_> {
+impl<S: Simd> Operation<S> for Blocks<'_> {
+    type Output = ();
+
     #[inline(always)]
-    fn run<S: Simd, K: Kernel<S>>(self, simd: S) {
+    fn portable(self, simd: S) {
         // Keep the state in registers across full blocks.
-        let mut state = [init::<_, K>(simd, self.0)];
+        let mut state = [init(simd, self.0)];
         for block in self.1 {
-            state = K::compress::<1, false>(simd, &state, [load(simd, block)]);
+            state = compress_blocks::<_, 1, false>(simd, &state, [load(simd, block)]);
         }
-        let [lo, hi] = K::leave(simd, state[0]);
+        let [lo, hi] = leave(simd, state[0]);
         simd.u32x4_store(lo, self.0);
         simd.u32x4_store(hi, &mut self.0[4..]);
     }
 }
-impl_sha256_op!(Blocks<'_> => ());
 
 impl Hasher {
     /// Starts an empty message.
