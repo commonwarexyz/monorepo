@@ -262,6 +262,13 @@ where
         let (marshal, floor) = self.marshal;
         let metrics = StatefulMetrics::new(self.context.as_present());
         let (sender, receiver) = oneshot::channel();
+
+        // The databases can keep running workers after the syncer exits.
+        //
+        // Stateful
+        // |-- syncer       ends at handoff
+        // `-- databases    live through processing
+        let databases = self.context.child("databases");
         let (syncer, syncer_mailbox) = syncer::Syncer::new(syncer::Config {
             context: self.context.child("syncer"),
             db_config: self.db_config,
@@ -291,7 +298,7 @@ where
 
         // A closed completion channel can mean a cleanly interrupted floor.
         // Only the task handle distinguishes that exit from a caught panic.
-        let (result, _) = join!(syncer.start(), syncing.run());
+        let (result, _) = join!(syncer.start(databases), syncing.run());
         assert!(
             !matches!(result, Err(RuntimeError::Exited)),
             "state sync task must exit without panicking"

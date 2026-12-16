@@ -256,6 +256,8 @@ where
         artifact: Artifact<E, A>,
         handoffs: impl IntoIterator<Item = FinalizedHandoff<Digested<A::Block>>>,
     ) {
+        // Convergence ends retargeting. Let the syncer release its marshal mailbox.
+        drop(self.syncer);
         let mut completed_height = artifact.anchor.height;
 
         let mut processor = Processor::new(
@@ -465,7 +467,10 @@ mod tests {
     use commonware_utils::{Acknowledgement, NZUsize, acknowledgement::Exact, channel::oneshot};
     use futures::poll;
     use std::{
-        collections::VecDeque, num::NonZeroUsize, ops::ControlFlow, sync::atomic::Ordering,
+        collections::VecDeque,
+        num::NonZeroUsize,
+        ops::ControlFlow,
+        sync::{atomic::Ordering, mpsc::TryRecvError},
         time::Duration,
     };
 
@@ -1151,6 +1156,10 @@ mod tests {
             // A database reply after the flush proves the actor entered processing.
             release.send(Ok(())).unwrap();
             let reader = reporter.subscribe_databases().await;
+            assert!(matches!(
+                coordinator.try_recv(),
+                Err(TryRecvError::Disconnected)
+            ));
             assert_eq!(reader.read().await.unwrap().applied, 3);
             assert_eq!(
                 marshal.mailbox.get_processed().await,
