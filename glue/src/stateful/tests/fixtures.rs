@@ -214,7 +214,7 @@ pub(crate) struct MarshalFixture {
 }
 
 impl MarshalFixture {
-    /// Aborts a started fixture and waits for it to release its durable storage.
+    /// Aborts and joins the fixture's marshal actor.
     pub(crate) async fn abort(self) {
         let guards = self
             .guards
@@ -223,7 +223,6 @@ impl MarshalFixture {
         let (_, handle) = *guards;
         handle.abort();
         let _ = handle.await;
-        self.mailbox.reader_stopped().await;
     }
 }
 

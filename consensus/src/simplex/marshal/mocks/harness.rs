@@ -77,7 +77,7 @@ use commonware_storage::{
 };
 use commonware_utils::{
     NZDuration, NZU8, NZU16, NZU32, NZU64, NZUsize, TestRng,
-    channel::{fallible::OneshotExt as _, mpsc, oneshot, watch},
+    channel::{fallible::OneshotExt as _, mpsc, oneshot},
     non_empty, probability,
     sequence::U64,
     sync::Mutex,
@@ -238,7 +238,7 @@ pub(crate) fn held_marshal<V: Variant>(
 ) -> (Mailbox<S, V>, HeldMarshal<V>) {
     let (sender, receiver) = mailbox::new(context.child("actor"), NZUsize!(16));
     let (reader, _) = mailbox::new(context.child("reader"), NZUsize!(1));
-    let mailbox = Mailbox::new(sender, reader, watch::channel(()).0, NZUsize!(1));
+    let mailbox = Mailbox::new(sender, reader, NZUsize!(1));
     (mailbox, receiver)
 }
 
@@ -410,12 +410,10 @@ pub struct ValidatorSetup<H: TestHarness, Ver: Verifier = S> {
 }
 
 impl<H: TestHarness, Ver: Verifier> ValidatorSetup<H, Ver> {
-    /// Aborts the marshal actor and releases the validator's storage, as a crash would, so a
-    /// later setup can reopen the same partition.
+    /// Aborts and joins the marshal actor to simulate a validator crash.
     pub async fn crash(self) {
         self.actor_handle.abort();
         let _ = self.actor_handle.await;
-        self.mailbox.reader_stopped().await;
     }
 }
 
@@ -1062,7 +1060,6 @@ pub fn hailstorm<H: TestHarness>(
                     .expect("selected validator should be active");
                 crashed.actor_handle.abort();
                 let _ = crashed.actor_handle.await;
-                crashed.handle.mailbox.reader_stopped().await;
             }
 
             if let Some(pending) = pending {
@@ -3504,7 +3501,6 @@ pub fn ack_pipeline_backlog_persists_on_restart<H: TestHarness>() {
         // Restart marshal and confirm the processed height restored from metadata.
         setup.actor_handle.abort();
         let _ = setup.actor_handle.await;
-        handle.mailbox.reader_stopped().await;
         let restart = H::setup_validator_with(
             context
                 .child("validator_restart")
@@ -3558,7 +3554,7 @@ pub fn genesis_emitted_once<H: TestHarness>() {
         );
         assert!(setup.application.blocks().contains_key(&Height::zero()));
 
-        // The processed height is durable. Release both tasks before reopening it.
+        // Restart from the durable genesis acknowledgement.
         setup.crash().await;
 
         let restart = H::setup_validator_with(
@@ -5758,7 +5754,6 @@ pub fn broadcast_caches_block<H: TestHarness>() {
         // Restart marshal, removing any in-memory cache
         setup.actor_handle.abort();
         let _ = setup.actor_handle.await;
-        handle.mailbox.reader_stopped().await;
         drop(handle);
         let setup2 = H::setup_validator(
             context

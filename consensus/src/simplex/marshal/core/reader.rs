@@ -37,7 +37,6 @@
 //!
 //! - No cap, queue bound, deadline or shedding of lookups or peer requests here. Peer rate
 //!   limits govern arrivals upstream.
-//! - No cancellation of a read in flight.
 //! - No membership check on the reader traits. A height a reader does not hold is found by
 //!   reading it.
 //! - No change to the overflow policy of the actor's mailbox. A lookup that overflows there
@@ -105,7 +104,7 @@ use commonware_runtime::{
     },
 };
 use commonware_utils::{
-    channel::{fallible::OneshotExt as _, oneshot, watch},
+    channel::{fallible::OneshotExt as _, oneshot},
     futures::Pool,
 };
 use futures::join;
@@ -199,9 +198,6 @@ where
 
     // Readers and counter shared by the reads in flight
     readers: Readers<C, B, T>,
-
-    // Drop last so a caller waiting to reopen storage wakes after all readers are gone.
-    _lifetime: watch::Receiver<()>,
 }
 
 impl<E, V, C, B, T> Reader<E, V, C, B, T>
@@ -219,16 +215,14 @@ where
         finalizations: C,
         blocks: B,
         strategy: T,
-    ) -> (Self, watch::Sender<()>) {
+    ) -> Self {
         // Create metrics
         let failed = context.counter(
             "failed",
             "Peer requests for a finalized height whose read failed",
         );
 
-        // Only the reader task holds a receiver.
-        let (lifetime, receiver) = watch::channel(());
-        let task = Self {
+        Self {
             context: ContextCell::new(context),
             mailbox,
             readers: Readers {
@@ -237,9 +231,7 @@ where
                 strategy,
                 failed,
             },
-            _lifetime: receiver,
-        };
-        (task, lifetime)
+        }
     }
 
     /// Start the reader task.
@@ -509,7 +501,7 @@ mod tests {
         pin::{Pin, pin},
         sync::{
             Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicBool, Ordering},
         },
         task::{Context, Wake, Waker},
         time::Duration,
@@ -1598,24 +1590,7 @@ mod tests {
         });
     }
 
-    /// Samples the readers that are alive at the instant `reader_stopped` wakes its caller.
-    struct ReadersAtWake {
-        certificates: Arc<AtomicUsize>,
-        blocks: Arc<AtomicUsize>,
-        // The sum of both counts at the wake, or the maximum before it
-        alive: AtomicUsize,
-    }
-
-    impl Wake for ReadersAtWake {
-        fn wake(self: Arc<Self>) {
-            let alive =
-                self.certificates.load(Ordering::Acquire) + self.blocks.load(Ordering::Acquire);
-            self.alive.store(alive, Ordering::Release);
-        }
-    }
-
-    /// Stopping the actor stops the reader task, which drops the stores' readers. Once
-    /// `reader_stopped` returns, the stores can be opened again.
+    /// Stopping the actor cancels a stalled lookup and releases both stores' readers.
     #[rstest::rstest]
     fn stopping_the_actor_stops_the_reader_task(#[values(0, 1)] seed: u64) {
         const PREFIX: &str = "reader-stop";
@@ -1640,60 +1615,30 @@ mod tests {
             // Hold a lookup at the gate ahead of the block reader's read, so the reader task
             // has a read in flight when the actor stops. The gate stays shut.
             run.blocks.read.close();
-            let mailbox = run.mailbox().clone();
+            let mailbox = &run.marshal.mailbox;
             let mut lookup = pin!(mailbox.get_block(Height::new(1)));
             assert!(futures::poll!(&mut lookup).is_pending());
             while run.blocks.read.held() == 0 {
                 reschedule().await;
             }
 
-            // Wait for the reader task with a waker that samples the readers when it is woken.
-            let probe = Arc::new(ReadersAtWake {
-                certificates: run.certificates.readers.clone(),
-                blocks: run.blocks.readers.clone(),
-                alive: AtomicUsize::new(usize::MAX),
-            });
-            let mut stopped = Box::pin(mailbox.reader_stopped());
-            assert!(
-                stopped
-                    .as_mut()
-                    .poll(&mut Context::from_waker(&Waker::from(probe.clone())))
-                    .is_pending()
-            );
-
-            // Stop the actor. Both readers are gone at the instant the wait ends.
+            // Only dropping the reader task can release the lookup while the gate is shut.
             run.marshal.handle.abort();
-            let Run {
-                marshal,
-                certificates,
-                blocks,
-                chain,
-                ..
-            } = run;
-            let _ = marshal.handle.await;
-            while probe.alive.load(Ordering::Acquire) == usize::MAX {
-                reschedule().await;
-            }
-            stopped.await;
-            assert_eq!(
-                probe.alive.load(Ordering::Acquire),
-                0,
-                "reader_stopped woke its caller while a reader was alive"
-            );
-            assert_eq!(certificates.readers.load(Ordering::Acquire), 0);
-            assert_eq!(blocks.readers.load(Ordering::Acquire), 0);
+            let _ = run.marshal.handle.await;
             assert!(lookup.await.is_none());
+            assert_eq!(run.certificates.readers.load(Ordering::Acquire), 0);
+            assert_eq!(run.blocks.readers.load(Ordering::Acquire), 0);
 
             // The mailbox answers nothing.
             let one = Height::new(1);
-            assert!(marshal.mailbox.get_block(one).await.is_none());
-            assert!(marshal.mailbox.get_info(one).await.is_none());
-            assert!(marshal.mailbox.get_finalization(one).await.is_none());
+            assert!(mailbox.get_block(one).await.is_none());
+            assert!(mailbox.get_info(one).await.is_none());
+            assert!(mailbox.get_finalization(one).await.is_none());
 
             // The stores can be opened again and still hold the chain.
             let reopened = context.child("reopened");
             let (certificates, blocks) = <Prunable as Stores<H>>::open(&reopened, PREFIX).await;
-            for (block, _) in &chain {
+            for (block, _) in &run.chain {
                 assert!(has_block(&blocks, H::height(block)).await);
             }
             assert_eq!(certificates.last_index(), Some(Height::new(3)));

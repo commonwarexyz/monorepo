@@ -23,11 +23,7 @@ use commonware_runtime::{
     Clock, Handle,
     telemetry::{metrics::histogram::Timed, traces::TracedExt as _},
 };
-use commonware_utils::{
-    Array,
-    channel::{oneshot, watch},
-    vec::NonEmptyVec,
-};
+use commonware_utils::{Array, channel::oneshot, vec::NonEmptyVec};
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
     num::NonZeroUsize,
@@ -792,8 +788,6 @@ impl<S: Verifier, V: Variant, N: Array> Policy for Message<S, V, N> {
 pub struct Mailbox<S: Verifier, V: Variant, N: Array = <S as Roster>::Name> {
     sender: Sender<Message<S, V, N>>,
     reader: Sender<reader::Message<S, V>>,
-    // Closed once the reader task has dropped the stores' readers
-    reader_lifetime: watch::Sender<()>,
     max_pending_acks: usize,
 }
 
@@ -802,23 +796,13 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     pub(crate) const fn new(
         sender: Sender<Message<S, V, N>>,
         reader: Sender<reader::Message<S, V>>,
-        reader_lifetime: watch::Sender<()>,
         max_pending_acks: NonZeroUsize,
     ) -> Self {
         Self {
             sender,
             reader,
-            reader_lifetime,
             max_pending_acks: max_pending_acks.get(),
         }
-    }
-
-    /// Waits until the reader task has released its reads and store handles.
-    ///
-    /// After stopping and joining the actor, await this before reopening its archives
-    /// in the same runtime. Stopping the actor signals its child to stop asynchronously.
-    pub async fn reader_stopped(&self) {
-        self.reader_lifetime.closed().await;
     }
 
     /// Asks the reader task for a height. Returns `None` when it did not answer, in which case

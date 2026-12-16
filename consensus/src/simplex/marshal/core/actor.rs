@@ -418,7 +418,7 @@ where
         let reader_context = context.child("reader");
         let (reader, reader_mailbox) =
             mailbox::new(reader_context.child("mailbox"), config.mailbox_size);
-        let (reader_task, reader_lifetime) = Reader::new(
+        let reader_task = Reader::new(
             reader_context,
             reader_mailbox,
             finalizations_by_height.reader(),
@@ -467,7 +467,7 @@ where
                 finalized_height,
                 processed_height,
             },
-            Mailbox::new(sender, reader, reader_lifetime, config.max_pending_acks),
+            Mailbox::new(sender, reader, config.max_pending_acks),
             floor,
         )
     }
@@ -541,9 +541,7 @@ where
 
     /// Start the actor.
     ///
-    /// Before reopening the same archives, await the returned handle and then
-    /// [`Mailbox::reader_stopped`]. The reader can still be releasing an in-flight read
-    /// when the actor exits. Keep a [`Mailbox`] until the wait completes.
+    /// Before reopening the archives, make sure all reads have finished or been cancelled.
     pub fn start<R, Buf>(
         self,
         application: impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
