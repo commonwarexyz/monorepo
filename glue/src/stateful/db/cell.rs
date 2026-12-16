@@ -11,11 +11,11 @@ use std::{
 };
 use thiserror::Error;
 
-/// The database behind a cell. `None` while a mutation owns the database, and for good once a
-/// mutation is interrupted.
+/// The slot is empty while a mutation owns the database. If the mutation is cancelled, the slot
+/// stays empty.
 ///
-/// The [`Writer`] holds the only lasting strong reference. A read upgrades its weak reference
-/// and moves the result into its guard, which keeps the slot alive until the guard drops.
+/// A read upgrades its weak reference before waiting for a guard. The slot stays alive until the
+/// last reference drops.
 type Slot<T> = AsyncRwLock<Option<T>>;
 
 /// A read found that the [`Writer`] had dropped or a mutation was interrupted.
@@ -23,21 +23,19 @@ type Slot<T> = AsyncRwLock<Option<T>>;
 #[error("database closed")]
 pub struct Closed;
 
-/// The unique handle that mutates the database behind a cell.
+/// The cell's only writer.
 ///
-/// Dropping the writer closes the cell. Granted guards keep the database for their storage
-/// calls. A queued read releases its reference when it next polls and returns [`Closed`], or
-/// when the caller drops the read future.
+/// Dropping the writer closes the cell to new reads. Existing guards keep the database alive.
+/// Queued reads release their references when they return [`Closed`] or are cancelled.
 pub struct Writer<T> {
     slot: Arc<Slot<T>>,
-    /// Liveness of this writer. Readers hold it weakly and see the writer as gone once it drops.
+    /// Tracks the writer's lifetime independently of guards that keep the slot alive.
     live: Arc<()>,
     label: &'static str,
 }
 
 impl<T> Writer<T> {
-    /// Put `db` in a fresh cell identified by `label` in lock traces, and
-    /// return its writer.
+    /// Create a cell with `label` in its lock traces.
     pub fn new(label: &'static str, db: T) -> Self {
         Self {
             slot: Arc::new(AsyncRwLock::new(Some(db))),
@@ -55,12 +53,8 @@ impl<T> Writer<T> {
         }
     }
 
-    /// Run one consuming mutation to completion, returning the writer.
-    ///
-    /// Starts once every granted read guard drops, each covering at most one
-    /// storage call, since new read guards queue behind it. Dropping the future
-    /// drops the writer, and reads then return [`Closed`], including reads queued
-    /// behind the mutation.
+    /// Wait for exclusive access and run one mutation. Cancelling the mutation drops the writer, so
+    /// queued and future reads return [`Closed`].
     pub async fn mutate<F, Fut, R>(self, mutation: F) -> (Self, R)
     where
         F: FnOnce(T) -> Fut,
@@ -69,7 +63,7 @@ impl<T> Writer<T> {
         let mut slot = self.write().await;
         let db = slot
             .take()
-            .expect("a writer only exists while its cell holds the database");
+            .expect("the writer must find its database in the cell");
         let (db, result) = mutation(db).await;
         *slot = Some(db);
         drop(slot);
@@ -83,16 +77,13 @@ impl<T> Writer<T> {
     }
 }
 
-/// A cloneable read handle over the database behind a cell.
+/// A cloneable handle for reading the live database.
 ///
-/// The lock is fair and write-preferring. Once a mutation waits, new read guards queue behind
-/// it, and guards already granted finish first, so a mutation is never starved. Hold a guard
-/// for one storage call only, never across an application await. Never wait for a second guard,
-/// even on a different database, while holding one. The lock is not reentrant, and two tasks
-/// doing that deadlock once mutations wait on both databases.
+/// Hold a guard for one storage call. Drop it before awaiting application work or acquiring another
+/// guard, even on a different database. Once a writer queues, later reads wait behind it. A task
+/// that holds one guard while waiting for another can deadlock with the writer.
 ///
-/// An idle reader holds only weak references. A call to [`Self::read`] keeps the slot alive
-/// while it waits for a guard.
+/// An idle reader holds weak references. A pending [`Self::read`] keeps the slot alive.
 pub struct Reader<T> {
     slot: Weak<Slot<T>>,
     live: Weak<()>,
@@ -110,11 +101,8 @@ impl<T> Clone for Reader<T> {
 }
 
 impl<T> Reader<T> {
-    /// Acquire a read guard for one storage call (see [`Reader`] for the lock rules).
-    ///
-    /// The guard proves the database is present for that call, not that the caller's batch is
-    /// still current (see [`commonware_storage::qmdb::Error::StaleRead`]). A guard granted
-    /// before the writer dropped can still complete its call on the last applied state.
+    /// Acquire a guard for one storage call. The call can finish after the writer drops. A batch
+    /// can still fail with [`commonware_storage::qmdb::Error::StaleRead`] if its ancestry is stale.
     ///
     /// # Errors
     ///
@@ -127,15 +115,17 @@ impl<T> Reader<T> {
     }
 
     /// Skip a prefetch if the database is busy or closed.
-    pub(super) fn try_read(&self) -> Option<ReadGuard<T>> {
+    pub(super) fn try_read(&self) -> Option<ReadGuard<'_, T>> {
         let slot = self.slot.upgrade()?;
         self.guard(slot.try_read_owned().ok()?).ok()
     }
 
-    fn guard(&self, guard: OwnedAsyncRwLockReadGuard<Option<T>>) -> Result<ReadGuard<T>, Closed> {
-        // A guard granted earlier can keep the database in the slot after the writer drops, so
-        // the writer's liveness decides. Without a writer no mutation waits, so a read made
-        // after the writer dropped was granted at once.
+    fn guard(
+        &self,
+        guard: OwnedAsyncRwLockReadGuard<Option<T>>,
+    ) -> Result<ReadGuard<'_, T>, Closed> {
+        // An earlier guard can keep the slot populated after the writer drops. Check the writer's
+        // lifetime after acquiring the lock.
         if self.live.strong_count() == 0 {
             return Err(Closed);
         }
@@ -147,12 +137,10 @@ impl<T> Reader<T> {
 
 /// Shared access to the database behind a cell.
 ///
-/// Must cover exactly one storage call, never an application await, so a waiting mutation is
-/// delayed by at most one call. A merkleize counts as one call and holds its guard for the whole
-/// merkleization. The guard keeps the database alive until it drops.
+/// Hold the guard for one storage call, including the entire operation when merkleizing. Drop it
+/// before awaiting application work. The guard keeps the database alive.
 ///
-/// A guard borrows its reader. Returning it from a capture hook would keep
-/// the database locked across the write that follows capture.
+/// A guard borrows its reader so a capture hook cannot return it and block the following write.
 ///
 /// ```compile_fail
 /// use commonware_glue::stateful::db::Reader;
@@ -212,7 +200,12 @@ pub(crate) mod tests {
                 futures::poll!(mutation.as_mut()).is_pending(),
                 "the mutation must wait for the granted guard"
             );
-            if slot.upgrade().expect("a guard is held").try_read().is_err() {
+            if slot
+                .upgrade()
+                .expect("the guard must keep the slot alive")
+                .try_read()
+                .is_err()
+            {
                 return;
             }
             commonware_runtime::reschedule().await;
@@ -235,9 +228,9 @@ pub(crate) mod tests {
                 let (held_tx, held) = oneshot::channel();
                 let (release, released) = oneshot::channel::<()>();
                 workers.push(context.child(worker).spawn(move |_| async move {
-                    let guard = reader.read().await.expect("the writer is alive");
+                    let guard = reader.read().await.expect("writer must be live");
                     assert_eq!(*guard, 0);
-                    held_tx.send(()).expect("the test waits for the guard");
+                    held_tx.send(()).expect("test must wait for the guard");
                     let _ = released.await;
                 }));
                 held.await.expect("the worker must hold a guard");
@@ -255,25 +248,25 @@ pub(crate) mod tests {
                 let reader = reader.clone();
                 let (reading_tx, reading) = oneshot::channel();
                 later.push(context.child(worker).spawn(move |_| async move {
-                    reading_tx.send(()).expect("the test waits for the read");
-                    *reader.read().await.expect("the writer is alive")
+                    reading_tx.send(()).expect("test must wait for the read");
+                    *reader.read().await.expect("writer must be live")
                 }));
                 reading.await.expect("the reader must start its read");
             }
 
             // Releasing the held guards lets the mutation run before every later read.
             for release in releases {
-                release.send(()).expect("the worker holds its guard");
+                release.send(()).expect("worker must hold the guard");
             }
             let (_writer, ()) = mutation.await;
             for worker in workers {
-                worker.await.expect("worker should release its guard");
+                worker.await.expect("worker must release its guard");
             }
             for reader in later {
                 assert_eq!(
-                    reader.await.expect("later read should finish"),
+                    reader.await.expect("later read must finish"),
                     1,
-                    "a read queued behind the mutation sees its update"
+                    "a queued read must see the preceding mutation"
                 );
             }
         });
@@ -308,12 +301,12 @@ pub(crate) mod tests {
                 "a read must wait while a mutation holds the cell",
             );
 
-            release_tx.send(()).expect("mutation is waiting");
-            let _writer = mutation_task.await.expect("mutation completes");
+            release_tx.send(()).expect("mutation must wait for release");
+            let _writer = mutation_task.await.expect("mutation must complete");
             assert_eq!(
-                *read.await.expect("the writer is alive"),
+                *read.await.expect("writer must be live"),
                 1,
-                "the read sees the mutated state"
+                "read must see the mutation"
             );
         });
     }
@@ -323,7 +316,7 @@ pub(crate) mod tests {
     fn dropped_writer_closes_readers() {
         deterministic::Runner::default().start(|_context| async move {
             let (writer, reader) = split(0u64);
-            assert_eq!(*reader.read().await.expect("the writer is alive"), 0);
+            assert_eq!(*reader.read().await.expect("writer must be live"), 0);
             drop(writer);
             assert_eq!(reader.read().await.err(), Some(Closed));
         });
@@ -359,8 +352,8 @@ pub(crate) mod tests {
             let drops = Arc::new(AtomicUsize::new(0));
             let (writer, reader) = split(DropCounter(drops.clone()));
             let second = reader.clone();
-            let first_guard = reader.read().await.expect("the writer is alive");
-            let second_guard = second.read().await.expect("the writer is alive");
+            let first_guard = reader.read().await.expect("writer must be live");
+            let second_guard = second.read().await.expect("writer must be live");
             drop(writer);
             assert_eq!(drops.load(Ordering::SeqCst), 0);
             drop(first_guard);
@@ -380,7 +373,7 @@ pub(crate) mod tests {
             let (writer, reader) = split(DropCounter(drops.clone()));
             let slot = Arc::downgrade(&writer.slot);
             let second = reader.clone();
-            let guard = reader.read().await.expect("the writer is alive");
+            let guard = reader.read().await.expect("writer must be live");
 
             let mut mutation = Box::pin(writer.mutate(|db| async move { (db, ()) }));
             queue_mutation(&slot, mutation.as_mut()).await;
@@ -388,13 +381,13 @@ pub(crate) mod tests {
             assert_eq!(
                 drops.load(Ordering::SeqCst),
                 0,
-                "the guard keeps the database"
+                "the guard must keep the database alive"
             );
             drop(guard);
             assert_eq!(
                 drops.load(Ordering::SeqCst),
                 1,
-                "the last guard frees the database"
+                "dropping the last guard must free the database"
             );
             assert_eq!(second.read().await.err(), Some(Closed));
         });
@@ -409,7 +402,7 @@ pub(crate) mod tests {
             let (writer, reader) = split(DropCounter(drops.clone()));
             let slot = Arc::downgrade(&writer.slot);
             let second = reader.clone();
-            let guard = reader.read().await.expect("the writer is alive");
+            let guard = reader.read().await.expect("writer must be live");
 
             // A mutation queues behind the guard, and a read queues behind the mutation. A read
             // has no await before the lock queue, so its first poll queues it.
@@ -418,7 +411,7 @@ pub(crate) mod tests {
             let mut read = Box::pin(second.read());
             assert!(
                 read.as_mut().now_or_never().is_none(),
-                "the read queues behind the mutation"
+                "the read must queue behind the mutation"
             );
 
             // The writer goes away with its mutation, the guard drops, and the read is cancelled
@@ -441,17 +434,21 @@ pub(crate) mod tests {
         deterministic::Runner::default().start(|_context| async move {
             let drops = Arc::new(AtomicUsize::new(0));
             let (writer, reader) = split(DropCounter(drops.clone()));
-            let guard = reader.read().await.expect("the writer is alive");
+            let guard = reader.read().await.expect("writer must be live");
             drop(writer);
             assert!(reader.try_read().is_none());
             assert_eq!(reader.read().await.err(), Some(Closed));
             assert_eq!(
                 drops.load(Ordering::SeqCst),
                 0,
-                "the guard keeps the database"
+                "the guard must keep the database alive"
             );
             drop(guard);
-            assert_eq!(drops.load(Ordering::SeqCst), 1, "the last guard frees it");
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                1,
+                "dropping the last guard must free the database"
+            );
         });
     }
 
@@ -463,7 +460,7 @@ pub(crate) mod tests {
             let drops = Arc::new(AtomicUsize::new(0));
             let (writer, reader) = split(DropCounter(drops.clone()));
             let slot = Arc::downgrade(&writer.slot);
-            let guard = reader.read().await.expect("the writer is alive");
+            let guard = reader.read().await.expect("writer must be live");
 
             // The mutation waits behind the guard, and a read waits behind the mutation.
             let mut mutation = Box::pin(writer.mutate(|db| async move { (db, ()) }));
@@ -477,10 +474,14 @@ pub(crate) mod tests {
             assert_eq!(
                 drops.load(Ordering::SeqCst),
                 0,
-                "the guard keeps the database"
+                "the guard must keep the database alive"
             );
             drop(guard);
-            assert_eq!(drops.load(Ordering::SeqCst), 1, "the last guard frees it");
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                1,
+                "dropping the last guard must free the database"
+            );
         });
     }
 
@@ -507,13 +508,13 @@ pub(crate) mod tests {
             futures::pin_mut!(read);
             assert!(
                 read.as_mut().now_or_never().is_none(),
-                "the read queues behind the mutation"
+                "the read must queue behind the mutation"
             );
             drop(mutation);
             assert_eq!(
                 drops.load(Ordering::SeqCst),
                 1,
-                "the mutation drops the database"
+                "cancelling the mutation must drop the database"
             );
             assert_eq!(read.await.err(), Some(Closed));
         });

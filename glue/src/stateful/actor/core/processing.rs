@@ -268,10 +268,8 @@ where
                     return;
                 }
 
-                // A prune is ready once no barrier is active and a completed barrier covers its
-                // target. Until then the loop keeps working and barriers start as usual, which
-                // makes the target durable. A ready prune runs before the next barrier starts, so
-                // a steady stream of finalized blocks cannot postpone it forever.
+                // Run a prune as soon as its target is durable and the active barrier has finished.
+                // Starting another barrier first could postpone pruning indefinitely.
                 let prune_ready = pending_prune.as_ref().is_some_and(|prune: &Prune<_>| {
                     durability.barrier.is_none() && durability.covers(prune.barrier_height)
                 });
@@ -408,10 +406,9 @@ where
                     if self.processor.redelivered(&block) {
                         durability.record_duplicate(block.height(), acknowledgement);
                     } else {
-                        // Other requests keep running while the block applies.
-                        // Work on a known competing branch can no longer win.
-                        // A shutdown mid-finalization leaves the block unacknowledged, so marshal
-                        // redelivers it after restart.
+                        // Keep other requests running through apply. Losing branches cannot publish
+                        // their results. Shutdown leaves the block unacknowledged for redelivery on
+                        // restart.
                         let process = info_span!(parent: &span, "stateful.actor.finalized");
                         let finalize = verifications
                             .drive(
@@ -462,7 +459,9 @@ where
                     if until_stopped(self.context.as_present(), pruned).await.is_none() {
                         return;
                     }
-                    // Served snapshots pin pruned storage. A needed barrier's capture republishes.
+
+                    // Publish the pruned view to release old snapshots. If a barrier is due, it
+                    // publishes the view when it starts.
                     if !durability.needs_barrier() {
                         let published =
                             verifications.drive(self.processor.publish_snapshot(), &mut actions);
@@ -2135,7 +2134,8 @@ mod tests {
             assert_eq!(capture_calls.load(Ordering::SeqCst), 1);
             assert!(poll!(&mut request).is_pending());
 
-            // The released execution can no longer publish on its discarded parent.
+            // The parent was discarded while this execution was paused. Its result must be
+            // rejected.
             release.send(()).unwrap();
             assert!(!request.await);
             actor.abort();
@@ -4902,7 +4902,10 @@ mod tests {
             let (current, first) = subscriber.for_serve().unwrap();
             assert_eq!(current, (0, None));
             let mut first = std::pin::pin!(first);
-            assert!(poll!(&mut first).is_pending(), "miss lost during apply");
+            assert!(
+                poll!(&mut first).is_pending(),
+                "a miss during apply must wait for publication"
+            );
             resume.send(()).unwrap();
             assert_eq!(first.await, Some((1, None)));
 
@@ -5053,6 +5056,7 @@ mod tests {
             let (ack, receipt) = Exact::handle();
             let _ = mailbox.report(Update::Block(digested(second), ack));
             let flush = control.next_flush().await;
+
             // The waiting prune leaves the actor free to answer the mailbox.
             processing_fence(&mailbox).await;
             assert!(control.pruned.lock().is_empty());
@@ -5060,7 +5064,7 @@ mod tests {
             reschedule().await;
             flush
                 .send(Ok(()))
-                .expect("EOF cancelled the barrier before pruning");
+                .expect("the barrier must survive mailbox closure");
             actor.await.unwrap();
             receipt
                 .await
@@ -5197,7 +5201,7 @@ mod tests {
             assert_eq!(
                 Arc::strong_count(&gate),
                 2,
-                "only the test and one cursor hold the gate"
+                "only the test and one cursor must hold the gate"
             );
 
             // Finalization completes while the acquisition keeps running untouched.
@@ -5208,7 +5212,7 @@ mod tests {
             assert!(poll!(&mut verification).is_pending());
             assert!(
                 poll!(&mut released).is_pending(),
-                "finalization dropped the acquisition"
+                "acquisition must survive finalization"
             );
 
             drop(verification);
@@ -5243,7 +5247,7 @@ mod tests {
             processing_fence(&mailbox).await;
             assert!(
                 poll!(&mut released).is_pending(),
-                "tip redelivery dropped the acquisition",
+                "acquisition must survive tip redelivery",
             );
             assert!(poll!(&mut verify).is_pending());
             actor.abort();
@@ -5470,7 +5474,7 @@ mod tests {
             // The direct verification lacks block 2 in its ancestry. The replay
             // requests need the same block from marshal, which holds only genesis.
             //
-            //     0 -- 1 -- 2 -- 3 -- 4
+            //     0 -> 1 -> 2 -> 3 -> 4
             //      \        ^    ^
             //       1'  missing  held
             //
@@ -5536,7 +5540,7 @@ mod tests {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
             // Block 1 has cached state. Only the second caller supplies block 2.
             //
-            //     0 -- 1 -- 2 -- 3
+            //     0 -> 1 -> 2 -> 3
             //      \        ^    ^
             //       1'   running waiting
             let genesis = TestBlock::new(0, 0);
@@ -5812,7 +5816,7 @@ mod tests {
                 Some(Message::Propose(proposal, ancestry)) => {
                     verifications.acquire(Request::Recover(proposal), ancestry);
                 }
-                _ => panic!("expected a speculative request"),
+                _ => panic!("request must be speculative"),
             }
             let mut actions = VecDeque::new();
             if start_replay {
@@ -5835,7 +5839,7 @@ mod tests {
             verifications.complete_ready(&mut actions);
             assert!(
                 gate.lock().wakers.is_empty(),
-                "the request fetched its first block twice"
+                "the request must fetch its first block only once"
             );
             if let Some(Action::Build(build, ancestry)) = actions.pop_front() {
                 processor

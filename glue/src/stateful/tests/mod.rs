@@ -2220,7 +2220,7 @@ fn deferred_finalizations_keep_verifications_on_multi_qmdb() {
             assert!(
                 certification
                     .await
-                    .expect("priming certification result missing"),
+                    .expect("certification must return a verdict"),
             );
         }
 
@@ -2551,6 +2551,7 @@ fn pruning_waits_for_held_reader_on_real_qmdbs() {
             futures::poll!(&mut certification).is_pending(),
             "verification must wait for its execution",
         );
+
         // Release just the guard. A new read queues behind the pending prune.
         drop(full_database);
         let after_prune = databases.0.read().await.unwrap().bounds();

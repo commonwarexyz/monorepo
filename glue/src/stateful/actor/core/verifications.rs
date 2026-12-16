@@ -1,9 +1,7 @@
 //! The actor polls acquisition and speculative execution alongside its other work.
 //!
-//! A request acquires the missing path to known state, then processes one block at a time.
-//! It uses the path it already holds if finalization overtakes the walk. A proved
-//! conflict ends the request, even if another holder completed the same step
-//! before finalization.
+//! Each request keeps its path to known state as finalization advances. It processes one block at a
+//! time and checks for conflicts before using a shared result.
 
 use super::{
     mailbox::{AncestrySlot, ProposalRequest, Verification},
@@ -133,7 +131,10 @@ where
     /// A queued verification owns no blocks until it gets a cursor from its caller.
     pub(super) fn verify(&mut self, request: VerificationRequest<E, A>) {
         if let Some(owner) = request.ancestry.upgrade() {
-            let ancestry = owner.lock().take().expect("verification admitted twice");
+            let ancestry = owner
+                .lock()
+                .take()
+                .expect("a verification must be admitted only once");
             self.acquire(Request::Verify(request.verification), ancestry);
         }
     }
@@ -226,9 +227,8 @@ where
             return;
         }
 
-        // Each processing call owns an application clone, so it can outlive the
-        // request that started it. Join before the actor yields to keep the shared
-        // work alive even if all other holders leave before this step's first poll.
+        // Join shared processing before yielding. Otherwise the last other holder could cancel it
+        // before this request's first poll.
         match self
             .verifier
             .next(&self.context, &self.marshal, &mut prepared)

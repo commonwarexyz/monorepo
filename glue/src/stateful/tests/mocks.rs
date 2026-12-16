@@ -110,6 +110,7 @@ thread_local! {
     /// Pause the next [`TestDb`] snapshot, including the startup publication before mailbox
     /// polling.
     static SNAPSHOT_GATE: RefCell<Option<CallGate>> = const { RefCell::new(None) };
+
     /// Single-use gate consumed by the next [`TestDb`] batch creation over applied state.
     static NEW_BATCH_GATE: RefCell<Option<CallGate>> = const { RefCell::new(None) };
 }
@@ -654,7 +655,7 @@ pub(crate) async fn apply_batch<E, D: ManagedDb<E>>(
         .mutate(|db| async move {
             let db = D::apply(db, batch)
                 .await
-                .unwrap_or_else(|err| panic!("apply failed: {err:?}"));
+                .unwrap_or_else(|err| panic!("apply must succeed: {err:?}"));
             (db, ())
         })
         .await;
@@ -670,13 +671,13 @@ pub(crate) async fn apply_durably<E, D: ManagedDb<E>>(
         .mutate(|db| async move {
             let db = D::apply(db, batch)
                 .await
-                .unwrap_or_else(|err| panic!("apply failed: {err:?}"));
+                .unwrap_or_else(|err| panic!("apply must succeed: {err:?}"));
             D::finalize(db)
                 .await
-                .unwrap_or_else(|err| panic!("finalize failed: {err:?}"))
+                .unwrap_or_else(|err| panic!("finalization must succeed: {err:?}"))
         })
         .await;
-    sync.await.expect("database sync failed");
+    sync.await.expect("database sync must succeed");
     writer
 }
 

@@ -431,8 +431,8 @@ mod tests {
         TwoCap,
         Sequential,
     >;
-    /// Controllable source whose storage calls can be held pending independently of the actor.
-    /// It can signal when a serve enters it.
+
+    /// Signals when a serve starts and lets the test pause storage calls while the actor runs.
     struct GatedSource<DB = TestDb> {
         db: Arc<TracedAsyncRwLock<DB>>,
         entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,

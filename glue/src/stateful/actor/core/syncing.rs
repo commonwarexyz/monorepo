@@ -247,7 +247,8 @@ where
                 A::sync_targets(newest.inner()),
             ) => outcome,
         };
-        // Losing the syncer before it confirms an update cannot release the window.
+
+        // Keep the window unacknowledged if the syncer never confirmed the update.
         let Some(outcome) = outcome else {
             return (self, None);
         };
@@ -256,7 +257,7 @@ where
             // retained finalizations are handed off under the newest recorded target.
             let artifact = (&mut self.completion)
                 .await
-                .expect("syncer sends the artifact before reporting SyncCompleted");
+                .expect("syncer must send the artifact before reporting SyncCompleted");
             let handoffs = classify(artifact.anchor, mem::take(&mut self.pending_finalizations));
             return (self, Some((artifact, handoffs)));
         }
@@ -920,7 +921,7 @@ mod tests {
             });
             transition
                 .await
-                .expect("an aborted handoff flush ends the handoff");
+                .expect("handoff must stop when its flush is aborted");
 
             assert!(
                 waiter.await.is_err(),

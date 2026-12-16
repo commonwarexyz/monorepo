@@ -81,9 +81,9 @@ where
 
     /// Sends a target update and waits until the sync coordinator records it.
     ///
-    /// Returns [`UpdateOutcome::Observed`] once the update is recorded, or
-    /// [`UpdateOutcome::SyncCompleted`] if state sync finished first. The converged artifact then
-    /// arrives on the completion channel. Returns `None` if the syncer has stopped.
+    /// Returns [`UpdateOutcome::Observed`] once the coordinator records the target. If sync
+    /// finishes first, the syncer sends the artifact before reporting
+    /// [`UpdateOutcome::SyncCompleted`]. Returns `None` if the syncer stops.
     pub async fn retarget(
         &self,
         anchor: Anchor<BlockDigest<A, E>>,
@@ -104,9 +104,7 @@ where
                 return Some(outcome);
             }
 
-            // Wait until the live sync coordinator has recorded the new tip update.
-            // Enqueueing it into Syncer is not enough to prove the eventual sync
-            // artifact includes the target or to discard its handoff state.
+            // Keep the handoff state until the coordinator confirms it recorded this target.
             if observed.await.is_ok() {
                 return Some(UpdateOutcome::Observed);
             }
@@ -158,7 +156,7 @@ mod tests {
             assert_eq!(
                 retarget.await,
                 Some(UpdateOutcome::SyncCompleted),
-                "retry should report the completed sync"
+                "retry must report the completed sync"
             );
         });
     }
@@ -181,7 +179,7 @@ mod tests {
             assert_eq!(retarget.await, None);
             assert!(
                 receiver.try_recv().is_err(),
-                "a stopped syncer gets no retry"
+                "retargeting must stop when the syncer exits"
             );
         });
     }
@@ -221,7 +219,7 @@ mod tests {
             assert_eq!(
                 retarget.await,
                 Some(UpdateOutcome::Observed),
-                "recorded update should report observation"
+                "the coordinator must confirm the recorded update"
             );
         });
     }

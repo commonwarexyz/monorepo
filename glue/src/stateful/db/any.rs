@@ -37,10 +37,9 @@ use std::{ops::Range, sync::Arc};
 
 /// A staged batch returned by [`Unmerkleized::stage`].
 ///
-/// Like any speculative batch, this handle reads its database only while the database is at a
-/// state of the batch's chain. Its reads return [`BatchError::Database`] with
-/// [`Error::StaleRead`] once the database is at any other state (see [`MerkleizedBatch`]'s
-/// "Batch validity" docs), and [`BatchError::Closed`] once the database is closed.
+/// Reads return [`BatchError::Closed`] if the database is closed. If its state falls outside the
+/// batch's chain, reads return [`Error::StaleRead`] wrapped in [`BatchError::Database`]. See the
+/// batch validity rules on [`MerkleizedBatch`].
 pub struct AnyStaged<F, E, C, I, H, U, S>
 where
     F: Family,
@@ -497,7 +496,7 @@ mod tests {
                 Err(BatchError::Closed(_))
             ));
             let Err(error) = crate::stateful::db::Unmerkleized::merkleize(pending).await else {
-                panic!("merkleization requires a live database");
+                panic!("merkleization must fail after the database closes");
             };
             assert!(matches!(
                 ExecutionError::from(error),

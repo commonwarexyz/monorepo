@@ -23,12 +23,9 @@
 //!
 //! # Read access and mutation
 //!
-//! Each database sits in a cell with the set's sole [`Writer`] and
-//! cloneable [`Reader`]s. Batches hold a reader and take a [`ReadGuard`] per
-//! storage call. A batch handed to [`ManagedDb::apply`] must not read
-//! through its own reader, because that call holds the write side. A read
-//! returns [`Closed`] once the writer is gone, which happens when the actor
-//! stops.
+//! Each database has one [`Writer`]. A batch takes a [`ReadGuard`] through its [`Reader`] for each
+//! storage call. [`ManagedDb::apply`] holds the write lock, so the batch must not acquire a read
+//! guard during apply. Once the writer drops, new reads return [`Closed`].
 //!
 //! # State Sync
 //!
@@ -101,13 +98,12 @@
 //!
 //! # Failures
 //!
-//! Database failures are fatal. [`DatabaseSet`] implementations panic when a database fails to
-//! open, apply, capture a snapshot, finalize, or prune, and [`Barrier::durable`] panics when a
-//! deferred sync fails. These panics do not check for shutdown, unlike the application errors the
-//! actor handles. A mutation that is cancelled also loses its database until restart (see
-//! [`Writer`]), and reads of a lost or closed database return [`Closed`] instead of waiting.
-//! A database that fails state sync is reported through the error returned by
-//! [`StateSyncSet::sync`].
+//! [`DatabaseSet`] panics if a database fails to open, apply, capture a snapshot, finalize or
+//! prune. [`Barrier::durable`] panics on deferred sync failure. These failures remain fatal during
+//! shutdown. [`StateSyncSet::sync`] reports state sync failures to its caller.
+//!
+//! Cancelling a mutation drops its [`Writer`]. Queued and future reads through that cell return
+//! [`Closed`].
 
 use commonware_actor::mailbox::{self, Policy};
 use commonware_consensus::{
@@ -454,8 +450,9 @@ pub trait DatabaseSet<E>: Send + Sync + Sized + 'static {
 
     /// Creates a batch over each database's applied state.
     ///
-    /// Each member forks under its own read guard, so the members of a set can straddle an apply
-    /// that lands between them. Callers that need one consistent state re-check it afterwards.
+    /// Each member forks under its own read guard. If an apply runs between forks, the batches can
+    /// reflect different heights. Recheck the anchor after forking when a consistent set is
+    /// required.
     ///
     /// # Errors
     ///
@@ -566,7 +563,7 @@ where
         match T::init(context, config, expected).await {
             Ok(database) => Self::from(database),
             Err(err) => panic!(
-                "database init failed (type {}): {err:?}",
+                "database initialization must succeed (type {}): {err:?}",
                 core::any::type_name::<T>(),
             ),
         }
@@ -1744,7 +1741,7 @@ async fn snapshot<E, T: ManagedDb<E>>(
                 Err(err) => {
                     let index = index.map_or(String::new(), |i| format!("index {i}, "));
                     panic!(
-                        "database snapshot capture failed ({index}type {}): {err:?}",
+                        "snapshot capture must succeed ({index}type {}): {err:?}",
                         core::any::type_name::<T>(),
                     );
                 }
@@ -3706,7 +3703,7 @@ mod tests {
 
     #[test]
     #[should_panic(
-        expected = "database snapshot capture failed (index 1, type commonware_glue::stateful::db::tests::FailingSnapshotDb)"
+        expected = "snapshot capture must succeed (index 1, type commonware_glue::stateful::db::tests::FailingSnapshotDb)"
     )]
     fn tuple_snapshot_panic_identifies_failing_database() {
         deterministic::Runner::default().start(|_context| async move {

@@ -74,8 +74,7 @@ fn key(index: u64) -> Digest {
     Sha256::hash(&[&index.to_be_bytes()])
 }
 
-/// The database's configuration. Its page cache holds the whole log, so a get pays for the lock
-/// and in-memory work rather than disk latency.
+/// The page cache fits the full log so the benchmark isolates lock and in-memory read costs.
 fn config() -> AnyConfig<EightCap, fixed::Config, Sequential> {
     let page_cache = CacheRef::new(
         page_size(commonware_runtime::BLOB_PAGE_SIZE),

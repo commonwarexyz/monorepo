@@ -76,11 +76,9 @@ where
     /// Acquires a request's block, its parent when `verify` is set, and the missing path to
     /// cached or applied state, without borrowing the application or forking database batches.
     ///
-    /// A verification of a cached block, or of a block at or below the branch anchor's height,
-    /// needs no execution and is answered from the cache or the canonical block at that height.
-    /// A known conflict rules the block out. Without a verdict, missing ancestry leaves
-    /// a verification pending and a proposal incomplete. Both keep the path
-    /// they already acquired when the anchor advances.
+    /// The cache or canonical history can settle a verification without execution. If a verdict
+    /// still depends on missing ancestry, a verification waits and a proposal declines. Both keep
+    /// the path they acquired as the anchor advances.
     pub(in crate::stateful::actor) fn prepare<S, V, N>(
         &self,
         context: E,
@@ -197,7 +195,7 @@ where
         // Finalization can advance several heights during a fetch or between steps.
         // Retain the anchor step itself so admission compares its digest.
         //
-        //     replay  1 -- 2 -- 3 -- 4     requested 5
+        //     replay  1 -> 2 -> 3 -> 4     requested 5
         //                       ^
         //     skip 1 and 2    anchor
         let mut historical = false;
@@ -216,7 +214,7 @@ where
                 && prepared
                     .ancestry
                     .peek()
-                    .expect("verification has a held block")
+                    .expect("verification must hold its block")
                     .height()
                     < height;
             prepared.replay = None;
@@ -241,10 +239,8 @@ where
     /// Processes one step from [`Self::next`] as a candidate, sharing the call with concurrent
     /// requests for the same block, and caches a valid result.
     ///
-    /// The request joins the processing when this is called, so the returned future holds it
-    /// before its first poll. Dropping that future leaves the processing running for any other
-    /// request or finalization holding it. The last holder cancels it. `context` must outlive every
-    /// request that may join the processing, so it is the actor's.
+    /// The returned future holds the shared call even before its first poll. The last holder to
+    /// leave cancels the call. Use the actor's `context` so processing can outlive any one request.
     pub(in crate::stateful::actor) fn process(
         &self,
         context: E,

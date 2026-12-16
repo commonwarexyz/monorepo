@@ -155,22 +155,25 @@ pub(crate) mod tests;
 
 /// Why an [`Application`] call failed to execute a block.
 ///
-/// | Variant | [`process`](Application::process) | [`prepare`](Application::prepare) and [`propose`](Application::propose) |
+/// Outside shutdown, any error while reconstructing a finalized block is fatal. The table covers
+/// [`process`](Application::process) on candidates and [`prepare`](Application::prepare) or
+/// [`propose`](Application::propose) on proposals.
+///
+/// | Error | Candidate | Proposal |
 /// | --- | --- | --- |
-/// | [`Stale`](Self::Stale) | rejects the discarded branch | declines |
-/// | [`Invalid`](Self::Invalid) | same as [`None`] | declines |
-/// | [`Closed`](Self::Closed) | the request ends without an answer | the request ends without an answer |
-/// | [`Fatal`](Self::Fatal) | panics | panics |
+/// | [`Stale`](Self::Stale) | Reject the discarded branch | Decline |
+/// | [`Invalid`](Self::Invalid) | Same as [`None`] | Decline |
+/// | [`Closed`](Self::Closed) | Leave unanswered | Leave unanswered |
+/// | [`Fatal`](Self::Fatal) | Panic | Panic |
 #[derive(Debug, Error)]
 pub enum ExecutionError {
-    /// The batch can no longer read or seal against its recorded ancestry.
-    /// A competing finalization can invalidate the chain. Dropping an unapplied
-    /// ancestor can also prevent a descendant from sealing.
+    /// The batch's ancestry no longer supports the read or seal. A competing finalization can
+    /// invalidate the chain. Dropping an unapplied ancestor can also prevent a descendant from
+    /// sealing.
     #[error("stale execution: batch ancestry is no longer available")]
     Stale,
 
-    /// A read found its database closed (see [`db::Closed`]), which happens only once the actor
-    /// has stopped.
+    /// A read found that the database had closed (see [`db::Closed`]).
     #[error("closed: the database is gone")]
     Closed,
 
@@ -337,13 +340,13 @@ pub trait Application<E>: Clone + Send + 'static {
     /// [`None`] if the block is invalid. Storage errors from batch operations propagate as an
     /// [`ExecutionError`] (see its table for how each is handled).
     ///
-    /// [`Stateful`] calls this to verify a peer's block, to build on an uncertified parent, to
-    /// recover missing ancestry, and to finalize a block without pending state. Concurrent
-    /// requests for the same block share one call. A cached result answers later verifications
-    /// while the block remains on the branch. `ancestry` starts with the block, then its parent
-    /// and earlier ancestors fetched on demand. [`Ancestry::peek`] returns the block without
-    /// fetching its parent. `context` pairs the block's consensus context with a runtime context
-    /// that [`Stateful`] owns, since one call can serve several requests.
+    /// [`Stateful`] calls this for verification, building on an uncertified parent, recovering
+    /// ancestry and reconstructing finalized state. Concurrent requests for a block share one call.
+    /// Later verifications can use its cached result while it remains on the branch.
+    ///
+    /// `context` pairs the block's consensus context with a runtime context owned by [`Stateful`].
+    /// `ancestry` starts with the block and fetches ancestors on demand. [`Ancestry::peek`] returns
+    /// the block without fetching its parent.
     ///
     /// For a [`Finality::Candidate`], check every rule a vote depends on: signatures, the
     /// context, the ancestry, and the parent's state. Return [`None`] only for permanent
@@ -361,15 +364,14 @@ pub trait Application<E>: Clone + Send + 'static {
     /// still produce its state, and [`None`] or mismatched sync targets make [`Stateful`] panic
     /// unless it is stopping.
     ///
-    /// Processing must finish without waiting for a later finalization, including through
-    /// further ancestry reads, and may await other asynchronous I/O. Finalizing this block waits
-    /// for this call and reuses its result. Finalizing a competing block waits only for
-    /// a storage call in flight on these batches. If the new database state is outside
-    /// their chain, propagate stale reads and stale merkleizations as
-    /// [`ExecutionError::Stale`]. The [`From`] conversion from QMDB errors does this.
-    /// Different blocks can produce the same database state, so [`Stateful`] checks
-    /// block ancestry independently. Data needed to produce finalized state must survive
-    /// pruning and state sync.
+    /// Processing may await I/O but must finish without depending on a later finalization, even
+    /// through ancestry reads. Finalizing this block waits for the call and reuses its result. A
+    /// competing finalization waits only for active storage calls on these batches.
+    ///
+    /// Propagate stale reads and merkleizations as [`ExecutionError::Stale`] using the [`From`]
+    /// conversion for QMDB errors. Different blocks can produce identical database state, so
+    /// [`Stateful`] checks block ancestry independently. Keep the data needed to reconstruct
+    /// finalized state available across pruning and state sync.
     ///
     /// [`Stateful`] checks only [`sync_targets`](Self::sync_targets), so implementations must
     /// check any other block commitments, such as the canonical root of

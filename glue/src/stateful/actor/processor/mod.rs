@@ -76,8 +76,8 @@ const DATABASES_LOST: &str =
     "database set used after an interrupted mutation, which must have stopped the actor";
 type PendingMap<A, E> = BTreeMap<BlockDigest<A, E>, PendingEntry<A, E>>;
 
-/// A delayed waiter must distinguish a discarded fork from a winner that is now
-/// historical. Keeping this flag alive pins no batches or ancestors.
+/// A waiter can tell a discarded fork from an earlier winner after both leave the cache. Keeping
+/// the flag retains no batches or ancestors.
 type Discarded = Arc<AtomicBool>;
 type FlightResult = Result<Option<Discarded>, PrepareBatchesError>;
 
@@ -287,7 +287,7 @@ where
             let interest = state
                 .interests
                 .get_mut(digest)
-                .expect("registered acquisition");
+                .expect("waiting acquisition must be registered");
             interest.waiters -= 1;
             if interest.waiters == 0 {
                 state.interests.remove(digest);
@@ -351,9 +351,8 @@ pub(super) struct Applied<T> {
     pub(super) prune: Option<Prune<T>>,
 }
 
-/// Panics with `failure`, unless `stopped` has fired. A stopping runtime can fail storage
-/// mid-operation, so a failure during shutdown is logged instead and the operation never
-/// completes.
+/// Panics with `failure` during normal operation. Shutdown can interrupt storage, so log the
+/// failure and stay pending if `stopped` has fired.
 async fn fail_unless_stopped<T>(stopped: Signal, failure: String) -> T {
     if stopped.now_or_never().is_some() {
         warn!(failure, "abandoning a failed operation during shutdown");
@@ -814,10 +813,9 @@ where
         let batch = if let Some(batch) = cached {
             batch
         } else {
-            // A verification can finish acquiring this block during reconstruction.
-            // Reserve its digest before the first await so that it joins the winner.
-            // This actor owns finalization. Its next seal is the one that makes
-            // this winner forkable, even if a holder first polls the flight later.
+            // Reserve the digest before reconstruction so verifications join the winner. Register
+            // the waiter before yielding. The actor's next seal makes this block forkable even if a
+            // verifier first polls the waiter later.
             let sealed = self
                 .execution
                 .state
@@ -1104,7 +1102,7 @@ where
         let mut state = self.state.lock();
         if let Some(existing) = state.pending.get(&digest) {
             assert_eq!(existing.parent, parent, "pending parent changed for digest");
-            assert_eq!(existing.height, height, "pending height changed for digest");
+            assert_eq!(existing.height, height, "a digest must identify one height");
             assert_eq!(existing.round, round, "pending round changed for digest");
             return Ok(Some(existing.discarded.clone()));
         }
@@ -1268,15 +1266,12 @@ where
 
     /// Forks batches from the state of `parent`.
     ///
-    /// Forks from `parent`'s cached state, or from the applied databases if `parent` is the branch
-    /// anchor. During finalization the new branch anchor is still cached, so forks use its cached
-    /// state until its `finalized` hook completes. Returns [`PrepareBatchesError::Stale`] if
-    /// `parent` is neither cached nor the branch anchor, since only a finalization discards
-    /// cached state.
+    /// Fork from the cached parent, including the anchor while its `finalized` hook runs. Otherwise
+    /// only the applied anchor can supply the batches.
     ///
-    /// A finalization moves the branch anchor before it applies, so a fork from the applied
-    /// databases checks the anchor again once its batches exist. If it moved, the batches may
-    /// include the newly applied block, and this returns [`PrepareBatchesError::Stale`].
+    /// Finalization moves the anchor before applying the block. Recheck it after acquiring the
+    /// batches, since they may already include the next block. A missing or superseded parent
+    /// returns [`PrepareBatchesError::Stale`].
     async fn fork_batches(
         &self,
         parent: &BlockDigest<A, E>,
@@ -4493,7 +4488,7 @@ mod tests {
                         outcome,
                         std::task::Poll::Ready(Err(PrepareBatchesError::Invalid))
                     ),
-                    "the known parent rules out this child"
+                    "the known parent must rule out this child"
                 );
             } else {
                 assert!(outcome.is_pending());
@@ -4549,7 +4544,7 @@ mod tests {
                     futures::poll!(&mut walk),
                     std::task::Poll::Ready(Err(PrepareBatchesError::Invalid))
                 ),
-                "the round of block 4 already rules out this branch",
+                "block 4's round must rule out this branch",
             );
         });
     }
@@ -4603,7 +4598,7 @@ mod tests {
             release.send(()).unwrap();
 
             // Either height leaves a contiguous path through the new anchor.
-            let path = walk.await.expect("the held path spans the anchor");
+            let path = walk.await.expect("the held path must span the anchor");
             assert_eq!(path.parent.digest(), parent.digest());
             assert_eq!(path.blocks.len(), 1);
             assert_eq!(path.blocks[0].digest(), target.digest());
@@ -4613,7 +4608,7 @@ mod tests {
                 let path = execution
                     .prepare_replay(&walk_context, &harness.provider, digested(target), None)
                     .await
-                    .expect("the target is now the anchor");
+                    .expect("replay must accept the target as the anchor");
                 assert!(path.blocks.is_empty());
             }
         });
@@ -4732,7 +4727,7 @@ mod tests {
             let stopped = context.stopped();
             let stopper = context.child("stopper");
             let stop = context.child("stop").spawn(|_| async move {
-                stopper.stop(0, None).await.expect("runtime should stop");
+                stopper.stop(0, None).await.expect("runtime must stop");
             });
             let _ = context.stopped().await;
             let mut failed = Box::pin(fail_unless_stopped::<()>(
@@ -4741,7 +4736,7 @@ mod tests {
             ));
             assert!(futures::poll!(&mut failed).is_pending());
             drop(failed);
-            stop.await.expect("stop task should finish");
+            stop.await.expect("stop task must finish");
         });
     }
 }
