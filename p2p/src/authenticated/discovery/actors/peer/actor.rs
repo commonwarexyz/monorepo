@@ -152,9 +152,8 @@ where
             self.send_batch_size,
         );
 
-        // Admit one message per half the gossip frequency to allow for timing jitter at message
-        // boundaries. A burst of two admits two messages that a delay at the sender or on the
-        // network puts close together.
+        // Refill every half interval to allow for jitter. A burst of two covers messages that
+        // arrive together after a delay at the sender or on the network.
         let half = (self.gossip_bit_vec_frequency / 2).max(SYSTEM_TIME_PRECISION);
         let rate = Quota::with_period(half).unwrap().allow_burst(NZU32!(2));
         let limiter = RateLimiter::new(rate, self.context.child("bit_vec_rate_limiter"));
@@ -229,9 +228,8 @@ where
                     // Receive a message from the peer.
                     let msg = conn_receiver.recv().await.map_err(Error::ReceiveFailed)?;
 
-                    // After the greeting, check the quota of a gossip message on its tag, so a
-                    // message over quota is dropped before its body is decoded. Peers and
-                    // NamedPeers share one quota.
+                    // After the greeting, use the tag to drop over-quota gossip before decoding the
+                    // body. Peers and NamedPeers share a quota.
                     if pending_greeting.is_none()
                         && let Some(kind) = types::gossip_kind(&msg, &cfg)
                     {
@@ -307,7 +305,7 @@ where
                             return Err(Error::MissingGreeting);
                         }
                         types::Payload::Data(data) => inbox.deliver(data).await?,
-                        // The loop checks the quota of the gossip messages below before the decode
+                        // Gossip quotas are checked from the frame tag before decoding.
                         types::Payload::BitVec(bit_vec) => {
                             bit_vec_counters.received.inc();
 
@@ -1307,8 +1305,8 @@ mod tests {
         start_with(context, cfg, channels, &local, peer, suite, connection)
     }
 
-    /// Runs the peer actor configured by `cfg` with `channels` for the holder of `local` on
-    /// `connection` with the peer `peer`, authenticated under `suite`.
+    /// Starts a peer actor for `local` on `connection` with `peer` under `suite`, using `cfg` and
+    /// `channels`.
     fn start_with(
         context: &deterministic::Context,
         cfg: Config<TestUpgrader>,
@@ -1490,9 +1488,9 @@ mod tests {
         greeted_with(context, cfg, channels, local).await
     }
 
-    /// Connects the holder of `PrivateKey::from_seed(1)`, named by its key, to the peer actor of
-    /// the holder of `local`, configured by `cfg` with `channels`, and greets it. Returns the
-    /// remote's halves of the connection and the running actor.
+    /// Starts the local actor and sends it a greeting from a peer with key
+    /// `PrivateKey::from_seed(1)`. The peer uses its public key as its name. Returns the remote end
+    /// of the connection and the running actor.
     async fn greeted_with(
         context: &deterministic::Context,
         cfg: Config<TestUpgrader>,
@@ -1895,7 +1893,6 @@ mod tests {
             let (mut remote, (_actor, _known, mut tracker, _handle)) =
                 greeted_with(&context, cfg, channels, local).await;
 
-            // Half the gossip frequency of 30 seconds is 15 seconds.
             send(&mut remote, types::Payload::BitVec(bit_vec(0))).await;
             context.sleep(Duration::from_secs(12)).await;
             send(&mut remote, types::Payload::BitVec(bit_vec(1))).await;
@@ -2036,7 +2033,7 @@ mod tests {
                 send(&mut remote, named_peers.clone()).await;
             }
 
-            // The tag of the frame is valid and its body is missing.
+            // Truncate to a valid tag byte with no body.
             let malformed = named_peers.encode().slice(..1);
             remote.0.send(malformed).await.expect("send failed");
             let remote_pk = PrivateKey::from_seed(1).public_key();

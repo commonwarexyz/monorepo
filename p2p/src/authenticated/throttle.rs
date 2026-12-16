@@ -45,11 +45,11 @@ impl<E: Clock> Throttle<E> {
         }
     }
 
-    /// Returns whether the rate limiter has a cell for a control message, and takes the cell.
+    /// Takes a cell for a control message and returns `true` without updating the counters.
     ///
-    /// An admitted message is not counted. A rejected message is counted as received and as
-    /// rate limited, and the task yields once. A read that the buffer of the stream can serve
-    /// does not yield, so without this yield a flood of rejected messages could hold the worker.
+    /// If no cell is available, counts the message as received and rate limited, yields once and
+    /// returns `false`. Buffered reads can complete without yielding, so the explicit yield lets
+    /// other tasks run during a flood.
     pub(crate) async fn admit(&mut self, counters: &Counters) -> bool {
         if self.limiter.check().is_ok() {
             return true;

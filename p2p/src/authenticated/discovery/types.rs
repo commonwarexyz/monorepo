@@ -56,7 +56,7 @@ const NAMED_PEERS_PREFIX: u8 = 4;
 /// Prefix byte used to identify a [Payload] with variant NamedGreeting.
 const NAMED_GREETING_PREFIX: u8 = 5;
 
-/// Kind of a gossip [Payload] that the receiver rate limits.
+/// A rate-limited gossip [Payload] variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GossipKind {
     /// [Payload::BitVec].
@@ -67,11 +67,11 @@ pub(crate) enum GossipKind {
     NamedPeers,
 }
 
-/// Returns the kind of the gossip [Payload] that `frame` encodes, read from its tag. Does not
-/// consume `frame` or check its body.
+/// Reads the gossip [Payload] variant from the tag without consuming `frame` or checking its body.
 ///
-/// Returns `None` for an empty frame, for a tag of any other variant or of no variant, and for
-/// `Peers` when `cfg` has no `keyed` configuration, as [Payload::read_cfg] rejects it then.
+/// Returns `None` for an empty frame, an unknown tag or a non-gossip variant. Without a `keyed`
+/// configuration, [Payload::read_cfg] rejects `Peers`, so this function also returns `None` for
+/// that tag.
 pub(crate) fn gossip_kind<R>(frame: &impl Buf, cfg: &PayloadConfig<R>) -> Option<GossipKind> {
     match *frame.chunk().first()? {
         BIT_VEC_PREFIX => Some(GossipKind::BitVec),
