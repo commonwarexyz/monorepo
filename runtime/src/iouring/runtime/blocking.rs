@@ -147,12 +147,6 @@ impl State {
 }
 
 impl Pool {
-    /// Access the locked pool for white-box tests.
-    #[cfg(test)]
-    pub(super) fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock()
-    }
-
     /// Reserve a blocking task before its factory runs, unless the pool has
     /// closed.
     pub(super) fn reserve(self: &Arc<Self>) -> Option<Reservation> {
@@ -564,7 +558,7 @@ impl Drop for IoWorker {
 mod tests {
     use super::{
         super::{tests::*, *},
-        Pool,
+        Pool, State,
     };
     use crate::{
         Blob as _, IoBuf, IoBufs, Listener as _, Network as _, ReadOptions, Runner as _,
@@ -580,7 +574,7 @@ mod tests {
         utils::extract_panic_message,
     };
     use bytes::Bytes;
-    use commonware_utils::{NZDuration, NZUsize, channel::oneshot};
+    use commonware_utils::{NZDuration, NZUsize, channel::oneshot, sync::MutexGuard};
     use futures::{
         FutureExt,
         future::{pending, poll_fn},
@@ -603,6 +597,13 @@ mod tests {
         thread::{self, ThreadId},
         time::Duration,
     };
+
+    impl Pool {
+        /// Access the locked pool for white-box tests.
+        pub fn state(&self) -> MutexGuard<'_, State> {
+            self.state.lock()
+        }
+    }
 
     thread_local! {
         /// Number of blocking threads this thread creates before creating one

@@ -12,8 +12,6 @@
 
 use super::{Launch, Worker};
 use crate::iouring::{engine::park::Parker, sched::local::Role};
-#[cfg(test)]
-use commonware_utils::sync::MutexGuard;
 use commonware_utils::sync::{Condvar, Mutex};
 use std::{sync::Arc, thread};
 
@@ -37,12 +35,6 @@ pub(super) struct State {
 }
 
 impl Gate {
-    /// Access the locked gate for white-box tests.
-    #[cfg(test)]
-    pub(super) fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock()
-    }
-
     /// Reserve a dedicated task before its factory runs, unless the gate has
     /// closed.
     pub(super) fn reserve(self: &Arc<Self>) -> Option<Reservation> {
@@ -129,4 +121,17 @@ pub(super) fn launch(launch: Launch<Reservation>) -> Result<(), Launch<Reservati
         .expect("failed to spawn thread");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Gate, State};
+    use commonware_utils::sync::MutexGuard;
+
+    impl Gate {
+        /// Access the locked gate for white-box tests.
+        pub fn state(&self) -> MutexGuard<'_, State> {
+            self.state.lock()
+        }
+    }
 }
