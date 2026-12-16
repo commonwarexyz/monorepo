@@ -246,11 +246,11 @@ mod tests {
             assert_eq!(limiter.concurrent_rate_limited.get(), 1);
             drop(held);
 
-            // The rejected attempt spent the cell of its subnet
+            // The rejected attempt used the subnet's only cell
             assert!(limiter.try_acquire(ipv4(10, 0, 2, 2)).is_none());
             assert_eq!(limiter.subnet_rate_limited.get(), 1);
 
-            // The rejected attempt spent the cell of its IP
+            // The rejected attempt also used the IP's only cell
             assert!(limiter.try_acquire(ipv4(10, 0, 2, 1)).is_none());
             assert_eq!(limiter.ip_rate_limited.get(), 1);
             assert_eq!(limiter.concurrent_rate_limited.get(), 1);
