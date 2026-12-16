@@ -14959,6 +14959,95 @@ mod tests {
         }
     }
 
+    #[test_traced("WARN")]
+    fn test_wots_c_peer_certificates_preserve_last_signed_vote() {
+        // Keep the peer signers across the crash. Only the local signer restarts.
+        let Fixture {
+            participants,
+            schemes,
+            ..
+        } = wots_fixture();
+        let partition = format!("voter_test_{}", participants[0]);
+        let others = peers(&schemes, 0);
+        let start = async |context: &deterministic::Context, schemes: &[Wots]| {
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            setup_voter(
+                context,
+                &oracle,
+                &participants,
+                schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions {
+                    views_per_section: NZU64!(1),
+                    stall_proposals: true,
+                    certifier: Certifier::Pending,
+                    ..Default::default()
+                },
+            )
+            .await
+        };
+
+        let runner = deterministic::Runner::timed(Duration::from_secs(20));
+        let ((), checkpoint) = runner.start_and_recover(async |context| {
+            // Only the local timeout spends a slot on this signer.
+            let (mut mailbox, mut batcher, _resolver, _, _) = start(&context, &schemes).await;
+            let epoch = Epoch::new(333);
+            advance_to_view(&mut mailbox, &mut batcher, &others, 3, View::new(2)).await;
+            assert_eq!(schemes[0].next_slot(), Some(0));
+            mailbox.timeout(
+                Round::new(epoch, View::new(2)),
+                TimeoutReason::LeaderNullify,
+            );
+            let Vote::Nullify(vote) = next_wots_vote(&mut batcher).await else {
+                panic!("expected a local nullify vote");
+            };
+            assert_eq!(vote.view(), View::new(2));
+            assert_eq!(vote.attestation.signature.get().unwrap().slot, 0);
+
+            // Peers notarize view 3 and time out before certification finishes.
+            let (_, skipped) = build_nullification(&others, vote.round(), 3);
+            mailbox.recovered(Certificate::Nullification(skipped));
+            let round = Round::new(epoch, View::new(3));
+            let proposal = Proposal::new(round, View::new(1), Sha256::hash(&[b"third"]));
+            let (_, notarization) = build_notarization(&others, &proposal, 3);
+            let (_, nullification) = build_nullification(&others, round, 3);
+            mailbox.recovered(Certificate::Notarization(notarization));
+            mailbox.recovered(Certificate::Nullification(nullification));
+
+            // Processing view 21 requires the prune after view 20 to have finished.
+            // It must remove the view 1 certificate but retain the view 2 vote.
+            for target in [21, 22] {
+                advance_to_view(&mut mailbox, &mut batcher, &others, 3, View::new(target)).await;
+            }
+            assert_eq!(schemes[0].next_slot(), Some(1));
+            assert_eq!(journal_sections(&context, &partition).await, [2, 3, 20, 21]);
+        });
+
+        // Replay with a fresh signer and let pruning run before the first new vote.
+        deterministic::Runner::from(checkpoint).start(async |context| {
+            let schemes = wots_fixture().schemes;
+            let (mut mailbox, mut batcher, _resolver, _, reporter) =
+                start(&context, &schemes).await;
+            advance_to_view(&mut mailbox, &mut batcher, &others, 3, View::new(23)).await;
+            assert!(reporter.notarizations.lock().contains_key(&View::new(3)));
+            assert!(reporter.nullifications.lock().contains_key(&View::new(3)));
+            assert_eq!(schemes[0].next_slot(), Some(1));
+            assert_eq!(
+                journal_sections(&context, &partition).await,
+                [2, 3, 20, 21, 22]
+            );
+
+            // The signer must continue from its own vote even though the peers are ahead.
+            let Vote::Nullify(vote) = next_wots_vote(&mut batcher).await else {
+                panic!("expected a nullify vote after restart");
+            };
+            assert_eq!(vote.view(), View::new(23));
+            assert_eq!(vote.attestation.signature.get().unwrap().slot, 1);
+        });
+    }
+
     /// A late certification can spend the highest slot in an earlier view.
     #[rstest]
     #[case::per_view(NZU64!(1), &[1, 2, 19, 20], &[19, 20, 21])]
