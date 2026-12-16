@@ -137,6 +137,7 @@ use commonware_utils::{
 use futures::task::noop_waker;
 use futures::{
     Future,
+    future::LocalBoxFuture,
     task::{ArcWake, AtomicWaker, waker},
 };
 #[cfg(feature = "external")]
@@ -646,7 +647,7 @@ pub struct Executor {
     default_storage_fault_cfg: FaultConfig,
     fabric: Arc<Fabric>,
     hosts: Mutex<BTreeMap<IpAddr, HostSlot>>,
-    /// Set once `Runner::run` enters teardown so `Drop` hooks cannot create or restart hosts.
+    /// Set before teardown so `Drop` hooks cannot create or restart hosts.
     retiring: AtomicBool,
 }
 
@@ -1142,8 +1143,9 @@ impl Runner {
         panicked: Panicked,
         create: impl FnOnce() -> Fut,
     ) -> (Fut::Output, Checkpoint) {
-        // Keep the root future alive through unwinding so cleanup runs at the same boundary.
-        let mut root = None;
+        // Keep the root pinned through unwinding. Erase its type in the existing allocation
+        // so all roots with the same output type share the polling loop and teardown.
+        let mut root: Option<LocalBoxFuture<'_, Fut::Output>> = None;
         let mut panics = Panics::default();
         let result = panics.capture(|| {
             let future = root.insert(Box::pin(panicked.interrupt(create())));
@@ -1152,7 +1154,15 @@ impl Runner {
             // A diagnostic panic hook can read the clock, inspect the fabric or wake a task.
             Self::drive(&executor, future.as_mut()).unwrap_or_else(|reason| panic!("{reason}"))
         });
+        Self::finish(executor, root, result, panics)
+    }
 
+    fn finish<T>(
+        executor: Arc<Executor>,
+        root: Option<LocalBoxFuture<'_, T>>,
+        result: Option<T>,
+        mut panics: Panics,
+    ) -> (T, Checkpoint) {
         // A destructor can still use its context. Keep the executor alive through
         // cancellation even when a callback or storage replay fails.
         //
