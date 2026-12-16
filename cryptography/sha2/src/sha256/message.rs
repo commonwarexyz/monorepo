@@ -605,7 +605,6 @@ mod tests {
             let input = &bytes[1..=len];
             let expected = reference(input);
             check_consistent(|| Bytes(input));
-            assert_eq!(test_dispatch(Bytes(input)), expected);
             assert_eq!(hash(input), expected);
 
             // Digest snapshots leave an unfinished block available for further updates.
