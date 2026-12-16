@@ -301,9 +301,9 @@ mod tests {
 
                 // Fail a sample of removals so destroy stops at varying depths, from the first
                 // metadata blob through the freezer's own blobs.
-                context.storage_fault_config().write().remove_rate = Some(probability!(0.1));
+                context.storage().set_remove_rate(Some(probability!(0.1)));
                 let result = archive.destroy().await;
-                context.storage_fault_config().write().remove_rate = None;
+                context.storage().set_remove_rate(None);
                 result.is_err()
             });
             if !stopped {

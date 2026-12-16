@@ -28,7 +28,6 @@ pub struct LimitedSender<E, S, P>
 where
     E: Clock,
     S: UnlimitedSender,
-    P: Connected<Name = S::Name>,
 {
     sender: S,
     state: Arc<Mutex<State<S::Name, E>>>,
@@ -48,7 +47,7 @@ impl<E, S, P> Clone for LimitedSender<E, S, P>
 where
     E: Clock,
     S: UnlimitedSender,
-    P: Connected<Name = S::Name>,
+    P: Clone,
 {
     fn clone(&self) -> Self {
         Self {
@@ -63,7 +62,6 @@ impl<E, S, P> fmt::Debug for LimitedSender<E, S, P>
 where
     E: Clock,
     S: UnlimitedSender,
-    P: Connected<Name = S::Name>,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let known_peers = self.state.lock().known_peers.len();
@@ -77,14 +75,30 @@ impl<E, S, P> LimitedSender<E, S, P>
 where
     E: Clock,
     S: UnlimitedSender,
-    P: Connected<Name = S::Name>,
 {
     /// Create a new [`LimitedSender`] with the given sender, [`Quota`], and peer source.
-    pub fn new(sender: S, quota: Quota, clock: E, peers: P) -> Self {
+    pub fn new(sender: S, quota: Quota, clock: E, peers: P) -> Self
+    where
+        P: Connected<Name = S::Name>,
+    {
+        let subscription = peers.subscribe();
+        let known_peers = peers.peers();
+        Self::with_subscription(sender, quota, clock, peers, known_peers, subscription)
+    }
+
+    /// A network that owns the subscription can install it as it registers the sender.
+    pub(crate) fn with_subscription(
+        sender: S,
+        quota: Quota,
+        clock: E,
+        peers: P,
+        known_peers: Vec<S::Name>,
+        peer_subscription: ring::Receiver<Vec<S::Name>>,
+    ) -> Self {
         let state = Arc::new(Mutex::new(State {
             rate_limit: KeyedRateLimiter::new(quota, clock),
-            peer_subscription: peers.subscribe(),
-            known_peers: peers.peers(),
+            peer_subscription,
+            known_peers,
         }));
         Self {
             sender,

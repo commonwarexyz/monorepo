@@ -3751,6 +3751,7 @@ mod tests {
                     mailbox_size: NZUsize!(128),
                     epoch: Epoch::zero(),
                     floor: simplex::config::Floor::Finalized(floor_finalization),
+                    views_per_section: NZU64!(16),
                     replay_buffer: NZUsize!(1024),
                     write_buffer: NZUsize!(1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -3997,6 +3998,7 @@ mod tests {
                     mailbox_size: NZUsize!(128),
                     epoch: Epoch::zero(),
                     floor: simplex::config::Floor::Genesis(genesis.digest()),
+                    views_per_section: NZU64!(16),
                     replay_buffer: NZUsize!(1024),
                     write_buffer: NZUsize!(1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -6516,7 +6518,7 @@ mod tests {
 
             // Sync failures are fatal to the local storage state. They must not be
             // converted into a `false` certification/verification verdict.
-            context.storage_fault_config().write().sync_rate = Some(probability!(1.0));
+            context.storage().set_sync_rate(Some(probability!(1.0)));
 
             let genesis = make_raw_block(Sha256::hash(&[b""]), Height::zero(), 0);
             let round = Round::new(Epoch::zero(), View::new(1));
@@ -6591,7 +6593,7 @@ mod tests {
             assert_eq!(application.acknowledged().await, Height::zero());
             context.sleep(Duration::from_millis(10)).await;
 
-            context.storage_fault_config().write().sync_rate = Some(probability!(1.0));
+            context.storage().set_sync_rate(Some(probability!(1.0)));
 
             let genesis = make_raw_block(Sha256::hash(&[b""]), Height::zero(), 0);
             let round = Round::new(Epoch::zero(), View::new(1));
@@ -6645,7 +6647,7 @@ mod tests {
             assert_eq!(application.acknowledged().await, Height::zero());
             context.sleep(Duration::from_millis(10)).await;
 
-            context.storage_fault_config().write().sync_rate = Some(probability!(1.0));
+            context.storage().set_sync_rate(Some(probability!(1.0)));
 
             let genesis = make_raw_block(Sha256::hash(&[b""]), Height::zero(), 0);
             let round = Round::new(Epoch::zero(), View::new(1));
@@ -6708,7 +6710,7 @@ mod tests {
 
             // Fail every blob read. The actor has no timer-driven work, so the digest
             // lookup below is its next archive read.
-            context.storage_fault_config().write().read_rate = Some(probability!(1.0));
+            context.storage().set_read_rate(Some(probability!(1.0)));
 
             // Look up the stored genesis anchor by digest. The failed read makes the
             // actor panic, and the runtime propagates that panic to this test. The reply
@@ -13391,6 +13393,7 @@ mod tests {
                     mailbox_size: NZUsize!(128),
                     epoch: Epoch::zero(),
                     floor: simplex::config::Floor::Finalized(floor_finalization),
+                    views_per_section: NZU64!(16),
                     replay_buffer: NZUsize!(1024),
                     write_buffer: NZUsize!(1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
