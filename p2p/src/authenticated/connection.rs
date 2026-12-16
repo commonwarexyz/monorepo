@@ -159,19 +159,25 @@ impl<N: Array, T: Control> Outbox<N, T> {
 
     /// Adds only frames already waiting. Recheck priority for each free slot.
     pub(crate) fn fill(&mut self) -> Result<(), Error> {
-        while self.pending.len() < self.size {
+        // Bound batched payload bytes so queued bulk frames cannot head-of-line block
+        // higher-priority traffic on the shared connection.
+        const MAX_BATCH_BYTES: usize = 256 * 1024;
+        let mut bytes: usize = self.pending.iter().map(|frame| frame.payload.len()).sum();
+        while self.pending.len() < self.size && bytes < MAX_BATCH_BYTES {
             match self.kill.try_recv() {
                 Ok(()) => return Err(Error::Killed(self.peer.to_string())),
                 Err(oneshot::error::TryRecvError::Closed) => return Err(Error::Disconnected),
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
-            if let Some(frame) = self.control.try_recv() {
-                self.pending.push(frame);
+            let frame = if let Some(frame) = self.control.try_recv() {
+                frame
             } else if let Ok(msg) = self.high.try_recv().or_else(|_| self.low.try_recv()) {
-                self.pending.push(Frame::data(msg));
+                Frame::data(msg)
             } else {
                 break;
-            }
+            };
+            bytes = bytes.saturating_add(frame.payload.len());
+            self.pending.push(frame);
         }
         Ok(())
     }
