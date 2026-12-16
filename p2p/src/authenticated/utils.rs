@@ -12,7 +12,7 @@ use commonware_runtime::{
     SinkOf, Spawner, Stream as _, StreamOf, Supervisor as _,
     deterministic::{Context, Host, network::Oracle as NetOracle},
     reschedule,
-    telemetry::metrics::{count_running_tasks, metric_samples, metric_sum},
+    telemetry::metrics::{count_running_tasks, metric_samples, metric_sum, raw::Counter},
 };
 use commonware_stream::{
     Receiver as StreamReceiver, SakeCups, SakeCupsSuite, Sender as StreamSender, Upgrader, cups,
@@ -40,6 +40,7 @@ use std::{
 pub(super) struct GatedSender {
     started: mpsc::UnboundedSender<Vec<Vec<u8>>>,
     release: mpsc::UnboundedReceiver<()>,
+    pub(super) completed: Counter,
 }
 
 impl GatedSender {
@@ -50,7 +51,12 @@ impl GatedSender {
     ) {
         let (started, batches) = mpsc::unbounded_channel();
         let (resume, release) = mpsc::unbounded_channel();
-        (Self { started, release }, batches, resume)
+        let sender = Self {
+            started,
+            release,
+            completed: Counter::default(),
+        };
+        (sender, batches, resume)
     }
 }
 
@@ -73,6 +79,7 @@ impl StreamSender for GatedSender {
             .collect();
         let _ = self.started.send(batch);
         let _ = self.release.recv().await;
+        self.completed.inc();
         Ok(())
     }
 }

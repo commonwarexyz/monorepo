@@ -10,14 +10,14 @@ use crate::Channel;
 use commonware_actor::mailbox;
 use commonware_macros::select;
 use commonware_runtime::{
-    Clock, Error as RuntimeError, Handle, IoBufs, Network, RateLimiter, Spawner, Supervisor,
+    Clock, Error as RuntimeError, Handle, Network, RateLimiter, Spawner, Supervisor,
     iobuf::EncodeExt,
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use commonware_stream::Sender as StreamSender;
 use commonware_utils::Array;
 use futures::FutureExt as _;
-use std::{collections::BTreeMap, future::Future, hash::Hash, net::SocketAddr, pin::pin};
+use std::{collections::BTreeMap, future::Future, hash::Hash, net::SocketAddr};
 use thiserror::Error;
 use tracing::debug;
 
@@ -64,6 +64,9 @@ pub(crate) trait Control {
     /// Returns the next already-queued control message, if any.
     fn try_recv(&mut self) -> Option<Self::Message>;
 
+    /// Waits for a kill without consuming gossip. Returns `None` on disconnection.
+    fn recv_kill(&mut self) -> impl Future<Output = Option<()>> + Send;
+
     /// Unencoded payload of a control message that can go on the wire.
     type Payload: EncodeExt + Send;
 
@@ -87,7 +90,6 @@ pub(crate) struct Outbox<N: Array, T: Control> {
 
     sent: BTreeMap<Channel, Counter>,
     pending: Vec<Pending<T::Payload>>,
-    sending: Vec<IoBufs>,
     size: usize,
 }
 
@@ -112,7 +114,6 @@ impl<N: Array, T: Control> Outbox<N, T> {
             low: receivers.low,
             sent,
             pending: Vec::with_capacity(size),
-            sending: Vec::with_capacity(size),
             size,
         }
     }
@@ -146,28 +147,16 @@ impl<N: Array, T: Control> Outbox<N, T> {
             .map(|msg| Prioritized::Data(msg.into_inner()))
     }
 
-    /// A kill ends the connection even when the next batch is full of gossip.
-    fn stage_control(
-        peer: &N,
-        control: &T,
-        msg: T::Message,
-        pending: &mut Vec<Pending<T::Payload>>,
-        size: usize,
-    ) -> Result<(), Error> {
-        let (payload, counter) = control
-            .prepare(msg)
-            .ok_or_else(|| Error::Killed(peer.to_string()))?;
-        if pending.len() < size {
-            pending.push(Pending::Control(payload, counter.clone()));
-        }
-        Ok(())
-    }
-
     fn push(&mut self, msg: Prioritized<T::Message, EncodedData>) -> Result<(), Error> {
         match msg {
             Prioritized::Closed => return Err(Error::Disconnected),
             Prioritized::Control(msg) => {
-                Self::stage_control(&self.peer, &self.control, msg, &mut self.pending, self.size)?
+                let (payload, counter) = self
+                    .control
+                    .prepare(msg)
+                    .ok_or_else(|| Error::Killed(self.peer.to_string()))?;
+                self.pending
+                    .push(Pending::Control(payload, counter.clone()));
             }
             Prioritized::Data(msg) => self.pending.push(Pending::Data(msg)),
         }
@@ -200,56 +189,46 @@ impl<N: Array, T: Control> Outbox<N, T> {
         Ok(())
     }
 
-    /// Waits until at least one item is staged for the next flush.
-    ///
-    /// Returns immediately when control messages captured during the previous write are already
-    /// sitting in `self.pending`, allowing the caller's select loop to service timers and fill
-    /// any remaining batch slots with application traffic before flushing again.
+    /// Waits for the first message of the next batch.
     pub(crate) async fn ready(&mut self) -> Result<(), Error> {
-        if !self.pending.is_empty() {
-            return Ok(());
-        }
         let msg = self.recv().await;
         self.push(msg)
     }
 
-    /// Polls one pinned write alongside the control mailbox. A kill or closed mailbox
-    /// cancels the connection. Excess unreliable gossip can be dropped while stalled.
+    /// A ready kill takes priority over starting or resuming a write. The caller must
+    /// discard the connection on error because the stream may have sent a partial frame.
     pub(crate) async fn flush<S: StreamSender, E: From<Error>>(
         &mut self,
         sender: &mut S,
-        map_send: impl Fn(S::Error) -> E,
+        map_send: impl FnOnce(S::Error) -> E,
     ) -> Result<(), E> {
-        // Count at submission because a kill can discard the batch during fill.
-        for entry in self.pending.drain(..) {
-            let payload = match entry {
-                Pending::Control(payload, counter) => {
-                    counter.inc();
-                    payload.encode_iobufs()
-                }
-                Pending::Data(msg) => {
-                    self.sent
+        // Count only when the write is first polled. The stream may consume
+        // just a prefix of the submitted batch before it stalls or fails.
+        let send = async {
+            for entry in &self.pending {
+                let counter = match entry {
+                    Pending::Control(_, counter) => counter,
+                    Pending::Data(msg) => self
+                        .sent
                         .get(&msg.channel)
-                        .expect("outbound message on invalid channel")
-                        .inc();
-                    msg.payload
-                }
-            };
-            self.sending.push(payload);
-        }
-        let mut send = pin!(sender.send_many(self.sending.drain(..)));
-
-        // Keep draining control after the next batch fills so a kill can always pass.
-        loop {
-            select! {
-                result = &mut send => return result.map_err(&map_send),
-                msg = self.control.recv() => {
-                    let msg = msg.ok_or(Error::Disconnected)?;
-                    Self::stage_control(
-                        &self.peer, &self.control, msg, &mut self.pending, self.size,
-                    )?;
-                },
+                        .expect("outbound message on invalid channel"),
+                };
+                counter.inc();
             }
+            let batch = self.pending.drain(..).map(|entry| match entry {
+                Pending::Control(payload, _) => payload.encode_iobufs(),
+                Pending::Data(msg) => msg.payload,
+            });
+            sender.send_many(batch).await
+        };
+
+        // Poll termination first on every wake, leaving gossip in its mailbox.
+        select! {
+            kill = self.control.recv_kill() => {
+                kill.ok_or(Error::Disconnected)?;
+                Err(Error::Killed(self.peer.to_string()).into())
+            },
+            result = send => result.map_err(map_send),
         }
     }
 }

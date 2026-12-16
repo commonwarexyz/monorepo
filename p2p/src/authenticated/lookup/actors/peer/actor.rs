@@ -15,7 +15,6 @@ use commonware_runtime::{
 };
 use commonware_stream::{Receiver, Sender};
 use commonware_utils::{Array, Widen, channel::ring, time::SYSTEM_TIME_PRECISION};
-use futures::{FutureExt as _, StreamExt as _};
 use rand_core::CryptoRng;
 use std::{future::Future, time::Duration};
 use tracing::debug;
@@ -24,11 +23,15 @@ impl connection::Control for ring::Receiver<Message> {
     type Message = Message;
 
     fn recv(&mut self) -> impl Future<Output = Option<Message>> + Send {
-        self.next()
+        ring::Receiver::recv(self)
     }
 
     fn try_recv(&mut self) -> Option<Message> {
-        self.next().now_or_never().flatten()
+        ring::Receiver::try_recv(self).ok()
+    }
+
+    async fn recv_kill(&mut self) -> Option<()> {
+        self.recv().await.map(|Message::Kill| ())
     }
 
     type Payload = types::Message;
@@ -664,9 +667,9 @@ mod tests {
 
     #[rstest]
     #[case::write_stalled(false)]
-    #[case::write_completes(true)]
+    #[case::write_ready(true)]
     fn test_kill_aborts_stalled_sender(
-        #[case] write_completes: bool,
+        #[case] write_ready: bool,
         #[values(1, 8)] batch_size: usize,
     ) {
         deterministic::Runner::default().start(|context| async move {
@@ -688,6 +691,7 @@ mod tests {
             );
 
             let (sender, mut batches, release) = GatedSender::new();
+            let completed = sender.completed.clone();
             let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
             let peer_handle = peer_context.spawn({
                 let peer = peer.clone();
@@ -715,10 +719,10 @@ mod tests {
             assert_eq!(from, peer);
             assert_eq!(payload.as_ref(), b"before-kill");
 
-            // Let the ping fall due. Kill may race the write's completion in the same poll.
+            // Let the ping fall due, then make Kill and the write ready in the same poll.
             context.sleep(period).await;
             peer_mailbox.kill();
-            if write_completes {
+            if write_ready {
                 release.send(()).unwrap();
             }
 
@@ -732,6 +736,9 @@ mod tests {
                 context.current() < start + Duration::from_secs(1),
                 "killed peer took too long to terminate"
             );
+
+            // Kill wins the tie. The pending write was submitted once and never resumed.
+            assert_eq!(completed.get(), 0);
 
             // A queued kill takes precedence even when the ping would fill the batch.
             assert_eq!(batches.recv().await, None);

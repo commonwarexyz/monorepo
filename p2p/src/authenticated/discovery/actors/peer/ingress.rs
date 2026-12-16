@@ -1,7 +1,8 @@
 use crate::authenticated::discovery::types;
 use commonware_actor::mailbox::{self, UnreliablePolicy};
+use commonware_macros::select;
 use commonware_runtime::Metrics;
-use commonware_utils::Array;
+use commonware_utils::{Array, NZUsize, channel::ring};
 use std::{collections::VecDeque, fmt, num::NonZeroUsize};
 
 /// Messages that can be sent to the peer [super::Actor].
@@ -23,48 +24,56 @@ pub enum Message<N: Array> {
 impl<N: Array> UnreliablePolicy for Message<N> {
     type Overflow = VecDeque<Self>;
 
-    fn handle(overflow: &mut Self::Overflow, message: Self) -> bool {
-        if matches!(message, Self::Kill) {
-            overflow.clear();
-            overflow.push_back(message);
-            true
-        } else {
-            false
-        }
+    fn handle(_overflow: &mut Self::Overflow, _message: Self) -> bool {
+        false
     }
 }
 
-pub struct Mailbox<N: Array>(mailbox::UnreliableSender<Message<N>>);
+/// A pending write must be interruptible without taking gossip out of the mailbox.
+///
+/// ```text
+/// tracker -- gossip --> [mailbox_size] --> next batch
+///         -- kill ----> [one slot] ------> idle or writing
+/// ```
+#[derive(Clone)]
+pub struct Mailbox<N: Array> {
+    gossip: mailbox::UnreliableSender<Message<N>>,
+    kill: ring::Sender<()>,
+}
+
+/// Receives queued gossip in order or waits for termination alone during a write.
+pub struct Receiver<N: Array> {
+    gossip: mailbox::UnreliableReceiver<Message<N>>,
+    pub(super) kill: ring::Receiver<()>,
+}
 
 impl<N: Array> Mailbox<N> {
-    pub fn new(
-        metrics: impl Metrics,
-        size: NonZeroUsize,
-    ) -> (Self, mailbox::UnreliableReceiver<Message<N>>) {
-        let (sender, receiver) = mailbox::new_unreliable(metrics, size);
-        (Self(sender), receiver)
+    pub fn new(metrics: impl Metrics, size: NonZeroUsize) -> (Self, Receiver<N>) {
+        let (gossip, messages) = mailbox::new_unreliable(metrics, size);
+        let (kill, killed) = ring::channel(NZUsize!(1));
+        (
+            Self { gossip, kill },
+            Receiver {
+                gossip: messages,
+                kill: killed,
+            },
+        )
     }
 
     pub fn bit_vec(&self, bit_vec: types::BitVec) {
-        let _ = self.0.enqueue(Message::BitVec(bit_vec));
+        let _ = self.gossip.enqueue(Message::BitVec(bit_vec));
     }
 
     pub fn peers(&self, peers: Vec<types::Info<N>>) {
-        let _ = self.0.enqueue(Message::Peers(peers));
+        let _ = self.gossip.enqueue(Message::Peers(peers));
     }
 
     pub fn named_peers(&self, peers: types::NamedPeers<N>) {
-        let _ = self.0.enqueue(Message::NamedPeers(peers));
+        let _ = self.gossip.enqueue(Message::NamedPeers(peers));
     }
 
     pub fn kill(&self) {
-        let _ = self.0.enqueue(Message::Kill);
-    }
-}
-
-impl<N: Array> Clone for Mailbox<N> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
+        let _ = self.kill.send_lossy(());
     }
 }
 
@@ -74,11 +83,29 @@ impl<N: Array> fmt::Debug for Mailbox<N> {
     }
 }
 
+impl<N: Array> Receiver<N> {
+    pub async fn recv(&mut self) -> Option<Message<N>> {
+        // The tracker sends Kill before dropping its mailbox. A closed gossip
+        // queue can therefore coincide with an unread Kill.
+        select! {
+            msg = self.gossip.recv() => {
+                msg.or_else(|| self.kill.try_recv().ok().map(|()| Message::Kill))
+            },
+            kill = self.kill.recv() => kill.map(|()| Message::Kill),
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Result<Message<N>, ring::TryRecvError> {
+        self.gossip
+            .try_recv()
+            .or_else(|_| self.kill.try_recv().map(|()| Message::Kill))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use commonware_cryptography::ed25519;
-    use commonware_utils::NZUsize;
 
     #[test]
     fn kill_retained_on_overflow() {

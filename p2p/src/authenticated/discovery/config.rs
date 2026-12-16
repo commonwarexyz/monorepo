@@ -91,6 +91,9 @@ where
 
     /// Capacity for internal actor mailboxes.
     ///
+    /// Each peer can queue this many gossip messages while a write is pending.
+    /// Further gossip is dropped until the sender makes room.
+    ///
     /// This does not affect inbound application message capacity, which is derived from channel
     /// rate limits and [`Config::max_peers_per_set`].
     pub mailbox_size: NonZeroUsize,
@@ -99,10 +102,6 @@ where
     /// [`commonware_stream::Sender::send_many`] call.
     ///
     /// Set this to `1` to disable batching.
-    ///
-    /// While a write is pending, the sender saves up to `send_batch_size` gossip messages
-    /// for the next batch. It drops excess gossip and keeps reading the mailbox for
-    /// requests to close the connection.
     pub send_batch_size: NonZeroUsize,
 
     /// Maximum time into the future allowed for timestamps in discovery gossip.

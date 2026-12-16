@@ -393,7 +393,6 @@ mod tests {
             types,
         },
     };
-    use commonware_actor::mailbox;
     use commonware_codec::{DecodeExt, Encode};
     use commonware_cryptography::{
         Signer,
@@ -1845,7 +1844,7 @@ mod tests {
         suite: u8,
     ) -> (
         tracker::Reservation<PublicKey, u8>,
-        mailbox::UnreliableReceiver<peer::Message<PublicKey>>,
+        peer::Receiver<PublicKey>,
     ) {
         let (reservation, pair) = mailbox
             .dial(boot.clone())
@@ -2094,7 +2093,7 @@ mod tests {
         Mailbox<PublicKey, u8>,
         Oracle<PublicKey, u8>,
         tracker::Reservation<PublicKey, u8>,
-        mailbox::UnreliableReceiver<peer::Message<PublicKey>>,
+        peer::Receiver<PublicKey>,
     ) {
         let (signer, local) = new_signer_and_pk(0);
         let cfg = default_test_config(context, signer, Vec::new());
@@ -2304,7 +2303,7 @@ mod tests {
         mailbox: &Mailbox<PublicKey, u8>,
         pk: &PublicKey,
         dialer: bool,
-    ) -> mailbox::UnreliableReceiver<peer::Message<PublicKey>> {
+    ) -> peer::Receiver<PublicKey> {
         let (peer_mailbox, receiver) =
             peer::Mailbox::new(context.child("new_peer_mailbox"), NZUsize!(1));
         assert!(
