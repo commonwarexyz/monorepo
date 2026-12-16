@@ -12,6 +12,8 @@ use std::{
 
 commonware_macros::stability_mod!(BETA, pub mod buffer);
 pub(crate) mod abort;
+pub(crate) mod panics;
+pub(crate) use panics::wake_all;
 pub mod signal;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod thread;
@@ -123,7 +125,51 @@ impl ArcWake for Blocker {
 mod tests {
     use super::*;
     use futures::task::waker;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind, panic_any},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn test_wake_all_preserves_first_panic_through_cleanup() {
+        struct Payload(Arc<AtomicBool>);
+
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+                panic!("secondary panic payload dropped");
+            }
+        }
+
+        struct Fail(Option<Arc<AtomicBool>>);
+
+        impl ArcWake for Fail {
+            fn wake_by_ref(this: &Arc<Self>) {
+                if let Some(flag) = &this.0 {
+                    panic_any(Payload(flag.clone()));
+                }
+                panic!("first callback failed");
+            }
+        }
+
+        // Even a payload that panics on drop must release its owners.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let last = Blocker::new();
+        let callbacks = [
+            waker(Arc::new(Fail(None))),
+            waker(Arc::new(Fail(Some(dropped.clone())))),
+            waker(last.clone()),
+        ];
+        let result = catch_unwind(AssertUnwindSafe(|| wake_all(callbacks)));
+
+        // Only the original failure reaches the caller, after the final wake.
+        assert!(*last.state.lock());
+        assert!(dropped.load(Ordering::Relaxed));
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"first callback failed")
+        );
+    }
 
     #[test]
     fn test_blocker_waits_until_wake() {
