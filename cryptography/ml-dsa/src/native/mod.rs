@@ -1,10 +1,36 @@
-//! ML-DSA on the implementation of this crate, which computes on the vector instructions of
-//! [commonware_simd].
+//! Native ML-DSA on [commonware_simd].
 //!
-//! [MlDsa44], [MlDsa65], and [MlDsa87] run ML-DSA-44, ML-DSA-65, and ML-DSA-87 on it. From the same
-//! seeds and messages they derive the same keys and signatures as the variants at the root of the
-//! crate, and they accept the same signatures. The [crate] documentation gives the instructions
-//! that the implementation uses on each CPU.
+//! [MlDsa44], [MlDsa65], and [MlDsa87] implement ML-DSA-44, ML-DSA-65, and ML-DSA-87. For each
+//! parameter set, the native and platform variants produce identical keys and signatures from the
+//! same seeds and messages. They accept the same signatures. See the [crate] documentation for
+//! platform support.
+//!
+//! # Expanding the matrix while hashing the public key
+//!
+//! Verification needs the public matrix `A` and the 64-byte hash `tr` of the encoded public key.
+//! Each entry of `A` has its own SHAKE128 stream, seeded by `rho` and the column and row indices.
+//! On Armv9, two vector lanes expand matrix entries while a scalar SHAKE256 state absorbs full
+//! 136-byte blocks of the key.
+//!
+//! An ML-DSA-44 public key fills nine blocks with 88 bytes left over. In this example each matrix
+//! entry fills in five permutations. `A01` denotes row 0, column 1. The dot marks an idle scalar
+//! slot.
+//!
+//! ```text
+//! permutation     1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
+//! vector lane 0  [       A00       ] [       A02       ] [       A10       ]
+//! vector lane 1  [       A01       ] [       A03       ] [       A11       ]
+//! scalar         [key blocks 0 through 8           ]  .  [       A12       ]
+//! ```
+//!
+//! A pair stays together until both polynomials have 256 coefficients. Once the key has no full
+//! block left, the next group can use all three states for matrix entries. The verifier absorbs the
+//! remaining key bytes and pads the hash after matrix expansion.
+//!
+//! Each 168-byte SHAKE128 block supplies 56 public 23-bit candidates. NEON decodes 56 or 32 at a
+//! time, depending on the space left in the polynomial. If their maximum is below the modulus
+//! `q = 8380417`, all can stay in place. Only a rejection requires compacting them. Short tails use
+//! scalar code. Private vectors use a separate sampler.
 
 // # Implementation
 //
@@ -39,10 +65,9 @@
 // with the instructions of the backend enabled. The helpers that a kernel calls are
 // `#[inline(always)]`, so the compiler builds them with the same instructions.
 //
-// An `Operation` can carry a second method for one backend beside the portable one, for a kernel
-// that an instruction of that backend speeds up. `sample` packs the candidates it keeps with one
-// instruction of AVX-512, and `field` takes the high half of a product with one instruction of
-// NEON.
+// Backend-specific operations can replace the portable kernel. Matrix sampling packs accepted
+// candidates with AVX-512 compression. NEON table lookups unpack three-byte candidates into
+// four-byte lanes. The field kernel uses NEON to take the upper half of a product.
 //
 // # Tests
 //

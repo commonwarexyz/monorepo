@@ -66,6 +66,38 @@ pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitra
     n.u32x4_store_be(na, &mut native[1..]);
     e.u32x4_store_be(ea, &mut emulated[1..]);
     assert_eq!(native, emulated);
+    assert_eq!(
+        fixed(n, n.u32x4_load_le(&input[1..])),
+        fixed(e, e.u32x4_load_le(&input[1..]))
+    );
+    let mut native_le = input;
+    let mut emulated_le = input;
+    n.u32x4_store_le(na, &mut native_le[1..]);
+    e.u32x4_store_le(ea, &mut emulated_le[1..]);
+    assert_eq!(native_le, emulated_le);
+    assert_eq!(fixed(n, n.u32x4_xor(na, nb)), fixed(e, e.u32x4_xor(ea, eb)));
+    assert_eq!(
+        fixed(n, n.u32x4_zip_lo(na, nb)),
+        fixed(e, e.u32x4_zip_lo(ea, eb))
+    );
+    assert_eq!(
+        fixed(n, n.u32x4_zip_hi(na, nb)),
+        fixed(e, e.u32x4_zip_hi(ea, eb))
+    );
+    assert_eq!(
+        fixed(n, n.u32x4_zip64_lo(na, nb)),
+        fixed(e, e.u32x4_zip64_lo(ea, eb))
+    );
+    assert_eq!(
+        fixed(n, n.u32x4_zip64_hi(na, nb)),
+        fixed(e, e.u32x4_zip64_hi(ea, eb))
+    );
+    macro_rules! rot4 {
+        ($($k:literal),*) => { $(
+            assert_eq!(fixed(n, n.u32x4_rotate_right::<$k>(na)), fixed(e, e.u32x4_rotate_right::<$k>(ea)));
+        )* };
+    }
+    rot4!(0, 1, 7, 8, 12, 16, 24, 31);
     macro_rules! align {
         ($($offset:literal),*) => { $(
             assert_eq!(fixed(n, n.u32x4_align::<$offset>(na, nb)), fixed(e, e.u32x4_align::<$offset>(ea, eb)));
@@ -83,7 +115,15 @@ pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitra
             assert_eq!(fixed(n, n.u32x4_shuffle::<$mask>(na)), fixed(e, e.u32x4_shuffle::<$mask>(ea)));
         )* };
     }
-    shuffle!(0, 14, 27, 177, 255);
+    shuffle!(0, 14, 27, 0x88, 0xD6, 0xDD, 0xFA, 177, 255);
+    assert_eq!(
+        fixed(n, n.u32x4_unzip_lo(na, nb)),
+        fixed(e, e.u32x4_unzip_lo(ea, eb))
+    );
+    assert_eq!(
+        fixed(n, n.u32x4_unzip_hi(na, nb)),
+        fixed(e, e.u32x4_unzip_hi(ea, eb))
+    );
     let a: [u8; 65] = u.arbitrary()?;
     let b: [u8; 65] = u.arbitrary()?;
     let na = n.u8_load(&a[1..]);
@@ -294,6 +334,20 @@ pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitra
     check!(u64_shr::<0>(na); (ea));
     check!(u64_shr::<1>(na); (ea));
     check!(u64_shr::<63>(na); (ea));
+    let shifts: [u64; 8] = core::array::from_fn(|i| match i {
+        0 => b[i] & 63,
+        1 => 0,
+        2 => 63,
+        3 => 64,
+        4 => 128,
+        5 => 256,
+        6 => u64::MAX,
+        _ => b[i],
+    });
+    check!(u64_shl_var(na, n.u64_load(&shifts)); (ea, e.u64_load(&shifts)));
+    check!(u64_shr_var(na, n.u64_load(&shifts)); (ea, e.u64_load(&shifts)));
+    check!(u64_shl_var(na, nb); (ea, eb));
+    check!(u64_shr_var(na, nb); (ea, eb));
     macro_rules! lanes { ($($lane:literal),*) => { $(
         if $lane < N::U64_LANES {
             assert_eq!(n.u64_extract::<$lane>(na), e.u64_extract::<$lane>(ea));
@@ -303,6 +357,16 @@ pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitra
     lanes!(0, 1, 2, 3, 4, 5, 6, 7);
     let raw: [u8; 64] = u.arbitrary()?;
     let raw_shorts: [u16; 32] = u.arbitrary()?;
+    let raw_le: [u8; 65] = u.arbitrary()?;
+    assert_eq!(
+        words(n, n.u32_load_le(&raw_le[1..])),
+        words(e, e.u32_load_le(&raw_le[1..]))
+    );
+    let mut native_u32_le = raw_le;
+    let mut emulated_u32_le = raw_le;
+    n.u32_store_le(n.u32_load_le(&raw_le[1..]), &mut native_u32_le[1..]);
+    e.u32_store_le(e.u32_load_le(&raw_le[1..]), &mut emulated_u32_le[1..]);
+    assert_eq!(native_u32_le, emulated_u32_le);
     let raw_words: [u32; 16] = u.arbitrary()?;
     let raw_longs: [u64; 8] = u.arbitrary()?;
     let nr = n.u8_load(&raw);
@@ -380,6 +444,19 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
     let a: [u16; 8] = u.arbitrary()?;
     let b: [u16; 8] = u.arbitrary()?;
 
+    // Both halves accumulate into the same four lanes.
+    let acc: [u32; 4] = u.arbitrary()?;
+    let (na, nb) = (n.u16_load(&a), n.u16_load(&b));
+    let (ea, eb) = (e.u16_load(&a), e.u16_load(&b));
+    assert_eq!(
+        words(n, n.u16_widen_madd_lo(n.u32_load(&acc), na, nb)),
+        words(e, e.u16_widen_madd_lo(e.u32_load(&acc), ea, eb))
+    );
+    assert_eq!(
+        words(n, n.u16_widen_madd_hi(n.u32_load(&acc), na, nb)),
+        words(e, e.u16_widen_madd_hi(e.u32_load(&acc), ea, eb))
+    );
+
     // One lane in four holds the saturating pair 0x8000 * 0x8000.
     let a: [u16; 8] = core::array::from_fn(|i| if b[i] & 3 == 0 { 0x8000 } else { a[i] });
     let b: [u16; 8] = core::array::from_fn(|i| if b[i] & 3 == 0 { 0x8000 } else { b[i] });
@@ -390,6 +467,10 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
     let a: [u64; 2] = u.arbitrary()?;
     let b: [u64; 2] = u.arbitrary()?;
     clmul(n, e, &a, &b);
+    assert_eq!(
+        longs(n, n.u64_ext(n.u64_load(&a), n.u64_load(&b))),
+        longs(e, e.u64_ext(e.u64_load(&a), e.u64_load(&b))),
+    );
     let acc: [u64; 2] = u.arbitrary()?;
     let na = n.u64_narrow(n.u64_load(&a));
     let nb = n.u64_narrow(n.u64_load(&b));
@@ -440,6 +521,17 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
     let a: [u32; 4] = u.arbitrary()?;
     let b: [u32; 4] = u.arbitrary()?;
     let c: [u32; 4] = u.arbitrary()?;
+    let (na, nb) = (n.u32_load(&a), n.u32_load(&b));
+    let (ea, eb) = (e.u32_load(&a), e.u32_load(&b));
+    assert_eq!(
+        longs(n, n.u32_widen_madd_lo(n.u64_load(&acc), na, nb)),
+        longs(e, e.u32_widen_madd_lo(e.u64_load(&acc), ea, eb))
+    );
+    assert_eq!(
+        longs(n, n.u32_widen_madd_hi(n.u64_load(&acc), na, nb)),
+        longs(e, e.u32_widen_madd_hi(e.u64_load(&acc), ea, eb))
+    );
+
     let na = n.u32x4_load(&a);
     let nb = n.u32x4_load(&b);
     let nc = n.u32x4_load(&c);
@@ -466,6 +558,17 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
     assert_eq!(
         fixed(n, n.sha256_su1(na, nb, nc)),
         fixed(e, e.sha256_su1(ea, eb, ec))
+    );
+
+    let s: [u8; 16] = u.arbitrary()?;
+    let k: [u8; 16] = u.arbitrary()?;
+    assert_eq!(
+        bytes(n, n.aes_enc(n.u8_load(&s), n.u8_load(&k))),
+        bytes(e, e.aes_enc(e.u8_load(&s), e.u8_load(&k)))
+    );
+    assert_eq!(
+        bytes(n, n.aes_mix_columns(n.u8_load(&s))),
+        bytes(e, e.aes_mix_columns(e.u8_load(&s)))
     );
 
     Ok(())
@@ -616,6 +719,11 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
         words(n, n.u32_compress(na, nb)),
         words(e, e.u32_compress(ea, eb))
     );
+    let q: [u32; 4] = u.arbitrary()?;
+    assert_eq!(
+        words(n, n.u32_broadcast_u32x4(n.u32x4_load(&q))),
+        words(e, e.u32_broadcast_u32x4(e.u32x4_load(&q)))
+    );
     let c: [u32; 16] = u.arbitrary()?;
     let nc = n.u32_load(&c);
     let ec = e.u32_load(&c);
@@ -638,6 +746,30 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
         assert_eq!(words(n, n.u32_shuffle_groups::<$m>(na, nb)), words(e, e.u32_shuffle_groups::<$m>(ea, eb)));
     )* }; }
     groups!(0, 255, 0x44, 0xee, 0x88, 0xdd);
+    {
+        let st: [u8; 64] = u.arbitrary()?;
+        let rk: [u8; 64] = u.arbitrary()?;
+        let (nst, nrk) = (n.u8_load(&st), n.u8_load(&rk));
+        let (est, erk) = (e.u8_load(&st), e.u8_load(&rk));
+        assert_eq!(
+            bytes(n, n.aes_enc_round(nst, nrk)),
+            bytes(e, e.aes_enc_round(est, erk))
+        );
+        assert_eq!(
+            bytes(n, n.aes_enc_last(nst, nrk)),
+            bytes(e, e.aes_enc_last(est, erk))
+        );
+    }
+    {
+        let mut lz: [u64; 8] = u.arbitrary()?;
+        lz[0] = 0;
+        lz[1] = 1;
+        lz[2] = 1u64 << 63;
+        assert_eq!(
+            longs(n, n.u64_leading_zeros(n.u64_load(&lz))),
+            longs(e, e.u64_leading_zeros(e.u64_load(&lz)))
+        );
+    }
     Ok(())
 }
 
@@ -659,11 +791,46 @@ pub fn arm_v9<N: ArmV9, E: ArmV9>(n: N, e: E, u: &mut Unstructured<'_>) -> arbit
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
         25, 26, 27, 28, 29, 30, 31
     );
+    fn fixed4<S: Simd>(simd: S, value: S::U32x4) -> [u32; 4] {
+        let mut out = [0u32; 4];
+        simd.u32x4_store(value, &mut out);
+        out
+    }
+    let na4 = n.u32x4_load(&a);
+    let nb4 = n.u32x4_load(&b);
+    let ea4 = e.u32x4_load(&a);
+    let eb4 = e.u32x4_load(&b);
+    macro_rules! rotations4 { ($($rotation:literal),*) => { $(
+        assert_eq!(
+            fixed4(n, n.u32x4_xor_rotate_right::<$rotation>(na4, nb4)),
+            fixed4(e, e.u32x4_xor_rotate_right::<$rotation>(ea4, eb4)),
+        );
+    )* }; }
+    rotations4!(0, 1, 7, 8, 12, 16, 24, 31);
     let a: [u64; 2] = u.arbitrary()?;
     let b: [u64; 2] = u.arbitrary()?;
     let c: [u64; 2] = u.arbitrary()?;
     let (na, nb, nc) = (n.u64_load(&a), n.u64_load(&b), n.u64_load(&c));
     let (ea, eb, ec) = (e.u64_load(&a), e.u64_load(&b), e.u64_load(&c));
+
+    // Check both halves of the hash and schedule updates on independent operands.
+    assert_eq!(
+        longs(n, n.sha512_h(na, nb, nc)),
+        longs(e, e.sha512_h(ea, eb, ec))
+    );
+    assert_eq!(
+        longs(n, n.sha512_h2(na, nb, nc)),
+        longs(e, e.sha512_h2(ea, eb, ec))
+    );
+    assert_eq!(
+        longs(n, n.sha512_su0(na, nb)),
+        longs(e, e.sha512_su0(ea, eb))
+    );
+    assert_eq!(
+        longs(n, n.sha512_su1(na, nb, nc)),
+        longs(e, e.sha512_su1(ea, eb, ec))
+    );
+
     macro_rules! rotations64 { ($($rotation:literal),*) => { $(
         assert_eq!(
             longs(n, n.u64_xor_rotate_right::<$rotation>(na, nb)),
@@ -682,6 +849,15 @@ pub fn arm_v9<N: ArmV9, E: ArmV9>(n: N, e: E, u: &mut Unstructured<'_>) -> arbit
     assert_eq!(
         longs(n, n.u64_xor3(na, nb, nc)),
         longs(e, e.u64_xor3(ea, eb, ec))
+    );
+    assert_eq!(
+        longs(n, n.u64_leading_zeros(na)),
+        longs(e, e.u64_leading_zeros(ea))
+    );
+    let edge = [0u64, 1u64 << 63];
+    assert_eq!(
+        longs(n, n.u64_leading_zeros(n.u64_load(&edge))),
+        longs(e, e.u64_leading_zeros(e.u64_load(&edge)))
     );
 
     // Destructive instructions must preserve their Rust source values.

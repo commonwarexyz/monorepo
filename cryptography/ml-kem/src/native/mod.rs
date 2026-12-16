@@ -1,11 +1,32 @@
-//! ML-KEM on the implementation of this crate, which computes on the vector instructions of
-//! [commonware_simd].
+//! Native ML-KEM on [commonware_simd].
 //!
-//! [MlKem512], [MlKem768], and [MlKem1024] run ML-KEM-512, ML-KEM-768, and ML-KEM-1024 on it. From
-//! the same seeds they derive the same keys, ciphertexts, and shared secrets as the aws-lc variants
-//! at the root of the crate, and they share the encapsulation key and ciphertext types of those
-//! variants. The [crate] documentation gives the instructions that the implementation uses on each
-//! CPU, its timing, and what it zeroizes.
+//! [MlKem512], [MlKem768], and [MlKem1024] implement ML-KEM-512, ML-KEM-768, and ML-KEM-1024. Given
+//! the same seeds, they derive the same keys, ciphertexts, and shared secrets as the aws-lc
+//! variants at the [crate] root. The variants share encapsulation key and ciphertext types. See the
+//! crate documentation for timing and zeroization.
+//!
+//! # Filling idle Keccak states
+//!
+//! Decapsulation computes both possible shared secrets. Re-encryption expands a seed into the noise
+//! polynomials `y`, `e1` and `e2`. Independently, SHAKE256 hashes the secret seed `z` and the
+//! received ciphertext to obtain the rejection secret. Each stream gets a Keccak state. When a
+//! stream finishes, the next one can take its slot.
+//!
+//! For ML-KEM-512, the rejection hash absorbs a 32-byte seed and a 768-byte ciphertext in six
+//! blocks of up to 136 bytes. Each `y` polynomial needs 192 bytes of SHAKE output. Each error
+//! polynomial needs 128. On Armv9 the first three streams start together.
+//!
+//! ```text
+//! permutation      1         2         3         4         5         6
+//! slot 0        [          z || ciphertext, including SHAKE padding      ]
+//! slot 1        [     y[0]      ]  [e1[0]]     [e2]
+//! slot 2        [     y[1]      ]  [e1[1]]
+//! ```
+//!
+//! The first three permutations use two vector lanes and one scalar state. The fourth uses a vector
+//! pair, then the rejection hash finishes alone. This schedule is the same for valid and invalid
+//! ciphertexts. After re-encryption, the decapsulator compares the entire ciphertext and selects
+//! the secret without branching on the result.
 
 // # Implementation
 //
@@ -43,18 +64,13 @@
 // `#[inline(always)]`, so the compiler builds them with the same instructions. `encode` packs
 // and unpacks bytes in 64-bit words on every backend.
 //
-// An `Operation` can carry a second method for one backend beside the portable one, for a kernel
-// that an instruction of that backend speeds up. `sample` packs the candidates it keeps with one
-// instruction of AVX-512, and `field` takes the high half of a product with one instruction of
-// NEON. `keccak` permutes a state that is alone in its vector in 64-bit registers, except on
-// AVX-512, where a vector of eight states takes less time.
+// Backend-specific operations can replace the portable kernel. Matrix sampling packs accepted
+// candidates with AVX-512 compression or NEON table lookups. The field kernel uses NEON to take the
+// upper half of a product.
 //
-// # Hashes
-//
-// Most of the time of an operation goes to Keccak, and many of the hashes of an operation take
-// inputs that no other hash of it produces. `stream` runs such hashes together, eight states to
-// a permutation. `kem` decides which hashes run together. A hash whose input comes from the
-// output of another runs after it.
+// The stream scheduler has three state slots on Armv9 and eight on other backends. The portable
+// Keccak kernel handles a lone active state in integer registers. AVX-512 can use ternary logic
+// and vector rotations even for a single state.
 //
 // # Tests
 //
@@ -81,8 +97,6 @@ pub use crate::scheme::native::{MlKem512, MlKem768, MlKem1024};
 use crate::scheme::{
     ENCAPSULATION_SEED_LENGTH, KEY_SEED_LENGTH, SHARED_SECRET_LENGTH, private::Backend,
 };
-#[cfg(all(test, not(feature = "std")))]
-use alloc::vec::Vec;
 use commonware_cryptography::Secret;
 use commonware_simd::{Operation, Simd, dispatch};
 use core::marker::PhantomData;

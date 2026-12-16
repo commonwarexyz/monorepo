@@ -1,12 +1,16 @@
 //! FN-DSA keys and signatures of both parameter sets.
 
-use crate::fn_dsa::{
-    DOMAIN_NONE, FN_DSA_LOGN_512, FN_DSA_LOGN_1024, HASH_ID_EXTMU, compute_mu_start,
-    kgen::{KeyPairGenerator, KeyPairGenerator512, KeyPairGenerator1024},
-    sign::{SigningKey, SigningKey512, SigningKey1024},
-    sign_key_size, signature_size,
-    vrfy::{VerifyingKey, VerifyingKey512, VerifyingKey1024},
-    vrfy_key_size,
+use crate::{
+    fn_dsa::{
+        DOMAIN_NONE, FN_DSA_LOGN_512, FN_DSA_LOGN_1024, HASH_ID_EXTMU, compute_mu_start,
+        kgen::KeyPairGenerator, sign::SigningKey, sign_key_size, signature_size,
+        vrfy::VerifyingKey, vrfy_key_size,
+    },
+    simd::{
+        kgen::{KeyPairGenerator512, KeyPairGenerator1024},
+        sign::{SigningKey512, SigningKey1024},
+        vrfy::{VerifyingKey512, VerifyingKey1024},
+    },
 };
 #[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, sync::Arc, vec};
@@ -51,7 +55,7 @@ const _: () = {
 
 /// An FN-DSA parameter set.
 ///
-/// The trait is sealed, so [FnDsa512] and [FnDsa1024] are its only implementations.
+/// The trait is sealed and implemented only by this crate's FN-DSA parameter sets.
 pub trait Variant: Clone + Send + Sync + Hash + Ord + Debug + 'static + private::Sealed {
     /// Encoded public key.
     type PublicKey: Array;
@@ -121,9 +125,13 @@ pub struct PrivateKey<V: Variant> {
 
 /// Keys expanded from one seed.
 struct Keys<V: Variant> {
+    /// Seed retained for private key encoding.
     seed: Secret<[u8; SEED_LENGTH]>,
-    /// fn-dsa signer with the basis it precomputes from the key, zeroized on drop.
+
+    /// Expanded signing state. The production signer clears the basis and LDL tree on drop.
     signer: Box<V::SigningKey>,
+
+    /// Derived public key shared by all clones.
     public_key: PublicKey<V>,
 }
 
@@ -161,13 +169,12 @@ impl<V: Variant> Signer for PrivateKey<V> {
     fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature {
         let mu = compute_union_mu(self.keys.public_key.verifier.hashed_key(), namespace, msg);
 
-        // Signing writes to the signer's scratch buffers, so each call works on its own copy. The
-        // copy zeroizes when it drops. Making it and fn-dsa's derived seeds can leave traces on
-        // the stack.
-        let mut signer = self.keys.signer.clone();
+        // Each signature has its own scratch buffers. They are wiped on drop, but the compiler may
+        // leave copies of derived seeds on the stack.
         let mut signature = vec![0u8; Signature::<V>::SIZE];
-        signer
-            .sign(&RND, &DOMAIN_NONE, &HASH_ID_EXTMU, &mu, &mut signature)
+        self.keys
+            .signer
+            .sign_shared(&RND, &DOMAIN_NONE, &HASH_ID_EXTMU, &mu, &mut signature)
             .expect("fn-dsa must sign with a key it generated");
         Signature::decode(signature).expect("a signature of the parameter set's size must decode")
     }
@@ -1001,5 +1008,89 @@ mod tests {
             );
             assert_eq!(compute_union_mu(&hashed_key, ns, msg), expected);
         }
+    }
+
+    #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+    struct PortableFnDsa512 {}
+
+    impl Variant for PortableFnDsa512 {
+        type PublicKey = FixedBytes<897>;
+        type Signature = FixedBytes<666>;
+    }
+
+    impl private::Sealed for PortableFnDsa512 {
+        const LOGN: u32 = FN_DSA_LOGN_512;
+        type Generator = crate::fn_dsa::kgen::KeyPairGenerator512;
+        type SigningKey = crate::fn_dsa::sign::SigningKey512;
+        type VerifyingKey = crate::fn_dsa::vrfy::VerifyingKey512;
+    }
+
+    #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+    struct PortableFnDsa1024 {}
+
+    impl Variant for PortableFnDsa1024 {
+        type PublicKey = FixedBytes<1793>;
+        type Signature = FixedBytes<1280>;
+    }
+
+    impl private::Sealed for PortableFnDsa1024 {
+        const LOGN: u32 = FN_DSA_LOGN_1024;
+        type Generator = crate::fn_dsa::kgen::KeyPairGenerator1024;
+        type SigningKey = crate::fn_dsa::sign::SigningKey1024;
+        type VerifyingKey = crate::fn_dsa::vrfy::VerifyingKey1024;
+    }
+
+    fn assert_backends_bit_identical<Ref: Variant, SimdVar: Variant>() {
+        for seed_idx in 0u8..4 {
+            // Expand the same seed with both implementations and compare the encoded public keys.
+            let seed = [seed_idx.wrapping_mul(37).wrapping_add(1); SEED_LENGTH];
+            let ref_sk = PrivateKey::<Ref>::decode(Copying(seed.as_slice())).unwrap();
+            let simd_sk = PrivateKey::<SimdVar>::decode(Copying(seed.as_slice())).unwrap();
+
+            let ref_pk = ref_sk.public_key();
+            let simd_pk = simd_sk.public_key();
+            assert_eq!(
+                ref_pk.as_ref(),
+                simd_pk.as_ref(),
+                "public keys must agree for seed {seed_idx}"
+            );
+
+            // Check exact signature bytes before testing verification.
+            for msg_idx in 0u8..3 {
+                let msg = [msg_idx.wrapping_mul(19).wrapping_add(seed_idx); 48];
+                let ref_sig = ref_sk.sign(NAMESPACE, &msg);
+                let simd_sig = simd_sk.sign(NAMESPACE, &msg);
+                assert_eq!(
+                    ref_sig.as_ref(),
+                    simd_sig.as_ref(),
+                    "signatures must agree for seed {seed_idx} and message {msg_idx}"
+                );
+                assert!(ref_pk.verify(NAMESPACE, &msg, &ref_sig));
+                assert!(simd_pk.verify(NAMESPACE, &msg, &simd_sig));
+
+                // Verify the scalar key and signature after decoding both through the SIMD variant.
+                let simd_pk_from_ref = PublicKey::<SimdVar>::decode(ref_pk.encode()).unwrap();
+                let simd_sig_from_ref = Signature::<SimdVar>::decode(ref_sig.encode()).unwrap();
+                assert!(simd_pk_from_ref.verify(NAMESPACE, &msg, &simd_sig_from_ref));
+
+                // A bit flip in the compressed second component must invalidate the signature.
+                let mut bad = simd_sig.to_vec();
+                bad[S2_OFFSET] ^= 1;
+                let bad_sig = Signature::<SimdVar>::decode(bad).unwrap();
+                assert!(!simd_pk.verify(NAMESPACE, &msg, &bad_sig));
+            }
+        }
+    }
+
+    /// FN-DSA-512 must match the scalar public keys and deterministic signatures.
+    #[test]
+    fn fn_dsa_512_bit_identical_to_portable() {
+        assert_backends_bit_identical::<PortableFnDsa512, FnDsa512>();
+    }
+
+    /// FN-DSA-1024 must match the scalar public keys and deterministic signatures.
+    #[test]
+    fn fn_dsa_1024_bit_identical_to_portable() {
+        assert_backends_bit_identical::<PortableFnDsa1024, FnDsa1024>();
     }
 }
