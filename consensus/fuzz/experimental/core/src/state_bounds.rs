@@ -4,12 +4,15 @@
 //! how much of that it keeps: votes ahead of its view only inside the admission
 //! window and the next-term lane (`Optimistic Validation` in
 //! [commonware_consensus::simplex]), one vote of each kind per signer and view, and
-//! rounds only from `view_retention` below the finalized tip. The checks here read
-//! one engine's end-of-run state against those three bounds:
+//! rounds only from `view_retention` below the finalized tip. Above that floor the
+//! voter tracks rounds up to its vote window and, because a certificate is admitted
+//! from any view ahead, in the issuance window of every valid certificate it holds,
+//! up to the end of that certificate's term.
+//! The checks here read one engine's end-of-run state against those three bounds:
 //!
 //! - `C6-I1`: no recorded peer vote is beyond [`admission_bound`].
 //! - `C6-I2`: no signer has two recorded votes of one kind for one view.
-//! - `C6-I3`: the voter tracks at most [`retained_bound`] rounds.
+//! - `C6-I3`: the voter tracks at most [`retained_bound_with`] rounds.
 //!
 //! Bytes of memory, verification work and votes below the retention floor are not
 //! checked. A run with a restarted engine is not measured: its gauges belong to
@@ -28,7 +31,7 @@ use commonware_consensus::{
     types::{Attributable, Participant, TermLength, View, ViewDelta},
 };
 use commonware_cryptography::{Digest, certificate};
-use std::{collections::BTreeSet, fmt};
+use std::{collections::BTreeSet, fmt, iter};
 
 /// Name suffix of the voter's gauge for the view it is in.
 pub const CURRENT_VIEW: &str = "engine_voter_state_current_view";
@@ -232,6 +235,35 @@ pub fn second_finalization<S: certificate::Scheme, D: Digest>(
     views.into_iter().rev().nth(1).unwrap_or(View::zero())
 }
 
+/// Genesis and the view of every valid notarization and finalization in `events`:
+/// the views the voter counts as directly notarized.
+///
+/// A certificate is admitted from any view above the retention floor, and a
+/// notarization does not move the voter's view. So a voter that waits on its own
+/// certification tracks rounds above its vote window: for each directly notarized
+/// view `a`, the leader round `a + 1` and the views the optimistic frontier slides
+/// over, up to `a + lookahead + 1` and never past the end of `a`'s term. An event
+/// the recorder judged invalid is no anchor.
+pub fn anchors<S: certificate::Scheme, D: Digest>(
+    events: &[RecordedEvent<S, D>],
+) -> BTreeSet<View> {
+    events
+        .iter()
+        .filter_map(|recorded| match &recorded.event {
+            Event::Activity {
+                valid: true,
+                activity: Activity::Notarization(notarization),
+            } => Some(notarization.view()),
+            Event::Activity {
+                valid: true,
+                activity: Activity::Finalization(finalization),
+            } => Some(finalization.view()),
+            _ => None,
+        })
+        .chain(iter::once(View::zero()))
+        .collect()
+}
+
 /// `C6-I1`: every vote in `votes` is at or below `bound`.
 pub fn check_admission<D>(votes: &[PeerVote<D>], bound: View) -> Result<(), String> {
     match votes.iter().find(|vote| vote.view > bound) {
@@ -263,27 +295,118 @@ pub fn check_uniqueness<D>(votes: &[PeerVote<D>]) -> Result<(), String> {
     }
 }
 
-/// The most rounds a voter tracks: every view from [`VIEW_RETENTION`] below
-/// `second_finalization` (view 1 at the lowest) up to `admission`.
+/// The most rounds a voter tracks when it creates no round above `admission`:
+/// every view from [`VIEW_RETENTION`] below `second_finalization` (view 1 at the
+/// lowest) up to `admission`.
+///
+/// A certificate can break that premise even when its own window ends at or below
+/// `admission`, by leading the round of an admitted proposal whose successor the
+/// voter then stamps. With certificates, use [`retained_bound_with`].
 pub fn retained_bound(admission: View, second_finalization: View) -> u64 {
-    retained_bound_with(admission, second_finalization, VIEW_RETENTION)
-}
-
-/// [`retained_bound`] for a voter configured with `view_retention`.
-pub fn retained_bound_with(
-    admission: View,
-    second_finalization: View,
-    view_retention: ViewDelta,
-) -> u64 {
-    let floor = second_finalization
-        .get()
-        .saturating_sub(view_retention.get())
-        .max(1);
+    let floor = retention_floor(second_finalization, VIEW_RETENTION);
     admission.get().saturating_sub(floor).saturating_add(1)
 }
 
-/// `C6-I3`: a voter at view `current` that exported `second_finalization` tracks at
-/// most [`retained_bound`] rounds. Returns the bound.
+/// The lowest view a voter configured with `view_retention` keeps once it has
+/// exported `second_finalization` (genesis is never tracked).
+fn retention_floor(second_finalization: View, view_retention: ViewDelta) -> u64 {
+    second_finalization
+        .get()
+        .saturating_sub(view_retention.get())
+        .max(1)
+}
+
+/// The most rounds a voter at view `current`, configured with `view_retention`,
+/// `term_length` and `lookahead`, tracks when it holds certificates at `anchors`
+/// (see [`anchors`]): the views from `view_retention` below `second_finalization`
+/// (view 1 at the lowest) that are
+///
+/// - at most the [`admission_bound`] of `current`, or one view above it when the
+///   voter can stamp that successor of an admitted proposal;
+/// - in the window of an anchor `a`: from `a` to the leader round `a + 1`, or to
+///   `a + lookahead + 1` capped at the end of `a`'s term if that is higher, since
+///   the optimistic frontier never slides onto a term start.
+///
+/// It counts views, not a span: a far certificate adds its own window, not the
+/// views between it and the admission bound.
+pub fn retained_bound_with(
+    current: View,
+    anchors: &BTreeSet<View>,
+    term_length: TermLength,
+    lookahead: ViewDelta,
+    second_finalization: View,
+    view_retention: ViewDelta,
+) -> u64 {
+    let floor = retention_floor(second_finalization, view_retention);
+    let admission = admission_bound(current, term_length, lookahead).get();
+    let next_start = term_end(current.get(), term_length.get()).saturating_add(1);
+    let term_length = term_length.get();
+    let lookahead = lookahead.get();
+    let anchored = |first: u64, last: u64| {
+        first <= last
+            && anchors
+                .range(View::new(first)..=View::new(last))
+                .next()
+                .is_some()
+    };
+    // The voter stamps `admission + 1` for an admitted proposal at `admission` only
+    // when that view does not start a term, an anchor (genesis included) lies in
+    // its last `lookahead + 1` views, and round `admission` has a leader to pass on.
+    // Above the voter's next term start, that leader comes from an anchor between
+    // the view before `admission`'s term start and the view before `admission`: a
+    // leader round, a frontier slide, or successors of a term start led by the
+    // anchor below it.
+    let term_start = term_end(admission, term_length)
+        .saturating_sub(term_length)
+        .saturating_add(1);
+    let led = term_start <= next_start
+        || anchored(term_start.saturating_sub(1), admission.saturating_sub(1));
+    let issued = lookahead > 0
+        && !admission.is_multiple_of(term_length)
+        && led
+        && anchored(admission.saturating_sub(lookahead), admission);
+    let vote_window = if issued {
+        admission.saturating_add(1)
+    } else {
+        admission
+    };
+    let certificate_window = |anchor: u64| {
+        let slide = anchor
+            .saturating_add(lookahead)
+            .saturating_add(1)
+            .min(term_end(anchor, term_length));
+        (anchor, slide.max(anchor.saturating_add(1)))
+    };
+    // In ascending order of their first view, so the views counted so far are
+    // exactly those from `floor` below `next`.
+    let windows = iter::once((0, vote_window)).chain(
+        anchors
+            .iter()
+            .map(|anchor| certificate_window(anchor.get())),
+    );
+    let mut next = floor;
+    let mut rounds = 0u64;
+    for (first, last) in windows {
+        let first = first.max(next);
+        if first > last {
+            continue;
+        }
+        rounds = rounds.saturating_add(last - first + 1);
+        let Some(after) = last.checked_add(1) else {
+            break;
+        };
+        next = after;
+    }
+    rounds
+}
+
+/// `C6-I3` for a voter with the default retention that creates no round above its
+/// vote window: a voter at view `current` that exported `second_finalization`
+/// tracks at most [`retained_bound`] rounds. Returns the bound.
+///
+/// It counts no certificate, so it fails a voter whose certificates open rounds
+/// above the vote window, including the successor of an admitted proposal; use
+/// [`check_retention_with`] when certificates may be present.
 pub fn check_retention(
     tracked: u64,
     current: View,
@@ -297,29 +420,36 @@ pub fn check_retention(
         term_length,
         lookahead,
         second_finalization,
+        &BTreeSet::new(),
         VIEW_RETENTION,
     )
 }
 
-/// [`check_retention`] for a voter configured with `view_retention`: the bound is
-/// [`retained_bound_with`].
+/// `C6-I3`: a voter at view `current`, configured with `view_retention` and
+/// `lookahead`, that exported `second_finalization` and certificates at `anchors`
+/// tracks at most [`retained_bound_with`] rounds. Returns the bound.
 pub fn check_retention_with(
     tracked: u64,
     current: View,
     term_length: TermLength,
     lookahead: ViewDelta,
     second_finalization: View,
+    anchors: &BTreeSet<View>,
     view_retention: ViewDelta,
 ) -> Result<u64, String> {
     let bound = retained_bound_with(
-        admission_bound(current, term_length, lookahead),
+        current,
+        anchors,
+        term_length,
+        lookahead,
         second_finalization,
         view_retention,
     );
     if tracked > bound {
+        let highest = anchors.last().copied().unwrap_or(View::zero());
         return Err(format!(
             "C6-I3: the voter at view {current} tracks {tracked} rounds, above the bound {bound} \
-             (second-highest finalization {second_finalization})"
+             (second-highest finalization {second_finalization}, highest certified view {highest})"
         ));
     }
     Ok(bound)
@@ -375,7 +505,7 @@ pub fn check<S: certificate::Scheme, D: Digest>(
 }
 
 /// [`check`] for an engine configured with `view_retention`: `C6-I3` uses
-/// [`check_retention_with`].
+/// [`check_retention_with`] with the [`anchors`] of `events`.
 ///
 /// # Panics
 ///
@@ -397,6 +527,7 @@ pub fn check_with_retention<S: certificate::Scheme, D: Digest>(
     let admission = admission_bound(current, term_length, lookahead);
     let peer_votes = peer_votes(events, me);
     let second_finalization = second_finalization(events);
+    let anchors = anchors(events);
 
     reach::record(ADMISSION_CHECKED);
     if let Err(violation) = check_admission(&peer_votes, admission) {
@@ -414,6 +545,7 @@ pub fn check_with_retention<S: certificate::Scheme, D: Digest>(
             term_length,
             lookahead,
             second_finalization,
+            &anchors,
             view_retention,
         )
         .unwrap_or_else(|violation| panic!("{violation} ({node})"))
@@ -426,5 +558,185 @@ pub fn check_with_retention<S: certificate::Scheme, D: Digest>(
         second_finalization,
         retained,
         peer_votes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EPOCH, simplex_certificate_mock as cert_mock};
+    use commonware_consensus::{
+        simplex::types::{Finalization, Finalize, Notarization, Notarize, Proposal},
+        types::{Epoch, Round},
+    };
+    use commonware_cryptography::{
+        ed25519::PublicKey as Ed25519PublicKey, sha256::Digest as Sha256Digest,
+    };
+    use commonware_parallel::Sequential;
+    use commonware_utils::{NZU32, non_empty, test_rng};
+
+    type MockScheme = cert_mock::Scheme<Ed25519PublicKey>;
+
+    fn anchored(views: impl IntoIterator<Item = u64>) -> BTreeSet<View> {
+        views
+            .into_iter()
+            .map(View::new)
+            .chain(iter::once(View::zero()))
+            .collect()
+    }
+
+    /// `C6-I3` for a voter with term length 5 and the default retention.
+    fn check(
+        tracked: u64,
+        current: u64,
+        second: u64,
+        lookahead: u64,
+        anchors: &BTreeSet<View>,
+    ) -> Result<u64, String> {
+        check_retention_with(
+            tracked,
+            View::new(current),
+            TermLength::new(NZU32!(5)),
+            ViewDelta::new(lookahead),
+            View::new(second),
+            anchors,
+            VIEW_RETENTION,
+        )
+    }
+
+    fn rejected(result: Result<u64, String>) -> bool {
+        result.is_err_and(|violation| violation.starts_with("C6-I3"))
+    }
+
+    #[test]
+    fn a_lagging_voter_keeps_the_rounds_its_certificates_open() {
+        // The voter waits at view 4 (vote window up to 9) while its peers notarize
+        // views 5 to 7; the notarization of view 7 opens rounds up to 10.
+        let certified = anchored(1..=7);
+        assert_eq!(check(10, 4, 2, 2, &certified), Ok(10));
+        assert!(rejected(check(11, 4, 2, 2, &certified)));
+
+        // Without that notarization no certificate opens round 10.
+        let uncertified = anchored(1..=6);
+        assert_eq!(check(9, 4, 2, 2, &uncertified), Ok(9));
+        assert!(rejected(check(10, 4, 2, 2, &uncertified)));
+    }
+
+    #[test]
+    fn a_far_certificate_adds_only_its_own_window() {
+        // Views 1 to 9 and the window 27 to 30 of a notarization of view 27.
+        let certified = anchored([1, 2, 3, 27]);
+        assert_eq!(check(13, 4, 2, 2, &certified), Ok(13));
+        assert!(rejected(check(14, 4, 2, 2, &certified)));
+    }
+
+    #[test]
+    fn a_certificate_window_stops_at_the_term_start() {
+        // Notarizations up to view 9 open rounds up to the term end 10, not 12.
+        let certified = anchored(1..=9);
+        assert_eq!(check(10, 4, 2, 2, &certified), Ok(10));
+        assert!(rejected(check(11, 4, 2, 2, &certified)));
+
+        // A notarization at the term end 30 opens only the leader round 31.
+        let certified = anchored([1, 2, 3, 30]);
+        assert_eq!(check(11, 4, 2, 2, &certified), Ok(11));
+        assert!(rejected(check(12, 4, 2, 2, &certified)));
+    }
+
+    #[test]
+    fn the_vote_window_reaches_one_view_into_an_issuance_window() {
+        // Lookahead 4: the vote window of view 4 ends at 11, the second view of
+        // its term. The notarization of view 10 gives round 11 a leader, so the
+        // proposal for 11 stamps its successor 12.
+        let certified = anchored([1, 2, 3, 10]);
+        assert_eq!(check(12, 4, 2, 4, &certified), Ok(12));
+        assert!(rejected(check(13, 4, 2, 4, &certified)));
+
+        // With no anchor from view 7 to 11, nothing stamps view 12.
+        let uncertified = anchored([1, 2, 3]);
+        assert_eq!(check(11, 4, 2, 4, &uncertified), Ok(11));
+        assert!(rejected(check(12, 4, 2, 4, &uncertified)));
+    }
+
+    #[test]
+    fn the_successor_needs_a_leader_at_the_admission_bound() {
+        // Lookahead 4: the notarization of view 7 reaches successor 12 but its
+        // window ends at the term end 10, so nothing leads round 11 and the
+        // proposal for 11 cannot stamp 12.
+        let unled = anchored([1, 2, 3, 7]);
+        assert_eq!(check(11, 4, 2, 4, &unled), Ok(11));
+        assert!(rejected(check(12, 4, 2, 4, &unled)));
+
+        // Lookahead 5: the vote window of view 4 ends at 12. The notarization of
+        // view 10 leads the term start 11, the proposal for 11 stamps 12, and the
+        // proposal for 12 stamps 13.
+        let led = anchored([1, 2, 3, 10]);
+        assert_eq!(check(13, 4, 2, 5, &led), Ok(13));
+        assert!(rejected(check(14, 4, 2, 5, &led)));
+
+        // The notarization of view 8 opens the issuance window of 13 but leads
+        // neither 11 nor 12.
+        let unled = anchored([1, 2, 3, 8]);
+        assert_eq!(check(12, 4, 2, 5, &unled), Ok(12));
+        assert!(rejected(check(13, 4, 2, 5, &unled)));
+    }
+
+    #[test]
+    fn the_floor_still_bounds_a_voter_with_certificates() {
+        // Second-highest finalization 38: the floor is 28, and the vote window of
+        // view 40 ends at 44, above every certificate window. One more round is a
+        // round kept below the floor.
+        let certified = anchored(1..=39);
+        assert_eq!(check(17, 40, 38, 2, &certified), Ok(17));
+        assert!(rejected(check(18, 40, 38, 2, &certified)));
+    }
+
+    #[test]
+    fn anchors_are_the_valid_notarizations_and_finalizations() {
+        let schemes = cert_mock::fixture(&mut test_rng(), b"state-bounds-anchors", 4).schemes;
+        let proposal = |view: u64| {
+            Proposal::new(
+                Round::new(Epoch::new(EPOCH), View::new(view)),
+                View::new(view - 1),
+                Sha256Digest::from([view as u8; 32]),
+            )
+        };
+        let notarization = |view: u64| {
+            let votes: Vec<_> = schemes[..3]
+                .iter()
+                .map(|scheme| {
+                    Notarize::sign(scheme, proposal(view)).expect("mock signing succeeds")
+                })
+                .collect();
+            Notarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
+                .expect("three of four votes form a notarization")
+        };
+        let finalization = |view: u64| {
+            let votes: Vec<_> = schemes[..3]
+                .iter()
+                .map(|scheme| {
+                    Finalize::sign(scheme, proposal(view)).expect("mock signing succeeds")
+                })
+                .collect();
+            Finalization::from_finalizes(&schemes[0], non_empty![@&votes], &Sequential)
+                .expect("three of four votes form a finalization")
+        };
+        let vote = Notarize::sign(&schemes[1], proposal(40)).expect("mock signing succeeds");
+        let events: Vec<RecordedEvent<MockScheme, Sha256Digest>> = [
+            (true, Activity::Notarization(notarization(7))),
+            (true, Activity::Finalization(finalization(5))),
+            (true, Activity::Notarize(vote)),
+            (false, Activity::Notarization(notarization(30))),
+            (false, Activity::Finalization(finalization(31))),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(sequence, (valid, activity))| RecordedEvent {
+            sequence: sequence as u64,
+            generation: 0,
+            event: Event::Activity { valid, activity },
+        })
+        .collect();
+        assert_eq!(anchors(&events), anchored([5, 7]));
     }
 }

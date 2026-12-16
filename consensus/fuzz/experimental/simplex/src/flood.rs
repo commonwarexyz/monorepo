@@ -36,7 +36,7 @@ use commonware_consensus::{
     types::{Attributable, Epoch, Round, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    BYZANTINE_IDX, BlockFilterChoice, CertifyChoice, DEFAULT_MAILBOX_SIZE, EPOCH,
+    BYZANTINE_IDX, BlockFilterChoice, CertifyChoice, DEFAULT_MAILBOX_SIZE, EPOCH, EngineSettings,
     FuzzInput as BaseInput, MAX_RAW_BYTES, MAX_TERM_LENGTH, N4F1C3, PublicKeyOf, ReporterWiring,
     SimplexCertificateMock, block_relay,
     byzantine::Counting,
@@ -45,7 +45,7 @@ use commonware_consensus_fuzz_core::{
     sample_optimistic_views, setup_network,
     simplex::Simplex,
     simplex_audit::{ActivityRecorder, Event, summaries},
-    spawn_filtered_validator_with_reporter,
+    spawn_filtered_validator_with_settings_in,
     state_bounds::{self, Measurement, PeerVote, VoteKind},
     strategy::StrategyChoice,
     utils::Partition,
@@ -241,6 +241,11 @@ pub enum Plant {
     /// The taps do not count the [`FloodClass::Sweep`] votes they see; what is sent,
     /// taken and recorded does not change. [`check_floors`] must fail.
     UncountedSweep,
+    /// The engine of honest participant `node` never prunes a round: it runs with a
+    /// `view_retention` of `u64::MAX`, while the check assumes
+    /// [`state_bounds::VIEW_RETENTION`]. A run finalizes at least
+    /// [`MIN_REQUIRED_CONTAINERS`] containers, so `C6-I3` must fire.
+    NoPruning { node: usize },
 }
 
 /// One burst, as the flooder sent it.
@@ -874,27 +879,34 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Report {
                 taken: taken.clone(),
                 uncounted_sweep: plant == Some(Plant::UncountedSweep),
             };
-            let recorder = spawn_filtered_validator_with_reporter::<P, _, Recorder, _, _, _, _, _, _>(
-                context
-                    .child("validator")
-                    .with_attribute("public_key", &validator),
-                &oracle,
-                &participants,
-                schemes[index].clone(),
-                validator.clone(),
-                P::elector(base.term_length, base.optimistic_views),
-                relay.clone(),
-                LEADER_TIMEOUT,
-                CERTIFICATION_TIMEOUT,
-                base.mailbox_size,
-                base.forwarding,
-                (vote_sender, tap),
-                recovered,
-                resolver,
-                base.certify,
-                base.handoff,
-                base.reporting,
-            );
+            let mut settings = EngineSettings::default();
+            if plant == Some(Plant::NoPruning { node: index }) {
+                settings.view_retention = ViewDelta::new(u64::MAX);
+            }
+            let recorder =
+                spawn_filtered_validator_with_settings_in::<P, _, Recorder, _, _, _, _, _, _>(
+                    validator.to_string(),
+                    context
+                        .child("validator")
+                        .with_attribute("public_key", &validator),
+                    &oracle,
+                    &participants,
+                    schemes[index].clone(),
+                    validator.clone(),
+                    P::elector(base.term_length, base.optimistic_views),
+                    relay.clone(),
+                    LEADER_TIMEOUT,
+                    CERTIFICATION_TIMEOUT,
+                    base.mailbox_size,
+                    base.forwarding,
+                    (vote_sender, tap),
+                    recovered,
+                    resolver,
+                    base.certify,
+                    base.handoff,
+                    base.reporting,
+                    settings,
+                );
             nodes.push(Honest {
                 index,
                 validator,
@@ -971,8 +983,11 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Report {
             let me = recording.me().expect("an honest engine signs");
             match plant {
                 Some(Plant::FarVote { node: planted }) if planted == node.index => {
-                    let current =
-                        View::new(state_bounds::gauge(&metrics, state_bounds::CURRENT_VIEW, &label));
+                    let current = View::new(state_bounds::gauge(
+                        &metrics,
+                        state_bounds::CURRENT_VIEW,
+                        &label,
+                    ));
                     let bound = state_bounds::admission_bound(
                         current,
                         base.term_length,
@@ -981,10 +996,7 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Report {
                     let vote = Notarize::sign(
                         &schemes[FLOODER],
                         Proposal::new(
-                            Round::new(
-                                Epoch::new(EPOCH),
-                                View::new(bound.get() + FAR_DISTANCE),
-                            ),
+                            Round::new(Epoch::new(EPOCH), View::new(bound.get() + FAR_DISTANCE)),
                             current,
                             Sha256Digest::from([0; 32]),
                         ),
@@ -1121,4 +1133,40 @@ pub fn check_floors(reports: &[Report]) -> Result<(), String> {
         return Err("C6-I5 vacuous: no Sweep vote was recorded".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{self, AssertUnwindSafe};
+
+    #[test]
+    fn a_voter_that_never_prunes_fails_c6_i3() {
+        let input = fixed_corpus()
+            .into_iter()
+            .next()
+            .expect("the fixed corpus has inputs");
+        let report = run(&input);
+        assert!(
+            report
+                .nodes
+                .iter()
+                .all(|node| node.measured.retained.is_some())
+        );
+
+        let payload = panic::catch_unwind(AssertUnwindSafe(|| {
+            run_planted(&input, Some(Plant::NoPruning { node: 1 }));
+        }))
+        .expect_err("a voter that never prunes must fail the run");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| {
+                payload
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_owned())
+            })
+            .unwrap_or_default();
+        assert!(message.starts_with("C6-I3"), "{message}");
+    }
 }
