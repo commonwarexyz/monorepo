@@ -346,13 +346,31 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
     where
         V: 'a,
     {
-        let values = values.into_iter();
-        let mut frames = Vec::new();
-        let mut locations = Vec::with_capacity(values.size_hint().0);
-        for value in values {
-            let start = frames.len() as u64;
-            locations.push((start, Self::frame(self.compression, value, &mut frames)?));
-        }
+        let (frames, mut locations) = if self.compression.is_none() {
+            let values: Vec<&V> = values.into_iter().collect();
+            let total_capacity = values
+                .iter()
+                .try_fold(0usize, |acc, v| {
+                    acc.checked_add(v.encode_size().checked_add(CHECKSUM_SIZE)?)
+                })
+                .unwrap_or(0);
+            let mut frames = Vec::with_capacity(total_capacity);
+            let mut locations = Vec::with_capacity(values.len());
+            for value in values {
+                let start = frames.len() as u64;
+                locations.push((start, Self::frame(None, value, &mut frames)?));
+            }
+            (frames, locations)
+        } else {
+            let values = values.into_iter();
+            let mut frames = Vec::new();
+            let mut locations = Vec::with_capacity(values.size_hint().0);
+            for value in values {
+                let start = frames.len() as u64;
+                locations.push((start, Self::frame(self.compression, value, &mut frames)?));
+            }
+            (frames, locations)
+        };
         if locations.is_empty() {
             return Err(Error::EmptyAppend);
         }
