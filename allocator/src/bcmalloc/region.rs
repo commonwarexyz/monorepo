@@ -827,13 +827,9 @@ impl<'a> Region<'a> {
         }
     }
 
-    /// The slots that may hold memory, with their ids: those claimed so far and the spare heaps.
-    fn used_heaps(&self) -> impl Iterator<Item = (usize, &HeapData)> + Clone {
-        let claimed = self.claimed_mark.load(Ordering::Acquire);
-        let spare = self.heap_count - self.spares;
-        (0..claimed)
-            .chain(spare..self.heap_count)
-            .map(|id| (id, self.heap_slot(id as u32)))
+    /// The slots reserved for spare heaps, after those a thread can claim for itself.
+    const fn spare_slots(&self) -> Range<usize> {
+        self.heap_count - self.spares..self.heap_count
     }
 
     /// Frees a block without a heap, from any thread.
@@ -894,7 +890,8 @@ impl<'a> Region<'a> {
     /// when its holder let go.
     ///
     /// The caller borrows the heap for a moment and gives what the inbox holds back to the
-    /// heap's slabs, or to the bins of a spare heap, and slabs that empty go back to the region.
+    /// heap's slabs, or to the bins of a spare heap. The heap can keep the last empty slab of
+    /// each class for reuse until [`trim`](Self::trim).
     /// If another thread has taken the heap meanwhile, the mail is that thread's to read. Mail
     /// that arrives during the read is found when this caller lets go, and read in turn.
     ///
@@ -931,6 +928,21 @@ impl<'a> Region<'a> {
         }
     }
 
+    /// Flushes the idle heaps in `slots` and returns whether any were flushed.
+    fn flush_idle(&self, slots: Range<usize>) -> bool {
+        let mut flushed = false;
+        for id in slots {
+            let heap = self.heap_slot(id as u32);
+            if heap.borrow_used() {
+                // SAFETY: we just took the slot.
+                unsafe { heap.flush(self) };
+                self.release(heap);
+                flushed = true;
+            }
+        }
+        flushed
+    }
+
     /// Returns the empty slabs of every idle heap to the region, and tells the operating system
     /// that free chunks no longer need physical pages. A region that keeps its pages, because it
     /// was backed up front with [`Commit::Populate`] or [`Commit::Lock`] or because the kernel
@@ -943,26 +955,28 @@ impl<'a> Region<'a> {
     /// huge pages only whole huge pages. A purge pass that runs longer than the trim waits for it
     /// can leave the chunks that the trim freed for the next pass.
     pub fn trim(&self) {
-        let heaps = self.used_heaps();
-        // Flushing one heap can send blocks to another that was flushed before it, so a few more
-        // passes take in what arrived. Each pass sends less, because a heap only sends blocks of
-        // other heaps and those come to rest in their own slabs.
-        for _ in 0..4 {
-            for (_, data) in heaps.clone() {
-                // A slot that no thread ever used holds nothing.
-                if data.borrow_used() {
-                    // SAFETY: we just took the slot.
-                    unsafe { data.flush(self) };
-                    self.release(data);
-                }
+        // A fork between releasing a heap and rescuing its mail can leave the child with
+        // messages on an idle thread heap. Return their envelopes before flushing the spares.
+        let threads = 0..self.claimed_mark.load(Ordering::Acquire);
+        for id in threads.clone() {
+            let heap = self.heap_slot(id as u32);
+            if heap.has_mail() {
+                self.rescue(heap);
             }
-            if heaps
-                .clone()
-                .all(|(_, data)| data.is_claimed() || !data.has_mail())
-            {
+        }
+
+        // Only spares keep outboxes and bins while idle. The first pass posts their messages.
+        // A spare that already had its turn can cache a message block, so the second pass sends
+        // those blocks home as singles. The third empties the owners' bins and slabs. Rescue
+        // reads mail immediately, so an empty inbox does not mean the heap is empty.
+        for _ in 0..3 {
+            if !self.flush_idle(self.spare_slots()) {
                 break;
             }
         }
+        // A heap given up by a thread takes returned blocks straight back to its slabs. Flush
+        // it once, after the spares have sent everything home.
+        self.flush_idle(threads);
         if self.clock.keeps_pages.load(Ordering::Relaxed) {
             return;
         }
@@ -1025,7 +1039,9 @@ impl<'a> Region<'a> {
     pub fn metrics(&self) -> crate::bcmalloc::Metrics {
         use crate::bcmalloc::metrics::Event;
         let claimed = self.claimed_mark.load(Ordering::Acquire);
-        let heaps = self.used_heaps().map(|(_, heap)| heap);
+        let heaps = (0..claimed)
+            .chain(self.spare_slots())
+            .map(|id| self.heap_slot(id as u32));
         let counters = &self.counters;
         let classes = crate::bcmalloc::metrics::class_metrics(|class| {
             let unbound = counters.frees[class.index()].get();

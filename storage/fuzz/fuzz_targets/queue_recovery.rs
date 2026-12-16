@@ -24,12 +24,11 @@ use commonware_storage_fuzz::{
     bounded_buffer, bounded_items, bounded_nonzero_rate, bounded_page_cache_size,
     bounded_page_size, faulted_recovery,
 };
-use commonware_utils::{Entropy, Probability, sync::RwLock};
+use commonware_utils::{Entropy, Probability};
 use libfuzzer_sys::fuzz_target;
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
-    sync::Arc,
 };
 
 /// Item size for queue entries (32 bytes like a hash digest).
@@ -284,7 +283,7 @@ async fn run_operations(
     mut reader: Reader<deterministic::Context, Vec<u8>>,
     operations: &[QueueOperation],
     items_per_section: u64,
-    faults: &Arc<RwLock<deterministic::FaultConfig>>,
+    faults: &deterministic::storage::Oracle,
     op_faults: &deterministic::FaultConfig,
     sync_faults: &deterministic::FaultConfig,
 ) -> RecoveryState {
@@ -308,7 +307,7 @@ async fn apply_operations(
     reader: &mut Reader<deterministic::Context, Vec<u8>>,
     operations: &[QueueOperation],
     items_per_section: u64,
-    faults: &Arc<RwLock<deterministic::FaultConfig>>,
+    faults: &deterministic::storage::Oracle,
     op_faults: &deterministic::FaultConfig,
     sync_faults: &deterministic::FaultConfig,
 ) -> RecoveryState {
@@ -479,9 +478,9 @@ async fn apply_operations(
                 // Remove faults are armed only around the Sync drive: its internal prune is
                 // the only remove site, and a failed removal strands a partially pruned image
                 // for recovery to observe.
-                *faults.write() = sync_faults.clone();
+                faults.set_config(sync_faults.clone());
                 let result = queue.sync().await;
-                *faults.write() = op_faults.clone();
+                faults.set_config(op_faults.clone());
                 match result {
                     Ok(queue) => {
                         // sync = commit + prune, so success means ALL
@@ -729,8 +728,8 @@ fn fuzz(input: FuzzInput) {
                 remove_rate: Some(remove_rate),
                 ..op_faults.clone()
             };
-            let faults = ctx.storage_fault_config();
-            *faults.write() = op_faults.clone();
+            let faults = ctx.storage();
+            faults.set_config(op_faults.clone());
 
             run_operations(
                 queue,
@@ -766,7 +765,8 @@ fn fuzz(input: FuzzInput) {
     let runner = deterministic::Runner::from(checkpoint);
     runner.start(|ctx| async move {
         // Disable fault injection for recovery verification
-        *ctx.storage_fault_config().write() = deterministic::FaultConfig::default();
+        ctx.storage()
+            .set_config(deterministic::FaultConfig::default());
 
         let queue_cfg = Config {
             partition: partition_name,

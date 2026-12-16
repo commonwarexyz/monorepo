@@ -339,14 +339,15 @@ where
         self.any.prefetch(keys)
     }
 
-    /// Return a future that reads the first `candidates` active operations at or above the
-    /// inactivity floor into the page cache. See
+    /// Return a future that reads the first `candidates` operations at or above `floor` that this
+    /// database counts as active into the page cache. See
     /// [`any::Db::prefetch_floor`](crate::qmdb::any::Db::prefetch_floor).
     pub fn prefetch_floor(
         &self,
+        floor: Location<F>,
         candidates: usize,
     ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S> {
-        self.any.prefetch_floor(candidates)
+        self.any.prefetch_floor(floor, candidates)
     }
 
     /// Return the readable operation range `[start, end)`.
@@ -2009,7 +2010,7 @@ mod tests {
     /// key, or with `fixed`, through a fixed policy that replaces or evicts every update.
     async fn prune_dropped_before_log_prune(ctx: deterministic::Context, fixed: bool) {
         // Discard unsynced data on reopen so recovery relies only on what prune durably synced.
-        ctx.storage_fault_config().write().reopen_flush_rate = probability!(0.0);
+        ctx.storage().set_reopen_flush_rate(probability!(0.0));
         let partition = if fixed {
             "prune-park-fixed"
         } else {
@@ -2435,11 +2436,11 @@ mod tests {
         let mut interrupted = 0;
         loop {
             let outcome = deterministic::Runner::default().start(|ctx| async move {
-                ctx.storage_fault_config().write().reorder_rate = if reorder {
+                ctx.storage().set_reorder_rate(if reorder {
                     probability!(0.75)
                 } else {
                     probability!(0.0)
-                };
+                });
 
                 // Record the digest of empty storage and the state of a new database. A
                 // completed destroy must restore the former.

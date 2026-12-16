@@ -264,7 +264,7 @@ fn run(input: &FuzzInput, mode: PartialWriteMode) {
         let mut archive = if phase_input.virgin {
             // Faults precede the first init, so blob creation and the first-ever metadata
             // publish can tear and recovery must land on the empty commit record.
-            *context.storage_fault_config().write() = faults;
+            context.storage().set_config(faults);
             match Archive::<_, Key, Value>::init(context.child("archive"), config()).await {
                 Ok(archive) => archive,
                 Err(_) => return Outcome::InitFailed,
@@ -282,7 +282,7 @@ fn run(input: &FuzzInput, mode: PartialWriteMode) {
                     .expect("baseline put failed");
             }
             archive = archive.sync().await.expect("baseline sync failed");
-            *context.storage_fault_config().write() = faults;
+            context.storage().set_config(faults);
             archive
         };
 
@@ -314,7 +314,9 @@ fn run(input: &FuzzInput, mode: PartialWriteMode) {
     });
 
     deterministic::Runner::from(checkpoint).start(move |context| async move {
-        *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+        context
+            .storage()
+            .set_config(deterministic::FaultConfig::default());
 
         // Immutable metadata publishes the Freezer checkpoint and Ordinal bitmap as one CRC-valid
         // snapshot after both lower stores sync. Recovery therefore exposes the committed floor or

@@ -48,7 +48,7 @@ use super::{
     field::{self, Q, Q_INV, mul_shoup, reduce, reduce_once, trim},
     poly::{MAX_LANES, N, Poly},
 };
-use commonware_simd::Simd;
+use commonware_simd::{Neon, Operation, Simd};
 
 /// A primitive 256th root of unity modulo `q` (FIPS 203, Section 4.3).
 const ZETA: u16 = 17;
@@ -473,38 +473,117 @@ const MAX_TERMS: usize = 4;
 /// Panics if `a`, `b`, and `twisted` differ in length or hold more than [MAX_TERMS] polynomials.
 pub fn dot<S: Simd>(simd: S, a: &[&Poly], b: &[Poly], twisted: &[Poly], output: &mut Poly) {
     assert!(a.len() == b.len() && a.len() == twisted.len() && a.len() <= MAX_TERMS);
-    simd.execute(
-        #[inline(always)]
-        |simd: S| {
-            let lanes = S::U16_LANES;
-            for (index, output) in output.0.chunks_exact_mut(lanes).enumerate() {
-                // Sum the 32-bit products that make the even value of each pair, and the ones that
-                // make its odd value. The instruction reads its lanes as signed, and every input
-                // is below `2q < 2^15`. A term adds less than `3 * q^2` to the first sum and less
-                // than `2 * q^2` to the second, so four terms keep both below `2^16 * q`.
-                let mut even = simd.u32_splat(0);
-                let mut odd = simd.u32_splat(0);
-                for ((a, b), twisted) in a.iter().zip(b).zip(twisted) {
-                    let x = simd.u16_load(&a.0[index * lanes..]);
-                    let y = simd.u16_load(&b.0[index * lanes..]);
-                    let z = simd.u16_load(&twisted.0[index * lanes..]);
+    simd.execute(Dot {
+        a,
+        b,
+        twisted,
+        output,
+    })
+}
 
-                    // Rotating a 32-bit lane by 16 bits swaps the two values of a pair.
-                    let swapped = simd.u32_as_u16(simd.u32_rotate_right::<16>(simd.u16_as_u32(y)));
-                    even = simd.u32_add(even, simd.u16_mul_add_pairs(x, z));
-                    odd = simd.u32_add(odd, simd.u16_mul_add_pairs(x, swapped));
-                }
+struct Dot<'a> {
+    a: &'a [&'a Poly],
+    b: &'a [Poly],
+    twisted: &'a [Poly],
+    output: &'a mut Poly,
+}
 
-                // Each reduced sum sits in the low half of its 32-bit lane. Moving the odd one to
-                // the high half puts the two values of a pair back in memory order.
-                let pairs = simd.u32_or(
-                    montgomery(simd, even),
-                    simd.u32_shl::<16>(montgomery(simd, odd)),
-                );
-                simd.u16_store(reduce_once(simd, simd.u32_as_u16(pairs)), output);
+impl<S: Simd> Operation<S> for Dot<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        let Self {
+            a,
+            b,
+            twisted,
+            output,
+        } = self;
+        let lanes = S::U16_LANES;
+        for (index, output) in output.0.chunks_exact_mut(lanes).enumerate() {
+            // Sum the 32-bit products that make the even value of each pair, and the ones that
+            // make its odd value. The instruction reads its lanes as signed, and every input
+            // is below `2q < 2^15`. A term adds less than `3 * q^2` to the first sum and less
+            // than `2 * q^2` to the second, so four terms keep both below `2^16 * q`.
+            let mut even = simd.u32_splat(0);
+            let mut odd = simd.u32_splat(0);
+            for ((a, b), twisted) in a.iter().zip(b).zip(twisted) {
+                let x = simd.u16_load(&a.0[index * lanes..]);
+                let y = simd.u16_load(&b.0[index * lanes..]);
+                let z = simd.u16_load(&twisted.0[index * lanes..]);
+
+                // Rotating a 32-bit lane by 16 bits swaps the two values of a pair.
+                let swapped = simd.u32_as_u16(simd.u32_rotate_right::<16>(simd.u16_as_u32(y)));
+                even = simd.u32_add(even, simd.u16_mul_add_pairs(x, z));
+                odd = simd.u32_add(odd, simd.u16_mul_add_pairs(x, swapped));
             }
-        },
-    )
+
+            // Each reduced sum sits in the low half of its 32-bit lane. Moving the odd one to
+            // the high half puts the two values of a pair back in memory order.
+            let pairs = simd.u32_or(
+                montgomery(simd, even),
+                simd.u32_shl::<16>(montgomery(simd, odd)),
+            );
+            simd.u16_store(reduce_once(simd, simd.u32_as_u16(pairs)), output);
+        }
+    }
+
+    #[inline(always)]
+    fn neon(self, simd: S)
+    where
+        S: Neon,
+    {
+        const { assert!(S::U16_LANES == 8) };
+        let Self {
+            a,
+            b,
+            twisted,
+            output,
+        } = self;
+        let mask = simd.u32_splat(0xffff);
+        let q = simd.u16_splat(Q);
+        let inverse = simd.u16_splat(Q_INV);
+
+        for (index, out) in output.0.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            // Accumulate each product in its own lane. With unsigned terms, no partial sum can
+            // exceed the corresponding pair sum.
+            let mut even_lo = simd.u32_splat(0);
+            let mut even_hi = simd.u32_splat(0);
+            let mut odd_lo = simd.u32_splat(0);
+            let mut odd_hi = simd.u32_splat(0);
+            for ((a, b), twisted) in a.iter().zip(b).zip(twisted) {
+                let x = simd.u16_load(&a.0[index * 8..]);
+                let y = simd.u16_load(&b.0[index * 8..]);
+                let z = simd.u16_load(&twisted.0[index * 8..]);
+                let swapped = simd.u32_as_u16(simd.u32_rotate_right::<16>(simd.u16_as_u32(y)));
+                even_lo = simd.u16_widen_madd_lo(even_lo, x, z);
+                even_hi = simd.u16_widen_madd_hi(even_hi, x, z);
+                odd_lo = simd.u16_widen_madd_lo(odd_lo, x, swapped);
+                odd_hi = simd.u16_widen_madd_hi(odd_hi, x, swapped);
+            }
+
+            // Sum adjacent products, then interleave the low and high halves separately for one
+            // eight-lane Montgomery reduction.
+            //
+            //   even = [e0 E0 e1 E1 ...]    odd = [o0 O0 o1 O1 ...]
+            //   low  = [e0 o0 e1 o1 ...]   high = [E0 O0 E1 O1 ...]
+            let even = add_pairs(simd, even_lo, even_hi);
+            let odd = add_pairs(simd, odd_lo, odd_hi);
+            let low = simd.u32_as_u16(simd.u32_select(mask, even, simd.u32_shl::<16>(odd)));
+            let high = simd.u32_as_u16(simd.u32_select(mask, simd.u32_shr::<16>(even), odd));
+            let multiple = simd.u16_mul(low, inverse);
+            let reduced = simd.u16_sub(simd.u16_add(high, q), simd.u16_mul_high(multiple, q));
+            simd.u16_store(reduce_once(simd, reduced), out);
+        }
+    }
+}
+
+/// Adds adjacent lanes of `lo` and then of `hi` in memory order (ADDP).
+#[inline(always)]
+fn add_pairs<S: Neon>(simd: S, lo: S::U32, hi: S::U32) -> S::U32 {
+    let even = simd.u32_permute2(lo, hi, simd.u32_load(&[0, 2, 4, 6]));
+    let odd = simd.u32_permute2(lo, hi, simd.u32_load(&[1, 3, 5, 7]));
+    simd.u32_add(even, odd)
 }
 
 /// Divides each lane of `sum` by `2^16` modulo `q` (Montgomery reduction).

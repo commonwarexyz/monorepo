@@ -5,8 +5,8 @@ use super::{
     mocks::{
         application::Application,
         harness::{
-            self, BLOCKS_PER_EPOCH, CodingHarness, NAMESPACE, NUM_VALIDATORS, QUORUM,
-            StandardHarness, TestHarness, V, ValidatorHandle, ValidatorSetup,
+            self, CodingHarness, NAMESPACE, NUM_VALIDATORS, QUORUM, StandardHarness, TestHarness,
+            V, ValidatorHandle, ValidatorSetup,
         },
     },
 };
@@ -18,27 +18,75 @@ use commonware_conformance::{Conformance, conformance_tests};
 use commonware_cryptography::certificate::{ConstantProvider, mocks::Fixture};
 use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
 use commonware_utils::NZUsize;
-use rand::RngExt as _;
+use rand::{Rng as _, SeedableRng as _};
+use rand_chacha::ChaCha12Rng;
 use std::time::Duration;
 
 const CASES: usize = 32;
+
+// Each storage fixture fixes the block count and the timestamp of each block.
+// A row lists the starting 32-bit word of each timestamp in that seed's ChaCha12
+// stream. Seeking directly keeps the fixture independent of scheduler draws.
+const STANDARD: [&[u8]; CASES] = [
+    &[100, 107, 114, 120],
+    &[101, 111],
+    &[101, 107, 114, 121],
+    &[102, 109, 117, 123],
+    &[102, 108, 115, 121],
+    &[102, 109, 117],
+    &[105],
+    &[101],
+    &[100],
+    &[101],
+    &[102, 109],
+    &[100, 110, 117],
+    &[102, 110],
+    &[101, 109, 116, 124],
+    &[101, 108, 116],
+    &[102, 109, 115, 122],
+    &[105],
+    &[100, 106],
+    &[103, 112, 119],
+    &[101, 109],
+    &[100],
+    &[103, 110, 116, 123],
+    &[101, 110, 116, 125],
+    &[102, 108, 114],
+    &[102, 110, 117],
+    &[103, 109],
+    &[102],
+    &[101],
+    &[102],
+    &[100, 106],
+    &[102],
+    &[101, 107, 114, 121],
+];
+
+const CODING: [&[u8]; CASES] = {
+    let mut words = STANDARD;
+    words[2] = &[101, 108, 114, 121];
+    words[14] = &[101, 109, 116];
+    words[21] = &[103, 109, 116, 123];
+    words[29] = &[100, 105];
+    words
+};
 
 struct StandardStorageConformance;
 struct CodingStorageConformance;
 
 impl Conformance for StandardStorageConformance {
     async fn commit(seed: u64) -> Vec<u8> {
-        marshal_commit::<StandardHarness>(seed)
+        marshal_commit::<StandardHarness>(seed, STANDARD[seed as usize])
     }
 }
 
 impl Conformance for CodingStorageConformance {
     async fn commit(seed: u64) -> Vec<u8> {
-        marshal_commit::<CodingHarness>(seed)
+        marshal_commit::<CodingHarness>(seed, CODING[seed as usize])
     }
 }
 
-fn marshal_commit<H: TestHarness>(seed: u64) -> Vec<u8> {
+fn marshal_commit<H: TestHarness>(seed: u64, timestamp_words: &[u8]) -> Vec<u8> {
     // Storage mutations take effect in call order, so the audit pins the storage format rather
     // than one of the orders in which pending mutations may land.
     let runner = deterministic::Runner::new(
@@ -83,9 +131,13 @@ fn marshal_commit<H: TestHarness>(seed: u64) -> Vec<u8> {
         };
         let mut peers = Vec::<ValidatorHandle<H>>::new();
         let mut parent = H::genesis_block(NUM_VALIDATORS as u16);
-        let count = context.random_range(1..=BLOCKS_PER_EPOCH.get().min(4));
-        for height in 1..=count {
-            let height = Height::new(height);
+
+        // Generate the fixture's blocks without consuming the runtime RNG.
+        let mut rng = ChaCha12Rng::seed_from_u64(seed);
+        for (i, &word) in timestamp_words.iter().enumerate() {
+            rng.set_word_pos(word.into());
+            let timestamp = rng.next_u64();
+            let height = Height::new(i as u64 + 1);
             let round = Round::new(Epoch::zero(), View::new(height.get()));
             let parent_view = height
                 .previous()
@@ -94,7 +146,7 @@ fn marshal_commit<H: TestHarness>(seed: u64) -> Vec<u8> {
                 H::digest(&parent),
                 H::commitment(&parent),
                 height,
-                context.random(),
+                timestamp,
                 NUM_VALIDATORS as u16,
             );
             H::verify(&mut handle, round, &block, &mut peers).await;

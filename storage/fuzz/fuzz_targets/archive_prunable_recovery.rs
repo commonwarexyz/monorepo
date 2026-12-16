@@ -456,7 +456,7 @@ fn fuzz(input: FuzzInput) {
     let runner = deterministic::Runner::new(cfg);
     let ((durable, exempt_below, pruned, recovery_intended), checkpoint) = runner
         .start_and_recover(move |context| async move {
-            let fault_config = context.storage_fault_config();
+            let oracle = context.storage();
             let remove_rate =
                 Probability::new(u64::from(first_phase_input.remove_failure) % 101, 100).unwrap();
             let pending = PendingSyncs::default();
@@ -553,12 +553,12 @@ fn fuzz(input: FuzzInput) {
                         // recovery assertions must observe being cleaned.
                         let min = u64::from(op >> 3);
                         let floor = (min / items_per_section) * items_per_section.get();
-                        *fault_config.write() = deterministic::FaultConfig {
+                        oracle.set_config(deterministic::FaultConfig {
                             remove_rate: Some(remove_rate),
                             ..Default::default()
-                        };
+                        });
                         let result = drive_pending_syncs(&pending, archive.prune(min)).await;
-                        *fault_config.write() = deterministic::FaultConfig::default();
+                        oracle.set_config(deterministic::FaultConfig::default());
                         match result {
                             Ok(next) => archive = next,
                             Err(_) => {
@@ -591,7 +591,7 @@ fn fuzz(input: FuzzInput) {
             // Hold both durability barriers open after their buffered writes have reached storage.
             // The crash image can then retain independent byte subsets from the index and value
             // journals, including a retained index entry whose value frame has a bad CRC.
-            *fault_config.write() = deterministic::FaultConfig {
+            oracle.set_config(deterministic::FaultConfig {
                 write_rate: Some(WriteConfig {
                     failure_rate: Probability::new(0, 1).unwrap(),
                     retention_rate: Probability::new(u64::from(retention_percent), 100).unwrap(),
@@ -605,7 +605,7 @@ fn fuzz(input: FuzzInput) {
                 // fail the prune between the two journals' section removals.
                 remove_rate: Some(remove_rate),
                 ..Default::default()
-            };
+            });
             match first_phase_input.final_op % 3 {
                 1 => {
                     // Interrupt a blocking sync mid-flight: each iteration releases the
@@ -657,7 +657,9 @@ fn fuzz(input: FuzzInput) {
     // recovered archive against it with faults disabled.
     let ((expected, expected_index_sizes, expected_value_sizes), checkpoint) =
         deterministic::Runner::from(checkpoint).start_and_recover(move |context| async move {
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
             let cfg = config(items_per_section);
             let (expected, expected_index_sizes, expected_value_sizes) =
                 recover_expected(&context, &cfg, &recovery_intended).await;
@@ -705,7 +707,9 @@ fn fuzz(input: FuzzInput) {
     // Usability: recover once more, re-put every lost entry, and prove the repaired archive
     // serves the full intended view across a sync and reopen.
     deterministic::Runner::from(checkpoint).start(move |context| async move {
-        *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+        context
+            .storage()
+            .set_config(deterministic::FaultConfig::default());
         let cfg = config(items_per_section);
         let mut archive = TestArchive::init(context.child("archive"), cfg.clone())
             .await

@@ -1,12 +1,19 @@
 //! Mechanisms for coordinating actions across many tasks.
 
-use commonware_utils::channel::oneshot::{self, error::RecvError};
-use futures::{FutureExt, future::Shared};
+use super::wake_all;
+#[commonware_macros::stability(ALPHA)]
+use crate::deterministic::Revocation;
+use commonware_utils::{
+    channel::oneshot::{self, error::RecvError},
+    sync::Mutex,
+};
+use futures::{FutureExt, future::Shared, task::noop_waker_ref};
 use std::{
+    collections::BTreeMap,
     future::Future,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 
 /// A one-time broadcast that can be awaited by many tasks. It is often used for
@@ -95,7 +102,7 @@ impl Future for Signal {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match &mut *self {
-            Self::Open(live) => Pin::new(&mut live.inner).poll(cx),
+            Self::Open(live) => live.inner.poll_unpin(cx),
             Self::Closed(value) => Poll::Ready(Ok(*value)),
         }
     }
@@ -104,28 +111,23 @@ impl Future for Signal {
 /// An open [Signal] with completion tracking.
 #[derive(Clone)]
 pub struct Receiver {
-    inner: Shared<oneshot::Receiver<i32>>,
+    inner: Observed<oneshot::Receiver<i32>>,
     _guard: Arc<Guard>,
 }
 
 /// A guard used to coordinate the resolution of a [Signal].
 struct Guard {
     tx: Option<oneshot::Sender<()>>,
-}
-
-impl Guard {
-    /// Create a new [Guard] that will resolve when the [Signaler] marks it as resolved.
-    pub const fn new(completion_tx: oneshot::Sender<()>) -> Self {
-        Self {
-            tx: Some(completion_tx),
-        }
-    }
+    completed: Option<Waiters>,
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(());
+            if let Some(completed) = &self.completed {
+                wake_all(completed.drain());
+            }
         }
     }
 }
@@ -141,13 +143,20 @@ impl Signaler {
     ///
     /// Returns a [Signaler] and a [Signal] that will resolve when [Signaler::signal] is called.
     pub fn new() -> (Self, Signal) {
+        Self::with_observers(None)
+    }
+
+    fn with_observers(observers: Option<&Observers>) -> (Self, Signal) {
         let (tx, rx) = oneshot::channel();
         let (completion_tx, completion_rx) = oneshot::channel();
 
         let signaler = Self { tx, completion_rx };
         let signal = Signal::Open(Receiver {
-            inner: rx.shared(),
-            _guard: Arc::new(Guard::new(completion_tx)),
+            inner: Observed::new(rx.shared(), observers.map(|o| &o.stopped)),
+            _guard: Arc::new(Guard {
+                tx: Some(completion_tx),
+                completed: observers.map(|o| o.completed.clone()),
+            }),
         });
 
         (signaler, signal)
@@ -179,7 +188,11 @@ pub enum Stopper {
 impl Stopper {
     /// Create a new stopper in running mode.
     pub fn new() -> Self {
-        let (signaler, signal) = Signaler::new();
+        Self::with_observers(None)
+    }
+
+    fn with_observers(observers: Option<&Observers>) -> Self {
+        let (signaler, signal) = Signaler::with_observers(observers);
         Self::Running {
             signaler: Some(signaler),
             signal,
@@ -201,7 +214,6 @@ impl Stopper {
     pub fn stop(&mut self, value: i32) -> Shared<oneshot::Receiver<()>> {
         match self {
             Self::Running { signaler, .. } => {
-                // Take the signaler out of the Option (it is always populated in Running)
                 let sig = signaler.take().unwrap();
 
                 // Signal shutdown and get the completion receiver
@@ -229,5 +241,171 @@ impl Stopper {
 impl Default for Stopper {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// Shared wakes its subscribers under a lock. A host observer can crash the host,
+// dropping other subscriptions in that callback. Keep their wakers outside Shared.
+//
+//   stop -----+--> publish value --> unlock --> wake stopped() observers
+//   crash ----+
+//   last receiver dropped --------> publish --> wake stop() waiters
+#[derive(Default)]
+struct Observers {
+    stopped: Waiters,
+    completed: Waiters,
+}
+
+#[derive(Clone, Default)]
+struct Waiters(Arc<Mutex<Registrations>>);
+
+#[derive(Default)]
+struct Registrations {
+    next: u64,
+    waiting: BTreeMap<u64, Waker>,
+}
+
+impl Waiters {
+    // A wake can remove another registration. Take one at a time and unlock
+    // before invoking the callback.
+    fn drain(&self) -> impl Iterator<Item = Waker> + '_ {
+        std::iter::from_fn(|| self.0.lock().waiting.pop_first().map(|(_, waker)| waker))
+    }
+}
+
+struct Observed<F: Future> {
+    value: Shared<F>,
+    waiters: Option<Waiters>,
+    // Each clone registers independently, on its first pending poll.
+    key: Option<u64>,
+}
+
+impl<F: Future> Observed<F> {
+    fn new(value: Shared<F>, waiters: Option<&Waiters>) -> Self {
+        Self {
+            value,
+            waiters: waiters.cloned(),
+            key: None,
+        }
+    }
+}
+
+impl<F: Future> Clone for Observed<F> {
+    fn clone(&self) -> Self {
+        Self::new(self.value.clone(), self.waiters.as_ref())
+    }
+}
+
+impl<F: Future> Drop for Observed<F> {
+    fn drop(&mut self) {
+        if let (Some(waiters), Some(key)) = (&self.waiters, self.key) {
+            let retired = waiters.0.lock().waiting.remove(&key);
+            drop(retired);
+        }
+    }
+}
+
+impl<F: Future<Output: Clone>> Future for Observed<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let Some(waiters) = &this.waiters else {
+            return this.value.poll_unpin(cx);
+        };
+
+        // Clone the caller's waker before locking. Register it under the same
+        // lock as the readiness check so publication cannot miss a waiter.
+        let waker = cx.waker().clone();
+        let mut state = waiters.0.lock();
+
+        // Only publication wakes these waiters. A cooperative yield after the
+        // last notification would send the retry to the inert waker.
+        let result = tokio::task::coop::unconstrained(&mut this.value)
+            .poll_unpin(&mut Context::from_waker(noop_waker_ref()));
+        let retired = if result.is_pending() {
+            let key = *this.key.get_or_insert_with(|| {
+                let key = state.next;
+                state.next = key.checked_add(1).expect("shutdown observer ID overflow");
+                key
+            });
+            state.waiting.insert(key, waker)
+        } else {
+            this.key.take().and_then(|key| state.waiting.remove(&key))
+        };
+        drop(state);
+        drop(retired);
+        result
+    }
+}
+
+/// Broadcast shutdown and let a controller revoke outstanding signals on a crash.
+#[commonware_macros::stability(ALPHA)]
+pub(crate) struct Shutdown {
+    stopper: Mutex<Stopper>,
+    observers: Option<Observers>,
+}
+
+#[commonware_macros::stability(ALPHA)]
+impl Shutdown {
+    pub(crate) fn new(multi: bool) -> Self {
+        let observers = multi.then(Observers::default);
+        Self {
+            stopper: Mutex::new(Stopper::with_observers(observers.as_ref())),
+            observers,
+        }
+    }
+
+    /// A crash closes an unpublished signal. A published value remains observable.
+    pub(crate) fn stopped(&self, revoked: &Revocation) -> Signal {
+        let stopper = self.stopper.lock();
+        if matches!(*stopper, Stopper::Running { .. }) && revoked.is_set() {
+            return Signaler::with_observers(self.observers.as_ref()).1;
+        }
+        stopper.stopped()
+    }
+
+    pub(crate) fn stop(
+        &self,
+        value: i32,
+        revoked: &Revocation,
+    ) -> Option<impl Future<Output = Result<(), RecvError>> + use<>> {
+        // Check authority under the publication lock. Revocation precedes sender
+        // closure, and a late caller can still join a published shutdown.
+        let (completion, first) = {
+            let mut stopper = self.stopper.lock();
+            let first = match *stopper {
+                Stopper::Stopped { .. } => false,
+                Stopper::Running {
+                    signaler: Some(_), ..
+                } if !revoked.is_set() => true,
+                Stopper::Running { .. } => return None,
+            };
+            (stopper.stop(value), first)
+        };
+
+        // Only the publisher wakes listeners. A listener can itself call stop.
+        if first && let Some(observers) = &self.observers {
+            wake_all(observers.stopped.drain());
+        }
+        Some(Observed::new(
+            completion,
+            self.observers.as_ref().map(|o| &o.completed),
+        ))
+    }
+
+    /// Close an unpublished signal and return the observers to wake before task cleanup.
+    /// A published stop owns its notifications, even during a reentrant crash.
+    pub(crate) fn close(&self) -> impl Iterator<Item = Waker> + '_ {
+        let signaler = match &mut *self.stopper.lock() {
+            Stopper::Running { signaler, .. } => signaler.take(),
+            Stopper::Stopped { .. } => None,
+        };
+        let closing = signaler.is_some();
+        drop(signaler);
+        self.observers
+            .iter()
+            .filter(move |_| closing)
+            .flat_map(|observers| observers.stopped.drain())
     }
 }

@@ -33,10 +33,9 @@ use super::{
     poly::{self, Poly},
     stream::{self, Stream},
 };
-#[cfg(all(test, not(feature = "std")))]
-use alloc::vec::Vec;
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, vec};
+use alloc::boxed::Box;
+use commonware_cryptography_keccak::Sha3;
 use commonware_simd::Simd;
 use subtle::{Choice, ConditionallySelectable as _, ConstantTimeEq as _};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -63,8 +62,14 @@ const KEY_POLY: usize = encode::bytes(KEY_BITS);
 /// transforms of `s` and `t`.
 ///
 /// Dropping the key zeroizes `s`, its twist, and `z`.
-#[derive(Zeroize, ZeroizeOnDrop)]
-pub struct DecapsulationKey<const K: usize> {
+pub struct DecapsulationKey<const K: usize>(Box<Expanded<K>>);
+
+// The allocation owns the secrets and wipes them before releasing its storage.
+impl<const K: usize> ZeroizeOnDrop for DecapsulationKey<K> {}
+
+/// A single allocation keeps the matrix and vectors in place when the key moves.
+#[derive(ZeroizeOnDrop)]
+struct Expanded<const K: usize> {
     /// The seed `rho` of the matrix, which only the encoding of the key in tests needs.
     #[cfg(test)]
     #[zeroize(skip)]
@@ -72,7 +77,7 @@ pub struct DecapsulationKey<const K: usize> {
 
     /// The matrix `A`, in the domain of the NTT. It is public, as are `t` and `h`.
     #[zeroize(skip)]
-    a: Box<[[Poly; K]]>,
+    a: [[Poly; K]; K],
 
     /// The vector `t` of the encapsulation key, in the domain of the NTT.
     #[zeroize(skip)]
@@ -92,19 +97,19 @@ pub struct DecapsulationKey<const K: usize> {
     z: [u8; SEED],
 }
 
-impl<const K: usize> DecapsulationKey<K> {
+impl<const K: usize> Expanded<K> {
     /// Returns a key with every part zero.
-    fn zero() -> Self {
-        Self {
+    fn zero() -> Box<Self> {
+        Box::new(Self {
             #[cfg(test)]
             rho: [0; SEED],
-            a: vec![const { [Poly::ZERO; K] }; K].into_boxed_slice(),
+            a: [const { [Poly::ZERO; K] }; K],
             t: [Poly::ZERO; K],
             h: [0; SEED],
             s: [Poly::ZERO; K],
             s_twisted: [Poly::ZERO; K],
             z: [0; SEED],
-        }
+        })
     }
 }
 
@@ -181,12 +186,15 @@ pub fn generate<S: Simd, P: Parameters, const K: usize>(
 
     // Split `G(d || k)` into the seed `rho` of the matrix and the seed `sigma` of `s` and `e`.
     let mut seeds = Zeroizing::new([0; 2 * SEED]);
-    stream::run(simd, [Stream::sha3_512(d, &[K as u8], &mut seeds)]);
+    simd.execute(Sha3 {
+        parts: &[d, &[K as u8]],
+        output: &mut seeds,
+    });
     let (rho, sigma) = halves(&seeds);
 
     // Expand the polynomials of the matrix in the same permutations as those of `s` and then
     // `e`.
-    let mut key = DecapsulationKey::zero();
+    let mut key = Expanded::zero();
     let mut secrets = [const { [Poly::ZERO; K] }; 2];
     stream::run(
         simd,
@@ -213,9 +221,12 @@ pub fn generate<S: Simd, P: Parameters, const K: usize>(
     public_rho.copy_from_slice(rho);
     #[cfg(test)]
     key.rho.copy_from_slice(rho);
-    stream::run(simd, [Stream::sha3_256(ek, &[], &mut key.h)]);
+    simd.execute(Sha3 {
+        parts: &[ek],
+        output: &mut key.h,
+    });
     key.z.copy_from_slice(z);
-    key
+    DecapsulationKey(key)
 }
 
 /// Encrypts the message `m` to the key that holds the matrix `a` and the vector `t`, with the
@@ -322,7 +333,10 @@ pub fn encapsulate<S: Simd, P: Parameters, const K: usize>(
 
     // The hash of the message and of the key gives the secret and the seed of the randomness.
     let mut hashes = Zeroizing::new([0; 2 * SEED]);
-    stream::run(simd, [Stream::sha3_512(m, &h, &mut hashes)]);
+    simd.execute(Sha3 {
+        parts: &[m, &h],
+        output: &mut hashes,
+    });
     let (secret, r) = halves(&hashes);
     encrypt::<S, P, K>(simd, &a, &t, m, r, ct, None);
     Some(Zeroizing::new(*secret))
@@ -339,7 +353,7 @@ pub fn encapsulate<S: Simd, P: Parameters, const K: usize>(
 /// Panics if `ct` does not hold exactly the bytes of a ciphertext.
 pub fn decapsulate<S: Simd, P: Parameters, const K: usize>(
     simd: S,
-    key: &DecapsulationKey<K>,
+    DecapsulationKey(key): &DecapsulationKey<K>,
     ct: &[u8],
 ) -> Zeroizing<[u8; SEED]> {
     const { assert!(K == P::K && K <= MAX_K) };
@@ -374,7 +388,10 @@ pub fn decapsulate<S: Simd, P: Parameters, const K: usize>(
     // Encrypt the message again, as the sender of `ct` would have. Hash `z` and `ct` into the
     // secret of a rejected ciphertext in the same permutations that expand `r`.
     let mut hashes = Zeroizing::new([0; 2 * SEED]);
-    stream::run(simd, [Stream::sha3_512(m.as_slice(), &key.h, &mut hashes)]);
+    simd.execute(Sha3 {
+        parts: &[m.as_slice(), &key.h],
+        output: &mut hashes,
+    });
     let (secret, r) = halves(&hashes);
     let mut rejection = Zeroizing::new([0; SEED]);
     let mut expected = [0; MAX_CIPHERTEXT];
@@ -408,18 +425,22 @@ impl<const K: usize> DecapsulationKey<K> {
     /// Encodes the key as the decapsulation key `dk` of FIPS 203: `s`, the encapsulation key,
     /// its hash, and `z`.
     pub fn encode(&self) -> Vec<u8> {
+        // Encode the secret vector followed by the public vector.
+        let key = &self.0;
         let mut dk = vec![0; 2 * KEY_POLY * K];
-        for (poly, packed) in self
+        for (poly, packed) in key
             .s
             .iter()
-            .chain(&self.t)
+            .chain(&key.t)
             .zip(dk.as_chunks_mut::<KEY_POLY>().0)
         {
             encode::pack(poly, KEY_BITS, packed);
         }
-        dk.extend_from_slice(&self.rho);
-        dk.extend_from_slice(&self.h);
-        dk.extend_from_slice(&self.z);
+
+        // Append the remaining public key bytes, its hash and the rejection seed.
+        dk.extend_from_slice(&key.rho);
+        dk.extend_from_slice(&key.h);
+        dk.extend_from_slice(&key.z);
         dk
     }
 
@@ -433,9 +454,12 @@ impl<const K: usize> DecapsulationKey<K> {
     /// Panics if `dk` does not hold exactly the bytes of a decapsulation key, or if one of its
     /// coefficients is not below `q`.
     pub fn decode<S: Simd>(simd: S, dk: &[u8]) -> Self {
+        // Separate the packed polynomials from the fixed-size suffix.
         assert_eq!(dk.len(), 2 * KEY_POLY * K + 3 * SEED);
         let (packed, seeds) = dk.split_at(2 * KEY_POLY * K);
-        let mut key = Self::zero();
+
+        // Restore the secrets and public values in their final allocation.
+        let mut key = Expanded::zero();
         key.rho.copy_from_slice(&seeds[..SEED]);
         key.h.copy_from_slice(&seeds[SEED..2 * SEED]);
         key.z.copy_from_slice(&seeds[2 * SEED..]);
@@ -448,9 +472,11 @@ impl<const K: usize> DecapsulationKey<K> {
             encode::unpack(packed, KEY_BITS, poly);
         }
         assert!(encode::is_canonical(&key.s) && encode::is_canonical(&key.t));
+
+        // Reconstruct the two derived parts of the expansion.
         ntt::twist(simd, &key.s, &mut key.s_twisted);
         stream::run(simd, matrix(&key.rho, &mut key.a));
-        key
+        Self(key)
     }
 }
 

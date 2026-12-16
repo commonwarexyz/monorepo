@@ -852,7 +852,7 @@ pub(crate) mod test {
 
             // The reopened journal has a fresh page cache, so replay's first item requires a read.
             // Failing that read fails every task replaying the log.
-            context.storage_fault_config().write().read_rate = Some(probability!(1.0));
+            context.storage().set_read_rate(Some(probability!(1.0)));
             let result = index
                 .build_index(
                     context.child("build"),
@@ -867,7 +867,7 @@ pub(crate) mod test {
             // Every task was joined before the error surfaced: nothing else may retain the log.
             assert_eq!(Arc::strong_count(&log), 1);
 
-            context.storage_fault_config().write().read_rate = None;
+            context.storage().set_read_rate(None);
         });
     }
 
