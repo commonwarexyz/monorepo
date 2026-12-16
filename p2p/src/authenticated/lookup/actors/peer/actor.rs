@@ -677,8 +677,9 @@ mod tests {
             cfg.ping_frequency = period;
             cfg.send_batch_size = batch_size.try_into().unwrap();
             let sent = cfg.sent_messages.clone();
+            let peer_context = context.child("peer");
             let (peer_actor, peer_mailbox, relay) =
-                Actor::<deterministic::Context, PublicKey>::new(context.child("actor"), cfg);
+                Actor::<deterministic::Context, PublicKey>::new(peer_context.child("actor"), cfg);
             let mut channels = create_channels(context.child("channels"));
             let (_sender, mut app_rx) = channels.register(
                 0,
@@ -688,7 +689,7 @@ mod tests {
 
             let (sender, mut batches, release) = GatedSender::new();
             let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
-            let peer_handle = context.child("peer").spawn({
+            let peer_handle = peer_context.spawn({
                 let peer = peer.clone();
                 move |_| peer_actor.run(peer, (sender, ChannelReceiver(inbound_rx)), channels)
             });
