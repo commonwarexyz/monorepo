@@ -323,25 +323,22 @@ impl<E: Clock + Supervisor, N: Array> Inbox<E, N> {
     }
 }
 
-/// Waits for `context` to stop or for either handler to finish, aborting any remaining handler
-/// on exit.
+/// Waits for `context` to stop or for either handler to finish.
 ///
 /// Returns `Ok(Ok(()))` if `context` stops first, otherwise the result of the first handler to
 /// finish.
 pub(crate) async fn wait<E: Send + 'static>(
     context: &impl Spawner,
-    send: Handle<Result<(), E>>,
-    receive: Handle<Result<(), E>>,
+    mut send: Handle<Result<(), E>>,
+    mut receive: Handle<Result<(), E>>,
 ) -> Result<Result<(), E>, RuntimeError> {
-    let send = send.abort_on_drop();
-    let receive = receive.abort_on_drop();
     let mut shutdown = context.stopped();
     select! {
         _ = &mut shutdown => {
             debug!("context shutdown, stopping peer");
             Ok(Ok(()))
         },
-        send_result = send.join() => send_result,
-        receive_result = receive.join() => receive_result,
+        send_result = &mut send => send_result,
+        receive_result = &mut receive => receive_result,
     }
 }
