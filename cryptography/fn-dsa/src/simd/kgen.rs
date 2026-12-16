@@ -8,7 +8,7 @@ use super::{
     fxp::{vect_fft, vect_ifft, vect_mul_fft, vect_mul_realconst, vect_mul_selfadj_fft},
     mp31::{mp_add_vec, mp_div_vec, mp_intt, mp_mmul_vec, mp_ntt, mp_rev_powers, mp_sub_vec},
     mq::mqpoly_small_is_invertible,
-    zint31::{dispatch_poly_sub_scaled, zint_mod_small_signed_many, zint_rebuild_crt},
+    zint31::{zint_mod_small_signed_many, zint_poly_sub_scaled, zint_rebuild_crt},
 };
 use crate::fn_dsa::{
     PRNG, codec, hashed_vrfykey_from_vrfykey,
@@ -261,8 +261,8 @@ fn mp_root(logn: u32, mut g: u32, p: u32, p0i: u32) -> u32 {
 }
 
 /// Builds the forward transform roots in bit-reversed order.
-fn dispatch_mkgm(logn: u32, g: u32, p: u32, p0i: u32, gm: &mut [u32]) {
-    dispatch(RevPowersOp {
+fn mkgm<S: Simd>(simd: S, logn: u32, g: u32, p: u32, p0i: u32, gm: &mut [u32]) {
+    simd.execute(RevPowersOp {
         logn,
         w: mp_root(logn, g, p, p0i),
         x0: mp_R(p),
@@ -273,8 +273,8 @@ fn dispatch_mkgm(logn: u32, g: u32, p: u32, p0i: u32, gm: &mut [u32]) {
 }
 
 /// Builds the inverse transform roots in bit-reversed order.
-fn dispatch_mkigm(logn: u32, ig: u32, p: u32, p0i: u32, igm: &mut [u32]) {
-    dispatch(RevPowersOp {
+fn mkigm<S: Simd>(simd: S, logn: u32, ig: u32, p: u32, p0i: u32, igm: &mut [u32]) {
+    simd.execute(RevPowersOp {
         logn,
         w: mp_root(logn, ig, p, p0i),
         x0: mp_hR(p),
@@ -285,9 +285,19 @@ fn dispatch_mkigm(logn: u32, ig: u32, p: u32, p0i: u32, igm: &mut [u32]) {
 }
 
 /// Builds both root tables for the same prime and degree.
-fn dispatch_mkgmigm(logn: u32, g: u32, ig: u32, p: u32, p0i: u32, gm: &mut [u32], igm: &mut [u32]) {
-    dispatch_mkgm(logn, g, p, p0i, gm);
-    dispatch_mkigm(logn, ig, p, p0i, igm);
+#[allow(clippy::too_many_arguments)]
+fn mkgmigm<S: Simd>(
+    simd: S,
+    logn: u32,
+    g: u32,
+    ig: u32,
+    p: u32,
+    p0i: u32,
+    gm: &mut [u32],
+    igm: &mut [u32],
+) {
+    mkgm(simd, logn, g, p, p0i, gm);
+    mkigm(simd, logn, ig, p, p0i, igm);
 }
 
 struct FxpFftOp<'a> {
@@ -358,9 +368,9 @@ impl<S: Simd> Operation<S> for FxpOrthoFinishOp<'_> {
 }
 
 #[inline(always)]
-fn dispatch_mp_ntt(logn: u32, a: &mut [u32], gm: &[u32], p: u32, p0i: u32) {
+fn run_mp_ntt<S: Simd>(simd: S, logn: u32, a: &mut [u32], gm: &[u32], p: u32, p0i: u32) {
     if logn >= 6 {
-        dispatch(MpNttOp {
+        simd.execute(MpNttOp {
             logn,
             a,
             gm,
@@ -373,9 +383,9 @@ fn dispatch_mp_ntt(logn: u32, a: &mut [u32], gm: &[u32], p: u32, p0i: u32) {
 }
 
 #[inline(always)]
-fn dispatch_mp_intt(logn: u32, a: &mut [u32], igm: &[u32], p: u32, p0i: u32) {
+fn run_mp_intt<S: Simd>(simd: S, logn: u32, a: &mut [u32], igm: &[u32], p: u32, p0i: u32) {
     if logn >= 6 {
-        dispatch(MpInttOp {
+        simd.execute(MpInttOp {
             logn,
             a,
             igm,
@@ -388,18 +398,47 @@ fn dispatch_mp_intt(logn: u32, a: &mut [u32], igm: &[u32], p: u32, p0i: u32) {
 }
 
 #[inline(always)]
-fn dispatch_fxp_fft(logn: u32, f: &mut [u64]) {
-    dispatch(FxpFftOp { logn, f });
+fn fxp_fft<S: Simd>(simd: S, logn: u32, f: &mut [u64]) {
+    simd.execute(FxpFftOp { logn, f });
 }
 
 #[inline(always)]
-fn dispatch_fxp_ifft(logn: u32, f: &mut [u64]) {
-    dispatch(FxpIfftOp { logn, f });
+fn fxp_ifft<S: Simd>(simd: S, logn: u32, f: &mut [u64]) {
+    simd.execute(FxpIfftOp { logn, f });
 }
 
 #[inline(always)]
-fn dispatch_fxp_fft_mul_ifft(logn: u32, a: &mut [u64], b: &[u64]) {
-    dispatch(FxpFftMulIfftOp { logn, a, b });
+fn fxp_fft_mul_ifft<S: Simd>(simd: S, logn: u32, a: &mut [u64], b: &[u64]) {
+    simd.execute(FxpFftMulIfftOp { logn, a, b });
+}
+
+struct KeygenOp<'a> {
+    logn: u32,
+    seed: &'a [u8; 32],
+    sign_key: &'a mut [u8],
+    vrfy_key: &'a mut [u8],
+    tmp_i8: &'a mut [i8],
+    tmp_u16: &'a mut [u16],
+    tmp_u32: &'a mut [u32],
+    tmp_fxr: &'a mut [u64],
+}
+
+impl<S: Simd> Operation<S> for KeygenOp<'_> {
+    type Output = ();
+
+    fn portable(self, simd: S) {
+        keygen_inner(
+            simd,
+            self.logn,
+            self.seed,
+            self.sign_key,
+            self.vrfy_key,
+            self.tmp_i8,
+            self.tmp_u16,
+            self.tmp_u32,
+            self.tmp_fxr,
+        );
+    }
 }
 
 macro_rules! kgen_impl {
@@ -432,16 +471,16 @@ macro_rules! kgen_impl {
                 vrfy_key: &mut [u8],
             ) {
                 assert!(logn == $logn);
-                keygen_inner(
+                dispatch(KeygenOp {
                     logn,
                     seed,
                     sign_key,
                     vrfy_key,
-                    &mut self.tmp_i8,
-                    &mut self.tmp_u16,
-                    &mut self.tmp_u32,
-                    &mut self.tmp_fxr,
-                );
+                    tmp_i8: &mut self.tmp_i8,
+                    tmp_u16: &mut self.tmp_u16,
+                    tmp_u32: &mut self.tmp_u32,
+                    tmp_fxr: &mut self.tmp_fxr,
+                });
             }
         }
     };
@@ -665,15 +704,15 @@ fn poly_big_to_fixed_u64(logn: u32, f: &[u32], flen: usize, sc: u32, d: &mut [u6
     }
 }
 
-fn check_ortho_norm(logn: u32, f: &[i8], g: &[i8], tmp: &mut [u64]) -> bool {
+fn check_ortho_norm<S: Simd>(simd: S, logn: u32, f: &[i8], g: &[i8], tmp: &mut [u64]) -> bool {
     let n = 1usize << logn;
     let (fx, tmp) = tmp.split_at_mut(n);
     let (gx, rt3) = tmp.split_at_mut(n);
     vect_to_fxr_u64(logn, fx, f);
     vect_to_fxr_u64(logn, gx, g);
-    dispatch_fxp_fft(logn, fx);
-    dispatch_fxp_fft(logn, gx);
-    dispatch(InvNormOp {
+    fxp_fft(simd, logn, fx);
+    fxp_fft(simd, logn, gx);
+    simd.execute(InvNormOp {
         logn,
         d: rt3,
         a: fx,
@@ -682,7 +721,7 @@ fn check_ortho_norm(logn: u32, f: &[i8], g: &[i8], tmp: &mut [u64]) -> bool {
     });
     vect_adj_fft_u64(logn, fx);
     vect_adj_fft_u64(logn, gx);
-    dispatch(FxpOrthoFinishOp { logn, fx, gx, rt3 });
+    simd.execute(FxpOrthoFinishOp { logn, fx, gx, rt3 });
     let mut sn = FXR::ZERO;
     for i in 0..n {
         sn += FXR(fx[i]).sqr() + FXR(gx[i]).sqr();
@@ -691,7 +730,8 @@ fn check_ortho_norm(logn: u32, f: &[i8], g: &[i8], tmp: &mut [u64]) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn poly_sub_scaled_ntt(
+fn poly_sub_scaled_ntt<S: Simd>(
+    simd: S,
     logn: u32,
     big_f: &mut [u32],
     flen_out: usize,
@@ -712,15 +752,15 @@ fn poly_sub_scaled_ntt(
         let p = prime.p;
         let p0i = prime.p0i;
         let r2 = prime.R2;
-        dispatch_mkgmigm(logn, prime.g, prime.ig, p, p0i, gm, igm);
+        mkgmigm(simd, logn, prime.g, prime.ig, p, p0i, gm, igm);
         for j in 0..n {
             t1[j] = mp_set(k[j] as i32, p);
         }
-        dispatch_mp_ntt(logn, t1, gm, p, p0i);
+        run_mp_ntt(simd, logn, t1, gm, p, p0i);
         let fs = &f[(i << logn)..];
         let ff = &mut fk[(i << logn)..];
         if logn >= 5 {
-            dispatch(MpPointwiseMulOp {
+            simd.execute(MpPointwiseMulOp {
                 n,
                 t1,
                 fs,
@@ -734,10 +774,10 @@ fn poly_sub_scaled_ntt(
                 ff[j] = mp_mmul(mp_mmul(t1[j], fs[j], p, p0i), r2, p, p0i);
             }
         }
-        dispatch_mp_intt(logn, ff, igm, p, p0i);
+        run_mp_intt(simd, logn, ff, igm, p, p0i);
     }
 
-    zint_rebuild_crt(fk, tlen, n, 1, true, t1);
+    zint_rebuild_crt(simd, fk, tlen, n, 1, true, t1);
 
     let (sch, scl) = divrem31(sc);
     for i in 0..n {
@@ -745,7 +785,9 @@ fn poly_sub_scaled_ntt(
     }
 }
 
-fn poly_sub_kf_scaled_depth1(
+#[allow(clippy::too_many_arguments)]
+fn poly_sub_kf_scaled_depth1<S: Simd>(
+    simd: S,
     logn_top: u32,
     big_f: &mut [u32],
     fg_len: usize,
@@ -794,7 +836,7 @@ fn poly_sub_kf_scaled_depth1(
         let p0i = prime.p0i;
         let r2 = prime.R2;
         let r3 = mp_mmul(r2, r2, p, p0i);
-        dispatch_mkgm(logn, prime.g, p, p0i, gm);
+        mkgm(simd, logn, prime.g, p, p0i, gm);
 
         let mut scv = mp_mmul(1u32 << (sc & 31), r2, p, p0i);
         for _ in 0..(sc >> 5) {
@@ -804,17 +846,17 @@ fn poly_sub_kf_scaled_depth1(
             let x = mp_set(*dst as i32, p);
             *dst = mp_mmul(scv, x, p, p0i);
         }
-        dispatch_mp_ntt(logn, k, gm, p, p0i);
+        run_mp_ntt(simd, logn, k, gm, p, p0i);
 
         let fu = &mut big_f[(i << logn)..];
-        dispatch_mp_ntt(logn, fu, gm, p, p0i);
+        run_mp_ntt(simd, logn, fu, gm, p, p0i);
 
         for j in 0..n {
             t1[j] = mp_set(f[j << 1] as i32, p);
             t2[j] = mp_set(f[(j << 1) + 1] as i32, p);
         }
-        dispatch_mp_ntt(logn, t1, gm, p, p0i);
-        dispatch_mp_ntt(logn, t2, gm, p, p0i);
+        run_mp_ntt(simd, logn, t1, gm, p, p0i);
+        run_mp_ntt(simd, logn, t2, gm, p, p0i);
         for j in 0..hn {
             let xe0 = t1[j << 1];
             let xe1 = t1[(j << 1) + 1];
@@ -834,11 +876,11 @@ fn poly_sub_kf_scaled_depth1(
             fu[(j << 1) + 1] = mp_sub(fu[(j << 1) + 1], xkf1, p);
         }
 
-        dispatch_mkigm(logn, prime.ig, p, p0i, t1);
-        dispatch_mp_intt(logn, fu, t1, p, p0i);
+        mkigm(simd, logn, prime.ig, p, p0i, t1);
+        run_mp_intt(simd, logn, fu, t1, p, p0i);
 
         if (i + 1) < fg_len {
-            dispatch_mp_intt(logn, k, t1, p, p0i);
+            run_mp_intt(simd, logn, k, t1, p, p0i);
             scv = 1u32 << (sc.wrapping_neg() & 31);
             for _ in 0..(sc >> 5) {
                 scv = mp_mmul(scv, 1, p, p0i);
@@ -874,7 +916,7 @@ fn poly_sub_kf_scaled_depth1(
     }
 }
 
-fn make_fg_depth0(logn: u32, f: &[i8], g: &[i8], tmp: &mut [u32]) {
+fn make_fg_depth0<S: Simd>(simd: S, logn: u32, f: &[i8], g: &[i8], tmp: &mut [u32]) {
     let n = 1usize << logn;
     let p = P0.p;
     let p0i = P0.p0i;
@@ -883,12 +925,12 @@ fn make_fg_depth0(logn: u32, f: &[i8], g: &[i8], tmp: &mut [u32]) {
     let (gm, _) = tmp.split_at_mut(n);
     poly_mp_set_small(logn, f, p, ft);
     poly_mp_set_small(logn, g, p, gt);
-    dispatch_mkgm(logn, P0.g, p, p0i, gm);
-    dispatch_mp_ntt(logn, ft, gm, p, p0i);
-    dispatch_mp_ntt(logn, gt, gm, p, p0i);
+    mkgm(simd, logn, P0.g, p, p0i, gm);
+    run_mp_ntt(simd, logn, ft, gm, p, p0i);
+    run_mp_ntt(simd, logn, gt, gm, p, p0i);
 }
 
-fn make_fg_step(logn_top: u32, depth: u32, work: &mut [u32]) {
+fn make_fg_step<S: Simd>(simd: S, logn_top: u32, depth: u32, work: &mut [u32]) {
     let logn = logn_top - depth;
     let n = 1usize << logn;
     let hn = n >> 1;
@@ -926,15 +968,15 @@ fn make_fg_step(logn_top: u32, depth: u32, work: &mut [u32]) {
                     p0i,
                 );
             }
-            dispatch_mkigm(logn, prime.ig, p, p0i, igm);
-            dispatch_mp_intt(logn, &mut fs[ks..], igm, p, p0i);
-            dispatch_mp_intt(logn, &mut gs[ks..], igm, p, p0i);
+            mkigm(simd, logn, prime.ig, p, p0i, igm);
+            run_mp_intt(simd, logn, &mut fs[ks..], igm, p, p0i);
+            run_mp_intt(simd, logn, &mut gs[ks..], igm, p, p0i);
         }
     }
 
     // Reconstruct coefficients only when the next level needs additional primes.
     if tlen > slen {
-        zint_rebuild_crt(fgs, slen, n, 2, true, data);
+        zint_rebuild_crt(simd, fgs, slen, n, 2, true, data);
 
         let (fs, gs) = fgs.split_at_mut(n * slen);
         let (gm, data) = data.split_at_mut(n);
@@ -944,17 +986,17 @@ fn make_fg_step(logn_top: u32, depth: u32, work: &mut [u32]) {
             let p0i = prime.p0i;
             let r2 = prime.R2;
             let rx = mp_Rx31(slen as u32, p, p0i, r2);
-            dispatch_mkgm(logn, prime.g, p, p0i, gm);
+            mkgm(simd, logn, prime.g, p, p0i, gm);
             let kd = i * hn;
 
-            zint_mod_small_signed_many(fs, slen, n, p, p0i, r2, rx, t2);
-            dispatch_mp_ntt(logn, t2, gm, p, p0i);
+            zint_mod_small_signed_many(simd, fs, slen, n, p, p0i, r2, rx, t2);
+            run_mp_ntt(simd, logn, t2, gm, p, p0i);
             for j in 0..hn {
                 fd[kd + j] = mp_mmul(mp_mmul(t2[2 * j], t2[2 * j + 1], p, p0i), r2, p, p0i);
             }
 
-            zint_mod_small_signed_many(gs, slen, n, p, p0i, r2, rx, t2);
-            dispatch_mp_ntt(logn, t2, gm, p, p0i);
+            zint_mod_small_signed_many(simd, gs, slen, n, p, p0i, r2, rx, t2);
+            run_mp_ntt(simd, logn, t2, gm, p, p0i);
             for j in 0..hn {
                 gd[kd + j] = mp_mmul(mp_mmul(t2[2 * j], t2[2 * j + 1], p, p0i), r2, p, p0i);
             }
@@ -962,17 +1004,24 @@ fn make_fg_step(logn_top: u32, depth: u32, work: &mut [u32]) {
     }
 }
 
-fn make_fg_intermediate(logn_top: u32, f: &[i8], g: &[i8], depth: u32, work: &mut [u32]) {
-    make_fg_depth0(logn_top, f, g, work);
+fn make_fg_intermediate<S: Simd>(
+    simd: S,
+    logn_top: u32,
+    f: &[i8],
+    g: &[i8],
+    depth: u32,
+    work: &mut [u32],
+) {
+    make_fg_depth0(simd, logn_top, f, g, work);
     for d in 0..depth {
-        make_fg_step(logn_top, d, work);
+        make_fg_step(simd, logn_top, d, work);
     }
 }
 
-fn make_fg_deepest(logn: u32, f: &[i8], g: &[i8], mut work: &mut [u32]) {
-    make_fg_depth0(logn, f, g, work);
+fn make_fg_deepest<S: Simd>(simd: S, logn: u32, f: &[i8], g: &[i8], mut work: &mut [u32]) {
+    make_fg_depth0(simd, logn, f, g, work);
     for d in 0..logn {
-        make_fg_step(logn, d, work);
+        make_fg_step(simd, logn, d, work);
         let d2 = d + 1;
         if d2 < logn && d2 >= MIN_SAVE_FG[logn as usize] {
             let slen = MOD_SMALL_BL[d2 as usize];
@@ -984,16 +1033,16 @@ fn make_fg_deepest(logn: u32, f: &[i8], g: &[i8], mut work: &mut [u32]) {
     }
 }
 
-fn solve_ntru_deepest(logn: u32, f: &[i8], g: &[i8], tmp: &mut [u32]) -> bool {
+fn solve_ntru_deepest<S: Simd>(simd: S, logn: u32, f: &[i8], g: &[i8], tmp: &mut [u32]) -> bool {
     let slen = MOD_SMALL_BL[logn as usize];
-    make_fg_deepest(logn, f, g, tmp);
+    make_fg_deepest(simd, logn, f, g, tmp);
 
     tmp.copy_within(0..(2 * slen), 2 * slen);
     let (fp_out, tmp) = tmp.split_at_mut(slen);
     let (gp_out, tmp) = tmp.split_at_mut(slen);
     let (fgp, t1) = tmp.split_at_mut(2 * slen);
 
-    zint_rebuild_crt(fgp, slen, 1, 2, false, t1);
+    zint_rebuild_crt(simd, fgp, slen, 1, 2, false, t1);
     let (fp, gp) = fgp.split_at_mut(slen);
 
     // A Bezout relation for the two resultants gives a solution after scaling by q.
@@ -1006,7 +1055,8 @@ fn solve_ntru_deepest(logn: u32, f: &[i8], g: &[i8], tmp: &mut [u32]) -> bool {
     true
 }
 
-fn solve_ntru_intermediate(
+fn solve_ntru_intermediate<S: Simd>(
+    simd: S,
     logn_top: u32,
     f: &[i8],
     g: &[i8],
@@ -1025,7 +1075,7 @@ fn solve_ntru_intermediate(
     // Reload this level if the descent saved it. Recompute shallower levels from the original key.
     let min_sav = MIN_SAVE_FG[logn_top as usize];
     if depth < min_sav {
-        make_fg_intermediate(logn_top, f, g, depth, &mut tmp_u32[(tlen * hn)..]);
+        make_fg_intermediate(simd, logn_top, f, g, depth, &mut tmp_u32[(tlen * hn)..]);
     } else {
         let mut sav_off = tmp_u32.len();
         for d in min_sav..=depth {
@@ -1048,7 +1098,7 @@ fn solve_ntru_intermediate(
             let r2 = prime.R2;
             let rx = mp_Rx31(tlen as u32, p, p0i, r2);
             let kt = i * n + hn;
-            zint_mod_small_signed_many(big_fd, tlen, hn, p, p0i, r2, rx, &mut big_ft[kt..]);
+            zint_mod_small_signed_many(simd, big_fd, tlen, hn, p, p0i, r2, rx, &mut big_ft[kt..]);
         }
     }
 
@@ -1067,19 +1117,19 @@ fn solve_ntru_intermediate(
                 let (igm, work) = work.split_at_mut(n);
                 let (gx, _) = work.split_at_mut(n);
 
-                dispatch_mkgmigm(logn, prime.g, prime.ig, p, p0i, gm, igm);
+                mkgmigm(simd, logn, prime.g, prime.ig, p, p0i, gm, igm);
                 if i < slen {
                     gx.copy_from_slice(&gt[(i * n)..((i + 1) * n)]);
-                    dispatch_mp_intt(logn, &mut ft[(i * n)..((i + 1) * n)], igm, p, p0i);
-                    dispatch_mp_intt(logn, &mut gt[(i * n)..((i + 1) * n)], igm, p, p0i);
+                    run_mp_intt(simd, logn, &mut ft[(i * n)..((i + 1) * n)], igm, p, p0i);
+                    run_mp_intt(simd, logn, &mut gt[(i * n)..((i + 1) * n)], igm, p, p0i);
                 } else {
                     let rx = mp_Rx31(slen as u32, p, p0i, r2);
-                    zint_mod_small_signed_many(gt, slen, n, p, p0i, r2, rx, gx);
-                    dispatch_mp_ntt(logn, gx, gm, p, p0i);
+                    zint_mod_small_signed_many(simd, gt, slen, n, p, p0i, r2, rx, gx);
+                    run_mp_ntt(simd, logn, gx, gm, p, p0i);
                 }
 
                 let kt = i * n + hn;
-                dispatch_mp_ntt(logn - 1, &mut big_ft[kt..(kt + hn)], gm, p, p0i);
+                run_mp_ntt(simd, logn - 1, &mut big_ft[kt..(kt + hn)], gm, p, p0i);
 
                 let kt = i * n;
                 for j in 0..hn {
@@ -1089,16 +1139,16 @@ fn solve_ntru_intermediate(
                     big_ft[kt + 2 * j] = mp_mmul(gb, mfp, p, p0i);
                     big_ft[kt + 2 * j + 1] = mp_mmul(ga, mfp, p, p0i);
                 }
-                dispatch_mp_intt(logn, &mut big_ft[kt..(kt + n)], igm, p, p0i);
+                run_mp_intt(simd, logn, &mut big_ft[kt..(kt + n)], igm, p, p0i);
             }
 
             if (i + 1) == slen {
-                zint_rebuild_crt(fgt, slen, n, 2, true, work);
+                zint_rebuild_crt(simd, fgt, slen, n, 2, true, work);
             }
         }
 
         debug_assert!(slen < llen);
-        zint_rebuild_crt(big_ft, llen, n, 1, true, work);
+        zint_rebuild_crt(simd, big_ft, llen, n, 1, true, work);
     }
 
     // Use the high words of f to approximate its inverse at the precision needed for reduction.
@@ -1122,8 +1172,8 @@ fn solve_ntru_intermediate(
         let scdiff = scale_x - scale_t;
 
         poly_big_to_fixed_u64(logn, &ft[(n * blen)..], rlen, scdiff, rt3);
-        dispatch_fxp_fft(logn, rt3);
-        dispatch(InvMul2eOp {
+        fxp_fft(simd, logn, rt3);
+        simd.execute(InvMul2eOp {
             logn,
             a: rt3,
             e: scale_t,
@@ -1146,9 +1196,19 @@ fn solve_ntru_intermediate(
                 let p0i = prime.p0i;
                 let r2 = prime.R2;
                 let rx = mp_Rx31(slen as u32, p, p0i, r2);
-                dispatch_mkgm(logn, prime.g, p, p0i, gm);
-                zint_mod_small_signed_many(ft, slen, n, p, p0i, r2, rx, &mut tn[(i << logn)..]);
-                dispatch_mp_ntt(logn, &mut tn[(i << logn)..], gm, p, p0i);
+                mkgm(simd, logn, prime.g, p, p0i, gm);
+                zint_mod_small_signed_many(
+                    simd,
+                    ft,
+                    slen,
+                    n,
+                    p,
+                    p0i,
+                    r2,
+                    rx,
+                    &mut tn[(i << logn)..],
+                );
+                run_mp_ntt(simd, logn, &mut tn[(i << logn)..], gm, p, p0i);
             }
             ft.copy_from_slice(&tn[..(slen_adj * n)]);
         }
@@ -1167,7 +1227,7 @@ fn solve_ntru_intermediate(
                 rt1,
             );
 
-            dispatch_fxp_fft_mul_ifft(logn, rt1, rt3);
+            fxp_fft_mul_ifft(simd, logn, rt1, rt3);
 
             for i in 0..n {
                 k[i] = FXR(rt1[i]).round() as u32;
@@ -1175,11 +1235,11 @@ fn solve_ntru_intermediate(
 
             let scale_k = scale_big_fg - scale_fg;
             if depth == 1 {
-                poly_sub_kf_scaled_depth1(logn_top, big_ft, fg_len, k, scale_k, f, t2);
+                poly_sub_kf_scaled_depth1(simd, logn_top, big_ft, fg_len, k, scale_k, f, t2);
             } else if use_sub_ntt {
-                poly_sub_scaled_ntt(logn, big_ft, fg_len, ft, slen, k, scale_k, t2);
+                poly_sub_scaled_ntt(simd, logn, big_ft, fg_len, ft, slen, k, scale_k, t2);
             } else {
-                dispatch_poly_sub_scaled(logn, big_ft, fg_len, ft, slen, k, scale_k);
+                zint_poly_sub_scaled(simd, logn, big_ft, fg_len, ft, slen, k, scale_k);
             }
 
             if scale_big_fg <= scale_fg {
@@ -1208,7 +1268,8 @@ fn solve_ntru_intermediate(
     true
 }
 
-fn solve_ntru_depth0(
+fn solve_ntru_depth0<S: Simd>(
+    simd: S,
     logn: u32,
     f: &[i8],
     g: &[i8],
@@ -1230,13 +1291,13 @@ fn solve_ntru_depth0(
     let (t5, _) = work.split_at_mut(n);
 
     // Lift the half-degree solution with the values of g at opposite roots.
-    dispatch_mkgm(logn, P0.g, p, p0i, t4);
+    mkgm(simd, logn, P0.g, p, p0i, t4);
     poly_mp_set(logn - 1, t1, p);
-    dispatch_mp_ntt(logn - 1, t1, t4, p, p0i);
+    run_mp_ntt(simd, logn - 1, t1, t4, p, p0i);
     t3[..hn].copy_from_slice(&t1[..hn]);
 
     poly_mp_set_small(logn, g, p, t2);
-    dispatch_mp_ntt(logn, t2, t4, p, p0i);
+    run_mp_ntt(simd, logn, t2, t4, p, p0i);
     for i in 0..hn {
         let ga = t2[i << 1];
         let gb = t2[(i << 1) + 1];
@@ -1247,14 +1308,14 @@ fn solve_ntru_depth0(
 
     // Every transformed coefficient of f must be invertible to recover G at this prime.
     poly_mp_set_small(logn, f, p, t3);
-    dispatch_mp_ntt(logn, t3, t4, p, p0i);
+    run_mp_ntt(simd, logn, t3, t4, p, p0i);
     for &v in &t3[..n] {
         if v == 0 {
             return false;
         }
     }
 
-    dispatch(SolveGOp {
+    simd.execute(SolveGOp {
         n,
         g: t2,
         big_f: t1,
@@ -1296,9 +1357,9 @@ fn solve_ntru_depth0(
         t3[n - 1 - i] = kd;
     }
 
-    dispatch_mkigm(logn, PRIMES[0].ig, p, p0i, t4);
-    dispatch_mp_intt(logn, t2, t4, p, p0i);
-    dispatch_mp_intt(logn, t3, t4, p, p0i);
+    mkigm(simd, logn, PRIMES[0].ig, p, p0i, t4);
+    run_mp_intt(simd, logn, t2, t4, p, p0i);
+    run_mp_intt(simd, logn, t3, t4, p, p0i);
     for i in 0..n {
         t2[i] = mp_norm(t2[i], p) as u32;
         t3[i] = mp_norm(t3[i], p) as u32;
@@ -1311,32 +1372,32 @@ fn solve_ntru_depth0(
         let x = ((t3[i] as i32) as i64) << SCALE;
         tmp_fxr[i] = x as u64;
     }
-    dispatch_fxp_fft(logn, tmp_fxr);
+    fxp_fft(simd, logn, tmp_fxr);
     let (rt5, rt3) = tmp_fxr.split_at_mut(hn);
     for i in 0..n {
         let x = ((t2[i] as i32) as i64) << SCALE;
         rt3[i] = x as u64;
     }
-    dispatch_fxp_fft(logn, rt3);
-    dispatch(DivSelfadjOp {
+    fxp_fft(simd, logn, rt3);
+    simd.execute(DivSelfadjOp {
         logn,
         a: rt3,
         b: rt5,
     });
-    dispatch_fxp_ifft(logn, rt3);
+    fxp_ifft(simd, logn, rt3);
     for i in 0..n {
         t2[i] = mp_set(FXR(rt3[i]).round(), p);
     }
 
     // Apply the rounded quotient in the transform domain and solve again for G.
-    dispatch_mkgm(logn, PRIMES[0].g, p, p0i, t5);
+    mkgm(simd, logn, PRIMES[0].g, p, p0i, t5);
     poly_mp_set_small(logn, f, p, t3);
     poly_mp_set_small(logn, g, p, t4);
-    dispatch_mp_ntt(logn, t2, t5, p, p0i);
-    dispatch_mp_ntt(logn, t3, t5, p, p0i);
-    dispatch_mp_ntt(logn, t4, t5, p, p0i);
+    run_mp_ntt(simd, logn, t2, t5, p, p0i);
+    run_mp_ntt(simd, logn, t3, t5, p, p0i);
+    run_mp_ntt(simd, logn, t4, t5, p, p0i);
 
-    dispatch(Depth0ReduceOp {
+    simd.execute(Depth0ReduceOp {
         n,
         t1,
         t2,
@@ -1345,7 +1406,7 @@ fn solve_ntru_depth0(
         p0i,
         r2,
     });
-    dispatch(SolveGOp {
+    simd.execute(SolveGOp {
         n,
         g: t4,
         big_f: t1,
@@ -1356,16 +1417,18 @@ fn solve_ntru_depth0(
         r2,
     });
 
-    dispatch_mkigm(logn, PRIMES[0].ig, p, p0i, t3);
-    dispatch_mp_intt(logn, t1, t3, p, p0i);
-    dispatch_mp_intt(logn, t2, t3, p, p0i);
+    mkigm(simd, logn, PRIMES[0].ig, p, p0i, t3);
+    run_mp_intt(simd, logn, t1, t3, p, p0i);
+    run_mp_intt(simd, logn, t2, t3, p, p0i);
     poly_mp_norm(logn, t1, p);
     poly_mp_norm(logn, t2, p);
 
     true
 }
 
-fn solve_ntru(
+#[allow(clippy::too_many_arguments)]
+fn solve_ntru<S: Simd>(
+    simd: S,
     logn: u32,
     f: &[i8],
     g: &[i8],
@@ -1380,15 +1443,15 @@ fn solve_ntru(
     assert!(big_f.len() == n && big_g.len() == n);
 
     // Solve at degree one, then lift the solution back to the full degree.
-    if !solve_ntru_deepest(logn, f, g, tmp_u32) {
+    if !solve_ntru_deepest(simd, logn, f, g, tmp_u32) {
         return false;
     }
     for depth in (1..logn).rev() {
-        if !solve_ntru_intermediate(logn, f, g, depth, tmp_u32, tmp_fxr) {
+        if !solve_ntru_intermediate(simd, logn, f, g, depth, tmp_u32, tmp_fxr) {
             return false;
         }
     }
-    if !solve_ntru_depth0(logn, f, g, tmp_u32, tmp_fxr) {
+    if !solve_ntru_depth0(simd, logn, f, g, tmp_u32, tmp_fxr) {
         return false;
     }
 
@@ -1408,7 +1471,8 @@ fn solve_ntru(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn keygen_inner(
+fn keygen_inner<S: Simd>(
+    simd: S,
     logn: u32,
     seed: &[u8; 32],
     sign_key: &mut [u8],
@@ -1433,7 +1497,7 @@ fn keygen_inner(
     let mut rng = <shake::SHAKE256_PRNG as PRNG>::new(seed);
     loop {
         gauss::sample_f(logn, &mut rng, f);
-        if !dispatch(MqInvertibleOp { logn, f, tmp: t16 }) {
+        if !simd.execute(MqInvertibleOp { logn, f, tmp: t16 }) {
             continue;
         }
         gauss::sample_f(logn, &mut rng, g);
@@ -1446,10 +1510,10 @@ fn keygen_inner(
         if sn >= 16823 {
             continue;
         }
-        if !check_ortho_norm(logn, f, g, tmp_fxr) {
+        if !check_ortho_norm(simd, logn, f, g, tmp_fxr) {
             continue;
         }
-        if solve_ntru(logn, f, g, big_f, big_g, tmp_u32, tmp_fxr) {
+        if solve_ntru(simd, logn, f, g, big_f, big_g, tmp_u32, tmp_fxr) {
             break;
         }
     }

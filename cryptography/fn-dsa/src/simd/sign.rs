@@ -577,8 +577,77 @@ impl<S: Simd, P: PRNG> Operation<S> for SampleOp<'_, P> {
     }
 }
 
+struct ExpandKeyOp<'a> {
+    logn: u32,
+    f: &'a [i8],
+    g: &'a [i8],
+    big_f: &'a [i8],
+    big_g: &'a [i8],
+    basis: &'a mut [u64],
+    lattice: &'a mut [u32],
+    tree: &'a mut [u64],
+    tmp: &'a mut [u64],
+}
+
+impl<S: Simd> Operation<S> for ExpandKeyOp<'_> {
+    type Output = ();
+
+    fn portable(self, simd: S) {
+        simd.execute(ComputeBasisOp {
+            logn: self.logn,
+            f: self.f,
+            g: self.g,
+            big_f: self.big_f,
+            big_g: self.big_g,
+            basis: self.basis,
+            lattice: self.lattice,
+        });
+        simd.execute(ExpandTreeOp {
+            logn: self.logn,
+            basis: self.basis,
+            tree: self.tree,
+            tmp: self.tmp,
+        });
+    }
+}
+
+struct SignOp<'a, P: PRNG> {
+    logn: u32,
+    seed: &'a [u8; 40],
+    mu: &'a [u8; 64],
+    sig: &'a mut [u8],
+    basis: &'a [u64],
+    lattice: &'a [u32],
+    tree: &'a [u64],
+    hm: &'a mut [u16],
+    s2: &'a mut [i16],
+    scratch: &'a mut [u64],
+    _prng: core::marker::PhantomData<P>,
+}
+
+impl<S: Simd, P: PRNG> Operation<S> for SignOp<'_, P> {
+    type Output = bool;
+
+    fn portable(self, simd: S) -> bool {
+        sign_inner::<S, P>(
+            simd,
+            self.logn,
+            self.seed,
+            self.mu,
+            self.sig,
+            self.basis,
+            self.lattice,
+            self.tree,
+            self.hm,
+            self.s2,
+            self.scratch,
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn sign_inner<P: PRNG>(
+fn sign_inner<S: Simd, P: PRNG>(
+    simd: S,
     logn: u32,
     seed: &[u8; 40],
     mu: &[u8; 64],
@@ -609,7 +678,7 @@ fn sign_inner<P: PRNG>(
         let hm = &mut hm[..n];
         hash_to_point(&nonce, mu, hm);
 
-        dispatch(SampleOp {
+        simd.execute(SampleOp {
             logn,
             samp: &mut samp,
             basis,
@@ -620,7 +689,7 @@ fn sign_inner<P: PRNG>(
         });
 
         // Reconstruct both signed components before checking either norm.
-        dispatch(Reconstruct {
+        simd.execute(Reconstruct {
             logn,
             lattice,
             samples: &samples[..2 * n],
@@ -711,7 +780,7 @@ macro_rules! sign_key_impl {
                 let n = 1usize << $logn;
                 let mut scratch = Zeroizing::new(vec![0u64; 4 * n + expand_scratch_size($logn)]);
                 let (basis, tmp) = scratch.split_at_mut(4 * n);
-                dispatch(ComputeBasisOp {
+                dispatch(ExpandKeyOp {
                     logn: $logn,
                     f: &*f,
                     g: &*g,
@@ -719,10 +788,6 @@ macro_rules! sign_key_impl {
                     big_g: &*big_g,
                     basis,
                     lattice: &mut sk.lattice,
-                });
-                dispatch(ExpandTreeOp {
-                    logn: $logn,
-                    basis,
                     tree: &mut sk.tree,
                     tmp,
                 });
@@ -774,18 +839,19 @@ macro_rules! sign_key_impl {
                 let mut hm = Zeroizing::new([0u16; 1 << $logn]);
                 let mut s2 = Zeroizing::new([0i16; 1 << $logn]);
                 let mut scratch = Zeroizing::new(vec![0u64; scratch_size($logn)]);
-                let ok = sign_inner::<SHAKE256_PRNG>(
-                    $logn,
-                    &seed,
-                    &mu,
+                let ok = dispatch(SignOp::<SHAKE256_PRNG> {
+                    logn: $logn,
+                    seed: &seed,
+                    mu: &mu,
                     sig,
-                    &self.basis,
-                    &self.lattice,
-                    &self.tree,
-                    &mut *hm,
-                    &mut *s2,
-                    &mut scratch,
-                );
+                    basis: &self.basis,
+                    lattice: &self.lattice,
+                    tree: &self.tree,
+                    hm: &mut *hm,
+                    s2: &mut *s2,
+                    scratch: &mut scratch,
+                    _prng: core::marker::PhantomData,
+                });
                 ok.then_some(())
             }
 
