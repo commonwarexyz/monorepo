@@ -342,12 +342,13 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::crash(true)]
-    #[case::address_in_use(false)]
-    fn bind_failure_during_startup(#[case] crash: bool) {
+    #[case::crash(true, false)]
+    #[case::address_in_use(false, false)]
+    #[case::address_in_use_during_stop(false, true)]
+    fn bind_failure_during_startup(#[case] crash: bool, #[case] stop: bool) {
         let config = deterministic::Config::default().with_catch_panics(true);
         deterministic::Runner::new(config).orchestrate(|world| async move {
-            // Only the live host has an address conflict.
+            // A cooperative stop leaves the host and its bindings live.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let context = host.context();
             let address = SocketAddr::new(host.ip(), 30_001);
@@ -356,6 +357,9 @@ mod tests {
             } else {
                 Some(context.bind(address).await.unwrap())
             };
+            if stop {
+                host.context().stop(0, None).await.unwrap();
+            }
             let quota = Quota::per_hour(NZU32!(1));
             let mut actor = listener(&context, address, quota, quota);
             let (tracker, _requests) = mailbox::new(context.child("tracker"), NZUsize!(1));
@@ -375,7 +379,7 @@ mod tests {
                 actor.run(tracker::Mailbox::new(tracker), supervisor).await;
             });
 
-            // Shutdown ends the listener normally. A live bind error stays fatal.
+            // Only revocation excuses a failed bind.
             if crash {
                 worker.await.unwrap().join().unwrap();
                 task.await.unwrap();

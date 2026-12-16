@@ -497,6 +497,14 @@ impl Revocation {
         self.0.load(Ordering::Acquire)
     }
 
+    /// Reject I/O on a handle whose local host has crashed.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        if self.is_set() {
+            return Err(Error::Closed);
+        }
+        Ok(())
+    }
+
     /// Only the first caller owns cancellation and the host snapshot.
     pub(crate) fn claim(&self) -> bool {
         #[cfg(test)]
@@ -1578,11 +1586,14 @@ impl Host {
     /// connections, and settles its storage per its configured [`FaultConfig`]. Calling
     /// `crash` on a crashing or already-crashed host is a no-op.
     ///
+    /// Network and storage operations on revoked handles return [`Error::Closed`],
+    /// even after restart. Completed operations keep their results. A surviving
+    /// peer sees ordinary connection failures.
+    ///
     /// A crash on another thread revokes the host before waiting for an active task
-    /// poll to finish. During that poll, new I/O fails, `stopped()` resolves and
-    /// sampling randomness from the revoked context panics. Wait for the crash to
-    /// return before restarting the host. Shutdown can be observed before the
-    /// checkpoint is ready.
+    /// poll to finish. During that poll, `stopped()` resolves and sampling randomness
+    /// from the revoked context panics. Wait for the crash to return before
+    /// restarting the host. Shutdown can be observed before the checkpoint is ready.
     ///
     /// # Panics
     ///
@@ -2358,9 +2369,7 @@ impl crate::Storage for Context {
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
-        if !self.host.is_alive() {
-            return Err(Error::Closed);
-        }
+        self.host.revoked.check()?;
         self.host.storage.scan(partition).await
     }
 }
@@ -5035,6 +5044,31 @@ mod tests {
     }
 
     #[test]
+    fn test_local_crash_between_send_chunks() {
+        let config = Config::default().with_send_window_size(NZUsize!(1));
+        Runner::new(config).orchestrate(|world| async move {
+            // The first byte wakes the peer, which crashes the sender before the second byte.
+            let host = world.host(IpAddr::from([10, 0, 0, 1]));
+            let peer = world.host(IpAddr::from([10, 0, 0, 2])).context();
+            let addr = SocketAddr::new(peer.ip(), 8080);
+            let mut listener = peer.bind(addr).await.unwrap();
+            let (mut tx, _) = host.context().dial(addr).await.unwrap();
+            let (_, _, mut rx) = listener.accept().await.unwrap();
+            let wake = waker(Arc::new(CrashOnWake(host)));
+            let mut read = Box::pin(rx.recv(1));
+            assert!(
+                read.as_mut()
+                    .poll(&mut task::Context::from_waker(&wake))
+                    .is_pending()
+            );
+
+            // The same crash closes the local handle and breaks the remote connection.
+            assert!(matches!(tx.send(b"ab").await, Err(Error::Closed)));
+            assert!(matches!(read.await, Err(Error::RecvFailed)));
+        });
+    }
+
+    #[test]
     fn test_multihead_stop_observer_can_crash_host() {
         Runner::default().orchestrate(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
@@ -5466,7 +5500,8 @@ mod tests {
         Runner::default().orchestrate(|world| async move {
             // The same durable bytes back the live, crashed and restarted host.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
-            let (old, _) = host.context().open("p", b"key").await.unwrap();
+            let ctx = host.context();
+            let (old, _) = ctx.open("p", b"key").await.unwrap();
             old.write_at(0, b"saved", WriteOptions::SYNC).await.unwrap();
             let digest = host.storage_audit();
             host.crash();
@@ -5474,7 +5509,11 @@ mod tests {
             let fresh = host.restart();
             assert_eq!(fresh.storage_audit(), digest);
 
-            // Even empty reads and sync requests must stop before auditing the old blob.
+            // The old namespace cannot inspect or remove the restored data.
+            assert!(matches!(ctx.scan("p").await, Err(Error::Closed)));
+            assert!(matches!(ctx.remove("p", None).await, Err(Error::Closed)));
+
+            // Even empty requests must stop before auditing the old blob.
             let before = world.auditor().state();
             let options = ReadOptions::default();
             assert!(matches!(
@@ -5486,6 +5525,11 @@ mod tests {
                 old.read_at_buf(0, 0, buf, options).await,
                 Err(Error::Closed)
             ));
+            assert!(matches!(
+                old.write_at(0, b"", WriteOptions::default()).await,
+                Err(Error::Closed)
+            ));
+            assert!(matches!(old.resize(0).await, Err(Error::Closed)));
             assert!(matches!(old.sync().await, Err(Error::Closed)));
             assert!(matches!(old.start_sync().await.await, Err(Error::Closed)));
             assert_eq!(world.auditor().state(), before);
@@ -5923,20 +5967,17 @@ mod tests {
                 assert!(canceled.recv().is_err());
 
                 // A listener that retries accept errors must see shutdown in this poll.
-                let failed = matches!(
-                    listener.accept().now_or_never(),
-                    Some(Err(Error::ReadFailed))
-                );
+                let closed = matches!(listener.accept().now_or_never(), Some(Err(Error::Closed)));
                 let stopping = matches!(shutdowns.next().now_or_never(), Some(Some(Err(_))));
-                send.send((worker, failed, stopping)).unwrap();
+                send.send((worker, closed, stopping)).unwrap();
                 pending::<()>().await;
             });
 
             // Join outside the poll so the worker can finish canceling it.
-            let (worker, failed, stopping) = receive.await.unwrap();
+            let (worker, closed, stopping) = receive.await.unwrap();
             worker.join().unwrap();
             assert!(matches!(task.await, Err(Error::Closed)));
-            assert!(failed);
+            assert!(closed);
             assert!(stopping);
         });
     }
@@ -6620,11 +6661,11 @@ mod tests {
             // Stale context loses bind, dial, and storage authority while crashed.
             assert!(matches!(
                 old_a.bind(SocketAddr::new(ip_a, 7000)).await,
-                Err(Error::BindFailed)
+                Err(Error::Closed)
             ));
             assert!(matches!(
                 old_a.dial(SocketAddr::new(ip_b, 8080)).await,
-                Err(Error::ConnectionFailed)
+                Err(Error::Closed)
             ));
             assert!(matches!(
                 old_a.open("p", b"fresh").await,
@@ -6645,11 +6686,11 @@ mod tests {
             );
             assert!(matches!(
                 old_a.bind(SocketAddr::new(ip_a, 7001)).await,
-                Err(Error::BindFailed)
+                Err(Error::Closed)
             ));
             assert!(matches!(
                 old_a.dial(SocketAddr::new(ip_b, 8080)).await,
-                Err(Error::ConnectionFailed)
+                Err(Error::Closed)
             ));
             assert!(matches!(
                 old_a.open("p", b"fresh2").await,
@@ -6751,16 +6792,14 @@ mod tests {
             ctx: Context,
             peer: SocketAddr,
             deferred_write: Option<DeferredWrite>,
-            dial_failed: Arc<AtomicBool>,
+            dial_closed: Arc<AtomicBool>,
             write_closed: Arc<AtomicBool>,
         }
         impl Drop for DropProbes {
             fn drop(&mut self) {
                 let dial_res = self.ctx.dial(self.peer).now_or_never().unwrap();
-                self.dial_failed.store(
-                    matches!(dial_res, Err(Error::ConnectionFailed)),
-                    Ordering::SeqCst,
-                );
+                self.dial_closed
+                    .store(matches!(dial_res, Err(Error::Closed)), Ordering::SeqCst);
                 if let Some(mut fut) = self.deferred_write.take() {
                     let write_res = fut.as_mut().now_or_never().unwrap();
                     self.write_closed
@@ -6797,14 +6836,14 @@ mod tests {
                 .storage()
                 .set_reorder_rate(probability!(0.0));
 
-            let dial_failed = Arc::new(AtomicBool::new(false));
+            let dial_closed = Arc::new(AtomicBool::new(false));
             let write_closed = Arc::new(AtomicBool::new(false));
             let (parked_tx, parked_rx) = oneshot::channel();
             let probe = DropProbes {
                 ctx: ctx_a.child("probe"),
                 peer: SocketAddr::new(ip_b, 9100),
                 deferred_write: Some(deferred),
-                dial_failed: dial_failed.clone(),
+                dial_closed: dial_closed.clone(),
                 write_closed: write_closed.clone(),
             };
             let _task = ctx_a.child("parked").spawn(move |_| async move {
@@ -6815,7 +6854,7 @@ mod tests {
             parked_rx.await.unwrap();
 
             host_a.crash();
-            assert!(dial_failed.load(Ordering::SeqCst));
+            assert!(dial_closed.load(Ordering::SeqCst));
             assert!(write_closed.load(Ordering::SeqCst));
             assert!(listener_b.accept().now_or_never().is_none());
 

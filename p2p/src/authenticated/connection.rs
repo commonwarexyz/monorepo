@@ -16,20 +16,15 @@ use commonware_runtime::{
 };
 use commonware_stream::Sender as StreamSender;
 use commonware_utils::{Array, channel::oneshot};
-use futures::FutureExt as _;
 use std::{collections::BTreeMap, future::Future, hash::Hash, net::SocketAddr};
 use thiserror::Error;
 use tracing::debug;
 
-/// A host can be revoked during the listener's first poll. Check for shutdown
-/// only after binding fails so a live address conflict still fails immediately.
-pub(super) async fn bind<E: Network + Spawner>(
-    context: &E,
-    address: SocketAddr,
-) -> Option<E::Listener> {
+/// Revocation can interrupt listener startup. All other bind failures are fatal.
+pub(super) async fn bind<E: Network>(context: &E, address: SocketAddr) -> Option<E::Listener> {
     match context.bind(address).await {
         Ok(listener) => Some(listener),
-        Err(_) if context.stopped().now_or_never().is_some() => None,
+        Err(RuntimeError::Closed) => None,
         Err(err) => panic!("failed to bind listener: {err:?}"),
     }
 }

@@ -36,10 +36,6 @@ impl Opens {
         }
     }
 
-    fn is_revoked(&self) -> bool {
-        self.revoked.is_set()
-    }
-
     /// Registers an exclusive open atomically with opening the underlying blob.
     ///
     /// When no handle of an earlier open is alive, `settle` runs first, under the namespace lock,
@@ -113,15 +109,13 @@ impl Opens {
         #[cfg(test)]
         self.test.registry_entry(self.live.is_locked());
         let live = self.live.lock();
-        if self.is_revoked() {
-            return Err(Error::Closed);
-        }
+        self.revoked.check()?;
         Ok(live)
     }
 
     /// Wait for the last admitted namespace transaction after revocation.
     pub(crate) fn drain(&self) {
-        debug_assert!(self.is_revoked());
+        debug_assert!(self.revoked.is_set());
         drop(self.live.lock());
     }
 
@@ -183,9 +177,7 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
     ) -> Result<IoBufsMut, Error> {
         // Converting user buffers can run code that revokes this host.
         let bufs = bufs.into();
-        if self._live.opens.is_revoked() {
-            return Err(Error::Closed);
-        }
+        self._live.opens.revoked.check()?;
         self.inner.read_at_buf(offset, len, bufs, options).await
     }
 
@@ -195,9 +187,7 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         len: usize,
         options: ReadOptions,
     ) -> Result<IoBufsMut, Error> {
-        if self._live.opens.is_revoked() {
-            return Err(Error::Closed);
-        }
+        self._live.opens.revoked.check()?;
         self.inner.read_at(offset, len, options).await
     }
 
@@ -209,29 +199,23 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
     ) -> Result<(), Error> {
         // Converting user buffers can run code that revokes this host.
         let bufs = bufs.into();
-        if self._live.opens.is_revoked() {
-            return Err(Error::Closed);
-        }
+        self._live.opens.revoked.check()?;
         self.inner.write_at(offset, bufs, options).await
     }
 
     async fn resize(&self, len: u64) -> Result<(), Error> {
-        if self._live.opens.is_revoked() {
-            return Err(Error::Closed);
-        }
+        self._live.opens.revoked.check()?;
         self.inner.resize(len).await
     }
 
     async fn sync(&self) -> Result<(), Error> {
-        if self._live.opens.is_revoked() {
-            return Err(Error::Closed);
-        }
+        self._live.opens.revoked.check()?;
         self.inner.sync().await
     }
 
     async fn start_sync(&self) -> Handle<()> {
-        if self._live.opens.is_revoked() {
-            return Handle::ready(Err(Error::Closed));
+        if let Err(err) = self._live.opens.revoked.check() {
+            return Handle::ready(Err(err));
         }
         self.inner.start_sync().await
     }

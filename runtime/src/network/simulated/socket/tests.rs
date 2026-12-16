@@ -196,9 +196,9 @@ fn test_host_ip_isolation_revocation_and_port_release() {
         assert!(rev_a1.claim());
         fabric.revoke_host(ip_a);
         assert!(fabric.inner.lock().ephemeral_in_use.is_empty());
-        assert!(matches!(listener_a.accept().await, Err(Error::ReadFailed)));
+        assert!(matches!(listener_a.accept().await, Err(Error::Closed)));
         assert!(a_stream.peek(1).is_empty());
-        assert!(matches!(a_stream.recv(1).await, Err(Error::RecvFailed)));
+        assert!(matches!(a_stream.recv(1).await, Err(Error::Closed)));
         assert!(matches!(
             b_sink.send(IoBuf::from(b"x")).await,
             Err(Error::SendFailed)
@@ -206,7 +206,7 @@ fn test_host_ip_isolation_revocation_and_port_release() {
         assert!(matches!(b_stream.recv(1).await, Err(Error::RecvFailed)));
         assert!(matches!(
             a_sink.send(IoBuf::from(b"x")).await,
-            Err(Error::SendFailed)
+            Err(Error::Closed)
         ));
         assert!(matches!(
             host_b.dial(SocketAddr::new(ip_a, 9000)).await,
@@ -214,12 +214,46 @@ fn test_host_ip_isolation_revocation_and_port_release() {
         ));
         assert!(matches!(
             host_a.bind(SocketAddr::new(ip_a, 7000)).await,
-            Err(Error::BindFailed)
+            Err(Error::Closed)
         ));
         assert!(matches!(
             host_a.dial(SocketAddr::new(ip_b, 9000)).await,
-            Err(Error::ConnectionFailed)
+            Err(Error::Closed)
         ));
+    });
+}
+
+#[test]
+fn test_restart_closes_pending_local_io() {
+    let config = DeterministicConfig::default().with_send_window_size(NZUsize!(1));
+    DeterministicRunner::new(config).orchestrate(|world| async move {
+        // The controller keeps the old handles alive across restart.
+        let host = world.host(IpAddr::from([10, 0, 0, 1]));
+        let local = host.context();
+        let peer = world.host(IpAddr::from([10, 0, 0, 2])).context();
+        let addr = SocketAddr::new(peer.ip(), 8080);
+        let mut listener = peer.bind(addr).await.unwrap();
+        let (mut tx, mut rx) = local.dial(addr).await.unwrap();
+        let _peer = listener.accept().await.unwrap();
+
+        // Block a second dial and both halves of the first connection.
+        world
+            .network()
+            .set_default_link(Some(Link::ZERO.with_behavior(Behavior::Blackhole)));
+        let mut dial = Box::pin(local.dial(addr));
+        let mut send = Box::pin(tx.send(b"ab"));
+        let mut recv = Box::pin(rx.recv(1));
+        assert!(dial.as_mut().now_or_never().is_none());
+        assert!(send.as_mut().now_or_never().is_none());
+        assert!(recv.as_mut().now_or_never().is_none());
+
+        // The old handles stay closed even after the same IP is live again.
+        let fresh = host.restart();
+        assert!(matches!(dial.now_or_never(), Some(Err(Error::Closed))));
+        assert!(matches!(send.now_or_never(), Some(Err(Error::Closed))));
+        assert!(matches!(recv.now_or_never(), Some(Err(Error::Closed))));
+        assert!(matches!(local.bind(addr).await, Err(Error::Closed)));
+        assert!(matches!(fresh.bind(addr).await, Err(Error::BindFailed)));
     });
 }
 
@@ -908,7 +942,10 @@ fn test_retired_oracle_does_not_mutate_checkpoint_and_bandwidth_audit_distinct()
             let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 7, 2));
             let _ = stale_oracle.add_link(ip_a, ip_b, Link::new(Duration::from_millis(5)));
             stale_oracle.limit_bandwidth(ip_a, Some(100), None);
-            let _ = stale_sink.send(IoBuf::from(b"late")).now_or_never();
+            assert!(matches!(
+                stale_sink.send(IoBuf::from(b"late")).now_or_never(),
+                Some(Err(Error::Closed))
+            ));
         }
         let audit_before = checkpoint.auditor().state();
         let draw = DeterministicRunner::from(checkpoint)
@@ -1435,7 +1472,7 @@ fn test_checkpoint_preserves_network_topology_and_revokes_streams() {
     let mut stale_stream = stale_stream;
     assert!(matches!(
         stale_stream.recv(1).now_or_never(),
-        Some(Err(Error::RecvFailed))
+        Some(Err(Error::Closed))
     ));
 
     // Recovered run inherits links, latency, bandwidth cap, partition, and offline state.
@@ -2049,7 +2086,7 @@ fn test_crash_wakes_accept_during_an_earlier_dial() {
         );
         b.crash();
         let wakes = count.0.load(Ordering::Relaxed);
-        let closed = matches!(next.now_or_never(), Some(Err(Error::ReadFailed)));
+        let closed = matches!(next.now_or_never(), Some(Err(Error::Closed)));
 
         // Release the worker only after recording both observations.
         pause.1.wait();

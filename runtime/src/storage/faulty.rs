@@ -590,9 +590,7 @@ impl Injector {
         let _retired;
         if let Some(revoked) = &self.revoked {
             let mut queue = accepted.lock();
-            if revoked.is_set() {
-                return Err(Error::Closed);
-            }
+            revoked.check()?;
             _retired = settle(&mut queue, self, None);
             return checked_work()?
                 .now_or_never()

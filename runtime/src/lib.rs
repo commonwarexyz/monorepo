@@ -180,6 +180,8 @@ stability_scope!(BETA {
     pub enum Error {
         #[error("exited")]
         Exited,
+        /// The resource is closed. Network and storage operations return this
+        /// error when the runtime revokes the local handle.
         #[error("closed")]
         Closed,
         #[error("aborted")]
@@ -588,6 +590,9 @@ stability_scope!(BETA {
         type Listener: Listener;
 
         /// Bind to the given socket address.
+        ///
+        /// Returns [`Error::Closed`] if the runtime revoked this network and
+        /// [`Error::BindFailed`] if the address cannot be bound.
         fn bind(
             &self,
             socket: SocketAddr,
