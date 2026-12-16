@@ -12,16 +12,14 @@ use commonware_runtime::{Quota, buffer::paged::CacheRef};
 use commonware_storage::{archive::prunable, translator::TwoCap};
 use commonware_utils::{NZDuration, NZU16, NZU32, NZU64, NZUsize};
 use std::{
-    future::Future,
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
-    pin::Pin,
     sync::Arc,
     time::Duration,
 };
 
-/// First readable operation in the validator's full QMDB.
-pub(crate) type PruningBoundary =
-    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = u64> + Send>> + Send + Sync>;
+/// First readable operation in the validator's full QMDB, read from its latest published
+/// snapshot, or `None` before anything is published.
+pub(crate) type PruningBoundary = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 pub(super) const LOG_ITEMS_PER_BLOB: NonZeroU64 = NZU64!(7);
 pub(super) const EPOCH_LENGTH: NonZeroU64 = NZU64!(u64::MAX);
@@ -129,10 +127,9 @@ where
         self.state_sync_resumed
     }
 
-    pub(crate) async fn oldest_retained(&self) -> u64 {
-        // The pruning test starts at genesis. Infer the first retained blob from the live boundary.
-        let boundary = (self.pruning_boundary)().await;
-        boundary - boundary % LOG_ITEMS_PER_BLOB
+    pub(crate) fn oldest_retained(&self) -> Option<u64> {
+        // The pruning test starts at genesis. Infer the first retained blob from the boundary.
+        (self.pruning_boundary)().map(|boundary| boundary - boundary % LOG_ITEMS_PER_BLOB)
     }
 }
 
