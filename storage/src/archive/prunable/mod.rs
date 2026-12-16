@@ -99,10 +99,19 @@
 //!
 //! # Pruning
 //!
-//! [Archive::prune] hides indices below the requested boundary from index, key and range
-//! queries. Puts below the boundary do nothing. The boundary never decreases and resets on
-//! restart. Only whole sections are deleted, so earlier entries in the first retained section
-//! can reappear. Complete index pages before its first surviving record leave the page cache.
+//! [Archive::prune] and [Archive::start_prune] hide indices below the requested boundary from
+//! index, key and range queries. Puts below the boundary do nothing. The boundary only advances
+//! until restart. Only whole sections are deleted, so earlier entries in the first retained
+//! section can reappear. Complete index pages before its first surviving record leave the page
+//! cache.
+//!
+//! [Archive::prune] waits for deletion. [Archive::start_prune] returns a handle for
+//! deletion so the caller can keep writing. A crash can bring back whole sections whose
+//! deletion was still pending. [Archive::wait_for_removals] waits for all submitted
+//! deletions without advancing the boundary.
+//!
+//! While writes continue, the archive defers advancing the partially pruned section's recovery
+//! marker. Reopening checks the values after its last marker, or the whole section if it has none.
 //!
 //! ## Index Cleanup
 //!

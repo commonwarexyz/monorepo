@@ -720,6 +720,7 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
         Ok(self)
     }
 
+    /// Storage for the joint batch of index and value removals.
     pub(super) fn storage(&self) -> &E {
         &self.0.manager.context
     }

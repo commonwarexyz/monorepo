@@ -104,16 +104,17 @@ where
     /// Prune view-indexed archives to the given view.
     async fn prune_by_view(mut self, min_view: View) -> Self {
         // View retention is a minimum. A restart may recover a section still being deleted.
+        // Each archive keeps the completion for epoch teardown.
         (
-            self.verified_blocks,
-            self.notarized_blocks,
-            self.notarizations,
-            self.finalizations,
+            (self.verified_blocks, _),
+            (self.notarized_blocks, _),
+            (self.notarizations, _),
+            (self.finalizations, _),
         ) = futures::try_join!(
-            self.verified_blocks.prune_deferred(min_view.get()),
-            self.notarized_blocks.prune_deferred(min_view.get()),
-            self.notarizations.prune_deferred(min_view.get()),
-            self.finalizations.prune_deferred(min_view.get()),
+            self.verified_blocks.start_prune(min_view.get()),
+            self.notarized_blocks.start_prune(min_view.get()),
+            self.notarizations.start_prune(min_view.get()),
+            self.finalizations.start_prune(min_view.get()),
         )
         .unwrap_or_else(|e| panic!("failed to prune archives: {e}"));
         debug!(min_view = %min_view, "pruned archives");
@@ -793,14 +794,15 @@ where
                 finalizations: fv,
             } = self.caches.remove(epoch).unwrap();
 
-            // Observe failures before tearing down any archive of the epoch.
+            // A failed deletion in one view archive must surface before destroying any
+            // other archive in this epoch. Height pruning already waits for deletion.
             futures::try_join!(
                 vb.wait_for_removals(),
                 nb.wait_for_removals(),
                 nv.wait_for_removals(),
                 fv.wait_for_removals(),
             )
-            .expect("failed to remove pruned cache sections");
+            .expect("view sections must be removed before epoch teardown");
 
             vb.destroy().await.expect("failed to destroy vb");
             nb.destroy().await.expect("failed to destroy nb");

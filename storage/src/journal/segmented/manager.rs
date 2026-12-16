@@ -544,19 +544,18 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
         self.prune_into(min, None).await
     }
 
-    /// Release writers in section order. An archive collects names from both journals so
-    /// storage can delete every index before its values in one batch.
+    /// Remove blobs inline or collect their names for an ordered batch across journals.
     pub(super) async fn prune_into(
         mut self,
         min: u64,
         mut batch: Option<&mut Vec<(String, Vec<u8>)>>,
     ) -> Result<(Self, bool), Error> {
-        // Settle a writer before releasing its blob.
+        // Release the oldest sections first. Settle each writer's sync before dropping it
+        // so its outstanding receipts report the actual result.
         let mut pruned = false;
         while let Some(entry) = self.blobs.first_entry()
             && *entry.key() < min
         {
-            // Remove blob from map
             let (section, blob) = entry.remove_entry();
             let blob = blob.wait_for_sync().await?;
             let size = blob.size();
@@ -571,7 +570,7 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
             drop(blob);
             pruned = true;
 
-            debug!(section, size, "pruned blob");
+            debug!(section, size, "released section");
             self.tracked.dec();
             self.pruned.inc();
         }

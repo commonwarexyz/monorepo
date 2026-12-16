@@ -698,7 +698,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
             return Ok(self);
         }
 
-        // Write value and index entry atomically (glob first, then index)
+        // Append the value and its index record before making either lookup visible.
         let start = self.section(index);
         let translated = self.translator.transform(key.as_ref());
         let entry = Record::new(index, key, 0, 0);
@@ -733,7 +733,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
         Ok(self)
     }
 
-    /// Report a completed failure without waiting for a pending batch.
+    /// Check the latest batch without waiting for storage to propagate an earlier failure.
     fn check_removal(&mut self) -> Result<(), Error> {
         if let Some(result) = self.removal.as_ref().and_then(Removal::peek) {
             result.map_err(crate::journal::Error::Runtime)?;
@@ -742,7 +742,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
         Ok(())
     }
 
-    /// See [Archive::prune].
+    /// Apply the live boundary for both [Archive::prune] and [Archive::start_prune].
     async fn prune(mut self: Box<Self>, min: u64) -> Result<Box<Self>, Error> {
         self.check_removal()?;
 
@@ -883,7 +883,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
 
         // Publishing a marker for the partly pruned section would force a metadata
         // sync before deletion. An empty sync can still publish it.
-        let defer_marker = (!self.pending.is_empty() && self.pruned.end() > 0)
+        let defer_marker = (!self.pending.is_empty() && !self.pruned.is_empty())
             .then(|| self.section(self.publisher.view().oldest_allowed));
 
         // An ended marker leaves the pending writes buffered. Publish only sections
@@ -1025,7 +1025,8 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
     }
 
     /// Hide all indices below `min` from lookups and ignore future puts below that boundary.
-    /// The boundary never decreases. Only whole sections are deleted, so reopening can expose
+    /// On success, all whole-section deletions have finished, including those from earlier
+    /// calls to [Self::start_prune]. The boundary never decreases. Reopening can expose
     /// earlier indices in the first retained section.
     pub async fn prune(mut self, min: u64) -> Result<Self, Error> {
         self.0 = self.0.prune(min).await?;
@@ -1035,19 +1036,32 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
         Ok(self)
     }
 
-    /// Hide records as in [Self::prune] and submit whole sections for deletion.
-    /// A restart can expose sections whose deletion did not finish. Once a removal fails,
-    /// puts, syncs and prunes return the failure. Destroy waits for outstanding removals.
-    /// Use [Self::wait_for_removals] to observe completion without another mutation.
-    pub async fn prune_deferred(mut self, min: u64) -> Result<Self, Error> {
-        self.0 = self.0.prune(min).await?;
-        Ok(self)
+    /// Hide records as in [Self::prune] and return a [Removal] for all whole sections
+    /// released through this call, even when `min` does not advance. Dropping the handle
+    /// does not cancel deletion. A restart can expose sections still awaiting deletion.
+    ///
+    /// Writes to open sections can sync while deletion is pending. Opening a new section
+    /// or reopening the archive through the same storage waits behind the batch.
+    ///
+    /// A removal error is fatal to the archive. Puts, syncs and subsequent calls to
+    /// `start_prune` check the latest batch and can succeed while an earlier error is
+    /// still propagating. [Self::wait_for_removals] and destroy wait for the result.
+    pub async fn start_prune(self, min: u64) -> Result<(Self, Removal), Error> {
+        let inner = self.0.prune(min).await?;
+        let removal = inner
+            .removal
+            .clone()
+            .unwrap_or_else(|| Removal::ready(Ok(())));
+        Ok((Self(inner), removal))
     }
 
     /// Wait for all submitted deletions. A failure is fatal to the archive.
     pub async fn wait_for_removals(&self) -> Result<(), Error> {
         if let Some(removal) = &self.0.removal {
-            removal.clone().await.map_err(crate::journal::Error::Runtime)?;
+            removal
+                .clone()
+                .await
+                .map_err(crate::journal::Error::Runtime)?;
         }
         Ok(())
     }
