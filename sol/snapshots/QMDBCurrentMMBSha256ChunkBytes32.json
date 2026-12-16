@@ -3,7 +3,7 @@
   "fixed-k32-v0-exclusion-empty-database-commit-65-byte-operation": "10438",
   "fixed-k32-v32-exclusion-383-grafted-interval-97-byte-operation": "16802",
   "historical-ops-multi-383-three-opaque-4-25-12-byte-operations": "69558",
-  "range-383-cross-chunk-34-opaque-4-to-37-byte-operations": "118364",
+  "range-383-cross-chunk-34-opaque-4-to-37-byte-operations": "118343",
   "variable-vector-k32-v0-exclusion-empty-database-commit-3-byte-operation": "10465",
   "variable-vector-k32-v32-exclusion-383-grafted-interval-100-byte-operation": "19701"
 }

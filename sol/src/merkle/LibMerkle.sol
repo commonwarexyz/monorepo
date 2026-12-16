@@ -102,7 +102,9 @@ library LibMerkle {
         if (leaves > (uint256(1) << 62) + (mmb ? 30 : 0)) return (0, false);
         uint256 count = elements.length;
         // forge-lint: disable-next-line(boolean-cst)
-        if (start > leaves || count > leaves - start) return (0, false);
+        if (start > leaves) return (0, false);
+        // forge-lint: disable-next-line(boolean-cst)
+        if (count > leaves - start) return (0, false);
         if (count == 0) {
             if (leaves != 0 || start != 0 || proof.length != 0 || inactive != 0 || graft.width != 0) {
                 // forge-lint: disable-next-line(boolean-cst)
@@ -573,7 +575,8 @@ library LibMerkle {
         }
     }
 
-    /// @dev Copies starting at the end of calldata fill the entire destination with zeros.
+    /// @dev The caller must ensure `base <= end` so the copy length cannot underflow.
+    /// Copying from the end of calldata fills `[base, end)` with zeros.
     function _clear(uint256 base, uint256 end) private pure {
         assembly ("memory-safe") { calldatacopy(base, calldatasize(), sub(end, base)) }
     }
@@ -1224,7 +1227,7 @@ library LibMerkle {
         }
     }
 
-    /// @dev Only set bits of the MMR leaf count contribute peaks.
+    /// @dev An MMR has one peak per set bit of `n`. An MMB has `floor(log2(n + 1))` peaks.
     function _peakCount(uint256 n, bool belt) private pure returns (uint256) {
         unchecked {
             return belt ? log2(n + 1) : _popcount(n);
