@@ -22,11 +22,11 @@
 //! # Crash Recovery
 //!
 //! Values are appended to the glob before their index entries, so an unclean shutdown can leave
-//! an index entry without durable value bytes, value bytes without an index entry, or a value
-//! section without an index section. The index is the authority. Recovery durably shortens it
+//! an index entry without durable value bytes or value bytes without an index entry. Either
+//! section can be created first. The index is the authority. Recovery durably shortens it
 //! before releasing the value bytes it no longer references, so later appends cannot expose a
-//! dropped entry or its stale bytes. Each index section ends up paired with a value section that
-//! stops at its last retained entry, and value sections without an index section are removed.
+//! dropped entry or its stale bytes. An empty index needs no value section. Recovery trims
+//! values after the last retained entry and removes value sections without an index.
 //!
 //! The owner selects one of two recovery contracts at initialization.
 //!
@@ -644,10 +644,16 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         entry: I,
         value: &V,
     ) -> Result<(Self, u64, u64, u32), Error> {
-        // Write value first (glob). This will typically write to an in-memory
-        // buffer and return quickly (only blocks when the buffer is full).
-        let (offset, size);
-        (self.values, offset, size) = self.values.append(section, value).await?;
+        // Only the index record needs the value's location. Either file can open first.
+        //
+        // values   open -> append --+
+        // index    open ------------+-> append record
+        let ((values, offset, size), ()) = try_join(
+            self.values.append(section, value),
+            self.index.open_section(section),
+        )
+        .await?;
+        self.values = values;
         let position;
         (self, position) = self
             .append_index(section, &[entry.with_location(offset, size)])

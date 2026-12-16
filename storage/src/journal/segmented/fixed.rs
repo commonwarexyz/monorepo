@@ -609,6 +609,12 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
         Inner::preflight_restore(context, cfg, section, size).await
     }
 
+    /// Open the index writer without appending a record.
+    pub(super) async fn open_section(&mut self, section: u64) -> Result<(), Error> {
+        self.0.manager.get_or_create(section).await?;
+        Ok(())
+    }
+
     /// Append a new item to the journal in the given section.
     ///
     /// Returns the position of the item within the section (0-indexed).

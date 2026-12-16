@@ -2,11 +2,11 @@
 #![cfg(feature = "std")]
 
 use commonware_runtime::{
-    Error as RuntimeError, Runner, Storage, Supervisor,
+    Error as RuntimeError, Runner, Spawner, Storage, Supervisor,
     buffer::paged::CacheRef,
     deterministic,
     mocks::{
-        DeferredRemoveContext, DelayedSyncContext, MutationFaultContext,
+        DeferredRemoveContext, DelayedOpenContext, DelayedSyncContext, Gates, MutationFaultContext,
         MutationFaults, PendingSyncs, RecordingContext, fail_pending_syncs,
     },
 };
@@ -36,6 +36,67 @@ fn config() -> Config<EightCap, ()> {
         key_write_buffer: NZUsize!(4096),
         value_write_buffer: NZUsize!(4096),
         replay_buffer: NZUsize!(4096),
+    }
+}
+
+#[test]
+fn opening_either_file_can_finish_first() {
+    for index_first in [true, false] {
+        let (_, checkpoint) = deterministic::Runner::timed(Duration::from_secs(10))
+            .start_and_recover(move |context| async move {
+                let pending = Gates::default();
+                let gated = DelayedOpenContext {
+                    inner: context.child("gated"),
+                    pending: pending.clone(),
+                };
+                let archive = Records::init(gated, config()).await.unwrap();
+
+                // Wait for both opens before releasing either one.
+                let value = pending.arm();
+                let index = pending.arm();
+                let put = context
+                    .child("put")
+                    .spawn(move |_| async move { archive.put(0, U64::new(0), &10).await });
+                value.blocked.await.unwrap();
+                index.blocked.await.unwrap();
+
+                // Leave exactly one durable file and fail the other open.
+                let (ready, held, partition) = if index_first {
+                    (index.release, value.release, "keys")
+                } else {
+                    (value.release, index.release, "values")
+                };
+                ready.send(()).unwrap();
+                while !context
+                    .scan(partition)
+                    .await
+                    .is_ok_and(|names| names.len() == 1)
+                {
+                    commonware_runtime::reschedule().await;
+                }
+                drop(held);
+                assert!(matches!(
+                    put.await.unwrap(),
+                    Err(Error::Journal(JournalError::Runtime(RuntimeError::Closed)))
+                ));
+            });
+
+        // An incomplete pair exposes nothing. Reusing the section survives a second open.
+        deterministic::Runner::from(checkpoint).start(|context| async move {
+            let archive = Records::init(context.child("recover"), config())
+                .await
+                .unwrap();
+            assert_eq!(archive.first_index(), None);
+            drop(archive.put_sync(0, U64::new(1), &11).await.unwrap());
+            let archive = Records::init(context.child("reopen"), config())
+                .await
+                .unwrap();
+            assert_eq!(archive.get(Identifier::Index(0)).await.unwrap(), Some(11));
+            assert_eq!(
+                archive.get(Identifier::Key(&U64::new(0))).await.unwrap(),
+                None
+            );
+        });
     }
 }
 
