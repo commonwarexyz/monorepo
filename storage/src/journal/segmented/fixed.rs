@@ -704,6 +704,20 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
         Ok(self)
     }
 
+    /// Add released sections to the archive's ordered removal batch.
+    pub(super) async fn release(
+        mut self,
+        min: u64,
+        batch: &mut Vec<(String, Vec<u8>)>,
+    ) -> Result<Self, Error> {
+        (self.0.manager, _) = self.0.manager.prune_into(min, Some(batch)).await?;
+        Ok(self)
+    }
+
+    pub(super) fn storage(&self) -> &E {
+        &self.0.manager.context
+    }
+
     /// Remove sections below `min` and reject access to them, even if none exist yet.
     /// The floor only advances until [Self::clear] or reopen. Returns true if any section
     /// was removed.

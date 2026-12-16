@@ -663,6 +663,16 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
         self.0.size(section)
     }
 
+    /// Add released sections to the archive's ordered removal batch.
+    pub(super) async fn release(
+        mut self,
+        min: u64,
+        batch: &mut Vec<(String, Vec<u8>)>,
+    ) -> Result<Self, Error> {
+        (self.0.manager, _) = self.0.manager.prune_into(min, Some(batch)).await?;
+        Ok(self)
+    }
+
     /// Remove sections below `min` and reject access to them until restart.
     /// The floor never decreases, even if no sections exist. Returns true only on removal.
     pub async fn prune(mut self, min: u64) -> Result<(Self, bool), Error> {

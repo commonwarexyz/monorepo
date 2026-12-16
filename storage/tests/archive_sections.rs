@@ -1,0 +1,140 @@
+//! Section creation, removal and restart through the public archive API.
+#![cfg(feature = "std")]
+
+use commonware_runtime::{
+    Error as RuntimeError, Runner, Storage, Supervisor,
+    buffer::paged::CacheRef,
+    deterministic,
+    mocks::{
+        DeferredRemoveContext, DelayedSyncContext, MutationFaultContext,
+        MutationFaults, PendingSyncs, fail_pending_syncs,
+    },
+};
+use commonware_storage::{
+    archive::{
+        Archive as _, Error, Identifier,
+        prunable::{Archive, Config},
+    },
+    journal::Error as JournalError,
+    translator::EightCap,
+};
+use commonware_utils::{NZU16, NZU64, NZUsize, sequence::U64};
+
+type Records<E> = Archive<EightCap, E, U64, u64>;
+
+fn config() -> Config<EightCap, ()> {
+    Config {
+        translator: EightCap,
+        metadata_partition: "markers".into(),
+        key_partition: "keys".into(),
+        value_partition: "values".into(),
+        key_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(8)),
+        compression: None,
+        codec_config: (),
+        items_per_section: NZU64!(4),
+        key_write_buffer: NZUsize!(4096),
+        value_write_buffer: NZUsize!(4096),
+        replay_buffer: NZUsize!(4096),
+    }
+}
+
+#[test]
+fn failed_sync_never_submits_deletion() {
+    deterministic::Runner::default().start(|context| async move {
+        let pending = PendingSyncs::default();
+        let (storage, deletes) = DeferredRemoveContext::new(DelayedSyncContext {
+            inner: context.child("storage"),
+            pending: pending.clone(),
+        });
+        let archive = Records::init(storage, config()).await.unwrap();
+        let (archive, receipt) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+        fail_pending_syncs(&pending);
+        assert!(archive.prune_deferred(4).await.is_err());
+        assert!(receipt.await.is_err());
+        assert!(deletes.is_empty());
+    });
+}
+
+#[test]
+fn failed_batch_stops_its_successor_and_surfaces_on_a_noop_prune() {
+    deterministic::Runner::default().start(|context| async move {
+        let faults = MutationFaults::default();
+        let (storage, deletes) = DeferredRemoveContext::new(MutationFaultContext {
+            inner: context.child("storage"),
+            faults: faults.clone(),
+        });
+        let archive = Records::init(storage.child("archive"), config()).await.unwrap();
+        let archive = archive.put_sync(0, U64::new(0), &10).await.unwrap();
+        let archive = archive.put_sync(4, U64::new(4), &14).await.unwrap();
+        let archive = archive.prune_deferred(4).await.unwrap();
+        let archive = archive.prune_deferred(8).await.unwrap();
+        assert_eq!(deletes.follows(), vec![false, true]);
+
+        // Fail only the first batch. The next one inherits the failure.
+        faults.allow(0);
+        assert!(deletes.release_one(&storage.inner).await);
+        assert!(faults.failed());
+        faults.disarm();
+        assert!(deletes.release_one(&storage.inner).await);
+        assert!(matches!(
+            archive.prune_deferred(8).await,
+            Err(Error::Journal(JournalError::Runtime(RuntimeError::Io(_))))
+        ));
+        for partition in ["keys", "values"] {
+            assert_eq!(context.scan(partition).await.unwrap().len(), 2);
+        }
+    });
+}
+
+#[test]
+fn interrupted_removal_recovers_and_allows_name_reuse() {
+    for completed in 0..=2 {
+        let (_, checkpoint) =
+            deterministic::Runner::default().start_and_recover(move |context| async move {
+                let faults = MutationFaults::default();
+                let (storage, deletes) = DeferredRemoveContext::new(MutationFaultContext {
+                    inner: context.child("storage"),
+                    faults: faults.clone(),
+                });
+                let archive = Records::init(storage.child("archive"), config()).await.unwrap();
+                let archive = archive.put_sync(0, U64::new(0), &10).await.unwrap();
+                let archive = archive.put_sync(4, U64::new(4), &14).await.unwrap();
+                let archive = archive.sync().await.unwrap();
+                let archive = archive.prune_deferred(4).await.unwrap();
+
+                // Stop before either unlink, between the two, or after both.
+                faults.allow(completed);
+                deletes.release(&storage.inner).await;
+                assert_eq!(archive.wait_for_removals().await.is_ok(), completed == 2);
+                assert_eq!(
+                    context.scan("keys").await.unwrap().len(),
+                    if completed == 0 { 2 } else { 1 }
+                );
+                assert_eq!(
+                    context.scan("values").await.unwrap().len(),
+                    if completed < 2 { 2 } else { 1 }
+                );
+            });
+
+        // A surviving index always has its value. A deleted one can start over at byte zero.
+        deterministic::Runner::from(checkpoint).start(move |context| async move {
+            let archive = Records::init(context.child("restart"), config())
+                .await
+                .unwrap();
+            assert_eq!(archive.get(Identifier::Index(4)).await.unwrap(), Some(14));
+            assert_eq!(
+                archive.get(Identifier::Index(0)).await.unwrap(),
+                (completed == 0).then_some(10)
+            );
+            drop(archive.put_sync(0, U64::new(7), &70).await.unwrap());
+            let archive = Records::init(context.child("reopen"), config())
+                .await
+                .unwrap();
+            assert_eq!(
+                archive.get(Identifier::Index(0)).await.unwrap(),
+                Some(if completed == 0 { 10 } else { 70 })
+            );
+            assert_eq!(archive.get(Identifier::Index(4)).await.unwrap(), Some(14));
+        });
+    }
+}

@@ -18,7 +18,7 @@ use crate::{
 };
 use commonware_codec::{Buf, CodecShared, FixedSize, Read, ReadExt, Write};
 use commonware_runtime::{
-    BufMut, Error as RError, Handle, SyncCompletion,
+    BufMut, Error as RError, Handle, Removal, SyncCompletion,
     telemetry::metrics::{Counter, Gauge, GaugeExt, MetricsExt as _, raw},
 };
 use commonware_utils::{Array, handles::Table, radix::Map};
@@ -400,6 +400,9 @@ struct Inner<T: Translator, E: Context, K: Array, V: CodecShared> {
     /// Individual data writes that a later sync must still cover.
     outstanding: Vec<SyncCompletion>,
 
+    /// The last batch covers every earlier deletion through its predecessor.
+    removal: Option<Removal>,
+
     /// Retired journal positions in the section containing the view's prune floor.
     pruned: PrunedPrefix,
 
@@ -554,6 +557,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
             oversized,
             pending: BTreeSet::new(),
             outstanding: Vec::new(),
+            removal: None,
             pruned: PrunedPrefix::default(),
             translator,
             keys,
@@ -680,6 +684,8 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
         data: &V,
         skip_if_index_exists: bool,
     ) -> Result<Box<Self>, Error> {
+        self.check_removal()?;
+
         // A put below the prune floor is satisfied without storing
         let oldest_allowed = self.publisher.view().oldest_allowed;
         if index < oldest_allowed {
@@ -727,8 +733,19 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
         Ok(self)
     }
 
+    /// Report a completed failure without waiting for a pending batch.
+    fn check_removal(&mut self) -> Result<(), Error> {
+        if let Some(result) = self.removal.as_ref().and_then(Removal::peek) {
+            result.map_err(crate::journal::Error::Runtime)?;
+            self.removal = None;
+        }
+        Ok(())
+    }
+
     /// See [Archive::prune].
     async fn prune(mut self: Box<Self>, min: u64) -> Result<Box<Self>, Error> {
+        self.check_removal()?;
+
         // Compare indices before rounding so the boundary can advance within a section.
         let oldest_allowed = self.publisher.view().oldest_allowed;
         if min <= oldest_allowed {
@@ -741,7 +758,11 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
         debug!(min, "pruning archive");
         let mut removed = 0;
         if start > previous {
-            (self.oversized, _) = self.oversized.prune(start).await?;
+            (self.oversized, self.removal) = self
+                .oversized
+                .start_prune(start, self.removal.take())
+                .await?;
+            self.check_removal()?;
 
             // Keep pending writes and duplicates for the remaining sections.
             self.pending = self.pending.split_off(&start);
@@ -839,6 +860,8 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
 
     /// Submit dirty sections and retain every write until it succeeds.
     async fn submit(mut self: Box<Self>) -> Result<Box<Self>, Error> {
+        self.check_removal()?;
+
         // A stopped writer rules out a new submission. Keep checking the other writers
         // for a failure and leave each receipt available to the caller.
         let mut stopped = false;
@@ -904,6 +927,9 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
 
     /// See [crate::archive::Archive::destroy].
     async fn destroy(self) -> Result<(), Error> {
+        if let Some(removal) = self.removal {
+            removal.await.map_err(crate::journal::Error::Runtime)?;
+        }
         Ok(self.oversized.destroy().await?)
     }
 
@@ -995,7 +1021,27 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
     /// earlier indices in the first retained section.
     pub async fn prune(mut self, min: u64) -> Result<Self, Error> {
         self.0 = self.0.prune(min).await?;
+        if let Some(removal) = self.0.removal.take() {
+            removal.await.map_err(crate::journal::Error::Runtime)?;
+        }
         Ok(self)
+    }
+
+    /// Hide records as in [Self::prune] and submit whole sections for deletion.
+    /// A restart can expose sections whose deletion did not finish. Once a removal fails,
+    /// puts, syncs and prunes return the failure. Destroy waits for outstanding removals.
+    /// Use [Self::wait_for_removals] to observe completion without another mutation.
+    pub async fn prune_deferred(mut self, min: u64) -> Result<Self, Error> {
+        self.0 = self.0.prune(min).await?;
+        Ok(self)
+    }
+
+    /// Wait for all submitted deletions. A failure is fatal to the archive.
+    pub async fn wait_for_removals(&self) -> Result<(), Error> {
+        if let Some(removal) = &self.0.removal {
+            removal.clone().await.map_err(crate::journal::Error::Runtime)?;
+        }
+        Ok(())
     }
 
     /// Select a single flushed candidate for `key` without I/O. The read checks the full key

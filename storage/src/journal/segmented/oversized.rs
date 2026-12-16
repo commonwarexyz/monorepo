@@ -65,7 +65,7 @@ use crate::{
     metadata::{Config as MetadataConfig, Error as MetadataError, Metadata},
 };
 use commonware_codec::{Codec, CodecFixedShared, CodecShared};
-use commonware_runtime::{Blob, Error as RError, Handle, ReadOptions, SyncCompletion};
+use commonware_runtime::{Blob, Error as RError, Handle, ReadOptions, Removal, SyncCompletion};
 use commonware_utils::sequence::U64 as SectionKey;
 use futures::future::try_join;
 use std::{
@@ -1045,15 +1045,8 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         Ok(journal)
     }
 
-    /// Remove sections below `min` from both journals and reject access to them until restart.
-    /// The floor never decreases, even if no sections exist. Returns true only on removal.
-    ///
-    /// Tracked journals retire durable validation markers before deleting their sections.
-    /// Removing each index before its values keeps the prune from stranding a reference
-    /// to deleted bytes. Recovery discards any orphaned values.
-    pub async fn prune(mut self, min: u64) -> Result<(Self, bool), Error> {
-        // Remove and durably sync tracked floors before their section names can be deleted and
-        // later reused.
+    /// Retire validation markers before either journal can delete and reuse a section name.
+    async fn retire_markers(mut self, min: u64) -> Result<Self, Error> {
         if let Some(mut tracking) = self.tracking.take() {
             let mut removed = false;
             tracking.metadata.retain(|key, _| {
@@ -1069,6 +1062,38 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
             }
             self.tracking = Some(tracking);
         }
+        Ok(self)
+    }
+
+    /// Submit the archive's index and value removals as a single ordered batch.
+    pub(crate) async fn start_prune(
+        self,
+        min: u64,
+        after: Option<Removal>,
+    ) -> Result<(Self, Option<Removal>), Error> {
+        let mut journal = self.retire_markers(min).await?;
+
+        // A crash can leave unreferenced values. Replay discards them.
+        //
+        // marker cleared -> remove indexes -> remove values
+        let mut batch = Vec::new();
+        journal.index = journal.index.release(min, &mut batch).await?;
+        journal.values = journal.values.release(min, &mut batch).await?;
+        if batch.is_empty() {
+            return Ok((journal, after));
+        }
+        let removal = journal.index.storage().start_remove_many(batch, after).await;
+        Ok((journal, Some(removal)))
+    }
+
+    /// Remove sections below `min` from both journals and reject access to them until restart.
+    /// The floor never decreases, even if no sections exist. Returns true only on removal.
+    ///
+    /// Tracked journals retire durable validation markers before deleting their sections.
+    /// Removing each index before its values keeps the prune from stranding a reference
+    /// to deleted bytes. Recovery discards any orphaned values.
+    pub async fn prune(mut self, min: u64) -> Result<(Self, bool), Error> {
+        self = self.retire_markers(min).await?;
 
         // Remove references before releasing the bytes they name.
         let index_pruned;

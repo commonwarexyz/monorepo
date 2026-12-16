@@ -103,16 +103,17 @@ where
 {
     /// Prune view-indexed archives to the given view.
     async fn prune_by_view(mut self, min_view: View) -> Self {
+        // View retention is a minimum. A restart may recover a section still being deleted.
         (
             self.verified_blocks,
             self.notarized_blocks,
             self.notarizations,
             self.finalizations,
         ) = futures::try_join!(
-            self.verified_blocks.prune(min_view.get()),
-            self.notarized_blocks.prune(min_view.get()),
-            self.notarizations.prune(min_view.get()),
-            self.finalizations.prune(min_view.get()),
+            self.verified_blocks.prune_deferred(min_view.get()),
+            self.notarized_blocks.prune_deferred(min_view.get()),
+            self.notarizations.prune_deferred(min_view.get()),
+            self.finalizations.prune_deferred(min_view.get()),
         )
         .unwrap_or_else(|e| panic!("failed to prune archives: {e}"));
         debug!(min_view = %min_view, "pruned archives");
@@ -772,8 +773,8 @@ where
 
     /// Prune the view-indexed caches below the given round.
     ///
-    /// Destroy older epochs. In the round's epoch, hide earlier views immediately. Views in
-    /// the first retained section can reappear on restart.
+    /// Destroy older epochs and hide earlier views in the retained epoch. A restart can
+    /// expose a retained section's prefix or a section whose deletion was interrupted.
     pub(crate) async fn prune_by_view(mut self, round: Round) -> Self {
         // Remove and close prunable archives from older epochs
         let new_floor = round.epoch();
@@ -791,6 +792,16 @@ where
                 notarizations: nv,
                 finalizations: fv,
             } = self.caches.remove(epoch).unwrap();
+
+            // Observe failures before tearing down any archive of the epoch.
+            futures::try_join!(
+                vb.wait_for_removals(),
+                nb.wait_for_removals(),
+                nv.wait_for_removals(),
+                fv.wait_for_removals(),
+            )
+            .expect("failed to remove pruned cache sections");
+
             vb.destroy().await.expect("failed to destroy vb");
             nb.destroy().await.expect("failed to destroy nb");
             cb.destroy().await.expect("failed to destroy cb");

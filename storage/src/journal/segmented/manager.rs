@@ -264,7 +264,7 @@ pub struct Config<F> {
 /// [SectionBuffer::wait_for_sync] before dropping its buffer. This resolves the sync's shared
 /// completion first, so caller-held sync handles report the sync's true result.
 pub struct Manager<E: Storage + Metrics, F: BufferFactory<E::Blob>> {
-    context: E,
+    pub(super) context: E,
     partition: String,
     factory: F,
 
@@ -540,8 +540,18 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
 
     /// Remove sections below `min` and raise the floor even when none exist.
     /// Return true only if a blob was removed.
-    pub async fn prune(mut self, min: u64) -> Result<(Self, bool), Error> {
-        // Remove sections below `min`, oldest first.
+    pub async fn prune(self, min: u64) -> Result<(Self, bool), Error> {
+        self.prune_into(min, None).await
+    }
+
+    /// Release writers in section order. An archive collects names from both journals so
+    /// storage can delete every index before its values in one batch.
+    pub(super) async fn prune_into(
+        mut self,
+        min: u64,
+        mut batch: Option<&mut Vec<(String, Vec<u8>)>>,
+    ) -> Result<(Self, bool), Error> {
+        // Settle a writer before releasing its blob.
         let mut pruned = false;
         while let Some(entry) = self.blobs.first_entry()
             && *entry.key() < min
@@ -551,10 +561,13 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
             let blob = blob.wait_for_sync().await?;
             let size = blob.size();
 
-            // Remove blob from storage
-            self.context
-                .remove(&self.partition, Some(&section.to_be_bytes()))
-                .await?;
+            if let Some(names) = &mut batch {
+                names.push((self.partition.clone(), section.to_be_bytes().to_vec()));
+            } else {
+                self.context
+                    .remove(&self.partition, Some(&section.to_be_bytes()))
+                    .await?;
+            }
             drop(blob);
             pruned = true;
 
