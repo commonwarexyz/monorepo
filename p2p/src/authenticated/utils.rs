@@ -421,9 +421,10 @@ const CLOSE_TIMEOUT: Duration = Duration::from_millis(50);
 /// connection gauge only after the peer actor releases its reservation.
 ///
 /// ```text
-/// tracker    send Kill -----------------------------------> process release
-/// peer                 stop sender -> abort receiver -> release
-/// probe                                                       -> test socket
+/// tracker    send Kill                       clear gauge
+///                |                             ^   |
+/// peer           +-> sender exits -> release --+   |
+/// probe                                            +-> test socket
 /// ```
 pub(super) async fn wait_for_release(host: &Host, peer: &ed25519::PublicKey, start: SystemTime) {
     let ctx = host.context();
