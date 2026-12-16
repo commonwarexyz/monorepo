@@ -40,12 +40,13 @@
 //! The executor can also prepare an input as soon as marshal
 //! reports it final, before it is ordered (see [`Reported::Final`]).
 //!
-//! The executor serves final reports only when it has no other work. It keeps up to one
-//! acknowledgement window of speculative preparations and can discard reports under load.
-//! A floor can skip inputs through the applied cursor. Final reports carry no input index,
-//! so the executor ignores reports sent before ordered delivery reaches that cursor. This
-//! also applies after a restart. Ordered inputs can still start preparation when the window
-//! fills.
+//! The executor serves final reports only when it has no other work. It limits speculative
+//! preparations to [`Config::mailbox_size`] and can discard reports under load.
+//! Ordered inputs can still start preparation when the executor reaches this limit.
+//!
+//! A floor can skip inputs through the applied cursor. Final reports carry no input index.
+//! The executor drops a hint if the last ordered index when marshal sent it is below
+//! the applied height when the executor handles it. This also applies after a restart.
 //!
 //! Preparation runs on a separate task. Execution and acknowledgement never wait for it.
 //! The executor aborts any remaining work when it acknowledges an input without executing it.

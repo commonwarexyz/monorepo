@@ -51,9 +51,10 @@
 //!
 //! # Preparation
 //!
-//! The executor [prepares](crate::executor#preparation) inputs before it executes them, as soon
-//! as the engine's marshal reports them final or once they queue behind earlier inputs, and
-//! [`Mailbox`] forwards each preparation to [`Application::prepare`] with readers of the applied
+//! The executor can [prepare](crate::executor#preparation) inputs when marshal reports
+//! them final or when they queue behind earlier inputs. It can skip early reports during
+//! catch-up or under load. [`Mailbox`] forwards each preparation to
+//! [`Application::prepare`] with readers of the applied
 //! databases. An application can use it to warm the storage an input will read, for example by
 //! prefetching the keys of a transaction's access list through [`Reader::prefetch`], so execution
 //! reads them from memory. Nothing is prepared while the databases are not open.

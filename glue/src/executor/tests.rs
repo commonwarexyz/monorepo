@@ -502,6 +502,14 @@ impl Parts {
         &self,
         context: &deterministic::Context,
     ) -> (Handle<Result<(), Halt>>, TestInbox, TestMailbox) {
+        self.start_with_mailbox(context, NZUsize!(16)).await
+    }
+
+    async fn start_with_mailbox(
+        &self,
+        context: &deterministic::Context,
+        mailbox_size: NonZeroUsize,
+    ) -> (Handle<Result<(), Halt>>, TestInbox, TestMailbox) {
         let config = Config {
             execute: self.adder.clone(),
             consumer: self.consumer.clone(),
@@ -521,7 +529,7 @@ impl Parts {
                 replay_buffer: NZUsize!(1024),
                 codec_config: (),
             },
-            mailbox_size: NZUsize!(16),
+            mailbox_size,
             strategy: Sequential,
         };
         let (executor, inbox, mailbox) =
@@ -1959,7 +1967,8 @@ fn execution_does_not_wait_for_preparation_and_aborts_it() {
 fn a_burst_of_final_inputs_does_not_delay_execution() {
     deterministic::Runner::default().start(|context| async move {
         let parts = Parts::default();
-        let (_executor, mut inbox, _) = parts.start(&context).await;
+        // Final reports can fill two acknowledgement windows before ordered delivery.
+        let (_executor, mut inbox, _) = parts.start_with_mailbox(&context, NZUsize!(32)).await;
         let finals: Vec<_> = (100..1_100).map(|index| (index, 1)).collect();
         report_final(&mut inbox, &finals);
         let before = parts.adder.clones.count();
@@ -1976,14 +1985,14 @@ fn a_burst_of_final_inputs_does_not_delay_execution() {
         );
         // Even finished preparations keep a handle until ordered delivery. A second burst
         // must not accumulate more handles or prevent ordered work from starting.
-        until(&context, || parts.adder.prepared.lock().len() >= 16).await;
+        until(&context, || parts.adder.prepared.lock().len() >= 32).await;
         let full = parts.adder.clones.count();
         report_final(&mut inbox, &[(1_100, 1)]);
         context.sleep(Duration::from_millis(10)).await;
         assert_eq!(parts.adder.clones.count(), full);
         assert_eq!(
             sorted(&parts.adder.prepared),
-            (100..116).collect::<Vec<_>>()
+            (100..132).collect::<Vec<_>>()
         );
 
         // The executor clones the adder for both executions and to prepare input 3.

@@ -74,7 +74,7 @@ pub struct Config<X, R, T: Translator, C, S> {
     pub start: Start,
     /// Storage of the executed chain.
     pub store: StoreConfig<T, C>,
-    /// Capacity of the executor's mailbox.
+    /// Capacity of each executor mailbox. Also limits speculative preparations.
     pub mailbox_size: NonZeroUsize,
     /// Strategy for computing the digests of the genesis block and of archived blocks read back
     /// by height.
@@ -132,8 +132,9 @@ struct Delivered<A> {
 
 /// The preparations of inputs ahead of their execution in the current run.
 ///
-/// Limit speculation to one acknowledgement window. Ordered inputs can still start
-/// preparations when that window fills. Marshal bounds them by its own delivery window.
+/// Marshal can report final inputs well ahead of its ordered delivery window.
+/// Bound speculative work by the final report mailbox. Ordered inputs can still
+/// start preparations when this limit is reached.
 struct Preparations<D> {
     /// Preparations, running or finished, of inputs that have not settled, by input digest.
     prepared: HashMap<D, Handle<()>>,
@@ -145,16 +146,18 @@ struct Preparations<D> {
     settled: VecDeque<D>,
     /// The members of `settled`.
     recent: HashSet<D>,
-    capacity: NonZeroUsize,
+    ack_window: NonZeroUsize,
+    speculative_limit: NonZeroUsize,
 }
 
 impl<D: Copy + Eq + Hash> Preparations<D> {
-    fn new(capacity: NonZeroUsize) -> Self {
+    fn new(ack_window: NonZeroUsize, speculative_limit: NonZeroUsize) -> Self {
         Self {
             prepared: HashMap::new(),
             settled: VecDeque::new(),
             recent: HashSet::new(),
-            capacity,
+            ack_window,
+            speculative_limit,
         }
     }
 
@@ -173,7 +176,7 @@ impl<D: Copy + Eq + Hash> Preparations<D> {
             return;
         }
         self.settled.push_back(input);
-        if self.settled.len() > self.capacity.get() {
+        if self.settled.len() > self.ack_window.get() {
             let oldest = self.settled.pop_front().expect("settled is not empty");
             self.recent.remove(&oldest);
         }
@@ -347,7 +350,7 @@ where
             inputs: VecDeque::new(),
             execution: None,
             delivered: VecDeque::new(),
-            preparations: Preparations::new(ack_window),
+            preparations: Preparations::new(ack_window, mailbox_size),
             pruned: Height::zero(),
             subscribers: BTreeMap::new(),
             restores: Vec::new(),
@@ -412,7 +415,7 @@ where
                     // A floor can skip inputs through the applied cursor. Check where marshal
                     // was when it sent the hint, even if ordered delivery has since caught up.
                     if after >= self.store.applied().get()
-                        && self.preparations.prepared.len() < self.preparations.capacity.get()
+                        && self.preparations.prepared.len() < self.preparations.speculative_limit.get()
                     {
                         self.prepare(input);
                     }
