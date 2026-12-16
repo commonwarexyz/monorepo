@@ -181,6 +181,64 @@ impl<D: Digest> ProposalPaths<D> {
     }
 }
 
+/// Per-chain cache of derived `(parent, payload) -> child` extension headers within one view.
+///
+/// Distinct voters routinely carry identical extension blocks on a chain; caching each edge avoids
+/// recomputing the same header SHA-256 across every voter in a quorum.
+/// Cached derived extension edge: `(parent, payload, derived_child)`.
+type DerivedEdge<D> = (BlockRef<D>, D, BlockRef<D>);
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EdgeCache<D: Digest> {
+    chains: Vec<Vec<DerivedEdge<D>>>,
+}
+
+impl<D: Digest> EdgeCache<D> {
+    pub(crate) fn new(chains: usize) -> Self {
+        Self {
+            chains: vec![Vec::new(); chains],
+        }
+    }
+
+    fn resolve<H, S>(
+        &mut self,
+        leader: &LeaderBlock<S, D>,
+        chain: ChainId,
+        parent: BlockRef<D>,
+        payload: D,
+    ) -> Result<BlockRef<D>, Error>
+    where
+        H: Hasher<Digest = D>,
+        S: Scheme,
+    {
+        let entries = &mut self.chains[chain.index()];
+        if let Some((_, _, child)) = entries.iter().find(|(cached_parent, cached_payload, _)| {
+            *cached_parent == parent && *cached_payload == payload
+        }) {
+            return Ok(*child);
+        }
+        let height = parent
+            .height()
+            .get()
+            .checked_add(1)
+            .ok_or(Error::HeightOverflow)?;
+        let header = TransactionBlockHeader::new(
+            leader.round().epoch(),
+            chain,
+            Height::new(height),
+            parent.digest(),
+            payload,
+        )
+        .map_err(|_| Error::HeightOverflow)?;
+        let child = header.block_ref::<H>();
+        // Keep cache bounded per chain against adversarial unique-payload floods.
+        if entries.len() < 256 {
+            entries.push((parent, payload, child));
+        }
+        Ok(child)
+    }
+}
+
 /// Reconstructed vote extensions, each seeded with its endorsed proposal block.
 ///
 /// The seed supplies the parent for the first extension edge. Proposal prefixes remain in
@@ -191,11 +249,12 @@ pub(crate) struct VotePaths<D: Digest> {
 }
 
 impl<D: Digest> VotePaths<D> {
-    /// Reconstructs the paths authenticated by `vote`.
-    pub(crate) fn new<H, S>(
+    /// Reconstructs the paths authenticated by `vote`, reusing cached extension header hashes.
+    pub(crate) fn new_cached<H, S>(
         leader: DigestedLeader<'_, S, D>,
         proposals: &ProposalPaths<D>,
         vote: &VoteBody<D>,
+        cache: &mut EdgeCache<D>,
     ) -> Result<Self, Error>
     where
         H: Hasher<Digest = D>,
@@ -215,11 +274,30 @@ impl<D: Digest> VotePaths<D> {
             let position = vote.positions()[index];
             let extension = vote.extensions().get(index).ok_or(Error::Vote)?;
             let mut path = Vec::with_capacity(1 + extension.len());
-            path.push(proposals.block(chain, position)?);
-            append_payloads::<H, S, D>(leader.block(), chain, &mut path, extension.payloads())?;
+            let mut parent = proposals.block(chain, position)?;
+            path.push(parent);
+            for payload in extension.payloads() {
+                parent = cache.resolve::<H, S>(leader.block(), chain, parent, *payload)?;
+                path.push(parent);
+            }
             chains.push(path);
         }
         Ok(Self { chains })
+    }
+
+    /// Reconstructs the paths authenticated by `vote`.
+    #[allow(dead_code)]
+    pub(crate) fn new<H, S>(
+        leader: DigestedLeader<'_, S, D>,
+        proposals: &ProposalPaths<D>,
+        vote: &VoteBody<D>,
+    ) -> Result<Self, Error>
+    where
+        H: Hasher<Digest = D>,
+        S: Scheme,
+    {
+        let mut cache = EdgeCache::new(proposals.len());
+        Self::new_cached::<H, S>(leader, proposals, vote, &mut cache)
     }
 
     /// Returns one extension, including its endorsed proposal block at index zero.

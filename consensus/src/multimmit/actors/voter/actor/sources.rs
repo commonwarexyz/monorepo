@@ -547,24 +547,38 @@ where
             async move { mailbox.wait_for_capacity().await }
         }));
         let timers = gates.allows(Source::Timer, None);
-        let sleep = |deadline: Option<SystemTime>| deadline.map(|at| self.context.sleep_until(at));
-        let mut view = pin!(sleep(
-            timers
-                .then(|| self.timers.deadline(TimerKind::View))
-                .flatten()
-        ));
-        let mut production = pin!(sleep(
-            timers
-                .then(|| self.timers.deadline(TimerKind::Production))
-                .flatten()
-        ));
-        let mut pace = pin!(sleep(
-            timers
-                .then(|| self.timers.deadline(TimerKind::Pace))
-                .flatten()
-        ));
-        let mut publication = pin!(sleep(self.egress.next_attempt()));
-        let mut heartbeat = pin!(sleep(Some(self.timers.heartbeat_at())));
+        // Register at most one sleep for the earliest active deadline, preserving exact priority
+        // order (View > Production > Pace > Publication > Heartbeat) on equal deadlines.
+        let candidates: [(Option<SystemTime>, Source, u8); 5] = [
+            (
+                timers
+                    .then(|| self.timers.deadline(TimerKind::View))
+                    .flatten(),
+                Source::Timer,
+                0,
+            ),
+            (
+                timers
+                    .then(|| self.timers.deadline(TimerKind::Production))
+                    .flatten(),
+                Source::Timer,
+                1,
+            ),
+            (
+                timers
+                    .then(|| self.timers.deadline(TimerKind::Pace))
+                    .flatten(),
+                Source::Timer,
+                2,
+            ),
+            (self.egress.next_attempt(), Source::Publication, 3),
+            (Some(self.timers.heartbeat_at()), Source::Heartbeat, 4),
+        ];
+        let earliest = candidates
+            .into_iter()
+            .filter_map(|(deadline, source, kind)| deadline.map(|at| (at, kind, source)))
+            .min_by_key(|&(at, kind, _)| (at, kind));
+        let mut next_timer = pin!(earliest.map(|(at, _, _)| self.context.sleep_until(at)));
         let (source, event) = poll_fn(|cx| {
             if gates.allows(Source::Persistence, None)
                 && let Poll::Ready(event) =
@@ -582,20 +596,17 @@ where
                     }
                 }
             }
-            if poll_optional(view.as_mut(), cx).is_ready() {
-                return Poll::Ready((Some(Source::Timer), RuntimeEvent::ViewTimer));
-            }
-            if poll_optional(production.as_mut(), cx).is_ready() {
-                return Poll::Ready((Some(Source::Timer), RuntimeEvent::ProductionTimer));
-            }
-            if poll_optional(pace.as_mut(), cx).is_ready() {
-                return Poll::Ready((Some(Source::Timer), RuntimeEvent::PaceTimer));
-            }
-            if poll_optional(publication.as_mut(), cx).is_ready() {
-                return Poll::Ready((Some(Source::Publication), RuntimeEvent::Publication));
-            }
-            if poll_optional(heartbeat.as_mut(), cx).is_ready() {
-                return Poll::Ready((Some(Source::Heartbeat), RuntimeEvent::Heartbeat));
+            if let Some((_, kind, source)) = earliest
+                && poll_optional(next_timer.as_mut(), cx).is_ready()
+            {
+                let event = match kind {
+                    0 => RuntimeEvent::ViewTimer,
+                    1 => RuntimeEvent::ProductionTimer,
+                    2 => RuntimeEvent::PaceTimer,
+                    3 => RuntimeEvent::Publication,
+                    _ => RuntimeEvent::Heartbeat,
+                };
+                return Poll::Ready((Some(source), event));
             }
             for (source, arm) in [
                 (Source::Completion, Arm::Verification),

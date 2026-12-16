@@ -175,12 +175,19 @@ impl<S: Scheme, D: Digest> Artifact<S, D> {
         kind: ArtifactKind,
         value: &T,
     ) -> ArtifactId<D> {
-        ArtifactId(artifact_digest::<H>(kind, value.encode().as_ref()))
+        super::primitives::with_encoded_bytes(value, |bytes| {
+            ArtifactId(artifact_digest::<H>(kind, bytes))
+        })
     }
 
     /// Computes a domain-separated identifier for the encoded artifact.
     pub fn id<H: Hasher<Digest = D>>(&self) -> ArtifactId<D> {
-        self.id_with_scratch::<H>(&mut Vec::new())
+        let kind = self.kind();
+        each_artifact!(self, value => {
+            super::primitives::with_encoded_bytes(value, |bytes| {
+                ArtifactId(artifact_digest::<H>(kind, bytes))
+            })
+        })
     }
 
     pub(crate) fn id_with_scratch<H: Hasher<Digest = D>>(

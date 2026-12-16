@@ -7,10 +7,9 @@ use crate::multimmit::{
         ChainId, CodecConfig, DigestedLeader, Error, Extension, LeaderBlock, Position, VoteBody,
     },
 };
-use commonware_codec::Encode;
 use commonware_cryptography::{Digest, certificate::Signers};
 use commonware_utils::Participant;
-use core::num::NonZeroUsize;
+use core::{cmp::Ordering, num::NonZeroUsize};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl<D: Digest> Tally<D> {
@@ -113,14 +112,58 @@ fn deviation_for<S: Scheme, D: Digest>(
     reference: &[Extension<D>],
     paths: &[Extension<D>],
 ) -> Option<Deviation> {
-    let positions = body
-        .positions()
-        .iter()
-        .zip(leader.proposals())
-        .enumerate()
-        .filter(|(_, (position, proposal))| position.get() < proposal.payloads().len() as u32)
-        .map(|(chain, (position, _))| PositionDeviation::new(ChainId::new(chain as u32), *position))
-        .collect::<Vec<_>>();
+    let positions = {
+        let mut tips = [0u32; crate::multimmit::simd::LANE_WIDTH];
+        let chains = leader.proposals().len();
+        if chains <= crate::multimmit::simd::LANE_WIDTH {
+            for (i, proposal) in leader.proposals().iter().enumerate() {
+                tips[i] = proposal.payloads().len() as u32;
+            }
+            crate::multimmit::simd::differing_position_mask(body.positions(), &tips[..chains])
+                .map_or_else(
+                    || {
+                        body.positions()
+                            .iter()
+                            .zip(leader.proposals())
+                            .enumerate()
+                            .filter(|(_, (position, proposal))| {
+                                position.get() < proposal.payloads().len() as u32
+                            })
+                            .map(|(chain, (position, _))| {
+                                PositionDeviation::new(ChainId::new(chain as u32), *position)
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                    |mut mask| {
+                        let mut devs = Vec::with_capacity(mask.count_ones() as usize);
+                        while mask != 0 {
+                            let chain = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            let position = body.positions()[chain];
+                            if position.get() < tips[chain] {
+                                devs.push(PositionDeviation::new(
+                                    ChainId::new(chain as u32),
+                                    position,
+                                ));
+                            }
+                        }
+                        devs
+                    },
+                )
+        } else {
+            body.positions()
+                .iter()
+                .zip(leader.proposals())
+                .enumerate()
+                .filter(|(_, (position, proposal))| {
+                    position.get() < proposal.payloads().len() as u32
+                })
+                .map(|(chain, (position, _))| {
+                    PositionDeviation::new(ChainId::new(chain as u32), *position)
+                })
+                .collect::<Vec<_>>()
+        }
+    };
     let extensions = body
         .extensions()
         .iter()
@@ -141,37 +184,59 @@ fn deviation_for<S: Scheme, D: Digest>(
     Some(Deviation::new(signer, positions, extensions))
 }
 
-/// Selects the reference extension vector: the most common among votes at every proposal tip
-/// (or among all votes when none is), ties broken by the smallest encoding.
+/// Compares two extension payload slices by canonical tie-break preference.
+///
+/// Shorter extensions win; ties of equal length break lexicographically smaller.
+pub(super) fn compare_extension_preference<D: Digest>(left: &[D], right: &[D]) -> Ordering {
+    right.len().cmp(&left.len()).then_with(|| right.cmp(left))
+}
+
+/// Selects the per-chain reference extension vector: for each chain independently, the most common
+/// extension among votes at that chain's proposal tip (or among all votes when none reached that
+/// tip), breaking ties by shorter length then lexicographically smaller payloads.
 pub(super) fn canonical_reference<'a, S: Scheme, D: Digest>(
     leader: &LeaderBlock<S, D>,
     votes: impl IntoIterator<Item = (&'a [Position], &'a [Extension<D>])>,
 ) -> Vec<Extension<D>> {
-    let mut standard_candidates = BTreeMap::<&[Extension<D>], usize>::new();
-    let mut all_candidates = BTreeMap::<&[Extension<D>], usize>::new();
+    let chains = leader.proposals().len();
+    let tip_lengths: Vec<u32> = leader
+        .proposals()
+        .iter()
+        .map(|proposal| proposal.payloads().len() as u32)
+        .collect();
+    let mut standard_counts: Vec<BTreeMap<&'a [D], usize>> =
+        (0..chains).map(|_| BTreeMap::new()).collect();
+    let mut all_counts: Vec<BTreeMap<&'a [D], usize>> =
+        (0..chains).map(|_| BTreeMap::new()).collect();
     for (positions, extensions) in votes {
-        *all_candidates.entry(extensions).or_default() += 1;
-        let at_tips = positions
-            .iter()
-            .zip(leader.proposals())
-            .all(|(position, proposal)| position.get() == proposal.payloads().len() as u32);
-        if at_tips {
-            *standard_candidates.entry(extensions).or_default() += 1;
+        for chain in 0..chains {
+            let ext = extensions[chain].payloads();
+            *all_counts[chain].entry(ext).or_default() += 1;
+            if positions[chain].get() == tip_lengths[chain] {
+                *standard_counts[chain].entry(ext).or_default() += 1;
+            }
         }
     }
 
-    let candidates = if standard_candidates.is_empty() {
-        all_candidates
-    } else {
-        standard_candidates
-    };
-    candidates
-        .into_iter()
-        .max_by(|(left_value, left_count), (right_value, right_count)| {
-            left_count
-                .cmp(right_count)
-                .then_with(|| right_value.encode().cmp(&left_value.encode()))
-        })
-        .map(|(extensions, _)| extensions.to_vec())
-        .expect("a tally always contains at least one vote")
+    let mut reference = Vec::with_capacity(chains);
+    for chain in 0..chains {
+        let candidates = if standard_counts[chain].is_empty() {
+            &all_counts[chain]
+        } else {
+            &standard_counts[chain]
+        };
+        let best = candidates
+            .iter()
+            .max_by(|(left_ext, left_count), (right_ext, right_count)| {
+                left_count
+                    .cmp(right_count)
+                    .then_with(|| compare_extension_preference(left_ext, right_ext))
+            })
+            .map(|(ext, _)| *ext)
+            .expect("a tally always contains at least one vote");
+        reference.push(
+            Extension::new(best.to_vec(), best.len()).expect("extension came from a valid vote"),
+        );
+    }
+    reference
 }

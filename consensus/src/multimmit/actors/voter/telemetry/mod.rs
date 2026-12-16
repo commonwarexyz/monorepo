@@ -228,8 +228,13 @@ impl<D: Digest> Telemetry<D> {
                 .try_set(usize::from(producer.pipeline_blocked()));
             self.stall.observe(producer, now);
         }
-        self.view_started_at
-            .retain(|view, _| *view > progress.retired_view);
+        while self
+            .view_started_at
+            .first_key_value()
+            .is_some_and(|(&view, _)| view <= progress.retired_view)
+        {
+            self.view_started_at.pop_first();
+        }
         progress.view
     }
 

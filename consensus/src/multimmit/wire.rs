@@ -17,7 +17,7 @@ use crate::{
     types::Epoch,
 };
 use bytes::{BufMut, Bytes};
-use commonware_codec::{Buf, Encode as _, EncodeSize, Error as CodecError, Read, ReadExt, Write};
+use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, ReadExt, Write};
 use commonware_cryptography::{Digest, Hasher};
 use commonware_runtime::telemetry::metrics::EncodeLabelValue;
 #[cfg(any(test, feature = "mocks"))]
@@ -115,6 +115,7 @@ pub struct Envelope<M> {
 
 impl<M> Envelope<M> {
     /// Frames `payload` for one epoch.
+    #[cfg(any(test, feature = "mocks"))]
     pub const fn new(epoch: Epoch, payload: M) -> Self {
         Self { epoch, payload }
     }
@@ -495,6 +496,18 @@ impl<D: Digest> Frame<D> {
     ///
     /// Leader blocks return `None` because they travel only as a [`ConsensusMessage::Proposal`]
     /// with their parent.
+    /// Encodes `[WIRE_VERSION][epoch][tag][payload]` directly from a borrowed payload without cloning.
+    fn encode_tagged<T: Write + EncodeSize>(epoch: Epoch, tag: u8, payload: &T) -> Bytes {
+        let size = WIRE_VERSION.encode_size() + epoch.encode_size() + 1 + payload.encode_size();
+        let mut buf = bytes::BytesMut::with_capacity(size);
+        WIRE_VERSION.write(&mut buf);
+        epoch.write(&mut buf);
+        tag.write(&mut buf);
+        payload.write(&mut buf);
+        debug_assert_eq!(buf.len(), size);
+        buf.freeze()
+    }
+
     pub(crate) fn artifact<H: Hasher<Digest = D>, S: Scheme>(
         epoch: Epoch,
         artifact: &Artifact<S, D>,
@@ -502,52 +515,48 @@ impl<D: Digest> Frame<D> {
         let (plane, bytes, relay) = match artifact {
             Artifact::TransactionBlock(block) => (
                 Plane::Data,
-                Envelope::new(epoch, DataMessage::Block(block.clone())).encode(),
+                Self::encode_tagged(epoch, DATA_BLOCK, block),
                 Some(block.header().digest::<H>()),
             ),
             Artifact::DaVote(vote) => (
                 Plane::Data,
-                Envelope::new(epoch, DataMessage::DaVote(vote.clone())).encode(),
+                Self::encode_tagged(epoch, DATA_DA_VOTE, vote),
                 None,
             ),
             Artifact::DaCertificate(certificate) => (
                 Plane::Data,
-                Envelope::new(epoch, DataMessage::DaCertificate(certificate.clone())).encode(),
+                Self::encode_tagged(epoch, DATA_DA_CERTIFICATE, certificate),
                 None,
             ),
             Artifact::LeaderBlock(_) => return None,
             Artifact::Vote(vote) => (
                 Plane::Consensus,
-                Envelope::new(epoch, ConsensusMessage::Vote(vote.clone())).encode(),
+                Self::encode_tagged(epoch, CONSENSUS_VOTE, vote),
                 None,
             ),
             Artifact::NoVote(vote) => (
                 Plane::Consensus,
-                Envelope::new(epoch, ConsensusMessage::<S, D>::NoVote(vote.clone())).encode(),
+                Self::encode_tagged(epoch, CONSENSUS_NOVOTE, vote),
                 None,
             ),
             Artifact::Nullify(nullify) => (
                 Plane::Consensus,
-                Envelope::new(epoch, ConsensusMessage::<S, D>::Nullify(nullify.clone())).encode(),
+                Self::encode_tagged(epoch, CONSENSUS_NULLIFY, nullify),
                 None,
             ),
             Artifact::Nullification(nullification) => (
                 Plane::Certificate,
-                Envelope::new(
-                    epoch,
-                    CertificateMessage::<S, D>::Nullification(nullification.clone()),
-                )
-                .encode(),
+                Self::encode_tagged(epoch, CERTIFICATE_NULLIFICATION, nullification),
                 None,
             ),
             Artifact::Vqc(certificate) => (
                 Plane::Certificate,
-                Envelope::new(epoch, CertificateMessage::Vqc(certificate.clone())).encode(),
+                Self::encode_tagged(epoch, CERTIFICATE_VQC, certificate),
                 None,
             ),
             Artifact::Lqc(certificate) => (
                 Plane::Certificate,
-                Envelope::new(epoch, CertificateMessage::Lqc(certificate.clone())).encode(),
+                Self::encode_tagged(epoch, CERTIFICATE_LQC, certificate),
                 None,
             ),
         };
@@ -564,13 +573,28 @@ impl<D: Digest> Frame<D> {
         block: &SignedLeaderBlock<S, D>,
         parent: Option<&Vqc<S, D>>,
     ) -> Self {
-        let message = ConsensusMessage::Proposal {
-            block: Box::new(block.clone()),
-            parent: parent.map(|parent| Box::new(parent.clone())),
-        };
+        let parent_size = parent.map_or(0, EncodeSize::encode_size);
+        let size = WIRE_VERSION.encode_size()
+            + epoch.encode_size()
+            + 2
+            + parent_size
+            + block.encode_size();
+        let mut buf = bytes::BytesMut::with_capacity(size);
+        WIRE_VERSION.write(&mut buf);
+        epoch.write(&mut buf);
+        CONSENSUS_PROPOSAL.write(&mut buf);
+        match parent {
+            None => PARENT_OMITTED.write(&mut buf),
+            Some(parent) => {
+                PARENT_ATTACHED.write(&mut buf);
+                parent.write(&mut buf);
+            }
+        }
+        block.write(&mut buf);
+        debug_assert_eq!(buf.len(), size);
         Self {
             plane: Plane::Consensus,
-            bytes: Envelope::new(epoch, message).encode(),
+            bytes: buf.freeze(),
             relay: None,
         }
     }
@@ -726,7 +750,7 @@ mod tests {
         types::{Height, Participant, Round, View},
     };
     use bytes::{BufMut, BytesMut};
-    use commonware_codec::Decode as _;
+    use commonware_codec::{Decode as _, Encode as _};
     use commonware_cryptography::{
         Sha256,
         bls12381::primitives::variant::{MinPk, MinSig},

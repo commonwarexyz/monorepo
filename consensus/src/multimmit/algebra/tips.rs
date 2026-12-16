@@ -16,7 +16,7 @@ use crate::multimmit::{
 use commonware_cryptography::{Digest, Hasher};
 use commonware_utils::Participant;
 use core::mem::size_of;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Incremental extraction state for one sticky leader vote pool.
 ///
@@ -35,6 +35,7 @@ pub(crate) struct PoolExtractor<D: Digest> {
     best_supported: Vec<Option<BlockRef<D>>>,
     max_child_support: Vec<BTreeMap<BlockRef<D>, usize>>,
     ancestry: PathIndex<D>,
+    edge_cache: super::path::EdgeCache<D>,
     len: usize,
 }
 
@@ -65,6 +66,7 @@ impl<D: Digest> PoolExtractor<D> {
             best_supported: vec![None; config.chains()],
             max_child_support: vec![BTreeMap::new(); config.chains()],
             ancestry,
+            edge_cache: super::path::EdgeCache::new(config.chains()),
             len: 0,
         })
     }
@@ -93,10 +95,11 @@ impl<D: Digest> PoolExtractor<D> {
             return Err(Error::Vote);
         }
 
-        let paths = VotePaths::new::<H, S>(
+        let paths = VotePaths::new_cached::<H, S>(
             DigestedLeader::with_digest(leader, self.leader),
             &self.proposals,
             body,
+            &mut self.edge_cache,
         )?;
         paths.validate_extensions(&self.ancestry)?;
 
@@ -590,22 +593,25 @@ impl<D: Digest> PreparedVotes<D> {
         }
 
         let proposals = ProposalPaths::new::<H, S>(leader)?;
-        let mut signers = BTreeSet::new();
-        let mut prepared = Vec::new();
+        let mut edge_cache = super::path::EdgeCache::new(proposals.len());
+        let mut signers_seen = vec![false; config.participants()];
+        let mut prepared = Vec::with_capacity(config.view_quorum());
         for (signer, body) in votes {
-            if usize::from(signer) >= config.participants() {
+            let signer_idx = usize::from(signer);
+            if signer_idx >= config.participants() {
                 return Err(Error::Signer);
             }
-            if !signers.insert(signer) {
+            if signers_seen[signer_idx] {
                 return Err(Error::Quorum);
             }
+            signers_seen[signer_idx] = true;
             if prepared.len() == config.participants() {
                 return Err(Error::Quorum);
             }
             if body.validate(config).is_err() {
                 return Err(Error::Vote);
             }
-            let paths = VotePaths::new::<H, S>(digested, &proposals, body)?;
+            let paths = VotePaths::new_cached::<H, S>(digested, &proposals, body, &mut edge_cache)?;
             prepared.push(PreparedVote {
                 positions: body.positions().to_vec(),
                 paths,
@@ -643,6 +649,23 @@ impl<D: Digest> PreparedVotes<D> {
             return Err(Error::Quorum);
         }
         let proposal = self.proposals.chain(chain)?;
+        let max_pos = proposal.len().saturating_sub(1);
+        if self.votes.len() <= crate::multimmit::simd::LANE_WIDTH && max_pos <= u8::MAX as usize {
+            let mut packed = [0u8; crate::multimmit::simd::LANE_WIDTH];
+            for (slot, vote) in self.votes.iter().enumerate() {
+                let position = vote.positions.get(chain.index()).ok_or(Error::Vote)?.get() as usize;
+                if position >= proposal.len() {
+                    return Err(Error::Vote);
+                }
+                packed[slot] = position as u8;
+            }
+            return Ok(crate::multimmit::simd::rank_position_u8(
+                &packed,
+                self.votes.len(),
+                max_pos as u8,
+                rank,
+            ));
+        }
         let mut counts = vec![0usize; proposal.len()];
         for vote in &self.votes {
             let position = vote.positions.get(chain.index()).ok_or(Error::Vote)?;
@@ -658,14 +681,20 @@ impl<D: Digest> PreparedVotes<D> {
         base: BlockRef<D>,
         threshold: usize,
     ) -> Result<BlockRef<D>, Error> {
-        let mut support = BTreeMap::<BlockRef<D>, usize>::new();
+        // Flat small-vector counting avoids BTreeMap node allocations in the common case where
+        // only a handful of distinct blocks sit above `base` on one chain.
+        let mut support: Vec<(BlockRef<D>, usize)> = Vec::new();
         for vote in &self.votes {
             let mut path = vote.chain(&self.proposals, chain)?;
             if !path.any(|block| *block == base) {
                 continue;
             }
             for block in path {
-                *support.entry(*block).or_default() += 1;
+                if let Some((_, count)) = support.iter_mut().find(|(b, _)| b == block) {
+                    *count += 1;
+                } else {
+                    support.push((*block, 1));
+                }
             }
         }
 
@@ -679,18 +708,26 @@ impl<D: Digest> PreparedVotes<D> {
     }
 
     fn max_child_support(&self, chain: ChainId, tip: BlockRef<D>) -> Result<usize, Error> {
-        let mut children = BTreeMap::<BlockRef<D>, usize>::new();
+        let mut children: Vec<(BlockRef<D>, usize)> = Vec::new();
         for vote in &self.votes {
             let mut path = vote.chain(&self.proposals, chain)?;
             if path.any(|block| *block == tip)
                 && let Some(child) = path.next()
             {
-                *children.entry(*child).or_default() += 1;
+                if let Some((_, count)) = children.iter_mut().find(|(b, _)| b == child) {
+                    *count += 1;
+                } else {
+                    children.push((*child, 1));
+                }
             }
         }
         // Every future carry beyond this tip must support one exact immediate child.
         // Unseen voters and Byzantine replacements can add at most unseen + f support.
-        Ok(children.into_values().max().unwrap_or(0))
+        Ok(children
+            .into_iter()
+            .map(|(_, count)| count)
+            .max()
+            .unwrap_or(0))
     }
 }
 

@@ -10,7 +10,7 @@ use crate::multimmit::{
     actors::util::{gated, some_or_pending},
     machine::{BarrierAck, MAX_INFLIGHT_BARRIERS, Snapshot},
     scheme::Scheme,
-    storage::{JournalRecord, SafetyJournal, SnapshotError, SnapshotStore},
+    storage::{SafetyJournal, SnapshotError, SnapshotStore},
 };
 use commonware_actor::mailbox;
 use commonware_cryptography::{Digest, Hasher};
@@ -316,14 +316,13 @@ where
         let journal = self.journal.take().expect(JOURNAL_PRESENT);
         let point = self.hooks.appending(&append.job);
         self.hooks.before_append(point, &*self.context).await;
-        let (journal, ack) = journal
+        let (journal, ack, encoded_size) = journal
             .append_persist(&append.job)
             .await
             .map_err(|error| self.append_fault(error.into(), &append.root))?;
         self.journal = Some(journal);
         let appended_at = self.context.current();
         self.hooks.after_append(point, appended_at).await;
-        let encoded_size = JournalRecord::encoded_size(&append.job);
         let event_count = append.job.events().len();
         let urgent_behind_sync = self.sync.is_some() && append.job.urgent();
         self.pending.push_back(Pending {

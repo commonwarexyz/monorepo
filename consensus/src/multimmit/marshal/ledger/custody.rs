@@ -203,32 +203,25 @@ where
             if let Some(size) = retry {
                 self.subscribing.insert(block, Subscription::Reading(size));
                 let buffer = self.buffer.clone();
-                self.spawn(
-                    "resubscribe",
-                    async move { buffer.get(block.digest()).await },
-                    move |found| {
-                        Event::Buffered(block, None, found.map(|body| body.inner_shared()))
-                    },
-                );
+                self.jobs.push(async move {
+                    let found = buffer.get(block.digest()).await;
+                    Event::Buffered(block, None, found.map(|body| body.inner_shared()))
+                });
                 continue;
             }
             let receiver = self.buffer.subscribe(block.digest());
             let (cancel, canceled) = oneshot::channel::<()>();
             self.subscribing
                 .insert(block, Subscription::Listening { _cancel: cancel });
-            self.spawn(
-                "subscribe",
-                async move {
-                    select! {
-                        found = receiver => found.map_or_else(
-                            |_| Event::BufferClosed,
-                            |body| Event::Buffered(block, None, Some(body.inner_shared())),
-                        ),
-                        _ = canceled => Event::Canceled,
-                    }
-                },
-                std::convert::identity,
-            );
+            self.jobs.push(async move {
+                select! {
+                    found = receiver => found.map_or_else(
+                        |_| Event::BufferClosed,
+                        |body| Event::Buffered(block, None, Some(body.inner_shared())),
+                    ),
+                    _ = canceled => Event::Canceled,
+                }
+            });
         }
     }
 

@@ -1861,32 +1861,20 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
                 self.observe_leader::<H>(
                     id,
                     observation,
-                    block.block().clone(),
+                    block.block(),
                     Some(key.leader),
                     claim.retains(key),
                 )?;
             }
             Artifact::Vqc(certificate) => {
                 let derived = claim.derived_leader();
-                self.observe_leader::<H>(
-                    id,
-                    observation,
-                    certificate.leader().clone(),
-                    derived,
-                    true,
-                )?;
+                self.observe_leader::<H>(id, observation, certificate.leader(), derived, true)?;
                 let derivations = claim.derivations.take();
                 self.observe_vqc::<H>(id, observation, certificate, claim, derivations)?;
             }
             Artifact::Lqc(certificate) => {
                 let derived = claim.derived_leader();
-                self.observe_leader::<H>(
-                    id,
-                    observation,
-                    certificate.leader().clone(),
-                    derived,
-                    true,
-                )?;
+                self.observe_leader::<H>(id, observation, certificate.leader(), derived, true)?;
                 let proof = LqcProof::new(id.certificate(), Arc::clone(&artifact))
                     .ok_or(FinalityError::Invariant)?;
                 self.observe_lqc::<H>(
@@ -2168,11 +2156,11 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
         &mut self,
         source: ArtifactId<D>,
         observation: Observation,
-        leader: LeaderBlock<S, D>,
+        leader: &LeaderBlock<S, D>,
         digest: Option<D>,
         retained: bool,
     ) -> Result<(), FinalityError> {
-        let key = pool_key::<H, S, D>(&leader, digest);
+        let key = pool_key::<H, S, D>(leader, digest);
         if !retained {
             // Without a direct pool or another claim, nothing can settle the pool's pending
             // votes.
@@ -2188,14 +2176,14 @@ impl<S: Scheme, D: Digest> FinalityState<S, D> {
 
         if let Some(pool) = self.direct_pool_mut(key) {
             // The pool key binds the leader's digest, which commits to its whole encoding.
-            debug_assert!(super::util::same_encoding(&pool.leader, &leader));
+            debug_assert!(super::util::same_encoding(&pool.leader, leader));
             pool.leader_observation = pool.leader_observation.min(observation);
             pool.sources.insert(source);
             self.release_pool_claim(key, source);
             return Ok(());
         }
 
-        let direct = DirectPool::new::<H>(leader, observation, source, self.config)?;
+        let direct = DirectPool::new::<H>(leader.clone(), observation, source, self.config)?;
         let entry = self.pools.entry(key).or_default();
         entry.direct = Some(Box::new(direct));
         entry.claims.remove(&source);

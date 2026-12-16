@@ -46,8 +46,10 @@ impl<D: Digest> Default for ViewClaims<D> {
 /// once, for the network blocker.
 pub(super) struct AccountabilityState<D: Digest> {
     views: BTreeMap<(View, Participant), ViewClaims<D>>,
-    producer: BTreeMap<(ChainId, Height), TransactionBlockHeader<D>>,
-    producer_order: VecDeque<(ChainId, Height)>,
+    producer: BTreeMap<(ChainId, Height), (TransactionBlockHeader<D>, u64)>,
+    producer_order: VecDeque<((ChainId, Height), u64)>,
+    next_producer_seq: u64,
+    retired_floors: Vec<Height>,
     /// The most producer headers retained; the oldest is evicted first.
     producer_capacity: usize,
     faulted: BTreeSet<Participant>,
@@ -60,6 +62,8 @@ impl<D: Digest> AccountabilityState<D> {
             views: BTreeMap::new(),
             producer: BTreeMap::new(),
             producer_order: VecDeque::new(),
+            next_producer_seq: 0,
+            retired_floors: Vec::new(),
             producer_capacity,
             faulted: BTreeSet::new(),
         }
@@ -126,17 +130,29 @@ impl<D: Digest> AccountabilityState<D> {
     /// be checked against the parent it must extend.
     pub(super) fn retire(&mut self, view: View, floors: &[BlockRef<D>]) {
         retire_prefix(&mut self.views, |(claim_view, _)| *claim_view <= view);
-        let retained = self.producer.len();
         for floor in floors {
             let chain = floor.chain();
             let first = floor.height().previous().unwrap_or_else(Height::zero);
+            let idx = chain.index();
+            if idx >= self.retired_floors.len() {
+                self.retired_floors.resize(idx + 1, Height::zero());
+            }
+            if first <= self.retired_floors[idx] {
+                continue;
+            }
+            self.retired_floors[idx] = first;
             self.producer
                 .extract_if((chain, Height::zero())..(chain, first), |_, _| true)
                 .for_each(drop);
         }
-        if self.producer.len() != retained {
-            self.producer_order
-                .retain(|slot| self.producer.contains_key(slot));
+        // Amortize stale-entry compaction across retirements instead of rescanning on every tip.
+        let compact_at = self.producer_capacity.saturating_mul(2).max(64);
+        if self.producer_order.len() > compact_at {
+            self.producer_order.retain(|(slot, seq)| {
+                self.producer
+                    .get(slot)
+                    .is_some_and(|(_, current)| *current == *seq)
+            });
         }
     }
 
@@ -150,7 +166,7 @@ impl<D: Digest> AccountabilityState<D> {
         if self
             .producer
             .get(&slot)
-            .is_some_and(|prior| prior != header)
+            .is_some_and(|(prior, _)| prior != header)
         {
             proven.insert(signer);
         }
@@ -158,24 +174,38 @@ impl<D: Digest> AccountabilityState<D> {
             && self
                 .producer
                 .get(&(header.chain(), previous))
-                .is_some_and(|parent| parent.digest::<H>() != header.parent())
+                .is_some_and(|(parent, _)| parent.digest::<H>() != header.parent())
         {
             proven.insert(signer);
         }
         if let Some(next) = header.height().get().checked_add(1).map(Height::new)
-            && let Some(child) = self.producer.get(&(header.chain(), next))
+            && let Some((child, _)) = self.producer.get(&(header.chain(), next))
             && child.parent() != header.digest::<H>()
         {
             proven.insert(signer);
         }
         if !self.producer.contains_key(&slot) {
-            if self.producer.len() >= self.producer_capacity
-                && let Some(evicted) = self.producer_order.pop_front()
-            {
-                self.producer.remove(&evicted);
+            let idx = header.chain().index();
+            if idx < self.retired_floors.len() && header.height() < self.retired_floors[idx] {
+                // Allow future retire() calls to prune a late header below the previous floor.
+                self.retired_floors[idx] = header.height();
             }
-            self.producer.insert(slot, header.clone());
-            self.producer_order.push_back(slot);
+            while self.producer.len() >= self.producer_capacity {
+                let Some((evicted, seq)) = self.producer_order.pop_front() else {
+                    break;
+                };
+                if self
+                    .producer
+                    .get(&evicted)
+                    .is_some_and(|(_, current)| *current == seq)
+                {
+                    self.producer.remove(&evicted);
+                }
+            }
+            let seq = self.next_producer_seq;
+            self.next_producer_seq = self.next_producer_seq.wrapping_add(1);
+            self.producer.insert(slot, (header.clone(), seq));
+            self.producer_order.push_back((slot, seq));
         }
     }
 
@@ -229,11 +259,13 @@ mod tests {
                 let header =
                     TransactionBlockHeader::new(Epoch::zero(), slot.0, slot.1, digest, digest)
                         .unwrap();
-                state.producer.insert(slot, header);
+                let seq = state.next_producer_seq;
+                state.next_producer_seq += 1;
+                state.producer.insert(slot, (header, seq));
+                state.producer_order.push_back((slot, seq));
                 insertion_order.push_back(slot);
             }
         }
-        state.producer_order = insertion_order.clone();
         let floors = [0, 3, 6].map(Height::new);
         let tips: Vec<_> = floors
             .iter()
@@ -254,7 +286,18 @@ mod tests {
                     .collect::<Vec<_>>(),
                 [2, u64::MAX]
             );
-            assert_eq!(state.producer_order, expected);
+            let live_order: VecDeque<_> = state
+                .producer_order
+                .iter()
+                .filter(|(slot, seq)| {
+                    state
+                        .producer
+                        .get(slot)
+                        .is_some_and(|(_, current)| *current == *seq)
+                })
+                .map(|(slot, _)| *slot)
+                .collect();
+            assert_eq!(live_order, expected);
             assert_eq!(
                 state.producer.keys().copied().collect::<BTreeSet<_>>(),
                 expected.iter().copied().collect()

@@ -30,6 +30,7 @@ commonware-macros.workspace = true
 commonware-math.workspace = true
 commonware-parallel.workspace = true
 commonware-resolver.workspace = true
+commonware-simd.workspace = true
 commonware-utils.workspace = true
 futures.workspace = true
 num-traits.workspace = true
@@ -43,6 +44,7 @@ commonware-macros = { workspace = true, features = ["std"] }
 commonware-p2p.workspace = true
 commonware-parallel = { workspace = true, features = ["std"] }
 commonware-runtime.workspace = true
+commonware-simd = { workspace = true, features = ["std"] }
 commonware-storage = { workspace = true, features = ["std"] }
 pin-project.workspace = true
 rand_distr = { workspace = true, optional = true }

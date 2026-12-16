@@ -186,7 +186,7 @@ impl<T: VoterTypes> CryptoExecutor<T> {
     ) {
         let scheme = Arc::clone(&self.scheme);
         let wait = self.signing_wait.clone();
-        self.submit(permit, wait, span, root, move |_| {
+        self.submit(permit, 8, wait, span, root, move |_| {
             requests[0]
                 .sign(&scheme)
                 .map(|artifact| CryptoOutcome::Signed {
@@ -209,7 +209,8 @@ impl<T: VoterTypes> CryptoExecutor<T> {
     ) {
         let scheme = Arc::clone(&self.scheme);
         let wait = self.signing_wait.clone();
-        self.submit(permit, wait, span, root, move |strategy| {
+        let weight = requests.len().saturating_mul(8).max(8);
+        self.submit(permit, weight, wait, span, root, move |strategy| {
             strategy
                 .try_map_collect_vec(requests.iter(), |request| request.sign(&scheme))
                 .map(|artifacts| CryptoOutcome::SignedBatch {
@@ -231,7 +232,12 @@ impl<T: VoterTypes> CryptoExecutor<T> {
         let mut rng = StdRng::from_rng(&mut self.rng);
         let scheme = Arc::clone(&self.scheme);
         let wait = self.aggregation_wait.clone();
-        self.submit(permit, wait, span, root, move |strategy| {
+        let weight = scheme
+            .codec_config()
+            .view_quorum()
+            .saturating_mul(16)
+            .max(64);
+        self.submit(permit, weight, wait, span, root, move |strategy| {
             job.assemble(&mut rng, &scheme, &strategy)
         });
     }
@@ -249,7 +255,8 @@ impl<T: VoterTypes> CryptoExecutor<T> {
         let started_at = self.clock.current();
         let (id, generation) = (job.issued().id(), job.issued().generation());
         let mut rng = StdRng::from_rng(&mut self.rng);
-        self.submit(permit, wait, span, root, move |strategy| {
+        let weight = job.shares().len().saturating_mul(16).max(64);
+        self.submit(permit, weight, wait, span, root, move |strategy| {
             scheme
                 .assemble_nullification_with(
                     &mut rng,
@@ -271,9 +278,11 @@ impl<T: VoterTypes> CryptoExecutor<T> {
     ///
     /// `wait` observes the delay from submission to the start of the work. The operation receives
     /// the submission strategy so nested parallel work uses the same pool.
+    #[track_caller]
     pub(super) fn submit(
         &mut self,
         permit: TaskPermit,
+        weight: usize,
         wait: Histogram,
         span: Span,
         root: &Span,
@@ -285,7 +294,7 @@ impl<T: VoterTypes> CryptoExecutor<T> {
     ) {
         let clock = Arc::clone(&self.clock);
         let submitted_at = clock.current();
-        let operation = offload(self.critical.clone(), 1, span, move |strategy| {
+        let operation = offload(self.critical.clone(), weight, span, move |strategy| {
             wait.observe_between(submitted_at, clock.current());
             operation(strategy)
         });

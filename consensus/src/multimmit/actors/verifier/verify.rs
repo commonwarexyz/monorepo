@@ -94,6 +94,119 @@ where
     )
 }
 
+/// Executes multiple verification jobs in one combined cryptographic batch and returns each job's
+/// completion in the same order.
+///
+/// Batching independent jobs amortizes multi-pairing / final-exponentiation costs across jobs
+/// while keeping per-job tickets, derivations, and DA-equivocation attribution isolated.
+pub(crate) fn verify_many<H, P, S>(
+    jobs: &[VerifyJob<S, H::Digest>],
+    rng: &mut impl CryptoRng,
+    scheme: &Generic<S>,
+    strategy: &impl Strategy,
+) -> Vec<VerificationCompletion<S, H::Digest>>
+where
+    H: Hasher,
+    P: Array,
+    S: Scheme<Name = P>,
+{
+    if jobs.len() == 1 {
+        return vec![verify::<H, P, S>(&jobs[0], rng, scheme, strategy)];
+    }
+    let total_items: usize = jobs.iter().map(|job| job.items().len()).sum();
+    let mut valid = Vec::with_capacity(total_items);
+    let mut batched = Vec::with_capacity(total_items);
+    let mut artifacts = Vec::with_capacity(total_items);
+    let mut known = Vec::with_capacity(total_items);
+    for job in jobs {
+        for item in job.items() {
+            let flat_index = valid.len();
+            if let Artifact::DaVote(vote) = item.artifact() {
+                valid.push(scheme.precheck_da_vote(vote).then_some(None).ok_or(()));
+                continue;
+            }
+            valid.push(Err(()));
+            batched.push(flat_index);
+            artifacts.push(item.artifact());
+            known.push(
+                item.known()
+                    .iter()
+                    .filter_map(|artifact| match artifact.as_ref() {
+                        Artifact::Vote(vote) => Some(Verified::Vote(vote)),
+                        Artifact::NoVote(vote) => Some(Verified::NoVote(vote)),
+                        Artifact::DaCertificate(certificate) => {
+                            Some(Verified::DaCertificate(certificate))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
+    let known = known.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    if !artifacts.is_empty() {
+        for (position, verdict) in scheme
+            .verify_artifacts_expanded::<_, H, H::Digest>(rng, &artifacts, &known, strategy)
+            .into_iter()
+            .enumerate()
+        {
+            valid[batched[position]] = verdict;
+        }
+    }
+    let mut auths = valid.into_iter();
+    let mut completions = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let items = job.items();
+        let mut derivations = Derivations::<S, H> {
+            vqcs: Vec::new(),
+            lqcs: Vec::new(),
+            da_equivocators: Vec::new(),
+        };
+        let verdicts = auths
+            .by_ref()
+            .take(items.len())
+            .zip(items)
+            .enumerate()
+            .map(|(index, (authentication, item))| {
+                let Ok(votes) = authentication else {
+                    return Verdict::new(item.ticket(), false);
+                };
+                let valid = match item.artifact() {
+                    Artifact::DaVote(vote) => {
+                        if let Some(signer) = da_equivocator(
+                            &mut *rng,
+                            scheme,
+                            vote,
+                            item.known(),
+                            &items[..index],
+                            strategy,
+                        ) {
+                            derivations.da_equivocators.push((index, signer));
+                        }
+                        true
+                    }
+                    artifact => validate_certificate(
+                        scheme.codec_config(),
+                        index,
+                        artifact,
+                        votes,
+                        &mut derivations,
+                    ),
+                };
+                Verdict::new(item.ticket(), valid)
+            })
+            .collect();
+        completions.push(VerificationCompletion::with_validated(
+            job.issued(),
+            verdicts,
+            derivations.vqcs,
+            derivations.lqcs,
+            derivations.da_equivocators,
+        ));
+    }
+    completions
+}
+
 /// Checks every item in `items`, in order.
 ///
 /// A data-availability share is only ever consumed by threshold recovery, which checks the whole

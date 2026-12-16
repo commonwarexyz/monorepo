@@ -1,9 +1,12 @@
 //! Reconstruction of the ordinary subjects a V-QC or L-QC aggregates.
 
 use super::{Error, batch::CertificateVotes};
-use crate::multimmit::{
-    scheme::{OrdinarySubject, Scheme},
-    types::{CodecConfig, DigestedLeader, LeaderBlock, Tally, Vqc},
+use crate::{
+    Viewable as _,
+    multimmit::{
+        scheme::{OrdinarySubject, Scheme},
+        types::{CodecConfig, DigestedLeader, LeaderBlock, Tally, Vqc},
+    },
 };
 use commonware_cryptography::{Digest, Hasher};
 use commonware_utils::Participant;
@@ -36,18 +39,31 @@ where
         return Err(Error::Transcript);
     }
     let leader = DigestedLeader::new::<H>(leader);
+    let signer_count = tally.signers().count();
+    let reference = tally.reference_vote(leader, config)?;
+    let closing = config.closing(leader.block().view());
+    let ref_subject = (!closing).then(|| OrdinarySubject::vote(&reference));
     let mut votes = CertificateVotes {
         leader: leader.digest(),
-        designated: Vec::with_capacity(tally.signers().count()),
+        designated: Vec::with_capacity(signer_count),
         conflicting: Vec::new(),
     };
-    let mut entries = Vec::with_capacity(config.view_quorum());
-    for signer in tally.signers().iter() {
-        let body = tally.vote(leader, signer, config)?;
-        entries.push(Entry {
-            signer,
-            subject: OrdinarySubject::vote(&body),
-        });
+    let mut entries = Vec::with_capacity(signer_count.max(config.view_quorum()));
+    let deviations = tally.deviations();
+    let mut dev_idx = 0usize;
+    for (rank, signer) in tally.signers().iter().enumerate() {
+        while dev_idx < deviations.len() && deviations[dev_idx].signer() < signer {
+            dev_idx += 1;
+        }
+        let deviation = deviations
+            .get(dev_idx)
+            .filter(|deviation| deviation.signer() == signer);
+        let body = tally.vote_with_deviation(leader, deviation, rank, &reference, config)?;
+        let subject = match (&ref_subject, deviation) {
+            (Some(shared), None) => shared.clone(),
+            _ => OrdinarySubject::vote(&body),
+        };
+        entries.push(Entry { signer, subject });
         votes.designated.push((signer, body));
     }
     Ok(Transcript { entries, votes })

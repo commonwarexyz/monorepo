@@ -1,15 +1,17 @@
 //! Offloads CPU-bound work to a strategy's worker pool and catches worker panics.
 
 use commonware_parallel::Strategy;
+#[cfg(test)]
 use commonware_runtime::{
     Clock,
     telemetry::metrics::{Histogram, HistogramExt as _},
 };
 use futures::FutureExt as _;
+#[cfg(test)]
+use std::time::SystemTime;
 use std::{
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
-    time::SystemTime,
 };
 use tracing::{Instrument as _, Span};
 
@@ -18,6 +20,7 @@ use tracing::{Instrument as _, Span};
 pub(crate) struct WorkerPanicked;
 
 /// Latency histograms for one offloaded job.
+#[cfg(test)]
 pub(crate) struct Timing {
     /// Observes the delay from `issued_at` to submission.
     pub(crate) dispatch: Histogram,
@@ -33,6 +36,7 @@ pub(crate) struct Timing {
 /// from an `async` block to defer submission until the future is first polled. `op` runs inside
 /// `span`, the returned future is instrumented with it and hands it back, and a panic during
 /// submission or inside `op` resolves to [`WorkerPanicked`].
+#[track_caller]
 pub(crate) fn offload<S, T, O>(
     strategy: S,
     weight: usize,
@@ -45,18 +49,19 @@ where
     T: Send + 'static,
 {
     let worker = span.clone();
-    let submitted = catch_unwind(AssertUnwindSafe(|| {
-        strategy.spawn(weight, move |strategy| worker.in_scope(|| op(strategy)))
-    }));
+    // Call `strategy.spawn` directly outside any closure so `#[track_caller]` propagates the
+    // caller's true location into adaptive spawn policies instead of collapsing all call sites.
+    let running = strategy.spawn(weight, move |strategy| {
+        catch_unwind(AssertUnwindSafe(|| worker.in_scope(|| op(strategy))))
+            .map_err(|_| WorkerPanicked)
+    });
     async move {
-        let outcome = match submitted {
-            Ok(running) => AssertUnwindSafe(running)
-                .catch_unwind()
-                .instrument(span.clone())
-                .await
-                .map_err(|_| WorkerPanicked),
-            Err(_) => Err(WorkerPanicked),
-        };
+        let outcome = AssertUnwindSafe(running)
+            .catch_unwind()
+            .instrument(span.clone())
+            .await
+            .map_err(|_| WorkerPanicked)
+            .and_then(|inner| inner);
         (span, outcome)
     }
 }
@@ -64,6 +69,8 @@ where
 /// Like [`offload`], and observes `timing`: dispatch at submission and queue when `op` starts.
 ///
 /// `op` receives `clock` along with the strategy.
+#[cfg(test)]
+#[track_caller]
 pub(crate) fn offload_timed<C, S, T, O>(
     clock: C,
     timing: Timing,

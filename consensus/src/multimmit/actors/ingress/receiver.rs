@@ -7,7 +7,7 @@ use crate::multimmit::{
     types::{Artifact, CodecConfig},
     wire::{CertificateMessage, ConsensusMessage, DataMessage, Envelope, EnvelopeConfig, Plane},
 };
-use commonware_codec::{Decode as _, EncodeSize as _, Write as _};
+use commonware_codec::{Decode as _, EncodeSize as _};
 use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::select;
 use commonware_p2p::Receiver;
@@ -154,33 +154,41 @@ fn prepare<H: Hasher, S: Scheme, P>(
 }
 
 /// Decodes one consensus-plane frame, checking that an attached parent is the referenced one.
+///
+/// Reuses the validated canonical wire slices directly from `bytes` instead of re-encoding.
 fn prepare_consensus<H: Hasher, S: Scheme, P>(
     peer: P,
     bytes: IoBuf,
     config: &EnvelopeConfig<CodecConfig>,
     received_at: SystemTime,
 ) -> IngressOutcome<P, S, H::Digest> {
+    let raw = bytes.clone();
     let Ok(envelope) = Envelope::<ConsensusMessage<S, H::Digest>>::decode_cfg(bytes, config) else {
         return IngressOutcome::Invalid {
             reason: InvalidIngress::Decode,
         };
     };
-    let mut scratch = Vec::new();
-    let artifact = match envelope.into_payload() {
+    let slice = raw.as_ref();
+    // Wire prefix before the inner artifact: [WIRE_VERSION: 1][epoch][message_tag: 1].
+    let header_len = 1 + config.epoch.encode_size() + 1;
+    let (artifact, payload_offset) = match envelope.into_payload() {
         ConsensusMessage::Proposal {
             parent: Some(parent),
             block,
         } => {
-            let certificate = *parent;
-            scratch.reserve(certificate.encode_size());
-            certificate.write(&mut scratch);
-            let parent = Artifact::Vqc(certificate).identify_from_canonical_encoding::<H>(&scratch);
+            // Proposal adds a 1-byte PARENT_ATTACHED tag before parent Vqc and SignedLeaderBlock.
+            let parent_offset = header_len + 1;
+            let parent_len = parent.encode_size();
+            let parent = Artifact::Vqc(*parent).identify_from_canonical_encoding::<H>(
+                &slice[parent_offset..parent_offset + parent_len],
+            );
             if parent.id.certificate() != block.block().parent() {
                 return IngressOutcome::Invalid {
                     reason: InvalidIngress::ProposalParent,
                 };
             }
-            let block = Artifact::LeaderBlock(*block).identify::<H>(&mut scratch);
+            let block = Artifact::LeaderBlock(*block)
+                .identify_from_canonical_encoding::<H>(&slice[parent_offset + parent_len..]);
             return IngressOutcome::Ready {
                 peer,
                 lane: LaneId::Consensus,
@@ -190,51 +198,62 @@ fn prepare_consensus<H: Hasher, S: Scheme, P>(
         ConsensusMessage::Proposal {
             parent: None,
             block,
-        } => Artifact::LeaderBlock(*block),
-        ConsensusMessage::Vote(vote) => Artifact::Vote(vote),
-        ConsensusMessage::NoVote(vote) => Artifact::NoVote(vote),
-        ConsensusMessage::Nullify(nullify) => Artifact::Nullify(nullify),
+        } => (Artifact::LeaderBlock(*block), header_len + 1),
+        ConsensusMessage::Vote(vote) => (Artifact::Vote(vote), header_len),
+        ConsensusMessage::NoVote(vote) => (Artifact::NoVote(vote), header_len),
+        ConsensusMessage::Nullify(nullify) => (Artifact::Nullify(nullify), header_len),
     };
     IngressOutcome::Ready {
         peer,
         lane: LaneId::Consensus,
-        group: Group::one(artifact.identify::<H>(&mut scratch), received_at),
+        group: Group::one(
+            artifact.identify_from_canonical_encoding::<H>(&slice[payload_offset..]),
+            received_at,
+        ),
     }
 }
 
-/// Decodes one certificate-plane frame.
+/// Decodes one certificate-plane frame, identifying it directly from its validated wire slice.
 fn prepare_certificate<H: Hasher, S: Scheme, P>(
     peer: P,
     bytes: IoBuf,
     config: &EnvelopeConfig<CodecConfig>,
     received_at: SystemTime,
 ) -> IngressOutcome<P, S, H::Digest> {
+    let raw = bytes.clone();
     let Ok(envelope) = Envelope::<CertificateMessage<S, H::Digest>>::decode_cfg(bytes, config)
     else {
         return IngressOutcome::Invalid {
             reason: InvalidIngress::Decode,
         };
     };
+    let payload_offset = 1 + config.epoch.encode_size() + 1;
     let artifact = envelope.into_payload().into_artifact();
     IngressOutcome::Ready {
         peer,
         lane: LaneId::Certificate,
-        group: Group::one(artifact.identify::<H>(&mut Vec::new()), received_at),
+        group: Group::one(
+            artifact.identify_from_canonical_encoding::<H>(&raw.as_ref()[payload_offset..]),
+            received_at,
+        ),
     }
 }
 
-/// Decodes one data-plane frame into the lane of its producer chain.
+/// Decodes one data-plane frame into the lane of its producer chain, identifying it directly from
+/// its validated wire slice.
 fn prepare_data<H: Hasher, S: Scheme, P>(
     peer: P,
     bytes: IoBuf,
     config: &EnvelopeConfig<CodecConfig>,
     received_at: SystemTime,
 ) -> IngressOutcome<P, S, H::Digest> {
+    let raw = bytes.clone();
     let Ok(envelope) = Envelope::<DataMessage<S, H::Digest>>::decode_cfg(bytes, config) else {
         return IngressOutcome::Invalid {
             reason: InvalidIngress::Decode,
         };
     };
+    let payload_offset = 1 + config.epoch.encode_size() + 1;
     let message = envelope.into_payload();
     // Decoding rejected chains outside the epoch codec profile.
     let lane = LaneId::Data(message.chain().get() as usize);
@@ -242,7 +261,9 @@ fn prepare_data<H: Hasher, S: Scheme, P>(
         peer,
         lane,
         group: Group::one(
-            message.into_artifact().identify::<H>(&mut Vec::new()),
+            message
+                .into_artifact()
+                .identify_from_canonical_encoding::<H>(&raw.as_ref()[payload_offset..]),
             received_at,
         ),
     }

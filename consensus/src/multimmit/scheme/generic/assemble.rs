@@ -295,6 +295,7 @@ impl<S: Scheme> Generic<S> {
                 return Err(Error::Quorum);
             }
 
+            let checked = verification == SignatureVerification::Checked;
             let mut verified = BTreeSet::new();
             let digested = DigestedLeader::new::<H>(&leader);
             let mut target = Vec::new();
@@ -308,7 +309,8 @@ impl<S: Scheme> Generic<S> {
                         if vote.body().round() != leader.round() {
                             return Err(Error::Transcript);
                         }
-                        signed.push((OrdinarySubject::vote(vote.body()), vote.attestation()));
+                        let subject = checked.then(|| OrdinarySubject::vote(vote.body()));
+                        signed.push((subject, vote.attestation()));
                         if vote.body().leader() == digested.digest() {
                             if !vote.body().valid_for(digested)
                                 || !self.check_reports::<H>(rng, vote.body(), strategy, &mut verified)
@@ -328,7 +330,8 @@ impl<S: Scheme> Generic<S> {
                         if novote.round() != leader.round() {
                             return Err(Error::Transcript);
                         }
-                        signed.push((OrdinarySubject::novote(novote.round()), novote.attestation()));
+                        let subject = checked.then(|| OrdinarySubject::novote(novote.round()));
+                        signed.push((subject, novote.attestation()));
                         novoters.push(novote.signer());
                     }
                 }
@@ -383,6 +386,7 @@ impl<S: Scheme> Generic<S> {
                 return Err(Error::Quorum);
             }
 
+            let checked = verification == SignatureVerification::Checked;
             let mut verified = BTreeSet::new();
             let digested = DigestedLeader::new::<H>(&leader);
             let mut tally_votes = Vec::with_capacity(votes.len());
@@ -396,7 +400,8 @@ impl<S: Scheme> Generic<S> {
                     return Err(Error::Transcript);
                 }
                 tally_votes.push((vote.signer(), vote.body().clone()));
-                signed.push((OrdinarySubject::vote(vote.body()), vote.attestation()));
+                let subject = checked.then(|| OrdinarySubject::vote(vote.body()));
+                signed.push((subject, vote.attestation()));
             }
 
             let aggregate = self.aggregate(rng, signed, verification, strategy)?;
@@ -410,16 +415,21 @@ impl<S: Scheme> Generic<S> {
     fn aggregate<R: CryptoRng>(
         &self,
         rng: &mut R,
-        mut signed: Vec<(OrdinarySubject, &Attestation<S::Ordinary>)>,
+        mut signed: Vec<(Option<OrdinarySubject>, &Attestation<S::Ordinary>)>,
         verification: SignatureVerification,
         strategy: &impl Strategy,
     ) -> Result<AggregateOf<S>, Error> {
-        signed.sort_by_key(|(_, attestation)| attestation.signer);
+        if !signed
+            .windows(2)
+            .all(|pair| pair[0].1.signer <= pair[1].1.signer)
+        {
+            signed.sort_by_key(|(_, attestation)| attestation.signer);
+        }
         if verification == SignatureVerification::Checked {
             let items = signed
                 .iter()
                 .map(|(subject, attestation)| Item::Attestation {
-                    subject: subject.clone(),
+                    subject: subject.clone().expect("checked mode constructs subjects"),
                     attestation: *attestation,
                 })
                 .collect::<Vec<_>>();

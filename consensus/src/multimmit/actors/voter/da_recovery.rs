@@ -271,7 +271,25 @@ pub(crate) struct Mailbox<S: Scheme, D: Digest> {
 
 struct LateShares<D: Digest> {
     header: TransactionBlockHeader<D>,
-    signers: BTreeSet<Participant>,
+    /// Bitmask for participants 0..128 to avoid BTreeSet heap allocations on the voter thread.
+    small_signers: u128,
+    overflow_signers: BTreeSet<Participant>,
+}
+
+impl<D: Digest> LateShares<D> {
+    fn insert_signer(&mut self, signer: Participant) -> bool {
+        let index = signer.get();
+        if index < 128 {
+            let bit = 1u128 << index;
+            if self.small_signers & bit != 0 {
+                return false;
+            }
+            self.small_signers |= bit;
+            true
+        } else {
+            self.overflow_signers.insert(signer)
+        }
+    }
 }
 
 impl<S: Scheme, D: Digest> Mailbox<S, D> {
@@ -300,7 +318,8 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
             .entry(header.height())
             .or_insert_with(|| LateShares {
                 header: header.clone(),
-                signers: BTreeSet::new(),
+                small_signers: 0,
+                overflow_signers: BTreeSet::new(),
             });
     }
 
@@ -311,9 +330,10 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
             ChainCommand::Observe(share) => {
                 let header = share.header();
                 if header.height() <= self.sent.certified
-                    && !self.receipts.get_mut(&header.height()).is_some_and(|pool| {
-                        pool.header == *header && pool.signers.insert(share.signer())
-                    })
+                    && (self.receipts.is_empty()
+                        || !self.receipts.get_mut(&header.height()).is_some_and(|pool| {
+                            pool.header == *header && pool.insert_signer(share.signer())
+                        }))
                 {
                     return self.commands.enqueue(DaCommand::Settled);
                 }
@@ -324,7 +344,13 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
                     return self.commands.enqueue(DaCommand::Settled);
                 }
                 let settled = Height::new(height.get().saturating_sub(self.sent.receipt_window));
-                self.receipts.retain(|h, _| *h > settled);
+                while self
+                    .receipts
+                    .first_key_value()
+                    .is_some_and(|(&h, _)| h <= settled)
+                {
+                    self.receipts.pop_first();
+                }
                 DaCommand::Anchor { height, settled }
             }
         };

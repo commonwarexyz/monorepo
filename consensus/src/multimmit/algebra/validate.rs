@@ -24,8 +24,9 @@ where
     D: Digest,
 {
     let signer = u64::from(signer.get()).to_be_bytes();
-    let body = body.encode();
-    H::hash(&[FINALITY_VOTE_NAMESPACE, &signer, body.as_ref()])
+    crate::multimmit::types::with_encoded_bytes(body, |encoded| {
+        H::hash(&[FINALITY_VOTE_NAMESPACE, &signer, encoded])
+    })
 }
 
 /// One vote a certificate transcript attests, with the evidence digest the finality pool
@@ -135,19 +136,14 @@ impl<S: Scheme, D: Digest> DerivedVqc<S, D> {
     ) -> Result<Self, Error> {
         let certificate = certificate.derive_vqc(config).map_err(|_| Error::Vote)?;
         let validated = validate_vqc::<H, S, D>(&certificate, config)?;
-        Self::new::<H>(certificate, validated)
+        Self::new(certificate, validated)
     }
 
     /// Pairs a certificate with projections established for its exact canonical bytes.
-    pub(crate) fn new<H: Hasher<Digest = D>>(
-        certificate: Vqc<S, D>,
-        validated: ValidatedVqc<D>,
-    ) -> Result<Self, Error> {
+    pub(crate) fn new(certificate: Vqc<S, D>, validated: ValidatedVqc<D>) -> Result<Self, Error> {
         let byte_charge = Self::resident_bytes(&certificate, &validated).ok_or(Error::Vote)?;
         let artifact = Held::<VqcKind, S, D>::new(certificate);
-        let artifact_id = artifact
-            .arc()
-            .id_from_canonical_encoding::<H>(&validated.canonical);
+        let artifact_id = ArtifactId::new(validated.id.get());
         Ok(Self {
             artifact,
             artifact_id,
@@ -351,7 +347,7 @@ where
     let safe_tips = Tips::from_prepared(&prepared, config)?;
     let vqc = certificate.derive_vqc(config).map_err(|_| Error::Vote)?;
     let (canonical, id) = canonical_identity::<H, S, D>(&vqc);
-    let derived = DerivedVqc::new::<H>(
+    let derived = DerivedVqc::new(
         vqc,
         ValidatedVqc {
             id,

@@ -70,7 +70,7 @@ where
 fn verification_dispatch_wait_is_observed_when_first_polled() {
     deterministic::Runner::default().start(|context| async move {
         let committee = Committee::<Bls<MinPk>>::builder(40, 6).build();
-        let verifier = verifier(context.child("batcher"), &committee);
+        let mut verifier = verifier(context.child("batcher"), &committee);
         let artifact = Artifact::Vqc(committee.vqc(View::new(1)));
         let id = JobId::new(0);
         let ticket = VerificationTicket::new(id, artifact.id::<Sha256>(), Observation::new(0, 0));
@@ -127,7 +127,7 @@ fn verification_trace_levels_preserve_round_prerequisites() {
         tracing::subscriber::with_default(subscriber, || {
             deterministic::Runner::default().start(|context| async move {
                 let committee = Committee::<Bls<MinPk>>::builder(40, 6).build();
-                let verifier = verifier(context.child("batcher"), &committee);
+                let mut verifier = verifier(context.child("batcher"), &committee);
                 let proposal = committee.leader_block(View::new(1));
                 let bulk = Artifact::TransactionBlock(
                     committee.signed_block(ChainId::new(0), Sha256::hash(&[b"bulk"])),

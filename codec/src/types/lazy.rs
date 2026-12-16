@@ -70,12 +70,27 @@ use std::sync::OnceLock;
 /// affects its equality, ordering, or hash.
 #[derive(Clone)]
 pub struct Lazy<T: Read> {
-    /// This should only be `None` if `value` is initialized.
-    pending: Option<Pending<T>>,
+    /// Raw encoded bytes, either deferred for decoding or pre-encoded from a constructed value.
+    pending: Option<Encoded<T>>,
     #[cfg(feature = "std")]
     value: OnceLock<Option<T>>,
     #[cfg(not(feature = "std"))]
     value: Option<T>,
+}
+
+#[derive(Clone)]
+enum Encoded<T: Read> {
+    Deferred(Pending<T>),
+    Cached(Bytes),
+}
+
+impl<T: Read> Encoded<T> {
+    const fn bytes(&self) -> &Bytes {
+        match self {
+            Self::Deferred(pending) => &pending.bytes,
+            Self::Cached(bytes) => bytes,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -116,13 +131,13 @@ impl<T: Read> Lazy<T> {
         cfg_if::cfg_if! {
             if #[cfg(feature = "std")] {
                 Self {
-                    pending: Some(Pending { bytes, cfg }),
+                    pending: Some(Encoded::Deferred(Pending { bytes, cfg })),
                     value: Default::default(),
                 }
             } else {
                 Self {
                     value: T::decode_cfg(Viewing::new(&bytes), &cfg).ok(),
-                    pending: Some(Pending { bytes, cfg }),
+                    pending: Some(Encoded::Deferred(Pending { bytes, cfg })),
                 }
             }
         }
@@ -138,10 +153,9 @@ impl<T: Read> Lazy<T> {
     pub fn get(&self) -> Option<&T> {
         self.value
             .get_or_init(|| {
-                let Pending { bytes, cfg } = self
-                    .pending
-                    .as_ref()
-                    .expect("Lazy should have pending if value is not initialized");
+                let Some(Encoded::Deferred(Pending { bytes, cfg })) = self.pending.as_ref() else {
+                    unreachable!("Lazy should have deferred bytes if value is not initialized");
+                };
                 T::decode_cfg(Viewing::new(bytes), cfg).ok()
             })
             .as_ref()
@@ -156,7 +170,14 @@ impl<T: Read> Lazy<T> {
 
 impl<T: Read + Encode> From<T> for Lazy<T> {
     fn from(value: T) -> Self {
-        Self::new(value)
+        let bytes = value.encode();
+        Self {
+            pending: Some(Encoded::Cached(bytes)),
+            #[cfg(feature = "std")]
+            value: OnceLock::from(Some(value)),
+            #[cfg(not(feature = "std"))]
+            value: Some(value),
+        }
     }
 }
 
@@ -168,7 +189,7 @@ impl<T: Read + Encode> From<T> for Lazy<T> {
 impl<T: Read + EncodeSize> EncodeSize for Lazy<T> {
     fn encode_size(&self) -> usize {
         if let Some(pending) = &self.pending {
-            return pending.bytes.len();
+            return pending.bytes().len();
         }
         self.get()
             .expect("Lazy should have a value if pending is None")
@@ -189,7 +210,7 @@ impl<T: Read + Write> Write for Lazy<T> {
     fn write(&self, buf: &mut impl bytes::BufMut) {
         if let Some(pending) = &self.pending {
             // Write raw bytes without length prefix (Bytes::write adds a length prefix)
-            buf.put_slice(&pending.bytes);
+            buf.put_slice(pending.bytes());
             return;
         }
         self.get()
@@ -200,7 +221,7 @@ impl<T: Read + Write> Write for Lazy<T> {
     fn write_bufs(&self, buf: &mut impl BufsMut) {
         if let Some(pending) = &self.pending {
             // Write raw bytes without length prefix (Bytes::write_bufs adds a length prefix)
-            buf.push(pending.bytes.clone());
+            buf.push(pending.bytes().clone());
             return;
         }
         self.get()
@@ -230,10 +251,14 @@ impl<T: Read + FixedSize> Read for Lazy<T> {
 impl<T: Read + Eq> PartialEq for Lazy<T> {
     fn eq(&self, other: &Self) -> bool {
         // Eq makes every value equal to itself, so identical bytes decode to equal values.
-        if let (Some(a), Some(b)) = (&self.pending, &other.pending)
-            && a.bytes == b.bytes
-        {
-            return true;
+        match (&self.pending, &other.pending) {
+            (Some(Encoded::Deferred(a)), Some(Encoded::Deferred(b))) if a.bytes == b.bytes => {
+                return true;
+            }
+            (Some(Encoded::Cached(a)), Some(Encoded::Cached(b))) if a == b => {
+                return true;
+            }
+            _ => {}
         }
         self.get() == other.get()
     }

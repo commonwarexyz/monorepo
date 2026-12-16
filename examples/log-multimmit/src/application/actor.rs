@@ -72,7 +72,7 @@ async fn or_canceled<R, T>(
 }
 
 /// Delay before trying to claim a subscription slot again when marshal is full.
-const SUBSCRIPTION_RETRY: Duration = Duration::from_millis(100);
+const SUBSCRIPTION_RETRY: Duration = Duration::from_millis(5);
 
 /// Waits for marshal to hold the block `header` names durably, then checks it against `header`.
 ///
@@ -345,11 +345,30 @@ impl<E: Clock + Spawner + Metrics> Actor<E> {
                     construction_at,
                 );
                 let marshal = marshal.clone();
+                let clock = self.context.child("stage");
                 self.pending.push(async move {
-                    let Some(custody) =
-                        or_canceled(&mut response, marshal.stage_block(Arc::clone(&block))).await
-                    else {
-                        return Completion::Done;
+                    let mut backoff = Duration::from_millis(1);
+                    let mut attempts = 0u32;
+                    let custody = loop {
+                        let Some(result) =
+                            or_canceled(&mut response, marshal.stage_block(Arc::clone(&block)))
+                                .await
+                        else {
+                            return Completion::Done;
+                        };
+                        match result {
+                            Err(MarshalError::Busy) if attempts < 12 => {
+                                attempts += 1;
+                                if or_canceled(&mut response, clock.sleep(backoff))
+                                    .await
+                                    .is_none()
+                                {
+                                    return Completion::Done;
+                                }
+                                backoff = (backoff * 2).min(Duration::from_millis(20));
+                            }
+                            other => break other,
+                        }
                     };
                     Completion::Staged {
                         block,

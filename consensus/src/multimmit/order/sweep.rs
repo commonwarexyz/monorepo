@@ -2,7 +2,7 @@
 
 use super::{Error, Lanes};
 use crate::{
-    multimmit::types::{BlockRef, Frontier},
+    multimmit::types::{BlockRef, ChainId, FrontierError},
     types::Height,
 };
 use commonware_cryptography::Digest;
@@ -488,9 +488,40 @@ fn truncate_at(deltas: &[u64], halting: impl Iterator<Item = bool>) -> Truncatio
 }
 
 /// Checks that `base` and `target` are frontiers of the same chains and that `target` dominates
-/// `base`.
+/// `base`, without cloning either frontier.
 fn validate_monotone<D: Digest>(base: &[BlockRef<D>], target: &[BlockRef<D>]) -> Result<(), Error> {
-    Frontier::new(target.to_vec())?.dominates(&Frontier::new(base.to_vec())?)?;
+    if target.is_empty() || base.is_empty() {
+        return Err(FrontierError::Empty.into());
+    }
+    for (index, reference) in target.iter().enumerate() {
+        if u32::try_from(index).map(ChainId::new) != Ok(reference.chain()) {
+            return Err(FrontierError::Chain {
+                index,
+                actual: reference.chain(),
+            }
+            .into());
+        }
+    }
+    for (index, reference) in base.iter().enumerate() {
+        if u32::try_from(index).map(ChainId::new) != Ok(reference.chain()) {
+            return Err(FrontierError::Chain {
+                index,
+                actual: reference.chain(),
+            }
+            .into());
+        }
+    }
+    if target.len() != base.len() {
+        return Err(FrontierError::Length.into());
+    }
+    for (upper, lower) in target.iter().zip(base) {
+        if upper.height() < lower.height() {
+            return Err(FrontierError::Regression(upper.chain()).into());
+        }
+        if upper.height() == lower.height() && upper != lower {
+            return Err(FrontierError::Conflict(upper.chain()).into());
+        }
+    }
     Ok(())
 }
 

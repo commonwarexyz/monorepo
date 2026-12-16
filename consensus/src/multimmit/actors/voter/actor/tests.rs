@@ -572,7 +572,7 @@ fn blocking_wait_admits_ready_inputs_in_priority_order() {
         let wait = driver.telemetry.metrics.vqc_latency.clone();
         driver
             .crypto
-            .submit(permit, wait, Span::none(), &Span::none(), |_| {
+            .submit(permit, 1, wait, Span::none(), &Span::none(), |_| {
                 Err(SchemeError::VerifierOnly)
             });
         if driver.egress.next_attempt().is_none_or(|at| at > now) {

@@ -103,39 +103,39 @@ pub(super) fn aggregate_check<'k, S: Scheme, D: Digest>(
     aggregate: &'k AggregateOf<S>,
     known: &[Verified<'k, S, D>],
 ) -> OrdinaryCheck<'k, S> {
-    let mut held: HashMap<Participant, (OrdinarySubject, &'k Attestation<S::Ordinary>)> =
-        HashMap::with_capacity(known.len());
+    // Entries are in ascending signer order. Match only known messages whose signer appears in
+    // entries and whose slot is not yet discharged, avoiding unused encodings and preventing a
+    // second stance from overwriting an exact match.
+    let mut matched: Vec<Option<&'k Attestation<S::Ordinary>>> = vec![None; entries.len()];
     for message in known {
-        let (signer, subject, attestation) = match *message {
-            Verified::Vote(vote) => (
-                vote.signer(),
-                OrdinarySubject::vote(vote.body()),
-                vote.attestation(),
-            ),
-            Verified::NoVote(novote) => (
-                novote.signer(),
-                OrdinarySubject::novote(novote.round()),
-                novote.attestation(),
-            ),
+        let (signer, attestation) = match *message {
+            Verified::Vote(vote) => (vote.signer(), vote.attestation()),
+            Verified::NoVote(novote) => (novote.signer(), novote.attestation()),
             // Certificates discharge leader-block anchors, never aggregate transcripts.
             Verified::DaCertificate(_) => continue,
         };
-        if attestation.signature.get().is_some() {
-            held.insert(signer, (subject, attestation));
+        let Ok(index) = entries.binary_search_by_key(&signer, |entry| entry.signer) else {
+            continue;
+        };
+        if matched[index].is_some() || attestation.signature.get().is_none() {
+            continue;
+        }
+        let subject = match *message {
+            Verified::Vote(vote) => OrdinarySubject::vote(vote.body()),
+            Verified::NoVote(novote) => OrdinarySubject::novote(novote.round()),
+            Verified::DaCertificate(_) => unreachable!(),
+        };
+        if subject == entries[index].subject {
+            matched[index] = Some(attestation);
         }
     }
     let terms = entries
         .into_iter()
-        .map(|entry| {
-            let known = held
-                .get(&entry.signer)
-                .filter(|(subject, _)| *subject == entry.subject)
-                .map(|(_, attestation)| *attestation);
-            Term {
-                signer: entry.signer,
-                subject: entry.subject,
-                known,
-            }
+        .zip(matched)
+        .map(|(entry, known)| Term {
+            signer: entry.signer,
+            subject: entry.subject,
+            known,
         })
         .collect();
     OrdinaryCheck::Aggregate { terms, aggregate }
@@ -378,7 +378,9 @@ impl<S: Scheme> Generic<S> {
     /// Returns whether a data-availability vote passes every check short of its signature.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn precheck_da_vote<D: Digest>(&self, vote: &DaVote<S, D>) -> bool {
-        self.da_vote_checks(vote).is_some()
+        self.da().is_some()
+            && self.ensure_header(vote.header()).is_ok()
+            && self.known_signer(vote.signer())
     }
 
     /// Verifies a signed leader block and every DA certificate it anchors on.

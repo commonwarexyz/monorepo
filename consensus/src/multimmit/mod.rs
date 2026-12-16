@@ -119,6 +119,7 @@ pub mod faults;
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) mod fuzz;
 pub mod scheme;
+pub(crate) mod simd;
 pub mod types;
 
 pub use types::{Artifact, ArtifactId, FinalityFact, FinalityId, PoolSummary, ViewProof};

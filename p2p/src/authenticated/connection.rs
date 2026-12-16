@@ -152,10 +152,18 @@ impl<N: Array, T: Control> Outbox<N, T> {
     /// Only consumes messages that are already ready, so batching adds no
     /// buffering latency.
     pub(crate) fn fill(&mut self) -> Result<(), Error> {
+        // Bound batched payload bytes so queued bulk frames cannot head-of-line block
+        // higher-priority consensus traffic on the shared connection.
+        const MAX_BATCH_BYTES: usize = 256 * 1024;
+        let mut bytes: usize = self.batch.iter().map(IoBufs::len).sum();
         while self.batch.len() < self.size
+            && bytes < MAX_BATCH_BYTES
             && let Some(msg) = self.try_recv()
         {
             self.push(msg)?;
+            if let Some(last) = self.batch.last() {
+                bytes = bytes.saturating_add(last.len());
+            }
         }
         Ok(())
     }

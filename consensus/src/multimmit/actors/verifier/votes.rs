@@ -19,6 +19,7 @@ use std::{collections::BTreeMap, sync::Arc};
 /// this cache as they start, when the same verifier has typically just verified those votes.
 pub(super) struct VerifiedVotes<S: Scheme, D: Digest> {
     views: BTreeMap<View, Vec<Arc<Artifact<S, D>>>>,
+    max_view: View,
     per_view: usize,
 }
 
@@ -32,6 +33,7 @@ impl<S: Scheme, D: Digest> VerifiedVotes<S, D> {
     pub(super) const fn new(participants: usize) -> Self {
         Self {
             views: BTreeMap::new(),
+            max_view: View::zero(),
             // One vote and one novote per participant bound a view's distinct messages.
             per_view: participants.saturating_mul(2),
         }
@@ -39,12 +41,22 @@ impl<S: Scheme, D: Digest> VerifiedVotes<S, D> {
 
     /// Caches one verified vote or novote of `view`.
     pub(super) fn record(&mut self, view: View, artifact: &Arc<Artifact<S, D>>) {
+        if view > self.max_view {
+            self.max_view = view;
+        }
+        let cutoff = View::new(self.max_view.get().saturating_sub(Self::RETAINED_VIEWS));
+        if view < cutoff {
+            return;
+        }
         let messages = self.views.entry(view).or_default();
-        if messages.len() < self.per_view {
+        if messages.len() < self.per_view
+            && !messages
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, artifact))
+        {
             messages.push(Arc::clone(artifact));
         }
         // Splitting only when a view falls out keeps the common case to one key comparison.
-        let cutoff = View::new(view.get().saturating_sub(Self::RETAINED_VIEWS));
         if self
             .views
             .first_key_value()

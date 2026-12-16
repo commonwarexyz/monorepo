@@ -331,10 +331,7 @@ impl<D: Digest> ProducerState<D> {
 impl<S: Scheme, D: Digest> ChainState<S, D> {
     /// Returns the own chain's production state, if this node produces. `finalized` is the
     /// highest final block height finality reported, by chain index.
-    pub(crate) fn producer_status<H: Hasher<Digest = D>>(
-        &self,
-        finalized: &[Height],
-    ) -> Option<ProducerProgress> {
+    pub(crate) fn producer_status(&self, finalized: &[Height]) -> Option<ProducerProgress> {
         let producer = self.producer.as_ref()?;
         let certified = self.da.chains[producer.chain.index()].certified_height();
         let window = window_base(certified, finalized, producer.chain);
@@ -349,8 +346,11 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             pipeline_window,
             prepared: producer.prepared.len(),
             pipeline_blocked: producer
-                .planned_tip::<H>()
-                .height()
+                .prepared
+                .back()
+                .map_or(producer.produced.height(), |prepared| {
+                    prepared.header.height()
+                })
                 .get()
                 .saturating_sub(window.get())
                 >= pipeline_window,

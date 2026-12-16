@@ -207,15 +207,15 @@ hash = "fcdf6afdc3131f3cd46725ecbe51a8a344d36972f8bed4c6a0940e1ea866d2f1"
 n_cases = 128
 
 ["commonware_consensus::multimmit::types::conformance::CodecConformance<Lqc<Bls<MinPk>,Sha256Digest>>"]
-hash = "f8439bc585b9b76eabcad32e70f457dcd9fbccd8e5e2da69f1799632226b2649"
+hash = "6c4b0c7fb4f76d79a3b8d222a6bc15469580ce00429e32c0d19afaae5b9f0d69"
 n_cases = 128
 
 ["commonware_consensus::multimmit::types::conformance::CodecConformance<Lqc<Bls<MinSig>,Sha256Digest>>"]
-hash = "a53a0c8679f03b26f765b53fb72442e6b76f43670dff30537deb5384474f7111"
+hash = "cbe5729a7c9f55d4722c5caa1c689e5b5cca8c2ba96f0f5e12141cc8ee1f1eaf"
 n_cases = 128
 
 ["commonware_consensus::multimmit::types::conformance::CodecConformance<Lqc<Ed25519,Sha256Digest>>"]
-hash = "13c80dc17f9e0d8c7207b184f581b7c7fb57f584d68473bba9b2951592b4a8b4"
+hash = "6c65c1fed8ab729cdb11d1834a7974dd9fe91710db5cea1f46fbad2d2b463be5"
 n_cases = 128
 
 ["commonware_consensus::multimmit::types::conformance::CodecConformance<NoVote<Bls<MinPk>>>"]
@@ -359,15 +359,15 @@ hash = "bf1f1b604b8a33d75df830248a019237b5320495bea4a419e6b8f04d79e781d9"
 n_cases = 128
 
 ["commonware_consensus::multimmit::types::conformance::CodecConformance<Vqc<Bls<MinPk>,Sha256Digest>>"]
-hash = "b60158ee06ae56e9a0c5ca708f677358a5fb87c0993c98142ac639cf5246b01c"
+hash = "5e33aef9d5d56eab489cccb1c83e8ad6cddbc4e0ff8f57912b9c6b7185eef301"
 n_cases = 128
 
 ["commonware_consensus::multimmit::types::conformance::CodecConformance<Vqc<Bls<MinSig>,Sha256Digest>>"]
-hash = "e4b6921fdf21f7d59d4b356c266d0d7610bae7402780566a868e4718b3af0973"
+hash = "9b8c9049009387e2f61e664e0293e0cefc03be92de2488d5258a16bbff61484a"
 n_cases = 128
 
 ["commonware_consensus::multimmit::types::conformance::CodecConformance<Vqc<Ed25519,Sha256Digest>>"]
-hash = "383029ac79495286685f50e7c3c28979e666ba378cb51e8c84396e7eb444e597"
+hash = "1c94a4f30c0cdc48b4b8c2bff5f01c067d6903768c58d1db4358cde05e672006"
 n_cases = 128
 
 ["commonware_consensus::multimmit::types::proof::tests::conformance::CodecConformance<ViewProof<Bls<MinPk>,Digest>>"]

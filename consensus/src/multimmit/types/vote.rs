@@ -180,6 +180,25 @@ impl<D: Digest> Ballot<D> {
         if self.positions.len() != limits.len() || self.extensions.len() != limits.len() {
             return Err(Error::ChainCount);
         }
+        let chains = self.positions.len();
+        if chains <= crate::multimmit::simd::LANE_WIDTH {
+            let mut pos_limits = [0u32; crate::multimmit::simd::LANE_WIDTH];
+            for (i, limit) in limits.iter().enumerate() {
+                pos_limits[i] = limit.pipeline_depth();
+            }
+            if !crate::multimmit::simd::positions_within_u32_limits(
+                &self.positions,
+                &pos_limits[..chains],
+            ) {
+                return Err(Error::Position);
+            }
+            for (extension, limit) in self.extensions.iter().zip(limits.iter()) {
+                if extension.len() > limit.extension_bound() as usize {
+                    return Err(Error::ExtensionLength);
+                }
+            }
+            return Ok(());
+        }
         for ((position, extension), limits) in self
             .positions
             .iter()

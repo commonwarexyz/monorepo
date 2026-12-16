@@ -1,6 +1,6 @@
 use super::{Config, Mailbox, Message, metrics};
 use commonware_actor::mailbox;
-use commonware_codec::Codec;
+use commonware_codec::{Buf, Codec, Error as CodecError, Read};
 use commonware_cryptography::{Digested, Digestible};
 use commonware_macros::select_loop;
 use commonware_p2p::{
@@ -19,6 +19,20 @@ use commonware_utils::{
 };
 use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 use tracing::{debug, error, trace};
+
+/// Decodes `M` and computes its digest inside the background decode worker so the engine's
+/// select loop never stalls awaiting a second strategy job per inbound message.
+struct DecodedDigested<M: Digestible>(Digested<M>);
+
+impl<M: Digestible + Read> Read for DecodedDigested<M> {
+    type Cfg = M::Cfg;
+
+    fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
+        let msg = M::read_cfg(buf, cfg)?;
+        let digest = msg.digest();
+        Ok(Self(Digested::precomputed(msg, digest)))
+    }
+}
 
 /// A responder waiting for a message.
 struct Waiter<M: Digestible> {
@@ -167,13 +181,14 @@ where
     /// Inner run loop called by `start`.
     async fn run(mut self, network: (impl Sender<Name = N>, impl Receiver<Name = N>)) {
         let mut sender = WrappedSender::<_, M>::new(network.0);
-        let (ingress, mut receiver) = WrappedBackgroundReceiver::<_, N, B, _, M, T>::new(
-            self.context.child("ingress"),
-            network.1,
-            self.codec_config.clone(),
-            self.blocker.clone(),
-            self.strategy.clone(),
-        );
+        let (ingress, mut receiver) =
+            WrappedBackgroundReceiver::<_, N, B, _, DecodedDigested<M>, T>::new(
+                self.context.child("ingress"),
+                network.1,
+                self.codec_config.clone(),
+                self.blocker.clone(),
+                self.strategy.clone(),
+            );
         ingress.start();
         let mut peer_set_subscription = self.peer_provider.subscribe().await;
 
@@ -216,14 +231,14 @@ where
                     self.handle_get(digest, responder);
                 }
             },
-            // Handle messages decoded by the background receiver
-            Some((peer, msg)) = receiver.recv() else {
+            // Handle messages decoded and digested by the background receiver
+            Some((peer, DecodedDigested(msg))) = receiver.recv() else {
                 error!("ingress receiver closed");
                 break;
             } => {
                 trace!(?peer, "network");
                 self.metrics.peer.get_or_create_by(&peer).inc();
-                self.handle_network(peer, msg).await;
+                self.handle_network(peer, msg);
             },
         }
     }
@@ -270,9 +285,8 @@ where
         self.respond_get(responder, item);
     }
 
-    /// Handles a message that was received from a peer, digesting it as a job on the strategy.
-    async fn handle_network(&mut self, peer: N, msg: M) {
-        let msg = Digested::compute(msg, &self.strategy).await;
+    /// Handles a message that was decoded and digested by the background receiver.
+    fn handle_network(&mut self, peer: N, msg: Digested<M>) {
         match self.insert_message(peer.clone(), &msg) {
             InsertMessageResult::Inserted => {
                 self.metrics.receive.inc(Status::Success);

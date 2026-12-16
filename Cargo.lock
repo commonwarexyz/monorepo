@@ -2022,6 +2022,7 @@ dependencies = [
  "commonware-parallel",
  "commonware-resolver",
  "commonware-runtime",
+ "commonware-simd",
  "commonware-storage",
  "commonware-utils",
  "criterion",
