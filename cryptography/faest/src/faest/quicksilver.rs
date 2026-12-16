@@ -1,7 +1,7 @@
 //! FAEST v3.0 degree-7 meet-in-the-middle QuickSilver prover and verifier for AES / EM OWFs.
 
 use super::{
-    fields::{Bf128, Bf192, Bf256, BinaryField, ClmulEngine, ClmulKernel, dispatch_clmul, get_bit},
+    fields::{Bf128, Bf192, Bf256, BinaryField, ClmulBackend, ScalarClmul, V4cClmul, get_bit},
     params::{D_ZK, Params},
     vole_hash::{ZkHash, ZkHash7},
 };
@@ -87,7 +87,7 @@ fn f256_conjugates_byte_1<Bf: BinaryField>(state: u8) -> [Bf; 8] {
 }
 
 #[inline(always)]
-fn f256_conjugates_byte<Bf: BinaryField, E: ClmulEngine>(state: &[Bf], eng: E) -> [Bf; 8] {
+fn f256_conjugates_byte<Bf: BinaryField, E: ClmulBackend>(state: &[Bf], eng: E) -> [Bf; 8] {
     let mut y = [Bf::zero(); 8];
     y[0] = Bf::byte_combine(state, eng);
     let mut x = Bf::sq_bit(state);
@@ -100,7 +100,7 @@ fn f256_conjugates_byte<Bf: BinaryField, E: ClmulEngine>(state: &[Bf], eng: E) -
 }
 
 #[inline(always)]
-fn state_to_bytes_verifier<Bf: BinaryField, E: ClmulEngine>(
+fn state_to_bytes_verifier<Bf: BinaryField, E: ClmulBackend>(
     out_key: &mut [Bf],
     k_key: &[Bf],
     n_st: usize,
@@ -112,7 +112,7 @@ fn state_to_bytes_verifier<Bf: BinaryField, E: ClmulEngine>(
 }
 
 #[inline(always)]
-fn state_to_bytes_prover<Bf: BinaryField, E: ClmulEngine>(
+fn state_to_bytes_prover<Bf: BinaryField, E: ClmulBackend>(
     out_deg: &mut [[Bf; 2]],
     k: &[u8],
     k_tag: &[Bf],
@@ -126,7 +126,7 @@ fn state_to_bytes_prover<Bf: BinaryField, E: ClmulEngine>(
 }
 
 #[inline(always)]
-fn sbox_eval_prover<Bf: BinaryField, E: ClmulEngine>(
+fn sbox_eval_prover<Bf: BinaryField, E: ClmulBackend>(
     state_deg7: &mut [[Bf; 8]],
     state_bits: &[u8],
     state_bits_tag: &[Bf],
@@ -188,7 +188,7 @@ fn sbox_eval_prover<Bf: BinaryField, E: ClmulEngine>(
 }
 
 #[inline(always)]
-fn sbox_eval_verifier<Bf: BinaryField, E: ClmulEngine>(
+fn sbox_eval_verifier<Bf: BinaryField, E: ClmulBackend>(
     state_key: &mut [Bf],
     state_bits_key: &[Bf],
     delta_i: &[Bf; D_ZK],
@@ -254,7 +254,7 @@ fn shiftrows_verifier<Bf: BinaryField>(out_key: &mut [Bf], in_key: &[Bf], n_st: 
 }
 
 #[inline(always)]
-fn mix_columns_prover<Bf: BinaryField, E: ClmulEngine>(
+fn mix_columns_prover<Bf: BinaryField, E: ClmulBackend>(
     out_deg: &mut [[Bf; 8]],
     in_deg: &[[Bf; 8]],
     n_st: usize,
@@ -278,7 +278,7 @@ fn mix_columns_prover<Bf: BinaryField, E: ClmulEngine>(
 }
 
 #[inline(always)]
-fn mix_columns_verifier<Bf: BinaryField, E: ClmulEngine>(
+fn mix_columns_verifier<Bf: BinaryField, E: ClmulBackend>(
     out_key: &mut [Bf],
     in_key: &[Bf],
     n_st: usize,
@@ -315,7 +315,7 @@ fn add_round_key_bytes_prover_deg7<Bf: BinaryField>(
 }
 
 #[inline(always)]
-fn add_round_key_bytes_verifier<Bf: BinaryField, E: ClmulEngine>(
+fn add_round_key_bytes_verifier<Bf: BinaryField, E: ClmulBackend>(
     out_key: &mut [Bf],
     in_key: &[Bf],
     k_key: &[Bf],
@@ -473,7 +473,7 @@ fn inverse_affine_byte_verifier<Bf: BinaryField>(x_key: &[Bf], delta: Bf) -> [Bf
 }
 
 #[inline(always)]
-fn inverse_sbox_eval_prover<Bf: BinaryField, E: ClmulEngine>(
+fn inverse_sbox_eval_prover<Bf: BinaryField, E: ClmulBackend>(
     b_deg: &mut [[Bf; 8]],
     s_dd: &[u8],
     s_dd_tag: &[Bf],
@@ -499,7 +499,7 @@ fn inverse_sbox_eval_prover<Bf: BinaryField, E: ClmulEngine>(
 }
 
 #[inline(always)]
-fn inverse_sbox_eval_verifier<Bf: BinaryField, E: ClmulEngine>(
+fn inverse_sbox_eval_verifier<Bf: BinaryField, E: ClmulBackend>(
     b_key: &mut [Bf],
     s_dd_key: &[Bf],
     delta_i: &[Bf; D_ZK],
@@ -566,7 +566,7 @@ fn keyexp_forward_verifier<Bf: BinaryField>(y_key: &mut [Bf], w_key: &[Bf], roun
 }
 
 #[inline(always)]
-fn keyexp_constraints_prover<Bf: BinaryField, E: ClmulEngine>(
+fn keyexp_constraints_prover<Bf: BinaryField, E: ClmulBackend>(
     hasher: &mut ZkHash7<Bf>,
     k: &mut [u8],
     k_tag: &mut [Bf],
@@ -629,7 +629,7 @@ fn keyexp_constraints_prover<Bf: BinaryField, E: ClmulEngine>(
 }
 
 #[inline(always)]
-fn keyexp_constraints_verifier<Bf: BinaryField, E: ClmulEngine>(
+fn keyexp_constraints_verifier<Bf: BinaryField, E: ClmulBackend>(
     hasher: &mut ZkHash<Bf>,
     k_key: &mut [Bf],
     w_key: &[Bf],
@@ -685,7 +685,7 @@ fn keyexp_constraints_verifier<Bf: BinaryField, E: ClmulEngine>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn enc_constraints_prover<Bf: BinaryField, E: ClmulEngine>(
+fn enc_constraints_prover<Bf: BinaryField, E: ClmulBackend>(
     hasher: &mut ZkHash7<Bf>,
     owf_in: &[u8],
     owf_in_tag: &[Bf],
@@ -804,7 +804,7 @@ fn enc_constraints_prover<Bf: BinaryField, E: ClmulEngine>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn enc_constraints_verifier<Bf: BinaryField, E: ClmulEngine>(
+fn enc_constraints_verifier<Bf: BinaryField, E: ClmulBackend>(
     hasher: &mut ZkHash<Bf>,
     owf_in_key: &[Bf],
     owf_out_key: &[Bf],
@@ -884,7 +884,7 @@ fn enc_constraints_verifier<Bf: BinaryField, E: ClmulEngine>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn aes_prover_generic<Bf: BinaryField, E: ClmulEngine>(
+fn aes_prover_generic<Bf: BinaryField, E: ClmulBackend>(
     a0_tilde: &mut [u8],
     a1toi_tilde: &mut [u8],
     w: &[u8],
@@ -1000,7 +1000,7 @@ fn aes_prover_generic<Bf: BinaryField, E: ClmulEngine>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn aes_verifier_generic<Bf: BinaryField, E: ClmulEngine>(
+fn aes_verifier_generic<Bf: BinaryField, E: ClmulBackend>(
     a0_tilde: &mut [u8],
     d: &[u8],
     q_row: &[u8],
@@ -1143,11 +1143,9 @@ pub(crate) fn aes_prove(
         params: &'a Params,
     }
 
-    impl ClmulKernel for ProveOp<'_> {
-        type Output = ();
-
+    impl ProveOp<'_> {
         #[inline(always)]
-        fn run<E: ClmulEngine>(self, eng: E) {
+        fn run<E: ClmulBackend>(self, eng: E) {
             match self.params.lambda {
                 128 => aes_prover_generic::<Bf128, E>(
                     self.a0_tilde,
@@ -1193,7 +1191,24 @@ pub(crate) fn aes_prove(
         }
     }
 
-    dispatch_clmul(ProveOp {
+    impl<S: commonware_simd::Simd> commonware_simd::Operation<S> for ProveOp<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn portable(self, simd: S) {
+            self.run(ScalarClmul(simd));
+        }
+
+        #[inline(always)]
+        fn x86_v4c(self, simd: S)
+        where
+            S: commonware_simd::X86V4C,
+        {
+            self.run(V4cClmul(simd));
+        }
+    }
+
+    commonware_simd::dispatch(ProveOp {
         a0_tilde,
         a1toi_tilde,
         w,
@@ -1234,11 +1249,9 @@ pub(crate) fn aes_verify(
         params: &'a Params,
     }
 
-    impl ClmulKernel for VerifyOp<'_> {
-        type Output = ();
-
+    impl VerifyOp<'_> {
         #[inline(always)]
-        fn run<E: ClmulEngine>(self, eng: E) {
+        fn run<E: ClmulBackend>(self, eng: E) {
             match self.params.lambda {
                 128 => aes_verifier_generic::<Bf128, E>(
                     self.a0_tilde,
@@ -1284,7 +1297,24 @@ pub(crate) fn aes_verify(
         }
     }
 
-    dispatch_clmul(VerifyOp {
+    impl<S: commonware_simd::Simd> commonware_simd::Operation<S> for VerifyOp<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn portable(self, simd: S) {
+            self.run(ScalarClmul(simd));
+        }
+
+        #[inline(always)]
+        fn x86_v4c(self, simd: S)
+        where
+            S: commonware_simd::X86V4C,
+        {
+            self.run(V4cClmul(simd));
+        }
+    }
+
+    commonware_simd::dispatch(VerifyOp {
         a0_tilde,
         d,
         q_row,

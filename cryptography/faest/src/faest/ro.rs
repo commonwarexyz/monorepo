@@ -892,7 +892,10 @@ impl GrindCtx {
                     #[inline(always)]
                     |first, count| {
                         // All states share the padded prefix up to the counter.
-                        let mut states = self.ctx.base_padded.map(|w| [w; STREAMS]);
+                        let mut states = [[0u64; STREAMS]; keccak::WORDS];
+                        for (row, &word) in states.iter_mut().zip(&self.ctx.base_padded) {
+                            *row = [word; STREAMS];
+                        }
                         let counters = &mut states[self.ctx.ctr_word][..count];
                         for (lane, slot) in counters.iter_mut().enumerate() {
                             *slot ^= u64::from(first + lane as u32);
