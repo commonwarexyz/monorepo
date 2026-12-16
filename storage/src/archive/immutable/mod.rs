@@ -315,6 +315,35 @@ mod tests {
         });
     }
 
+    #[test]
+    fn filling_a_hole_completes_only_its_section() {
+        deterministic::Runner::default().start(|context| async move {
+            // The older section has one hole. The next already holds its first record.
+            let archive = Archive::init(context.child("first"), config(4))
+                .await
+                .unwrap();
+            let archive = fill(archive, [0, 1, 3, 4]).await;
+            assert!(!archive.reader().has(2));
+            drop(archive);
+
+            // Filling the hole joins the runs across the section boundary.
+            let archive = Archive::init(context.child("second"), config(4))
+                .await
+                .unwrap();
+            let archive = fill(archive, [2, 2]).await;
+            drop(archive);
+
+            // Recovery must recognize the full section and keep the other one sparse.
+            let archive = Archive::<_, Digest, i32>::init(context.child("third"), config(4))
+                .await
+                .unwrap();
+            let reader = archive.reader();
+            for i in 0..8 {
+                assert_eq!(reader.get(i).await.unwrap(), (i <= 4).then_some(i as i32));
+            }
+        });
+    }
+
     /// A read of an index the view does not list reads no blob, even once a put has written
     /// the record of that index below the flushed end of its section.
     #[test]
