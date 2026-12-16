@@ -38,8 +38,8 @@ use bytes::Buf as _;
 use bytes::Bytes;
 use commonware_codec::{Codec, CodecShared, FixedSize, Viewing};
 use commonware_cryptography::{Crc32, crc32};
-// Opening a standalone reader and corrupting frames both need storage access.
 #[cfg_attr(
+    // Tests also need storage access to corrupt frames without the standalone reader API.
     not(any(test, feature = "test-utils")),
     commonware_macros::stability(ALPHA)
 )]
@@ -126,11 +126,12 @@ fn coalesced_runs(
 
 /// An owned read-only view of one Glob section with a fixed byte extent.
 ///
-/// Appends do not extend this reader's bounds. Dropping the glob or removing its section does
-/// not invalidate the reader, so a removed or pruned section's blob stays open, holding its file
-/// descriptor and disk space, until the last reader drops. Finish reads before truncating or
-/// reusing their byte ranges. While a reader is alive, reopening its section through
-/// [Recovery::init] fails with [RError::BlobAlreadyOpen] unless the section was removed first.
+/// The reader keeps its original bounds across appends, removal and glob drop. Finish reads before
+/// truncating or reusing their byte ranges.
+///
+/// Drop all readers before reopening a retained section through [Recovery::init] to avoid
+/// [RError::BlobAlreadyOpen]. A removed section keeps its file descriptor and disk space until the
+/// last handle drops.
 pub struct Reader<B: Blob, V: Codec> {
     snapshot: Snapshot<B>,
     compressed: bool,
@@ -578,8 +579,8 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
 
     /// Capture an owned reader of the current extent of `section` without I/O.
     ///
-    /// The reader reads the blob directly, so it needs every value of `section` flushed: returns
-    /// [Error::SectionNotFlushed] while any is buffered.
+    /// Returns [Error::SectionNotFlushed] if any values are still buffered. The reader reads
+    /// directly from the blob.
     pub(super) fn capture(&self, section: u64) -> Result<Reader<E::Blob, V>, Error> {
         self.0.capture(section)
     }

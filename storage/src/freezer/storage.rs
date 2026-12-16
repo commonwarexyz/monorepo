@@ -1187,23 +1187,22 @@ impl<E: Context, K: Array, V: CodecShared> Freezer<E, K, V> {
         self.0.destroy().await
     }
 
-    /// Capture an owned reader of the values currently stored in value section `section`
-    /// without I/O.
+    /// Capture a value section without I/O. A [Cursor] identifies the section, offset and size to
+    /// read.
     ///
-    /// A [Cursor] names the value section, offset and size of its value. The reader reads the
-    /// section's blob, so it needs every value of `section` written to it, which holds from a
-    /// [Self::sync] until the next put. Otherwise this returns the journal's
-    /// [SectionNotFlushed](crate::journal::Error::SectionNotFlushed) error.
+    /// Call after [Self::sync]. Buffered values cause
+    /// [SectionNotFlushed](crate::journal::Error::SectionNotFlushed) because the reader reads
+    /// directly from the blob.
     pub(crate) fn capture(&self, section: u64) -> Result<Reader<E::Blob, V>, Error> {
         Ok(self.0.oversized.capture_values(section)?)
     }
 
-    /// Returns the value sections that hold values.
+    /// Sections that contain values.
     pub(crate) fn sections(&self) -> impl Iterator<Item = u64> + '_ {
         self.0.oversized.value_sections()
     }
 
-    /// Returns the value sections with values that the next [Self::sync] flushes.
+    /// Value sections the next [Self::sync] will flush.
     pub(crate) fn modified(&self) -> impl Iterator<Item = u64> + '_ {
         self.0.modified_sections.iter().copied()
     }

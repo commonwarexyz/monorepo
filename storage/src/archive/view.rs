@@ -1,8 +1,7 @@
-//! The cell through which an archive hands its readers a view of what it has flushed.
+//! An archive publishes a view of its flushed data for concurrent reads.
 //!
-//! An archive is the only writer of its index, and its readers never touch that index. At each
-//! flush and prune the archive builds an immutable view of what is flushed and swaps it into a
-//! cell. Each read loads the current view.
+//! The archive owns the mutable index. Each read loads one immutable view, even if the archive
+//! publishes again or drops during the read.
 //!
 //! ```text
 //! archive                             cell                 reader
@@ -17,14 +16,11 @@
 //! The archive and its readers hold the cell's lock only to swap or load the view.
 //! All I/O happens outside this lock.
 //!
-//! Consecutive views share everything that did not change between them. A view is built on
-//! [Map](crate::radix::Map) so the archive can publish by cloning its maps. The next write
-//! copies only the path to the entry it changes. Loading a view increments one reference
-//! count. Dropping its last reference releases the nodes and sections only that view held.
+//! Cloning a [map](crate::radix::Map) shares its root. A write copies only shared nodes on the path
+//! it changes. Dropping the last reference to a view releases its unshared nodes and sections.
 //!
-//! A prunable read can pin one section before I/O. An immutable read needs the view
-//! while it follows a cursor from the index to a separate value section. Both reads
-//! use a single publication even if the archive publishes again or drops.
+//! A prunable read needs only the selected section during I/O. An immutable read keeps the view
+//! while it follows a cursor from the index to a separate value section.
 
 use commonware_utils::sync::Mutex;
 use std::sync::Arc;
@@ -75,8 +71,7 @@ impl<V: Clone> Publisher<V> {
 
 impl<V: Clone> Drop for Publisher<V> {
     fn drop(&mut self) {
-        // Without the archive nothing keeps the view current, and an idle reader must not keep
-        // its storage open.
+        // Clear the view so idle readers release the archive's storage.
         let closed = self.cell.lock().take();
         drop(closed);
     }

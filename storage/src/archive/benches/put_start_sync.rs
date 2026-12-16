@@ -54,12 +54,10 @@ enum Reads {
     Other,
 }
 
-/// The cases measured, as what the tasks read and whether they run on the writer's runtime.
+/// Reader workloads by archive and runtime.
 ///
-/// The writer hands every write to the runtime's blocking threads and waits to be scheduled
-/// again, so tasks that keep the same runtime busy delay it whatever they read. Reading a
-/// second archive, and reading from a runtime of their own, separate that delay from any cost
-/// of reading the measured archive.
+/// Each write resumes on a runtime worker after blocking I/O. Varying the archive and the runtime
+/// independently separates contention on the archive from delays scheduling the writer.
 ///
 /// ```text
 ///                           tasks on the writer's runtime   tasks on their own runtime
@@ -109,6 +107,7 @@ async fn read_until(
             let ready = ready.clone();
             ctx.child("reader").spawn(move |_| async move {
                 let mut offset = task * (PREFILL / READERS);
+
                 // Establish reader activity before the writer starts its clock.
                 black_box(reader.get(first + offset).await.unwrap());
                 ready.wait().await;

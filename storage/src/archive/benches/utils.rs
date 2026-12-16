@@ -267,13 +267,10 @@ impl ArchiveTrait for Archive {
 /// [report_calls].
 static CALLS: Mutex<(u32, Duration, Duration)> = Mutex::new((0, Duration::ZERO, Duration::ZERO));
 
-/// Returns the mean of the middle half of `calls` scaled to their count, so a sample reports
-/// its typical call.
+/// Estimate the sample total from the mean of the middle half of `calls`.
 ///
-/// A flush hands bytes to the kernel, and a small share of those writes stall for far longer
-/// than the call's own work. Leaving out the slowest and the fastest quarter keeps a stalled
-/// call from deciding the sample. It also hides a cost that lands on fewer than a quarter of
-/// the calls, so every call is counted for [report_calls] too.
+/// Trimming both tails limits the effect of occasional stalls. [report_calls] includes every call
+/// so the untrimmed mean and maximum remain visible.
 pub fn typical_total(calls: &mut [Duration]) -> Duration {
     {
         let mut all = CALLS.lock();
@@ -291,8 +288,7 @@ pub fn typical_total(calls: &mut [Duration]) -> Duration {
     Duration::from_nanos(u64::try_from(total).expect("sample time must fit in nanoseconds"))
 }
 
-/// Prints the untrimmed mean and the slowest of the calls timed for benchmark `id`, which is
-/// every call given to [typical_total] since the previous report.
+/// Report the mean and maximum of all calls passed to [typical_total] since the last report.
 pub fn report_calls(id: &str) {
     let (count, total, slowest) = std::mem::take(&mut *CALLS.lock());
     if count > 0 {

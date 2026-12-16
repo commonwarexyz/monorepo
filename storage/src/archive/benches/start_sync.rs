@@ -202,7 +202,7 @@ impl Workload {
                 Box::pin(async move { reader.get(index).await.unwrap() });
             assert!(
                 futures::poll!(&mut read).is_pending(),
-                "a read cannot pass its gate"
+                "read must wait at the gate"
             );
             workload.held.push((read, gated));
         }

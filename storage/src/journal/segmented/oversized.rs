@@ -252,8 +252,8 @@ impl Validation {
 
 /// An owned view of a fixed prefix of a section's index entries and the values they locate.
 ///
-/// Appends do not extend the view. Dropping the journal or pruning the section does not
-/// invalidate it, so the section's blobs stay open until the view drops.
+/// The view keeps both blobs open across prune and journal drop. Later appends fall outside its
+/// bounds.
 pub(crate) struct SectionReader<B: Blob, I, V: Codec> {
     index: FixedReader<B, I>,
     values: Reader<B, V>,

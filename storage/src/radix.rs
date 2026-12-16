@@ -100,15 +100,12 @@ impl<T: Clone> Map<T> {
         self.place(key).replace(value)
     }
 
-    /// Returns the value at `key` for change, first storing `default()` if there is none.
-    /// Creates the nodes that lead to `key` and copies those a clone shares, so no clone
-    /// observes the change.
+    /// Return a mutable reference to the value at `key`, inserting `default()` if absent.
     pub(crate) fn get_or_insert_with(&mut self, key: u64, default: impl FnOnce() -> T) -> &mut T {
         self.place(key).get_or_insert_with(default)
     }
 
-    /// Returns the place of the value at `key`. Creates the nodes that lead to `key` and
-    /// copies those a clone shares.
+    /// Find the slot for `key`, creating missing nodes and copying shared nodes along its path.
     fn place(&mut self, key: u64) -> &mut Option<T> {
         // Add levels above the root until it covers the key. An empty map starts over from
         // one level.

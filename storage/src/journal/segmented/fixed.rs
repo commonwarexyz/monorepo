@@ -83,9 +83,8 @@ fn decode_item<A: CodecFixedShared>(
 
 /// An owned read-only view of one section with a fixed extent.
 ///
-/// Appends do not extend the view, and a journal never shortens a section. Dropping the
-/// journal or pruning the section does not invalidate the view, so the section's blob stays
-/// open until every clone of the view drops.
+/// The view keeps the blob open across prune and journal drop. Later appends fall outside its
+/// bounds.
 pub(super) struct Reader<B: Blob, A> {
     sealed: Sealed<B>,
     _array: PhantomData<A>,

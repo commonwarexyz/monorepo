@@ -39,11 +39,10 @@
 //!
 //! ## Indexing
 //!
-//! Each retained `section` (selected by `section = index / items_per_section * items_per_section`
-//! to minimize the number of open blobs) holds the translated key of every record it stores, by
-//! journal position, and the first journal position of every live index, by offset from
-//! the section's start. Positions occupy chunks of `64` consecutive offsets. The first
-//! position in a chunk allocates the whole chunk.
+//! Each section starts at `index / items_per_section * items_per_section`. It stores a translated
+//! key for each journal position and the first journal position for each live index. Positions are
+//! grouped by offset from the section start in chunks of `64`. Writing the first position in a
+//! chunk allocates the whole chunk.
 //!
 //! ```text
 //! offset:   0 ........ 63   64 ....... 127   128 ...... 191   192 ...... 255
@@ -125,10 +124,8 @@
 //!
 //! # Reading While Writing
 //!
-//! Reads through [Archive] borrow it, so they cannot overlap a write. [Archive::reader] hands
-//! out a [Reader] for tasks that must read by index while the owner keeps writing. A reader
-//! sees what the latest sync request flushed. Reads run independently of the writer, though
-//! two reads of the same cold index page can share a fetch.
+//! Use [Archive::reader] to read by index while the owner writes. The [Reader] sees flushed entries
+//! as soon as the archive publishes them. Reads of the same cold index page can share one fetch.
 //!
 //! # Compression
 //!
@@ -218,11 +215,10 @@ pub struct Config<T: Translator, C> {
 
     /// The number of indices per section. Only complete sections are deleted.
     ///
-    /// Fixed for the life of the archive's data. Records live in the section their index
-    /// selects, and [Archive::init] fails with [crate::archive::Error::RecordCorrupted] when a
-    /// stored record's section no longer matches. Each retained section tracks its indices in
-    /// chunks of `64` offsets. Each chunk costs `512` bytes even if only one offset is
-    /// occupied. See [Indexing](self#indexing) for the tail and published views.
+    /// Keep this value fixed for the life of the archive. [Archive::init] returns
+    /// [crate::archive::Error::RecordCorrupted] if a stored index maps to a different section.
+    /// Sparse indices can cost `512` bytes per occupied chunk of `64` offsets. See
+    /// [Indexing](self#indexing).
     pub items_per_section: NonZeroU64,
 
     /// The amount of bytes that can be buffered for the key journal before being written to a
@@ -3595,9 +3591,9 @@ mod tests {
             archive = archive
                 .put(index, test_key(&index.to_string()), &(index as i32))
                 .await
-                .expect("Failed to put data");
+                .expect("test write must succeed");
         }
-        archive.sync().await.expect("Failed to sync data")
+        archive.sync().await.expect("test writes must sync")
     }
 
     #[test]
@@ -3627,7 +3623,7 @@ mod tests {
             let cfg = test_config("reader", NZU64!(4), FourCap);
             let mut archive = Archive::init(context.child("storage"), cfg)
                 .await
-                .expect("Failed to initialize archive");
+                .expect("test archive must open");
             let reader = archive.reader();
             assert_eq!(reader.get(1).await.unwrap(), None);
             assert!(!reader.has(1));
@@ -3684,7 +3680,7 @@ mod tests {
             let cfg = test_config("concurrent", NZU64!(16), FourCap);
             let mut archive = Archive::init(context.child("storage"), cfg)
                 .await
-                .expect("Failed to initialize archive");
+                .expect("test archive must open");
 
             // Read every index over and over until all of them are present. Each value read
             // must be the one stored at its index.
@@ -3749,7 +3745,7 @@ mod tests {
             let cache = cfg.key_page_cache.clone();
             let archive = Archive::init(context.child("storage"), cfg)
                 .await
-                .expect("Failed to initialize archive");
+                .expect("test archive must open");
             let retained = 2 * items.get();
             let mut archive = fill(archive, 0..retained).await;
             let reader = archive.reader();
@@ -3767,7 +3763,7 @@ mod tests {
             // Publish a new section and prune the old ones while the read is parked.
             let end = retained + items.get();
             archive = fill(archive, retained..end).await;
-            archive = archive.prune(retained).await.expect("Failed to prune");
+            archive = archive.prune(retained).await.expect("prune must succeed");
 
             // Reads that start now miss the pruned indices and find the retained ones.
             for index in 0..retained {
@@ -3793,13 +3789,13 @@ mod tests {
             let cfg = test_config("partial", NZU64!(8), FourCap);
             let archive = Archive::init(context.child("storage"), cfg.clone())
                 .await
-                .expect("Failed to initialize archive");
+                .expect("test archive must open");
             let mut archive = fill(archive, 0..6).await;
             let reader = archive.reader();
 
             // A prune inside the section hides the indices below it from reads that start
             // after it returned, without a sync.
-            archive = archive.prune(3).await.expect("Failed to prune");
+            archive = archive.prune(3).await.expect("prune must succeed");
             for index in 0..6 {
                 let expected = (index >= 3).then_some(index as i32);
                 assert_eq!(reader.get(index).await.unwrap(), expected, "{index}");
@@ -3818,7 +3814,7 @@ mod tests {
             // retained section holds, as the archive does.
             let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("reopen"), cfg)
                 .await
-                .expect("Failed to reopen archive");
+                .expect("test archive must reopen");
             let reader = archive.reader();
             assert_eq!(reader.get(1).await.unwrap(), Some(1));
             assert_eq!(archive.get(Identifier::Index(1)).await.unwrap(), Some(1));
@@ -3836,7 +3832,7 @@ mod tests {
             let cfg = test_config("close", NZU64!(4), FourCap);
             let archive = Archive::init(context.child("storage"), cfg.clone())
                 .await
-                .expect("Failed to initialize archive");
+                .expect("test archive must open");
             let archive = fill(archive, 0..6).await;
             let reader = archive.reader();
 
@@ -3879,7 +3875,7 @@ mod tests {
             // The archive reopens. The old reader stays closed and a new one sees every index.
             let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("late"), cfg)
                 .await
-                .expect("Failed to reopen archive");
+                .expect("test archive must reopen");
             assert_eq!(reader.get(1).await.unwrap(), None);
             let reader = archive.reader();
             for index in 0..6 {
@@ -3895,19 +3891,19 @@ mod tests {
             let cfg = test_config("restart", NZU64!(4), FourCap);
             let archive = Archive::init(context.child("first"), cfg.clone())
                 .await
-                .expect("Failed to initialize archive");
+                .expect("test archive must open");
             let mut archive = fill(archive, (0..10).chain([13, 15])).await;
             archive = archive
                 .put_multi(13, test_key("again"), &-13)
                 .await
                 .unwrap();
-            archive = archive.prune(4).await.expect("Failed to prune");
+            archive = archive.prune(4).await.expect("prune must succeed");
             drop(archive.sync().await.unwrap());
 
             // A reader of the reopened archive sees every retained index before any sync.
             let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("second"), cfg)
                 .await
-                .expect("Failed to reopen archive");
+                .expect("test archive must reopen");
             let reader = archive.reader();
             for index in 0..16u64 {
                 let expected = matches!(index, 4..=9 | 13 | 15).then_some(index as i32);

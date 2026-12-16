@@ -115,21 +115,17 @@ where
 
 /// First journal position of each live index, by offset from the section's start.
 ///
-/// Positions are held in chunks of [CHUNK] consecutive offsets. A chunk exists once the first
-/// of its offsets is stored. The chunk that received the latest position is the tail, which is
-/// written in place. The other chunks are parked.
+/// Each chunk covers [CHUNK] consecutive offsets. The last chunk written is the mutable tail. The
+/// map holds the other allocated chunks.
 ///
 /// ```text
 /// offset:   0 ........ 63   64 ....... 127   128 ...... 191   192 ...... 255
 /// chunk:   [ 0 parked    ] [ 1 parked     ]   (none stored)  [ 3 tail       ]
 /// ```
 ///
-/// A section costs `8` bytes per offset of every chunk it holds, whether or not each of those
-/// offsets is stored. Records arrive in order in the common case, which keeps that proportional
-/// to the records themselves and makes storing a position a write into the tail.
-///
-/// A clone copies the tail and shares every parked chunk, so its cost does not depend on the
-/// number of positions held. Neither copy observes what the other stores or removes afterwards.
+/// Each allocated chunk costs `8` bytes per offset, including gaps. Sequential writes fill the tail
+/// in place. Cloning copies just the tail and shares the parked chunks until either copy changes
+/// them.
 #[derive(Clone)]
 pub(super) struct Positions {
     /// Parked chunks by offset divided by [CHUNK]. The entry for `tail_chunk`, if any, is stale.
@@ -189,7 +185,7 @@ impl Positions {
         } else {
             let parked = self
                 .parked
-                .get_or_insert_with(chunk, || panic!("every live index has a chunk"));
+                .get_or_insert_with(chunk, || panic!("each live index must have a chunk"));
             std::mem::replace(&mut Arc::make_mut(parked)[slot], NONE)
         };
         assert_ne!(position, NONE, "each live index must have a position");
@@ -577,7 +573,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
         })
     }
 
-    /// Returns what readers see of `section`, which must hold nothing unflushed.
+    /// Capture the positions and records of a flushed section together.
     fn view_of(
         oversized: &Oversized<E, Record<K>, V>,
         section: &Section<T::Key>,
@@ -590,8 +586,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
         })
     }
 
-    /// Rebuild what readers see of each of `sections`, which must hold nothing unflushed, and
-    /// hand the result to readers.
+    /// Refresh the flushed sections and publish the updated view.
     fn publish(&mut self, sections: &BTreeSet<u64>) {
         for &start in sections {
             let section = self
@@ -1005,9 +1000,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
         Ok(self)
     }
 
-    /// Returns a handle that reads the archive by index while its owner keeps writing.
-    ///
-    /// The handle is `Send + Sync + 'static`, so any task can hold it.
+    /// Returns a shareable handle for reads by index.
     pub fn reader(&self) -> Reader<E, K, V>
     where
         V: 'static,
@@ -1028,16 +1021,16 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
 /// reader:      get(7): miss      get(7): value          get(7): miss     get(7): miss
 /// ```
 ///
-/// - A value is readable once the [start_sync](crate::archive::Archive::start_sync) or
-///   [sync](crate::archive::Archive::sync) that flushed it returns. A `start_sync` can return
-///   before the value is durable, so a reader can return a value that a crash loses.
-/// - A read that began before a prune may still return a value the prune removed. A read that
-///   begins after the prune returned misses it.
-/// - After the archive drops, new reads miss. Each read in flight keeps only its own
-///   section open. Finish or cancel those reads before reopening the archive.
+/// - A flush publishes its values by the time [start_sync](crate::archive::Archive::start_sync) or
+///   [sync](crate::archive::Archive::sync) returns. A `start_sync` can make a value visible before
+///   it is durable.
+/// - Reads started after a prune returns miss the removed indices. Earlier reads can still return
+///   them.
+/// - Dropping the archive makes new reads miss. Each read keeps only its own section open during
+///   I/O. Finish or cancel outstanding reads before reopening the archive.
 ///
-/// Reads release the view lock before I/O. An archive lookup and a reader that need the
-/// same cold index page can share its fetch. Clone a reader to share it.
+/// Clones share the latest view. Reads release the view lock before I/O. Concurrent lookups of the
+/// same cold index page can share a fetch.
 pub struct Reader<E: Context, K: Array, V: CodecShared> {
     latest: Latest<View<E, K, V>>,
     items_per_section: u64,

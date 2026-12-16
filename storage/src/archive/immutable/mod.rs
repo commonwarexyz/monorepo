@@ -27,9 +27,8 @@
 //!
 //! # Reading While Writing
 //!
-//! Reads through [Archive] borrow it, so they cannot overlap a write. [Archive::reader] hands
-//! out a [Reader] for tasks that must read by index while the owner keeps writing. A reader
-//! sees what the latest completed sync flushed and never waits for the owner's I/O.
+//! Use [Archive::reader] to read by index while the owner writes. The [Reader] sees values
+//! published by the latest completed sync and can read them during the next sync.
 //!
 //! # Querying for Gaps
 //!

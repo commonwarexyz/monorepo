@@ -125,9 +125,8 @@ impl Slots {
 ///           cursors[section] --> cursor --> values[cursor section] --> value
 /// ```
 ///
-/// A listed record was flushed before the view was published and is never rewritten, so
-/// reading it cannot overlap a write. A put into a free slot below a section's flushed end is
-/// written to the blob at once, and stays unlisted until the next sync publishes it.
+/// A put can fill a hole below the flushed end of a section. Only the next sync lists that slot. A
+/// listed slot is immutable, so a reader never reads bytes the writer can overwrite.
 struct View<E: Context, V: CodecShared> {
     /// The indices the view holds, by ordinal section.
     present: Map<Slots>,
@@ -161,8 +160,7 @@ struct Inner<E: Context, K: Array, V: CodecShared> {
     /// Ordinal for the archive.
     ordinal: Ordinal<E, Cursor>,
 
-    /// The view readers load, published at each sync. Between syncs it already lists the
-    /// indices put since, which no reader sees until the next sync has flushed them.
+    /// Puts update the working view. Readers see it after sync publishes it.
     publisher: Publisher<View<E, V>>,
 
     // Metrics
@@ -304,8 +302,7 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         })
     }
 
-    /// Replace what `view` holds of the given ordinal sections and freezer value sections,
-    /// which must hold nothing unflushed.
+    /// Capture the flushed ordinal and freezer sections in `view`.
     fn capture(
         view: &mut View<E, V>,
         ordinal: &Ordinal<E, Cursor>,
@@ -537,9 +534,7 @@ impl<E: Context, K: Array, V: CodecShared> Archive<E, K, V> {
         Ok(Self(Box::new(Inner::init(context, cfg).await?)))
     }
 
-    /// Returns a handle that reads the archive by index while its owner keeps writing.
-    ///
-    /// The handle is `Send + Sync + 'static`, so any task can hold it.
+    /// Returns a shareable handle for reads by index.
     pub fn reader(&self) -> Reader<E, V>
     where
         V: 'static,
@@ -560,18 +555,14 @@ impl<E: Context, K: Array, V: CodecShared> Archive<E, K, V> {
 /// reader:      get(7): miss    get(7): value    get(7): value, get(8): miss    get(7): miss
 /// ```
 ///
-/// - A value is readable once the [sync](crate::archive::Archive::sync) or
-///   [start_sync](crate::archive::Archive::start_sync) that flushed it returns. While a later
-///   sync is in progress, everything flushed before it stays readable.
-/// - A read of an index the reader does not see reads no blob, so it never overlaps the write
-///   that stores the index.
-/// - A stored record or value that fails to decode is an error, as it is for
-///   [get](crate::archive::Archive::get).
-/// - After the archive drops, new reads miss. Reads in flight can finish on their loaded
-///   views. Finish or cancel them before reopening the archive so their blobs can close.
+/// - A [sync](crate::archive::Archive::sync) or [start_sync](crate::archive::Archive::start_sync)
+///   publishes its writes by the time it returns. Earlier values stay readable throughout the sync.
+/// - A lookup of an unpublished index returns `None` without reading the blob. Decoding errors
+///   propagate as they do for [get](crate::archive::Archive::get).
+/// - Dropping the archive makes new reads miss. Reads in flight keep their view. Finish or cancel
+///   them before reopening the archive.
 ///
-/// A read and the archive share only the swap of the current view, so neither waits for the
-/// other's I/O. Clone a reader to share it.
+/// Clones share the latest view. Reads and writes can perform I/O concurrently.
 pub struct Reader<E: Context, V: CodecShared> {
     latest: Latest<View<E, V>>,
     items_per_section: u64,
