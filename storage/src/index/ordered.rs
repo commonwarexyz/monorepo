@@ -186,18 +186,31 @@ impl<T: Translator, V: Send + Sync> Unordered for Index<T, V> {
         keys: impl IntoIterator<Item = K>,
         mut visit: impl FnMut(usize, &'a V),
     ) {
-        // Probe in translated-key order: consecutive tree descents share upper node paths,
-        // which stay cache-resident across the batch.
-        let mut order: Vec<(T::Key, usize)> = keys
+        // Stream the sorted prefix so ordered batches need no scratch space.
+        //
+        //     translated    a a c | b d a
+        //     probe order   a a c | a b d
+        let mut probes = keys
             .into_iter()
             .enumerate()
-            .map(|(key_idx, key)| (self.translator.transform(key.as_ref()), key_idx))
-            .collect();
-        order.sort_unstable();
-        for (translated, key_idx) in order {
-            for value in self.get_translated(translated) {
-                visit(key_idx, value);
+            .map(|(idx, key)| (self.translator.transform(key.as_ref()), idx));
+        let mut probe = |(key, idx)| {
+            for value in self.get_translated(key) {
+                visit(idx, value);
             }
+        };
+        let mut previous = None;
+        while let Some((key, idx)) = probes.next() {
+            // At the first inversion, sort the rest so successive tree
+            // descents can share upper nodes.
+            if previous.is_some_and(|last| key < last) {
+                let mut rest: Vec<_> = std::iter::once((key, idx)).chain(probes).collect();
+                rest.sort_unstable();
+                rest.into_iter().for_each(probe);
+                break;
+            }
+            probe((key, idx));
+            previous = Some(key);
         }
     }
     type Cursor<'a>
@@ -357,6 +370,39 @@ mod tests {
     use commonware_formatting::hex;
     use commonware_macros::test_traced;
     use commonware_runtime::{Runner, deterministic};
+    use std::cell::Cell;
+
+    #[test_traced]
+    fn test_get_many_streams_sorted_probes() {
+        deterministic::Runner::default().start(|context| async move {
+            // Distinct input keys can share a translated key and all its values.
+            let mut index = Index::new(context, OneCap);
+            index.insert(b"aa", 1);
+            index.insert(b"ab", 2);
+            index.insert(b"cc", 3);
+
+            // Each hit arrives before the iterator yields another key.
+            let read = Cell::new(0);
+            let keys = [b"ab", b"aa", b"bb", b"cc", b"cc"];
+            let mut visits = vec![Vec::new(); keys.len()];
+            index.get_many(
+                keys.into_iter().inspect(|_| read.set(read.get() + 1)),
+                |i, &v| {
+                    assert_eq!(read.get(), i + 1);
+                    visits[i].push(v);
+                },
+            );
+            assert_eq!(visits, [vec![2, 1], vec![2, 1], vec![], vec![3], vec![3]]);
+
+            // A late inversion keeps the first out-of-order key and its original slot.
+            let keys = [b"aa", b"bb", b"cc", b"ab", b"cc", b"aa"];
+            let mut visits = vec![Vec::new(); keys.len()];
+            index.get_many(keys, |i, &v| visits[i].push(v));
+            for (key, values) in keys.iter().zip(visits) {
+                assert_eq!(values, index.get(*key).copied().collect::<Vec<_>>());
+            }
+        });
+    }
 
     #[test_traced]
     fn test_ordered_empty_index() {
