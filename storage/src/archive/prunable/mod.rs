@@ -127,6 +127,9 @@
 //! Use [Archive::reader] to read by index while the owner writes. The [Reader] sees flushed entries
 //! as soon as the archive publishes them. Reads of the same cold index page can share one fetch.
 //!
+//! [Archive::pin_key] and [Archive::pin_index] select a single read on the owner without I/O.
+//! The read keeps the selected record even if a prune removes it before the first poll.
+//!
 //! # Compression
 //!
 //! [Archive] supports optional zstd compression through [Config::compression]. Keep the choice
@@ -237,7 +240,7 @@ pub struct Config<T: Translator, C> {
 mod tests {
     use super::*;
     use crate::{
-        archive::{Archive as _, Error, Identifier, MultiArchive as _},
+        archive::{Archive as _, Error, Identifier, Lookup, MultiArchive as _},
         journal::{Error as JournalError, segmented::glob::corrupt_frame},
         metadata::{self, Metadata},
         translator::{EightCap, FourCap, TwoCap},
@@ -3617,6 +3620,63 @@ mod tests {
             assert_shareable(&scoped(archive));
         }
         let _ = check::<FourCap, deterministic::Context, FixedBytes<64>, i32>;
+    }
+
+    #[test_traced]
+    fn test_pinned_reads_follow_the_selected_record() {
+        const FIRST: U64 = U64::new(1);
+        const SECOND: U64 = U64::new(2);
+
+        deterministic::Runner::default().start(|context| async move {
+            // A translated key selects a candidate. Only its persisted key can prove a hit.
+            let cfg = test_config("pin", NZU64!(4), TwoCap);
+            let mut archive = Archive::init(context, cfg).await.unwrap();
+            assert!(matches!(archive.pin_key(FIRST), Lookup::Missing));
+            archive = archive.put(1, FIRST, &10).await.unwrap();
+            assert!(matches!(archive.pin_key(FIRST), Lookup::Fallback));
+            assert!(archive.pin_index(1).is_none());
+            archive = archive.sync().await.unwrap();
+            let Lookup::Read(miss) = archive.pin_key(SECOND) else {
+                panic!("one candidate should pin");
+            };
+            assert_eq!(miss.await.unwrap(), None);
+
+            // Select both reads before any further writes, without polling either.
+            let Lookup::Read(by_key) = archive.pin_key(FIRST) else {
+                panic!("one candidate should pin");
+            };
+            let (key, by_index) = archive.pin_index(1).unwrap();
+            assert_eq!(key, FIRST);
+
+            // A second candidate makes both selections ambiguous.
+            archive = archive
+                .put_multi(1, SECOND, &11)
+                .await
+                .unwrap()
+                .sync()
+                .await
+                .unwrap();
+            assert!(matches!(archive.pin_key(FIRST), Lookup::Fallback));
+            assert!(archive.pin_index(1).is_none());
+            assert_eq!(
+                archive.get(Identifier::Key(&SECOND)).await.unwrap(),
+                Some(11)
+            );
+
+            // Hide both records, then reuse the section slot and key for another value.
+            archive = archive.prune(2).await.unwrap();
+            assert!(matches!(archive.pin_key(FIRST), Lookup::Missing));
+            assert!(archive.pin_index(1).is_none());
+            archive = archive.prune(4).await.unwrap();
+            archive = archive.put_sync(4, FIRST, &40).await.unwrap();
+            let Lookup::Read(new) = archive.pin_key(FIRST) else {
+                panic!("the new section should pin");
+            };
+            drop(archive);
+            assert_eq!(new.await.unwrap(), Some(40));
+            assert_eq!(by_key.await.unwrap(), Some(10));
+            assert_eq!(by_index.await.unwrap(), 10);
+        });
     }
 
     #[test_traced]

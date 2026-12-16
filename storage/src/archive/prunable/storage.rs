@@ -2,7 +2,7 @@ use super::{Config, Translator};
 use crate::{
     Context, SyncCompletion,
     archive::{
-        Error, Identifier,
+        Error, Identifier, Lookup,
         view::{Latest, Publisher},
     },
     journal::{
@@ -26,6 +26,7 @@ use commonware_runtime::{
 use commonware_utils::{Array, handles::Table};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     sync::Arc,
 };
 use tracing::debug;
@@ -595,7 +596,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
                 .expect("a written section must be retained");
             let view = Self::view_of(&self.oversized, section);
             self.publisher
-                .view()
+                .view_mut()
                 .sections
                 .insert(start / self.items_per_section, view);
         }
@@ -624,22 +625,24 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
         Ok(Some(value))
     }
 
-    /// Returns the section and index journal entry of a record storing `key`, if any.
-    ///
-    /// Candidates share the hash of their translated key. Each is confirmed against the
-    /// translated key in memory, then against the key in the index journal, never reading
-    /// values.
-    async fn find(&self, key: &K) -> Result<Option<(u64, Record<K>)>, Error> {
+    /// Section and position of each live record with the same translated key.
+    fn candidates<'a>(&'a self, key: &K) -> impl Iterator<Item = (u64, u64)> + use<'a, T, E, K, V> {
         let translated = self.translator.transform(key.as_ref());
-        for candidate in self.keys.get(self.translator.hash_one(translated)) {
-            let (slot, position) = unpack(candidate);
-            let section = self.sections.slot(slot);
-            if section.keys[position as usize] != translated {
-                continue;
-            }
-            let entry = self.oversized.get(section.start, position).await?;
+        self.keys
+            .get(self.translator.hash_one(translated))
+            .filter_map(move |candidate| {
+                let (slot, position) = unpack(candidate);
+                let section = self.sections.slot(slot);
+                (section.keys[position as usize] == translated).then_some((section.start, position))
+            })
+    }
+
+    /// Confirm the full key in the index journal without reading values.
+    async fn find(&self, key: &K) -> Result<Option<(u64, Record<K>)>, Error> {
+        for (section, position) in self.candidates(key) {
+            let entry = self.oversized.get(section, position).await?;
             if entry.key.as_ref() == key.as_ref() {
-                return Ok(Some((section.start, entry)));
+                return Ok(Some((section, entry)));
             }
             self.unnecessary_reads.inc();
         }
@@ -770,7 +773,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
             }
             self.pruned = PrunedPrefix::default();
             self.publisher
-                .view()
+                .view_mut()
                 .sections
                 .remove_below(start / self.items_per_section);
         }
@@ -808,7 +811,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
 
         // Advance the logical floor even when the section is still live.
         self.intervals.remove(0, min - 1);
-        self.publisher.view().oldest_allowed = min;
+        self.publisher.view_mut().oldest_allowed = min;
         self.publisher.publish();
 
         // Count each hidden index once, even when it had several key handles.
@@ -1000,6 +1003,69 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
         Ok(self)
     }
 
+    /// Select a single flushed candidate for `key` without I/O. The read checks the full key
+    /// and can return a miss. Multiple candidates or unflushed writes in the candidate's
+    /// section require [get](crate::archive::Archive::get) on the archive.
+    ///
+    /// The read keeps its section open across prune and archive drop.
+    pub fn pin_key(
+        &self,
+        key: K,
+    ) -> Lookup<impl Future<Output = Result<Option<V>, Error>> + Send + use<T, E, K, V>> {
+        // The live index excludes pruned records but can include buffered writes.
+        let inner = &self.0;
+        let mut candidates = inner.candidates(&key);
+        let Some((start, position)) = candidates.next() else {
+            return Lookup::Missing;
+        };
+        if inner.pending.contains(&start) || candidates.next().is_some() {
+            return Lookup::Fallback;
+        }
+
+        // Pin the section now. A prune can reuse its slot before the read starts.
+        let section = inner
+            .publisher
+            .view()
+            .sections
+            .get(start / inner.items_per_section)
+            .expect("a flushed candidate must have a published section")
+            .clone();
+        inner.gets.inc();
+        Lookup::Read(async move {
+            Ok(section
+                .records
+                .get(position, |entry| entry.key.as_ref() == key.as_ref())
+                .await?)
+        })
+    }
+
+    /// Pin the key and value read for an unambiguous `index` without I/O.
+    ///
+    /// Returns `None` if the index is absent, has several records, or its flushed entry is
+    /// unavailable in memory. The read keeps its value blob open across prune and archive drop.
+    pub fn pin_index(
+        &self,
+        index: u64,
+    ) -> Option<(
+        K,
+        impl Future<Output = Result<V, Error>> + Send + use<T, E, K, V>,
+    )> {
+        let inner = &self.0;
+        let section = inner.section(index);
+        let position = inner.first_position(index)?;
+        if inner.pending.contains(&section) || inner.extra_indices.contains_key(&index) {
+            return None;
+        }
+        let entry = inner.oversized.try_get_sync(section, position)?;
+        let values = inner.oversized.capture_values(section).ok()?;
+        let (offset, size) = entry.value_location();
+        inner.gets.inc();
+        Some((
+            entry.key,
+            async move { Ok(values.get(offset, size).await?) },
+        ))
+    }
+
     /// Returns a shareable handle for reads by index.
     pub fn reader(&self) -> Reader<E, K, V> {
         Reader {
@@ -1072,7 +1138,7 @@ impl<E: Context, K: Array, V: CodecShared> Reader<E, K, V> {
         // A slow read must not keep unrelated pruned sections open.
         let section = Arc::clone(section);
         drop(view);
-        Ok(Some(section.records.get(position).await?))
+        Ok(section.records.get(position, |_| true).await?)
     }
 
     /// Check whether the reader sees a value stored at `index`.

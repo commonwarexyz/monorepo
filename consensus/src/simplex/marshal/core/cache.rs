@@ -13,7 +13,7 @@ use commonware_cryptography::{
 use commonware_macros::boxed;
 use commonware_runtime::{Clock, Handle, Metrics, Spawner, Storage, buffer::paged::CacheRef};
 use commonware_storage::{
-    archive::{self, Archive as _, Identifier, MultiArchive as _, prunable},
+    archive::{self, Archive as _, Identifier, Lookup, MultiArchive as _, prunable},
     metadata::{self, Metadata},
     translator::TwoCap,
 };
@@ -51,6 +51,13 @@ pub(crate) struct Config {
     pub key_page_cache: CacheRef,
 }
 
+type BlockArchive<R, V> = prunable::Archive<
+    TwoCap,
+    R,
+    <<V as Variant>::Block as Digestible>::Digest,
+    <V as Variant>::StoredBlock,
+>;
+
 /// Prunable archives for a single epoch.
 #[allow(clippy::type_complexity)]
 struct Cache<R, V, S>
@@ -60,15 +67,13 @@ where
     S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
     /// Verified blocks stored by view
-    verified_blocks: prunable::Archive<TwoCap, R, <V::Block as Digestible>::Digest, V::StoredBlock>,
+    verified_blocks: BlockArchive<R, V>,
     /// Notarized blocks stored by view
-    notarized_blocks:
-        prunable::Archive<TwoCap, R, <V::Block as Digestible>::Digest, V::StoredBlock>,
+    notarized_blocks: BlockArchive<R, V>,
     /// Certified blocks indexed by height and keyed by digest.
     ///
     /// Also includes uncertified ancestors fetched during optimistic verification.
-    certified_blocks:
-        prunable::Archive<TwoCap, R, <V::Block as Digestible>::Digest, V::StoredBlock>,
+    certified_blocks: BlockArchive<R, V>,
     /// Notarizations stored by view
     notarizations: prunable::Archive<
         TwoCap,
@@ -661,6 +666,57 @@ where
         None
     }
 
+    /// Search recent epochs first, in the same order for live and pinned reads.
+    fn block_archives(&self) -> impl Iterator<Item = &BlockArchive<R, V>> {
+        self.caches.values().rev().flat_map(|cache| {
+            [
+                &cache.verified_blocks,
+                &cache.notarized_blocks,
+                &cache.certified_blocks,
+            ]
+        })
+    }
+
+    /// Keep at most one candidate across all epochs. A translated key can match
+    /// several blocks, and the same block can be stored in several caches.
+    pub(super) fn pin_block(
+        &self,
+        digest: <V::Block as Digestible>::Digest,
+    ) -> Lookup<impl Future<Output = Result<Option<V::StoredBlock>, archive::Error>> + Send + 'static>
+    {
+        let mut candidate = Lookup::Missing;
+        for archive in self.block_archives() {
+            match archive.pin_key(digest) {
+                Lookup::Missing => {}
+                Lookup::Read(read) if matches!(candidate, Lookup::Missing) => {
+                    candidate = Lookup::Read(read)
+                }
+                _ => return Lookup::Fallback,
+            }
+        }
+        candidate
+    }
+
+    /// A view can have competing proposals. Only pair the proof with a block
+    /// when both index records name the same full digest.
+    pub(super) fn pin_notarized(
+        &self,
+        round: Round,
+    ) -> Option<(
+        <V::Block as Digestible>::Digest,
+        impl Future<Output = Result<Notarization<S, V::Commitment>, archive::Error>> + Send + 'static,
+        impl Future<Output = Result<V::StoredBlock, archive::Error>> + Send + 'static,
+    )> {
+        let cache = self.caches.get(&round.epoch())?;
+        let view = round.view().get();
+        let (digest, proof) = cache.notarizations.pin_index(view)?;
+        let (key, block) = cache
+            .notarized_blocks
+            .pin_index(view)
+            .or_else(|| cache.verified_blocks.pin_index(view))?;
+        (digest == key).then_some((digest, proof, block))
+    }
+
     /// Looks for a block in the verified, notarized, or certified archives that matches `predicate`.
     ///
     /// Each candidate is restored from `digest`, the key it was stored under.
@@ -669,38 +725,11 @@ where
         digest: <V::Block as Digestible>::Digest,
         mut predicate: impl FnMut(&V::Block) -> bool,
     ) -> Option<V::Block> {
-        // Check in reverse order
-        for cache in self.caches.values().rev() {
-            // Check verified blocks
-            if let Some(block) = cache
-                .verified_blocks
+        for archive in self.block_archives() {
+            if let Some(block) = archive
                 .get(Identifier::Key(&digest))
                 .await
-                .expect("failed to get verified block")
-                .map(|stored| V::restore(stored, digest))
-                && predicate(&block)
-            {
-                return Some(block);
-            }
-
-            // Check notarized blocks
-            if let Some(block) = cache
-                .notarized_blocks
-                .get(Identifier::Key(&digest))
-                .await
-                .expect("failed to get notarized block")
-                .map(|stored| V::restore(stored, digest))
-                && predicate(&block)
-            {
-                return Some(block);
-            }
-
-            // Check certified blocks
-            if let Some(block) = cache
-                .certified_blocks
-                .get(Identifier::Key(&digest))
-                .await
-                .expect("failed to get certified block")
+                .expect("failed to get cached block")
                 .map(|stored| V::restore(stored, digest))
                 && predicate(&block)
             {

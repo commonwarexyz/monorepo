@@ -47,8 +47,13 @@ impl<V: Clone> Publisher<V> {
         }
     }
 
+    /// Returns the owner's view, including any unpublished changes.
+    pub(crate) const fn view(&self) -> &V {
+        &self.view
+    }
+
     /// Returns the view under construction.
-    pub(crate) const fn view(&mut self) -> &mut V {
+    pub(crate) const fn view_mut(&mut self) -> &mut V {
         &mut self.view
     }
 
@@ -110,7 +115,7 @@ mod tests {
         assert_eq!(latest.load().as_deref(), Some(&1));
 
         // A change is invisible until it is published.
-        *publisher.view() = 2;
+        *publisher.view_mut() = 2;
         let held = latest.load().unwrap();
         assert_eq!(*held, 1);
         publisher.publish();

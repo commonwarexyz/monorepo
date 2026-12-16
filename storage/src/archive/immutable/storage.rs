@@ -397,7 +397,7 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         // List the index in the view the next sync publishes.
         let slots = self
             .publisher
-            .view()
+            .view_mut()
             .present
             .get_or_insert_with(section, || Slots::Partial(Map::new()));
         if done {
@@ -459,7 +459,7 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         // Show readers what this sync flushed.
         let (cursors, values) = flushed;
         Self::capture(
-            self.publisher.view(),
+            self.publisher.view_mut(),
             &self.ordinal,
             &self.freezer,
             cursors,

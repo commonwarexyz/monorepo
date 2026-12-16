@@ -1,4 +1,4 @@
-//! Reads finalized heights while the [actor](super::Actor) writes to the same
+//! Serves local height lookups and peer requests while the [actor](super::Actor) writes to the same
 //! [stores](crate::simplex::marshal::store).
 //!
 //! The reader can answer from a published view while the actor waits for a sync. A local lookup
@@ -9,8 +9,8 @@
 //!     |                          hit, or "not here"  | reader task | --> store readers
 //!     | <------------------------------------------- +-------------+
 //!     |                                                    ^
-//!     |   every other message, and lookups                 | peer requests for a
-//!     v   the reader task did not answer                   | finalized height
+//!     |   every other message, and lookups                 | forwarded peer
+//!     v   the reader task did not answer                   | requests
 //!  +-------+                                               |
 //!  | actor | ----------------------------------------------+
 //!  +-------+ --> stores (the only writer)
@@ -55,10 +55,13 @@
 //!
 //! # Peer requests
 //!
-//! The actor forwards requests without waiting for a reply. Peer rate limits govern arrivals. The
-//! reader runs requests concurrently without a separate limit, even during a floor update. Each
-//! request reads the certificate and block in parallel. A miss lets the peer retry. The reader logs
-//! and counts a failure once per request, even if both reads fail.
+//! For a finalized height the reader queries both stores. For a block or notarized round,
+//! the actor can pin the records before forwarding the request. Pruning cannot change the
+//! selected records while the request waits in the queue.
+//!
+//! Peer rate limits govern arrivals. The reader runs requests concurrently without a separate
+//! limit, even during a floor update. A miss lets the peer retry. The reader logs and counts a
+//! failure once per request, even if both reads fail.
 //!
 //! # Cancellation
 //!
@@ -89,10 +92,11 @@ use commonware_runtime::{
     },
 };
 use commonware_utils::{
+    BoxedError,
     channel::{fallible::OneshotExt as _, oneshot},
     futures::Pool,
 };
-use futures::join;
+use futures::{future::BoxFuture, join};
 use std::{collections::VecDeque, future::Future};
 use tracing::{Instrument as _, Span, debug, debug_span, warn};
 
@@ -132,6 +136,15 @@ pub(crate) enum Message<S: Verifier, V: Variant> {
         /// Number of [Message::FloorStarted] messages covered.
         requests: u64,
     },
+    /// The actor selected the records for a block or notarized round.
+    ServePinned {
+        /// The span carried with this request.
+        span: Span,
+        /// Reads the selected records and encodes a matching reply.
+        read: BoxFuture<'static, Result<Option<Bytes>, BoxedError>>,
+        /// A channel that receives the encoded response and is dropped otherwise.
+        response: oneshot::Sender<Bytes>,
+    },
     /// A peer's request for the finalization and block at a height.
     Serve {
         /// The span carried with this request.
@@ -165,7 +178,7 @@ struct Readers<C, B, T> {
     failed: Counter,
 }
 
-/// The [actor's](super::Actor) child task for reading finalized heights.
+/// The [actor's](super::Actor) child task for local and peer reads.
 pub(super) struct Reader<E, V, C, B, T>
 where
     E: Spawner + Metrics,
@@ -200,10 +213,7 @@ where
         strategy: T,
     ) -> Self {
         // Create metrics
-        let failed = context.counter(
-            "failed",
-            "Peer requests for a finalized height whose read failed",
-        );
+        let failed = context.counter("failed", "Peer requests whose read failed");
 
         Self {
             context: ContextCell::new(context),
@@ -296,6 +306,25 @@ where
                     height = height.traced()
                 );
                 reads.push(self.serve::<V>(height, response).instrument(span));
+            }
+
+            Message::ServePinned {
+                span,
+                read,
+                response,
+            } => {
+                let span = debug_span!(parent: &span, "marshal.reader.serve");
+                let read = async move {
+                    match read.await {
+                        Ok(reply) => reply,
+                        Err(err) => {
+                            self.failed.inc();
+                            warn!(?err, "failed to read pinned records");
+                            None
+                        }
+                    }
+                };
+                reads.push(answer(response, read).instrument(span));
             }
 
             // Only local lookups fall back to the actor.
@@ -427,7 +456,7 @@ where
     }
 }
 
-/// Send a hit or drop the reply to trigger fallback. Skip the read if the caller has left.
+/// Send a hit or drop the reply. Skip the read if the caller has left.
 async fn answer<T>(response: oneshot::Sender<T>, read: impl Future<Output = Option<T>>) {
     if response.is_closed() {
         return;
@@ -449,10 +478,10 @@ mod tests {
                 mocks::{
                     application::Application,
                     harness::{
-                        ActorConfig, B, Finalized, HeldBlocks, Marshal, NAMESPACE, NUM_VALIDATORS,
-                        Prunable, S, StandardHarness, Stores, TestHarness as _, V, actor_config,
-                        finalized_chain, finalized_response, has_block, seed_cache, seed_stores,
-                        start_actor,
+                        ActorConfig, B, CodingHarness, Finalized, HeldBlocks, Marshal, NAMESPACE,
+                        NUM_VALIDATORS, Prunable, QUORUM, S, StandardHarness, Stores, TestHarness,
+                        V, actor_config, finalized_chain, finalized_response, has_block,
+                        seed_cache, seed_stores, start_actor,
                     },
                     store::{Controls, Gate, Held},
                 },
@@ -466,13 +495,16 @@ mod tests {
         types::{FixedEpocher, Height},
     };
     use bytes::Bytes;
+    use commonware_codec::Encode as _;
     use commonware_cryptography::{
         Digestible as _,
         certificate::{ConstantProvider, mocks::Fixture},
     };
     use commonware_macros::select;
     use commonware_runtime::{
-        Metrics as _, Runner as _, Supervisor as _, deterministic, utils::reschedule,
+        Metrics as _, Runner as _, Supervisor as _, deterministic,
+        mocks::{DelayedReadContext, Gates},
+        utils::reschedule,
     };
     use commonware_utils::{NZU64, NZUsize, channel::oneshot};
     use std::{
@@ -694,19 +726,12 @@ mod tests {
 
         /// Sends a peer's request for the finalized block at `height` to the actor.
         fn request(&self, height: u64) -> oneshot::Receiver<Bytes> {
-            let (response, receiver) = oneshot::channel();
-            assert!(
-                self.marshal
-                    .resolver
-                    .enqueue(handler::Message::Produce {
-                        key: handler::Key::Finalized {
-                            height: Height::new(height),
-                        },
-                        response,
-                    })
-                    .accepted()
-            );
-            receiver
+            request(
+                &self.marshal,
+                handler::Key::Finalized {
+                    height: Height::new(height),
+                },
+            )
         }
 
         /// Returns the peer response that carries block `height` and its finalization.
@@ -735,6 +760,21 @@ mod tests {
                 Some(finalization)
             );
         }
+    }
+
+    /// Send a peer request through the actor's resolver.
+    fn request<H: TestHarness>(
+        marshal: &Marshal<H>,
+        key: handler::Key<H::Commitment>,
+    ) -> oneshot::Receiver<Bytes> {
+        let (response, receiver) = oneshot::channel();
+        assert!(
+            marshal
+                .resolver
+                .enqueue(handler::Message::Produce { key, response })
+                .accepted()
+        );
+        receiver
     }
 
     /// Returns the number of peer requests the reader task counted as failed.
@@ -1135,6 +1175,106 @@ mod tests {
             assert!(mailbox.get_block(Height::new(9)).await.is_none());
             assert!(mailbox.get_info(Height::new(9)).await.is_none());
             assert!(mailbox.get_finalization(Height::new(9)).await.is_none());
+        });
+    }
+
+    /// The proof and both block reads can wait on storage while Marshal persists another block.
+    #[test]
+    fn pinned_peer_reads_leave_the_writer_free() {
+        runner().start(|mut context| async move {
+            // Start with a verified block and its notarization in the cache.
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let [(one, first), (two, second)] = finalized_chain::<CodingHarness, 2>(&schemes);
+            let proof = CodingHarness::make_notarization(first.proposal.clone(), &schemes, QUORUM);
+            let prefix = "peer-reads";
+            let (certificates, blocks) =
+                <Prunable as Stores<CodingHarness>>::open(&context.child("stores"), prefix).await;
+            let config = actor_config::<CodingHarness>(
+                prefix,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            );
+            let reads = Gates::default();
+            let delayed = DelayedReadContext {
+                inner: context.child("delayed"),
+                pending: reads.clone(),
+            };
+            let mut marshal = start_actor::<CodingHarness, _, _, _>(
+                &delayed,
+                certificates,
+                blocks,
+                config,
+                Application::default(),
+                None,
+            )
+            .await;
+            assert!(marshal.mailbox.verified(first.round(), one.clone()).await);
+            CodingHarness::report_notarization(&mut marshal.mailbox, proof.clone()).await;
+            marshal.mailbox.get_processed().await.unwrap();
+
+            // Both reads of the pair must start before either one completes.
+            let a = reads.arm();
+            let b = reads.arm();
+            let pair = request(
+                &marshal,
+                handler::Key::Notarized {
+                    round: first.round(),
+                },
+            );
+            a.blocked.await.unwrap();
+            b.blocked.await.unwrap();
+
+            // A separate request for the same block and a write must also make progress.
+            let c = reads.arm();
+            let key = handler::Key::Block(first.proposal.payload);
+            let block = request(&marshal, key);
+            c.blocked.await.unwrap();
+            let other = CodingHarness::make_test_block(
+                first.proposal.payload.block(),
+                first.proposal.payload,
+                Height::new(2),
+                201,
+                NUM_VALIDATORS as u16,
+            );
+            assert!(marshal.mailbox.verified(second.round(), other).await);
+            c.release.send(()).unwrap();
+            assert_eq!(block.await.unwrap(), one.encode());
+            a.release.send(()).unwrap();
+            b.release.send(()).unwrap();
+            assert_eq!(pair.await.unwrap(), (proof, one.clone()).encode());
+
+            // The right inner digest with a different coding root is a miss.
+            let payload = first.proposal.payload;
+            let wrong = (
+                payload.block(),
+                second.proposal.payload.root(),
+                payload.context(),
+                payload.config(),
+            )
+                .into();
+            assert_ne!(payload, wrong);
+            assert!(request(&marshal, handler::Key::Block(wrong)).await.is_err());
+            assert_eq!(failed(&context), 0);
+
+            // A failed read drops only this reply. The next request still succeeds.
+            let failure = reads.arm();
+            let response = request(&marshal, key);
+            failure.blocked.await.unwrap();
+            drop(failure.release);
+            assert!(response.await.is_err());
+            assert_eq!(failed(&context), 1);
+            assert_eq!(request(&marshal, key).await.unwrap(), one.encode());
+
+            // A second candidate wins this view. Resolve the proof's exact commitment.
+            let round = second.round();
+            assert!(marshal.mailbox.verified(round, two.clone()).await);
+            let proof = CodingHarness::make_notarization(second.proposal, &schemes, QUORUM);
+            CodingHarness::report_notarization(&mut marshal.mailbox, proof.clone()).await;
+            let first_stored = marshal.mailbox.get_verified(round).await.unwrap();
+            assert_ne!(first_stored.digest(), two.digest());
+            let pair = request(&marshal, handler::Key::Notarized { round });
+            assert_eq!(pair.await.unwrap(), (proof, two).encode());
         });
     }
 

@@ -25,7 +25,7 @@ use commonware_cryptography::{
 };
 use commonware_runtime::{Clock, Handle, Metrics, Storage};
 use commonware_storage::{
-    archive::{self, Archive, Identifier, immutable, prunable},
+    archive::{self, Archive, Identifier, Lookup, immutable, prunable},
     translator::Translator,
 };
 use std::{error::Error, future::Future};
@@ -217,6 +217,17 @@ pub trait Blocks: Send + Sync + Sized + 'static {
 
     /// The type of reader this store hands out.
     type Reader: BlockReader<Block = Self::Block>;
+
+    /// Select a read by digest without I/O. The read must give the same answer as
+    /// [get](Self::get) at selection, even if the store is later pruned or dropped.
+    /// Return [Lookup::Fallback] to leave the lookup on the actor.
+    fn pin_digest(
+        &self,
+        _digest: <Self::Block as Digestible>::Digest,
+    ) -> Lookup<impl Future<Output = Result<Option<Self::Block>, Self::Error>> + Send + 'static>
+    {
+        Lookup::Fallback::<std::future::Ready<_>>
+    }
 
     /// Returns a reader of this store's blocks by height.
     ///
@@ -574,6 +585,13 @@ where
     type Block = B;
     type Error = archive::Error;
     type Reader = prunable::Reader<E, B::Digest, B>;
+
+    fn pin_digest(
+        &self,
+        digest: B::Digest,
+    ) -> Lookup<impl Future<Output = Result<Option<B>, Self::Error>> + Send + 'static> {
+        self.pin_key(digest)
+    }
 
     fn reader(&self) -> Self::Reader {
         Self::reader(self)

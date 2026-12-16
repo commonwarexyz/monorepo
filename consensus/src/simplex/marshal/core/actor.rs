@@ -45,7 +45,7 @@ use commonware_runtime::{
         traces::TracedExt as _,
     },
 };
-use commonware_storage::archive::Identifier as ArchiveID;
+use commonware_storage::archive::{Identifier as ArchiveID, Lookup};
 use commonware_utils::{
     Acknowledgement, Array, BoxedError,
     acknowledgement::Exact,
@@ -66,7 +66,7 @@ use tracing::{Instrument as _, Span, debug, info_span, warn};
 // may differ from the block digest for coded variants.
 type ResolverRequestFor<V> = Key<<V as Variant>::Commitment>;
 
-// The task that serves finalized heights.
+// The task that serves local height lookups and peer reads.
 type ReaderTask<E, V, FC, FB, T> =
     Reader<E, V, <FC as Certificates>::Reader, <FB as Blocks>::Reader, T>;
 
@@ -1349,35 +1349,118 @@ where
         response: oneshot::Sender<Bytes>,
         buffer: &Buf,
     ) {
-        match key {
-            Key::Block(commitment) => {
-                let Some(block) = self.find_block_by_commitment(buffer, commitment).await else {
-                    debug!(?commitment, "block missing on request");
-                    return;
-                };
-                response.send_lossy(block.encode());
-            }
+        // A notarization names the block by commitment. If the cache can already
+        // identify both records, the reader can fetch their values together.
+        let (commitment, proof) = match key {
             Key::Finalized { height } => {
-                // Forward the request so the actor can keep writing while the reader serves it.
                 let _ = self.reader.enqueue(reader::Message::Serve {
                     span: Span::current(),
                     height,
                     response,
                 });
+                return;
             }
+            Key::Block(commitment) => (commitment, None),
             Key::Notarized { round } => {
-                let Some(notarization) = self.cache.get_notarization(round).await else {
+                if let Some((digest, proof, block)) = self.cache.pin_notarized(round) {
+                    let buffered = buffer.find_by_digest(digest).await;
+                    self.serve_pinned(response, async move {
+                        let (proof, block) = if let Some(hit) = buffered {
+                            let proof = proof.await?;
+                            let block = if V::commitment(&hit) == proof.proposal.payload {
+                                hit
+                            } else {
+                                V::restore(block.await?, digest)
+                            };
+                            (proof, block)
+                        } else {
+                            let (proof, stored) = try_join!(proof, block)?;
+                            (proof, V::restore(stored, digest))
+                        };
+                        Ok((proof.round() == round
+                            && V::commitment(&block) == proof.proposal.payload)
+                            .then(|| (proof, block).encode()))
+                    });
+                    return;
+                }
+
+                // A cold index or competing proposals require the proof first.
+                let Some(proof) = self.cache.get_notarization(round).await else {
                     debug!(?round, "notarization missing on request");
                     return;
                 };
-                let commitment = notarization.proposal.payload;
-                let Some(block) = self.find_block_by_commitment(buffer, commitment).await else {
-                    debug!(?commitment, "block missing on request");
-                    return;
-                };
-                response.send_lossy((notarization, block).encode());
+                (proof.proposal.payload, Some(proof))
+            }
+        };
+
+        // A buffer hit needs no archive read.
+        let encode = move |block: V::Block| match proof {
+            Some(proof) => (proof, block).encode(),
+            None => block.encode(),
+        };
+        if let Some(block) = buffer.find_by_commitment(commitment).await {
+            response.send_lossy(encode(block));
+            return;
+        }
+
+        // A lookup that cannot leave the actor uses the same search as subscriptions.
+        match self.pin_block(commitment) {
+            Lookup::Missing => debug!(?commitment, "block missing on request"),
+            Lookup::Read(read) => {
+                self.serve_pinned(response, async move { Ok(read.await?.map(encode)) })
+            }
+            Lookup::Fallback => {
+                if let Some(block) = self.find_block_in_storage_by_commitment(commitment).await {
+                    response.send_lossy(encode(block));
+                }
             }
         }
+    }
+
+    /// Forward an owned read without waiting for the peer's reply.
+    fn serve_pinned(
+        &self,
+        response: oneshot::Sender<Bytes>,
+        read: impl Future<Output = Result<Option<Bytes>, BoxedError>> + Send + 'static,
+    ) {
+        let _ = self.reader.enqueue(reader::Message::ServePinned {
+            span: Span::current(),
+            read: read.boxed(),
+            response,
+        });
+    }
+
+    /// Pin at most one candidate in each store. A cache prefix match need not be
+    /// the full key, so the finalized archive can still supply the answer.
+    fn pin_block(
+        &self,
+        commitment: V::Commitment,
+    ) -> Lookup<impl Future<Output = Result<Option<V::Block>, BoxedError>> + Send + 'static> {
+        let digest = V::commitment_to_inner(commitment);
+        let cached = self.cache.pin_block(digest);
+        let finalized = self.finalized_blocks.pin_digest(digest);
+        match (&cached, &finalized) {
+            (Lookup::Missing, Lookup::Missing) => return Lookup::Missing,
+            (Lookup::Fallback, _) | (_, Lookup::Fallback) => return Lookup::Fallback,
+            _ => {}
+        }
+
+        // A peer can request the right digest with a different coding commitment.
+        Lookup::Read(async move {
+            let restore = |stored| {
+                let block = V::restore(stored, digest);
+                (V::commitment(&block) == commitment).then_some(block)
+            };
+            if let Lookup::Read(read) = cached
+                && let Some(block) = read.await?.and_then(restore)
+            {
+                return Ok(Some(block));
+            }
+            if let Lookup::Read(read) = finalized {
+                return Ok(read.await?.and_then(restore));
+            }
+            Ok(None)
+        })
     }
 
     /// Answer a subscription from the local lookup or register it for a later block.

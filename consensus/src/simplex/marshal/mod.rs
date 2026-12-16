@@ -226,6 +226,21 @@
 //! After a floor request returns, the actor handles local height lookups until it applies
 //! or discards the floor, including while it waits for the anchor block.
 //!
+//! ## Serving Blocks and Notarizations
+//!
+//! Marshal can pin a prunable archive record for the reader at the time it handles a request.
+//! The actor keeps the mutable index. The reader holds the selected records across I/O.
+//!
+//! ```text
+//! peer asks for       actor selects                    reader checks
+//! block commitment    one candidate per store  ----->  key and full commitment
+//! notarized round     proof and block by view  ----->  round and full commitment
+//! ```
+//!
+//! The actor pairs a proof and block only when both index entries are in memory and name
+//! the same digest. Otherwise it reads the proof first and looks up the commitment it names.
+//! Ambiguous keys, unflushed records and stores without pinned reads use the actor's live lookup.
+//!
 //! ## Durability
 //!
 //! Marshal stores finalized blocks in [`store::Blocks`] and their finalizations in
