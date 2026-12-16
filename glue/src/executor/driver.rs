@@ -14,17 +14,15 @@ use commonware_consensus::{
     },
     types::{Epoch, Height, Participant},
 };
-use commonware_cryptography::{Digest, certificate};
+use commonware_cryptography::{Digest, Digestible, certificate};
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Receiver, Recipients, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, ContextCell, Handle, IoBuf, Spawner, spawn_cell};
 use commonware_utils::{NonZeroDuration, futures::Pool, ordered::Quorum as _};
+use futures::FutureExt as _;
 use rand_core::CryptoRng;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    num::NonZeroU64,
-};
+use std::{collections::BTreeMap, num::NonZeroU64, pin::pin};
 use tracing::debug;
 
 /// The executor returns no digest for a block outside its retained chain.
@@ -43,7 +41,7 @@ where
     pub scheme: S,
     /// Blocks peers that send invalid messages.
     pub blocker: K,
-    /// Strategy for verifying votes and certificates.
+    /// Strategy for signing ready checkpoints and verifying votes and certificates.
     pub strategy: T,
     /// The number of checkpoints above the newest durable one to collect votes for.
     pub window: NonZeroU64,
@@ -56,7 +54,7 @@ where
 pub(super) enum Message<S: certificate::Scheme, D: Digest> {
     /// The sender's vote for a checkpoint.
     Ack(Ack<S, D>),
-    /// Asks for the receiver's newest durable certificate if it is at or above this checkpoint.
+    /// Asks for a covering certificate or a validator vote for this checkpoint.
     Request(Height),
     /// The sender's newest durable certificate.
     Proof(Certificate<S, D>),
@@ -138,6 +136,70 @@ impl<S: Scheme<D>, D: Digest> Slot<S, D> {
     }
 }
 
+/// One pending reply per validator. A lookup reads an executed block without
+/// subscribing to a future height chosen by the peer.
+#[derive(Default)]
+enum Reply {
+    #[default]
+    Idle,
+    Reading,
+    Unavailable,
+    Ready(Bytes),
+}
+
+#[derive(Default)]
+struct Peer {
+    reply: Reply,
+    request: bool,
+    next: usize,
+    throttled: bool,
+}
+
+impl Peer {
+    /// Give replies, requests and votes a turn even if the quota admits only
+    /// one message every few retries. Keep the cursor on a refused send.
+    fn retry(
+        &mut self,
+        request: Option<&Bytes>,
+        votes: &[&Bytes],
+        mut send: impl FnMut(Bytes) -> bool,
+    ) {
+        if matches!(self.reply, Reply::Unavailable) {
+            self.reply = Reply::Idle;
+        }
+        self.throttled = false;
+        let count = votes.len() + 2;
+        // When the window shrinks past the cursor, resume at the reply.
+        // Taking the remainder can skip it on every window change.
+        if self.next >= count {
+            self.next = 0;
+        }
+        for _ in 0..count {
+            let index = self.next;
+            let message = match index {
+                0 => match &self.reply {
+                    Reply::Ready(message) => Some(message),
+                    _ => None,
+                },
+                1 => request.filter(|_| self.request),
+                _ => Some(votes[index - 2]),
+            };
+            if let Some(message) = message {
+                if !send(message.clone()) {
+                    self.throttled = true;
+                    break;
+                }
+                match index {
+                    0 => self.reply = Reply::Idle,
+                    1 => self.request = false,
+                    _ => {}
+                }
+            }
+            self.next = (index + 1) % count;
+        }
+    }
+}
+
 /// Collects votes for checkpoints of the executed chain.
 ///
 /// Each block commits to its parent. A certificate for a later block lets the driver
@@ -146,18 +208,24 @@ impl<S: Scheme<D>, D: Digest> Slot<S, D> {
 ///
 /// # Progress and repair
 ///
-/// The driver collects a [`window`](Config::window) of checkpoints starting at
-/// [`Checkpoints::first`]. Each new durable match moves the window past that checkpoint.
-/// This keeps validators with different execution speeds voting on a common
-/// set of checkpoints. Progress requires enough validators to execute and sign at least
-/// one common checkpoint in the window.
+/// The [`window`](Config::window) starts at the first scheduled block the
+/// committee can sign in the retained chain. Each durable match moves it past
+/// that checkpoint. Validators retry votes until a certificate covers them.
+/// Each retry selects the next validator for a repair request. The driver skips
+/// itself and retries pending requests to other validators.
 ///
-/// Validators broadcast each vote and retry their votes every
-/// [`retry_timeout`](Config::retry_timeout). Once per retry period, a validator answers
-/// each peer's stale vote with its latest durable proof. All nodes, including observers,
-/// also ask a different validator each period for a proof that advances their window.
-/// Size the channel for each peer's fresh votes and retries, repair requests and proof
-/// replies. Rate limits that repeatedly drop the same messages can stall progress.
+/// State sync can install a block without its proof. If validators then have
+/// disjoint windows, a validator can ask its peers to vote for its first
+/// checkpoint. A peer that retains the block can return its vote even when
+/// the checkpoint lies above its own window. The driver queues validator replies
+/// until the next retry and sends at most one per validator per retry. After a
+/// refused send, the next retry starts at the same position if it still exists.
+/// Otherwise it starts with the reply. A window change can move another vote
+/// into that position.
+///
+/// Progress requires a quorum that reaches a common scheduled block and
+/// continues to exchange votes and proofs. Use a separate channel per epoch.
+/// Allow enough bandwidth for fresh votes, retries, requests and replies.
 ///
 /// If a proof is ahead of the window, the driver tracks that checkpoint alongside the
 /// window until execution reaches it. Keeping the first such proof lets a slow executor
@@ -174,9 +242,12 @@ impl<S: Scheme<D>, D: Digest> Slot<S, D> {
 ///
 /// For each registered checkpoint the executor checks the evidence already verified
 /// by the driver before it archives or delivers that block. Earlier blocks in the
-/// interval may already have reached the consumer. The driver checks again before
-/// signing and reports later conflicts asynchronously. A restart loses pending
-/// evidence. Peers retry active votes and serve their newest durable proof.
+/// interval may already have reached the consumer. For a registered checkpoint,
+/// the driver checks the evidence again before signing. For a request above the
+/// window, the driver signs the retained digest only if the position still has
+/// no slot and no durable checkpoint covers it. The driver reports later conflicts
+/// asynchronously. A restart loses pending evidence. Peers retry active votes
+/// and serve their newest durable proof.
 pub struct CheckpointDriver<E, S, B, K, T>
 where
     E: Spawner + CryptoRng + Clock,
@@ -194,6 +265,8 @@ where
     retry_timeout: NonZeroDuration,
     epoch: Epoch,
     codec: <S::Certificate as Read>::Cfg,
+    /// First checkpoint whose block is available after state sync.
+    first: Height,
     /// The newest durable checkpoint and the encoded message that serves its certificate.
     latest: Option<(Item<B::Digest>, Bytes)>,
     /// The checkpoints votes and certificates are collected for: the window above `latest`, and
@@ -203,9 +276,10 @@ where
     digests: Pool<'static, DigestReply<B::Digest>>,
     /// The checkpoint above the window that a certificate from a peer added to `slots`.
     ahead: Option<Height>,
-    /// The validators whose stale vote was answered since the last retry.
-    answered: BTreeSet<Participant>,
-    /// Counts retries, to change the validator a request goes to and the first vote sent.
+    /// A validator can ask for one vote above our window while our bases differ.
+    lookups: Pool<'static, (Participant, Height, Option<B::Digest>)>,
+    peers: Vec<Peer>,
+    /// Counts retries to change the validator a request goes to.
     turn: usize,
 }
 
@@ -224,16 +298,20 @@ where
             epoch: config.checkpoints.epoch(),
             codec: config.scheme.certificate_codec_config(),
             checkpoints: config.checkpoints,
+            peers: (0..config.scheme.participants().len())
+                .map(|_| Peer::default())
+                .collect(),
             scheme: config.scheme,
             blocker: config.blocker,
             strategy: config.strategy,
             window: config.window,
             retry_timeout: config.retry_timeout,
+            first: Height::zero(),
             latest: None,
             slots: BTreeMap::new(),
             digests: Pool::default(),
             ahead: None,
-            answered: BTreeSet::new(),
+            lookups: Pool::default(),
             turn: 0,
         }
     }
@@ -252,24 +330,21 @@ where
     ) {
         // Subscribe first, so that no checkpoint published after the restore is missed.
         let mut published = self.checkpoints.subscribe_latest();
-        if self
+        let Ok(first) = self
             .checkpoints
             .restore(self.context.as_present_mut(), &self.scheme, &self.strategy)
             .await
-            .is_err()
-        {
+        else {
             debug!("executor stopped before the checkpoint driver started");
             return;
-        }
+        };
+        self.first = first;
         if self.pin(&mut sender).await.is_err() {
             return;
         }
-        let mut deadline = self.context.current() + self.retry_timeout.get();
+        let mut retry = pin!(self.context.sleep(self.retry_timeout.get()));
         select_loop! {
             self.context,
-            on_start => {
-                let retry = self.context.sleep_until(deadline);
-            },
             on_stopped => {
                 debug!("checkpoint driver stopped");
             },
@@ -284,9 +359,12 @@ where
                 }
             },
             // The timer comes before the network, so a backlog of messages cannot delay retries.
-            _ = retry => {
+            _ = &mut retry => {
                 self.retry(&mut sender);
-                deadline = self.context.current() + self.retry_timeout.get();
+                retry.set(self.context.sleep(self.retry_timeout.get()));
+            },
+            (peer, position, digest) = self.lookups.next_completed() => {
+                self.answer(peer, position, digest);
             },
             Ok((peer, message)) = receiver.recv() else break => {
                 if self.receive(peer, message, &mut sender).is_err() {
@@ -299,7 +377,7 @@ where
     /// Moves the window above the newest durable checkpoint and asks the chain for the digests of
     /// the checkpoints that entered it.
     async fn pin(&mut self, sender: &mut impl Sender<Name = S::Name>) -> Result<(), Stopped> {
-        let mut first = self.checkpoints.first().get();
+        let mut first = self.first.get();
         if let Some(certificate) = self.checkpoints.latest() {
             let item = certificate.item.clone();
             let through = item.height;
@@ -308,20 +386,16 @@ where
             // Recovery can publish several archived proofs before we poll their digests.
             // Check the evidence in every retiring slot. The executor has already reached
             // these heights, so each pending request will return a digest or close.
-            let mut pending = self
+            while self
                 .slots
                 .range(..=through)
-                .filter(|(_, slot)| matches!(slot.proposal, Proposal::Pending))
-                .count();
-            while pending > 0 {
+                .any(|(_, slot)| matches!(slot.proposal, Proposal::Pending))
+            {
                 let (position, digest) = self.digests.next_completed().await?;
-                if position <= through {
-                    pending -= 1;
-                }
                 self.executed(position, digest, sender)?;
             }
             // A valid checkpoint maps to (index + 1) * interval - 1.
-            first = through.get() + 1;
+            first = first.max(through.get() + 1);
         }
         let last = first.saturating_add(self.window.get() - 1);
         self.slots = self.slots.split_off(&Height::new(first));
@@ -358,48 +432,81 @@ where
         }
     }
 
-    /// Votes for the executed block of the checkpoint at `position`, whose digest is `digest`.
+    /// Sign the ready digests together. Wait only for the first reply so that
+    /// an unexecuted block cannot delay the rest of the window.
     fn executed(
         &mut self,
         position: Height,
         digest: Option<B::Digest>,
         sender: &mut impl Sender<Name = S::Name>,
     ) -> Result<(), Stopped> {
-        let Some(slot) = self.slots.get_mut(&position) else {
-            return Ok(());
-        };
-        let Some(digest) = digest else {
-            // The block is unavailable. In the window, the next retry asks again. Above it,
-            // the block is below the chain's base, so its certificate is of no use.
-            if self.ahead == Some(position) {
-                self.slots.remove(&position);
-                self.ahead = None;
-            } else {
-                slot.proposal = Proposal::Unasked;
+        let mut work = Vec::new();
+        let mut next = Some(Ok((position, digest)));
+        while let Some(result) = next {
+            let (position, digest) = result?;
+            next = self.digests.next_completed().now_or_never();
+            let Some(slot) = self.slots.get_mut(&position) else {
+                continue;
+            };
+            let Some(digest) = digest else {
+                if self.ahead == Some(position) {
+                    self.slots.remove(&position);
+                    self.ahead = None;
+                } else {
+                    slot.proposal = Proposal::Unasked;
+                }
+                continue;
+            };
+            slot.proposal = Proposal::Ready;
+            if let Some(aggregator) = slot.aggregator.take() {
+                work.push((position, aggregator, digest));
             }
-            return Ok(());
-        };
-        let Some(aggregator) = slot.aggregator.as_mut() else {
-            return Ok(());
-        };
-        slot.proposal = Proposal::Ready;
-        let activity = aggregator.local(digest, &self.strategy);
-        if self
-            .latest
-            .as_ref()
-            .is_some_and(|(item, _)| position <= item.height)
-        {
-            return self.report(
-                position,
-                activity.filter(|a| matches!(a, Activity::Diverged(_))),
-            );
         }
-        if let Some(ack) = aggregator.own() {
-            let vote = Message::Ack(ack.clone()).encode();
-            sender.send(Recipients::All, vote.clone(), false);
-            slot.vote = Some(vote);
+        let strategy = &self.strategy;
+        let results = strategy.map_collect_vec(work, |(position, mut aggregator, digest)| {
+            let activity = aggregator.local(digest, strategy);
+            (position, aggregator, activity)
+        });
+        // If the last retry hit a peer's quota, leave the next token for
+        // that retry. Fresh votes could otherwise starve a pending proof.
+        let recipients = if self.peers.iter().any(|peer| peer.throttled) {
+            Recipients::Some(
+                self.scheme
+                    .participants()
+                    .iter()
+                    .zip(&self.peers)
+                    .filter(|(_, peer)| !peer.throttled)
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+            )
+        } else {
+            Recipients::All
+        };
+        for (position, aggregator, activity) in results {
+            if self
+                .latest
+                .as_ref()
+                .is_some_and(|(item, _)| position <= item.height)
+            {
+                self.report(
+                    position,
+                    activity.filter(|a| matches!(a, Activity::Diverged(_))),
+                )?;
+                continue;
+            }
+            let slot = self
+                .slots
+                .get_mut(&position)
+                .expect("the slot is still active");
+            if let Some(ack) = aggregator.own() {
+                let vote = Message::Ack(ack.clone()).encode();
+                sender.send(recipients.clone(), vote.clone(), false);
+                slot.vote = Some(vote);
+            }
+            slot.aggregator = Some(aggregator);
+            self.report(position, activity)?;
         }
-        self.report(position, activity)
+        Ok(())
     }
 
     /// Asks again for the missing digests, asks one validator for a certificate that
@@ -407,34 +514,98 @@ where
     fn retry(&mut self, sender: &mut impl Sender<Name = S::Name>) {
         self.subscribe();
         self.turn = self.turn.wrapping_add(1);
-        self.answered.clear();
-
-        // The request comes before the votes, so the votes cannot use up the quota it needs.
-        // The validator it goes to changes each time, so every validator still receives the
-        // votes of most retries.
         let participants = self.scheme.participants();
-        if let Some(&first) = self.slots.keys().next()
-            && let Some(index) = self.turn.checked_rem(participants.len())
-            && self.scheme.me().map(|me| me.index()) != Some(Participant::from_usize(index))
-        {
-            sender.send(
-                Recipients::One(participants[index].clone()),
-                Message::<S, B::Digest>::Request(first).encode(),
-                false,
-            );
+        let request = self
+            .slots
+            .keys()
+            .next()
+            .map(|&first| Message::<S, B::Digest>::Request(first).encode());
+        if let Some(index) = self.turn.checked_rem(participants.len()) {
+            self.peers[index].request = true;
         }
-
-        // Rotate the first vote after each pass over the committee. With a small quota,
-        // rotating both on every retry could always crowd out the same vote to a peer.
         let votes: Vec<_> = self
             .slots
             .values()
             .filter_map(|slot| slot.vote.as_ref())
             .collect();
-        let round = self.turn.checked_div(participants.len()).unwrap_or(0);
-        let start = round.checked_rem(votes.len()).unwrap_or(0);
-        for &vote in votes[start..].iter().chain(&votes[..start]) {
-            sender.send(Recipients::All, vote.clone(), false);
+        for (index, peer) in self.peers.iter_mut().enumerate() {
+            if self.scheme.me().map(|me| me.index()) == Some(Participant::from_usize(index)) {
+                continue;
+            }
+            peer.retry(request.as_ref(), &votes, |message| {
+                !sender
+                    .send(Recipients::One(participants[index].clone()), message, false)
+                    .is_empty()
+            });
+        }
+    }
+
+    /// A validator that installed a later base without its proof may have no
+    /// checkpoint in common with our window. Help it certify its first block.
+    fn request(
+        &mut self,
+        peer: S::Name,
+        position: Height,
+        sender: &mut impl Sender<Name = S::Name>,
+    ) {
+        let signer = self.scheme.participants().index(&peer);
+        if let Some((latest, proof)) = &self.latest
+            && latest.height >= position
+        {
+            if let Some(index) = signer {
+                let reply = &mut self.peers[usize::from(index)].reply;
+                if !matches!(reply, Reply::Reading) {
+                    *reply = Reply::Ready(proof.clone());
+                }
+            } else {
+                sender.send(Recipients::One(peer), proof.clone(), false);
+            }
+            return;
+        }
+        let Some(index) = signer else { return };
+        let state = &mut self.peers[usize::from(index)];
+        if position < self.first
+            || self.slots.contains_key(&position)
+            || !matches!(state.reply, Reply::Idle)
+            || self.scheme.me().and_then(|me| me.signer()).is_none()
+        {
+            return;
+        }
+        let Some(height) = self.checkpoints.height(position) else {
+            return;
+        };
+        state.reply = Reply::Reading;
+        let chain = self.checkpoints.chain.clone();
+        self.lookups.push(async move {
+            let digest = chain.block_at(height).await.map(|block| block.digest());
+            (index, position, digest)
+        });
+    }
+
+    /// Leave active checkpoints to their aggregator, which checks for dissent
+    /// before signing. A newer certificate can supersede the read in flight.
+    fn answer(&mut self, peer: Participant, position: Height, digest: Option<B::Digest>) {
+        let reply = &mut self.peers[usize::from(peer)].reply;
+        if !matches!(reply, Reply::Reading) {
+            return;
+        }
+        *reply = Reply::Unavailable;
+        if self.slots.contains_key(&position) {
+            return;
+        }
+        if let Some((latest, proof)) = &self.latest
+            && latest.height >= position
+        {
+            *reply = Reply::Ready(proof.clone());
+        } else if let Some(digest) = digest {
+            let item = Item {
+                epoch: self.epoch,
+                height: position,
+                digest,
+            };
+            if let Some(ack) = Ack::sign(&self.scheme, item) {
+                *reply = Reply::Ready(Message::Ack(ack).encode());
+            }
         }
     }
 
@@ -446,13 +617,9 @@ where
         sender: &mut impl Sender<Name = S::Name>,
     ) -> Result<(), Stopped> {
         match Message::<S, B::Digest>::decode_cfg(message, &self.codec) {
-            Ok(Message::Ack(ack)) => self.ack(peer, ack, sender),
+            Ok(Message::Ack(ack)) => self.ack(peer, ack),
             Ok(Message::Request(first)) => {
-                if let Some((latest, proof)) = &self.latest
-                    && latest.height >= first
-                {
-                    sender.send(Recipients::One(peer), proof.clone(), false);
-                }
+                self.request(peer, first, sender);
                 Ok(())
             }
             Ok(Message::Proof(certificate)) => self.proof(peer, certificate),
@@ -465,12 +632,7 @@ where
 
     /// Counts the vote of `peer`, or answers it with the newest durable certificate if that
     /// certificate covers the vote's checkpoint.
-    fn ack(
-        &mut self,
-        peer: S::Name,
-        ack: Ack<S, B::Digest>,
-        sender: &mut impl Sender<Name = S::Name>,
-    ) -> Result<(), Stopped> {
+    fn ack(&mut self, peer: S::Name, ack: Ack<S, B::Digest>) -> Result<(), Stopped> {
         if ack.item.epoch != self.epoch {
             return Ok(());
         }
@@ -485,8 +647,9 @@ where
         {
             // The peer sends every vote of its window again until it has a certificate, so one
             // answer per retry is enough.
-            if self.answered.insert(signer) {
-                sender.send(Recipients::One(peer), proof.clone(), false);
+            let state = &mut self.peers[usize::from(signer)];
+            if matches!(state.reply, Reply::Idle) {
+                state.reply = Reply::Ready(proof.clone());
             }
             return Ok(());
         }
@@ -497,8 +660,14 @@ where
         else {
             return Ok(());
         };
-        match aggregator.ack(self.context.as_present_mut(), &peer, ack, &self.strategy) {
-            Ok(activity) => self.report(position, activity),
+        match aggregator.optimistic_ack(self.context.as_present_mut(), &peer, ack, &self.strategy) {
+            Ok((activity, invalid)) => {
+                for index in invalid {
+                    let offender = self.scheme.participants()[usize::from(index)].clone();
+                    commonware_p2p::block!(self.blocker, offender, "invalid checkpoint vote");
+                }
+                self.report(position, activity)
+            }
             Err(err) => {
                 commonware_p2p::block!(self.blocker, peer, ?err, "invalid checkpoint vote");
                 Ok(())
@@ -544,7 +713,11 @@ where
         // newer one would otherwise replace it each time the peers certify, and a lagging
         // executor would never reach the checkpoint it waits for.
         let collected = self.slots.contains_key(&position);
-        if !collected && (self.ahead.is_some() || self.checkpoints.height(position).is_none()) {
+        if !collected
+            && (position < self.first
+                || self.ahead.is_some()
+                || self.checkpoints.height(position).is_none())
+        {
             return Ok(());
         }
         let slot = self
@@ -622,7 +795,12 @@ mod tests {
     use commonware_utils::{
         NZDuration, NZU64, NZUsize, channel::ring, non_empty, probability, sync::Mutex,
     };
-    use std::{num::NonZeroU32, ops::Range, sync::Arc, time::Duration};
+    use std::{
+        num::NonZeroU32,
+        ops::{Range, RangeInclusive},
+        sync::Arc,
+        time::Duration,
+    };
 
     const CHANNEL: u64 = 0;
     const QUOTA: Quota = Quota::per_second(NonZeroU32::MAX);
@@ -642,6 +820,13 @@ mod tests {
     const NEWEST: Height = Height::new(3);
 
     type TestScheme = ed25519::Scheme<PublicKey>;
+    type TestDriver = CheckpointDriver<
+        deterministic::Context,
+        TestScheme,
+        Executed,
+        simulated::Control<PublicKey, deterministic::Context>,
+        Sequential,
+    >;
     type Advance = (u64, Vec<Certificate<TestScheme, sha256::Digest>>);
     type TestOracle = Oracle<PublicKey, deterministic::Context>;
 
@@ -697,16 +882,19 @@ mod tests {
     }
 
     impl Node {
-        /// Starts a node whose chain executed every block of `fork` up to `tip`, and makes each
-        /// certificate of an executed block durable at once.
+        /// Starts a node that retains the executed blocks in `retained` on `fork` and makes
+        /// a certificate of a retained block durable at once.
         async fn start(
             context: deterministic::Context,
             oracle: &TestOracle,
             public_key: PublicKey,
             scheme: TestScheme,
             fork: u8,
-            mut tip: u64,
+            retained: RangeInclusive<u64>,
+            quota: Quota,
         ) -> Self {
+            let first = *retained.start();
+            let mut tip = *retained.end();
             let (sender, mut requests) = actor_mailbox::new(context.child("mailbox"), NZUsize!(64));
             let checkpoints = Checkpoints::new(
                 Mailbox::new(sender, NZUsize!(1), Epoch::zero()),
@@ -729,7 +917,13 @@ mod tests {
                             request = requests.recv() => match request {
                                 Some(Request::Restore(request)) => {
                                     recover = Some(request.recover);
-                                    let _ = request.response.send(());
+                                    let _ = request.response.send(Height::new(first));
+                                }
+                                Some(Request::Block { height, response }) => {
+                                    let value = (first..=tip)
+                                        .contains(&height.get())
+                                        .then(|| block(height));
+                                    let _ = response.send(value);
                                 }
                                 Some(Request::Subscribe { height, subscriber }) => {
                                     waiting.push((height, subscriber));
@@ -737,7 +931,7 @@ mod tests {
                                 Some(Request::Certified {
                                     height,
                                     certificate,
-                                }) if height.get() <= tip => {
+                                }) if (first..=tip).contains(&height.get()) => {
                                     if certificate.digest == block(height).digest() {
                                         (certificate.publish)(&block(height));
                                     } else {
@@ -765,13 +959,14 @@ mod tests {
                         waiting = rest;
                         for (height, subscriber) in executed {
                             // Deliver the digest directly to exercise the driver's own recheck.
-                            let _ = subscriber.response.send(Some(block(height).digest()));
+                            let digest = (height.get() >= first).then(|| block(height).digest());
+                            let _ = subscriber.response.send(digest);
                         }
                     }
                 }
             });
             let control = oracle.control(public_key);
-            let network = control.register(CHANNEL, QUOTA).await.unwrap();
+            let network = control.register(CHANNEL, quota).await.unwrap();
             let driver = CheckpointDriver::new(
                 context.child("driver"),
                 Config {
@@ -837,6 +1032,29 @@ mod tests {
             }
         }
 
+        fn driver(
+            &self,
+            context: &deterministic::Context,
+            control: simulated::Control<PublicKey, deterministic::Context>,
+        ) -> (TestDriver, actor_mailbox::Receiver<Request<Executed>>) {
+            let (mailbox, requests) = actor_mailbox::new(context.child("mailbox"), NZUsize!(8));
+            let driver = CheckpointDriver::new(
+                context.child("driver"),
+                Config {
+                    checkpoints: Checkpoints::new(
+                        Mailbox::new(mailbox, NZUsize!(1), Epoch::zero()),
+                        NZU64!(INTERVAL),
+                    ),
+                    scheme: self.fixture.schemes[0].clone(),
+                    blocker: control,
+                    strategy: Sequential,
+                    window: NZU64!(WINDOW),
+                    retry_timeout: NZDuration!(Duration::from_millis(100)),
+                },
+            );
+            (driver, requests)
+        }
+
         /// Returns every validator's vote for the checkpoint at `position` of fork 0.
         fn votes(&self, position: u64) -> Vec<Ack<TestScheme, sha256::Digest>> {
             let item = Item {
@@ -899,7 +1117,8 @@ mod tests {
                         public_key,
                         self.fixture.schemes[index].clone(),
                         fork,
-                        TIP,
+                        0..=TIP,
+                        QUOTA,
                     )
                     .await,
                 );
@@ -922,6 +1141,187 @@ mod tests {
             let nodes = validators.start(&context, 0..4, 0).await;
 
             // The newest checkpoint is two windows above the first one.
+            certified(&context, &nodes).await;
+            for node in &nodes {
+                assert!(node.diverged.lock().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn retry_resumes_at_the_first_refused_message() {
+        // The fourth vote was refused. Only two votes remain on the next retry.
+        let mut peer = Peer::default();
+        let old = Bytes::from_static(b"old");
+        let mut sent = 0;
+        peer.retry(None, &[&old; 4], |_| {
+            sent += 1;
+            sent <= 3
+        });
+        assert!(peer.throttled);
+        let proof = Bytes::from_static(b"proof");
+        peer.reply = Reply::Ready(proof.clone());
+        peer.request = true;
+        let request = Bytes::from_static(b"request");
+        let vote = Bytes::from_static(b"vote");
+        let mut delivered = Vec::new();
+        let later = Bytes::from_static(b"later");
+        for allowance in [0, 1, 1, 1, 1, 2] {
+            let mut tokens = allowance;
+            peer.retry(Some(&request), &[&vote, &later], |message| {
+                if tokens == 0 {
+                    return false;
+                }
+                tokens -= 1;
+                delivered.push(message);
+                true
+            });
+            assert_eq!(peer.throttled, allowance < 2);
+        }
+        assert_eq!(
+            delivered,
+            [proof, request, vote.clone(), later.clone(), vote, later]
+        );
+    }
+
+    #[test]
+    fn a_durable_proof_overtakes_a_lookup_and_part_of_a_digest_batch() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|mut context| async move {
+            let validators = Validators::new(&mut context).await;
+            let participants = &validators.fixture.participants;
+            let control = validators.oracle.control(participants[0].clone());
+            let (mut sender, _receiver) = control.register(CHANNEL, QUOTA).await.unwrap();
+            let (mut driver, mut requests) = validators.driver(&context, control);
+            validators.link(&participants[1], 0..1).await;
+            let (_peer, mut receiver) = validators
+                .oracle
+                .control(participants[1].clone())
+                .register(CHANNEL, QUOTA)
+                .await
+                .unwrap();
+            let covered = Height::new(1);
+            let fresh = Height::new(2);
+            for position in [covered, fresh] {
+                let mut slot = Slot::new(driver.epoch, position, &driver.scheme);
+                slot.proposal = Proposal::Pending;
+                driver.slots.insert(position, slot);
+            }
+
+            // The local vote would complete a quorum for the covered checkpoint.
+            let votes = validators.votes(covered.get());
+            for index in 1..=2 {
+                driver
+                    .ack(participants[index].clone(), votes[index].clone())
+                    .unwrap();
+            }
+            driver.peers[1].reply = Reply::Reading;
+            let certificate = validators.certificate(covered.get());
+            let proof = Message::Proof(certificate.clone()).encode();
+            driver.latest = Some((certificate.item, proof.clone()));
+
+            // The proof now covers the pending lookup outside the window.
+            let digest = validators.votes(0)[0].item.digest;
+            driver.answer(Participant::from_usize(1), Height::zero(), Some(digest));
+            assert!(matches!(&driver.peers[1].reply, Reply::Ready(reply) if reply == &proof));
+
+            let vote = validators.votes(fresh.get()).remove(0);
+            let digest = vote.item.digest;
+            driver
+                .digests
+                .push(async move { Ok((fresh, Some(digest))) });
+            driver
+                .executed(covered, Some(votes[0].item.digest), &mut sender)
+                .unwrap();
+            assert!(driver.slots[&covered].vote.is_none());
+            assert!(requests.try_recv().is_err());
+            assert!(driver.slots[&fresh].aggregator.is_some());
+            let expected = Message::Ack(vote).encode();
+            assert_eq!(receiver.recv().await.unwrap().1, expected[..]);
+        });
+    }
+
+    #[test]
+    fn a_proof_received_during_a_lookup_prevents_a_conflicting_vote() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|mut context| async move {
+            let validators = Validators::new(&mut context).await;
+            let participants = &validators.fixture.participants;
+            let control = validators.oracle.control(participants[0].clone());
+            let (mut sender, _receiver) = control.register(CHANNEL, QUOTA).await.unwrap();
+            let (mut driver, mut requests) = validators.driver(&context, control);
+            // Earlier sync targets can still exist below the retained range.
+            driver.first = NEWEST;
+            driver.request(participants[1].clone(), Height::zero(), &mut sender);
+            assert!(matches!(driver.peers[1].reply, Reply::Idle));
+            driver.request(participants[1].clone(), NEWEST, &mut sender);
+            assert!(driver.lookups.next_completed().now_or_never().is_none());
+            let Some(Request::Block { height, response }) = requests.recv().await else {
+                panic!("expected a block lookup");
+            };
+            assert_eq!(height, Height::new(TIP));
+            driver
+                .proof(
+                    participants[2].clone(),
+                    validators.certificate(NEWEST.get()),
+                )
+                .unwrap();
+
+            let conflicting = Executed { height, fork: 1 };
+            let digest = conflicting.digest();
+            response
+                .send(Some(Digested::precomputed(conflicting, digest)))
+                .unwrap();
+            let (peer, position, local) = driver.lookups.next_completed().await;
+            driver.answer(peer, position, local);
+            assert!(!matches!(
+                driver.peers[usize::from(peer)].reply,
+                Reply::Ready(_)
+            ));
+
+            let Some(Request::Subscribe { subscriber, .. }) = requests.recv().await else {
+                panic!("expected the certificate to register a check");
+            };
+            assert!((subscriber.conflicts)(digest));
+            subscriber.response.send(Some(digest)).unwrap();
+            let (position, local) = driver.digests.next_completed().await.unwrap();
+            assert!(driver.executed(position, local, &mut sender).is_err());
+            let report = requests.recv().await;
+            assert!(matches!(report, Some(Request::Diverged { height: h }) if h == height));
+        });
+    }
+
+    #[test]
+    fn certifies_with_disjoint_windows_and_no_prior_certificate() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            let validators = Validators::new(&mut context).await;
+            let quota = Quota::with_period(Duration::from_millis(350)).unwrap();
+            let mut nodes = Vec::new();
+
+            // The first two validators collect checkpoints 0 and 1. The third collects 3
+            // and 4, and the fourth is silent.
+            for (index, retained) in [0..=TIP, 0..=3, TIP..=TIP].into_iter().enumerate() {
+                let public_key = validators.fixture.participants[index].clone();
+                validators.link(&public_key, index + 1..3).await;
+                nodes.push(
+                    Node::start(
+                        context.child("validator").with_attribute("index", index),
+                        &validators.oracle,
+                        public_key,
+                        validators.fixture.schemes[index].clone(),
+                        0,
+                        retained,
+                        quota,
+                    )
+                    .await,
+                );
+            }
+
+            // Let the third validator retry while the second lacks the block for checkpoint 3.
+            context.sleep(Duration::from_secs(2)).await;
+            assert!(nodes.iter().all(|node| node.latest().is_none()));
+
+            // Once the second executes the block, both lower validators can answer requests
+            // for checkpoint 3 with their votes.
+            assert!(nodes[1].tip.send_lossy((TIP, Vec::new())));
             certified(&context, &nodes).await;
             for node in &nodes {
                 assert!(node.diverged.lock().is_empty());
@@ -969,7 +1369,8 @@ mod tests {
                 participants[0].clone(),
                 schemes[0].clone(),
                 0,
-                0,
+                0..=0,
+                QUOTA,
             )
             .await;
             validators.link(&validators.outsider, 0..1).await;
@@ -1007,7 +1408,8 @@ mod tests {
                 peer.clone(),
                 validators.fixture.schemes[0].clone(),
                 0,
-                0,
+                0..=0,
+                QUOTA,
             )
             .await;
             // Two peers on another fork vote before this node executes checkpoint zero.
@@ -1075,7 +1477,8 @@ mod tests {
                 validators.outsider.clone(),
                 validators.fixture.verifier.clone(),
                 0,
-                TIP,
+                0..=TIP,
+                QUOTA,
             )
             .await;
             certified(&context, &[observer]).await;
@@ -1175,6 +1578,71 @@ mod tests {
 
             assert_eq!(digest().await.unwrap(), Some(matched.item.digest));
             assert_eq!(node.diverged.lock().as_slice(), &[height]);
+        });
+    }
+
+    #[test]
+    fn blocks_the_forger_and_keeps_the_vote_that_triggered_verification() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            let validators = Validators::new(&mut context).await;
+            let participants = &validators.fixture.participants;
+            let node = validators.start(&context, 0..1, 0).await.pop().unwrap();
+            let local = &participants[0];
+            let target = Recipients::One(local.clone());
+            validators.link(local, 1..4).await;
+            let mut peers = Vec::new();
+            for peer in &participants[1..4] {
+                peers.push(
+                    validators
+                        .oracle
+                        .control(peer.clone())
+                        .register(CHANNEL, QUOTA)
+                        .await
+                        .unwrap(),
+                );
+            }
+
+            // Wait for the local vote. Peer 1 claims the same item with a signature
+            // for another checkpoint.
+            let votes = validators.votes(0);
+            let local_vote = Message::Ack(votes[0].clone()).encode();
+            let (forger, receiver) = &mut peers[0];
+            while receiver.recv().await.unwrap().1 != local_vote[..] {}
+            let mut forged = validators.votes(1).swap_remove(1);
+            forged.item = votes[0].item.clone();
+            forger.send(target.clone(), Message::Ack(forged).encode(), false);
+
+            // The link preserves order. An answer to the next request confirms
+            // the driver processed the forgery before peer 2 triggers the batch.
+            let request = Message::<TestScheme, sha256::Digest>::Request(Height::new(2));
+            forger.send(target.clone(), request.encode(), false);
+            let reply = Message::Ack(validators.votes(2).swap_remove(0)).encode();
+            while receiver.recv().await.unwrap().1 != reply[..] {}
+            assert!(validators.oracle.blocked().await.unwrap().is_empty());
+
+            peers[1].0.send(
+                target.clone(),
+                Message::Ack(votes[2].clone()).encode(),
+                false,
+            );
+            while validators.oracle.blocked().await.unwrap().is_empty() {
+                context.sleep(Duration::from_millis(50)).await;
+            }
+            let expected = [(local.clone(), participants[1].clone())];
+            assert_eq!(validators.oracle.blocked().await.unwrap(), expected);
+            assert_eq!(node.latest(), None);
+
+            // Peer 3 completes quorum only if the driver kept peer 2's vote.
+            peers[2]
+                .0
+                .send(target, Message::Ack(votes[3].clone()).encode(), false);
+            while node.latest().is_none() {
+                context.sleep(Duration::from_millis(50)).await;
+            }
+            let proof = node.checkpoints.latest().unwrap();
+            assert_eq!(proof.item, votes[0].item);
+            assert!(proof.verify(&mut context, &validators.fixture.verifier, &Sequential));
+            assert_eq!(validators.oracle.blocked().await.unwrap(), expected);
         });
     }
 
