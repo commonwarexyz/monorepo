@@ -1304,8 +1304,8 @@ fn rescue_after(
     })
 }
 
-/// Destructor captured by a future whose launch is refused after registration
-/// closes and before the supervision tree is aborted.
+/// Destructor captured by a future whose launch is refused after its dedicated
+/// gate or blocking pool closes and before the supervision tree is aborted.
 pub(super) struct RefusedLaunchDrop<F: FnOnce()> {
     /// Thread that called `spawn`, which must run this destructor.
     pub(super) caller: ThreadId,
