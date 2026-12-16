@@ -35,6 +35,7 @@ use commonware_utils::{
     Acknowledgement, NZUsize,
     acknowledgement::{Canceled, Exact, ExactWaiter},
     channel::{fallible::OneshotExt as _, oneshot, ring},
+    futures::Pool,
 };
 use futures::{FutureExt as _, future::BoxFuture};
 use rand_core::Rng;
@@ -116,8 +117,8 @@ struct Syncing<B: Digestible> {
     recorded: Height,
     /// Offers targets above the first to the application.
     updates: ring::Sender<Update<B>>,
-    /// Updates not yet recorded, by increasing height, each with the signal of its recording.
-    unrecorded: VecDeque<(Height, oneshot::Receiver<()>)>,
+    /// The application can record a newer update while it still holds an older one.
+    unrecorded: Pool<'static, Option<Height>>,
     /// Resolves to the block the application synced its state to.
     base: BoxFuture<'static, Digested<B>>,
 }
@@ -572,7 +573,10 @@ where
         match &mut self.syncing {
             Some(syncing) => {
                 let (recorded, record) = oneshot::channel();
-                syncing.unrecorded.push_back((block.height(), record));
+                let height = block.height();
+                syncing
+                    .unrecorded
+                    .push(async move { record.await.ok().map(|()| height) });
                 syncing.updates.send_lossy(Update {
                     block: block.clone(),
                     recorded,
@@ -653,7 +657,7 @@ where
             recorded: target.height(),
             target,
             updates,
-            unrecorded: VecDeque::new(),
+            unrecorded: Pool::default(),
             base: async move { execute.sync(first, receiver).await }.boxed(),
         }
     }
@@ -1162,18 +1166,13 @@ async fn next_progress<B: Digestible>(syncing: &mut Option<Syncing<B>>) -> Progr
     }
 }
 
-/// Waits for the application to record the oldest unrecorded update, skipping updates it dropped
-/// unrecorded, and returns its height.
-async fn next_record(unrecorded: &mut VecDeque<(Height, oneshot::Receiver<()>)>) -> Height {
-    while let Some((height, record)) = unrecorded.front_mut() {
-        let height = *height;
-        let recorded = record.await.is_ok();
-        unrecorded.pop_front();
-        if recorded {
+/// Waits for any recorded update and skips updates the application dropped.
+async fn next_record(unrecorded: &mut Pool<'static, Option<Height>>) -> Height {
+    loop {
+        if let Some(height) = unrecorded.next_completed().await {
             return height;
         }
     }
-    future::pending().await
 }
 
 /// Waits for the consumer to acknowledge the oldest delivered block, if any.

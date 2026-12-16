@@ -31,7 +31,7 @@ use commonware_storage::translator::TwoCap;
 use commonware_utils::{
     Acknowledgement as _, NZDuration, NZU16, NZU64, NZUsize,
     acknowledgement::{Exact, ExactWaiter},
-    channel::ring,
+    channel::{oneshot, ring},
     non_empty, probability,
     sync::Mutex,
 };
@@ -193,6 +193,8 @@ struct Adder {
     clones: Clones,
     /// How many clones of the adder existed when each execution started.
     clones_at_execution: Arc<Mutex<Vec<usize>>>,
+    /// Update signals held until the test records them.
+    recordings: Arc<Mutex<Vec<oneshot::Sender<()>>>>,
     /// Which block a state sync reaches.
     reach: Reach,
 }
@@ -250,6 +252,8 @@ enum Reach {
     Target,
     /// Receive updates without recording or reaching them.
     Ignore,
+    /// Let the test record updates in any order.
+    Manual,
     /// The first newer target.
     Update,
     /// The target it started from, once a newer one arrives.
@@ -298,6 +302,7 @@ impl Execute<deterministic::Context> for Adder {
             };
             match self.reach {
                 Reach::Ignore => {}
+                Reach::Manual => self.recordings.lock().push(recorded),
                 Reach::Update => return block,
                 Reach::Target | Reach::Stale => return target,
                 Reach::Record(height) => {
@@ -1487,6 +1492,44 @@ fn a_base_that_executed_another_input_halts() {
         report(&mut inbox, &[(3, 5)]);
         mailbox.sync_to(certified(3, 2, 100)).await;
         let _ = executor.await;
+    });
+}
+
+#[test]
+fn a_recorded_update_releases_inputs_while_an_earlier_signal_is_pending() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let parts = Parts {
+            adder: Adder {
+                reach: Reach::Manual,
+                ..Adder::default()
+            },
+            checkpoint: true,
+            ..Parts::default()
+        };
+        let (_executor, mut inbox, mailbox) = parts.start(&context).await;
+        let base = certified(3, 2, 100);
+        mailbox.sync_to(base.clone()).await;
+        let mut waiters = report(&mut inbox, &[(4, 1), (5, 1), (6, 1), (7, 1), (8, 1)]);
+        let first = child(&child(&base, 1), 1);
+        mailbox.sync_to(first.clone()).await;
+        let signals = &parts.adder.recordings;
+        until(&context, || signals.lock().len() == 1).await;
+        mailbox.sync_to(child(&child(&first, 1), 1)).await;
+        until(&context, || signals.lock().len() == 2).await;
+        assert!(!acknowledged(&mut waiters[0]));
+
+        // Keep the signal for block 5 open while the application records block 7.
+        signals.lock().pop().unwrap().send(()).unwrap();
+        until_acknowledged(&context, &mut waiters[3]).await;
+        assert!(waiters[..3].iter_mut().all(acknowledged));
+        assert!(!acknowledged(&mut waiters[4]));
+        let progress = Some(JoinProgress::Syncing(OutputIndex::new(7)));
+        assert_eq!(mailbox.join_progress().await, progress);
+
+        signals.lock().pop().unwrap().send(()).unwrap();
+        context.sleep(Duration::from_millis(1)).await;
+        assert_eq!(mailbox.join_progress().await, progress);
+        assert!(!acknowledged(&mut waiters[4]));
     });
 }
 

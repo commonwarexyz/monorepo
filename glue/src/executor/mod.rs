@@ -20,12 +20,10 @@
 //! 3. once the consumer acknowledges the block, makes the archive and its applied cursor durable,
 //!    and only then acknowledges the input to marshal.
 //!
-//! After a crash, marshal redelivers inputs from its own acknowledgement floor, which is at or
-//! below the applied cursor. The executor acknowledges each input at or below the cursor once it
-//! checks the input against the archived block, and executes each input above it again, checks
-//! that the block equals the archived one, and delivers it again. A consumer therefore sees every
-//! block at least once, in order, and always after the executor produced it in the current
-//! process. A mismatch means execution is not deterministic and halts the executor.
+//! After a crash, marshal can redeliver inputs through the applied cursor. The executor
+//! checks each input against its archived block if it still has one, then acknowledges it.
+//! Above the cursor, the executor executes each input again and checks any archived block
+//! before delivery. A mismatch halts execution. The consumer must tolerate redelivery.
 //!
 //! Execution runs ahead of acknowledgement, bounded by marshal's acknowledgement window. Inputs
 //! go to the application as they arrive. The executor stores the executed chain, its applied
@@ -126,8 +124,7 @@ pub struct Update<B: Digestible> {
     /// A block a checkpoint certifies, above every earlier target.
     pub block: Digested<B>,
     /// Signaled once the sync is certain to reach `block` or a later update. The executor then
-    /// acknowledges the inputs up to `block`. Updates arrive in increasing height, so a sync may
-    /// also signal one it ignores as below the block it already targets.
+    /// acknowledges the inputs up to `block`. The application can signal updates in any order.
     pub recorded: oneshot::Sender<()>,
 }
 
