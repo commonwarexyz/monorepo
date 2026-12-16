@@ -1,7 +1,7 @@
-use super::{Config, Error, Mailbox, Message};
+use super::{Config, Error, Mailbox};
 use crate::authenticated::{
     channels::Channels,
-    connection::{self, Inbox, Outbox},
+    connection::{self, Frame, Inbox, Outbox},
     data::EncodedData,
     lookup::{metrics, types},
     relay::{Receivers, Relay},
@@ -10,31 +10,24 @@ use crate::authenticated::{
 use commonware_codec::Decode;
 use commonware_macros::select_loop;
 use commonware_runtime::{
-    Clock, IoBufs, Metrics, Quota, RateLimiter, Spawner, iobuf::EncodeExt,
-    telemetry::metrics::CounterFamily,
+    Clock, Metrics, Quota, RateLimiter, Spawner, telemetry::metrics::CounterFamily,
 };
 use commonware_stream::{Receiver, Sender};
-use commonware_utils::{Array, Widen, channel::ring, time::SYSTEM_TIME_PRECISION};
-use futures::{FutureExt as _, StreamExt as _};
+use commonware_utils::{Array, Widen, channel::oneshot, time::SYSTEM_TIME_PRECISION};
 use rand_core::CryptoRng;
-use std::{future::Future, time::Duration};
+use std::{future, time::Duration};
 use tracing::debug;
 
-impl connection::Control for ring::Receiver<Message> {
-    type Message = Message;
+/// Lookup schedules its own pings and receives no tracker replies.
+struct NoGossip;
 
-    fn recv(&mut self) -> impl Future<Output = Option<Message>> + Send {
-        self.next()
+impl connection::Control for NoGossip {
+    fn recv(&mut self) -> impl Future<Output = Option<Frame>> + Send {
+        future::pending()
     }
 
-    fn try_recv(&mut self) -> Option<Message> {
-        self.next().now_or_never().flatten()
-    }
-
-    fn encode(&self, msg: Message) -> Option<IoBufs> {
-        match msg {
-            Message::Kill => None,
-        }
+    fn try_recv(&mut self) -> Option<Frame> {
+        None
     }
 }
 
@@ -45,7 +38,7 @@ pub struct Actor<E: Spawner + Clock + Metrics, N: Array> {
     send_batch_size: usize,
     max_message_size: usize,
 
-    control: ring::Receiver<Message>,
+    kill: oneshot::Receiver<()>,
     receivers: Receivers<EncodedData>,
 
     sent_messages: CounterFamily<metrics::Message<N>>,
@@ -55,7 +48,7 @@ pub struct Actor<E: Spawner + Clock + Metrics, N: Array> {
 
 impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
     pub fn new(context: E, cfg: Config<N>) -> (Self, Mailbox, Relay<EncodedData>) {
-        let (control_sender, control_receiver) = Mailbox::new(cfg.mailbox_size);
+        let (mailbox, kill) = Mailbox::new();
         let (relay, receivers) = Relay::new(context.child("relay"), cfg.mailbox_size);
         (
             Self {
@@ -63,13 +56,13 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
                 ping_frequency: cfg.ping_frequency,
                 send_batch_size: cfg.send_batch_size.get(),
                 max_message_size: Widen::<usize>::widen(cfg.max_message_size),
-                control: control_receiver,
+                kill,
                 receivers,
                 sent_messages: cfg.sent_messages,
                 received_messages: cfg.received_messages,
                 rate_limited: cfg.rate_limited,
             },
-            control_sender,
+            mailbox,
             relay,
         )
     }
@@ -101,7 +94,8 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
         let mut ping_throttle = Throttle::new(limiter, received, rate_limited, &label);
         let mut outbox = Outbox::new(
             peer.clone(),
-            self.control,
+            self.kill,
+            NoGossip,
             self.receivers,
             inbox.channels(),
             sent_messages,
@@ -121,26 +115,17 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
                     context,
                     on_stopped => {},
                     _ = context.sleep_until(deadline) => {
-                        // Periodically send a ping to the peer, batching
-                        // any already-queued messages into the same batch.
-                        ping.inc();
-                        outbox.append(types::Message::Ping.encode_iobufs());
+                        outbox.append(types::Message::Ping, ping.clone());
                         outbox.fill()?;
-                        conn_sender
-                            .send_many(outbox.drain())
-                            .await
-                            .map_err(Error::SendFailed)?;
+                        outbox.flush(&mut conn_sender, Error::SendFailed).await?;
                         deadline = context.current() + self.ping_frequency;
                     },
-                    // Await any outbound message (control, high, or low), then
-                    // drain already-queued messages into one `send_many` call.
-                    msg = outbox.recv() => {
-                        outbox.push(msg)?;
+
+                    // Fill the remaining slots once the first message is ready.
+                    ready = outbox.ready() => {
+                        ready?;
                         outbox.fill()?;
-                        conn_sender
-                            .send_many(outbox.drain())
-                            .await
-                            .map_err(Error::SendFailed)?;
+                        outbox.flush(&mut conn_sender, Error::SendFailed).await?;
                     },
                 }
 
@@ -183,7 +168,15 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticated::{data::Data, router, stream::test_upgrader};
+    use crate::{
+        Receiver as AppReceiver,
+        authenticated::{
+            data::Data,
+            router,
+            stream::test_upgrader,
+            utils::{ChannelReceiver, GatedSender},
+        },
+    };
     use commonware_codec::Encode;
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer,
@@ -191,10 +184,11 @@ mod tests {
     };
     use commonware_runtime::{
         Error as RuntimeError, IoBuf, IoBufs, Runner, Spawner, Supervisor as _, deterministic,
-        mocks, telemetry::metrics::MetricsExt as _,
+        mocks, reschedule, telemetry::metrics::MetricsExt as _,
     };
     use commonware_stream::{SakeCups, SakeCupsSuite, Upgrader as _, cups, sake, utils::Timeout};
-    use commonware_utils::{NZDuration, NZUsize};
+    use commonware_utils::{NZDuration, NZUsize, channel::mpsc};
+    use rstest::rstest;
     use std::{
         num::NonZeroU32,
         sync::{
@@ -653,6 +647,100 @@ mod tests {
             assert!(
                 matches!(result, Err(Error::DecodeFailed(_))),
                 "Expected DecodeFailed error, got: {result:?}"
+            );
+        });
+    }
+
+    #[rstest]
+    #[case::write_stalled(false, 8)]
+    #[case::write_ready(true, 1)]
+    fn test_kill_aborts_stalled_sender(#[case] write_ready: bool, #[case] batch_size: usize) {
+        deterministic::Runner::default().start(|context| async move {
+            let start = context.current();
+            let peer = PrivateKey::from_seed(1).public_key();
+            let mut cfg = default_peer_config(context.child("config"));
+            let period = Duration::from_millis(50);
+            cfg.ping_frequency = period;
+            cfg.send_batch_size = batch_size.try_into().unwrap();
+            let sent = cfg.sent_messages.clone();
+            let peer_context = context.child("peer");
+            let (peer_actor, peer_mailbox, relay) =
+                Actor::<deterministic::Context, PublicKey>::new(peer_context.child("actor"), cfg);
+            let mut channels = create_channels(context.child("channels"));
+            let (_sender, mut app_rx) = channels.register(
+                0,
+                Quota::per_second(NonZeroU32::new(100).unwrap()),
+                context.child("channel"),
+            );
+
+            let (sender, mut batches, release) = GatedSender::new();
+            let completed = sender.completed.clone();
+            let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+            let peer_handle = peer_context.spawn({
+                let peer = peer.clone();
+                move |_| peer_actor.run(peer, (sender, ChannelReceiver(inbound_rx)), channels)
+            });
+
+            // Hold the data write inside send_many.
+            assert!(
+                relay
+                    .send(
+                        EncodedData::new(0, IoBuf::from(b"outbound".as_slice()).into()),
+                        false
+                    )
+                    .accepted()
+            );
+            assert_eq!(batches.recv().await.unwrap().len(), 1);
+
+            // Confirm receive_handler is still delivering while send_handler is stalled.
+            let frame = types::Message::Data(Data {
+                channel: 0,
+                message: IoBuf::from(b"before-kill".as_slice()),
+            });
+            inbound_tx.send(frame.encode().into()).unwrap();
+            let (from, payload) = AppReceiver::recv(&mut app_rx).await.unwrap();
+            assert_eq!(from, peer);
+            assert_eq!(payload.as_ref(), b"before-kill");
+
+            // Let the ping fall due while the writer is still blocked.
+            context.sleep(period).await;
+            peer_mailbox.kill();
+            if write_ready {
+                release.send(()).unwrap();
+            }
+
+            // A kill must end the peer even when the writer stays blocked.
+            let result = peer_handle.await.expect("peer task failed");
+            assert!(
+                matches!(result, Err(Error::Connection(connection::Error::Killed(_)))),
+                "expected Killed error, got: {result:?}"
+            );
+            assert!(
+                context.current() < start + Duration::from_secs(1),
+                "killed peer took too long to terminate"
+            );
+
+            // Kill wins the tie. The pending write was submitted once and never resumed.
+            assert_eq!(completed.get(), 0);
+
+            // The sender must exit without starting a second batch for the overdue ping.
+            assert_eq!(batches.recv().await, None);
+            assert_eq!(
+                sent.get(&metrics::Message::new_data(&peer, 0))
+                    .unwrap()
+                    .get(),
+                1
+            );
+            assert_eq!(
+                sent.get(&metrics::Message::new_ping(&peer)).unwrap().get(),
+                0
+            );
+
+            // Give the cancelled receive task a turn to drop its input.
+            reschedule().await;
+            assert!(
+                inbound_tx.is_closed(),
+                "the receive task still owns the input after the sender exited"
             );
         });
     }

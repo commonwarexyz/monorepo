@@ -615,6 +615,11 @@
 //! Raw votes from peers are neither journaled nor rebroadcast, though they may be reported as
 //! unverified [`types::Activity`].
 //!
+//! The voter writes each view to section `view / views_per_section`. Each section holds one open
+//! file. Larger [sections](config::Config::views_per_section) reduce file creation and deletion,
+//! but pruning keeps the whole section containing the oldest active view. Startup can replay up
+//! to `views_per_section - 1` extra views. The journal keeps growing while finalization stalls.
+//!
 //! Before broadcasting a vote or certificate, the voter syncs the `Journal` appends of that event
 //! loop iteration in a single sync, so a restart cannot sign a conflicting vote. The proposal
 //! payload relay (see [`Plan::Propose`]), a staged handoff candidate (see [`Plan::Prepare`]), and
@@ -992,11 +997,12 @@ mod tests {
     };
     use commonware_parallel::{Sequential, Strategy};
     use commonware_runtime::{
-        Clock, IoBuf, Metrics as _, Quota, Runner, Spawner, Strategizer as _, Supervisor as _,
-        buffer::paged::CacheRef, deterministic, telemetry::metrics::count_running_tasks,
+        Clock, IoBuf, Metrics as _, Quota, Runner, Spawner, Storage as _, Strategizer as _,
+        Supervisor as _, buffer::paged::CacheRef, deterministic,
+        telemetry::metrics::count_running_tasks,
     };
     use commonware_utils::{
-        Faults, N3f1, NZDuration, NZU16, NZU32, NZUsize, NonZeroDuration, TestRng, Widen,
+        Faults, N3f1, NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, TestRng, Widen,
         channel::{fallible::OneshotExt as _, oneshot},
         non_empty,
         ordered::Set,
@@ -1010,7 +1016,7 @@ mod tests {
     use rand_core::CryptoRng;
     use std::{
         collections::{BTreeMap, HashMap, HashSet},
-        num::{NonZeroU16, NonZeroUsize},
+        num::{NonZeroU16, NonZeroU64, NonZeroUsize},
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -1046,12 +1052,18 @@ mod tests {
     //   test_for_all_fixtures!(callee, arg, level = "INFO"); // arg with a trace-level override
     //   test_for_all_fixtures!(callee, seeds = N);       // loops callee::<_, _, Elector>(seed, fixture, config)
     //   test_for_all_fixtures!(callee, level = "INFO");  // overrides the trace level
+    //   test_for_all_fixtures!(callee, partitions = [0, 1, ...], total = N, level = "INFO");
     macro_rules! test_for_all_fixtures {
         ($callee:ident) => {
             for_each_fixture!(test_for_all_fixtures!(@emit [test_traced] $callee [] []));
         };
         ($callee:ident, level = $level:literal) => {
             for_each_fixture!(test_for_all_fixtures!(@emit [test_traced($level)] $callee [] []));
+        };
+        ($callee:ident, partitions = [$($p:literal),+], total = $total:literal, level = $level:literal) => {
+            $(
+                for_each_fixture!(test_for_all_fixtures!(@emit_part [test_traced($level)] $callee $p $total));
+            )+
         };
         ($callee:ident, seeds = $n:expr) => {
             for_each_fixture!(test_for_all_fixtures!(@seeded $n, $callee));
@@ -1071,6 +1083,15 @@ mod tests {
                 }
             }
         };
+        (@emit_part [$traced:meta] $callee:ident $p:literal $total:literal, $suffix:ident, $elector:ty, $fixture:expr, $elector_config:expr) => {
+            paste::paste! {
+                #[test_group("slow")]
+                #[$traced]
+                fn [<test_ $callee _ $suffix _p $p>]() {
+                    $callee::<_, _, $elector>($fixture, $elector_config, $p, $total);
+                }
+            }
+        };
         (@seeded $n:expr, $callee:ident, $suffix:ident, $elector:ty, $fixture:expr, $elector_config:expr) => {
             paste::paste! {
                 #[test_group("slow")]
@@ -1084,6 +1105,7 @@ mod tests {
         };
     }
 
+    const VIEWS_PER_SECTION: NonZeroU64 = NZU64!(16);
     const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
     const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(10);
     const TEST_QUOTA: Quota = Quota::per_second(NZU32!(1_024));
@@ -1283,7 +1305,8 @@ mod tests {
     /// Enum to describe the action to take when linking validators.
     enum Action {
         Link(Link),
-        Update(Link), // Unlink and then link
+        // Preserve traffic already admitted to the link.
+        Update(Link),
         Unlink,
     }
 
@@ -1312,23 +1335,22 @@ mod tests {
                     continue;
                 }
 
-                // Do any unlinking first
                 match action {
-                    Action::Update(_) | Action::Unlink => {
-                        oracle.remove_link(v1.clone(), v2.clone()).await.unwrap();
-                    }
-                    _ => {}
-                }
-
-                // Do any linking after
-                match action {
-                    Action::Link(ref link) | Action::Update(ref link) => {
+                    Action::Link(ref link) => {
                         oracle
                             .add_link(v1.clone(), v2.clone(), link.clone())
                             .await
                             .unwrap();
                     }
-                    _ => {}
+                    Action::Update(ref link) => {
+                        oracle
+                            .update_link(v1.clone(), v2.clone(), link.clone())
+                            .await
+                            .unwrap();
+                    }
+                    Action::Unlink => {
+                        oracle.remove_link(v1.clone(), v2.clone()).await.unwrap();
+                    }
                 }
             }
         }
@@ -1451,6 +1473,7 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -1740,6 +1763,7 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -1860,6 +1884,7 @@ mod tests {
                     timeout: skip_timeout,
                     budget: SkipBudget::Participants,
                 },
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -2015,6 +2040,7 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -2169,6 +2195,7 @@ mod tests {
                     timeout: Duration::from_secs(12),
                     budget: SkipBudget::Participants,
                 },
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -2491,6 +2518,7 @@ mod tests {
                         timeout: Duration::from_secs(11),
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -2750,6 +2778,7 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -2919,6 +2948,7 @@ mod tests {
                             timeout: skip_timeout,
                             budget: SkipBudget::Participants,
                         },
+                        views_per_section: VIEWS_PER_SECTION,
                         replay_buffer: NZUsize!(1024 * 1024),
                         write_buffer: NZUsize!(1024 * 1024),
                         page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -3121,6 +3151,7 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -3246,6 +3277,7 @@ mod tests {
                     timeout: skip_timeout,
                     budget: SkipBudget::Participants,
                 },
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -3404,6 +3436,7 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -3648,6 +3681,7 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -3815,6 +3849,7 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -4014,6 +4049,12 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    // Validator 1 starts with the legacy layout. Its peers batch from genesis.
+                    views_per_section: if idx_scheme == 1 {
+                        NZU64!(1)
+                    } else {
+                        VIEWS_PER_SECTION
+                    },
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -4048,10 +4089,11 @@ mod tests {
                 context.sleep(Duration::from_millis(100)).await;
             }
 
-            // The reporter observes our vote via the batcher, which can run ahead
-            // of the voter's journal sync in the same instant. Wait one more tick
-            // so every vote is durable before crashing.
-            context.sleep(Duration::from_secs(1)).await;
+            // Local votes reach the reporter after sync. Check both layouts before the crash.
+            let legacy = participants[1].to_string();
+            let batched = participants[2].to_string();
+            assert_eq!(context.scan(&legacy).await.unwrap(), [1u64.to_be_bytes()]);
+            assert_eq!(context.scan(&batched).await.unwrap(), [0u64.to_be_bytes()]);
 
             // Crash every online validator before any nullification certificate
             // can circulate.
@@ -4135,6 +4177,7 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -4162,6 +4205,12 @@ mod tests {
                 }));
             }
             join_all(finalizers).await;
+
+            // All validators restarted with batching configured. The legacy voter still
+            // writes each finalization to the section numbered by its view.
+            let tip = *reporters[0].finalizations.lock().keys().max().unwrap();
+            let sections = context.scan(&legacy).await.unwrap();
+            assert!(sections.iter().any(|name| name == &tip.get().to_be_bytes()));
         });
     }
 
@@ -4270,6 +4319,7 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -4489,6 +4539,7 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -4704,6 +4755,7 @@ mod tests {
                             timeout: skip_timeout,
                             budget: SkipBudget::Participants,
                         },
+                        views_per_section: VIEWS_PER_SECTION,
                         replay_buffer: NZUsize!(1024 * 1024),
                         write_buffer: NZUsize!(1024 * 1024),
                         page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -4806,10 +4858,12 @@ mod tests {
                 })
                 .collect();
 
+            // Record blocks without disconnecting the faulty signer. It needs
+            // honest votes to assemble a certificate with its corrupted vote.
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
                 participants.clone(),
-                true,
+                false,
             )
             .await;
             let mut registrations = register_validators(&mut oracle, &participants).await;
@@ -4879,6 +4933,7 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -5046,6 +5101,7 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -5238,6 +5294,7 @@ mod tests {
                     timeout: Duration::from_secs(11),
                     budget: SkipBudget::Participants,
                 },
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -5365,6 +5422,7 @@ mod tests {
                             timeout: skip_timeout,
                             budget: SkipBudget::Participants,
                         },
+                        views_per_section: VIEWS_PER_SECTION,
                         replay_buffer: NZUsize!(1024 * 1024),
                         write_buffer: NZUsize!(1024 * 1024),
                         page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -5533,6 +5591,7 @@ mod tests {
                             timeout: skip_timeout,
                             budget: SkipBudget::Participants,
                         },
+                        views_per_section: VIEWS_PER_SECTION,
                         replay_buffer: NZUsize!(1024 * 1024),
                         write_buffer: NZUsize!(1024 * 1024),
                         page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -5630,6 +5689,7 @@ mod tests {
                     timeout: skip_timeout,
                     budget: SkipBudget::Participants,
                 },
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -5809,6 +5869,7 @@ mod tests {
                             timeout: skip_timeout,
                             budget: SkipBudget::Participants,
                         },
+                        views_per_section: VIEWS_PER_SECTION,
                         replay_buffer: NZUsize!(1024 * 1024),
                         write_buffer: NZUsize!(1024 * 1024),
                         page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -5960,6 +6021,7 @@ mod tests {
                             timeout: skip_timeout,
                             budget: SkipBudget::Participants,
                         },
+                        views_per_section: VIEWS_PER_SECTION,
                         replay_buffer: NZUsize!(1024 * 1024),
                         write_buffer: NZUsize!(1024 * 1024),
                         page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -6128,6 +6190,7 @@ mod tests {
                             timeout: skip_timeout,
                             budget: SkipBudget::Participants,
                         },
+                        views_per_section: VIEWS_PER_SECTION,
                         replay_buffer: NZUsize!(1024 * 1024),
                         write_buffer: NZUsize!(1024 * 1024),
                         page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -6262,6 +6325,7 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -6390,6 +6454,7 @@ mod tests {
                     timeout: Duration::from_secs(2),
                     budget: SkipBudget::Participants,
                 },
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 16),
                 write_buffer: NZUsize!(1024 * 16),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -6568,6 +6633,7 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -6881,6 +6947,7 @@ mod tests {
                             timeout: skip_timeout,
                             budget: SkipBudget::Participants,
                         },
+                        views_per_section: VIEWS_PER_SECTION,
                         replay_buffer: NZUsize!(1024 * 1024),
                         write_buffer: NZUsize!(1024 * 1024),
                         page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -7121,6 +7188,7 @@ mod tests {
                     timeout: skip_timeout,
                     budget: SkipBudget::Participants,
                 },
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -8238,6 +8306,7 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -8392,6 +8461,7 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -8497,6 +8567,7 @@ mod tests {
                         timeout: skip_timeout,
                         budget: SkipBudget::Participants,
                     },
+                    views_per_section: VIEWS_PER_SECTION,
                     replay_buffer: NZUsize!(1024 * 1024),
                     write_buffer: NZUsize!(1024 * 1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -8616,17 +8687,23 @@ mod tests {
     }
 
     // The hailstorm run must be deterministic: two runs with identical inputs
-    // must produce identical audit state.
+    // must produce identical audit state. Run both executions concurrently so
+    // the determinism check does not double wall-clock time on multi-core runners.
     fn hailstorm<S, F, L>(fixture: F, elector: L)
     where
         S: Scheme<Sha256Digest, Name = PublicKey>,
-        F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S> + Copy,
+        F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S> + Copy + Send,
         L: elector::Config<S>,
     {
-        assert_eq!(
-            run_hailstorm::<_, _, L>(0, 10, ViewDelta::new(15), elector.clone(), fixture,),
-            run_hailstorm::<_, _, L>(0, 10, ViewDelta::new(15), elector, fixture),
-        );
+        let elector_clone = elector.clone();
+        let (first, second) = std::thread::scope(|scope| {
+            let handle = scope.spawn(move || {
+                run_hailstorm::<_, _, L>(0, 10, ViewDelta::new(15), elector_clone, fixture)
+            });
+            let first = run_hailstorm::<_, _, L>(0, 10, ViewDelta::new(15), elector, fixture);
+            (first, handle.join().unwrap())
+        });
+        assert_eq!(first, second);
     }
 
     test_for_all_fixtures!(hailstorm);
@@ -8634,29 +8711,13 @@ mod tests {
     #[test_group("slow")]
     #[test_traced]
     fn test_hailstorm_stable_leader_ed25519() {
-        assert_eq!(
-            run_hailstorm::<_, _, RoundRobin>(
-                0,
-                10,
-                ViewDelta::new(15),
-                RoundRobin::default().with_term(
-                    TermLength::new(NZU32!(3)),
-                    NZDuration!(Duration::from_secs(12)),
-                    ViewDelta::new(0)
-                ),
-                ed25519::fixture
+        hailstorm::<_, _, RoundRobin>(
+            ed25519::fixture,
+            RoundRobin::default().with_term(
+                TermLength::new(NZU32!(3)),
+                NZDuration!(Duration::from_secs(12)),
+                ViewDelta::new(0),
             ),
-            run_hailstorm::<_, _, RoundRobin>(
-                0,
-                10,
-                ViewDelta::new(15),
-                RoundRobin::default().with_term(
-                    TermLength::new(NZU32!(3)),
-                    NZDuration!(Duration::from_secs(12)),
-                    ViewDelta::new(0)
-                ),
-                ed25519::fixture
-            )
         );
     }
 
@@ -8739,12 +8800,35 @@ mod tests {
         campaign: TwinsCampaign,
         elector: L,
         link: Link,
-        mut fixture: F,
+        fixture: F,
     ) where
         S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
+        twins_campaign_partitioned(rng, campaign, elector, link, fixture, None);
+    }
+
+    fn twins_campaign_partitioned<S, F, L>(
+        rng: &mut impl CryptoRng,
+        campaign: TwinsCampaign,
+        elector: L,
+        link: Link,
+        mut fixture: F,
+        partition: Option<(usize, usize)>,
+    ) where
+        S: Scheme<Sha256Digest, Name = PublicKey>,
+        F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
+        L: elector::Config<S>,
+    {
+        if let Some((part, total)) = partition {
+            assert!(total > 0, "partitions must be non-zero");
+            assert!(part < total, "partition must be < partitions");
+            assert!(
+                !campaign.handoffs,
+                "handoffs campaign asserts aggregate counts across all cases"
+            );
+        }
         let honest_handoffs = Arc::new(AtomicUsize::new(0));
         let twin_handoffs = Arc::new(AtomicUsize::new(0));
         let early_vote_series = Arc::new(Mutex::new(0u64));
@@ -8764,7 +8848,16 @@ mod tests {
             !cases.is_empty(),
             "twins campaign should generate at least one case"
         );
-        for case in cases {
+        // Derive every per-case RNG in full-campaign order before partitioning so each case runs
+        // with the exact same seed whether partitioned or not.
+        let cases: Vec<_> = cases
+            .into_iter()
+            .map(|case| (case, StdRng::from_rng(&mut *rng)))
+            .enumerate()
+            .filter(|(idx, _)| partition.is_none_or(|(part, total)| idx % total == part))
+            .map(|(_, entry)| entry)
+            .collect();
+        for (case, case_rng) in cases {
             let scenario = case.scenario.clone();
             let twin_indices = case.compromised;
             assert_eq!(
@@ -8784,7 +8877,7 @@ mod tests {
             let early_vote_series = early_vote_series.clone();
             let mut case_fixture =
                 |ctx: &mut deterministic::Context, ns: &[u8], n: u32| fixture(ctx, ns, n);
-            let rng: deterministic::BoxDynRng = Box::new(StdRng::from_rng(&mut *rng));
+            let rng: deterministic::BoxDynRng = Box::new(case_rng);
             let cfg = deterministic::Config::new().with_rng(rng);
             let executor = deterministic::Runner::new(cfg);
             executor.start(|mut context| async move {
@@ -8971,6 +9064,7 @@ mod tests {
                                 timeout: skip_timeout,
                                 budget: SkipBudget::Participants,
                             },
+                            views_per_section: VIEWS_PER_SECTION,
                             replay_buffer: NZUsize!(1024 * 1024),
                             write_buffer: NZUsize!(1024 * 1024),
                             page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -9047,6 +9141,7 @@ mod tests {
                             timeout: skip_timeout,
                             budget: SkipBudget::Participants,
                         },
+                        views_per_section: VIEWS_PER_SECTION,
                         replay_buffer: NZUsize!(1024 * 1024),
                         write_buffer: NZUsize!(1024 * 1024),
                         page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -9336,22 +9431,23 @@ mod tests {
         );
     }
 
-    fn twins<S, F, L>(fixture: F, elector: L)
+    fn twins<S, F, L>(fixture: F, elector: L, partition: usize, partitions: usize)
     where
         S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
-        twins_campaign::<_, _, L>(
+        twins_campaign_partitioned::<_, _, L>(
             &mut test_rng(),
             TWINS_CAMPAIGN,
             elector,
             TWINS_LINK,
             fixture,
+            Some((partition, partitions)),
         );
     }
 
-    test_for_all_fixtures!(twins, level = "INFO");
+    test_for_all_fixtures!(twins, partitions = [0, 1, 2, 3], total = 4, level = "INFO");
 
     #[test]
     fn test_viewport() {

@@ -1,7 +1,7 @@
 //! Listener
 
 use crate::authenticated::{
-    Mailbox, Suite,
+    Mailbox, Suite, connection,
     discovery::actors::{spawner, tracker},
     handshake,
     stream::Config as StreamConfig,
@@ -167,11 +167,10 @@ where
         >,
     ) {
         // Start listening for incoming connections
-        let mut listener = self
-            .context
-            .bind(self.address)
-            .await
-            .expect("failed to bind listener");
+        let Some(mut listener) = connection::bind(self.context.as_present(), self.address).await
+        else {
+            return;
+        };
 
         // Loop over incoming connections as fast as our rate limiter allows
         select_loop! {
@@ -235,19 +234,98 @@ mod tests {
     use crate::authenticated::{dialing::Decision, stream::test_upgrader};
     use commonware_actor::mailbox;
     use commonware_cryptography::{
-        Signer as _,
+        ChaCha20Poly1305, Signer as _,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_macros::test_traced;
     use commonware_runtime::{
         Error as RuntimeError, Runner as _, Stream, Supervisor as _, deterministic,
     };
-    use commonware_stream::{SakeCupsSuite, cups, sake, utils::Timeout};
-    use commonware_utils::{NZDuration, NZU32, NZUsize};
+    use commonware_stream::{SakeCups, SakeCupsSuite, cups, sake, utils::Timeout};
+    use commonware_utils::{NZDuration, NZU32, NZUsize, channel::oneshot};
+    use futures::FutureExt as _;
     use std::{
         net::{IpAddr, Ipv4Addr},
         time::Duration,
     };
+
+    fn listener(
+        context: &deterministic::Context,
+        address: SocketAddr,
+        allow_private_ips: bool,
+        allowed_handshake_rate_per_ip: Quota,
+        allowed_handshake_rate_per_subnet: Quota,
+    ) -> Actor<deterministic::Context, Timeout<SakeCups<PublicKey, ChaCha20Poly1305>>> {
+        let handshake = test_upgrader(
+            PrivateKey::from_seed(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+
+        Actor::new(
+            context.child("listener"),
+            Config {
+                address,
+                stream: Arc::new(StreamConfig::new(
+                    Timeout::new(handshake, NZDuration!(Duration::from_millis(5))),
+                    b"test-listener",
+                    1024,
+                )),
+                allow_private_ips,
+                max_concurrent_handshakes: NZU32!(8),
+                allowed_handshake_rate_per_ip,
+                allowed_handshake_rate_per_subnet,
+            },
+        )
+    }
+
+    #[rstest::rstest]
+    #[case::crash(true, false)]
+    #[case::address_in_use(false, false)]
+    #[case::address_in_use_during_stop(false, true)]
+    fn bind_failure_during_startup(#[case] crash: bool, #[case] stop: bool) {
+        let config = deterministic::Config::default().with_catch_panics(true);
+        deterministic::Runner::new(config).orchestrate(|world| async move {
+            // A cooperative stop leaves the host and its bindings live.
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            let context = host.context();
+            let address = SocketAddr::new(host.ip(), 30_001);
+            let _occupied = if crash {
+                None
+            } else {
+                Some(context.bind(address).await.unwrap())
+            };
+            if stop {
+                host.context().stop(0, None).await.unwrap();
+            }
+            let quota = Quota::per_hour(NZU32!(1));
+            let mut actor = listener(&context, address, true, quota, quota);
+            let (tracker, _requests) = mailbox::new(context.child("tracker"), NZUsize!(1));
+            let (supervisor, _peers) = Mailbox::new(context.child("supervisor"), NZUsize!(1));
+
+            // Revoke the host inside the first poll. Crash waits for this poll to
+            // return, so the controller joins the worker after the bind attempt.
+            let (send, worker) = oneshot::channel();
+            let task = spawn_cell!(actor.context, async move {
+                if crash {
+                    let mut shutdown = actor.context.stopped();
+                    send.send(std::thread::spawn(move || host.crash())).unwrap();
+                    while (&mut shutdown).now_or_never().is_none() {
+                        std::thread::yield_now();
+                    }
+                }
+                actor.run(tracker::Mailbox::new(tracker), supervisor).await;
+            });
+
+            // Only revocation excuses a failed bind.
+            if crash {
+                worker.await.unwrap().join().unwrap();
+                task.await.unwrap();
+            } else {
+                assert!(matches!(task.await, Err(RuntimeError::Exited)));
+            }
+        });
+    }
 
     /// Dials the listener from loopback `dials` times, waits for the listener to drop each
     /// connection, and returns the encoded metrics.
@@ -260,26 +338,12 @@ mod tests {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_001);
-            let handshake = test_upgrader(
-                PrivateKey::from_seed(1),
-                Duration::from_secs(1),
-                Duration::from_secs(1),
-            );
-
-            let actor = Actor::new(
-                context.child("listener"),
-                Config {
-                    address,
-                    stream: Arc::new(StreamConfig::new(
-                        Timeout::new(handshake, NZDuration!(Duration::from_millis(5))),
-                        b"test-listener",
-                        1024,
-                    )),
-                    allow_private_ips,
-                    max_concurrent_handshakes: NZU32!(8),
-                    allowed_handshake_rate_per_ip,
-                    allowed_handshake_rate_per_subnet,
-                },
+            let actor = listener(
+                &context,
+                address,
+                allow_private_ips,
+                allowed_handshake_rate_per_ip,
+                allowed_handshake_rate_per_subnet,
             );
 
             let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
