@@ -486,6 +486,11 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, test_name: &str) {
                     drop(db);
 
                     let cfg = test_config(&test_name);
+                    // A prune inside a log section hides that section's earlier operations
+                    // only until a reopen, which starts at the first operation of the section.
+                    let per_section = cfg.log.items_per_section.get();
+                    let reopened_start =
+                        Location::new(*durable_bounds.start - *durable_bounds.start % per_section);
                     let db = Db::<F, _, Key, Vec<u8>, Sha256, TwoCap, Sequential>::init(
                         context.child("db").with_attribute("instance", restarts),
                         cfg,
@@ -496,7 +501,7 @@ fn fuzz_family<F: MerkleFamily>(input: &FuzzInput, test_name: &str) {
                     assert_eq!(db.root(), durable_root, "reopen changed the durable root");
                     assert_eq!(
                         db.bounds(),
-                        durable_bounds,
+                        reopened_start..durable_bounds.end,
                         "reopen changed the durable bounds",
                     );
                     assert_eq!(
