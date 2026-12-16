@@ -1001,10 +1001,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
     }
 
     /// Returns a shareable handle for reads by index.
-    pub fn reader(&self) -> Reader<E, K, V>
-    where
-        V: 'static,
-    {
+    pub fn reader(&self) -> Reader<E, K, V> {
         Reader {
             latest: self.0.publisher.latest(),
             items_per_section: self.0.items_per_section,

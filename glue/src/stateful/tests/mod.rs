@@ -80,7 +80,7 @@ use properties::{
 };
 use rstest::rstest;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     convert::Infallible,
     future::Future,
     marker::PhantomData,
@@ -1103,9 +1103,27 @@ async fn committed_multi_targets(
 #[derive(Clone)]
 struct GatedMultiApp {
     inner: MultiApp,
+    /// Each configured view writes one value per database under the same key.
+    writes: BTreeMap<View, (u64, u64)>,
     process_gates: Arc<Mutex<VecDeque<ApplicationGate>>>,
     finalize_gate: Arc<Mutex<Option<ApplicationGate>>>,
     build: BuildGates<MultiReaders>,
+}
+
+type MultiBatches =
+    <MultiDatabaseSet<deterministic::Context> as DatabaseSet<deterministic::Context>>::Unmerkleized;
+
+impl GatedMultiApp {
+    fn write_inputs(&self, view: View, batches: MultiBatches) -> MultiBatches {
+        let Some(&(full, compact)) = self.writes.get(&view) else {
+            return batches;
+        };
+        let key = Sha256::hash(&[b"input"]);
+        (
+            batches.0.write(key, Some(common::u64_to_digest(full))),
+            batches.1.set(key, common::u64_to_digest(compact)),
+        )
+    }
 }
 
 impl Application<deterministic::Context> for GatedMultiApp {
@@ -1125,15 +1143,24 @@ impl Application<deterministic::Context> for GatedMultiApp {
         &mut self,
         context: (deterministic::Context, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
-        batches: <Self::Databases as DatabaseSet<deterministic::Context>>::Unmerkleized,
+        batches: MultiBatches,
         _input: Input<Self::Input, Self::Provider>,
     ) -> Result<Option<Proposed<Self, deterministic::Context>>, ExecutionError> {
         let mut ancestry = Box::pin(ancestry);
         let Some(parent) = ancestry.next().await else {
             return Ok(None);
         };
+
+        // The batch must see this parent's input even with a cached sibling at the same height.
+        if let Some(&(value, _)) = self.writes.get(&parent.inner().context.round.view()) {
+            let key = Sha256::hash(&[b"input"]);
+            assert_eq!(
+                batches.0.get(&key).await?,
+                Some(common::u64_to_digest(value))
+            );
+        }
         if self.build.between_reads.lock().is_some() || self.build.guarded.lock().is_some() {
-            // The first batch read. The execution reads the same key again once released.
+            // Execution reads the counter again when the build resumes.
             batches.0.get(&Sha256::hash(&[b"counter"])).await?;
 
             // The build holds a database read guard, as a storage call does while it runs.
@@ -1151,6 +1178,7 @@ impl Application<deterministic::Context> for GatedMultiApp {
             BuildGates::<MultiReaders>::park(&self.build.between_reads).await;
         }
         let height = parent.inner().height.next();
+        let batches = self.write_inputs(context.1.round.view(), batches);
         let merkleized = MultiApp::execute_with(
             height,
             batches,
@@ -1181,7 +1209,7 @@ impl Application<deterministic::Context> for GatedMultiApp {
         &mut self,
         context: (deterministic::Context, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
-        batches: <Self::Databases as DatabaseSet<deterministic::Context>>::Unmerkleized,
+        batches: MultiBatches,
         finality: Finality,
     ) -> Result<
         Option<<Self::Databases as DatabaseSet<deterministic::Context>>::Merkleized>,
@@ -1195,6 +1223,7 @@ impl Application<deterministic::Context> for GatedMultiApp {
             let _ = gate.started.send(());
             let _ = (&mut gate.release).await;
         }
+        let batches = self.write_inputs(context.1.round.view(), batches);
         <MultiApp as Application<deterministic::Context>>::process(
             &mut self.inner,
             context,
@@ -1318,18 +1347,22 @@ async fn build_chain(context: &deterministic::Context, blocks: u64) -> (Block, V
     (genesis, chain)
 }
 
-async fn build_multi_chain(
-    context: &deterministic::Context,
-    blocks: u64,
-) -> (MultiBlock, Vec<MultiBlock>) {
+fn multi_genesis() -> MultiBlock {
     let (initial_a, initial_b) =
         <MultiDatabaseSet<deterministic::Context> as DatabaseSet<_>>::initial_sync_targets();
-    let genesis = MultiBlock::genesis(
+    MultiBlock::genesis(
         initial_a.root,
         initial_a.range,
         initial_b.root,
         non_empty_range!(mmr::Location::new(0), initial_b.range.end()),
-    );
+    )
+}
+
+async fn build_multi_chain(
+    context: &deterministic::Context,
+    blocks: u64,
+) -> (MultiBlock, Vec<MultiBlock>) {
+    let genesis = multi_genesis();
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
     let databases = <MultiDatabaseSet<deterministic::Context> as DatabaseSet<_>>::init(
         context.child("multi_chain_builder"),
@@ -1938,14 +1971,9 @@ fn overlapping_finalizations_complete_on_multi_qmdb() {
             (resolver_receiver, fixtures::IgnoreResolver),
         );
 
-        let process_gates = Arc::new(Mutex::new(VecDeque::new()));
-        let finalize_gate = Arc::new(Mutex::new(None));
-        let application = GatedMultiApp {
-            inner: MultiApp::new(genesis.clone()),
-            process_gates: process_gates.clone(),
-            finalize_gate: finalize_gate.clone(),
-            build: BuildGates::default(),
-        };
+        let application = gated_multi_app(genesis.clone());
+        let process_gates = application.process_gates.clone();
+        let finalize_gate = application.finalize_gate.clone();
         let plan = SyncPlan::init(
             context.child("plan"),
             "certify-multi-qmdb-stateful".to_string(),
@@ -2126,12 +2154,13 @@ fn overlapping_finalizations_complete_on_multi_qmdb() {
     });
 }
 
-/// The next storage operation when a parked build resumes.
-#[derive(Debug)]
+/// The next step when a parked build resumes.
+#[derive(Clone, Copy, Debug)]
 enum BuildStep {
     Read,
     MerkleizeKeyed,
     MerkleizeCompact,
+    Return,
 }
 
 /// Gates and observations for a build on real QMDB databases. `R` is the readers type of the
@@ -2179,6 +2208,7 @@ impl<R> BuildGates<R> {
             BuildStep::Read => &self.between_reads,
             BuildStep::MerkleizeKeyed => &self.before_merkleize,
             BuildStep::MerkleizeCompact => &self.before_compact_merkleize,
+            BuildStep::Return => &self.merkleized,
         };
         let (gate, parked, release) = application_gate();
         slot.lock().replace(gate);
@@ -2349,14 +2379,25 @@ where
     waiter.await.expect("finalized block must become durable");
 }
 
-/// Starts a marshal and a stateful actor over real QMDB databases. Evaluates to the marshal
+/// Starts a marshal and a stateful actor over real QMDB databases. The `@start` arm lets
+/// restarts reuse the signing fixture and deliver blocks to the application. Returns the marshal
 /// actor's handle, the marshal mailbox, the stateful actor's handle, the stateful mailbox, and
 /// guards that must outlive the test body.
 macro_rules! start_qmdb_node {
     (
-        $context:expr,
+        $context:expr, $prefix:literal, $namespace:literal, $block:ty, $genesis:expr,
+        $reporter:expr, $($rest:tt)*
+    ) => {{
+        let mut signing_context = $context.child("signing");
+        let fixture = scheme_mocks::fixture(&mut signing_context, $namespace, 1);
+        start_qmdb_node!(
+            @start $context, $prefix, fixture, $block, $genesis, |_| $reporter, $($rest)*
+        )
+    }};
+    (
+        @start $context:expr,
         $prefix:literal,
-        $namespace:expr,
+        $fixture:ident,
         $block:ty,
         $genesis:expr,
         $reporter:expr,
@@ -2366,9 +2407,7 @@ macro_rules! start_qmdb_node {
         $prune_config:expr $(,)?
     ) => {{
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
-        let mut signing_context = $context.child("signing");
-        let fixture = scheme_mocks::fixture(&mut signing_context, $namespace, 1);
-        let provider = ConstantProvider::new(fixture.schemes[0].clone());
+        let provider = ConstantProvider::new($fixture.schemes[0].clone());
         let finalizations_by_height = prunable::Archive::init(
             $context.child("finalizations_by_height"),
             archive_config(
@@ -2417,8 +2456,6 @@ macro_rules! start_qmdb_node {
             .await;
         let (resolver_receiver, resolver_handler) =
             handler::init($context.child("marshal_resolver"), NZUsize!(8));
-        let marshal_actor = marshal_actor
-            .start_unbuffered($reporter, (resolver_receiver, fixtures::IgnoreResolver));
         let plan = SyncPlan::init(
             $context.child("plan"),
             concat!($prefix, "-stateful").to_string(),
@@ -2447,6 +2484,10 @@ macro_rules! start_qmdb_node {
                 strategy: Sequential,
             },
         );
+        let marshal_actor = marshal_actor.start_unbuffered(
+            ($reporter)(stateful_mailbox.clone()),
+            (resolver_receiver, fixtures::IgnoreResolver),
+        );
         let stateful_actor = stateful.start();
         (
             marshal_actor,
@@ -2457,6 +2498,8 @@ macro_rules! start_qmdb_node {
         )
     }};
 }
+
+mod parents;
 
 /// A build on the applied QMDB state loses its branch while parked. Storage
 /// reports stale execution when the build resumes and the proposal declines.
@@ -2646,6 +2689,7 @@ fn build_completes_across_parent_finalization_on_qmdb() {
 fn gated_multi_app(genesis: MultiBlock) -> GatedMultiApp {
     GatedMultiApp {
         inner: MultiApp::new(genesis),
+        writes: BTreeMap::new(),
         process_gates: Arc::default(),
         finalize_gate: Arc::default(),
         build: BuildGates::default(),
@@ -2791,8 +2835,7 @@ fn build_merkleized_before_losing_is_refused_by_the_cache_on_multi_qmdb() {
         }
 
         // A build on the first block, a sibling of the second, merkleizes its state and parks.
-        let (gate, parked, release) = application_gate();
-        build.merkleized.lock().replace(gate);
+        let (parked, release) = build.pause_before(BuildStep::Return);
         let mut proposer = stateful_mailbox.clone();
         let mut proposal = Box::pin(proposer.propose(
             (
@@ -3262,14 +3305,9 @@ fn pruning_waits_for_held_reader_on_real_qmdbs() {
             (resolver_receiver, fixtures::IgnoreResolver),
         );
 
-        let process_gates = Arc::new(Mutex::new(VecDeque::new()));
-        let finalize_gate = Arc::new(Mutex::new(None));
-        let application = GatedMultiApp {
-            inner: MultiApp::new(genesis),
-            process_gates: process_gates.clone(),
-            finalize_gate: finalize_gate.clone(),
-            build: BuildGates::default(),
-        };
+        let application = gated_multi_app(genesis);
+        let process_gates = application.process_gates.clone();
+        let finalize_gate = application.finalize_gate.clone();
         let plan = SyncPlan::init(
             context.child("plan"),
             "prune-overlap-multi-qmdb-stateful".to_string(),

@@ -32,7 +32,7 @@ use commonware_utils::{
     acknowledgement::Exact,
     channel::{fallible::OneshotExt, oneshot},
 };
-use std::{collections::VecDeque, mem};
+use std::{collections::VecDeque, mem, ops::ControlFlow};
 use tracing::{Instrument as _, debug, info_span};
 
 /// A retained finalization classified against the converged sync anchor.
@@ -130,9 +130,7 @@ where
                 debug!("state sync stopped before confirming its floor");
                 break;
             } => {
-                let handoffs =
-                    classify(artifact.anchor, mem::take(&mut self.pending_finalizations));
-                converged = Some((artifact, handoffs));
+                converged = Some(artifact);
                 break;
             },
             Some(message) = self.mailbox.recv() else {
@@ -168,19 +166,13 @@ where
                     acknowledgement,
                 } => {
                     let process = info_span!(parent: &span, "stateful.actor.syncing_finalized");
-                    let handoff;
-                    (self, handoff) = self
+                    let outcome;
+                    (self, outcome) = self
                         .finalized(block, acknowledgement)
                         .instrument(process)
                         .await;
-
-                    // Only interruption leaves the window full. A live floor can
-                    // already have queued a replacement for a retained receipt.
-                    if self.pending_finalizations.len() == self.marshal.max_pending_acks() {
-                        return;
-                    }
-                    if handoff.is_some() {
-                        converged = handoff;
+                    if let ControlFlow::Break(artifact) = outcome {
+                        converged = artifact;
                         break;
                     }
                 }
@@ -195,30 +187,20 @@ where
         }
 
         // Hand off after the loop, so its stop signal is not held for the node's lifetime.
-        if let Some((artifact, handoffs)) = converged {
+        if let Some(artifact) = converged {
+            let handoffs = classify(artifact.anchor, mem::take(&mut self.pending_finalizations));
             self.transition(artifact, handoffs).await;
         }
     }
 
-    /// Retains `block` with its acknowledgement and advances the sync target once marshal's
-    /// pending acknowledgement window is full.
-    ///
-    /// When the window fills, record its newest block as the sync target before acknowledging the
-    /// window. If sync finishes first, return the [`Artifact`] and the remaining blocks for
-    /// handoff.
-    ///
-    /// A full window on return means retargeting was interrupted. The caller must stop.
+    /// Retain the block until the syncer records a full window or hands off its state.
+    /// Stop on interruption. A live floor may already have queued a replacement
+    /// for a receipt in the full window.
     async fn finalized(
         mut self,
         block: Digested<A::Block>,
         acknowledgement: Exact,
-    ) -> (
-        Self,
-        Option<(
-            Artifact<E, A>,
-            VecDeque<FinalizedHandoff<Digested<A::Block>>>,
-        )>,
-    ) {
+    ) -> (Self, ControlFlow<Option<Artifact<E, A>>>) {
         self.pending_finalizations.push_back(PendingFinalization {
             block,
             acknowledgement,
@@ -226,7 +208,7 @@ where
 
         let max_pending_acks = self.marshal.max_pending_acks();
         if self.pending_finalizations.len() < max_pending_acks {
-            return (self, None);
+            return (self, ControlFlow::Continue(()));
         }
         assert_eq!(
             self.pending_finalizations.len(),
@@ -241,31 +223,28 @@ where
             .clone();
 
         let outcome = select! {
-            _ = self.context.stopped() => return (self, None),
+            _ = self.context.stopped() => None,
             outcome = self.syncer.retarget(
                 Anchor::from_block(&newest),
                 A::sync_targets(newest.inner()),
             ) => outcome,
         };
 
-        // Keep the window unacknowledged if the syncer never confirmed the update.
-        let Some(outcome) = outcome else {
-            return (self, None);
-        };
-        if outcome == syncer::UpdateOutcome::SyncCompleted {
-            // The syncer sent the artifact on the completion channel. Collect it here so the
-            // retained finalizations are handed off under the newest recorded target.
-            let artifact = (&mut self.completion)
-                .await
-                .expect("syncer must send the artifact before reporting SyncCompleted");
-            let handoffs = classify(artifact.anchor, mem::take(&mut self.pending_finalizations));
-            return (self, Some((artifact, handoffs)));
+        match outcome {
+            None => (self, ControlFlow::Break(None)),
+            Some(syncer::UpdateOutcome::SyncCompleted) => {
+                let artifact = (&mut self.completion)
+                    .await
+                    .expect("syncer must send the artifact before reporting SyncCompleted");
+                (self, ControlFlow::Break(Some(artifact)))
+            }
+            Some(syncer::UpdateOutcome::Observed) => {
+                for pending in self.pending_finalizations.drain(..) {
+                    pending.acknowledgement.acknowledge();
+                }
+                (self, ControlFlow::Continue(()))
+            }
         }
-
-        for pending in self.pending_finalizations.drain(..) {
-            pending.acknowledgement.acknowledge();
-        }
-        (self, None)
     }
 
     /// Hands the converged state to [`Processing`].
@@ -485,7 +464,10 @@ mod tests {
     };
     use commonware_utils::{Acknowledgement, NZUsize, acknowledgement::Exact, channel::oneshot};
     use futures::poll;
-    use std::{collections::VecDeque, num::NonZeroUsize, sync::atomic::Ordering, time::Duration};
+    use std::{
+        collections::VecDeque, num::NonZeroUsize, ops::ControlFlow, sync::atomic::Ordering,
+        time::Duration,
+    };
 
     /// Build the state the coordinator would return for this anchor.
     fn artifact<E: commonware_storage::Context>(
@@ -548,10 +530,10 @@ mod tests {
                     self.syncing
                         .finalized(digested(TestBlock::new(height, digest)), acknowledgement),
                 );
-                let std::task::Poll::Ready((syncing, handoff)) = poll!(process.as_mut()) else {
+                let std::task::Poll::Ready((syncing, outcome)) = poll!(process.as_mut()) else {
                     panic!("a partial acknowledgement window must not retarget");
                 };
-                assert!(handoff.is_none());
+                assert!(outcome.is_continue());
                 assert!(poll!(&mut waiter).is_pending());
                 assert!(syncer_receiver.try_recv().is_err());
                 self.syncing = syncing;
@@ -582,8 +564,8 @@ mod tests {
                 assert_eq!(targets, 10);
             });
 
-            let (syncing, handoff) = process.await.expect("full acknowledgement window failed");
-            assert!(handoff.is_none());
+            let (syncing, outcome) = process.await.expect("full acknowledgement window failed");
+            assert!(outcome.is_continue());
             for waiter in waiters {
                 assert!(waiter.await.is_ok());
             }
@@ -1086,8 +1068,8 @@ mod tests {
                     panic!("marshal must report the original suffix");
                 };
                 assert_eq!(reported.height(), block.height());
-                let (syncing, handoff) = harness.syncing.finalized(reported, acknowledgement).await;
-                assert!(handoff.is_none());
+                let (syncing, outcome) = harness.syncing.finalized(reported, acknowledgement).await;
+                assert!(outcome.is_continue());
                 harness.syncing = syncing;
             }
 
@@ -1107,26 +1089,17 @@ mod tests {
                 panic!("floor installation must report its anchor again");
             };
             assert_eq!(block.height(), Height::new(2));
-            let (syncing, handoff) = harness.syncing.finalized(block, acknowledgement).await;
-            assert!(handoff.is_none());
+            let (syncing, outcome) = harness.syncing.finalized(block, acknowledgement).await;
+            assert!(outcome.is_continue());
             harness.syncing = syncing;
             assert!(coordinator.try_recv().is_err());
 
             // The redelivered block 3 is the fourth retained receipt. It fills the window, and the
             // coordinator answers the retarget with the completed artifact.
-            let Some(Message::Finalized {
-                block,
-                acknowledgement,
-                ..
-            }) = reports.recv().await
-            else {
-                panic!("floor installation must report the suffix again");
-            };
-            assert_eq!(block.height(), Height::new(3));
             harness.syncing.mailbox = reports;
-            let process = context
+            let actor = context
                 .child("full_window")
-                .spawn(move |_| harness.syncing.finalized(block, acknowledgement));
+                .spawn(move |_| harness.syncing.run());
             let Some(syncer::mailbox::Message::Retarget { update, response }) =
                 coordinator.recv().await
             else {
@@ -1135,14 +1108,9 @@ mod tests {
             assert!(completion.send(artifact).is_ok());
             assert!(response.send(syncer::UpdateOutcome::SyncCompleted).is_ok());
             drop(update);
-            let (syncing, handoff) = process.await.unwrap();
-            let (artifact, handoffs) = handoff.expect("completed artifact must hand off reports");
 
             // The handoff applies blocks 2 and 3 once and holds all four receipts behind one
             // flush.
-            let transition = context
-                .child("transition")
-                .spawn(move |_| syncing.transition(artifact, handoffs));
             let release = control.next_flush().await;
             assert_eq!(control.applied.load(Ordering::Relaxed), 2);
             assert!(control.flushes.lock().is_empty());
@@ -1154,7 +1122,7 @@ mod tests {
                 // A failed flush stops the handoff. After restart, marshal is still at block 1
                 // and state sync is still in progress.
                 drop(release);
-                transition.await.expect("failed durability stops handoff");
+                actor.await.expect("failed durability stops handoff");
                 marshal.abort().await;
                 let restarted = fixtures::marshal_fixture_with_reporter(
                     context.child("restart"),
@@ -1190,8 +1158,8 @@ mod tests {
             );
             assert_eq!(control.applied.load(Ordering::Relaxed), 2);
             assert!(control.flushes.lock().is_empty());
-            transition.abort();
-            let _ = transition.await;
+            actor.abort();
+            let _ = actor.await;
             marshal.abort().await;
         });
     }
@@ -1239,9 +1207,12 @@ mod tests {
             );
             drop(update);
 
-            let (_syncing, handoff) = process.await.expect("target update failed");
-            let (artifact, mut handoffs) =
-                handoff.expect("returned artifact must hand off the block");
+            let (syncing, ControlFlow::Break(Some(artifact))) =
+                process.await.expect("target update failed")
+            else {
+                panic!("returned artifact must hand off the block");
+            };
+            let mut handoffs = classify(artifact.anchor, syncing.pending_finalizations);
             assert_eq!(artifact.anchor, anchor(7, 9));
             assert_eq!(handoffs.len(), 1);
             let Some(FinalizedHandoff::Apply(block, acknowledgement)) = handoffs.pop_front() else {
@@ -1619,8 +1590,8 @@ mod tests {
                 stopper.stop(0, None).await.expect("runtime should stop");
             });
 
-            let (syncing, handoff) = process.await.expect("retarget task should stop cleanly");
-            assert!(handoff.is_none());
+            let (syncing, outcome) = process.await.expect("retarget task should stop cleanly");
+            assert!(matches!(outcome, ControlFlow::Break(None)));
             assert_eq!(
                 syncing.plan.floor(),
                 Some(&initial),
