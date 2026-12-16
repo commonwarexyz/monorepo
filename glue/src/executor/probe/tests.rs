@@ -6,9 +6,12 @@ use super::{
     mailbox::Message,
     wire,
 };
-use crate::executor::{
-    Checkpoints, Mailbox as ChainMailbox,
-    mailbox::{JoinProgress, Message as ChainMessage},
+use crate::{
+    checkpoint::tests::committee,
+    executor::{
+        Checkpoints, Mailbox as ChainMailbox,
+        mailbox::{JoinProgress, Message as ChainMessage},
+    },
 };
 use bytes::{BufMut, Bytes};
 use commonware_actor::mailbox as actor_mailbox;
@@ -43,7 +46,9 @@ use commonware_runtime::{
 use commonware_utils::{
     NZDuration, NZU64, NZUsize,
     channel::{fallible::OneshotExt as _, oneshot},
-    non_empty, probability,
+    non_empty,
+    ordered::Set,
+    probability,
     sync::Mutex,
 };
 use std::{
@@ -169,7 +174,6 @@ type TestMailbox = Mailbox<TestScheme, Executed, Floor>;
 /// Serves whatever checkpoint the test sets, if any.
 #[derive(Clone, Default)]
 pub(super) struct Fixed {
-    first: Arc<Mutex<u64>>,
     checkpoint: Arc<Mutex<Option<TestCheckpoint>>>,
     retained: Arc<Mutex<Option<Floor>>>,
 }
@@ -190,7 +194,7 @@ impl Source for Fixed {
     }
 
     fn first(&self) -> Height {
-        Height::new(*self.first.lock())
+        Height::zero()
     }
 
     fn interval(&self) -> NonZeroU64 {
@@ -248,6 +252,23 @@ impl Validators {
             schemes,
             ..
         } = ed25519::fixture(context, NAMESPACE, n);
+        Self::start_network(
+            context,
+            participants,
+            schemes,
+            max_response_size,
+            first_source,
+        )
+        .await
+    }
+
+    async fn start_network(
+        context: &mut deterministic::Context,
+        participants: Vec<PublicKey>,
+        schemes: Vec<TestScheme>,
+        max_response_size: NonZeroUsize,
+        first_source: Option<Local<TestScheme, Executed, Marshal>>,
+    ) -> Self {
         let outsider = PrivateKey::from_seed(u64::MAX).public_key();
         let peers: Vec<_> = participants
             .iter()
@@ -442,14 +463,50 @@ fn a_sample_waits_for_enough_validators_in_the_expected_epoch() {
 #[test]
 fn a_sample_excludes_positions_before_the_successor_segment() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
-        let validators = Validators::start(&mut context, 4).await;
-        *validators.sources[0].first.lock() = 2;
-        validators.sources[1].set(validators.checkpoint(1, 10, Some(2)));
-        validators.sources[2].set(validators.checkpoint(2, 20, None));
+        let (next, selected) = committee::Fixture::with_payment().open(|_| true).unwrap();
+        let opening = selected.checkpoint();
+        let epoch = opening.epoch();
+        let (sender, _requests) = actor_mailbox::new(context.child("chain"), NZUsize!(1));
+        let chain = ChainMailbox::new(sender, NZUsize!(1), epoch);
+        let source = Local {
+            checkpoints: Checkpoints::successor(chain, NZU64!(INTERVAL), opening).unwrap(),
+            marshal: Marshal::default(),
+        };
+        assert_eq!(source.first(), Height::new(2));
+        let names = Set::try_from(next.identities.clone()).unwrap();
+        let schemes = next
+            .network_keys
+            .into_iter()
+            .map(|key| TestScheme::signer(NAMESPACE, names.clone().into(), key).unwrap())
+            .collect();
+        let validators = Validators::start_network(
+            &mut context,
+            next.identities,
+            schemes,
+            NZUsize!(1024 * 1024),
+            Some(source),
+        )
+        .await;
+
+        // The successor signed both blocks, but block 3 belongs to the predecessor.
+        let early = validators.checkpoint_in_epoch(epoch, 1, 10, Some(2));
+        assert!(
+            early
+                .certificate
+                .verify(&mut context, &validators.schemes[0], &Sequential)
+        );
+        validators.sources[1].set(early);
+        validators.sources[2].set(validators.checkpoint_in_epoch(epoch, 2, 20, None));
         let sample = validators.sampler.sample();
         let last = async {
-            context.sleep(Duration::from_millis(250)).await;
-            validators.sources[3].set(validators.checkpoint(3, 30, None));
+            while validators.metric(&context, "replies_ignored")
+                + validators.metric(&context, "replies_recorded")
+                < 2
+            {
+                context.sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(validators.metric(&context, "replies_recorded"), 1);
+            validators.sources[3].set(validators.checkpoint_in_epoch(epoch, 3, 30, None));
         };
         let (sampled, ()) = futures::join!(sample, last);
         let sampled = sampled.unwrap();
