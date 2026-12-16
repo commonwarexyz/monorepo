@@ -363,6 +363,20 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
         Ok(Lazy::from(signature))
     }
 
+    #[commonware_macros::stability(ALPHA)]
+    fn resolve_term(
+        &self,
+        signer: Participant,
+        subject: &impl Subject<Namespace = N>,
+    ) -> Option<(V::Public, &[u8], Bytes)> {
+        let public = *self.participants.value(signer.into())?;
+        Some((
+            public,
+            subject.namespace(&self.namespace),
+            subject.message(),
+        ))
+    }
+
     /// Verifies attestations and aggregates over any subjects with one randomly weighted batch,
     /// returning one verdict per item.
     ///
@@ -400,16 +414,12 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
                     let Some(signature) = attestation.signature.get() else {
                         return Prepared::Settled(false);
                     };
-                    let Some(&public) = self.participants.value(attestation.signer.into()) else {
+                    let Some(term) = self.resolve_term(attestation.signer, subject) else {
                         return Prepared::Settled(false);
                     };
                     Prepared::Claim {
                         signature: *signature,
-                        terms: vec![(
-                            public,
-                            subject.namespace(&self.namespace),
-                            subject.message(),
-                        )],
+                        terms: vec![term],
                     }
                 }
                 Item::Aggregate { terms, aggregate } => {
@@ -428,14 +438,11 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
                     let mut remaining = Vec::with_capacity(terms.len());
                     for term in terms.iter() {
                         let Some(known) = term.known else {
-                            let Some(&public) = self.participants.value(term.signer.into()) else {
+                            let Some(resolved) = self.resolve_term(term.signer, &term.subject)
+                            else {
                                 return Prepared::Settled(false);
                             };
-                            remaining.push((
-                                public,
-                                term.subject.namespace(&self.namespace),
-                                term.subject.message(),
-                            ));
+                            remaining.push(resolved);
                             continue;
                         };
                         if known.signer != term.signer {
