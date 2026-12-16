@@ -7,7 +7,7 @@ use super::{
     job::{JobRef, StackJob},
     latch::{AsCoreLatch, CoreLatch, Latch, LatchRef, LockLatch, OnceLatch, SpinLatch},
     meter::Context,
-    sleep::{Sleep, THREADS_MAX},
+    sleep::{ROUNDS_UNTIL_SLEEPY, Sleep, THREADS_MAX},
     unwind,
 };
 use crossbeam_deque::{Steal, Stealer, Worker};
@@ -802,7 +802,7 @@ impl WorkerThread {
 
     /// Tries this worker's current-placement deque, then its other deque, then its broadcasts.
     #[inline]
-    pub(super) fn take_own_job(&self) -> Option<JobRef> {
+    pub(super) fn take_own_job(&self, skip_empty: bool) -> Option<JobRef> {
         let (own, other) = match self.tag.get() {
             Tag::Local => (&self.local, &self.wide),
             Tag::Wide => (&self.wide, &self.local),
@@ -811,6 +811,10 @@ impl WorkerThread {
 
         if popped_job.is_some() {
             return popped_job;
+        }
+
+        if skip_empty && self.stealer.is_empty() {
+            return None;
         }
 
         loop {
@@ -853,7 +857,7 @@ impl WorkerThread {
         'outer: while !latch.probe() {
             // Check for local work *before* we start marking ourself idle,
             // especially to avoid modifying shared sleep state.
-            if let Some(job) = self.take_own_job() {
+            if let Some(job) = self.take_own_job(true) {
                 // SAFETY: a job taken from a deque executes once, on a worker of its pool.
                 unsafe { self.execute(job) };
                 continue;
@@ -863,7 +867,8 @@ impl WorkerThread {
             while !latch.probe() {
                 #[cfg(test)]
                 at_wake_point(WakePoint::BeforeSearch);
-                if let Some(job) = self.find_work() {
+                let skip_empty = idle_state.rounds < ROUNDS_UNTIL_SLEEPY;
+                if let Some(job) = self.find_work(skip_empty) {
                     #[cfg(test)]
                     at_wake_point(WakePoint::Found);
                     self.registry.work_found(self.group, job.tag());
@@ -897,7 +902,7 @@ impl WorkerThread {
             self.wait_until(&registry.thread_infos[index].terminate);
 
             // Should not be any work left in our queue.
-            debug_assert!(self.take_own_job().is_none());
+            debug_assert!(self.take_own_job(true).is_none());
 
             // Let tests that wait for the workers to stop know we are done.
             Latch::set(&registry.thread_infos[index].stopped);
@@ -941,16 +946,16 @@ impl WorkerThread {
     ///
     /// Native future waits use the same search. Their completion also depends on the future's
     /// producer, and the producer can depend on work outside the job tree.
-    fn find_work(&self) -> Option<JobRef> {
-        self.take_own_job()
-            .or_else(|| self.steal_local())
-            .or_else(|| self.steal_wide())
+    fn find_work(&self, skip_empty: bool) -> Option<JobRef> {
+        self.take_own_job(skip_empty)
+            .or_else(|| self.steal_local(skip_empty))
+            .or_else(|| self.steal_wide(skip_empty))
             .or_else(|| self.registry.injector.pop(self.group))
     }
 
     pub(super) fn yield_now(&self) -> Yield {
         // The search runs in no context, and the job found runs in its own.
-        Context::suspend(|| self.find_work()).map_or(Yield::Idle, |job| {
+        Context::suspend(|| self.find_work(true)).map_or(Yield::Idle, |job| {
             // SAFETY: a job taken from a queue executes once, on a worker of its pool.
             unsafe { self.execute(job) };
             Yield::Executed
@@ -971,12 +976,12 @@ impl WorkerThread {
     ///
     /// This should only be done as a last resort, when there is no
     /// Local work to do.
-    fn steal_local(&self) -> Option<JobRef> {
+    fn steal_local(&self, skip_empty: bool) -> Option<JobRef> {
         // we only steal when we don't have any work to do locally
         debug_assert!(self.deques_are_empty());
 
         // otherwise, try to steal
-        let thread_infos = &self.registry.thread_infos.as_slice();
+        let thread_infos = self.registry.thread_infos.as_slice();
         let group = self.registry.group_range(self.group);
         let width = group.len();
         if width <= 1 {
@@ -985,24 +990,28 @@ impl WorkerThread {
 
         loop {
             let mut retry = false;
-            let start = self.rng.next_usize(width);
-            let job = (start..width)
-                .chain(0..start)
-                .map(|offset| group.start + offset)
-                .filter(move |&i| i != self.index)
-                .find_map(|victim_index| {
-                    let victim = &thread_infos[victim_index];
-                    match victim.local.steal() {
-                        Steal::Success(job) => Some(job),
-                        Steal::Empty => None,
-                        Steal::Retry => {
-                            retry = true;
-                            None
-                        }
-                    }
-                });
-            if job.is_some() || !retry {
-                return job;
+            let mut offset = self.rng.next_usize(width);
+            for _ in 0..width {
+                let victim_index = group.start + offset;
+                offset += 1;
+                if offset == width {
+                    offset = 0;
+                }
+                if victim_index == self.index {
+                    continue;
+                }
+                let victim = &thread_infos[victim_index];
+                if skip_empty && victim.local.is_empty() {
+                    continue;
+                }
+                match victim.local.steal() {
+                    Steal::Success(job) => return Some(job),
+                    Steal::Empty => {}
+                    Steal::Retry => retry = true,
+                }
+            }
+            if !retry {
+                return None;
             }
         }
     }
@@ -1012,12 +1021,12 @@ impl WorkerThread {
     ///
     /// This should only be done as a last resort, when there is no
     /// local work to do.
-    fn steal_wide(&self) -> Option<JobRef> {
+    fn steal_wide(&self, skip_empty: bool) -> Option<JobRef> {
         // we only steal when we don't have any work to do locally
         debug_assert!(self.deques_are_empty());
 
         // otherwise, try to steal
-        let thread_infos = &self.registry.thread_infos.as_slice();
+        let thread_infos = self.registry.thread_infos.as_slice();
         let num_threads = thread_infos.len();
         if num_threads <= 1 {
             return None;
@@ -1027,30 +1036,50 @@ impl WorkerThread {
 
         loop {
             let mut retry = false;
-            let mate = self.rng.next_usize(width);
-            let mates = (mate..width)
-                .chain(0..mate)
-                .map(|offset| group.start + offset);
-            let start = self.rng.next_usize(num_threads);
-            let others = (start..num_threads)
-                .chain(0..start)
-                .filter(|i| !group.contains(i));
-            let job = mates
-                .chain(others)
-                .filter(move |&i| i != self.index)
-                .find_map(|victim_index| {
-                    let victim = &thread_infos[victim_index];
-                    match victim.wide.steal() {
-                        Steal::Success(job) => Some(job),
-                        Steal::Empty => None,
-                        Steal::Retry => {
-                            retry = true;
-                            None
-                        }
+            let mut offset = self.rng.next_usize(width);
+            for _ in 0..width {
+                let victim_index = group.start + offset;
+                offset += 1;
+                if offset == width {
+                    offset = 0;
+                }
+                if victim_index == self.index {
+                    continue;
+                }
+                let victim = &thread_infos[victim_index];
+                if skip_empty && victim.wide.is_empty() {
+                    continue;
+                }
+                match victim.wide.steal() {
+                    Steal::Success(job) => return Some(job),
+                    Steal::Empty => {}
+                    Steal::Retry => retry = true,
+                }
+            }
+            if width < num_threads {
+                let mut victim_index = self.rng.next_usize(num_threads);
+                for _ in 0..num_threads {
+                    let i = victim_index;
+                    victim_index += 1;
+                    if victim_index == num_threads {
+                        victim_index = 0;
                     }
-                });
-            if job.is_some() || !retry {
-                return job;
+                    if group.contains(&i) {
+                        continue;
+                    }
+                    let victim = &thread_infos[i];
+                    if skip_empty && victim.wide.is_empty() {
+                        continue;
+                    }
+                    match victim.wide.steal() {
+                        Steal::Success(job) => return Some(job),
+                        Steal::Empty => {}
+                        Steal::Retry => retry = true,
+                    }
+                }
+            }
+            if !retry {
+                return None;
             }
         }
     }
