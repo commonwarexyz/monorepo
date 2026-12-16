@@ -71,7 +71,10 @@
 //!
 //! The executor checks a certificate against the block it executed or installed through state
 //! sync. It syncs the block and proof before [`Checkpoints`] publishes the new checkpoint.
-//! The executor prunes only below both the applied block and the newest matched checkpoint.
+//! The executor prunes only below both the applied block and the newest durable matched
+//! checkpoint. Until it has such a checkpoint, it retains all executed blocks and skips
+//! requests to prune marshal inputs. If you disable signing and have no other source of
+//! proofs, plan to retain both histories.
 //! For a checkpoint under collection, it halts if a certificate conflicts with local execution
 //! or more than `f` distinct signers disagree with the executed digest. Run one driver per
 //! executor and share its [`Checkpoints`] with the probe.

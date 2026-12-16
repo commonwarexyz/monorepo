@@ -1365,7 +1365,7 @@ fn checkpoint_driver_votes_above_a_proofless_sync_base() {
         assert!(mailbox.sync_to(base.clone()).await);
         let checkpoints = TestCheckpoints::new(mailbox, NZU64!(4));
 
-        // The one-slot window starts at checkpoint 0 (block 3), below the base at block 9.
+        // The schedule starts at block 3. The retained chain starts at block 9.
         let first = checkpoints.first();
         assert_eq!(checkpoints.height(first), Some(Height::new(3)));
         assert_eq!(checkpoints.subscribe(first, |_| false).await.unwrap(), None);
