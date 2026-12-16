@@ -1275,6 +1275,124 @@ mod tests {
         harness::block_waits_for_durable_finalization_above_it::<H>();
     }
 
+    #[test_traced("WARN")]
+    fn test_standard_retires_only_filled_block_repairs() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|mut context| async move {
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let [
+                (one, first),
+                (two, second),
+                (three, _),
+                (four, fourth),
+                (five, fifth),
+                (six, _),
+                (seven, seventh),
+            ] = harness::finalized_chain::<StandardHarness, 7>(&schemes);
+            let buffer = RecordingBuffer::default();
+            let (mut mailbox, _, resolver, _handle) = start_standard_actor(
+                context.child("validator"),
+                "filled-block-repairs",
+                ConstantProvider::new(schemes[0].clone()),
+                Application::<B>::manual_ack(),
+                Some(buffer.clone()),
+                Start::Anchor(StandardHarness::genesis_block(NUM_VALIDATORS as u16)),
+            )
+            .await;
+            let active = |request: handler::Request<D>| {
+                resolver.active_fetches().contains(&request.into_inner())
+            };
+            let repair_one = handler::Request::finalized_by_height(one.digest(), one.height());
+            let repair_three =
+                handler::Request::finalized_by_height(three.digest(), three.height());
+            let repair_five = handler::Request::finalized_by_height(five.digest(), five.height());
+
+            // The report requests five by round before the walk adds its height annotation.
+            let by_round = handler::Request::finalized_by_round(five.digest(), fifth.round());
+            StandardHarness::report_finalization(&mut mailbox, fifth).await;
+            assert!(mailbox.get_block(five.height()).await.is_none());
+            assert!(active(by_round));
+
+            // A resolver delivery completes its own request without a retain.
+            let retains = resolver.retain_count();
+            buffer.insert(seven.inner().clone());
+            resolver.respond_to_next_fetch(six.inner().encode());
+            StandardHarness::report_finalization(&mut mailbox, seventh).await;
+            assert!(mailbox.get_block(seven.height()).await.is_some());
+            assert!(resolver.wait_for_delivery_response().await);
+            assert!(mailbox.get_block(six.height()).await.is_some());
+            assert_eq!(resolver.retain_count(), retains);
+            assert!(active(repair_five));
+
+            // Each report moves the walk to a lower gap.
+            buffer.insert(four.inner().clone());
+            StandardHarness::report_finalization(&mut mailbox, fourth).await;
+            assert!(mailbox.get_block(four.height()).await.is_some());
+            assert!(active(repair_three));
+            buffer.insert(two.inner().clone());
+            StandardHarness::report_finalization(&mut mailbox, second).await;
+            assert!(mailbox.get_block(two.height()).await.is_some());
+            assert!(active(repair_one));
+
+            // An invalid reply leaves three open while the walk waits for one.
+            let rejected = resolver.deliver(repair_three.into_inner(), Bytes::from_static(b"bad"));
+            assert_eq!(rejected.await.unwrap(), Outcome::Invalid);
+
+            // The buffer does not notify these callers when a block arrives.
+            let waiter = mailbox.subscribe_by_commitment(three.digest(), CommitmentFallback::Wait);
+            let other = mailbox.subscribe_by_commitment(
+                one.digest(),
+                CommitmentFallback::FetchByCommitment {
+                    height: one.height(),
+                    round: None,
+                },
+            );
+            assert!(mailbox.get_block(three.height()).await.is_none());
+            let independent = handler::Request::untrusted(one.digest(), one.height(), None);
+            assert!(active(independent));
+            assert!(active(repair_three));
+            assert!(active(repair_five));
+
+            // The report fills the lower gap and the walk finds block three.
+            // Marshal retires both repairs in one batch before the first acknowledgement.
+            let retains = resolver.retain_count();
+            buffer.insert(one.inner().clone());
+            buffer.insert(three.inner().clone());
+            StandardHarness::report_finalization(&mut mailbox, first).await;
+            assert!(mailbox.get_block(three.height()).await.is_some());
+            assert_eq!(
+                mailbox.get_processed().await,
+                Some(Processed::Block(Height::zero()))
+            );
+            assert_eq!(waiter.await.unwrap(), three);
+            assert_eq!(other.await.unwrap(), one);
+            assert_eq!(resolver.retain_count(), retains + 1);
+            assert!(!active(repair_one));
+            assert!(!active(repair_three));
+            assert!(active(independent));
+            assert!(active(handler::Request::finalized(three.height())));
+
+            // The walk revisits five without issuing a second request.
+            assert!(active(repair_five));
+            let fetch = repair_five.into_inner();
+            assert_eq!(
+                resolver.fetches().iter().filter(|f| **f == fetch).count(),
+                1
+            );
+
+            // The reply includes only the earlier round request.
+            // Storing five cancels the height repair.
+            let delivered = resolver.deliver(by_round.into_inner(), five.inner().encode());
+            assert_eq!(
+                delivered.await.unwrap(),
+                Outcome::Resolved(Resolution::Complete)
+            );
+            assert!(mailbox.get_block(five.height()).await.is_some());
+            assert!(!active(repair_five));
+        });
+    }
+
     /// Walkback repair can store the ancestors of a finalized block without their finalizations. A
     /// finalization reported later for one of those processed ancestors is kept, and reporting it
     /// again does not sync the finalized archives.
@@ -6913,10 +7031,9 @@ mod tests {
     /// Recorded `fetch` call on the [`RecordingResolver`].
     type FetchRecord = Fetch<handler::Key<D>, handler::Annotation>;
 
-    /// A resolver that records each fetch invocation; other methods are no-ops.
-    ///
-    /// `_keepalive` optionally retains a resolver-message sender so the
-    /// actor's corresponding receiver stays alive when nothing else owns it.
+    /// Records fetches and can deliver replies. Only `retain` removes entries from
+    /// `active_fetches`. The mock does not apply delivery verdicts. When present, the
+    /// sender keeps the actor's receiver open.
     #[derive(Clone, Default)]
     struct RecordingResolver {
         fetches: Arc<Mutex<Vec<FetchRecord>>>,
@@ -6951,19 +7068,24 @@ mod tests {
             let Some(value) = self.auto_delivery.lock().take() else {
                 return;
             };
-            let Some(sender) = &self.sender else {
-                return;
-            };
+            let response = self.deliver(fetch, value);
+            self.delivery_responses.lock().push(response);
+        }
+
+        fn deliver(&self, fetch: FetchRecord, value: Bytes) -> oneshot::Receiver<Outcome> {
             let (response, response_rx) = oneshot::channel();
-            self.delivery_responses.lock().push(response_rx);
-            let _ = sender.enqueue(handler::Message::Deliver {
-                delivery: Delivery {
-                    key: fetch.key,
-                    subscribers: NonEmptyVec::new((fetch.subscriber, tracing::Span::none())),
-                },
-                value,
-                response,
-            });
+            assert!(
+                self.enqueue(handler::Message::Deliver {
+                    delivery: Delivery {
+                        key: fetch.key,
+                        subscribers: NonEmptyVec::new((fetch.subscriber, fetch.span)),
+                    },
+                    value,
+                    response,
+                })
+                .accepted()
+            );
+            response_rx
         }
 
         fn respond_to_next_fetch(&self, value: Bytes) {
@@ -8232,12 +8354,12 @@ mod tests {
                 context.child("storage"),
                 partition_prefix,
                 &[],
-                &[(Height::new(6), next_finalization)],
+                &[(Height::new(6), next_finalization.clone())],
             )
             .await;
 
             let (application, _started_rx) = HoldingBlockReporter::new();
-            let (mailbox, _buffer, resolver, _actor_handle) = start_standard_actor(
+            let (mailbox, buffer, resolver, _actor_handle) = start_standard_actor(
                 context.child("validator"),
                 partition_prefix,
                 ConstantProvider::new(schemes[0].clone()),
@@ -8264,21 +8386,27 @@ mod tests {
             .await;
 
             assert!(mailbox.verified(floor_round, ready(floor_block)).await);
+            let repair =
+                handler::Request::finalized_by_height(next_block.digest(), next_block.height())
+                    .into_inner();
             wait_until(
                 &context,
                 Duration::from_secs(5),
                 "gap repair after local floor anchor",
-                || {
-                    resolver.fetches().iter().any(|fetch| {
-                        matches!(
-                            fetch.key,
-                            handler::Key::Block(commitment)
-                                if commitment == next_block.digest()
-                        )
-                    })
-                },
+                || resolver.active_fetches().contains(&repair),
             )
             .await;
+
+            // Installing block six only advances the processed height to five.
+            // Storing the anchor must cancel its repair before the application acknowledges it.
+            buffer.unwrap().insert(next_block);
+            mailbox.set_floor(next_finalization);
+            assert!(mailbox.get_block(Height::new(6)).await.is_some());
+            assert_eq!(
+                mailbox.get_processed().await,
+                Some(Processed::Block(Height::new(5)))
+            );
+            assert!(!resolver.active_fetches().contains(&repair));
         });
     }
 
@@ -10742,32 +10870,8 @@ mod tests {
                 reschedule().await;
             }
 
-            // The anchor is now provably at or below the processed height. If
-            // marshal still wants it, serve it. Either way the superseded
-            // floor must release application dispatch.
-            if let Some(fetch) = resolver
-                .active_fetches()
-                .into_iter()
-                .find(is_anchor_fetch)
-            {
-                let (response, response_rx) = oneshot::channel();
-                assert!(
-                    resolver
-                        .enqueue(handler::Message::Deliver {
-                            delivery: Delivery {
-                                key: fetch.key,
-                                subscribers: NonEmptyVec::new((
-                                    fetch.subscriber,
-                                    tracing::Span::none()
-                                )),
-                            },
-                            value: anchor.encode(),
-                            response,
-                        })
-                        .accepted()
-                );
-                assert_eq!(response_rx.await.expect("delivery response missing"), Outcome::Resolved(Resolution::Complete));
-            }
+            // The round floor cancels the anchor fetch. Dispatch must resume without a reply.
+            assert!(!resolver.active_fetches().iter().any(is_anchor_fetch));
             select! {
                 height = application.acknowledged() => {
                     assert_eq!(height, Height::new(4));
