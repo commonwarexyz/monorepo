@@ -147,8 +147,7 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
         }
 
         // The cursor owns the partition until it releases this slot.
-        let (keys, _) = partition.heads_mut().leaf_mut(&key);
-        let slot = keys.binary_search(&key).ok()?;
+        let (slot, _) = partition.heads().get_with_slot(&key)?;
         Some(Cursor::new(partition, &mut self.state, key, slot))
     }
 }
@@ -326,7 +325,7 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
         //
         // Fill the first slots before the visit loop starts refilling them.
         let search = |&(partition, translated, _): &(usize, T::Key, usize)| {
-            let values = self.partitions[partition].get(translated);
+            let values = self.partitions[partition].get_prefetched(translated);
             if let Some((first, _)) = values {
                 prefetch::prefetch(first);
             }
@@ -534,7 +533,7 @@ mod tests {
     use super::*;
     use crate::{
         index::tests::{WideOneCap, new_partitioned_ordered_split as new_split_index},
-        translator::{OneCap, TwoCap},
+        translator::{EightCap, FourCap, OneCap, TwoCap},
     };
     use commonware_formatting::hex;
     use commonware_macros::test_traced;
@@ -977,10 +976,17 @@ mod tests {
 
     #[test_traced]
     fn test_soa_get_many_matches_get() {
-        deterministic::Runner::default().start(|context| async move {
+        // Compare the batched search with both scalar and SIMD point lookups.
+        check_get_many_matches_get(TwoCap);
+        check_get_many_matches_get(FourCap);
+        check_get_many_matches_get(EightCap);
+    }
+
+    fn check_get_many_matches_get(translator: impl Translator) {
+        deterministic::Runner::default().start(move |context| async move {
             // Fill one partition with a split tree, one with a single leaf, and leave
             // the rest empty. Every eighth key has a second value.
-            let mut index = Index::<_, u64, 1>::new(context, TwoCap);
+            let mut index = Index::<_, u64, 1>::new(context, translator);
             for (p, n) in [(0, 600u16), (1, 32)] {
                 for i in 0..n {
                     let [hi, lo] = i.to_be_bytes();

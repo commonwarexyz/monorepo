@@ -113,7 +113,17 @@ impl<K: Ord + Copy, V> Partition<K, V> {
         Some(1 + self.prune_tail(key))
     }
 
-    pub(super) fn get(&self, key: K) -> Option<Values<'_, V>> {
+    pub(super) fn get(&self, key: K) -> Option<Values<'_, V>>
+    where
+        K: 'static,
+    {
+        let (_, head) = self.heads().get_with_slot(&key)?;
+        Some((head, self.tail(key)))
+    }
+
+    /// Batch lookups prefetch the leaf. Binary search avoids the early exit
+    /// branch at each key in a short scan.
+    pub(super) fn get_prefetched(&self, key: K) -> Option<Values<'_, V>> {
         Some((self.heads().get(&key)?, self.tail(key)))
     }
 
