@@ -4,7 +4,7 @@ use super::{
     Mailbox, Stopped,
     mailbox::{Certified, JoinProgress, Subscriber},
 };
-use crate::checkpoint::Pin;
+use crate::checkpoint::{Pin, block_height};
 use bytes::Bytes;
 use commonware_actor::Feedback;
 use commonware_codec::{Codec, Decode as _, Encode as _};
@@ -55,16 +55,6 @@ impl<S: Scheme, B: Block> Latest<S, B> {
             driver.send_lossy(height);
         }
     }
-}
-
-/// Returns the height of the block checkpoint `checkpoint` certifies when checkpoints are taken
-/// every `interval` blocks, or `None` if it exceeds the height space.
-pub(super) fn height(checkpoint: Height, interval: NonZeroU64) -> Option<Height> {
-    checkpoint
-        .get()
-        .checked_add(1)?
-        .checked_mul(interval.get())
-        .map(|end| Height::new(end - 1))
 }
 
 /// Shares the executor's newest durable checkpoint with the driver and probe.
@@ -135,7 +125,7 @@ impl<S: Scheme, B: Block> Checkpoints<S, B> {
         if checkpoint < self.first {
             return None;
         }
-        height(checkpoint, self.interval)
+        block_height(checkpoint, self.interval)
     }
 
     /// Returns the newest certified checkpoint, if any.
@@ -185,7 +175,7 @@ impl<S: Scheme, B: Block> Checkpoints<S, B> {
             assert!(
                 certificate.item.epoch == epoch
                     && certificate.item.height >= first
-                    && height(certificate.item.height, interval) == Some(block.height())
+                    && block_height(certificate.item.height, interval) == Some(block.height())
                     && certificate.item.digest == block.digest()
                     && certificate.verify(&mut rng, &scheme, &strategy),
                 "stored checkpoint does not certify the retained block"

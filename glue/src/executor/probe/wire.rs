@@ -15,6 +15,8 @@ use std::sync::Arc;
 const REQUEST_AT: u8 = 2;
 /// An ordinary cached reply must not consume a pending floor request.
 pub(super) const RESPONSE_AT: u8 = 3;
+const REQUEST_FLOOR: u8 = 4;
+pub(super) const FLOOR: u8 = 5;
 
 /// A checkpoint as it travels between peers. Its block is unbound until the receiver computes
 /// the block's digest and checks it against the certificate.
@@ -53,6 +55,10 @@ where
     Request,
     /// Asks for the newest checkpoint with a floor at or below this input index.
     RequestAt(OutputIndex),
+    /// Asks for a floor without a checkpoint.
+    RequestFloor(OutputIndex),
+    /// A floor for marshal to authenticate.
+    Floor(F),
     /// The sender's newest checkpoint.
     Response(Response<S, B, F>),
     /// A checkpoint with the result of a bounded floor lookup.
@@ -71,6 +77,14 @@ where
             Self::RequestAt(index) => {
                 REQUEST_AT.write(writer);
                 index.write(writer);
+            }
+            Self::RequestFloor(index) => {
+                REQUEST_FLOOR.write(writer);
+                index.write(writer);
+            }
+            Self::Floor(floor) => {
+                FLOOR.write(writer);
+                floor.write(writer);
             }
             Self::Response(checkpoint) | Self::ResponseAt(checkpoint) => {
                 if matches!(self, Self::ResponseAt(_)) {
@@ -96,7 +110,8 @@ where
         Tag::SIZE
             + match self {
                 Self::Request => 0,
-                Self::RequestAt(_) => OutputIndex::SIZE,
+                Self::RequestAt(_) | Self::RequestFloor(_) => OutputIndex::SIZE,
+                Self::Floor(floor) => floor.encode_size(),
                 Self::Response(checkpoint) | Self::ResponseAt(checkpoint) => {
                     checkpoint.certificate.encode_size()
                         + checkpoint.block.encode_size()
@@ -123,6 +138,14 @@ where
             Some(&REQUEST_AT) => {
                 u8::read(reader)?;
                 return Ok(Self::RequestAt(OutputIndex::read(reader)?));
+            }
+            Some(&REQUEST_FLOOR) => {
+                u8::read(reader)?;
+                return Ok(Self::RequestFloor(OutputIndex::read(reader)?));
+            }
+            Some(&FLOOR) => {
+                u8::read(reader)?;
+                return Ok(Self::Floor(F::read_cfg(reader, floor)?));
             }
             Some(&RESPONSE_AT) => {
                 u8::read(reader)?;
@@ -167,10 +190,12 @@ where
     Certificate<S, B::Digest>: for<'a> arbitrary::Arbitrary<'a>,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let variant = u.int_in_range(0..=3u8)?;
+        let variant = u.int_in_range(0..=5u8)?;
         match variant {
             0 => return Ok(Self::Request),
             1 => return Ok(Self::RequestAt(u.arbitrary()?)),
+            4 => return Ok(Self::RequestFloor(u.arbitrary()?)),
+            5 => return Ok(Self::Floor(u.arbitrary()?)),
             _ => {}
         }
         let response = Response {

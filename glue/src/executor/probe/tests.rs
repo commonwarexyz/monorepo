@@ -217,6 +217,10 @@ impl Source for Fixed {
             .map(|checkpoint| checkpoint.certificate.item.height)
     }
 
+    async fn floor_at(&self, at_most: OutputIndex) -> Option<Floor> {
+        (*self.retained.lock()).filter(|floor| floor.0 <= at_most.get())
+    }
+
     async fn newest(&self, at_most: Option<OutputIndex>) -> Option<TestCheckpoint> {
         if let Some(failed) = self.unavailable.lock().take() {
             failed.send_lossy(());
@@ -258,7 +262,7 @@ pub(super) struct Validators {
 
 impl Validators {
     pub(super) async fn start(context: &mut deterministic::Context, n: u32) -> Self {
-        Self::start_with(context, n, NZUsize!(1024 * 1024), None).await
+        Self::start_with(context, n, NZUsize!(1024 * 1024), None, QUOTA).await
     }
 
     async fn start_with(
@@ -266,6 +270,7 @@ impl Validators {
         n: u32,
         max_response_size: NonZeroUsize,
         first_source: Option<Local<TestScheme, Executed, Marshal>>,
+        quota: Quota,
     ) -> Self {
         let Fixture {
             participants,
@@ -278,6 +283,7 @@ impl Validators {
             schemes,
             max_response_size,
             first_source,
+            quota,
         )
         .await
     }
@@ -288,6 +294,7 @@ impl Validators {
         schemes: Vec<TestScheme>,
         max_response_size: NonZeroUsize,
         first_source: Option<Local<TestScheme, Executed, Marshal>>,
+        quota: Quota,
     ) -> Self {
         let outsider = PrivateKey::from_seed(u64::MAX).public_key();
         let peers: Vec<_> = participants
@@ -322,7 +329,7 @@ impl Validators {
         for (index, public_key) in participants.iter().enumerate() {
             let context = context.child("validator").with_attribute("index", index);
             let control = oracle.control(public_key.clone());
-            let network = control.register(CHANNEL, QUOTA).await.unwrap();
+            let network = control.register(CHANNEL, quota).await.unwrap();
             senders.push(network.0.clone());
             let (probe, mailbox) = Probe::new(Config {
                 context: context.child("probe"),
@@ -423,17 +430,26 @@ impl Validators {
 }
 
 #[test]
-fn bounded_requests_have_a_distinct_tag_and_require_the_full_index() {
+fn bounded_requests_and_floor_replies_require_the_full_payload() {
     type Message = wire::Message<TestScheme, Executed, Floor>;
     let cfg = (4, (), ());
     let bound = OutputIndex::new(u64::MAX);
-    let encoded = Message::RequestAt(bound).encode();
-    assert_eq!(encoded[0], 2);
-    assert!(
-        matches!(Message::decode_cfg(encoded.clone(), &cfg), Ok(Message::RequestAt(index)) if index == bound)
-    );
-    for end in 1..encoded.len() {
-        assert!(Message::decode_cfg(encoded.slice(..end), &cfg).is_err());
+    for (tag, message) in [
+        (2, Message::RequestAt(bound)),
+        (4, Message::RequestFloor(bound)),
+        (5, Message::Floor(Floor(95))),
+    ] {
+        let encoded = message.encode();
+        assert_eq!(encoded[0], tag);
+        match Message::decode_cfg(encoded.clone(), &cfg).unwrap() {
+            Message::RequestAt(index) if tag == 2 => assert_eq!(index, bound),
+            Message::RequestFloor(index) if tag == 4 => assert_eq!(index, bound),
+            Message::Floor(floor) if tag == 5 => assert_eq!(floor, Floor(95)),
+            _ => panic!("decoded the wrong message"),
+        }
+        for end in 1..encoded.len() {
+            assert!(Message::decode_cfg(encoded.slice(..end), &cfg).is_err());
+        }
     }
 }
 
@@ -505,6 +521,7 @@ fn a_sample_excludes_positions_before_the_successor_segment() {
             schemes,
             NZUsize!(1024 * 1024),
             Some(source),
+            QUOTA,
         )
         .await;
 
@@ -974,7 +991,8 @@ fn bounded_requests_bypass_the_ordinary_response_cache() {
             },
         };
         let validators =
-            Validators::start_with(&mut context, 4, NZUsize!(1024 * 1024), Some(source)).await;
+            Validators::start_with(&mut context, 4, NZUsize!(1024 * 1024), Some(source), QUOTA)
+                .await;
         let mut outsider = validators
             .oracle
             .control(validators.outsider.clone())
@@ -1011,7 +1029,7 @@ fn bounded_requests_bypass_the_ordinary_response_cache() {
 #[test]
 fn a_response_above_the_size_limit_is_not_served() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
-        let validators = Validators::start_with(&mut context, 4, NZUsize!(8), None).await;
+        let validators = Validators::start_with(&mut context, 4, NZUsize!(8), None, QUOTA).await;
         let mut outsider = validators
             .oracle
             .control(validators.outsider.clone())
@@ -1551,7 +1569,139 @@ fn join_requests_an_older_floor_when_all_peers_advertise_newer_checkpoints() {
 }
 
 #[test]
-fn join_finishes_at_the_first_applied_height_while_a_sample_is_outstanding() {
+fn join_repairs_from_one_peer_without_a_checkpoint_while_a_public_sample_waits() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+        // A sample retries every 100 ms. It could take every token before the joiner.
+        let quota = Quota::with_period(Duration::from_millis(100)).unwrap();
+        let validators =
+            Validators::start_with(&mut context, 4, NZUsize!(1024 * 1024), None, quota).await;
+        *validators.sources[1].retained.lock() = Some(Floor(95));
+        let mut sample = pin!(validators.sampler.sample());
+        assert!(futures::poll!(&mut sample).is_pending());
+
+        context.sleep(Duration::from_millis(10)).await;
+        let marshal = Marshal::default();
+        marshal.accepts.lock().insert(95, 95);
+        let chain = TestChain {
+            base: Some(OutputIndex::new(95)),
+            ..TestChain::default()
+        };
+        drive(
+            context.child("join"),
+            validators.sampler.clone(),
+            marshal.clone(),
+            chain.clone(),
+            NZDuration!(Duration::from_millis(200)),
+        )
+        .await;
+        assert_eq!(*marshal.installed.lock(), chain.base);
+        assert!(chain.offered.lock().is_empty());
+        assert!(futures::poll!(&mut sample).is_pending());
+
+        validators.sources[2].set(validators.checkpoint(1, 10, None));
+        validators.sources[3].set(validators.checkpoint(3, 30, None));
+        let sampled = sample.await.unwrap();
+        assert_eq!(sampled.certificate.item.height, Height::new(3));
+        assert!(sampled.floors.is_empty());
+    });
+}
+
+#[test]
+fn a_rejected_floor_does_not_displace_a_late_repair_reply() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+        let validators = Validators::start(&mut context, 4).await;
+        *validators.sources[1].retained.lock() = Some(Floor(6));
+        let marshal = Marshal::default();
+        marshal.accepts.lock().insert(7, 7);
+        let chain = TestChain {
+            base: Some(OutputIndex::new(7)),
+            ..TestChain::default()
+        };
+        let mut join = pin!(drive(
+            context.child("join"),
+            validators.sampler.clone(),
+            marshal.clone(),
+            chain,
+            NZDuration!(Duration::from_millis(200)),
+        ));
+        // The first floor fails authentication. The only usable reply arrives between retries.
+        select! {
+            _ = &mut join => panic!("an invalid floor cannot finish repair"),
+            _ = context.sleep(Duration::from_millis(60)) => {},
+        }
+        assert_eq!(*marshal.installs.lock(), vec![6]);
+        let mut slow = validators.senders[2].clone();
+        let peer = Recipients::One(validators.participants[0].clone());
+        let late = wire::Message::<TestScheme, Executed, Floor>::Floor(Floor(7));
+        slow.send(peer, late.encode(), false);
+        join.await;
+        assert_eq!(*marshal.installs.lock(), vec![6, 7]);
+    });
+}
+
+#[test]
+fn join_switches_from_a_stalled_sample_to_floor_repair_at_the_first_base() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let marshal = Marshal::default();
+        *marshal.installed.lock() = Some(OutputIndex::new(8));
+        marshal.accepts.lock().insert(95, 95);
+        let Join {
+            mut requests,
+            mut samples,
+            joined,
+        } = start_join(&context, marshal.clone());
+
+        let Some(ChainMessage::JoinProgress { response }) = requests.recv().await else {
+            panic!("join asks for progress");
+        };
+        response.send_lossy(JoinProgress::Syncing(OutputIndex::new(15)));
+        let Some(Message::Sample {
+            response: sample, ..
+        }) = samples.recv().await
+        else {
+            panic!("join samples checkpoints while syncing");
+        };
+        let Some(ChainMessage::JoinProgress { response }) = requests.recv().await else {
+            panic!("join checks progress while the sample stalls");
+        };
+        let base = OutputIndex::new(95);
+        response.send_lossy(JoinProgress::Based(base));
+
+        let progress = async {
+            while let Some(request) = requests.recv().await {
+                let ChainMessage::JoinProgress { response } = request else {
+                    panic!("a based chain needs no checkpoint");
+                };
+                response.send_lossy(JoinProgress::Based(OutputIndex::new(103)));
+            }
+        };
+        let repair = async {
+            let Some(Message::Floors {
+                at_most,
+                response: stalled,
+            }) = samples.recv().await
+            else {
+                panic!("join requests floors without a checkpoint");
+            };
+            assert!(sample.is_closed());
+            assert_eq!(at_most, base);
+
+            // Let the first request time out while the consumer advances.
+            let Some(Message::Floors { at_most, response }) = samples.recv().await else {
+                panic!("join retries the stalled floor request");
+            };
+            assert!(stalled.is_closed());
+            assert_eq!(at_most, base);
+            response.send_lossy(vec![Floor(95)]);
+        };
+        futures::join!(progress, repair);
+        joined.await.unwrap();
+        assert_eq!(*marshal.installed.lock(), Some(base));
+    });
+}
+
+#[test]
+fn join_finishes_at_the_first_applied_height_while_a_floor_request_is_outstanding() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
         let marshal = Marshal::default();
         *marshal.installed.lock() = Some(OutputIndex::new(8));
@@ -1567,15 +1717,15 @@ fn join_finishes_at_the_first_applied_height_while_a_sample_is_outstanding() {
         };
         response.send_lossy(JoinProgress::Based(OutputIndex::new(95)));
 
-        // No validator answers the bounded sample. Hold the reply so the sample stays open.
-        let Some(Message::Sample {
+        // Hold the reply so the floor request stays open.
+        let Some(Message::Floors {
             at_most,
             response: _unanswered,
         }) = samples.recv().await
         else {
-            panic!("join asks the probe for a sample");
+            panic!("join asks the probe for floors");
         };
-        assert_eq!(at_most, Some(OutputIndex::new(95)));
+        assert_eq!(at_most, OutputIndex::new(95));
 
         // The consumer moves ahead while marshal reaches the first applied height.
         *marshal.installed.lock() = Some(OutputIndex::new(95));
