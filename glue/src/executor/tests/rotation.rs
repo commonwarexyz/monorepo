@@ -340,10 +340,7 @@ impl<A> Run<A> {
     async fn replay(&mut self, context: &deterministic::Context, applied: u64, through: u64) {
         let adder = &self.parts.adder;
         until(context, || *adder.resumed.lock() == vec![applied]).await;
-        assert_eq!(
-            *adder.synced.lock(),
-            if applied == 1 { vec![1] } else { vec![] }
-        );
+        assert!(adder.synced.lock().is_empty());
         let consumer = &self.parts.consumer;
         // Resend the full retained prefix. Only unapplied inputs reach the consumer.
         for index in 2..=through {
@@ -471,12 +468,40 @@ fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
             handoff.pending(),
             Some(Boundary::Payment { index: THROUGH, .. })
         ));
+        // The selected opening and retained base are valid only for the next executor.
+        let parts = Parts {
+            checkpoint: true,
+            ..Parts::default()
+        };
+        let (executor, _inbox, chain) = parts.init_in::<Marshal>(&context, OLD).await;
+        let (_executor, _attach) = executor.start_replay();
+        assert!(
+            TestCheckpoints::successor(chain.clone(), INTERVAL, handoff.selected().checkpoint())
+                .is_none()
+        );
+        assert!(
+            !pinned
+                .seed(&chain, &handoff, |base, c| retained(&replay, old, base, c))
+                .await
+        );
+        assert_eq!(chain.join_progress().await, Some(JoinProgress::Waiting));
+
         Trusted {
             old: fixture.old.config,
             verifier: fixture.old.verifier,
             next: fixture.next,
         }
     });
+
+    // Crash after the seed is durable, before delivering any replay inputs.
+    let restart = trusted.clone();
+    let (_, recovery) =
+        deterministic::Runner::from(recovery).start_and_recover(|context| async move {
+            let run = restart.reopen(&context).await;
+            until(&context, || *run.parts.adder.resumed.lock() == vec![1]).await;
+            assert_eq!(*run.parts.adder.synced.lock(), vec![1]);
+            assert!(run.parts.consumer.heights().is_empty());
+        });
 
     // Crash once inside the frozen prefix and once after applying the payment
     // but before recording its handoff acknowledgement.
