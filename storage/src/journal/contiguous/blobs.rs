@@ -598,29 +598,9 @@ impl Budget {
         })
     }
 
-    /// Whether every `(offset, len)` range, each of the blob it is paired with, fits in the pages
-    /// left together, so that [Self::admit] would keep them all if offered next. A page that two
-    /// ranges share counts twice, which only makes the check stricter.
-    pub(super) fn fits<'a, B: RBlob + 'a>(
-        &mut self,
-        ranges: impl IntoIterator<Item = (&'a Sealed<B>, (u64, u64))>,
-    ) -> bool {
-        if self.exhausted {
-            return false;
-        }
-        let mut pages = 0u64;
-        let mut remaining = None;
-        for (blob, (offset, len)) in ranges {
-            let page_size = u64::from(blob.page_cache().page_size().get());
-            let end = offset
-                .saturating_add(len)
-                .min(blob.size() / page_size * page_size);
-            if offset < end {
-                pages = pages.saturating_add((end - 1) / page_size + 1 - offset / page_size);
-            }
-            remaining.get_or_insert_with(|| self.state(blob).remaining);
-        }
-        remaining.is_none_or(|remaining| usize::try_from(pages).is_ok_and(|p| p <= remaining))
+    /// Whether [Self::admit] has skipped a range, after which it skips every later one.
+    pub(super) const fn exhausted(&self) -> bool {
+        self.exhausted
     }
 
     /// Keep the ranges (ascending by offset) of `blob` that fit, counting a page shared by
