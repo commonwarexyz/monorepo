@@ -2881,7 +2881,6 @@ macro_rules! impl_certificate_wots_c {
                 R: rand_core::CryptoRng,
                 D: commonware_cryptography::Digest,
                 I: IntoIterator<Item = commonware_cryptography::certificate::Attestation<Self>>,
-                I::IntoIter: Send,
             {
                 self.generic
                     .verify_attestations::<Self, _, _>(rng, subject, attestations, strategy)
@@ -2902,9 +2901,8 @@ macro_rules! impl_certificate_wots_c {
                 R: rand_core::CryptoRng,
                 D: commonware_cryptography::Digest,
                 I: IntoIterator<Item = commonware_cryptography::certificate::Attestation<Self>>,
-                I::IntoIter: ExactSizeIterator + Send,
+                I::IntoIter: ExactSizeIterator,
                 J: IntoIterator<Item = &'a commonware_cryptography::certificate::Attestation<Self>>,
-                J::IntoIter: Send,
             {
                 self.generic.optimistic_assemble::<Self, $faults, _, _, _>(
                     rng, subject, pending, verified, strategy,
@@ -2917,7 +2915,7 @@ macro_rules! impl_certificate_wots_c {
                 _strategy: &impl commonware_parallel::Strategy,
             ) -> Result<Self::Certificate, commonware_cryptography::certificate::AssemblyError>
             where
-                I: Iterator<Item = commonware_cryptography::certificate::Attestation<Self>> + Send,
+                I: Iterator<Item = commonware_cryptography::certificate::Attestation<Self>>,
             {
                 self.generic.assemble::<Self, $faults, _>(attestations)
             }
