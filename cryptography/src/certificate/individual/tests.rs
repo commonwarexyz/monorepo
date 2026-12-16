@@ -672,16 +672,25 @@ macro_rules! certificate_tests {
         #[test]
         fn test_max_certificate_size() {
             // The bound reserves the signature-list prefix at its type's maximum width.
+            // Every signature has the same encoded size, so one real signature replicated across
+            // 128 signers exercises the two-byte varint boundary without 128 keygens and signs.
             let mut rng = test_rng();
-            let (schemes, _) = setup_signers(&mut rng, 128);
-            let attestations = sign_all(&schemes);
-            let certificate = schemes[0]
-                .assemble(non_empty![@attestations], &Sequential)
-                .unwrap();
-            let prefix_slack = MAX_U32_VARINT_SIZE - schemes.len().encode_size();
+            let (schemes, _) = setup_signers(&mut rng, 1);
+            let signature = schemes[0]
+                .sign::<Sha256Digest>(subject())
+                .unwrap()
+                .signature;
+            let count = 128usize;
+            let signers = Signers::new(
+                u32::try_from(count).unwrap(),
+                (0..count).map(|i| Participant::new(u32::try_from(i).unwrap())),
+            )
+            .unwrap();
+            let certificate = Certificate::new(signers, vec![signature; count]);
+            let prefix_slack = MAX_U32_VARINT_SIZE - count.encode_size();
             assert_eq!(
                 certificate.encode().len() + prefix_slack,
-                TestScheme::max_certificate_size(u32::try_from(schemes.len()).unwrap())
+                TestScheme::max_certificate_size(u32::try_from(count).unwrap())
             );
         }
 
