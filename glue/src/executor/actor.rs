@@ -402,7 +402,8 @@ where
     ///
     /// # Panics
     ///
-    /// Attaching a marshal with a different acknowledgement window panics.
+    /// The returned function panics if the marshal's acknowledgement window differs
+    /// from the configured window.
     pub fn start_replay(mut self) -> (Handle<Result<(), Halt>>, impl FnOnce(L)) {
         let attach = self.attachment();
         (spawn_cell!(self.context, self.run()), attach)
@@ -1113,6 +1114,7 @@ where
             return;
         }
         let Some(marshal) = self.marshal.get().cloned() else {
+            debug!(%below, "no marshal attached to prune");
             return;
         };
         self.pruned = below;

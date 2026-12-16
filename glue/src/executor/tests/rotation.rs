@@ -89,6 +89,18 @@ fn checkpoint_signer(committee: &Committee<Ed25519>, index: usize) -> TestScheme
     .unwrap()
 }
 
+fn certify(
+    committee: &Committee<Ed25519>,
+    verifier: &TestScheme,
+    item: Item<Digest>,
+) -> Certificate<TestScheme, Digest> {
+    let quorum = N3f1::quorum(committee.identities.len() as u32) as usize;
+    let votes = (0..quorum)
+        .map(|i| Ack::sign(&checkpoint_signer(committee, i), item.clone()).unwrap())
+        .collect::<Vec<_>>();
+    Certificate::from_acks(verifier, non_empty![@&votes], &Sequential).unwrap()
+}
+
 fn retained(
     replay: &Replay,
     old: &Protocol<Digest>,
@@ -374,12 +386,8 @@ fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
             height: Height::zero(),
             digest: base.digest(),
         };
-        let quorum = N3f1::quorum(fixture.old.identities.len() as u32) as usize;
-        let votes = (0..quorum)
-            .map(|i| Ack::sign(&checkpoint_signer(&fixture.old, i), item.clone()).unwrap())
-            .collect::<Vec<_>>();
         let verifier = checkpoint_verifier(&fixture.old);
-        let proof = Certificate::from_acks(&verifier, non_empty![@&votes], &Sequential).unwrap();
+        let proof = certify(&fixture.old, &verifier, item);
         let authority = Authority {
             epoch: OLD,
             heights: BASE..=BASE,
@@ -610,6 +618,38 @@ fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
         assert_eq!(block.inner().total, 15);
         assert_eq!(*parts.adder.resumed.lock(), vec![5]);
         assert!(parts.adder.synced.lock().is_empty());
+    });
+}
+
+#[test]
+#[should_panic(expected = "stored checkpoint does not certify the retained block")]
+fn restore_rejects_a_successor_signature_at_a_predecessor_position() {
+    deterministic::Runner::timed(Duration::from_secs(5)).start(|mut context| async move {
+        let (next, selected) = committee::Fixture::with_payment().open(|_| true).unwrap();
+        let parts = Parts {
+            checkpoint: true,
+            ..Parts::default()
+        };
+        let (executor, _inbox, chain) = parts.init_in::<Marshal>(&context, NEXT).await;
+        let _executor = executor.start(parts.marshal.clone());
+        let mut checkpoints =
+            TestCheckpoints::successor(chain.clone(), INTERVAL, selected.checkpoint()).unwrap();
+        assert_eq!(checkpoints.first(), Height::new(2));
+
+        let base = certified(3, 2, 100);
+        let item = Item {
+            epoch: NEXT,
+            height: Height::new(1),
+            digest: base.digest(),
+        };
+        let verifier = checkpoint_verifier(&next);
+        let proof = certify(&next, &verifier, item);
+        assert!(proof.verify(&mut context, &verifier, &Sequential));
+        assert!(chain.sync_to_with_proof(base, proof.encode()).await);
+        checkpoints
+            .restore(&mut context, &verifier, &Sequential)
+            .await
+            .unwrap();
     });
 }
 
