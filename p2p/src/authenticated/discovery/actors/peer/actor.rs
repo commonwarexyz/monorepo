@@ -127,7 +127,7 @@ where
         let sent_greeting =
             sent_messages.get_or_create_owned(&metrics::Message::new_greeting(&peer));
         let gossip = Gossip {
-            receiver: self.control.gossip,
+            receiver: self.control.replies,
             bit_vec: sent_messages.get_or_create_owned(&metrics::Message::new_bit_vec(&peer)),
             peers: sent_messages.get_or_create_owned(&metrics::Message::new_peers(&peer)),
             named_peers: sent_messages
@@ -1922,7 +1922,7 @@ mod tests {
                 context.family("sent", "Messages submitted to the stream");
             let control = Closing {
                 mailbox: Some(mailbox),
-                gossip: receiver.gossip,
+                gossip: receiver.replies,
                 kill,
             };
             let mut outbox = Outbox::new(
@@ -1964,7 +1964,7 @@ mod tests {
             let sent: CounterFamily<metrics::Message<PublicKey>> =
                 context.family("sent", "Messages submitted to the stream");
             let gossip = Gossip {
-                receiver: receiver.gossip,
+                receiver: receiver.replies,
                 bit_vec: Counter::default(),
                 peers: Counter::default(),
                 named_peers: Counter::default(),

@@ -33,18 +33,18 @@ pub struct Mailbox<N: Array> {
 
 /// A blocked writer can observe termination without draining the gossip queue.
 pub struct Receiver<N: Array> {
-    pub gossip: mailbox::UnreliableReceiver<Message<N>>,
+    pub replies: mailbox::UnreliableReceiver<Message<N>>,
     pub kill: oneshot::Receiver<()>,
 }
 
 impl<N: Array> Mailbox<N> {
     pub fn new(metrics: impl Metrics, size: NonZeroUsize) -> (Self, Receiver<N>) {
-        let (gossip, messages) = mailbox::new_unreliable(metrics, size);
+        let (gossip, replies) = mailbox::new_unreliable(metrics, size);
         let (kill, killed) = oneshot::channel();
         (
             Self { gossip, kill },
             Receiver {
-                gossip: messages,
+                replies,
                 kill: killed,
             },
         )
@@ -88,7 +88,7 @@ mod tests {
         mailbox.kill();
 
         assert_eq!(receiver.kill.try_recv(), Ok(()));
-        assert!(matches!(receiver.gossip.try_recv(), Ok(Message::Peers(_))));
-        assert!(receiver.gossip.try_recv().is_err());
+        assert!(matches!(receiver.replies.try_recv(), Ok(Message::Peers(_))));
+        assert!(receiver.replies.try_recv().is_err());
     }
 }

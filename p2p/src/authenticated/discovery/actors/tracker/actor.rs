@@ -410,7 +410,7 @@ mod tests {
     use std::{
         collections::HashSet,
         net::{IpAddr, Ipv4Addr, SocketAddr},
-        sync::{Arc, mpsc::TryRecvError as GossipError},
+        sync::{Arc, mpsc::TryRecvError as ReplyError},
         time::Duration,
     };
     use types::{Info, Myself};
@@ -419,12 +419,12 @@ mod tests {
 
     fn idle(receiver: &mut peer::Receiver<PublicKey>) -> bool {
         receiver.kill.try_recv() == Err(TryRecvError::Empty)
-            && matches!(receiver.gossip.try_recv(), Err(GossipError::Empty))
+            && matches!(receiver.replies.try_recv(), Err(ReplyError::Empty))
     }
 
     fn closed(receiver: &mut peer::Receiver<PublicKey>) -> bool {
         receiver.kill.try_recv() == Err(TryRecvError::Closed)
-            && matches!(receiver.gossip.try_recv(), Err(GossipError::Disconnected))
+            && matches!(receiver.replies.try_recv(), Err(ReplyError::Disconnected))
     }
 
     fn default_test_config<C: Signer, S: 'static>(
@@ -642,7 +642,7 @@ mod tests {
             new_mailbox.construct(boot_pk.clone(), reservation.id(), None);
 
             match futures::future::select(
-                Box::pin(peer_receiver.gossip.recv()),
+                Box::pin(peer_receiver.replies.recv()),
                 Box::pin(context.sleep(Duration::from_millis(50))),
             )
             .await
@@ -746,7 +746,7 @@ mod tests {
             let reservation = connect_to_peer(&mailbox, &peer1_pk, peer_mailbox).await;
             mailbox.construct(peer1_pk.clone(), reservation.id(), None);
             assert!(matches!(
-                peer_receiver.gossip.recv().await,
+                peer_receiver.replies.recv().await,
                 Some(peer::Message::BitVec(_))
             ));
 
@@ -855,7 +855,7 @@ mod tests {
             mailbox.construct(peer1_pk.clone(), reservation.id(), None);
             assert!(
                 matches!(
-                    peer_receiver.gossip.recv().await,
+                    peer_receiver.replies.recv().await,
                     Some(peer::Message::BitVec(_))
                 ),
                 "connected peer should still receive tracker messages after rollover"
@@ -889,7 +889,7 @@ mod tests {
             // Blocking consumes the only sender for both queues.
             crate::block_peer(&mut oracle, peer_pk.clone());
             peer_receiver.kill.await.expect("expected a kill on block");
-            assert!(peer_receiver.gossip.recv().await.is_none());
+            assert!(peer_receiver.replies.recv().await.is_none());
             assert_eq!(reservation.metadata().name(), &peer_pk);
         });
     }
@@ -1053,7 +1053,7 @@ mod tests {
             bv.set(idx_tracker_in_set1 as u64, true);
             bv.set(idx_pk1_in_set1 as u64, true);
             mailbox.bit_vec(pk1.clone(), r1.id(), types::BitVec { index: 1, bits: bv });
-            match peer_receiver_s1.gossip.recv().await {
+            match peer_receiver_s1.replies.recv().await {
                 Some(peer::Message::Peers(received_peers_info)) => {
                     assert_eq!(received_peers_info.len(), 1);
                     let received_pk2_info = &received_peers_info[0];
@@ -1134,7 +1134,7 @@ mod tests {
             };
             mailbox.bit_vec(pk1.clone(), r1.id(), bit_vec_from_pk1);
 
-            match peer_receiver_s1.gossip.recv().await {
+            match peer_receiver_s1.replies.recv().await {
                 Some(peer::Message::Peers(received_peers_info)) => {
                     assert_eq!(received_peers_info.len(), 1);
                     let received_pk2_info = &received_peers_info[0];
@@ -1449,7 +1449,7 @@ mod tests {
             let r1 = connect_to_peer(&mailbox, &peer1_pk, peer_mailbox1).await;
 
             mailbox.construct(peer1_pk.clone(), r1.id(), None);
-            let bit_vec0 = match peer_receiver1.gossip.recv().await {
+            let bit_vec0 = match peer_receiver1.replies.recv().await {
                 Some(peer::Message::BitVec(bv)) => bv,
                 _ => panic!("Expected BitVec for set 0"),
             };
@@ -1476,7 +1476,7 @@ mod tests {
             context.sleep(Duration::from_millis(10)).await;
 
             mailbox.construct(peer1_pk.clone(), r1.id(), None);
-            let bit_vec0_updated = match peer_receiver1.gossip.recv().await {
+            let bit_vec0_updated = match peer_receiver1.replies.recv().await {
                 Some(peer::Message::BitVec(bv)) => bv,
                 _ => panic!("Expected updated BitVec for set 0"),
             };
@@ -1500,7 +1500,7 @@ mod tests {
                 },
             );
 
-            match peer_receiver1.gossip.recv().await {
+            match peer_receiver1.replies.recv().await {
                 Some(peer::Message::Peers(infos)) => {
                     assert_eq!(infos.len(), 1, "Expected 1 Info (for peer1)");
                     assert_eq!(infos[0].name, peer1_pk);
@@ -1534,7 +1534,7 @@ mod tests {
             let mut indices = HashSet::new();
             for _ in 0..100 {
                 mailbox.construct(peer2_pk.clone(), r2.id(), None);
-                let Some(peer::Message::BitVec(bv)) = peer_receiver2.gossip.recv().await else {
+                let Some(peer::Message::BitVec(bv)) = peer_receiver2.replies.recv().await else {
                     panic!("Unexpected message type");
                 };
                 indices.insert(bv.index);
@@ -1610,7 +1610,7 @@ mod tests {
                         bits: BitMap::zeroes(peers.len() as u64),
                     },
                 );
-                let Some(peer::Message::Peers(reply)) = peer_receiver.gossip.recv().await else {
+                let Some(peer::Message::Peers(reply)) = peer_receiver.replies.recv().await else {
                     panic!("expected Peers reply");
                 };
                 assert_eq!(reply.len(), 1);
@@ -1941,7 +1941,7 @@ mod tests {
             let position = primary.position(&boot).unwrap() as u64;
             for (start, known) in [(None, true), (Some(200), false)] {
                 mailbox.construct(boot.clone(), old.id(), start);
-                let Some(peer::Message::BitVec(vector)) = old_receiver.gossip.recv().await else {
+                let Some(peer::Message::BitVec(vector)) = old_receiver.replies.recv().await else {
                     panic!("expected a bit vector on the old link");
                 };
                 assert_eq!(vector.bits.get(position), known);
@@ -2294,13 +2294,13 @@ mod tests {
             // tracker handles it before it answers the query that follows.
             mailbox.construct(pk.clone(), replacement.id(), None);
             assert!(matches!(
-                new_receiver.gossip.recv().await,
+                new_receiver.replies.recv().await,
                 Some(peer::Message::BitVec(_))
             ));
             mailbox.construct(pk.clone(), old.id(), None);
             let _ = mailbox.dialable().await;
             assert!(matches!(
-                old_receiver.gossip.recv().now_or_never(),
+                old_receiver.replies.recv().now_or_never(),
                 Some(Some(peer::Message::BitVec(_)))
             ));
             assert!(idle(&mut new_receiver));
@@ -2312,13 +2312,13 @@ mod tests {
             };
             mailbox.bit_vec(pk.clone(), replacement.id(), bit_vec.clone());
             assert!(matches!(
-                new_receiver.gossip.recv().await,
+                new_receiver.replies.recv().await,
                 Some(peer::Message::Peers(_))
             ));
             mailbox.bit_vec(pk.clone(), old.id(), bit_vec.clone());
             let _ = mailbox.dialable().await;
             assert!(matches!(
-                old_receiver.gossip.recv().now_or_never(),
+                old_receiver.replies.recv().now_or_never(),
                 Some(Some(peer::Message::Peers(_)))
             ));
             assert!(idle(&mut new_receiver));
@@ -2334,7 +2334,7 @@ mod tests {
             // The replacement is the peer's connection and still receives what it asks for.
             mailbox.construct(pk, replacement.id(), None);
             assert!(matches!(
-                new_receiver.gossip.recv().await,
+                new_receiver.replies.recv().await,
                 Some(peer::Message::BitVec(_))
             ));
         });
@@ -2397,14 +2397,14 @@ mod tests {
                 bits: BitMap::zeroes(2),
             };
             mailbox.bit_vec(pk.clone(), reservation.id(), ask(0));
-            let Some(peer::Message::Peers(peers)) = receiver.gossip.recv().await else {
+            let Some(peer::Message::Peers(peers)) = receiver.replies.recv().await else {
                 panic!("expected legacy Peers for a set of a keyed suite");
             };
             assert_eq!(peers.len(), 2);
 
             // Set 1 answers with NamedPeers for set 1 holding both records under scheme 1.
             mailbox.bit_vec(pk.clone(), reservation.id(), ask(1));
-            let Some(peer::Message::NamedPeers(peers)) = receiver.gossip.recv().await else {
+            let Some(peer::Message::NamedPeers(peers)) = receiver.replies.recv().await else {
                 panic!("expected NamedPeers for a set of a named suite");
             };
             assert_eq!(peers.index, 1);
@@ -2470,7 +2470,7 @@ mod tests {
                     bits: BitMap::zeroes(2),
                 };
                 mailbox.bit_vec(pk.clone(), reservation.id(), bit_vec);
-                let Some(peer::Message::NamedPeers(peers)) = receiver.gossip.recv().await else {
+                let Some(peer::Message::NamedPeers(peers)) = receiver.replies.recv().await else {
                     panic!("expected NamedPeers");
                 };
                 assert_eq!(peers.index, index);
