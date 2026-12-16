@@ -871,10 +871,11 @@ sign_key_impl!(SigningKey1024, 10);
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::kgen::KeygenOp, *};
     use crate::fn_dsa::{
+        DOMAIN_NONE, HASH_ID_RAW,
         kgen::{KeyPairGenerator, KeyPairGeneratorStandard, KeyPairGeneratorWeak},
-        sign::decode_inner,
+        sign::{SigningKeyStandard, SigningKeyWeak, decode_inner},
         sign_key_size,
     };
     use commonware_simd::check_consistent;
@@ -1001,6 +1002,143 @@ mod tests {
         });
     }
 
+    /// Runs key generation, key expansion and the full signing retry and encoding loop with the
+    /// selected backend.
+    struct FullPipelineOp<'a> {
+        logn: u32,
+        keygen_seed: &'a [u8; 32],
+        sign_rnd: &'a [u8; 40],
+        msg: &'a [u8],
+    }
+
+    impl<S: Simd> Operation<S> for FullPipelineOp<'_> {
+        /// Encoded signing key, verifying key and signature bytes.
+        type Output = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+        #[inline(always)]
+        fn portable(self, simd: S) -> Self::Output {
+            let logn = self.logn;
+            let n = 1usize << logn;
+            let mut sk = vec![0u8; sign_key_size(logn)];
+            let mut vk = vec![0u8; vrfy_key_size(logn)];
+            let mut tmp_i8 = vec![0i8; 4 * n];
+            let mut tmp_u16 = vec![0u16; 2 * n];
+            let mut tmp_u32 = vec![0u32; 5 * n];
+            let mut tmp_fxr = vec![0u64; 5 * (n >> 1)];
+            simd.execute(KeygenOp {
+                logn,
+                seed: self.keygen_seed,
+                sign_key: &mut sk,
+                vrfy_key: &mut vk,
+                tmp_i8: &mut tmp_i8,
+                tmp_u16: &mut tmp_u16,
+                tmp_u32: &mut tmp_u32,
+                tmp_fxr: &mut tmp_fxr,
+            });
+
+            // Decode the generated key and expand it into the signing basis and LDL tree.
+            let (mut f, mut g, mut big_f, mut big_g) =
+                (vec![0; n], vec![0; n], vec![0; n], vec![0; n]);
+            let mut vk2 = vec![0u8; vrfy_key_size(logn)];
+            let (mut hvk, mut hsk) = ([0u8; 64], [0u8; 40]);
+            decode_inner(
+                logn,
+                logn,
+                &mut f,
+                &mut g,
+                &mut big_f,
+                &mut big_g,
+                &mut vk2,
+                &mut hvk,
+                &mut hsk,
+                &mut tmp_u16,
+                &sk,
+            )
+            .unwrap();
+            assert_eq!(vk2, vk);
+
+            let mut basis = vec![0u64; 4 * n];
+            let mut lattice = vec![0u32; 4 * n];
+            let mut tree = vec![0u64; tree_size(logn)];
+            let mut expand_tmp = vec![0u64; expand_scratch_size(logn)];
+            simd.execute(ExpandKeyOp {
+                logn,
+                f: &f,
+                g: &g,
+                big_f: &big_f,
+                big_g: &big_g,
+                basis: &mut basis,
+                lattice: &mut lattice,
+                tree: &mut tree,
+                tmp: &mut expand_tmp,
+            });
+            let target = [&basis[n..2 * n], &basis[3 * n..]].concat();
+
+            // Run the full signing retry and encoding loop.
+            let mu = compute_mu(&hvk, &DOMAIN_NONE, &HASH_ID_RAW, self.msg);
+            let mut sh = SHAKE256::new();
+            sh.inject(&hsk);
+            sh.inject(&mu);
+            sh.inject(self.sign_rnd);
+            sh.flip();
+            let mut sign_seed = [0u8; 40];
+            sh.extract(&mut sign_seed);
+
+            let mut hm = vec![0u16; n];
+            let mut s2 = vec![0i16; n];
+            let mut scratch = vec![0u64; scratch_size(logn)];
+            let mut sig = vec![0u8; signature_size(logn)];
+            assert!(simd.execute(SignOp::<SHAKE256_PRNG> {
+                logn,
+                seed: &sign_seed,
+                mu: &mu,
+                sig: &mut sig,
+                basis: &target,
+                lattice: &lattice,
+                tree: &tree,
+                hm: &mut hm,
+                s2: &mut s2,
+                scratch: &mut scratch,
+                _prng: core::marker::PhantomData,
+            }));
+            (sk, vk, sig)
+        }
+    }
+
+    fn check_full_pipeline<KG: KeyPairGenerator, SK: SigningKey>(logn: u32) {
+        let mut rng = SHAKE256::new();
+        rng.inject(&[0xA5, logn as u8]);
+        rng.flip();
+        let mut keygen_seed = [0u8; 32];
+        let mut sign_rnd = [0u8; 40];
+        rng.extract(&mut keygen_seed);
+        rng.extract(&mut sign_rnd);
+        let msg = b"fn-dsa full pipeline consistency";
+
+        // Compute the portable scalar reference output.
+        let mut ref_sk = vec![0u8; sign_key_size(logn)];
+        let mut ref_vk = vec![0u8; vrfy_key_size(logn)];
+        KG::default().keygen(logn, &keygen_seed, &mut ref_sk, &mut ref_vk);
+        let mut signer = SK::decode(&ref_sk).unwrap();
+        let mut ref_sig = vec![0u8; signature_size(logn)];
+        signer
+            .sign(&sign_rnd, &DOMAIN_NONE, &HASH_ID_RAW, msg, &mut ref_sig)
+            .unwrap();
+
+        // Every emulated backend and the dispatched backend must reproduce the scalar bytes.
+        let op = || FullPipelineOp {
+            logn,
+            keygen_seed: &keygen_seed,
+            sign_rnd: &sign_rnd,
+            msg,
+        };
+        check_consistent(op);
+        let (sk, vk, sig) = dispatch(op());
+        assert_eq!(sk, ref_sk);
+        assert_eq!(vk, ref_vk);
+        assert_eq!(sig, ref_sig);
+    }
+
     /// Reconstruction must match integer convolution even when a full product exceeds the transform
     /// modulus.
     #[test]
@@ -1069,14 +1207,17 @@ mod tests {
         }
     }
 
-    /// Compare expansion and one sampling attempt across profiles at both degrees.
+    /// Compare key generation, key expansion and signing across profiles at both degrees.
     #[test]
     fn expand_and_sample_consistent_across_backends() {
         // Exercise small recursion depths before the two standard parameter sets.
         for logn in [2, 3, 4, 7] {
             check_pipeline::<KeyPairGeneratorWeak>(logn);
+            check_full_pipeline::<KeyPairGeneratorWeak, SigningKeyWeak>(logn);
         }
         check_pipeline::<KeyPairGeneratorStandard>(9);
+        check_full_pipeline::<KeyPairGeneratorStandard, SigningKeyStandard>(9);
         check_pipeline::<KeyPairGeneratorStandard>(10);
+        check_full_pipeline::<KeyPairGeneratorStandard, SigningKeyStandard>(10);
     }
 }

@@ -412,15 +412,15 @@ fn fxp_fft_mul_ifft<S: Simd>(simd: S, logn: u32, a: &mut [u64], b: &[u64]) {
     simd.execute(FxpFftMulIfftOp { logn, a, b });
 }
 
-struct KeygenOp<'a> {
-    logn: u32,
-    seed: &'a [u8; 32],
-    sign_key: &'a mut [u8],
-    vrfy_key: &'a mut [u8],
-    tmp_i8: &'a mut [i8],
-    tmp_u16: &'a mut [u16],
-    tmp_u32: &'a mut [u32],
-    tmp_fxr: &'a mut [u64],
+pub(super) struct KeygenOp<'a> {
+    pub(super) logn: u32,
+    pub(super) seed: &'a [u8; 32],
+    pub(super) sign_key: &'a mut [u8],
+    pub(super) vrfy_key: &'a mut [u8],
+    pub(super) tmp_i8: &'a mut [i8],
+    pub(super) tmp_u16: &'a mut [u16],
+    pub(super) tmp_u32: &'a mut [u32],
+    pub(super) tmp_fxr: &'a mut [u64],
 }
 
 impl<S: Simd> Operation<S> for KeygenOp<'_> {
