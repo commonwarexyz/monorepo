@@ -1844,21 +1844,35 @@ mod tests {
     }
 
     #[rstest]
-    #[case::blake3_w512(PhantomData::<WotsCBlake3W512>)]
-    #[case::sha256_w512(PhantomData::<WotsCSha256W512>)]
-    #[case::sha3_w512(PhantomData::<WotsCSha3W512>)]
-    #[case::blake3_w256(PhantomData::<WotsCBlake3W256>)]
-    #[case::blake3_w16(PhantomData::<WotsCBlake3W16>)]
-    #[case::sha256_w256(PhantomData::<WotsCSha256W256>)]
-    #[case::sha3_w16(PhantomData::<WotsCSha3W16>)]
-    fn batch_verify_matches_individual<V: Variant>(#[case] _v: PhantomData<V>) {
-        // Generate a distinct message and valid signature for each counter.
+    #[case::blake3_w512(PhantomData::<WotsCBlake3W512>, None)]
+    #[case::sha256_w512(
+        PhantomData::<WotsCSha256W512>,
+        Some([4, 59, 2, 136, 111, 187, 16, 7, 19, 175, 12, 11, 246, 39, 43, 12]),
+    )]
+    #[case::sha3_w512(
+        PhantomData::<WotsCSha3W512>,
+        Some([44, 147, 7, 55, 105, 28, 39, 28, 31, 23, 4, 10, 15, 5, 27, 85]),
+    )]
+    #[case::blake3_w256(PhantomData::<WotsCBlake3W256>, None)]
+    #[case::blake3_w16(PhantomData::<WotsCBlake3W16>, None)]
+    #[case::sha256_w256(PhantomData::<WotsCSha256W256>, None)]
+    #[case::sha3_w16(PhantomData::<WotsCSha3W16>, None)]
+    fn batch_verify_matches_individual<V: Variant>(
+        #[case] _v: PhantomData<V>,
+        #[case] suffixes: Option<[u16; 16]>,
+    ) {
+        // Derive 16 distinct keys, counters, and messages so every lane position is independent.
+        // SHA-256 and SHA-3 W512 select deterministic low-counter messages so the batch signs
+        // without grinding millions of candidates under CPU emulation.
         let count = 16usize;
         let pks = PreparedKey::<V>::public_keys_batch(&SEED, LABEL, 0, count);
         let mut sigs = Vec::with_capacity(count);
         let mut msgs = Vec::with_capacity(count);
         for (c, pk) in pks.iter().enumerate() {
-            let msg = format!("msg-{c}").into_bytes();
+            let msg = suffixes.map_or_else(
+                || format!("msg-{c}").into_bytes(),
+                |tags| format!("msg-{c}-{}", tags[c]).into_bytes(),
+            );
             let sig = PreparedKey::<V>::sign_stateless(&SEED, LABEL, c as u64, NS, &msg);
             assert!(pk.verify(LABEL, c as u64, NS, &msg, &sig));
             msgs.push(msg);
