@@ -5546,9 +5546,12 @@ mod tests {
         }
     }
 
-    #[test_traced("WARN")]
+    #[rstest]
+    #[case::checkpoint(true)]
     #[should_panic(expected = "floor block parent commitment mismatch")]
-    fn test_coding_floor_anchor_panics_on_parent_commitment_mismatch() {
+    #[case::unconditional(false)]
+    #[test_traced("WARN")]
+    fn test_coding_floor_anchor_parent_commitment_mismatch(#[case] bounded: bool) {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
             let Fixture {
@@ -5594,6 +5597,19 @@ mod tests {
                 QUORUM,
             );
             resolver.respond_to_next_fetch(coded_floor.encode());
+            if bounded {
+                let (commit, committed) = oneshot::channel();
+                assert_eq!(
+                    mailbox
+                        .request_floor(finalization, Some((Height::new(1), commit)))
+                        .await,
+                    None
+                );
+                assert!(committed.await.is_err());
+                assert!(resolver.wait_for_delivery_response().await);
+                assert!(mailbox.get_finalization(Height::new(2)).await.is_none());
+                return;
+            }
             mailbox.set_floor(finalization);
             context.sleep(Duration::from_secs(5)).await;
         })

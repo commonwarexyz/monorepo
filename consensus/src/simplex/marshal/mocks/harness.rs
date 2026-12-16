@@ -3995,7 +3995,10 @@ pub fn floor_retains_processed_predecessor<H: TestHarness>() {
 
         // Installing the floor prunes before it dispatches block 20, so processing 20 means
         // pruning finished.
-        mailbox.set_floor(floor.unwrap());
+        assert_eq!(
+            mailbox.install_floor(floor.unwrap()).await,
+            Some(Height::new(20))
+        );
         while mailbox.get_processed().await.map(Processed::height) != Some(Height::new(20)) {
             context.sleep(Duration::from_millis(10)).await;
         }
@@ -5437,7 +5440,7 @@ pub fn bounded_floor_recovery<H: TestHarness>() {
             let (commit, mut committed) = oneshot::channel();
             let mut stalled = Box::pin(Floors::install(
                 mailbox,
-                four.1,
+                four.1.clone(),
                 OutputIndex::new(3),
                 commit,
             ));
@@ -5449,10 +5452,19 @@ pub fn bounded_floor_recovery<H: TestHarness>() {
                 .into_iter()
                 .find(|fetch| fetch.key == handler::Key::Block(H::commitment(&four.0)))
                 .expect("missing anchor fetch");
+            // A lower checkpoint cannot displace the live fetch.
+            let (commit, rejected) = oneshot::channel();
+            let bound = OutputIndex::new(1);
+            assert_eq!(
+                Floors::install(mailbox, two.1.clone(), bound, commit)
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert!(rejected.await.is_err());
             committed.close();
 
             let (commit, committed) = oneshot::channel();
-            let bound = OutputIndex::new(1);
             assert_eq!(
                 Floors::install(mailbox, two.1, bound, commit)
                     .await
@@ -5461,6 +5473,18 @@ pub fn bounded_floor_recovery<H: TestHarness>() {
             );
             committed.await.unwrap();
             assert_eq!(stalled.await.unwrap(), None);
+
+            // The highest permitted anchor is already processed. Reject the newer
+            // certificate without waiting for its block.
+            let (commit, committed) = oneshot::channel();
+            assert_eq!(
+                Floors::install(mailbox, four.1, OutputIndex::new(0), commit)
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert!(committed.await.is_err());
+
             let block: VariantBlock<H> = four.0.into();
             assert_eq!(
                 deliver(&marshal, fetch.key, fetch.subscriber, block.encode()).await,

@@ -690,19 +690,25 @@ mod tests {
             assert_eq!(probe.pending.len(), validators.participants.len());
             assert_eq!(probe.lookups.len(), validators.participants.len());
 
-            // A validator is still queued.
+            // A validator still gets one slot. Its retry cannot displace the pending bound.
             let member = validators.participants[1].clone();
-            probe
-                .receive(
-                    member.clone(),
-                    IoBuf::from(request),
-                    &mut sender,
-                    &source,
-                    interval,
-                )
-                .await;
+            for bound in [5, 7] {
+                let request = wire::Message::<ed25519::Scheme, Executed, Floor>::RequestAt(
+                    OutputIndex::new(bound),
+                );
+                probe
+                    .receive(
+                        member.clone(),
+                        IoBuf::from(request.encode()),
+                        &mut sender,
+                        &source,
+                        interval,
+                    )
+                    .await;
+            }
             assert!(probe.pending.contains(&member));
-            assert_eq!(probe.lookups.back().map(|(peer, _)| peer), Some(&member));
+            assert_eq!(probe.lookups.len(), validators.participants.len() + 1);
+            assert_eq!(probe.lookups.back(), Some(&(member, OutputIndex::new(5))));
         });
     }
 }

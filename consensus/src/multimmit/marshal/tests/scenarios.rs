@@ -1817,6 +1817,44 @@ fn a_cancelled_verification_cannot_install_its_floor() {
     });
 }
 
+/// Checks that a boundary lookup in the broadcast buffer that ends after its install was
+/// cancelled does not start a peer fetch.
+#[test]
+fn a_cancelled_install_does_not_fetch_a_boundary_the_buffer_lacks() {
+    runner(34).start(|context| async move {
+        let mut harness = Harness::new(context, 34, 2).await;
+        harness.start(0).await;
+        harness.script.certify([2, 1]);
+        let holder = harness.mailbox(0);
+        harness.script.stage(&holder, 0).await;
+        let floor = harness.script.views[0].floor(harness.script.tips[1].clone());
+        let id = floor.anchor().id::<Sha256>();
+
+        // The install verifies its certificate and asks the held buffer for its boundary.
+        let release = harness.start_with_held_buffer(1).await;
+        let follower = harness.mailbox(1);
+        let mut cancelled = Box::pin(follower.install_floor(floor.clone()));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        harness.settle(Duration::from_millis(500)).await;
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        assert_eq!(harness.nodes[1].as_ref().unwrap().verifier.started(), 1);
+        drop(cancelled);
+        harness.settle(Duration::from_millis(500)).await;
+        assert_eq!(follower.progress().await.unwrap().floor, None);
+
+        // The buffer then finds nothing. The holder could serve the boundary, but no fetch starts.
+        drop(release);
+        harness.settle(Duration::from_secs(1)).await;
+        for block in &harness.script.tips[1] {
+            assert!(follower.get_block(*block).await.unwrap().is_none());
+        }
+
+        // A live install of the same floor fetches its boundary from the holder.
+        follower.install_floor(floor).await.unwrap();
+        assert_eq!(follower.progress().await.unwrap().floor, Some(id));
+    });
+}
+
 #[test]
 fn a_fenced_install_rejects_without_committing_and_a_valid_floor_follows() {
     use crate::marshal::Floors;

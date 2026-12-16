@@ -560,6 +560,32 @@ mod tests {
     }
 
     #[test]
+    fn pending_floor_replacement_respects_priority_and_cancellation() {
+        let checkpoint = |bound| {
+            let (response, reply) = oneshot::channel();
+            let (commit, committed) = oneshot::channel();
+            let request = Installed {
+                response,
+                guard: Some((Height::new(bound), commit)),
+            };
+            (request, reply, committed)
+        };
+        let (higher, _higher_reply, committed) = checkpoint(3);
+        let (lower, _lower_reply, _lower_commit) = checkpoint(1);
+        let higher = Some(&higher);
+        let lower = Some(&lower);
+
+        // An unconditional floor owns dispatch even at a lower round.
+        assert!(!Installed::replace(None, round(2), higher, round(4)));
+        assert!(Installed::replace(higher, round(4), None, round(2)));
+
+        // A lower checkpoint can replace a canceled request before the actor clears it.
+        assert!(!Installed::replace(higher, round(4), lower, round(2)));
+        drop(committed);
+        assert!(Installed::replace(higher, round(4), lower, round(2)));
+    }
+
+    #[test]
     fn cutoff_orders_by_covered_rounds() {
         let epoch = Epoch::new(3);
         let last_view = Cutoff::Round(Round::new(epoch, View::new(u64::MAX)));
