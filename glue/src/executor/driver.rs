@@ -820,6 +820,13 @@ mod tests {
     const NEWEST: Height = Height::new(3);
 
     type TestScheme = ed25519::Scheme<PublicKey>;
+    type TestDriver = CheckpointDriver<
+        deterministic::Context,
+        TestScheme,
+        Executed,
+        simulated::Control<PublicKey, deterministic::Context>,
+        Sequential,
+    >;
     type Advance = (u64, Vec<Certificate<TestScheme, sha256::Digest>>);
     type TestOracle = Oracle<PublicKey, deterministic::Context>;
 
@@ -1025,6 +1032,29 @@ mod tests {
             }
         }
 
+        fn driver(
+            &self,
+            context: &deterministic::Context,
+            control: simulated::Control<PublicKey, deterministic::Context>,
+        ) -> (TestDriver, actor_mailbox::Receiver<Request<Executed>>) {
+            let (mailbox, requests) = actor_mailbox::new(context.child("mailbox"), NZUsize!(8));
+            let driver = CheckpointDriver::new(
+                context.child("driver"),
+                Config {
+                    checkpoints: Checkpoints::new(
+                        Mailbox::new(mailbox, NZUsize!(1), Epoch::zero()),
+                        NZU64!(INTERVAL),
+                    ),
+                    scheme: self.fixture.schemes[0].clone(),
+                    blocker: control,
+                    strategy: Sequential,
+                    window: NZU64!(WINDOW),
+                    retry_timeout: NZDuration!(Duration::from_millis(100)),
+                },
+            );
+            (driver, requests)
+        }
+
         /// Returns every validator's vote for the checkpoint at `position` of fork 0.
         fn votes(&self, position: u64) -> Vec<Ack<TestScheme, sha256::Digest>> {
             let item = Item {
@@ -1129,13 +1159,14 @@ mod tests {
             sent <= 3
         });
         assert!(peer.throttled);
-        peer.reply = Reply::Ready(Bytes::from_static(b"proof"));
+        let proof = Bytes::from_static(b"proof");
+        peer.reply = Reply::Ready(proof.clone());
         peer.request = true;
         let request = Bytes::from_static(b"request");
         let vote = Bytes::from_static(b"vote");
         let mut delivered = Vec::new();
         let later = Bytes::from_static(b"later");
-        for allowance in [0, 1, 1, 2] {
+        for allowance in [0, 1, 1, 1, 1, 2] {
             let mut tokens = allowance;
             peer.retry(Some(&request), &[&vote, &later], |message| {
                 if tokens == 0 {
@@ -1145,12 +1176,68 @@ mod tests {
                 delivered.push(message);
                 true
             });
-            assert_eq!(peer.throttled, delivered.len() < 4);
+            assert_eq!(peer.throttled, allowance < 2);
         }
         assert_eq!(
             delivered,
-            [Bytes::from_static(b"proof"), request, vote, later]
+            [proof, request, vote.clone(), later.clone(), vote, later]
         );
+    }
+
+    #[test]
+    fn a_durable_proof_overtakes_a_lookup_and_part_of_a_digest_batch() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|mut context| async move {
+            let validators = Validators::new(&mut context).await;
+            let participants = &validators.fixture.participants;
+            let control = validators.oracle.control(participants[0].clone());
+            let (mut sender, _receiver) = control.register(CHANNEL, QUOTA).await.unwrap();
+            let (mut driver, mut requests) = validators.driver(&context, control);
+            validators.link(&participants[1], 0..1).await;
+            let (_peer, mut receiver) = validators
+                .oracle
+                .control(participants[1].clone())
+                .register(CHANNEL, QUOTA)
+                .await
+                .unwrap();
+            let covered = Height::new(1);
+            let fresh = Height::new(2);
+            for position in [covered, fresh] {
+                let mut slot = Slot::new(driver.epoch, position, &driver.scheme);
+                slot.proposal = Proposal::Pending;
+                driver.slots.insert(position, slot);
+            }
+
+            // The local vote would complete a quorum for the covered checkpoint.
+            let votes = validators.votes(covered.get());
+            for index in 1..=2 {
+                driver
+                    .ack(participants[index].clone(), votes[index].clone())
+                    .unwrap();
+            }
+            driver.peers[1].reply = Reply::Reading;
+            let certificate = validators.certificate(covered.get());
+            let proof = Message::Proof(certificate.clone()).encode();
+            driver.latest = Some((certificate.item, proof.clone()));
+
+            // The proof now covers the pending lookup outside the window.
+            let digest = validators.votes(0)[0].item.digest;
+            driver.answer(Participant::from_usize(1), Height::zero(), Some(digest));
+            assert!(matches!(&driver.peers[1].reply, Reply::Ready(reply) if reply == &proof));
+
+            let vote = validators.votes(fresh.get()).remove(0);
+            let digest = vote.item.digest;
+            driver
+                .digests
+                .push(async move { Ok((fresh, Some(digest))) });
+            driver
+                .executed(covered, Some(votes[0].item.digest), &mut sender)
+                .unwrap();
+            assert!(driver.slots[&covered].vote.is_none());
+            assert!(requests.try_recv().is_err());
+            assert!(driver.slots[&fresh].aggregator.is_some());
+            let expected = Message::Ack(vote).encode();
+            assert_eq!(receiver.recv().await.unwrap().1, expected[..]);
+        });
     }
 
     #[test]
@@ -1160,21 +1247,7 @@ mod tests {
             let participants = &validators.fixture.participants;
             let control = validators.oracle.control(participants[0].clone());
             let (mut sender, _receiver) = control.register(CHANNEL, QUOTA).await.unwrap();
-            let (mailbox, mut requests) = actor_mailbox::new(context.child("mailbox"), NZUsize!(8));
-            let mut driver = CheckpointDriver::new(
-                context.child("driver"),
-                Config {
-                    checkpoints: Checkpoints::new(
-                        Mailbox::new(mailbox, NZUsize!(1), Epoch::zero()),
-                        NZU64!(INTERVAL),
-                    ),
-                    scheme: validators.fixture.schemes[0].clone(),
-                    blocker: control,
-                    strategy: Sequential,
-                    window: NZU64!(WINDOW),
-                    retry_timeout: NZDuration!(Duration::from_millis(100)),
-                },
-            );
+            let (mut driver, mut requests) = validators.driver(&context, control);
             // Earlier sync targets can still exist below the retained range.
             driver.first = NEWEST;
             driver.request(participants[1].clone(), Height::zero(), &mut sender);

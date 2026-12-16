@@ -1345,6 +1345,68 @@ fn checkpoint_start_executes_after_the_synced_block() {
 }
 
 #[test]
+fn checkpoint_voting_starts_at_the_installed_base_even_after_restart() {
+    for restart in [false, true] {
+        deterministic::Runner::default().start(move |mut context| async move {
+            let Fixture { schemes, .. } =
+                ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+            let parts = Parts {
+                adder: Adder {
+                    reach: Reach::Update,
+                    ..Adder::default()
+                },
+                checkpoint: true,
+                ..Parts::default()
+            };
+            let (executor, mut inbox, mailbox) = parts.start(&context).await;
+            let earlier = certified(5, 1, 99);
+            let base = child(&earlier, 1);
+            assert!(mailbox.sync_to(earlier.clone()).await);
+            until(&context, || *parts.adder.synced.lock() == vec![5]).await;
+            assert!(mailbox.sync_to(base.clone()).await);
+            until(&context, || *parts.adder.resumed.lock() == vec![6]).await;
+            assert_eq!(*parts.adder.certified.lock(), vec![6]);
+
+            let (_executor, _inbox, mailbox) = if restart {
+                // Advance the applied cursor before the first proof arrives.
+                let mut waiters = report(&mut inbox, &[(7, 2)]);
+                until(&context, || parts.consumer.heights() == vec![7]).await;
+                parts.consumer.apply(7);
+                until_acknowledged(&context, &mut waiters[0]).await;
+                executor.abort();
+                let _ = executor.await;
+                let restarted_context = context.child("restarted");
+                parts.start(&restarted_context).await
+            } else {
+                (executor, inbox, mailbox)
+            };
+
+            // The earlier target is adjacent and readable, but voting starts at the base.
+            let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(1));
+            let first = checkpoints
+                .restore(&mut context, &schemes[0], &Sequential)
+                .await
+                .unwrap();
+            assert_eq!(first, Height::new(6));
+            assert_eq!(
+                checkpoints.subscribe(first, |_| false).await.unwrap(),
+                Some(base.digest())
+            );
+            assert!(checkpoints.latest().is_none());
+
+            let proof = certificate(&schemes, 6, base.digest());
+            checkpoints.report(Activity::Certified(proof.clone()));
+            let retained = mailbox.block_at(Height::new(5)).await.unwrap();
+            assert_eq!(retained.digest(), earlier.digest());
+            assert_eq!(checkpoints.latest().unwrap().encode(), proof.encode());
+            // The callback log spans both runs. Each run reports the base once.
+            let expected = if restart { vec![6, 6] } else { vec![6] };
+            assert_eq!(*parts.adder.certified.lock(), expected);
+        });
+    }
+}
+
+#[test]
 fn checkpoint_driver_votes_above_a_proofless_sync_base() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
         let Fixture {

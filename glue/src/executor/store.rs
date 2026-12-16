@@ -30,10 +30,13 @@ const APPLIED: FixedBytes<1> = fixed_bytes!("00");
 /// The newest checkpoint matched to a durable block.
 const MATCHED: FixedBytes<1> = fixed_bytes!("01");
 
+/// The block at which state sync started the executed chain.
+const BASE: FixedBytes<1> = fixed_bytes!("02");
+
 /// Only sync targets carry proofs in the archive. A target and its proof must survive together.
 type Archived<B> = (Arc<B>, Option<Bytes>);
 
-/// The applied height or a matched height with its certificate.
+/// The applied height, the installed base height, or a matched height with its certificate.
 type Cursor = (Height, Option<Bytes>);
 
 /// Storage configuration of the executed chain.
@@ -197,8 +200,8 @@ where
         self.applied
     }
 
-    /// Returns the first block of the continuous range containing the applied block.
-    /// Earlier sync targets can be separated from this range by gaps.
+    /// Returns the first retained block of the executed chain. Earlier sync targets
+    /// can be adjacent to the installed base in the archive.
     pub(super) fn retained_from(&self) -> Height {
         let (start, _) = self
             .archive()
@@ -206,7 +209,11 @@ where
             .next()
             .expect("the applied block is retained");
         assert!(start <= self.applied.get(), "the applied block is retained");
-        Height::new(start)
+        let cursor = self.cursor.as_ref().expect("applied cursor is open");
+        let base = cursor
+            .get(&BASE)
+            .map_or(Height::zero(), |(height, _)| *height);
+        Height::new(start).max(base)
     }
 
     /// Returns the archived block at `height`, if retained.
@@ -263,8 +270,9 @@ where
 
     /// Commit the installed base and its proof in the same metadata update.
     pub(super) async fn install(&mut self, height: Height, proof: Option<Bytes>) {
+        let cursor = self.cursor.as_mut().expect("applied cursor is open");
+        cursor.put(BASE, (height, None));
         if let Some(proof) = proof {
-            let cursor = self.cursor.as_mut().expect("applied cursor is open");
             cursor.put(MATCHED, (height, Some(proof)));
         }
         self.apply(height).await;
