@@ -2123,6 +2123,7 @@ dependencies = [
  "commonware-utils",
  "criterion",
  "rand 0.10.2",
+ "subtle",
  "zeroize",
 ]
 
