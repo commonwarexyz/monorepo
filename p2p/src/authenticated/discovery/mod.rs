@@ -219,16 +219,17 @@
 //! `NamedGreeting` with its scheme byte. The self-delimited gossip encoding lets a receiver decode
 //! named entries without consulting peer sets. After the greeting, the receiver reads the tag of a
 //! `BitVec`, `Peers` or `NamedPeers` message and drops the message if it is over quota, without
-//! decoding its body. `BitVec` messages have one quota, and `Peers` and `NamedPeers` messages
-//! share another. Each admits at most one message per half of `gossip_bit_vec_frequency`, with a
-//! burst of two. A malformed body over quota does not close the connection. The receiver
-//! decodes and checks only messages that pass the quota. A `NamedPeers` message carries the index
-//! of the peer set it answers and named records only, and the receiver verifies each one under the
-//! suite that set registers for the record's peer. A message for a set the receiver does not track
-//! is skipped as a whole, so peer-set skew closes nothing. A record whose peer that set does not
-//! register under a suite with a scheme byte is not covered by the set and closes the connection,
-//! as a bad signature does. A record is held under the suite it verified under, so two suites of
-//! one peer that share a byte and differ in key hold separate records.
+//! decoding its body. `BitVec` messages have one quota, and `Peers` and `NamedPeers` messages share
+//! another. Each admits at most one message per half of `gossip_bit_vec_frequency`, with a burst of
+//! two. A malformed body over quota does not close the connection. The receiver decodes and checks
+//! only messages that pass the quota. When peer names are not signing keys, a `Peers` message is
+//! invalid and closes the connection, also when the quota has no cell. A `NamedPeers` message
+//! carries the index of the peer set it answers and named records only, and the receiver verifies
+//! each one under the suite that set registers for the record's peer. A message for a set the
+//! receiver does not track is skipped as a whole, so peer-set skew closes nothing. A record whose
+//! peer that set does not register under a suite with a scheme byte is not covered by the set and
+//! closes the connection, as a bad signature does. A record is held under the suite it verified
+//! under, so two suites of one peer that share a byte and differ in key hold separate records.
 //!
 //! Peer sets may map several names to one key, and p2p does not check this. An application that
 //! needs one name per key, or that takes keys from parties it does not trust, must check that keys

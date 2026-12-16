@@ -154,8 +154,8 @@ where
         );
 
         // Admit one message per half the gossip frequency to allow for timing jitter at message
-        // boundaries. A burst of two admits two messages that arrive close together, as at the
-        // start of a connection or after a delay at the sender.
+        // boundaries. A burst of two admits two messages that a delay at the sender or on the
+        // network puts close together.
         let half = (self.gossip_bit_vec_frequency / 2).max(SYSTEM_TIME_PRECISION);
         let rate = Quota::with_period(half).unwrap().allow_burst(NZU32!(2));
         let limiter = RateLimiter::new(rate, self.context.child("bit_vec_rate_limiter"));
@@ -1881,8 +1881,8 @@ mod tests {
         });
     }
 
-    /// Checks that the `BitVec` quota has a burst of two. With one cell per 15 seconds, messages
-    /// at 0, 12 and 16 seconds are all admitted.
+    /// Checks that the receiver admits bit vectors at 0, 12 and 16 seconds and drops the one at 24
+    /// seconds. The quota allows a burst of two and refills one cell every 15 seconds.
     #[test]
     fn test_bit_vec_quota_admits_a_burst_of_two() {
         deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
@@ -1899,9 +1899,11 @@ mod tests {
             // Half the gossip frequency of 30 seconds is 15 seconds.
             send(&mut remote, types::Payload::BitVec(bit_vec(0))).await;
             context.sleep(Duration::from_secs(12)).await;
-            send(&mut remote, types::Payload::BitVec(bit_vec(0))).await;
+            send(&mut remote, types::Payload::BitVec(bit_vec(1))).await;
             context.sleep(Duration::from_secs(4)).await;
-            send(&mut remote, types::Payload::BitVec(bit_vec(0))).await;
+            send(&mut remote, types::Payload::BitVec(bit_vec(2))).await;
+            context.sleep(Duration::from_secs(8)).await;
+            send(&mut remote, types::Payload::BitVec(bit_vec(3))).await;
             let data = Data {
                 channel: 0,
                 message: IoBuf::from(b"data"),
@@ -1909,17 +1911,17 @@ mod tests {
             send(&mut remote, types::Payload::Data(data)).await;
             receiver.recv().await.unwrap();
 
-            // All three messages reach the tracker.
-            let mut bit_vecs = 0;
+            // Only the first three messages reach the tracker.
+            let mut indices = Vec::new();
             while let Ok(message) = tracker.try_recv() {
-                if matches!(message, tracker::Message::BitVec { .. }) {
-                    bit_vecs += 1;
+                if let tracker::Message::BitVec { bit_vec, .. } = message {
+                    indices.push(bit_vec.index);
                 }
             }
-            assert_eq!(bit_vecs, 3);
+            assert_eq!(indices, [0, 1, 2]);
             let label = metrics::Message::new_bit_vec(&PrivateKey::from_seed(1).public_key());
-            assert_eq!(received.get(&label).map(|c| c.get()), Some(3));
-            assert_eq!(rate_limited.get(&label).map(|c| c.get()), Some(0));
+            assert_eq!(received.get(&label).map(|c| c.get()), Some(4));
+            assert_eq!(rate_limited.get(&label).map(|c| c.get()), Some(1));
         });
     }
 
@@ -2006,9 +2008,9 @@ mod tests {
         });
     }
 
-    /// Checks that a `NamedPeers` frame with a valid tag and a malformed body is dropped without
-    /// a decode when it is over quota, and closes the connection when it is within quota. Only a
-    /// frame that decodes is counted as received.
+    /// Checks how the receiver counts a malformed `NamedPeers` frame. Within quota, the receiver
+    /// counts it as invalid and closes the connection. Over quota, it counts the frame as received
+    /// and rate limited and drops it without decoding the body.
     #[rstest]
     #[case::within_quota(false)]
     #[case::over_quota(true)]
